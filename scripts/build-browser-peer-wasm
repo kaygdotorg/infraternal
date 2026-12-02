@@ -58,14 +58,28 @@ cargo build \
   --config "patch.\"https://github.com/kaygdotorg/gotatun\".gotatun.path=\"$patched_gotatun/gotatun\"" \
   -j 3
 
-mkdir -p "$out_dir"
+# Restore Cargo.lock immediately so the workspace lockfile never retains the temporary path patch.
+cp "$temp_dir/Cargo.lock.orig" "$repo_root/Cargo.lock"
+
+# Stage all wasm-bindgen and wasm-opt outputs in temp_dir before publishing atomically to out_dir.
+stage_dir="$temp_dir/stage"
+mkdir -p "$stage_dir"
 wasm-bindgen \
   --target web \
-  --out-dir "$out_dir" \
+  --out-dir "$stage_dir" \
   "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/infraternal_browser_peer.wasm"
 
-mv "$out_dir/infraternal_browser_peer_bg.wasm" "$temp_dir/unoptimized.wasm"
-wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int "$temp_dir/unoptimized.wasm" -o "$out_dir/infraternal_browser_peer_bg.wasm"
-rm -f "$out_dir/.gitignore" "$out_dir/infraternal_browser_peer_bg.wasm.d.ts"
+mv "$stage_dir/infraternal_browser_peer_bg.wasm" "$temp_dir/unoptimized.wasm"
+wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int "$temp_dir/unoptimized.wasm" -o "$stage_dir/infraternal_browser_peer_bg.wasm"
+rm -f "$stage_dir/.gitignore" "$stage_dir/infraternal_browser_peer_bg.wasm.d.ts"
+
+mkdir -p "$out_dir"
+for artifact in infraternal_browser_peer.js infraternal_browser_peer.d.ts infraternal_browser_peer_bg.wasm; do
+  if [ -f "$stage_dir/$artifact" ]; then
+    tmp_dest="$out_dir/.$artifact.tmp.$$"
+    cp "$stage_dir/$artifact" "$tmp_dest"
+    mv -f "$tmp_dest" "$out_dir/$artifact"
+  fi
+done
 
 wc -c "$out_dir/infraternal_browser_peer.js" "$out_dir/infraternal_browser_peer_bg.wasm" "$temp_dir/unoptimized.wasm"

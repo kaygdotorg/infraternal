@@ -1,8 +1,9 @@
 //! Browser mesh peer packet core built on the pinned `GotaTun` `WireGuard` engine (D163, #580).
 //!
 //! This crate drives `gotatun::noise::Tunn` with no native TUN device or socket runtime so the
-//! same packet core runs both in WebAssembly inside a browser tab and natively on the server
-//! bridge that terminates a browser peer's tunnel.
+//! same packet core runs in WebAssembly inside a browser tab, while the shared UDP segment
+//! framing ([`encode_segments`] and [`SegmentReassembler`]) is reused directly by the node-side
+//! mesh tunnel handler over its existing `GotaTun` device.
 //!
 //! ## Wire layout inside the `WireGuard` tunnel
 //!
@@ -60,8 +61,8 @@ const SEGMENT_HEADER_LEN: usize = 8;
 /// Maximum application payload carried in a single `WireGuard` packet.
 pub const MAX_SEGMENT_PAYLOAD: usize = 1_024;
 
-/// Maximum reassembled leg-A message size accepted from a peer (256 KiB).
-pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+/// Maximum reassembled leg-A message size accepted from a peer (4 MiB, matching the protocol limit).
+pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Segment flag marking the first chunk of a message.
 const FLAG_FIRST: u8 = 0x01;
@@ -394,6 +395,103 @@ impl BrowserPeer {
     }
 }
 
+/// Bounded in-order reassembler for segmented UDP application messages inside the tunnel.
+///
+/// Both [`BrowserPeer`] (in the browser WASM runtime) and the node-side UDP handler on
+/// [`TUNNEL_PORT`] reuse this reassembler so segmentation and the [`MAX_MESSAGE_BYTES`] bound are
+/// enforced identically on both ends of the `WireGuard` tunnel.
+pub struct SegmentReassembler {
+    inner: Reassembler,
+}
+
+impl Default for SegmentReassembler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SegmentReassembler {
+    /// Create an empty segment reassembler ready for the first segment of a message.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            inner: Reassembler::new(),
+        }
+    }
+
+    /// Validate one raw UDP segment payload and return the complete message on the final segment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PeerError::MalformedSegment`] when the 8-byte segment header is truncated, has
+    /// non-zero reserved bits, has a mismatched payload length, or arrives out of sequence, and
+    /// [`PeerError::MessageTooLarge`] when the reassembled payload exceeds [`MAX_MESSAGE_BYTES`].
+    pub fn push_udp_payload(&mut self, seg: &[u8]) -> Result<Option<Vec<u8>>, PeerError> {
+        if seg.len() < SEGMENT_HEADER_LEN {
+            self.inner.reset();
+            return Err(PeerError::MalformedSegment);
+        }
+        let flags = seg[0];
+        let reserved = seg[1];
+        if reserved != 0 {
+            self.inner.reset();
+            return Err(PeerError::MalformedSegment);
+        }
+        let seq = u32::from_be_bytes([seg[2], seg[3], seg[4], seg[5]]);
+        let payload_len = usize::from(u16::from_be_bytes([seg[6], seg[7]]));
+        if payload_len > MAX_SEGMENT_PAYLOAD || SEGMENT_HEADER_LEN + payload_len != seg.len() {
+            self.inner.reset();
+            return Err(PeerError::MalformedSegment);
+        }
+        self.inner.push(flags, seq, &seg[SEGMENT_HEADER_LEN..])
+    }
+
+    /// Discard any partial reassembly state after an error or transport reset.
+    pub fn reset(&mut self) {
+        self.inner.reset();
+    }
+}
+
+/// Encode one application message into raw UDP segment payloads for [`TUNNEL_PORT`].
+///
+/// The caller's `next_seq` counter advances by one for each emitted segment so a node-side UDP
+/// handler on the existing mesh device produces wire-compatible segments without instantiating a
+/// second `WireGuard` stack.
+///
+/// # Errors
+///
+/// Returns [`PeerError::MessageTooLarge`] if `payload` exceeds [`MAX_MESSAGE_BYTES`].
+pub fn encode_segments(payload: &[u8], next_seq: &mut u32) -> Result<Vec<Vec<u8>>, PeerError> {
+    if payload.len() > MAX_MESSAGE_BYTES {
+        return Err(PeerError::MessageTooLarge);
+    }
+    let chunk_count = payload.len().div_ceil(MAX_SEGMENT_PAYLOAD).max(1);
+    let mut out = Vec::with_capacity(chunk_count);
+    for idx in 0..chunk_count {
+        let start = idx * MAX_SEGMENT_PAYLOAD;
+        let end = (start + MAX_SEGMENT_PAYLOAD).min(payload.len());
+        let chunk = &payload[start..end];
+        let mut flags = 0_u8;
+        if idx == 0 {
+            flags |= FLAG_FIRST;
+        }
+        if idx + 1 == chunk_count {
+            flags |= FLAG_LAST;
+        }
+        let seq = *next_seq;
+        *next_seq = next_seq.wrapping_add(1);
+        let payload_len_u16 = u16::try_from(chunk.len()).map_err(|_| PeerError::MessageTooLarge)?;
+        let mut seg = Vec::with_capacity(SEGMENT_HEADER_LEN + chunk.len());
+        seg.push(flags);
+        seg.push(0);
+        seg.extend_from_slice(&seq.to_be_bytes());
+        seg.extend_from_slice(&payload_len_u16.to_be_bytes());
+        seg.extend_from_slice(chunk);
+        out.push(seg);
+    }
+    Ok(out)
+}
+
 /// Bounded in-order reassembly buffer for segmented application messages.
 struct Reassembler {
     buffer: Vec<u8>,
@@ -532,14 +630,20 @@ fn parse_ipv4_udp_segment(
     }
 
     let seg = &packet[IPV4_HEADER_LEN + UDP_HEADER_LEN..IPV4_HEADER_LEN + udp_len];
+    if seg.len() < SEGMENT_HEADER_LEN {
+        reassembly.reset();
+        return Err(PeerError::MalformedSegment);
+    }
     let flags = seg[0];
     let reserved = seg[1];
     if reserved != 0 {
+        reassembly.reset();
         return Err(PeerError::MalformedSegment);
     }
     let seq = u32::from_be_bytes([seg[2], seg[3], seg[4], seg[5]]);
     let payload_len = usize::from(u16::from_be_bytes([seg[6], seg[7]]));
     if payload_len > MAX_SEGMENT_PAYLOAD || SEGMENT_HEADER_LEN + payload_len != seg.len() {
+        reassembly.reset();
         return Err(PeerError::MalformedSegment);
     }
     reassembly.push(flags, seq, &seg[SEGMENT_HEADER_LEN..])
@@ -684,6 +788,57 @@ mod tests {
         assert_eq!(
             key.connect(&[0; 32], &[10, 0, 0], &[10, 0, 0, 2]).err(),
             Some(PeerError::InvalidIpv4Length)
+        );
+    }
+
+    /// Verify 4 MiB messages round-trip through both `BrowserPeer` and the shared UDP segmenter,
+    /// while 4 MiB + 1 byte fails explicitly with [`PeerError::MessageTooLarge`].
+    #[test]
+    fn four_mib_message_round_trips_and_over_limit_fails_explicitly() {
+        assert_eq!(MAX_MESSAGE_BYTES, 4 * 1024 * 1024);
+
+        let payload: Vec<u8> = (0..MAX_MESSAGE_BYTES)
+            .map(|idx| u8::try_from(idx % 251).unwrap())
+            .collect();
+
+        // Shared UDP segmenter/reassembler path used by the node-side mesh tunnel handler.
+        let mut seq = 7_u32;
+        let segments = encode_segments(&payload, &mut seq).expect("encode 4 MiB segments");
+        assert_eq!(segments.len(), MAX_MESSAGE_BYTES / MAX_SEGMENT_PAYLOAD);
+        let mut reassembler = SegmentReassembler::new();
+        let mut completed = None;
+        for seg in &segments {
+            if let Some(msg) = reassembler.push_udp_payload(seg).expect("push segment") {
+                assert!(completed.is_none());
+                completed = Some(msg);
+            }
+        }
+        assert_eq!(completed.as_deref(), Some(payload.as_slice()));
+
+        // Full WireGuard tunnel round-trip for a 4 MiB message.
+        let (mut browser, mut node) = handshake_pair();
+        let frames = browser
+            .send_message_frames(&payload)
+            .expect("encrypt 4 MiB message");
+        assert_eq!(frames.len(), MAX_MESSAGE_BYTES / MAX_SEGMENT_PAYLOAD);
+        let mut delivered = Vec::new();
+        for frame in &frames {
+            delivered.extend(
+                node.receive_datagram_events(frame)
+                    .expect("decrypt segment"),
+            );
+        }
+        assert_eq!(delivered, vec![PeerEvent::Message(payload)]);
+
+        // One byte over the 4 MiB protocol limit is rejected explicitly on both APIs.
+        let oversized = vec![0_u8; MAX_MESSAGE_BYTES + 1];
+        assert_eq!(
+            encode_segments(&oversized, &mut seq),
+            Err(PeerError::MessageTooLarge)
+        );
+        assert_eq!(
+            browser.send_message_frames(&oversized),
+            Err(PeerError::MessageTooLarge)
         );
     }
 }
