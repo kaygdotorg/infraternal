@@ -49,7 +49,8 @@ pub use mac_carrier::{MacHostPin, MacSshTarget, probe_mac_login};
 mod mac_redial;
 #[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
 pub use mac_redial::{
-    MacRedialAuthority, MacSavedCredential, MacSessionBinding, MacUnlockApproval, probe_mac_redial,
+    MacRedialAttempt, MacRedialAuthority, MacRedialFence, MacSavedCredential, MacSessionBinding,
+    MacUnlockApproval, probe_mac_redial,
 };
 
 /// Admission for the named local console process.
@@ -109,6 +110,8 @@ pub struct Access {
 pub struct Framebuffer {
     /// Width and height in target pixels.
     size: (u16, u16),
+    /// Connection-local tag carried by pointer actions for these coordinates.
+    geometry_revision: u64,
     /// Packed, opaque BGRA rows.
     pixels: Vec<u8>,
 }
@@ -123,6 +126,10 @@ impl Framebuffer {
         let len = count
             .checked_mul(4)
             .ok_or_else(|| invalid("RFB framebuffer bytes overflow"))?;
+        self.geometry_revision = self
+            .geometry_revision
+            .checked_add(1)
+            .ok_or_else(|| invalid("RFB geometry revision expired"))?;
         if self.pixels.capacity() < len {
             self.pixels = Vec::new();
             self.pixels = vec![0; len];
@@ -132,6 +139,12 @@ impl Framebuffer {
         }
         self.size = (width, height);
         Ok(())
+    }
+
+    /// The connection-local geometry revision to use for pointer actions on this frame.
+    #[must_use]
+    pub fn geometry_revision(&self) -> u64 {
+        self.geometry_revision
     }
 
     /// Validates a raw rectangle before reserving or slicing its pixel payload.
@@ -420,14 +433,27 @@ impl<S: Read + Write> Client<S> {
         self.flush_pending()
     }
 
-    /// Accepts the controller’s absolute position and button mask.
+    /// Accepts an absolute pointer event for the geometry published with its frame.
     ///
     /// # Errors
-    /// Refuses a viewer without control, invalid coordinates or a failed stream.
-    pub fn pointer(&mut self, x: u16, y: u16, buttons: u8) -> io::Result<()> {
+    /// Refuses a viewer without control, stale geometry, invalid coordinates or a failed stream.
+    /// While a resize refresh is in flight, returns would-block without queuing input.
+    pub fn pointer(
+        &mut self,
+        geometry_revision: u64,
+        x: u16,
+        y: u16,
+        buttons: u8,
+    ) -> io::Result<()> {
         require(self.access.control)?;
         if self.picture == PictureStage::Resizing {
             return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if geometry_revision != self.frame.geometry_revision() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "RFB pointer uses an old framebuffer geometry",
+            ));
         }
         if x >= self.frame.size.0 || y >= self.frame.size.1 {
             return Err(io::Error::new(

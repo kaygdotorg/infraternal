@@ -78,8 +78,31 @@ pub fn probe_mac_login(
     credentials: impl FnOnce() -> io::Result<(Zeroizing<String>, Zeroizing<String>)>,
     choose: impl FnOnce(MacSessionOffer) -> Option<MacSessionChoice>,
 ) -> io::Result<MacLogin> {
-    let mut carrier = Carrier::connect(target, deadline)?;
-    apple::login(&mut carrier, credentials, choose)
+    probe_mac_with_guard(target, deadline, &|| true, credentials, choose)
+}
+
+/// Checks the attempt at the credential, session selection and carrier boundaries.
+pub(super) fn probe_mac_with_guard(
+    target: &MacSshTarget<'_>,
+    deadline: Instant,
+    current: &dyn Fn() -> bool,
+    credentials: impl FnOnce() -> io::Result<(Zeroizing<String>, Zeroizing<String>)>,
+    choose: impl FnOnce(MacSessionOffer) -> Option<MacSessionChoice>,
+) -> io::Result<MacLogin> {
+    check_attempt(current)?;
+    let mut carrier = Carrier::connect(target, deadline, current)?;
+    let login = apple::login(
+        &mut carrier,
+        || {
+            check_attempt(current)?;
+            let credential = credentials()?;
+            check_attempt(current)?;
+            Ok(credential)
+        },
+        |offer| current().then(|| choose(offer)).flatten(),
+    )?;
+    check_attempt(current)?;
+    Ok(login)
 }
 
 /// The owner of the single-entry trust file used by one OpenSSH child.
@@ -112,7 +135,7 @@ impl Drop for PinFile {
 }
 
 /// A child with independent pipes and a single absolute handshake deadline.
-struct Carrier {
+struct Carrier<'a> {
     /// Retires the exact child even if setup fails before handing back the pipes.
     child: Child,
     /// Keeps the trust data available until the child is retired.
@@ -123,11 +146,17 @@ struct Carrier {
     to_mac: Option<ChildStdin>,
     /// One absolute deadline for the caller's handshake.
     deadline: Instant,
+    /// A cancelled or superseded redial must stop using this connection.
+    current: &'a dyn Fn() -> bool,
 }
 
-impl Carrier {
+impl<'a> Carrier<'a> {
     /// Starts the one child with a private pin and no alternate authentication paths.
-    fn connect(target: &MacSshTarget<'_>, deadline: Instant) -> io::Result<Self> {
+    fn connect(
+        target: &MacSshTarget<'_>,
+        deadline: Instant,
+        current: &'a dyn Fn() -> bool,
+    ) -> io::Result<Self> {
         if !target.executable.is_absolute()
             || !target.identity_file.is_absolute()
             || target.user.is_empty()
@@ -151,6 +180,7 @@ impl Carrier {
             from_mac: None,
             to_mac: None,
             deadline,
+            current,
         };
         let from = carrier.child.stdout.take().ok_or_else(carrier_failed)?;
         let to = carrier.child.stdin.take().ok_or_else(carrier_failed)?;
@@ -162,7 +192,7 @@ impl Carrier {
     }
 }
 
-impl Drop for Carrier {
+impl Drop for Carrier<'_> {
     /// Stops and reaps this SSH child before removing its trust file.
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -170,12 +200,14 @@ impl Drop for Carrier {
     }
 }
 
-impl Read for Carrier {
+impl Read for Carrier<'_> {
     /// Waits for forwarded data under the common handshake deadline.
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let fd = self.from_mac.as_mut().ok_or_else(carrier_failed)?;
         loop {
+            check_attempt(self.current)?;
             wait_for(fd, PollFlags::POLLIN, self.deadline)?;
+            check_attempt(self.current)?;
             match fd.read(bytes) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 result => return result,
@@ -184,12 +216,14 @@ impl Read for Carrier {
     }
 }
 
-impl Write for Carrier {
+impl Write for Carrier<'_> {
     /// Writes onto the same SSH carrier that produced the RFB greeting.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let fd = self.to_mac.as_mut().ok_or_else(carrier_failed)?;
         loop {
+            check_attempt(self.current)?;
             wait_for(fd, PollFlags::POLLOUT, self.deadline)?;
+            check_attempt(self.current)?;
             match fd.write(bytes) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 result => return result,
@@ -281,6 +315,18 @@ fn nonblocking(fd: &impl AsFd) -> io::Result<()> {
 /// Returns a fixed problem without revealing process output or account data.
 fn carrier_failed() -> io::Error {
     io::Error::other("The protected Mac carrier has closed")
+}
+
+/// An expired attempt must close even if the peer is still readable or writable.
+fn check_attempt(current: &dyn Fn() -> bool) -> io::Result<()> {
+    if current() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "The Screen Sharing reconnect attempt ended",
+        ))
+    }
 }
 
 #[cfg(test)]

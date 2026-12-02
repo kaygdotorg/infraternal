@@ -1,9 +1,11 @@
 //! Checks the holder's original binding before a new Mac connection fetches a password.
 
 use super::{
-    MacHostPin, MacLogin, MacSessionChoice, MacSessionOffer, MacSshTarget, probe_mac_login,
+    MacHostPin, MacLogin, MacSessionChoice, MacSessionOffer, MacSshTarget,
+    mac_carrier::probe_mac_with_guard,
 };
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use zeroize::Zeroizing;
 
@@ -35,6 +37,59 @@ pub struct MacSessionBinding {
     pub permit: String,
     /// Saved entry and version used by the first login.
     pub credential: MacSavedCredential,
+    /// Secrets lock epoch recorded at original admission.
+    pub lock_epoch_at_open: u64,
+}
+
+/// Invalidates old work when the holder begins or cancels a reconnect attempt.
+#[derive(Default)]
+pub struct MacRedialFence(AtomicU64);
+
+/// Borrowed identity of the reconnect attempt that the holder can still publish.
+pub struct MacRedialAttempt<'a> {
+    /// Advances when the holder supersedes or cancels an attempt.
+    fence: &'a MacRedialFence,
+    /// Generation granted to this attempt.
+    generation: u64,
+}
+
+impl MacRedialFence {
+    /// Starts an attempt and invalidates earlier work.
+    /// # Errors
+    /// Refuses to wrap the generation counter.
+    pub fn begin(&self) -> io::Result<MacRedialAttempt<'_>> {
+        let next = self.advance()?;
+        if next == u64::MAX {
+            return Err(denied("The Screen Sharing reconnect fence expired"));
+        }
+        Ok(MacRedialAttempt {
+            fence: self,
+            generation: next,
+        })
+    }
+
+    /// Invalidates the current attempt without taking ownership of its I/O.
+    pub fn cancel(&self) {
+        let _ = self.advance();
+    }
+
+    /// Reserves the next generation without wrapping stale work back into authority.
+    fn advance(&self) -> io::Result<u64> {
+        self.0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current.checked_add(1)
+            })
+            .map(|previous| previous + 1)
+            .map_err(|_| denied("The Screen Sharing reconnect fence expired"))
+    }
+}
+
+impl MacRedialAttempt<'_> {
+    /// Checks ownership before using the attempt or publishing its result.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        self.fence.0.load(Ordering::Acquire) == self.generation
+    }
 }
 
 /// Fresh approval from the holder for one session and one Secrets lock epoch.
@@ -72,7 +127,7 @@ pub fn probe_mac_redial(
     target: &MacSshTarget<'_>,
     deadline: Instant,
     original: &MacSessionBinding,
-    original_lock_epoch: u64,
+    attempt: &MacRedialAttempt<'_>,
     authority: impl FnOnce() -> io::Result<MacRedialAuthority>,
     credentials: impl FnOnce(&MacSavedCredential) -> io::Result<(Zeroizing<String>, Zeroizing<String>)>,
     choose: impl FnOnce(MacSessionOffer) -> Option<MacSessionChoice>,
@@ -80,12 +135,13 @@ pub fn probe_mac_redial(
     if target.pin != &original.host_key {
         return Err(denied("The Mac identity changed"));
     }
-    probe_mac_login(
+    probe_mac_with_guard(
         target,
         deadline,
+        &|| attempt.is_current(),
         || {
             let current = authority()?;
-            check_authority(original, original_lock_epoch, &current, Instant::now())?;
+            check_authority(original, &current, Instant::now())?;
             let credentials = credentials(&original.credential)?;
             if credentials.0.as_str() != original.target_account {
                 return Err(denied("The saved Mac account changed"));
@@ -99,7 +155,6 @@ pub fn probe_mac_redial(
 /// Checks all binding fields and invalidates approvals from other lock epochs.
 fn check_authority(
     original: &MacSessionBinding,
-    original_lock_epoch: u64,
     current: &MacRedialAuthority,
     now: Instant,
 ) -> io::Result<()> {
@@ -123,8 +178,8 @@ fn check_authority(
         ));
     }
     if !current.unlocked
-        || current.lock_epoch < original_lock_epoch
-        || (current.lock_epoch != original_lock_epoch
+        || current.lock_epoch < original.lock_epoch_at_open
+        || (current.lock_epoch != original.lock_epoch_at_open
             && !current.approval.as_ref().is_some_and(|approval| {
                 approval.session == original.session && approval.lock_epoch == current.lock_epoch
             }))
@@ -146,6 +201,41 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    /// Replacing or cancelling an attempt prevents it from publishing a late grant.
+    #[test]
+    fn replacing_and_cancelling_redial_fences_old_work() {
+        let fence = MacRedialFence::default();
+        let first = fence.begin().unwrap();
+        assert!(first.is_current());
+        let second = fence.begin().unwrap();
+        assert!(!first.is_current());
+        assert!(second.is_current());
+        fence.cancel();
+        assert!(!second.is_current());
+        let original = fixture();
+        let target = MacSshTarget {
+            executable: std::path::Path::new("/must-not-start"),
+            endpoint: ([127, 0, 0, 1], 22).into(),
+            user: "fixture",
+            identity_file: std::path::Path::new("/dev/null"),
+            pin: &original.host_key,
+        };
+        assert_eq!(
+            probe_mac_redial(
+                &target,
+                Instant::now(),
+                &original,
+                &second,
+                || panic!("cancelled attempt must not read authority"),
+                |_| panic!("cancelled attempt must not fetch credentials"),
+                |_| panic!("cancelled attempt must not receive a session offer"),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied,
+        );
+    }
+
     /// Builds a local test binding with synthetic identifiers.
     fn fixture() -> MacSessionBinding {
         MacSessionBinding {
@@ -155,6 +245,7 @@ mod tests {
             target_account: "mac".into(),
             host_key: MacHostPin::parse(&format!("ssh-ed25519 {}", "A".repeat(68))).unwrap(),
             permit: "permit".into(),
+            lock_epoch_at_open: 3,
             credential: MacSavedCredential {
                 vault: "vault".into(),
                 entry: "entry".into(),
@@ -175,7 +266,7 @@ mod tests {
             unlocked: true,
             approval: None,
         };
-        assert!(check_authority(&original, 3, &current, now).is_ok());
+        assert!(check_authority(&original, &current, now).is_ok());
         for change in [
             |binding: &mut MacSessionBinding| binding.device.push('x'),
             |binding: &mut MacSessionBinding| binding.account.push('x'),
@@ -193,13 +284,13 @@ mod tests {
         {
             current.binding = original.clone();
             change(&mut current.binding);
-            assert!(check_authority(&original, 3, &current, now).is_err());
+            assert!(check_authority(&original, &current, now).is_err());
         }
         current.binding = original.clone();
         current.permit_until = Some(now);
-        assert!(check_authority(&original, 3, &current, now).is_err());
+        assert!(check_authority(&original, &current, now).is_err());
         current.permit_until = None;
-        assert!(check_authority(&original, 3, &current, now).is_err());
+        assert!(check_authority(&original, &current, now).is_err());
     }
 
     /// Unlocking by itself cannot restore redial after a lock.
@@ -214,21 +305,21 @@ mod tests {
             unlocked: true,
             approval: None,
         };
-        assert!(check_authority(&original, 3, &current, now).is_err());
+        assert!(check_authority(&original, &current, now).is_err());
         current.approval = Some(MacUnlockApproval {
             session: "other".into(),
             lock_epoch: 4,
         });
-        assert!(check_authority(&original, 3, &current, now).is_err());
+        assert!(check_authority(&original, &current, now).is_err());
         current.approval = Some(MacUnlockApproval {
             session: original.session.clone(),
             lock_epoch: 4,
         });
-        assert!(check_authority(&original, 3, &current, now).is_ok());
+        assert!(check_authority(&original, &current, now).is_ok());
         current.lock_epoch = 5;
-        assert!(check_authority(&original, 3, &current, now).is_err());
+        assert!(check_authority(&original, &current, now).is_err());
         current.lock_epoch = 4;
         current.unlocked = false;
-        assert!(check_authority(&original, 3, &current, now).is_err());
+        assert!(check_authority(&original, &current, now).is_err());
     }
 }
