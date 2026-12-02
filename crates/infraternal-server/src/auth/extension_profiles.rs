@@ -405,7 +405,7 @@ mod tests {
     #[tokio::test]
     async fn profile_proof_is_one_use_and_sign_out_revokes_pending_and_active_profiles() {
         let (auth, token, web, observer) = fixture().await;
-        let app = http::router(auth.clone());
+        let app = crate::runtime::test_auth_admission_router(auth.clone());
         let key = Ed25519KeyPair::from_seed_unchecked(&[23; 32]).unwrap();
         let body = json!({"public_key": B64.encode(key.public_key().as_ref())}).to_string();
         let signed = |ticket: &str, signed_body: &str| {
@@ -452,7 +452,13 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         let proof = signed(&ticket, &body);
-        let redeemed = post(&app, "redeem", &proof, &body).await;
+        let mut proof_with_cookie = proof.clone();
+        proof_with_cookie.insert(header::COOKIE, observer[header::COOKIE].clone());
+        let redeemed = post(&app, "redeem", &proof_with_cookie, &body).await;
+        assert!(
+            !redeemed.headers().contains_key(header::SET_COOKIE),
+            "proof redemption must not refresh an incidental session cookie"
+        );
         let id = field(redeemed, "id").await;
         assert_eq!(
             post(&app, "redeem", &proof, &body).await.status(),

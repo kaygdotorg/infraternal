@@ -1472,6 +1472,10 @@ async fn source_admission(
         None if device_route => AuthSourceLane::Device,
         None => AuthSourceLane::Browser,
     };
+    if source_lane == AuthSourceLane::ExtensionRedeem {
+        // The proof route stays cookie-free even through the API cookie refresh layer.
+        request.headers_mut().remove(header::COOKIE);
+    }
     let Ok(now) = admission_time(&policy.auth) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -1614,7 +1618,9 @@ fn browser_admission_token<'a>(
 #[cfg(test)]
 pub(crate) fn test_auth_admission_router(auth: Auth) -> Router {
     let admission = SourceAdmission::new(auth.clone(), false, Vec::new());
-    auth::router(auth).layer(from_fn_with_state(admission, source_admission))
+    auth::router(auth.clone())
+        .layer(from_fn_with_state(auth, auth::refresh_api_cookie))
+        .layer(from_fn_with_state(admission, source_admission))
 }
 
 /// The network an auth caller is accounted to: the IPv4 address,
