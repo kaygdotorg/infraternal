@@ -621,6 +621,34 @@ mod tests {
         }
     }
 
+    /// A Mac never forwards, so it never serves a subnet route (#724). Forwarding is a switch on the
+    /// packet filter that is off unless a Linux node turns it on, and the filter forwards nothing
+    /// while it is off (`a_router_forwards_only_granted_flows_and_only_while_forwarding_is_on`). This
+    /// pins the other half: no macOS module, and nothing but the Linux node, turns it on.
+    #[test]
+    fn only_the_linux_node_turns_forwarding_on() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut callers = Vec::new();
+        let mut folders = vec![source.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|extension| extension == "rs")
+                    && std::fs::read_to_string(&path)
+                        .unwrap()
+                        .contains(concat!(".set_forwarding", "(true)"))
+                {
+                    callers.push(path.strip_prefix(&source).unwrap().display().to_string());
+                }
+            }
+        }
+        callers.sort();
+        // The macOS modules and the Mac node tests are named `macos_*`.
+        assert_eq!(callers, ["node.rs"], "{callers:?}");
+    }
+
     /// `config_with_peer`, asking this machine to serve `networks` for its one peer.
     #[cfg(target_os = "linux")]
     fn config_serving(networks: &[&str]) -> crate::dataplane::Config {
