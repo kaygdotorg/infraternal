@@ -35,6 +35,7 @@ members = [
     "crates/plugins/desktop",
     "crates/plugins/secrets",
     "crates/plugins/secrets/wasm",
+    "crates/plugins/vnc",
 ]
 
 [workspace.package]

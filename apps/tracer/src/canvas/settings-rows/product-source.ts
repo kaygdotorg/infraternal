@@ -8,7 +8,8 @@
  *
  * The settings that wait for a server setting, each to be an issue of its own: connection-keys, machine-identity, renewal-window,
  * name-suffix, browser-session, add-link, join-code, install-mode, sign-in-account, join-mesh, renew-early, scrollback-lines,
- * multiplexer-offer; and the lists behind Updates, Access, Connections, Published Services and the Devices window.
+ * multiplexer-offer; and the lists behind Access, Connections, Published Services and the Devices window. (The Updates window
+ * is filled by the live update source, `../updates/source.ts`, and appears with it.)
  */
 import type { SettingsSource } from "../views/settings-body.on-demand";
 import { onDemand } from "../../on-demand";
@@ -32,9 +33,9 @@ const keyLifetime: NonNullable<ReturnType<NonNullable<SettingsSource["backing"]>
   },
 };
 
-/** The licences are facts of the product itself, not of a server. */
+/** The open-source licence applies to the software. */
 const data: NonNullable<SettingsSource["data"]> = (component, group) => component === "about" && group === "licences"
-  ? { facts: [{ title: "infraternal", rows: [{ key: "Licence", value: "AGPL-3.0-only" }, { key: "Commercial Features", value: "separate licence" }] }] }
+  ? { facts: [{ title: "infraternal", rows: [{ key: "Licence", value: "AGPL-3.0-only" }] }] }
   : undefined;
 
 /**

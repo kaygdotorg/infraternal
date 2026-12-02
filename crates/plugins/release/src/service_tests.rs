@@ -1,6 +1,7 @@
 //! Real SQLite tests ensure stable defaults, explicit edge opt-in and commit-time authority [226].
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
+use crate::test_caller::{EndedMeanwhile, Operator, Recorder};
 use std::sync::atomic::{AtomicUsize, Ordering};
 struct Lookup(AtomicUsize);
 impl ReleaseLookup for Lookup {
@@ -64,7 +65,7 @@ async fn the_release_worker_can_serve_status_and_cancel_a_pending_mac_lookup() {
         std::sync::atomic::AtomicU64::new(0)
     }));
     let worker = tokio::spawn(plugin.run(
-        Arc::new(Host),
+        Arc::new(Recorder::default()),
         requests,
         ReplySender::new(replies, "release", 1),
         registry,
@@ -144,7 +145,7 @@ async fn changing_channel_invalidates_the_mac_lookup() {
     let lookup = Arc::new(HeldMacLookup::default());
     let service = ReleaseService::new(service.pool, lookup.clone());
     let (result, ()) = tokio::join!(
-        service.call(LATEST.id, br#"{"platform":"macos"}"#, None),
+        service.call(LATEST.id, br#"{"platform":"macos"}"#, Some(&Operator)),
         async {
             lookup.entered.notified().await;
             service
@@ -246,7 +247,7 @@ async fn latest_mac_lookup_does_not_accept_the_ordinary_latest_answer() {
     let (service, lookup) = fixture().await;
     assert_eq!(
         service
-            .call(LATEST.id, br#"{"platform":"macos"}"#, None)
+            .call(LATEST.id, br#"{"platform":"macos"}"#, Some(&Operator))
             .await,
         Err("Mac release checks are unavailable")
     );
@@ -377,6 +378,27 @@ async fn channel_reads_at_fifty_concurrent_callers() {
     );
 }
 
+/// Every update action needs a caller the check admits: no host, or a host that does not
+/// implement admission, reaches none of them (#686).
+#[tokio::test]
+async fn update_actions_run_only_for_an_admitted_caller() {
+    let (service, _) = fixture().await;
+    sqlx::query("INSERT INTO users(id,owner) VALUES('owner',1)")
+        .execute(&service.pool)
+        .await
+        .unwrap();
+    for definition in UPDATE_ACTIONS {
+        for host in [None, Some(&Host as &dyn SocketHost)] {
+            assert_eq!(
+                service.call(definition.id, b"{}", host).await,
+                Err("not permitted"),
+                "{}",
+                definition.id
+            );
+        }
+    }
+}
+
 #[tokio::test]
 /// Roll back when the setting write also invalidates authority.
 async fn authority_is_rechecked_after_the_setting_write_before_commit() {
@@ -391,7 +413,7 @@ async fn authority_is_rechecked_after_the_setting_write_before_commit() {
                 Some(&Host)
             )
             .await,
-        Err("not permitted")
+        Err(infraternal_plugin_api::CONFIRM_AGAIN)
     );
     assert_eq!(
         service.call(CHANNEL_GET.id, b"{}", None).await.unwrap()["channel"],
@@ -417,7 +439,10 @@ impl ReleaseLookup for Updating {
 async fn update_status_names_why_updates_are_off() {
     let (base, _) = fixture().await;
     let service = ReleaseService::new(base.pool.clone(), Arc::new(Updating));
-    let shown = service.call(UPDATE_STATUS.id, b"{}", None).await.unwrap();
+    let shown = service
+        .call(UPDATE_STATUS.id, b"{}", Some(&Operator))
+        .await
+        .unwrap();
     assert_eq!(
         (&shown["mode"], &shown["channel"]),
         (&json!("auto"), &json!("stable"))
@@ -429,19 +454,25 @@ async fn update_status_names_why_updates_are_off() {
     .execute(&base.pool)
     .await
     .unwrap();
-    let shown = service.call(UPDATE_STATUS.id, b"{}", None).await.unwrap();
+    let shown = service
+        .call(UPDATE_STATUS.id, b"{}", Some(&Operator))
+        .await
+        .unwrap();
     assert_eq!(shown["mode"], "off");
     assert_eq!(shown["reason"], NO_CHANNEL);
     sqlx::query("UPDATE plugin_settings SET enabled=0")
         .execute(&base.pool)
         .await
         .unwrap();
-    let shown = service.call(UPDATE_STATUS.id, b"{}", None).await.unwrap();
+    let shown = service
+        .call(UPDATE_STATUS.id, b"{}", Some(&Operator))
+        .await
+        .unwrap();
     assert_eq!(shown["mode"], "off");
     assert_eq!(shown["reason"], crate::update::UPDATES_OFF);
     // A lookup without server state still answers with its own fixed refusal.
     assert_eq!(
-        base.call(UPDATE_STATUS.id, b"{}", None).await,
+        base.call(UPDATE_STATUS.id, b"{}", Some(&Operator)).await,
         Err("updates unavailable")
     );
     // A host-level reason wins over the switch: turning the plugin on would not help.
@@ -452,7 +483,10 @@ async fn update_status_names_why_updates_are_off() {
     )
     .with_updates(Err(crate::update::OFF_NOT_ROOT));
     let host_off = ReleaseService::new(base.pool.clone(), Arc::new(lookup));
-    let shown = host_off.call(UPDATE_STATUS.id, b"{}", None).await.unwrap();
+    let shown = host_off
+        .call(UPDATE_STATUS.id, b"{}", Some(&Operator))
+        .await
+        .unwrap();
     assert_eq!(shown["mode"], "off");
     assert_eq!(shown["reason"], crate::update::OFF_NOT_ROOT);
 }
@@ -471,4 +505,144 @@ impl crate::latest::ReleaseEngine for NoEngine {
     fn verify_version(&self, _: &std::fs::File, _: &[u8], _: &[u8]) -> Result<(), &'static str> {
         Err("unused")
     }
+}
+
+/// The Mac check goes through the authority check (D318, #685, #686): the caller is asked about
+/// before any lookup starts, a refused caller starts none, and a call without a caller is refused.
+#[tokio::test]
+async fn the_mac_check_is_admitted_by_the_authority_check_before_it_starts() {
+    let (service, lookup) = fixture().await;
+    // Under the older owner test this caller would pass; only the authority check refuses it.
+    sqlx::query("INSERT INTO users(id,owner) VALUES('owner',1)")
+        .execute(&service.pool)
+        .await
+        .unwrap();
+    let refusing = Recorder {
+        refuse: vec![LATEST.id],
+        ..Recorder::default()
+    };
+    for input in [br#"{"platform":"macos"}"#.as_slice(), b"{}"] {
+        assert_eq!(
+            service.call(LATEST.id, input, Some(&refusing)).await,
+            Err("not permitted")
+        );
+    }
+    assert_eq!(*refusing.asked.lock().unwrap(), [LATEST.id, LATEST.id]);
+    assert_eq!(
+        service
+            .call(LATEST.id, br#"{"platform":"macos"}"#, None)
+            .await,
+        Err("not permitted")
+    );
+    assert_eq!(lookup.0.load(Ordering::Relaxed), 0);
+
+    let admitting = Recorder::default();
+    service
+        .call(LATEST.id, b"{}", Some(&admitting))
+        .await
+        .unwrap();
+    assert_eq!(*admitting.asked.lock().unwrap(), [LATEST.id]);
+    assert_eq!(lookup.0.load(Ordering::Relaxed), 1);
+}
+
+/// Cancelling a Mac check is admitted too: a refused cancel ends nothing, and the check it named
+/// still answers.
+#[tokio::test]
+async fn a_refused_cancel_leaves_the_mac_check_running() {
+    use infraternal_plugin_api::{Plugin, ReplySender};
+    use infraternal_protocol::{Frame, decode_muxed_frame, encode_muxed_frame_into};
+    use std::time::Duration;
+    let (service, _) = fixture().await;
+    let lookup = Arc::new(HeldMacLookup::default());
+    let plugin = crate::ReleasePlugin(ReleaseService::new(service.pool, lookup.clone()));
+    let host = Arc::new(Recorder {
+        refuse: vec![crate::descriptor::LATEST_CANCEL.id],
+        ..Recorder::default()
+    });
+    let (input, requests) = tokio::sync::mpsc::channel(4);
+    let (replies, mut output) = tokio::sync::mpsc::channel(4);
+    let registry = Arc::new(std::array::from_fn(|_| {
+        std::sync::atomic::AtomicU64::new(0)
+    }));
+    let worker = tokio::spawn(plugin.run(
+        host.clone(),
+        requests,
+        ReplySender::new(replies, "release", 1),
+        registry,
+    ));
+    let call = |call_id, action_id, input_json| {
+        let mut wire = Vec::new();
+        encode_muxed_frame_into(
+            0,
+            &Frame::Call {
+                call_id,
+                action_id,
+                input_json,
+            },
+            &mut wire,
+        )
+        .unwrap();
+        wire.into()
+    };
+    let request = br#"{"platform":"macos","request":"124c343d-e54e-43cb-be54-d02f84b7f294"}"#;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        input.send(call(1, LATEST.id, request)).await.unwrap();
+        lookup.entered.notified().await;
+        input
+            .send(call(
+                2,
+                crate::descriptor::LATEST_CANCEL.id,
+                br#"{"request":"124c343d-e54e-43cb-be54-d02f84b7f294"}"#,
+            ))
+            .await
+            .unwrap();
+        let reply = output.recv().await.unwrap();
+        assert!(matches!(
+            decode_muxed_frame(&reply.wire).unwrap().frame,
+            Frame::Result {
+                call_id: 2,
+                ok: false,
+                ..
+            }
+        ));
+        lookup.finish.notify_one();
+        let reply = output.recv().await.unwrap();
+        assert!(matches!(
+            decode_muxed_frame(&reply.wire).unwrap().frame,
+            Frame::Result {
+                call_id: 1,
+                ok: true,
+                ..
+            }
+        ));
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *host.asked.lock().unwrap(),
+        [LATEST.id, crate::descriptor::LATEST_CANCEL.id]
+    );
+    drop(input);
+    worker.await.unwrap();
+}
+
+/// The quiet window is written only for a caller who still passes at the commit (J1494 S6): a
+/// refusal there leaves the saved value.
+#[tokio::test]
+async fn a_refusal_at_the_commit_leaves_the_quiet_window() {
+    let (service, _) = fixture().await;
+    assert_eq!(
+        service
+            .call(
+                crate::descriptor::UPDATE_SETTINGS.id,
+                br#"{"quiet_minutes":30}"#,
+                Some(&EndedMeanwhile),
+            )
+            .await,
+        Err("not permitted")
+    );
+    assert_eq!(
+        quiet_minutes(&service.pool, None).await,
+        DEFAULT_QUIET_MINUTES
+    );
 }

@@ -285,6 +285,78 @@ async fn a_non_owner_key_cannot_hold_a_bootstrap_socket() {
     drop(auth);
 }
 
+/// API and hosted CLI get the same scoped root challenge before any host lookup or runner work.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn scoped_root_uses_the_same_action_challenge_on_api_and_cli() {
+    use serde_json::json;
+
+    let (_, owner, _, backend, address, server, pool, _) = fixture(false).await;
+    let token = "fixture-scoped-root-key-never-print";
+    let now = now().unwrap();
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,?,'fixture','[\"hosts:write\"]',?,?,0)")
+        .bind(crate::auth::hash(token))
+        .bind(owner)
+        .bind(now)
+        .bind(now + 3600)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for surface in ["api", "cli"] {
+        let mut request = format!("ws://{address}/v1/bootstrap/ws")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        request
+            .headers_mut()
+            .insert(SURFACE_HEADER, surface.parse().unwrap());
+        let (mut socket, _) = connect_async(request).await.unwrap();
+        for (consent, expected) in [
+            (false, json!({"error":"invalid host setup request"})),
+            (
+                true,
+                json!({
+                    "type": "challenge", "code": "approval_needed", "error": "approval needed",
+                    "action_id": "ssh.start", "challenge": {"kind":"passkey", "purpose":"approve_action"}
+                }),
+            ),
+        ] {
+            let input = json!({"action":"start","targets":[
+                {"id":"root-fixture","address":{"kind":"manual","value":"root@fixture"},"mode":"root","root_consent":consent}
+            ]});
+            socket
+                .send(ClientMessage::Text(input.to_string().into()))
+                .await
+                .unwrap();
+            let response = tokio::time::timeout(Duration::from_secs(2), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let event: serde_json::Value =
+                serde_json::from_str(response.to_text().unwrap()).unwrap();
+            assert_eq!(event, expected, "{surface}");
+        }
+        let _ = socket.close(None).await;
+    }
+    assert_eq!(backend.0.load(Ordering::SeqCst), 0);
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT surface,state,result FROM action_audit WHERE action_id='ssh.start' ORDER BY surface",
+    ).fetch_all(&pool).await.unwrap();
+    assert_eq!(
+        rows,
+        ["api", "cli"].map(|surface| (
+            surface.to_owned(),
+            "denied".to_owned(),
+            "approval_needed".to_owned()
+        ))
+    );
+    server.abort();
+}
+
 /// J137 P3-5: a key-driven add-host audits every target it names, and keeps a target id
 /// only when it is a valid host identifier.
 #[cfg(feature = "remote")]

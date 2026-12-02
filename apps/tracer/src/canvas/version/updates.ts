@@ -128,7 +128,7 @@ export function createFleetController(options: FleetOptions): FleetController {
   };
 
   // The source's retained update state is the truth: when it changes (a new answer arrived from elsewhere, an update finished)
-  // the row follows it; a change that leaves the retained state as it was (the licence, a host's version) keeps what a
+  // the row follows it; a change that leaves the retained state as it was (a host's version) keeps what a
   // press here found.
   let seen = JSON.stringify(source.facts().updates);
   const stop = source.onChange(() => {

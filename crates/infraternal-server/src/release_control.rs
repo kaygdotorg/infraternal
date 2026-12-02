@@ -9,15 +9,14 @@
 //! **Why no passkey (D400).** The caller is identified by the kernel (`SO_PEERCRED`), not by
 //! anything it sends: it must be root or the account the server runs as. Either one can already
 //! replace the server's binary and its data on disk, so asking it for a passkey would protect
-//! nothing. The action therefore runs as the *local operator* ([`ReleaseService::call`] with no
-//! socket host), the same authority the local `server channel` command has always had. Every
-//! other device (the web app, a remote CLI) still goes through the WebSocket API, where the
-//! owner with a fresh passkey tap is required, unchanged.
+//! nothing. That caller is the *local operator*, one more identity of the server's single
+//! authority check ([`crate::action_authority`], D318): the action is admitted and audited like
+//! every other call, and the check itself grants it without a grant or a tap.
 //!
 //! **One service.** The action runs in the server process, through the very [`ReleaseService`]
-//! the release plugin serves on the WebSocket ([`register`] is called when the plugin is built).
-//! Apply and roll back must run there: they wake the server's own quiet-window task and restart
-//! loop, which another process cannot reach.
+//! the release plugin serves on the WebSocket and the HTTP API ([`register`] is called when the
+//! plugin is built). Apply and roll back must run there: they wake the server's own quiet-window
+//! task and restart loop, which another process cannot reach.
 //!
 //! **Wire format** (after the control socket's common header `[0, 0, 3]`):
 //! - request: a big-endian `u16` length, then that many bytes of JSON
@@ -32,18 +31,18 @@
 //! **Mesh administration (D400, #580, #640).** The same request kind routes the subnet
 //! and publish node commands in [`MESH_ACTIONS`] to the running server's mesh service. Assignment
 //! writes share the local operator's peer-credential check with subnet approvals.
-use infraternal_plugin_release::{
-    descriptor::{
-        UPDATE_APPLY, UPDATE_CANCEL, UPDATE_CHECK, UPDATE_HISTORY, UPDATE_ROLLBACK,
-        UPDATE_SETTINGS, UPDATE_STATUS,
-    },
-    service::ReleaseService,
+use crate::action_authority::{ACTION_LIMIT, Caller, Gate};
+use infraternal_plugin_api::{
+    Operation, SocketHost,
+    authority::{ActionCall, Admission, Refusal, Surface},
 };
+use infraternal_plugin_release::{descriptor::UPDATE_ACTIONS, service::ReleaseService};
 use serde_json::{Value, json};
+use sqlx::SqlitePool;
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -63,23 +62,19 @@ pub const MAX_REQUEST: usize = 2048;
 pub const MAX_REPLY: usize = 256 * 1024;
 /// How long either side waits for the other to send its part.
 const IO_LIMIT: Duration = Duration::from_secs(5);
-/// How long an action may take: a check downloads and verifies a release (bounded at 60 s by
-/// the downloader), so allow a little more.
-const ACTION_LIMIT: Duration = Duration::from_secs(150);
 
-/// The actions this socket runs. Channel changes keep their own `server channel` command,
-/// which works on a stopped server too.
-pub const LOCAL_ACTIONS: [&str; 7] = [
-    UPDATE_STATUS.id,
-    UPDATE_CHECK.id,
-    UPDATE_APPLY.id,
-    UPDATE_ROLLBACK.id,
-    UPDATE_CANCEL.id,
-    UPDATE_HISTORY.id,
-    UPDATE_SETTINGS.id,
-];
+/// Whether this socket runs `action` as an update action: one of [`UPDATE_ACTIONS`]. Channel
+/// changes keep their own `server channel` command, which works on a stopped server too.
+#[must_use]
+pub fn is_update_action(action: &str) -> Option<&'static str> {
+    UPDATE_ACTIONS
+        .iter()
+        .map(|update| update.id)
+        .find(|id| *id == action)
+}
 
-/// Local mesh actions for subnet routes (D197 M3) and Publish role assignments (#640).
+/// Local mesh actions for subnet routes (D197 M3) and Publish role assignments (#640). The
+/// Publish actions are the ones every other surface runs, through the same check (D410).
 #[cfg(feature = "mesh")]
 pub const MESH_ACTIONS: [&str; 6] = [
     infraternal_plugin_mesh::publish_node_api::LIST,
@@ -90,13 +85,113 @@ pub const MESH_ACTIONS: [&str; 6] = [
     infraternal_plugin_mesh::route_api::REVOKE,
 ];
 
-/// The running server's release service and the data folder it serves.
-static REGISTERED: Mutex<Option<(PathBuf, ReleaseService)>> = Mutex::new(None);
+/// What each served data folder registered. A production process serves one folder, so each list
+/// holds one entry; a later registration for the same folder replaces the earlier one.
+type Registry<T> = Mutex<Vec<(PathBuf, T)>>;
 
-/// The running server's mesh service and the data folder it serves (see [`register_mesh`]).
+/// Make `value` what answers for the data folder `state`.
+fn put<T>(registry: &Registry<T>, state: &Path, value: T) {
+    let state = state.canonicalize().unwrap_or_else(|_| state.to_owned());
+    let mut entries = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    entries.retain(|(folder, _)| *folder != state);
+    entries.push((state, value));
+}
+
+/// What answers for the data folder `data`; never another folder's.
+fn get<T: Clone>(registry: &Registry<T>, data: &Path) -> Option<T> {
+    let data = data.canonicalize().ok()?;
+    registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(folder, _)| *folder == data)
+        .map(|(_, value)| value.clone())
+}
+
+/// The release service of each served data folder.
+static REGISTERED: Registry<LocalRelease> = Mutex::new(Vec::new());
+
+/// What the control socket needs to run an update action: the server database its authority
+/// check reads and the release service that carries the action out.
+#[derive(Clone)]
+pub struct LocalRelease {
+    /// The server database.
+    pool: SqlitePool,
+    /// The release plugin's own service.
+    service: ReleaseService,
+}
+
+impl LocalRelease {
+    /// Bind a release service to the database of the same server.
+    #[must_use]
+    pub fn new(pool: SqlitePool, service: ReleaseService) -> Self {
+        Self { pool, service }
+    }
+}
+
+/// The local operator as a caller: the process at the other end of the control socket, as the
+/// kernel described it.
+pub(crate) struct LocalOperator {
+    /// The way into the server's authority check for this peer.
+    gate: Gate,
+}
+
+impl LocalOperator {
+    /// The caller on `stream`, identified by its kernel peer credentials and nothing it sent.
+    fn of(stream: &UnixStream, pool: SqlitePool) -> io::Result<Arc<Self>> {
+        Ok(Arc::new(Self::with_uid(pool, stream.peer_cred()?.uid())))
+    }
+
+    /// The caller with kernel uid `uid`.
+    pub(crate) fn with_uid(pool: SqlitePool, uid: u32) -> Self {
+        Self {
+            gate: Gate {
+                pool,
+                surface: Surface::Local,
+                caller: Caller::Local { uid },
+                refusal: Arc::default(),
+            },
+        }
+    }
+}
+
+impl SocketHost for LocalOperator {
+    /// The local operator is not a signed-in account; the check names the person it records.
+    fn user_id(&self) -> &'static str {
+        ""
+    }
+    fn token_hash(&self) -> &'static str {
+        ""
+    }
+    fn authorized<'a>(
+        &'a self,
+        operation: Operation<'a, Result<(), ()>>,
+    ) -> Operation<'a, Result<(), ()>> {
+        operation
+    }
+    fn fresh(&self, _now: i64) -> Operation<'_, bool> {
+        Box::pin(async { false })
+    }
+    fn live(&self) -> Operation<'_, bool> {
+        Box::pin(async { true })
+    }
+    fn may_configure(&self) -> Operation<'_, bool> {
+        Box::pin(async { false })
+    }
+    fn admit<'a>(
+        &'a self,
+        call: &'a ActionCall<'_>,
+    ) -> Operation<'a, Result<Arc<dyn Admission>, Refusal>> {
+        Box::pin(self.gate.admit(call))
+    }
+}
+
+/// The database and mesh service of each served data folder (see [`register_mesh`]).
 #[cfg(feature = "mesh")]
-static REGISTERED_MESH: Mutex<Option<(PathBuf, infraternal_plugin_mesh::api::MeshService)>> =
-    Mutex::new(None);
+static REGISTERED_MESH: Registry<(SqlitePool, infraternal_plugin_mesh::api::MeshService)> =
+    Mutex::new(Vec::new());
 
 /// Remember the mesh service of the server whose database is `pool`, for [`MESH_ACTIONS`].
 ///
@@ -121,28 +216,17 @@ pub async fn register_mesh(
     else {
         return;
     };
-    let state = state.canonicalize().unwrap_or_else(|_| state.to_owned());
-    *REGISTERED_MESH
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((state, service));
+    put(&REGISTERED_MESH, state, (pool.clone(), service));
 }
 
-/// The mesh service registered for the data folder `data`, if any.
+/// Run one mesh control action as the local operator (D400) for the server at `data`: the
+/// publish node actions through the authority check, the route actions on their own local path.
 #[cfg(feature = "mesh")]
-fn registered_mesh(data: &Path) -> Option<infraternal_plugin_mesh::api::MeshService> {
-    let data = data.canonicalize().ok()?;
-    REGISTERED_MESH
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .filter(|(state, _)| *state == data)
-        .map(|(_, service)| service.clone())
-}
-
-/// Run one mesh control action as the local operator (D400) for the server at `data`.
-#[cfg(feature = "mesh")]
-async fn mesh_reply(data: &Path, action: &str, input: &Value) -> Value {
-    let Some(service) = registered_mesh(data) else {
+async fn mesh_reply(stream: &UnixStream, data: &Path, action: &str, input: &Value) -> Value {
+    let Some((pool, service)) = get(&REGISTERED_MESH, data) else {
+        return json!({"ok":false,"error":"mesh unavailable"});
+    };
+    let Ok(operator) = LocalOperator::of(stream, pool) else {
         return json!({"ok":false,"error":"mesh unavailable"});
     };
     let input = serde_json::to_vec(input).unwrap_or_default();
@@ -152,9 +236,12 @@ async fn mesh_reply(data: &Path, action: &str, input: &Value) -> Value {
         .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
         .unwrap_or(0);
     let execute = async {
-        if action.starts_with("publish.node.") {
+        if infraternal_plugin_mesh::descriptor::PUBLISH_ACTIONS
+            .iter()
+            .any(|publish| publish.id == action)
+        {
             service
-                .execute_local_publish_node(action, &input, now)
+                .publish_assignment(operator.as_ref(), action, &input, now)
                 .await
         } else {
             service.execute_local_route(action, &input, now).await
@@ -173,42 +260,29 @@ async fn mesh_reply(data: &Path, action: &str, input: &Value) -> Value {
     }
 }
 
-/// Remember `service` as the one that serves the data folder `state`.
+/// Remember `release` as what serves the data folder `state`.
 ///
-/// The release plugin calls this when the server builds it. A process runs one server, so the
-/// latest registration wins; [`registered`] still checks the folder, so a service built for
-/// another folder (in tests) never answers for this one.
-pub fn register(state: &Path, service: ReleaseService) {
-    let state = state.canonicalize().unwrap_or_else(|_| state.to_owned());
-    *REGISTERED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((state, service));
+/// The release plugin calls this when the server builds it. [`registered`] answers for exactly
+/// this folder.
+pub fn register(state: &Path, release: LocalRelease) {
+    put(&REGISTERED, state, release);
 }
 
 /// The service registered for the data folder `data`, if any.
 #[must_use]
-pub fn registered(data: &Path) -> Option<ReleaseService> {
-    let data = data.canonicalize().ok()?;
-    REGISTERED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .filter(|(state, _)| *state == data)
-        .map(|(_, service)| service.clone())
+pub fn registered(data: &Path) -> Option<LocalRelease> {
+    get(&REGISTERED, data)
 }
 
-/// Whether a caller with kernel uid `peer` may run update actions on a server whose process
-/// runs as `server` (D400): root, or the server's own account. Nobody else.
-#[must_use]
-pub fn caller_allowed(peer: u32, server: u32) -> bool {
-    peer == 0 || peer == server
-}
+/// Whether the control socket reads a request from this peer at all (D400). The authority check
+/// asks the same question again for each action.
+pub use crate::action_authority::caller_allowed;
 
 /// One parsed request.
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
-    /// One of [`LOCAL_ACTIONS`].
+    /// One of [`UPDATE_ACTIONS`] or [`MESH_ACTIONS`].
     action: String,
     /// The action's JSON input object.
     input: Value,
@@ -217,14 +291,15 @@ struct Request {
 /// Answer one release request on `stream`, whose header ([`RELEASE_REQUEST`]) was already read.
 ///
 /// The caller must have checked the peer with [`caller_allowed`] first. Runs the action as the
-/// local operator (no passkey, D400) and writes the reply. Run it in its own task: an apply or
-/// roll back ends in a warm restart, and the control loop must stay free to perform it.
+/// local operator through the authority check (no passkey, D400) and writes the reply. Run it in
+/// its own task: an apply or roll back ends in a warm restart, and the control loop must stay
+/// free to perform it.
 ///
 /// # Errors
 /// I/O and framing failures; the connection is then simply closed.
 pub async fn answer(
     stream: &mut UnixStream,
-    service: Option<ReleaseService>,
+    release: Option<LocalRelease>,
     data: &Path,
 ) -> io::Result<()> {
     let length = tokio::time::timeout(IO_LIMIT, stream.read_u16())
@@ -243,7 +318,7 @@ pub async fn answer(
     if let Ok(request) = &request
         && let Some(action) = MESH_ACTIONS.iter().find(|id| **id == request.action)
     {
-        let reply = mesh_reply(data, action, &request.input).await;
+        let reply = mesh_reply(stream, data, action, &request.input).await;
         tracing::info!(
             action = *action,
             ok = reply["ok"].as_bool().unwrap_or(false),
@@ -255,19 +330,20 @@ pub async fn answer(
     let action = request
         .as_ref()
         .ok()
-        .and_then(|request| LOCAL_ACTIONS.iter().find(|id| **id == request.action))
-        .copied();
-    let reply = match (request, service) {
+        .and_then(|request| is_update_action(&request.action));
+    let reply = match (request, release) {
         (Err(_), _) => json!({"ok":false,"error":"invalid input"}),
-        (Ok(request), _) if !LOCAL_ACTIONS.contains(&request.action.as_str()) => {
+        (Ok(request), _) if is_update_action(&request.action).is_none() => {
             json!({"ok":false,"error":"not an update action"})
         }
         (Ok(_), None) => json!({"ok":false,"error":"release unavailable"}),
-        (Ok(request), Some(service)) => {
+        (Ok(request), Some(release)) => {
             let input = serde_json::to_vec(&request.input).unwrap_or_default();
-            match tokio::time::timeout(ACTION_LIMIT, service.call(&request.action, &input, None))
-                .await
-            {
+            let operator = LocalOperator::of(stream, release.pool)?;
+            let call = release
+                .service
+                .call(&request.action, &input, Some(operator.as_ref()));
+            match tokio::time::timeout(ACTION_LIMIT, call).await {
                 Ok(Ok(value)) => json!({"ok":true,"value":value}),
                 Ok(Err(error)) => json!({"ok":false,"error":error}),
                 Err(_) => json!({"ok":false,"error":"the server did not finish in time"}),
@@ -299,7 +375,7 @@ async fn write_reply(stream: &mut UnixStream, reply: &Value) -> io::Result<()> {
 }
 
 /// Why a [`call`] did not return the action's answer.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum CallError {
     /// No server answers on this data folder's control socket.
     NotRunning,
@@ -311,8 +387,24 @@ pub enum CallError {
     Closed,
     /// The server refused the action, with its fixed sentence.
     Refused(String),
+    /// The server requested a typed approval. Delivery details belong only in the caller output.
+    Challenge(Value),
     /// The reply did not follow the format, or the socket failed in another way.
     Broken,
+}
+
+impl std::fmt::Debug for CallError {
+    /// Report the outcome without exposing the approval link or code.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRunning => formatter.write_str("NotRunning"),
+            Self::NotAllowed => formatter.write_str("NotAllowed"),
+            Self::Closed => formatter.write_str("Closed"),
+            Self::Refused(reason) => formatter.debug_tuple("Refused").field(reason).finish(),
+            Self::Challenge(_) => formatter.write_str("Challenge"),
+            Self::Broken => formatter.write_str("Broken"),
+        }
+    }
 }
 
 /// Run one `release.update.*` action on the server whose data folder is `data`.

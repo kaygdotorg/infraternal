@@ -76,7 +76,7 @@ export async function mountVersionArea(core: CoreScreen, source: VersionSource):
   window.addEventListener("tracer:canvas-action", onAction);
   const removeProvider = core.addPaletteProvider((): PaletteEntry[] => [
     // The hint carries the aliases (the palette searches group, label and hint), so each row is found by what a person would call it.
-    { group: "Help", glyph: "i", icon: ICON_INFO, label: "Version and updates", hint: "version · up to date? · edition · licence · hosts behind", action: "canvas:version:open" },
+    { group: "Help", glyph: "i", icon: ICON_INFO, label: "Version and updates", hint: "version · update status · hosts behind", action: "canvas:version:open" },
     { group: "Help", glyph: "i", icon: ICON_INFO, label: "Check for updates", hint: "this server and every host · upgrade · latest", action: "canvas:version:check" },
   ]);
 

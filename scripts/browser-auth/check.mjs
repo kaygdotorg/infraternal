@@ -133,7 +133,7 @@ try {
         check(logged.status === 200, 'login finish');
         check(login.body.options.publicKey.allowCredentials.length === 0, 'discoverable allow-list not empty');
         check((await post('session', {})).status === 401, 'pending unlock granted authority');
-        check((await post('unlock-session', {})).body.user_id === user, 'resident handle resolved wrong user');
+        check((await post('unlock-session', { pending_transaction: logged.body.pending_transaction })).body.user_id === user, 'resident handle resolved wrong user');
         const entry = (await post('wraps', {})).body.find(w => w.kind === 'passkey');
         const local = await navigator.credentials.get({ publicKey: {
           challenge: crypto.getRandomValues(new Uint8Array(32)), rpId: 'auth.example.test',
