@@ -2506,6 +2506,8 @@ dependencies = [
  "rustls-webpki",
  "tokio",
  "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

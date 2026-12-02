@@ -35,7 +35,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll, ready},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -53,6 +53,49 @@ const PAIR_FORWARD_QUEUE_UNITS: usize = PAIR_FORWARD_QUEUE_BYTES / QUEUE_ACCOUNT
 const HOST_FORWARD_QUEUE_UNITS: usize = HOST_FORWARD_QUEUE_BYTES / QUEUE_ACCOUNTING_UNIT_BYTES;
 const MAX_HANDSHAKES: usize = 256;
 const MAX_HANDSHAKES_PER_IP: usize = 8;
+/// Both carriers of a relay share this interval, regardless of the dialer's address.
+const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Read a local QUIC TLS alert. An alert sent by the peer can claim any reason.
+fn quic_refusal(error: &quinn::ConnectionError) -> Option<&'static str> {
+    use rustls::AlertDescription::{
+        BadCertificate, BadCertificateStatusResponse, CertificateExpired, CertificateRequired,
+        CertificateRevoked, CertificateUnknown, NoApplicationProtocol, UnknownCA,
+        UnsupportedCertificate,
+    };
+    let quinn::ConnectionError::TransportError(error) = error else {
+        return None;
+    };
+    let code = |alert: rustls::AlertDescription| quinn::TransportErrorCode::crypto(alert.into());
+    if error.code == code(NoApplicationProtocol) {
+        Some("ALPN mismatch")
+    } else {
+        [
+            BadCertificate,
+            BadCertificateStatusResponse,
+            CertificateExpired,
+            CertificateRequired,
+            CertificateRevoked,
+            CertificateUnknown,
+            UnknownCA,
+            UnsupportedCertificate,
+        ]
+        .into_iter()
+        .any(|alert| error.code == code(alert))
+        .then_some("certificate rejected")
+    }
+}
+
+/// Read only the local error from the stream's TLS acceptor.
+fn stream_refusal(error: &io::Error) -> Option<&'static str> {
+    match error.get_ref()?.downcast_ref::<rustls::Error>()? {
+        rustls::Error::NoApplicationProtocol => Some("ALPN mismatch"),
+        rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented => {
+            Some("certificate rejected")
+        }
+        _ => None,
+    }
+}
 
 /// Resource bounds; every table and queue in the relay has one.
 #[derive(Clone, Copy, Debug)]
@@ -621,6 +664,8 @@ struct Shared {
     counters: Counters,
     datagrams: Arc<QueueBudget>,
     pre_auth: Arc<PreAuthLimiter>,
+    /// One timestamp for both relay listeners. It retains no client information.
+    last_refusal_log: Mutex<Option<Instant>>,
     limits: Limits,
     admission: Admission,
     /// Current mutual TLS configuration for new stream handshakes.
@@ -648,6 +693,24 @@ impl Shared {
         self.table
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Log a fixed local rejection reason at most once a minute per relay.
+    fn log_refusal(&self, reason: &'static str) {
+        if !tracing::enabled!(tracing::Level::WARN) {
+            return;
+        }
+        let mut last = self
+            .last_refusal_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        if last.is_some_and(|previous| now.duration_since(previous) < REFUSAL_LOG_INTERVAL) {
+            return;
+        }
+        *last = Some(now);
+        drop(last);
+        tracing::warn!(reason, "relay connection refused");
     }
 
     /// Add an admitted host after rechecking its leaf under the host-table lock.
@@ -880,6 +943,7 @@ impl Relay {
             counters: Counters::default(),
             datagrams: Arc::new(QueueBudget::new(GLOBAL_FORWARD_QUEUE_UNITS)),
             pre_auth: PreAuthLimiter::new(limits.handshakes, limits.handshakes_per_ip),
+            last_refusal_log: Mutex::new(None),
             limits,
             admission,
             stream_tls: RwLock::new(stream_tls),
@@ -1007,10 +1071,21 @@ async fn accept(endpoint: quinn::Endpoint, shared: Arc<Shared>) {
 /// Serve one incoming connection: admit it, read its control stream, forward its datagrams.
 async fn serve(incoming: quinn::Incoming, shared: Arc<Shared>, pre_auth: PreAuthPermit) {
     let limit = shared.limits.handshake;
-    let Ok(Ok(connection)) = tokio::time::timeout(limit, incoming).await else {
-        return;
+    let connection = match tokio::time::timeout(limit, incoming).await {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(error)) => {
+            if let Some(reason) = quic_refusal(&error) {
+                shared.log_refusal(reason);
+            }
+            return;
+        }
+        Err(_) => return,
     };
-    let Some(host) = tls::peer_host(&connection).filter(|host| (shared.admission)(*host)) else {
+    let host = tls::peer_host(&connection);
+    if host.is_none() {
+        shared.log_refusal("certificate rejected");
+    }
+    let Some(host) = host.filter(|host| (shared.admission)(*host)) else {
         connection.close(quinn::VarInt::from_u32(1), b"not admitted");
         return;
     };
@@ -1022,6 +1097,9 @@ async fn serve(incoming: quinn::Incoming, shared: Arc<Shared>, pre_auth: PreAuth
         let (send, mut recv) = connection.accept_bi().await.ok()?;
         let mut hello = [0; 4];
         recv.read_exact(&mut hello).await.ok()?;
+        if hello != tls::HELLO {
+            shared.log_refusal("malformed hello");
+        }
         (hello == tls::HELLO).then_some((send, recv))
     })
     .await;
@@ -1172,19 +1250,35 @@ impl StreamAcceptor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let handshake = async {
-            let mut stream = tokio_rustls::TlsAcceptor::from(config)
+            let mut stream = match tokio_rustls::TlsAcceptor::from(config)
                 .accept(carrier)
                 .await
-                .ok()?;
+            {
+                Ok(stream) => stream,
+                Err(error) => {
+                    if let Some(reason) = stream_refusal(&error) {
+                        shared.log_refusal(reason);
+                    }
+                    return None;
+                }
+            };
             let peer = stream.get_ref().1;
             if peer.alpn_protocol() != Some(tls::ALPN) {
+                shared.log_refusal("ALPN mismatch");
                 return None;
             }
             let leaf = peer.peer_certificates()?.first()?.as_ref();
-            let host = tls::leaf_host(leaf).filter(|host| (shared.admission)(*host))?;
+            let host = tls::leaf_host(leaf);
+            if host.is_none() {
+                shared.log_refusal("certificate rejected");
+            }
+            let host = host.filter(|host| (shared.admission)(*host))?;
             let expires = tls::leaf_not_after(leaf)?;
             let mut hello = [0; tls::HELLO.len()];
             stream.read_exact(&mut hello).await.ok()?;
+            if hello != tls::HELLO {
+                shared.log_refusal("malformed hello");
+            }
             (hello == tls::HELLO).then_some((stream, host, expires))
         };
         let Ok(Some((mut stream, host, expires))) =
