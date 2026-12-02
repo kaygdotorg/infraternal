@@ -1,7 +1,7 @@
 # The release bundle, built with the shipping scripts and their pinned toolchains.
 { lib, stdenv, rust-bin, rustPlatform, writeShellScriptBin, fetchurl, runCommand,
   bun, cacert, coreutils, curl, git, minisign, python3, perl, gnumake, xz, pkg-config, ripgrep,
-  util-linux, binutils, source, revision, epoch, releaseVersion ? null }:
+  util-linux, binutils, binaryen, wasm-bindgen-cli, source, revision, epoch, releaseVersion ? null }:
 let
   # The daemon does not inherit the client's nice level. Lower only this
   # builder, without raising a priority already reduced by the host policy.
@@ -148,6 +148,30 @@ let
     echo 'rustup: nix provides the pinned toolchain' >&2
     exit 1
   '';
+  # D425 search is deferred browser code and builds independently of the server.
+  searchWeb = stdenv.mkDerivation {
+    name = "infraternal-search-web";
+    src = source;
+    nativeBuildInputs = [
+      (rust.override { targets = [ "wasm32-unknown-unknown" ]; })
+      rustupShim wasm-bindgen-cli binaryen util-linux
+    ];
+    preUnpack = lowerBuildPriority;
+    dontConfigure = true;
+    dontFixup = true;
+    postPatch = "patchShebangs .cargo scripts";
+    buildPhase = ''
+      export CARGO_HOME="$TMPDIR/cargo" CARGO_TARGET_DIR="$TMPDIR/target"
+      export CARGO_BUILD_JOBS="$NIX_BUILD_CORES" CARGO_NET_OFFLINE=true
+      mkdir -p "$CARGO_HOME"
+      sed 's|directory = "cargo-vendor-dir"|directory = "${cargoDeps}"|' \
+        ${cargoDeps}/.cargo/config.toml > "$CARGO_HOME/config.toml"
+      scripts/build-search-wasm "$TMPDIR/search"
+    '';
+    installPhase = ''
+      cp -R "$TMPDIR/search" "$out"
+    '';
+  };
   # Commit identity and web stamping do not invalidate the expensive static build.
   binaries = stdenv.mkDerivation {
     pname = "infraternal-static";
@@ -222,7 +246,7 @@ in stdenv.mkDerivation {
     rm "$TMPDIR/bundle/SHA256SUMS"
     export INFRATERNAL_BUILD_COMMIT=${lib.escapeShellArg revision}
     export INFRATERNAL_BUILD_DATE="$(date -u -d @${toString epoch} +%Y-%m-%dT%H:%M:%S.000Z)"
-    export TRACER_DIST=dist
+    export TRACER_DIST=dist TRACER_SEARCH_ASSETS=${searchWeb}
     cp -R ${bunDeps}/node_modules apps/tracer/node_modules
     chmod -R u+w apps/tracer/node_modules
     (cd apps/tracer && bun run build)

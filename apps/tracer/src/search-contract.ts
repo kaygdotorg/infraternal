@@ -7,7 +7,7 @@ export interface SearchRow {
   readonly id: number;
   /** Text to match, including any aliases, group names or descriptions. */
   readonly text: string;
-  /** Title used for ranking. Rows without a title can still match by text. */
+  /** Title used for ranking and matching. Rows without a title can still match by text. */
   readonly title?: string;
   /** Rows sharing a group take the best rank of any matching title in that group. */
   readonly group?: string;

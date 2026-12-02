@@ -194,3 +194,10 @@ python3 -I fuzz/seed_csr.py
 CARGO_PROFILE_RELEASE_LTO=false cargo +nightly fuzz run remote_csr_decode \
   fuzz/corpus/remote_csr_decode -- -max_total_time=600 -max_len=4200
 ```
+
+`catalogue_search` compares the D425 indexed windows and count slices with a
+full scan. Its deterministic seeds also run in the search crate's stable tests.
+
+```sh
+cargo +nightly fuzz run catalogue_search
+```
