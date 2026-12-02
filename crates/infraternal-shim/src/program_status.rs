@@ -283,7 +283,11 @@ impl Records {
             Report::Query => (),
             Report::Clear(id) => self.retain(|r| !descendant(&r.id, &id)),
             Report::Replace(record) => {
-                self.retain(|r| r.id != record.id);
+                // Ids are unique, so one shift replaces the old record. A
+                // filtering pass would move every later record on its own.
+                if let Some(at) = self.records.iter().position(|r| r.id == record.id) {
+                    self.text_bytes -= self.records.remove(at).text_bytes();
+                }
                 let bytes = record.text_bytes();
                 // Charge all possible row slots even while the vector is small.
                 // This also leaves room for growth without a second eviction pass.

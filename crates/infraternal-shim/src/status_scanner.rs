@@ -42,11 +42,21 @@ impl StatusScanner {
     /// Scan one live chunk. Each complete query asks the caller to queue a fixed reply.
     pub(crate) fn process(&mut self, mut bytes: &[u8], mut query: impl FnMut()) {
         while !bytes.is_empty() {
-            if self.scan == Scan::Ground {
-                let Some(offset) = memchr::memchr(0x1b, bytes) else {
-                    return;
-                };
-                bytes = &bytes[offset..];
+            // Take the bytes that cannot change the state as one run. A flood
+            // of reports otherwise pays a state step for every payload byte.
+            let run = match self.scan {
+                Scan::Ground => memchr::memchr(0x1b, bytes),
+                Scan::Opaque => memchr::memchr3(0x18, 0x1a, 0x1b, bytes),
+                Scan::Osc => osc_end(bytes),
+                Scan::Escape | Scan::OscEscape => Some(0),
+            }
+            .unwrap_or(bytes.len());
+            if self.scan == Scan::Osc {
+                self.capture(&bytes[..run]);
+            }
+            bytes = &bytes[run..];
+            if bytes.is_empty() {
+                return;
             }
             if self.advance(bytes[0]) {
                 query();
@@ -72,7 +82,7 @@ impl StatusScanner {
             Scan::Osc => match byte {
                 7 => return self.complete(3),
                 0x1b => self.scan = Scan::OscEscape,
-                _ if !self.discarded => self.capture(byte),
+                // `process` captured every other byte as part of a run.
                 _ => {}
             },
             Scan::OscEscape if byte == b'\\' => return self.complete(4),
@@ -104,23 +114,34 @@ impl StatusScanner {
         }
     }
 
-    /// Cap storage before pushing, and skip bodies of unrelated OSC commands.
-    fn capture(&mut self, byte: u8) {
-        if self.bytes.len() >= MAX_SEQUENCE - 3 {
+    /// Append payload bytes. Cap storage before copying, and skip the bodies of
+    /// unrelated OSC commands before they cost an allocation.
+    fn capture(&mut self, run: &[u8]) {
+        if self.discarded || run.is_empty() {
+            return;
+        }
+        let held = self.bytes.len();
+        if held < 5 {
+            let mut prefix = [0; 5];
+            let take = run.len().min(5 - held);
+            prefix[..held].copy_from_slice(&self.bytes);
+            prefix[held..held + take].copy_from_slice(&run[..take]);
+            let prefix = &prefix[..held + take];
+            if !b"7501;".starts_with(prefix) && !b"133;A".starts_with(prefix) {
+                self.discarded = true;
+                return;
+            }
+        }
+        if run.len() > MAX_SEQUENCE - 3 - held {
             self.discarded = true;
             return;
         }
-        if self.bytes.len() == self.bytes.capacity() {
-            let capacity = (self.bytes.capacity() * 2).clamp(8, MAX_SEQUENCE);
-            self.bytes.reserve_exact(capacity - self.bytes.len());
+        let needed = held + run.len();
+        if needed > self.bytes.capacity() {
+            let capacity = needed.next_power_of_two().clamp(8, MAX_SEQUENCE);
+            self.bytes.reserve_exact(capacity - held);
         }
-        self.bytes.push(byte);
-        if self.bytes.len() <= 5
-            && !b"7501;".starts_with(&self.bytes)
-            && !b"133;A".starts_with(&self.bytes)
-        {
-            self.discarded = true;
-        }
+        self.bytes.extend_from_slice(run);
     }
 
     /// Dispatch a complete OSC. Framing size includes BEL or the two-byte ST.
@@ -155,6 +176,12 @@ impl StatusScanner {
     }
 }
 
+/// Offset of the first byte that can end or cancel an OSC: BEL, ESC, CAN or SUB.
+fn osc_end(bytes: &[u8]) -> Option<usize> {
+    let end = memchr::memchr2(7, 0x1b, bytes);
+    memchr::memchr2(0x18, 0x1a, &bytes[..end.unwrap_or(bytes.len())]).or(end)
+}
+
 #[cfg(test)]
 mod tests {
     //! Compare every fragmentation boundary and check opaque and bounded input.
@@ -172,6 +199,43 @@ mod tests {
             assert_eq!(replies, 1, "split {split}");
             assert_eq!(scanner.records.records().len(), 1);
             assert_eq!(scanner.records.records()[0].id, "a");
+        }
+    }
+
+    /// Runs and single bytes agree on cancellation, prefixes and the size limit.
+    #[test]
+    fn j1698_run_capture_matches_single_bytes() {
+        let fill = |extra: usize| {
+            let body = b"7501;state=done:extra=";
+            let mut report = b"\x1b]".to_vec();
+            report.extend_from_slice(body);
+            report.resize(2 + MAX_SEQUENCE - 3 + extra, b'x');
+            report.push(7);
+            report
+        };
+        let mut input = b"\x1b]7501;state=done:id=a\x18\x1b]7501;state=done:id=b\x1a".to_vec();
+        input.extend_from_slice(b"\x1b]75\x1b]7501;state=done:id=c\x07\x1b]7502;state=done\x07");
+        input.extend_from_slice(b"\x1bPq\x18\x1b]7501;state=done:id=d\x1b\\\x1bPq\x1a");
+        input.extend_from_slice(&fill(0));
+        input.extend_from_slice(&fill(1));
+        input.extend_from_slice(b"\x1b]7501;state=working:id=e\x07\x1b]133;A;x\x07\x1b]7501;?\x07");
+        let scan = |size: usize| {
+            let mut scanner = StatusScanner::default();
+            let mut replies = 0;
+            for chunk in input.chunks(size) {
+                scanner.process(chunk, || replies += 1);
+            }
+            let ids: Vec<_> = scanner
+                .records
+                .records()
+                .iter()
+                .map(|r| r.id.clone())
+                .collect();
+            (replies, ids, scanner.scan == Scan::Ground)
+        };
+        let expected = (1, vec!["c".into(), "d".into(), String::new()], true);
+        for size in [1, 2, 3, 5, 7, 64, 4093, 4096, input.len()] {
+            assert_eq!(scan(size), expected, "chunks of {size}");
         }
     }
 
