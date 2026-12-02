@@ -100,6 +100,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
@@ -783,6 +784,23 @@ def peer_view(node: object) -> dict[str, object]:
     return {"message": message, "rows": rows}
 
 
+def tcp_load_with_paths(
+    sender: str, receiver: str, address: str, seconds: float, nodes: list[object],
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Sample both live path selections during the DPI transfer using the same clock as ping."""
+    samples = []
+    start = time.monotonic()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        transfer = executor.submit(tcp_load, sender, receiver, address, seconds)
+        while not transfer.done():
+            elapsed_ms = round((time.monotonic() - start) * 1000, 3)
+            a, b = (peer_view(node) for node in nodes)
+            samples.append({"elapsed_ms": elapsed_ms, "a": a, "b": b})
+            # Only the benchmark asks for these snapshots. The mesh has no sampling timer.
+            time.sleep(0.2)
+        return transfer.result(), samples
+
+
 # ---------------------------------------------------------------------------
 # One profile
 # ---------------------------------------------------------------------------
@@ -1217,7 +1235,12 @@ def run_relay_profile(
         loaded = Pinger(topology.nodes["A"], target, interval=0.02)
         pingers.append(loaded)
         duration = DPI_LOAD_SECONDS if scenario.dpi_handshakes else LOAD_SECONDS
-        load = tcp_load(topology.nodes["A"], topology.nodes["B"], target, duration)
+        if scenario.dpi_handshakes:
+            load, row["paths_during_load"] = tcp_load_with_paths(
+                topology.nodes["A"], topology.nodes["B"], target, duration, members,
+            )
+        else:
+            load = tcp_load(topology.nodes["A"], topology.nodes["B"], target, duration)
         loaded.stop()
         delivery_end = time.monotonic()
         replies = loaded.samples()
