@@ -20,7 +20,7 @@ const SIZES = [
   ["phone", { width: 393, height: 852 }, 3],
 ] as const;
 /** The states the capture visits, in the order of the palette rows. */
-const STATES = ["current", "checking", "downloading", "ready", "switching", "trial", "undone-health", "undone-owner", "failed", "offline", "no-release", "never", "edge", "aged", "off", "long"] as const;
+const STATES = ["current", "checking", "downloading", "ready", "switching", "trial", "undone-health", "undone-owner", "failed", "offline", "no-release", "never", "edge", "aged", "off", "long", "manual"] as const;
 /** The Updates window's selector. */
 const WINDOW = '[data-window-id="s-machines-updates"]';
 
@@ -108,6 +108,25 @@ test.describe("behaviour", () => {
     await expect(ask).toContainText("is lost");
     await ask.getByRole("button", { name: "Keep this version" }).click();
     await expect(win.locator(".ui-kv-value", { hasText: "0.5.0 · stable" })).toBeVisible();
+    await context.close();
+  });
+
+  test("Automatic updates is one switch in the shared rows; off, a staged version waits for Update now", async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await open(context, "ink", false);
+    await scenario(page, "ready");
+    const win = page.locator(WINDOW);
+    const row = win.locator("[data-setting=update-automatic]");
+    // A switch shows no "Default" line (owner, #598), and its title shares the other rows' left edge.
+    await expect(row.locator(".ui-setting-caption")).toHaveCount(0);
+    const edges = await Promise.all(["update-channel", "update-automatic", "update-quiet"].map((id) => left(win.locator(`[data-setting=${id}] .ui-setting-title`))));
+    for (const e of edges) expect(Math.abs(e - edges[0]!)).toBeLessThanOrEqual(0.5);
+    const box = row.getByRole("checkbox", { name: "Automatic updates" }).or(row.getByRole("switch", { name: "Automatic updates" }));
+    await expect(box).toBeChecked();
+    await row.locator(".ui-setting-switch").click();
+    await expect.poll(() => page.evaluate(() => (window as unknown as { __updatesDouble: { facts(): { automatic: boolean } } }).__updatesDouble.facts().automatic)).toBe(false);
+    await expect(box).not.toBeChecked();
+    await expect(win.locator(".cl-up-detail")).toHaveText("It installs when you choose Update now.");
     await context.close();
   });
 

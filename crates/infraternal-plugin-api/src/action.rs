@@ -415,6 +415,8 @@ pub enum CliHandler {
     ServerMeshRoutes,
     /// List and change publish node assignments through the running server's private control socket.
     PublishNode,
+    /// Serve the registry's actions to an AI tool over the Model Context Protocol (D318).
+    Mcp,
     /// Remove a host using fresh administrator proof.
     RemoveHost,
     /// Answer a private SSH authentication prompt.

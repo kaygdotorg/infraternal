@@ -4009,6 +4009,31 @@ impl SocketHost for PluginHost {
     fn live(&self) -> Operation<'_, bool> {
         Box::pin(session_is_live(&self.state, &self.user, &self.token))
     }
+    fn admit<'a>(
+        &'a self,
+        call: &'a infraternal_plugin_api::authority::ActionCall<'_>,
+    ) -> Operation<
+        'a,
+        Result<
+            Arc<dyn infraternal_plugin_api::authority::Admission>,
+            infraternal_plugin_api::authority::Refusal,
+        >,
+    > {
+        Box::pin(async move {
+            // The check reads this socket's own session again, never the person's other logins.
+            crate::action_authority::Gate {
+                pool: self.state.pool.clone(),
+                surface: infraternal_plugin_api::authority::Surface::Web,
+                caller: crate::action_authority::Caller::Session {
+                    person: self.user.clone(),
+                    token_hash: self.hash.clone(),
+                },
+                refusal: Arc::default(),
+            }
+            .admit(call)
+            .await
+        })
+    }
     fn may_configure(&self) -> Operation<'_, bool> {
         Box::pin(async move {
             let Ok(mut tx) = self.state.pool.begin().await else {
