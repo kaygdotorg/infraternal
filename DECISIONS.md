@@ -5869,3 +5869,37 @@ access (#341 B19).
        the server runs on, otherwise `.internal` (owner: "how many times will
        we decide that this should be the domain the server is on? others
        .internal").
+
+421. **Answers on relays, access rules, the app shell and sqlx (owner,
+     2026-12-02, #676, #580, #691, #473):** the owner chose the recommended
+     option unless a quote says otherwise.
+     - **Full packets on a narrow relay leg.** A packet that does not fit in
+       one QUIC datagram is sent as two unreliable datagrams and joined again
+       at the receiving node. Wide legs keep whole datagrams and the WebSocket
+       path stays. Measured at 80 ms and 3% loss: 9.85 Mbit/s and 160 ms p99,
+       against 4.28 Mbit/s and 1,022 ms (repaired stream) and 8.79 Mbit/s and
+       1,237 ms (WebSocket).
+     - **New hosts with an old OpenSSH.** A host whose `ssh-keygen` cannot
+       verify signatures (older than 8.1) is refused with a clear message.
+     - **Rules decide who opens a machine** in the app and in SSH; who added
+       it gives no private access by itself. A visible starter rule gives each
+       person their own machines. This is D237's "ownership is a label".
+     - **"Asks first" or "unattended" is on each rule.** The global approval
+       setting of D297 goes; the switch on each machine stays. Who answers
+       does not change (D297, D302).
+     - **A Mac's screen.** Adding a Mac asks once "Control it when nobody is
+       there?" and writes one visible rule. No rule means no screen access.
+       The machine's Screen sharing switch starts on; off stops everything.
+     - **A clicked item that is not on screen** opens in the focused window.
+       How a click opens a new window on the web is still open.
+     - **Replacing a window's content is not closing it (amends D218):** only
+       an explicit Close ends an idle shell.
+     - **Settings on the Mac** are all in the main window.
+     - **iPad** is designed by available width and ships after Mac and iPhone.
+     - **Splits use a spring resize everywhere; the water droplet goes
+       (supersedes D190):** "water droplet split style is very hard to get
+       right and we never got it right. unless you can get it right on one
+       try without blocking other work, it's not worth goign there again."
+     - **sqlx goes, and the D379 check may use production's data:** "get rid
+       of the sqlx? it's just my own data so production wuld really be a
+       hosted cloud. you're free to copy it to test."
