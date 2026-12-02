@@ -361,6 +361,15 @@ async fn a_saved_pair_returns_to_direct_through_a_candidate() {
             "to the candidate"
         );
     }
+    // M3: a no-proof data plane marks the move proven at once, so a wake keeps it on direct.
+    for end in &pair.ends {
+        end.paths.network_changed(true);
+    }
+    pair.idle_until(Duration::from_millis(500), |_| false).await;
+    assert!(
+        both(&pair.ends),
+        "a no-proof direct move must stay proven across a network change"
+    );
     pair.close().await;
 }
 
@@ -834,6 +843,46 @@ async fn direct_move_error_leaves_direct_and_settles_back_to_relay() {
     assert!(
         settled(&pair.ends),
         "each end must leave direct, enter back-off, and settle back onto relay after use_direct() Err"
+    );
+    pair.close().await;
+}
+
+/// Leaving direct when no relay link is up must still abort the running proof task so the
+/// engine stops handshaking the abandoned address at once (#580, J1707 P2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_direct_without_a_relay_link_ends_the_running_proof() {
+    let gate = Arc::new((Mutex::new(None), Condvar::new()));
+    let _opener = OpenOnDrop(gate.clone());
+    let mut pair = Restarted::start(ProofMode::Gated(gate), Listed::Other).await;
+    let both = |ends: &[Running]| ends.iter().all(|end| end.direct);
+    pair.stream(Duration::from_secs(40), both).await;
+    assert!(both(&pair.ends), "both ends moved to direct");
+
+    let peer0 = pair.pair(0);
+    let peer1 = pair.pair(1);
+    let host0 = HostId([2; 16]);
+    // Clear all relay links on both ends so `settle` sees `changed == false`.
+    for peer in [&peer0, &peer1] {
+        let mut state = lock(&peer.state);
+        for slot in &mut state.links {
+            *slot = None;
+        }
+        state.active = None;
+        assert!(lock(&peer.proof).is_some(), "proof task must be running");
+    }
+
+    // Case 1: `leave_direct` with no relay link up ends the proof.
+    pair.ends[0].paths.leave_direct(host0).await;
+    assert!(
+        lock(&peer0.proof).is_none(),
+        "leave_direct without a relay link left the proof running"
+    );
+
+    // Case 2: `network_changed` ending a provisional move with no relay link up ends the proof.
+    pair.ends[1].paths.network_changed(true);
+    assert!(
+        lock(&peer1.proof).is_none(),
+        "network_changed without a relay link left the proof running"
     );
     pair.close().await;
 }

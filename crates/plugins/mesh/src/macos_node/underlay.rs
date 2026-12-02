@@ -523,8 +523,9 @@ pub struct UnderlayAnnouncer {
     waiter: AnnouncementWaiter,
     /// Optional per-instance bus for tests; `None` publishes to [`NETWORK_CHANGES`].
     network_changes: Option<NetworkChanges>,
-    /// Avoid publishing a second `NetworkChange` 25 ms after a `Wake` already published.
-    suppress_next_network_change: bool,
+    /// Publish `NetworkChange` on the next coalesced wake only for power `Path` notices;
+    /// `PF_ROUTE` changes are already published by `infraternal_agent::network_watch` (#580).
+    publish_next_network_change: bool,
 }
 
 impl UnderlayAnnouncer {
@@ -545,7 +546,7 @@ impl UnderlayAnnouncer {
             waiter: AnnouncementWaiter::new(Arc::clone(&announce)),
             announce,
             network_changes: None,
-            suppress_next_network_change: false,
+            publish_next_network_change: false,
         }
     }
 
@@ -570,9 +571,7 @@ impl UnderlayAnnouncer {
         loop {
             tokio::select! {
                 () = self.waiter.next() => {
-                    if self.suppress_next_network_change {
-                        self.suppress_next_network_change = false;
-                    } else {
+                    if std::mem::take(&mut self.publish_next_network_change) {
                         self.publish_network_change(NetworkChangeKind::NetworkChange {
                             source_changed: true,
                         });
@@ -589,24 +588,19 @@ impl UnderlayAnnouncer {
                         }
                         power::PowerEvent::Wake => {
                             self.publish_network_change(NetworkChangeKind::Wake);
-                            self.suppress_next_network_change = true;
+                            self.publish_next_network_change = false;
                             self.announce.changed();
                         }
                         power::PowerEvent::Path => {
-                            self.suppress_next_network_change = false;
+                            self.publish_next_network_change = true;
                             self.announce.changed();
                         }
                     }
                 }
                 result = next_batch(self.monitor.as_mut()) => {
-                    match result {
-                        Ok(()) => {
-                            self.suppress_next_network_change = false;
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "mesh underlay listener stopped; peers follow an address change only on the next keepalive");
-                            self.monitor = None;
-                        }
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "mesh underlay listener stopped; peers follow an address change only on the next keepalive");
+                        self.monitor = None;
                     }
                 }
             }

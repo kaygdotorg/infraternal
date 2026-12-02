@@ -471,7 +471,8 @@ async fn a_node_without_a_listener_never_announces() {
     assert!(quiet.is_err(), "nothing changed, so nothing is announced");
 }
 
-/// Underlay announcements publish `NetworkChange` onto the shared `NetworkChanges` bus (#580).
+/// Power `Path` announcements publish `NetworkChange` onto the shared `NetworkChanges` bus,
+/// while `PF_ROUTE`-only wakes do not duplicate `infraternal_agent::network_watch` (#580).
 #[tokio::test(start_paused = true)]
 async fn underlay_announcer_publishes_network_change() {
     use infraternal_plugin_api::network_change::{NetworkChangeKind, NetworkChanges};
@@ -480,10 +481,25 @@ async fn underlay_announcer_publishes_network_change() {
     let mut subscriber = bus.subscribe();
     let mut announcer = UnderlayAnnouncer::start("utun-no-such-interface");
     announcer.network_changes = Some(bus);
+
+    // A PF_ROUTE-only wake signals the mesh worker without publishing a duplicate bus event.
     announcer.announce.changed();
     tokio::time::timeout(Duration::from_secs(5), announcer.due())
         .await
-        .expect("coalesced announcement arrives");
+        .expect("coalesced PF_ROUTE announcement arrives");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), subscriber.recv())
+            .await
+            .is_err(),
+        "PF_ROUTE-only wake must not publish a duplicate NetworkChange"
+    );
+
+    // A power Path notice publishes one NetworkChange onto the bus.
+    announcer.publish_next_network_change = true;
+    announcer.announce.changed();
+    tokio::time::timeout(Duration::from_secs(5), announcer.due())
+        .await
+        .expect("coalesced Path announcement arrives");
     let event = subscriber.recv().await.expect("network change published");
     assert_eq!(
         event.kind,

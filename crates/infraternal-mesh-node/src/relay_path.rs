@@ -1959,6 +1959,7 @@ impl RelayPaths {
             probes.want_round_in(Duration::ZERO);
         }
         if left_direct {
+            shim.end_proof();
             settle(&self.shared, &shim).await;
         }
         Ok(())
@@ -1972,6 +1973,7 @@ impl RelayPaths {
         };
         let left = lock(&shim.state).leave_direct();
         if left {
+            shim.end_proof();
             settle(&self.shared, &shim).await;
         }
     }
@@ -3137,6 +3139,7 @@ fn apply_network_change(shared: &Arc<Shared>, woke: bool) {
     let mut unproven = Vec::new();
     for peer in &peers {
         if lock(&peer.state).network_changed() {
+            peer.end_proof();
             unproven.push(peer.clone());
         }
         peer.next_round_ms.store(0, Ordering::Relaxed);

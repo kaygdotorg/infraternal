@@ -348,7 +348,14 @@ impl PairDirectState {
     pub fn network_changed(&mut self) -> bool {
         self.epoch = self.epoch.wrapping_add(1);
         self.backoff.clear();
-        self.provisional && self.leave_direct()
+        if self.provisional && self.leave_direct() {
+            // Clear stale probe state from the old network so a candidate answering on the
+            // new network is adopted at once without waiting `DIRECT_SILENT` (#580, J1707 P2).
+            self.answered = false;
+            self.heard = None;
+            return true;
+        }
+        false
     }
 
     /// Replace the peer's direct addresses with `addresses` (configured endpoint first).
@@ -558,5 +565,30 @@ mod tests {
             state.finish_proof(token, false, Duration::from_secs(10)),
             ProofOutcome::Stale
         );
+    }
+
+    /// Ending a provisional direct move on `network_changed` clears stale `heard` and
+    /// `answered` state so a candidate answering on the new network is adopted at once
+    /// without waiting `DIRECT_SILENT` (#580, J1707 P2).
+    #[test]
+    fn network_change_ending_provisional_move_clears_heard_and_answered() {
+        let primary = addr(5020);
+        let candidate = addr(5021);
+        let mut state = PairDirectState::new(primary, false);
+        state.set_candidates(vec![candidate]);
+        let t0 = Duration::from_secs(5);
+        assert!(state.heard_from(t0, direct_probe::canonical(primary), false));
+        state.record_sample(t0, Duration::from_millis(10), false);
+        let _token = state.enter_direct();
+
+        assert!(state.network_changed());
+        assert!(!state.on_direct());
+        // Within DIRECT_SILENT of t0, an answering candidate must be adopted immediately.
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(
+            state.heard_from(t1, direct_probe::canonical(candidate), false),
+            "stale heard timestamp delayed candidate adoption on the new network"
+        );
+        assert_eq!(state.endpoint(), candidate);
     }
 }
