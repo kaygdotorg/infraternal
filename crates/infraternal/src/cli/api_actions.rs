@@ -766,6 +766,7 @@ fn host_setup_failure(event: Value) -> ActionFailure {
     ActionFailure::new(exit, "Host setup failed.").with_details(details, event)
 }
 
+/// Present the bootstrap route’s refusal without choosing the required proof.
 fn bootstrap_event_failure(event: Value) -> ActionFailure {
     let (exit, message) = match event["error"].as_str().unwrap_or_default() {
         "rate_limited" => (
