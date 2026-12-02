@@ -68,6 +68,17 @@ pub const PENDING_PER_SOURCE: usize = 8;
 pub const PENDING_TOTAL: usize = 64;
 /// The most a peer may send before it is admitted.
 pub const ADMISSION_BYTES: usize = 16 * 1024;
+/// The room the admission leaves for the client's request after the largest
+/// valid permission and proof, in bytes.
+pub const REQUEST_ROOM: usize = 2048;
+/// What the first frame needs besides the hex of the permission, the proof and
+/// the request: the frame header, the field names and punctuation, and a
+/// service frame sent in the same flight.
+const ENVELOPE_ROOM: usize = 512;
+// The largest valid permission (hex, so twice its bytes), its 64-byte proof (hex)
+// and the request room must all fit before the peer is admitted.
+const _: () =
+    assert!(2 * MAX_PERMISSION + 2 * 64 + REQUEST_ROOM + ENVELOPE_ROOM <= ADMISSION_BYTES);
 /// Admitted connections of one subject, which bounds handler memory (D214).
 pub const SUBJECT_CONNECTIONS: usize = infraternal_plugin_api::channel::MAX_TERMINAL_STREAMS;
 /// The longest wait between attempts to bind an address that refused.

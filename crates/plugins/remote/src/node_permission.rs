@@ -46,8 +46,11 @@ pub const CLOCK_SKEW: u64 = 60;
 const VERSION: u8 = 1;
 /// The largest grant key certificate, DER bytes.
 const MAX_CERTIFICATE: usize = 2048;
-/// The largest payload, bytes.
-const MAX_PAYLOAD: usize = 8192;
+/// The largest payload, bytes. A real one is a few hundred bytes plus the
+/// account names of a login grant; 4 KiB leaves room for several dozen names
+/// and keeps the whole encoded permission at [`MAX_PERMISSION`], which its hex
+/// form in the first frame must fit in the node's unauthenticated byte bound.
+pub const MAX_PAYLOAD: usize = 4096;
 /// The largest encoded permission, bytes.
 pub const MAX_PERMISSION: usize = 2 + MAX_CERTIFICATE + SIGNATURE + MAX_PAYLOAD;
 /// An Ed25519 signature.

@@ -273,6 +273,44 @@ fn changed_bytes_are_refused_before_they_are_read() {
     );
 }
 
+/// A payload of exactly the largest size signs and verifies; one byte more is
+/// refused by the signer and by the node, so the encoded permission never
+/// passes [`MAX_PERMISSION`], the bound the node's first frame is sized for.
+#[test]
+fn the_largest_payload_is_admitted_and_one_byte_more_is_not() {
+    let fixture = Fixture::new();
+    let host = Uuid::new_v4();
+    let mut permission = fixture.permission(host);
+    let with_account = |permission: &mut Permission, length: usize| {
+        permission.grant = Grant::TerminalOpen {
+            session: Uuid::new_v4(),
+            account: Some("a".repeat(length)),
+            login: LoginGrant::default(),
+        };
+        serde_json::to_vec(&*permission).unwrap().len()
+    };
+    let base = with_account(&mut permission, 0);
+    assert_eq!(
+        with_account(&mut permission, MAX_PAYLOAD - base),
+        MAX_PAYLOAD
+    );
+    let bytes = signed_by(&permission, &fixture.grant);
+    assert!(bytes.len() <= MAX_PERMISSION);
+    assert_eq!(fixture.verify(&bytes, host, now()).unwrap(), permission);
+    with_account(&mut permission, MAX_PAYLOAD - base + 1);
+    assert_eq!(
+        sign(&permission, &fixture.grant.certificate, &fixture.grant.key),
+        Err(Refused::Malformed)
+    );
+    // A node refuses the same payload a careless signer put together.
+    let mut forged = bytes.clone();
+    forged.push(b' ');
+    assert_eq!(
+        fixture.verify(&forged, host, now()),
+        Err(Refused::Malformed)
+    );
+}
+
 /// A signed payload with unknown content, or without a scope, is refused.
 #[test]
 fn a_signed_payload_with_unknown_content_or_without_a_scope_is_refused() {

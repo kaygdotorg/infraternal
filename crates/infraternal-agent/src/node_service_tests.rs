@@ -607,3 +607,37 @@ async fn an_unadmitted_peer_is_bounded_in_bytes() {
         .expect("the node kept reading past the bound");
     assert!(matches!(read, Ok(0) | Err(_)));
 }
+
+/// The first frame of the largest valid admission, with the request room the
+/// service promises, is inside the bytes a peer may send before it is admitted,
+/// and the hex bound of the permission is exact.
+#[test]
+fn the_largest_valid_admission_fits_before_the_peer_is_admitted() {
+    let permission = "ff".repeat(MAX_PERMISSION);
+    let input = serde_json::to_vec(&serde_json::json!({
+        "permission": permission,
+        "proof": "ff".repeat(64),
+        "request": "r".repeat(REQUEST_ROOM),
+    }))
+    .unwrap();
+    let mut frame = Vec::new();
+    infraternal_protocol::encode_frame_into(
+        &Frame::Call {
+            call_id: ADMIT_CALL,
+            action_id: ADMIT_ACTION,
+            input_json: &input,
+        },
+        &mut frame,
+    )
+    .unwrap();
+    assert!(
+        frame.len() + ENVELOPE_ROOM / 2 <= ADMISSION_BYTES,
+        "{} bytes",
+        frame.len()
+    );
+    assert_eq!(
+        unhex(&permission, MAX_PERMISSION).unwrap().len(),
+        MAX_PERMISSION
+    );
+    assert!(unhex(&format!("{permission}ff"), MAX_PERMISSION).is_none());
+}

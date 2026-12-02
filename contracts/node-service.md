@@ -48,7 +48,7 @@ Binary, carried as hexadecimal text in JSON:
 u16 LE  certificate length (1..2048)
 bytes   grant key certificate, DER
 64      Ed25519 signature over "infraternal.node-permission.v1\0" ‖ payload
-bytes   payload: JSON, at most 8192 bytes
+bytes   payload: JSON, at most 4096 bytes
 ```
 
 The signature covers the payload bytes as sent. A node verifies the signature
@@ -124,7 +124,10 @@ node → client  Result call_id 1, ok, {…service reply…}
 Each one protects a resource (D214).
 
 - Before admission: 64 connections in total, 8 from one source address; 5
-  seconds for TLS and the first frame; 16 KiB read.
+  seconds for TLS and the first frame; 16 KiB read. The largest valid
+  permission is 6210 bytes (2 length, 2048 certificate, 64 signature, 4096
+  payload), 12420 characters in hex. With its proof and the framing, the first
+  frame leaves 2 KiB for the client's request inside the 16 KiB.
 - Admitted: 128 connections for one subject on one node (handler memory).
 
 ## 4. The terminal service
