@@ -10,6 +10,7 @@
 //! `presence::publish_reflexive`), so the proof relays bytes and the product decides.
 
 use infraternal_plugin_mesh::api as mesh_approval_fixture_api;
+/// Shared proof for exact removal in this fixture.
 #[path = "../fixtures/member_approval.rs"]
 mod member_approval;
 

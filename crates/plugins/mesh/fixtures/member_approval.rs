@@ -10,10 +10,12 @@ use sqlx::{Sqlite, Transaction};
 struct FixtureMemberApproval<'a>(&'a str, MeshDeletionTarget);
 
 impl MeshDeletionApproval for FixtureMemberApproval<'_> {
+    /// Return the actor and target from the fixture review.
     fn target(&self) -> (&str, &MeshDeletionTarget) {
         (self.0, &self.1)
     }
 
+    /// This fixture starts at the already approved writer boundary.
     fn authorize<'a>(
         &'a self,
         _tx: &'a mut Transaction<'static, Sqlite>,

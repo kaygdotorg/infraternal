@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use infraternal_plugin_mesh::api as mesh_approval_fixture_api;
+/// Shared proof for exact removal in this fixture.
 #[path = "../fixtures/member_approval.rs"]
 mod member_approval;
 
@@ -14,6 +15,7 @@ use sqlx::sqlite::SqlitePoolOptions;
 
 const HOST: &str = "00000000-0000-4000-8000-000000000001";
 
+/// Verify that a live test node accepts the new identity after an approved removal.
 async fn reenroll(fallback: bool) {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)

@@ -893,10 +893,12 @@ async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
 /// Coordinator-side node worker checks against an in-memory node channel.
 #[cfg(test)]
 use crate::api as mesh_approval_fixture_api;
+/// Shared proof for the downstream removal tests.
 #[cfg(test)]
 #[path = "../fixtures/member_approval.rs"]
 mod member_approval;
 
+/// Exercises the coordinator against the production schema and a fixture channel.
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -2186,6 +2188,7 @@ mod tests {
             .unwrap()
             .unwrap();
     }
+    /// A removed binding only receives a new configuration after the owner enrolls it again.
     #[tokio::test]
     async fn removed_binding_can_attach_only_after_authorized_reenrollment() {
         let service = service().await;

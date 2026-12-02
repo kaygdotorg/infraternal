@@ -2,6 +2,7 @@
 #![cfg(feature = "server")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use infraternal_plugin_mesh::api as mesh_approval_fixture_api;
+/// Shared proof for exact removal in this fixture.
 #[path = "../fixtures/member_approval.rs"]
 mod member_approval;
 
@@ -240,6 +241,7 @@ async fn a_fallback_named_node_is_not_published_in_mesh_dns_until_it_has_a_real_
     );
 }
 
+/// The removed host keeps its tombstone until the owner enrolls it again.
 #[tokio::test]
 async fn removed_host_cannot_restore_membership_without_authorized_enrollment() {
     let pool = pool().await;
@@ -335,6 +337,7 @@ async fn scale_preview_pages_do_not_allocate_the_pair_matrix() {
     );
 }
 
+/// The exact review and writer keep the required server member available.
 #[tokio::test]
 async fn required_server_membership_cannot_be_deleted() {
     let pool = pool().await;
