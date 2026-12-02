@@ -376,7 +376,8 @@ async fn low_disk_space_prunes_older_releases_before_failing() {
     )
     .with_limits(u64::MAX, MAX_IMAGE);
 
-    let err = checker.ensure_free_space().await.unwrap_err();
+    let lock = Arc::new(Locked::open(&updates).unwrap());
+    let err = checker.ensure_free_space(&lock, None).await.unwrap_err();
     assert_eq!(
         err,
         Stop::Fault("there is not enough free disk space to stage the update")
