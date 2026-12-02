@@ -13,7 +13,7 @@ use infraternal_plugin_secrets::workspace::{
 };
 use infraternal_protocol::{Frame, decode_muxed_frame, encode_muxed_frame_into};
 use serde::Deserialize;
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 use tokio::sync::mpsc;
 
 /// Workspace edits require the current signed-in session and its expected head.
@@ -77,7 +77,8 @@ impl WorkspacePlugin {
 #[serde(deny_unknown_fields)]
 struct Filter<'a> {
     /// The single workspace topic.
-    topic: &'a str,
+    #[serde(borrow)]
+    topic: Cow<'a, str>,
 }
 
 /// A socket-local subscription and the last head it was sent.
@@ -86,8 +87,19 @@ struct Subscription {
     id: u32,
     /// Server's stamp preventing reuse of an old subscription ID.
     generation: u32,
-    /// Outer absence marks a subscription that has not received its first event.
-    sent: Option<Option<Checkpoint>>,
+    /// Last delivery state, including a delivered empty workspace.
+    sent: Delivered,
+}
+
+/// Distinguish the initial event from later changes to an account's head.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivered {
+    /// The socket has not read a head yet.
+    Unsent,
+    /// The socket observed an account with no saved workspace.
+    Empty,
+    /// The socket observed this exact head.
+    Head(Checkpoint),
 }
 
 impl Subscription {
@@ -137,7 +149,7 @@ impl Plugin for WorkspacePlugin {
                                 } else {
                                     // Register before the first durable read so an intervening write is never lost.
                                     changes.get_or_insert_with(|| store.changes.subscribe(host.user_id()));
-                                    subscriptions.push(Subscription {id: sub_id, generation, sent: None});
+                                    subscriptions.push(Subscription {id: sub_id, generation, sent: Delivered::Unsent});
                                     host.authorized(Box::pin(publish(&store, host.as_ref(), &replies, &registry, &mut subscriptions))).await
                                 }
                             }
@@ -259,25 +271,26 @@ async fn publish(
         }
         return Ok(());
     };
-    let mut json: Option<Vec<u8>> = None;
-    for sub in subscriptions
+    let delivery = head.map_or(Delivered::Empty, Delivered::Head);
+    let mut recipients = subscriptions
         .iter_mut()
-        .filter(|sub| sub.sent != Some(head) && sub.current(registry))
-    {
-        let bytes = match &json {
-            Some(bytes) => bytes,
-            None => json.insert(serde_json::to_vec(&event).map_err(|_| ())?),
-        };
+        .filter(|sub| sub.sent != delivery && sub.current(registry))
+        .peekable();
+    if recipients.peek().is_none() {
+        return Ok(());
+    }
+    let json = serde_json::to_vec(&event).map_err(|_| ())?;
+    for sub in recipients {
         send(
             replies,
             sub.generation << 1,
             Frame::Event {
                 sub_id: sub.id,
-                event_json: bytes,
+                event_json: &json,
             },
         )
         .await?;
-        sub.sent = Some(head);
+        sub.sent = delivery;
     }
     Ok(())
 }
