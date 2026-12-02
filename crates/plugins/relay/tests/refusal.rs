@@ -92,12 +92,18 @@ async fn refused(relay: &Relay, config: rustls::ClientConfig, quic: bool, malfor
             });
             let attempt = tokio_rustls::TlsConnector::from(Arc::new(config))
                 .connect(rustls::pki_types::ServerName::try_from(NAME).unwrap(), near);
-            if let Ok(mut stream) = attempt.await
-                && malformed
-            {
+            // A TLS 1.3 client can finish first. Keep the pipe open until the
+            // relay has flushed its handshake and processed the refusal.
+            let mut stream = attempt.await.ok();
+            if malformed {
+                let stream = stream
+                    .as_mut()
+                    .expect("the malformed hello fixture completed TLS");
                 stream.write_all(b"oops").await.unwrap();
+                stream.flush().await.unwrap();
             }
             server.await.unwrap();
+            drop(stream);
         }
         // Quinn can deliver the peer's close before the accept task has logged it.
         tokio::task::yield_now().await;
@@ -142,7 +148,10 @@ async fn refusal_log_identifies_reason_and_shares_rate_limit() {
                 .filter(|line| line.contains("relay connection refused"))
                 .collect();
             assert_eq!(entries.len(), 1, "QUIC={quic}, {reason}. Log: {log}");
-            assert!(entries[0].contains(reason), "Log: {log}");
+            assert!(
+                entries[0].contains(reason),
+                "QUIC={quic}, {reason}. Log: {log}"
+            );
         }
     }
 }
