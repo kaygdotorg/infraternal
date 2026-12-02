@@ -44,6 +44,7 @@ export interface TerminalMount {
   readonly sessionId?: string;
   setTitle(name: string, host: string): void;
   setStatus?(status: WindowStatus): void;
+  setupPending?(): boolean;
   adopt?(sessionId: string): void;
   openSessions(): void;
   close(): void;
@@ -122,8 +123,8 @@ export function mountTerminal(services: TerminalServices, view: TerminalMount): 
     },
     connectionChanged() { if (binding.connected) message(undefined); else paintStatus(); },
     exited(status) {
-      if (shouldCloseWindowAfterExit(status, false)) view.close();
-      else message("This session stopped unexpectedly.");
+      if (shouldCloseWindowAfterExit(status, view.setupPending?.() ?? false)) view.close();
+      else if (status < 0) message("This session stopped unexpectedly.");
     },
     refused(text, action) { message(text, action); return true; },
     unreachable(text) { message(text, text ? "retry" : undefined); },

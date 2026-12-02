@@ -8,17 +8,21 @@ import type { AuthorityControl } from "../../canvas/addhost/authority-unlock";
 import type { AppWindowsAdapter } from "../../canvas/appwin/adapter";
 import { hostNote } from "../../canvas/host-note";
 import { ICON, lineIcon, SESSION_ICON } from "../../canvas/views/icons";
+import type { SetupPill } from "../../canvas/addhost/setup-pill.on-demand";
+import { onDemand } from "../../on-demand";
 import type { NavigationTarget } from "../index";
 import type { MountedView, ViewContext, WindowRegistry } from "../registry";
 import { suffixRoute } from "../route";
 import { consoleTarget, isConsoleHostId, newTerminalTarget, terminalIdentity, terminalRoute, terminalTarget } from "./console-targets";
 import { consoleHosts, mountTerminal, type TerminalServices } from "./console-terminal";
 import { registerDesktopWindows } from "./desktop-windows";
+import type { HostSetupHandoffs } from "./add-host";
 
 /** Signed-in services shared with the existing product, scoped to the account. */
 export interface ConsoleServices extends TerminalServices {
   readonly authority?: AuthorityControl;
   readonly appWindows?: AppWindowsAdapter;
+  readonly setupHandoffs?: HostSetupHandoffs;
 }
 
 /** Registers the inventory, existing sessions, and the pending window used while a host opens a new shell. */
@@ -128,7 +132,7 @@ function mountInventory(context: ViewContext, { sessions, inventory, authority }
 }
 
 /** Mounts a saved session or adopts the session UUID returned for a new shell. */
-function mountTerminalWindow(context: ViewContext, services: TerminalServices): MountedView {
+function mountTerminalWindow(context: ViewContext, services: ConsoleServices): MountedView {
   const pending = context.target.kind === "new-terminal";
   const target = pending ? undefined : terminalIdentity(context.target.ref);
   const hostId = pending ? context.target.ref : target?.hostId;
@@ -139,6 +143,7 @@ function mountTerminalWindow(context: ViewContext, services: TerminalServices): 
   let active = false;
   let visible = true;
   let attachment: ReturnType<typeof mountTerminal>;
+  const setup = mountSetupStatus(context, services.setupHandoffs);
   /** A direct link may arrive before the live host list. Mount when its host becomes known. */
   const connect = (): void => {
     if (context.signal.aborted || attachment) return;
@@ -155,6 +160,7 @@ function mountTerminalWindow(context: ViewContext, services: TerminalServices): 
       ...(target ? { sessionId: target.sessionId } : {}),
       setTitle: (name, host) => context.setTitle(name, host),
       setStatus: (status) => context.setStatus(status),
+      setupPending: setup.pending,
       adopt: (sessionId) => context.replaceTarget(terminalTarget(hostId, sessionId)),
       openSessions: () => context.open(consoleTarget),
       close: () => context.close(),
@@ -176,6 +182,28 @@ function mountTerminalWindow(context: ViewContext, services: TerminalServices): 
     },
     setVisible(on) { visible = on; attachment?.binding.setVisible(on); },
     setCapture(on) { if (on) attachment?.binding.focus(); },
-    dispose() { off(); attachment?.dispose(); },
+    dispose() { off(); setup.dispose(); attachment?.dispose(); },
   };
+}
+
+/** Retains install progress in the resulting terminal's existing setup pill. */
+function mountSetupStatus(context: ViewContext, handoffs: HostSetupHandoffs | undefined) {
+  const info = context.target.kind === "terminal" ? handoffs?.get(context.target.ref) : undefined;
+  if (!info) return { pending: () => false, dispose() {} };
+  handoffs?.delete(context.target.ref);
+  let setup: SetupPill | undefined;
+  let loading = true;
+  void onDemand(() => import("../../canvas/addhost/setup-pill.on-demand")).then(({ bindSetupPill, createSetupFeed }) => {
+    if (context.signal.aborted) return;
+    const root = context.pill.closest<HTMLElement>(".ui-window");
+    if (!root) return;
+    setup = bindSetupPill({ ...info, card: { root, pill: context.pill }, source: createSetupFeed({ windowId: context.id }) });
+    context.pill.addEventListener("click", (event) => {
+      if (!setup?.handlePill(event.detail ? "pointer" : "keyboard")) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }, { capture: true, signal: context.signal });
+  }).catch(() => { /* The terminal still works if the optional setup status fails to load. */ })
+    .finally(() => { loading = false; });
+  return { pending: () => loading || setup?.isPending() === true, dispose() { setup?.dispose(); } };
 }
