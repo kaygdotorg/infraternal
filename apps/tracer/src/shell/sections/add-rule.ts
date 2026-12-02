@@ -10,6 +10,7 @@ import { paletteSearchDocument, paletteSearchMatches, paletteSearchWords } from 
 import type { ViewContext, WindowRegistry, WindowTarget } from "../registry";
 import { suffixRoute } from "../route";
 import { addRule, previewRule, ruleRefusal, type AccessActions, type RuleCursor, type RuleDraft, type RuleEndpoint } from "./access-api";
+import { sectionHeading } from "./section-heading";
 
 /** Steps are kept in the URL. A direct link without the earlier answers can restart the draft. */
 const STEPS = ["who", "action", "where", "conditions", "review"] as const;
@@ -71,9 +72,12 @@ function button(label: string, run: () => void, primary = false): HTMLButtonElem
 function mountAdd(context: ViewContext, mesh: MeshSource, actions: AccessActions, draft: Draft, step: Step,
   stepTarget: (step: Step) => WindowTarget, listTarget: WindowTarget, forget: () => void, canEdit: () => boolean) {
   const { body, signal } = context;
+  const heading = sectionHeading(context, "Add rule");
   const status = el("p");
   status.setAttribute("role", "status");
-  const content = el("div", "app-shell-access-step");
+  const content = el("div");
+  content.style.display = "grid";
+  content.style.gap = "var(--sh-space-8)";
   body.append(content, status);
   let picker: GroupedList | undefined;
   let review: ImpactReview | undefined;
@@ -231,18 +235,18 @@ function mountAdd(context: ViewContext, mesh: MeshSource, actions: AccessActions
     const from = items.find((item) => item.id === draft.from);
     const to = items.find((item) => item.id === draft.to);
     context.setTitle("Add rule", "Access");
-    if (step === "who") { context.setHeading("Who gets access?"); choose(items.filter((item) => !("Network" in item.endpoint)), "from", "action"); return; }
+    if (step === "who") { heading("Who gets access?"); choose(items.filter((item) => !("Network" in item.endpoint)), "from", "action"); return; }
     if (!from) { status.textContent = "Choose who gets access first."; content.append(button("Choose a source", () => go("who"), true)); return; }
     if (step === "action") {
-      context.setHeading("What can they do?");
+      heading("What can they do?");
       content.append(el("p", "", "Open mesh connections."));
       move("who", "where");
       return;
     }
-    if (step === "where") { context.setHeading("Where can they connect?"); choose(items.filter(({ id }) => id !== from.id), "to", "conditions"); return; }
+    if (step === "where") { heading("Where can they connect?"); choose(items.filter(({ id }) => id !== from.id), "to", "conditions"); return; }
     if (!to || to.id === from.id) { status.textContent = "Choose a different destination first."; content.append(button("Choose a destination", () => go("where"), true)); return; }
-    if (step === "conditions") { context.setHeading("Conditions"); conditions(from, to); return; }
-    context.setHeading("Review rule");
+    if (step === "conditions") { heading("Conditions"); conditions(from, to); return; }
+    heading("Review rule");
     if (!draft.name) { content.append(button("Set the rule name", () => go("conditions"), true)); return; }
     const sentence = el("p");
     const both = draft.both && !("Network" in to.endpoint);

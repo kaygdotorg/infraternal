@@ -8,6 +8,7 @@ import type { MeshSource } from "../../canvas/mesh/source";
 import type { MountedView, ViewContext, WindowRegistry, WindowTarget } from "../registry";
 import { suffixRoute } from "../route";
 import { explainRule, ruleRefusal, saveRuleNote, type AccessActions, type RuleCursor } from "./access-api";
+import { sectionHeading } from "./section-heading";
 
 /** The Access route family that presents the rule. */
 interface Location { section: "mesh" | "settings"; kind: string; prefix: string }
@@ -59,10 +60,10 @@ function afterLabel(after: unknown): string {
 function mountStarter(context: ViewContext, mesh: MeshSource, actions: AccessActions, target: (state?: string) => WindowTarget,
   state: "details" | "notes" | "replace", admin: boolean): MountedView {
   const { body, signal } = context;
-  context.setHeading(state === "details" ? "Starter rule" : state === "notes" ? "Edit notes" : "Replace starter rule");
+  sectionHeading(context, state === "details" ? "Starter rule" : state === "notes" ? "Edit notes" : "Replace starter rule");
   const status = el("p", "", "Loading the starter rule…");
   status.setAttribute("role", "status");
-  const content = el("div", "app-shell-access-step");
+  const content = el("div");
   body.append(status, content);
   let review: ImpactReview | undefined;
   let editor: NoteEditor | undefined;

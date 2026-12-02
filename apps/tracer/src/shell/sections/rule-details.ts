@@ -6,6 +6,7 @@ import { el } from "../../canvas/dom";
 import { grantLabel, type MeshSource } from "../../canvas/mesh/source";
 import type { MountedView, ViewContext } from "../registry";
 import { deleteRule, explainRule, previewRule, ruleRefusal, saveRuleNote, type AccessActions, type RuleCursor, type RuleExplanation } from "./access-api";
+import { sectionHeading } from "./section-heading";
 
 /** A route family that contains the list and its three detail states. */
 interface RuleLocation {
@@ -17,6 +18,7 @@ interface RuleLocation {
 export function mountRuleDetails(context: ViewContext, mesh: MeshSource, actions: AccessActions, route: RuleLocation,
   state: "rule" | "notes" | "remove", editable: () => boolean): MountedView {
   const { body, signal, target } = context;
+  const heading = sectionHeading(context, "Access rule");
   const status = el("p");
   status.setAttribute("role", "status");
   const content = el("div");
@@ -174,7 +176,7 @@ export function mountRuleDetails(context: ViewContext, mesh: MeshSource, actions
     const version = ++generation;
     clear();
     context.setTitle(state === "rule" ? name ?? "Access rule" : state === "notes" ? "Edit notes" : "Remove rule", "Access");
-    context.setHeading(name && state === "remove" ? `Remove ${name}?` : state === "notes" ? "Edit notes" : name ?? "Access rule");
+    heading(name && state === "remove" ? `Remove ${name}?` : state === "notes" ? "Edit notes" : name ?? "Access rule");
     if (!name) status.textContent = mesh.status() === "loading" ? "Loading this rule…" : "This rule is unavailable.";
     else if (state !== "rule" && !editAllowed) status.textContent = "Your account cannot change this rule.";
     else if (state === "remove") void removal(name, version);

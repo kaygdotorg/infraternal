@@ -13,6 +13,7 @@ import { registerAccess } from "./access";
 import type { AccessActions } from "./access-api";
 import { suffixRoute } from "../route";
 import { mountShellPeople } from "./shell-people";
+import { sectionHeading } from "./section-heading";
 
 /** The signed-in services shared with the existing Mesh and People surfaces. */
 export interface MeshSectionServices {
@@ -51,7 +52,7 @@ export function registerMesh(registry: WindowRegistry, services: MeshSectionServ
 /** Render one live node list. Pushes update it and the list keeps its own selection and focus. */
 function mountNodes(context: ViewContext, mesh: MeshSource): MountedView {
   const { body, signal } = context;
-  context.setHeading("Mesh");
+  sectionHeading(context, "Mesh");
   const status = el("p");
   status.setAttribute("role", "status");
   const retry = el("button", "ui-btn ui-btn-quiet", "Try again");
@@ -96,6 +97,7 @@ function mountNodes(context: ViewContext, mesh: MeshSource): MountedView {
 /** Keep a node link stable across renames and omit fields the server did not report. */
 function mountNode(context: ViewContext, mesh: MeshSource): MountedView {
   const { body, target } = context;
+  const heading = sectionHeading(context, "Mesh node");
   const status = el("p");
   status.setAttribute("role", "status");
   const facts = createKeyValueList("Node details");
@@ -105,7 +107,7 @@ function mountNode(context: ViewContext, mesh: MeshSource): MountedView {
     const node = mesh.status() === "ready" && mesh.canView()
       ? [...mesh.data().nodes.values()].find((item) => String(item.id) === target.ref) : undefined;
     context.setTitle(node?.name ?? "Mesh node", "Mesh");
-    context.setHeading(node?.name ?? "Mesh node");
+    heading(node?.name ?? "Mesh node");
     status.textContent = mesh.status() === "loading" ? "Loading this node…"
       : node ? "" : "This node is unavailable.";
     status.hidden = status.textContent === "";
