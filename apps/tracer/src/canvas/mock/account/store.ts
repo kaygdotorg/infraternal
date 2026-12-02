@@ -11,6 +11,10 @@ export function dataFromUrl(): DataId {
   return (DATA_IDS as string[]).includes(id ?? "") ? (id as DataId) : "demo";
 }
 
+/**
+ * Returns the shared Account test double for the preview page, creating it on
+ * first use and applying any `?data=` query override.
+ */
 export function accountDouble(): AccountDouble {
   if (shared) return shared;
   shared = createAccountDouble("owner");

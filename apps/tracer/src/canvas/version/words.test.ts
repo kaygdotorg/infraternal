@@ -5,6 +5,7 @@ import type { VersionFacts } from "./source";
 import type { Fleet } from "./updates";
 import { panelTitle, pillState, targetNames, updatesAvailable, updatesLine } from "./words";
 
+/** Builds a minimal VersionFacts fixture with an unchecked update state for wording tests. */
 const facts = (over: Partial<VersionFacts> = {}): VersionFacts => ({
   version: "0.4.2", copy: "0.4.2-abc", hosts: [], updates: { kind: "unknown" }, ...over,
 });

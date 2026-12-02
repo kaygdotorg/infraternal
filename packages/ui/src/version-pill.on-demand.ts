@@ -15,8 +15,11 @@
  *
  * Loaded on demand (D188): the first screen carries none of it. Its styles are in `styles.css` with the rest of the footer.
  */
+
+/** Summary status shown by the version pill's mark. */
 export type VersionStatus = "current" | "available" | "offline" | "unknown";
 
+/** Display state passed to `VersionPill.set` to update text, mark, tooltip, and accessible label. */
 export interface VersionPillState {
   version: string;
   status: VersionStatus;

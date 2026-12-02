@@ -6,6 +6,7 @@ import { UpdatesUnavailable } from "./source";
 import { checkFleet, createFleetController, effective, lagging } from "./updates";
 
 const server = (to: string): Target => ({ name: "this server", server: true, from: "1.0.0", to });
+/** Builds a minimal VersionFacts fixture with an unchecked update state for unit tests. */
 const facts = (over: Partial<VersionFacts> = {}): VersionFacts => ({
   version: "1.0.0", copy: "1.0.0-abc", hosts: [], updates: { kind: "unknown" }, ...over,
 });

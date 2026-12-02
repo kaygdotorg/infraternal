@@ -7,6 +7,8 @@ use infraternal_plugin_mesh::{
     policy::model::PublicKey,
 };
 use serde_json::json;
+/// Verifies that switching the default mesh policy denies non-owners, requires
+/// a fresh passkey tap, and rejects stale preview revisions.
 #[tokio::test]
 async fn default_switch_requires_owner_freshness_and_the_preview_revision() {
     let (pool, service, store, now) = fixture().await;

@@ -948,6 +948,10 @@ test("devices: the name edits in place, a sign-out asks first, and a device swit
   await expect(page.locator(".cl-continue")).toHaveCount(0, { timeout: 12_000 }); // it fades on its own
 });
 
+/**
+ * Opens paired `kayg` and `asha` browser pages against a reset mock server and
+ * starts the layout-share dialog from `kayg` so tests can verify delivery.
+ */
 async function sharedPair(browser: Browser): Promise<{ kayg: Page; asha: Page; close(): Promise<void> }> {
   const context = await browser.newContext({ baseURL: `http://localhost:${process.env.TRACER_TEST_PORT ?? "4621"}`, viewport: { width: 1440, height: 900 } });
   await context.request.post("/__mock/reset").catch(() => undefined);

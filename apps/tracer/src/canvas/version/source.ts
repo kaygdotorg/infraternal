@@ -22,6 +22,10 @@ export type CheckResult =
   /** `reason` is a plain sentence, shown on hover only. */
   | { kind: "failed"; reason: string };
 
+/**
+ * Snapshot of the server version, every host's reported version, and the last
+ * update-check result shown by the version pill and panel.
+ */
 export interface VersionFacts {
   /** What the pill and the panel's heading show. */
   version: string;

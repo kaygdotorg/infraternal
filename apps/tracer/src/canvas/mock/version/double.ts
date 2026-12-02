@@ -26,6 +26,7 @@ export interface Scenario {
   script: Script;
 }
 
+/** Builds a preview scenario's version facts with all hosts current by default. */
 const facts = (over: Partial<VersionFacts>): Scenario["facts"] => ({ hosts: current(), updates: { kind: "current" }, ...over });
 
 /** Version and update states available in the preview. */

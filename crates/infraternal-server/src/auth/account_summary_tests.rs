@@ -75,6 +75,8 @@ async fn request(
     (status, serde_json::from_slice(&body).unwrap())
 }
 
+/// Verifies that the account summary endpoint counts only the signed-in user's
+/// passkeys and returns an exact non-secret JSON shape.
 #[tokio::test]
 async fn summary_counts_only_the_session_account_and_has_an_exact_nonsecret_shape() {
     let (auth, pool) = fixture().await;

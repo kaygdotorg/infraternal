@@ -1507,6 +1507,7 @@ function makeMockOwner(): MockOwner {
 /** The immutable layout copies in the test double. */
 interface MockShare { id: string; from: string; to: string[]; views: Array<{ key: string; name: string; snapshot: unknown }> }
 const mockShares: MockShare[] = [];
+/** Active SSE response streams for shared-layout inboxes, mapped to their recipient user id. */
 const shareStreams = new Map<ServerResponse, string>();
 
 /** Send the recipient's inbox and keep the connection open for the next update. */

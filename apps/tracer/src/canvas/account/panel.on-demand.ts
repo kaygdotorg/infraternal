@@ -77,6 +77,12 @@ const INITIALS = '<path d="M6 18 12 6l6 12M8.5 13.5h7"/>';
 
 interface Built { facts: KeyValueList; signIn: KeyValueList; logins: LoginsCard; stop(): void }
 
+/**
+ * Mounts the morphing Account sidebar card for the signed-in person.
+ *
+ * The card stays unbuilt until opened so the initial screen pays no DOM cost,
+ * and tears down its nested logins view whenever the card hides.
+ */
 export function createAccountPanel(env: AccountPanelEnv): AccountPanel {
   const { model, anchor } = env;
   let built: Built | undefined;

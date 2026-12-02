@@ -116,6 +116,12 @@ export interface AccountDouble extends AccountModel {
   setData(id: DataId): void;
 }
 
+/**
+ * Creates an in-memory Account test double seeded with the named scenario.
+ *
+ * Clones fixture data on each switch so preview edits never leak across
+ * scenarios or test cases.
+ */
 export function createAccountDouble(initial = "owner"): AccountDouble {
   const find = (id: string): Scenario => SCENARIOS.find((s) => s.id === id) ?? SCENARIOS[0]!;
   let id = find(initial).id;

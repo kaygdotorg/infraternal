@@ -29,6 +29,10 @@ let keyReadRefused = false;
 /** The wording and rules of each setting load on demand, as they do in the product (D188). */
 const defs = () => onDemand(() => import("../settings-rows/entries.on-demand"));
 
+/**
+ * Static preview data keyed by `<component>.<group>` for Settings windows that
+ * have no live backend in the mockup.
+ */
 const EXAMPLE: Readonly<Record<string, GroupData>> = {
   "you.apps": { keys: [
     { id: "k1", name: "laptop", kind: "cli", lastUsed: "2 hours ago", expires: "in 28 days" },
