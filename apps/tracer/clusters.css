@@ -769,3 +769,8 @@
   box-sizing: border-box;
 }
 [data-phone-fullscreen] .cl-world .ui-window:not([data-phone-expanded]) { visibility: hidden; }
+
+/* The shell dims the view behind Search. The existing palette handles motion and focus. */
+.terminal-screen[data-shell] .palette-scrim { background: rgb(0 0 0 / 0.62); }
+.sh-frame-meter { position: absolute; z-index: var(--z-overlay); inset-block-start: max(0.5rem, env(safe-area-inset-top)); inset-inline-end: 0.75rem; pointer-events: none; font-family: var(--sh-number-font, var(--font-ui)); }
+.sh-frame-meter:empty { display: none; }

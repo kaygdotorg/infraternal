@@ -51,7 +51,7 @@ function halfOf(theme: Theme): ThemeHalf {
 }
 
 /** Fills `pane` with the Themes window and returns the way to take it down again. It edits the page's one store (`themeStore`). */
-export function renderThemeEditor(pane: HTMLElement): () => void {
+export function renderThemeEditor(pane: HTMLElement, showFonts = true): () => void {
   // The page follows the selected theme from the moment the screen mounts (`startThemes`), not only while this window exists: a window
   // that is scrolled out of the grid is taken down, and the look must stay.
   const store = themeStore();
@@ -83,7 +83,13 @@ export function renderThemeEditor(pane: HTMLElement): () => void {
   // ---- the controls under it ---------------------------------------------------------------------------
   const root = el("div", "ui-sp");
   root.dataset.ticks = "";
-  const section = (title: string, ...nodes: Node[]): HTMLElement => { const s = el("section"); s.append(heading(title), ...nodes); return s; };
+  /** Gives each live editor group a stable Settings address. */
+  const section = (key: string, title: string, ...nodes: Node[]): HTMLElement => {
+    const group = el("section");
+    group.dataset.settingsAnchor = key;
+    group.append(heading(title), ...nodes);
+    return group;
+  };
 
   // A theme the person made has a name they can change; a built-in theme's name is fixed, so its row is closed (a height glide).
   const nameInput = el("input", "ui-setting-input cl-theme-name-input");
@@ -96,7 +102,7 @@ export function renderThemeEditor(pane: HTMLElement): () => void {
   nameInput.addEventListener("blur", () => { nameInput.value = store.selected().name; });
   const nameRow = el("div", "cl-theme-name");
   const nameInner = el("div");
-  nameInner.append(section("Name", nameInput));
+  nameInner.append(section("name", "Name", nameInput));
   nameRow.append(nameInner);
 
   const tint = createSlider({ label: "Tint", min: 0, max: 100, step: 1, value: store.selected().tint, format: (v) => `${v}%`, onInput: (v) => store.edit({ tint: v }) });
@@ -107,19 +113,21 @@ export function renderThemeEditor(pane: HTMLElement): () => void {
   disposers.push(() => { for (const s of sliders) s.dispose(); });
 
   // Fonts: the product's option list.
-  const font = choiceBlock("Fonts", FONTS.map((f) => ({ id: f.id, label: f.label, hint: f.hint })), "font", () => store.selected().font, (id) => store.edit({ font: id }));
+  const font = showFonts ? choiceBlock("Fonts", FONTS.map((f) => ({ id: f.id, label: f.label, hint: f.hint })), "font", () => store.selected().font, (id) => store.edit({ font: id })) : undefined;
 
   // Interface font follows the account look through the same bridge as theme edits.
-  const interfaceFont = choiceBlock("Interface font", [
+  const interfaceFont = showFonts ? choiceBlock("Interface font", [
     { id: "mono", label: "Maple Mono NF", hint: "Monospace" },
     { id: "sans", label: "Geist Sans", hint: "Sans serif" },
   ], "ui-font", () => look?.snapshot()?.uiFont ?? "mono", (id) => {
     window.dispatchEvent(new CustomEvent("tracer:ui-font", { detail: { font: id } }));
-    paintChoice(interfaceFont, id);
-  });
+    if (interfaceFont) paintChoice(interfaceFont, id);
+  }) : undefined;
   /** Keeps the tick in step with local and canonical account-font changes. */
-  const paintInterfaceFont = (): void => paintChoice(interfaceFont, look?.snapshot()?.uiFont ?? "mono");
-  const offLook = look?.onChange(paintInterfaceFont);
+  const paintInterfaceFont = (): void => {
+    if (interfaceFont) paintChoice(interfaceFont, look?.snapshot()?.uiFont ?? "mono");
+  };
+  const offLook = interfaceFont ? look?.onChange(paintInterfaceFont) : undefined;
   if (offLook) disposers.push(offLook);
 
   // Colour: a row for each scheme, the name in one column and the circles in another. A circle is a version of the scheme (its background
@@ -130,6 +138,7 @@ export function renderThemeEditor(pane: HTMLElement): () => void {
   // tells which is which.
   const colour = el("section");
   colour.dataset.kind = "colour";
+  colour.dataset.settingsAnchor = "colour";
   colour.append(heading("Colour"));
   const colourList = el("div", "ui-sp-list ui-row-card");
   colourList.setAttribute("role", "radiogroup");
@@ -254,7 +263,8 @@ export function renderThemeEditor(pane: HTMLElement): () => void {
   const tripleGrid = el("div", "cl-triple-grid");
   tripleGrid.append(field("Tint", tint), field("Blur", blur), field("Grain", grain));
   triple.append(tripleGrid);
-  root.append(section("UI size", size.root), colour, section("Backgrounds", tabs.root, solidBlock, gradientBlock), section("Windows", triple), font, interfaceFont);
+  root.append(section("ui-size", "UI size", size.root), colour, section("backgrounds", "Backgrounds", tabs.root, solidBlock, gradientBlock), section("windows", "Windows", triple));
+  if (font && interfaceFont) root.append(font, interfaceFont);
   // The name row sits between the strip and the controls and is outside the controls' grid, so closed it leaves no gap behind.
   pane.append(nameRow, root);
 
@@ -277,7 +287,7 @@ export function renderThemeEditor(pane: HTMLElement): () => void {
     blur.set(now.blur);
     grain.set(now.grain);
     size.set(now.uiSize);
-    paintChoice(font, now.font);
+    if (font) paintChoice(font, now.font);
     paintInterfaceFont();
     const here = familyOf(now.colors).id;
     for (const [id, row] of rowOf) { row.toggleAttribute("data-current", id === here); }
