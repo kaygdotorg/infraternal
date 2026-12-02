@@ -14,7 +14,7 @@ use infraternal_mesh_node::{
 };
 use infraternal_protocol::RelayWake;
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     io,
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -85,7 +85,7 @@ async fn watch(
     seam: DirectSeam,
     activity: Arc<direct_activity::Listener>,
 ) {
-    let mut pending = HashMap::<NodeId, Pending>::new();
+    let mut pending = BTreeMap::<NodeId, Pending>::new();
     let mut scratch = [0; 8192];
     let mut answer_window = Instant::now();
     let mut answers = 0;
@@ -206,7 +206,7 @@ fn begin(
 }
 
 /// Accept only the matching unpredictable challenge from the exact tuple being checked.
-fn accept_answer(pending: &mut HashMap<NodeId, Pending>, packet: &DirectPacket) -> bool {
+fn accept_answer(pending: &mut BTreeMap<NodeId, Pending>, packet: &DirectPacket) -> bool {
     let Some((PONG, challenge)) = parse(&packet.payload) else {
         return false;
     };

@@ -55,7 +55,7 @@ use infraternal_plugin_relay::{
     wire::HostId,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io,
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex, OnceLock, RwLock},
@@ -156,7 +156,7 @@ struct State {
     active: HashMap<HostId, Option<usize>>,
     schedule: Schedule,
     /// One Link request per pair and configuration generation.
-    attaching: HashMap<NodeId, u64>,
+    attaching: BTreeMap<NodeId, u64>,
     #[cfg(target_os = "linux")]
     wake_sender: Option<tokio::sync::broadcast::Sender<infraternal_protocol::RelayWake>>,
     /// A changed list or identity needs to replace running or starting paths.
