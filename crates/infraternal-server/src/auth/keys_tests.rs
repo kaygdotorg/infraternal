@@ -1,6 +1,7 @@
 //! Same-account inventory and fail-closed revocation on the real HTTP and SQLite paths.
 
 use super::*;
+use crate::auth::keys::KeyPrune;
 use axum::http::StatusCode;
 
 /// Give an account a synthetic API key with an explicit device and deadline.
@@ -556,9 +557,8 @@ async fn key_activity_prune_handles_out_of_order_rows_and_reused_ids() {
     f.auth.prune_key_activity(NOW, usize::MAX).await.unwrap();
     // The old row behind the recent one is not read yet, and the recent row stays.
     assert_eq!(audit_resources(&f.auth.pool).await, ["recent", "behind-old"]);
-    // Time passes: the front has aged, so both go. The jump is a test's clock step, so the
-    // prune's wrong-future guard is told this is a fresh process.
-    *f.auth.key_prune.baseline.lock().unwrap() = None;
+    // Time passes: the front has aged, so both go. The anchor follows the test's clock step.
+    *f.auth.key_prune.anchor.lock().unwrap() = (NOW + 91 * 86_400, Instant::now());
     f.auth.prune_key_activity(NOW + 91 * 86_400, usize::MAX).await.unwrap();
     assert!(audit_resources(&f.auth.pool).await.is_empty());
     // The table emptied; new rows reuse low ids and are still pruned.
@@ -599,22 +599,44 @@ async fn key_activity_prune_never_deletes_a_recent_row() {
     }
 }
 
-/// A prune refuses a clock that jumped ahead of the anchor plus elapsed time, however many
-/// requests with wrong-time rows come first, and never advances the anchor on a skip.
+/// The prune acts on `min(now, M0 + elapsed + 1 day)`: a wrong-future clock ages rows out no
+/// faster than real time, on every request, and a clock that is behind is used as it is.
 #[tokio::test]
-async fn key_activity_prune_refuses_a_wrong_future_clock() {
+async fn key_activity_prune_trusts_the_anchor_not_a_wrong_future_clock() {
     let f = fixture().await;
-    *f.auth.key_prune.baseline.lock().unwrap() = Some((NOW, std::time::Instant::now()));
-    // Two requests in a row at a wrong time: neither prunes, and the rows they write do not help.
+    sqlx::query("DELETE FROM mesh_audit").execute(&f.auth.pool).await.unwrap();
+    let m0 = NOW;
+    *f.auth.key_prune.anchor.lock().unwrap() = KeyPrune::anchored(m0, Instant::now())
+        .anchor
+        .into_inner()
+        .unwrap();
+    assert_eq!(f.auth.key_prune.trusted(NOW - 100), NOW - 100);
+    assert_eq!(f.auth.key_prune.trusted(NOW + 3600), NOW + 3600);
+    assert!(f.auth.key_prune.trusted(NOW + 5 * 86_400) <= NOW + 86_400 + 5);
+    // 91 days old: past the limit at any believable time. 85 days old: past it only if the
+    // wrong time (+5 days) is believed.
+    audit_row(&f.auth.pool, &f.user, "keys.list", "old-91", NOW - 91 * 86_400).await;
+    audit_row(&f.auth.pool, &f.user, "keys.list", "old-85", NOW - 85 * 86_400).await;
+    audit_row(&f.auth.pool, &f.user, "keys.list", "recent", NOW).await;
+    // Two requests in a row at the wrong time, with the rows they write: neither over-prunes.
     for request in 0..2 {
-        audit_row(&f.auth.pool, &f.user, "keys.list", "wrong-time", NOW + 5 * 86_400).await;
-        assert!(
-            !f.auth.prune_clock_plausible(NOW + 5 * 86_400 + request).await.unwrap(),
-            "request {request}"
-        );
+        f.auth.prune_key_activity(NOW + 5 * 86_400 + request, usize::MAX).await.unwrap();
+        let left = audit_resources(&f.auth.pool).await;
+        assert_eq!(left, ["old-85", "recent"], "request {request}");
     }
-    // Believable time still prunes afterwards.
-    assert!(f.auth.prune_clock_plausible(NOW + 3600).await.unwrap());
+}
+
+/// The constructor anchors at the newest stored time, or the start time when nothing is stored.
+#[tokio::test]
+async fn key_prune_anchor_is_the_newest_stored_activity_time() {
+    let f = fixture().await;
+    sqlx::query("DELETE FROM mesh_audit").execute(&f.auth.pool).await.unwrap();
+    let empty = KeyPrune::at_start(&f.auth.pool).await.unwrap();
+    assert!(empty.anchor.lock().unwrap().0 > 1_700_000_000);
+    audit_row(&f.auth.pool, &f.user, "keys.list", "a", NOW - 50).await;
+    audit_row(&f.auth.pool, &f.user, "mesh.node.name", "b", NOW - 10).await;
+    let stored = KeyPrune::at_start(&f.auth.pool).await.unwrap();
+    assert_eq!(stored.anchor.lock().unwrap().0, NOW - 10);
 }
 
 /// A prune that fails after the caller's change committed neither fails that change nor skips

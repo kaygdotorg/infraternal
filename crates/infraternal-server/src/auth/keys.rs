@@ -457,10 +457,9 @@ impl Auth {
     async fn finish_key_audit(&self, tx: Transaction<'_, Sqlite>, now: i64) -> Result<()> {
         let due = self.key_audit_due(now);
         tx.commit().await?;
-        // A pruned row cannot be restored, so a clock that jumped ahead prunes nothing.
         // Retention is best effort: the caller's change is committed, so a prune error must
         // not fail it or skip what the caller does next (such as publishing a revocation).
-        if due && matches!(self.prune_clock_plausible(now).await, Ok(true)) {
+        if due {
             self.key_audit_pruned_at.fetch_max(now, Ordering::Relaxed);
             if matches!(self.prune_key_activity(now, 1).await, Ok(true)) {
                 let auth = self.clone();
@@ -471,27 +470,6 @@ impl Auth {
             }
         }
         Ok(())
-    }
-
-    /// Whether `now` is a believable time for an irreversible prune.
-    ///
-    /// `now` may be ahead of the last believable time by no more than the process-monotonic
-    /// time elapsed since, plus one day. The first anchor is the wall time at server start
-    /// (see [`KeyPrune::anchored`]), so a clock that is wrong and ahead cannot prune through a
-    /// request's own wrong-time row. A skip leaves the anchor alone and the hourly gate
-    /// unmoved. The monotonic clock may not count time the host spent suspended, so after a
-    /// long suspend the prune can skip until a restart; retention then only runs late.
-    pub(super) async fn prune_clock_plausible(&self, now: i64) -> Result<bool> {
-        const SLACK: i64 = 86_400;
-        let known = self.key_prune.baseline.lock().ok().and_then(|guard| *guard);
-        let plausible = known.is_none_or(|(wall, at)| {
-            let elapsed = i64::try_from(at.elapsed().as_secs()).unwrap_or(i64::MAX);
-            now <= wall.saturating_add(elapsed).saturating_add(SLACK)
-        });
-        if plausible && let Ok(mut guard) = self.key_prune.baseline.lock() {
-            *guard = Some((now, std::time::Instant::now()));
-        }
-        Ok(plausible)
     }
 
     /// Delete key Activity past D430's limit in small transactions, oldest first.
@@ -519,7 +497,7 @@ impl Auth {
 
     /// The batch loop of [`Self::prune_key_activity`], run while its `running` flag is held.
     async fn prune_key_activity_batches(&self, now: i64, max_batches: usize) -> Result<bool> {
-        let cutoff = now.saturating_sub(KEY_AUDIT_AGE);
+        let cutoff = self.key_prune.trusted(now).saturating_sub(KEY_AUDIT_AGE);
         for batch in 0..max_batches {
             if batch > 0 {
                 // sleep: lets a waiting writer take the lock between prune batches.
@@ -578,35 +556,51 @@ const KEY_PRUNE_BATCH: i64 = 200;
 /// Pause between prune batches so a waiting writer takes the lock.
 const KEY_PRUNE_YIELD: std::time::Duration = std::time::Duration::from_millis(2);
 
-/// Progress of the batched key Activity prune; in memory, so a restart rescans from the start.
-#[derive(Default)]
+/// State of the batched key Activity prune, in memory: a restart rescans from the start.
+///
+/// A pruned row cannot be restored, so the prune does not take the clock on trust. It keeps an
+/// anchor `M0`: the newest Activity time stored before this process wrote anything (the start
+/// time when the table is empty), paired with the monotonic instant it was read. Each prune
+/// uses `trusted = min(now, M0 + elapsed + 1 day)` as its time, so a clock that is wrong and
+/// ahead, at boot or later, can age out rows only as fast as real time passes. The prune never
+/// skips and never moves `M0`; a clock that is behind is used as it is, which only keeps rows.
 pub(crate) struct KeyPrune {
     /// Highest retained row already known to be older than the limit, or 0.
     cursor: std::sync::atomic::AtomicI64,
     /// Set while a prune holds the right to run; a second caller returns at once.
     pub(super) running: std::sync::atomic::AtomicBool,
-    /// The time of the last believable prune and when it was taken on the monotonic clock.
-    pub(super) baseline: std::sync::Mutex<Option<(i64, std::time::Instant)>>,
+    /// `M0` and the monotonic instant at which it was read.
+    pub(super) anchor: std::sync::Mutex<(i64, std::time::Instant)>,
 }
 
 impl KeyPrune {
-    /// A prune state anchored at the server's start time. Tests build [`Self::default`], which
-    /// has no anchor and trusts the first time it sees, because their clocks are synthetic.
-    #[cfg(not(test))]
-    pub(super) fn anchored() -> Self {
-        let wall = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
+    /// The one constructor: anchor at `m0` read at `at`.
+    pub(super) fn anchored(m0: i64, at: std::time::Instant) -> Self {
         Self {
-            baseline: std::sync::Mutex::new(Some((wall, std::time::Instant::now()))),
-            ..Self::default()
+            cursor: std::sync::atomic::AtomicI64::new(0),
+            running: std::sync::atomic::AtomicBool::new(false),
+            anchor: std::sync::Mutex::new((m0, at)),
         }
     }
 
-    /// Test build of [`Self::anchored`]: no anchor.
-    #[cfg(test)]
-    pub(super) fn anchored() -> Self {
-        Self::default()
+    /// Anchor at the newest stored Activity time, read now. Call before this process writes
+    /// any Activity. An empty table has nothing to prune, so the start time stands in.
+    pub(super) async fn at_start(pool: &sqlx::SqlitePool) -> Result<Self> {
+        let newest: Option<i64> = sqlx::query_scalar("SELECT MAX(occurred_at) FROM mesh_audit")
+            .fetch_one(pool)
+            .await?;
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
+        Ok(Self::anchored(newest.unwrap_or(wall), std::time::Instant::now()))
+    }
+
+    /// The time a prune may act on: `min(now, M0 + elapsed + 1 day)`.
+    pub(super) fn trusted(&self, now: i64) -> i64 {
+        const SLACK: i64 = 86_400;
+        let (m0, at) = self.anchor.lock().map_or((i64::MAX, std::time::Instant::now()), |guard| *guard);
+        let elapsed = i64::try_from(at.elapsed().as_secs()).unwrap_or(i64::MAX);
+        now.min(m0.saturating_add(elapsed).saturating_add(SLACK))
     }
 }
 

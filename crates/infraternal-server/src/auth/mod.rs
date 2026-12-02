@@ -371,6 +371,9 @@ impl Auth {
         #[cfg(test)]
         let test_recovery_elapsed = recovery_clock.test_elapsed.clone();
         let (setup_consumed, _) = watch::channel(());
+        // Read before this process writes any Activity: the newest stored row anchors the
+        // key prune's idea of the time (see `keys::KeyPrune`).
+        let key_prune = Arc::new(keys::KeyPrune::at_start(&pool).await?);
         Ok(Self {
             pool,
             db,
@@ -389,7 +392,7 @@ impl Auth {
             key_reviews: Arc::default(),
             key_audit_pruned_at: Arc::default(),
             session_clock_floor: Arc::default(),
-            key_prune: Arc::new(keys::KeyPrune::anchored()),
+            key_prune,
             key_clock_floor: Arc::default(),
             #[cfg(feature = "remote")]
             ca_administration: Arc::default(),

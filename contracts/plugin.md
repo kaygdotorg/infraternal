@@ -130,9 +130,11 @@ limit). A wrong
 future clock that is later corrected can leave sessions refused until the
 server restarts; the floor is not persisted. API keys have their own persisted
 clock, raised by reads in memory and written with the next key write. The
-90-day Activity prune skips a clock that jumped ahead of the server's start
-time plus elapsed monotonic time by more than a day, because a pruned row
-cannot be restored; it runs in short batches and never fails the key action.
+90-day Activity prune never acts on a clock that is ahead of what the stored
+data allows: it uses the earlier of the clock and the newest Activity time stored
+before the server started plus elapsed monotonic time plus one day, because a
+pruned row cannot be restored. It runs in short batches and never fails the key
+action.
 
 After a committed revoke, further uses of the key fail. Active bootstrap
 streams wake and check the key. The change and the audit receipt commit in

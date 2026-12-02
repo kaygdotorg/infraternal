@@ -276,6 +276,9 @@ async fn fixture_with_bootstrap(auth: Auth, token: String) -> Fixture {
 }
 
 async fn fixture_with_auth(auth: Auth, token: String) -> Fixture {
+    // Tests run on the synthetic clock `NOW`, so the key prune is anchored there, as a server
+    // that had stored Activity at `NOW` before it started would be.
+    *auth.key_prune.anchor.lock().unwrap() = (NOW, Instant::now());
     let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
     let user = str_field(&start, "user_id").to_owned();
     let words = str_field(&start, "recovery_words").to_owned();
