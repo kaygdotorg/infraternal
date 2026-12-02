@@ -26,6 +26,8 @@
 
 /// Unlocking a signed-in device by scanning its QR code with an unlocked one.
 pub mod qr;
+/// The server's table of open QR unlock requests.
+pub mod relay;
 
 use crate::envelope::{
     VaultEnvelope, VaultId, VaultKey, account_key_binding, verify_and_open_vault_envelope,
@@ -1646,8 +1648,8 @@ impl VaultUnlockSession {
         self.qr_approver.review(scan, record, now)
     }
 
-    /// Seals the account key for a reviewed QR request, after the confirmation and
-    /// the passkey tap.
+    /// Seals the account key for a reviewed QR request, after the confirmation.
+    /// Send the approval only with the passkey proof bound to its digest.
     ///
     /// # Errors
     /// Returns [`UnlockError::Locked`] if this device is not unlocked, or any

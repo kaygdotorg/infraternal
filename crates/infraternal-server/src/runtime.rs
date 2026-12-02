@@ -1538,9 +1538,11 @@ fn browser_admission_token<'a>(
         return None;
     }
     let lane = match request.uri().path() {
-        "/auth/device-inspect" | "/auth/device-approve-start" | "/auth/device-approve-finish" => {
-            BrowserSessionLane::Approval
-        }
+        "/auth/device-inspect"
+        | "/auth/device-approve-start"
+        | "/auth/device-approve-finish"
+        | "/auth/secrets-unlock-approve-start"
+        | "/auth/secrets-unlock-approve-finish" => BrowserSessionLane::Approval,
         "/auth/status"
         | "/auth/session"
         | "/auth/account-summary"
@@ -1548,6 +1550,10 @@ fn browser_admission_token<'a>(
         | "/auth/wraps"
         | "/auth/recovery-rotate"
         | "/auth/recovery-cancel"
+        | "/auth/secrets-unlock-start"
+        | "/auth/secrets-unlock-read"
+        | "/auth/secrets-unlock-refuse"
+        | "/auth/secrets-unlock-wait"
         | "/auth/security-settings"
         | "/auth/security-settings-update"
         | "/auth/api-list"

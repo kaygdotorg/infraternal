@@ -75,6 +75,12 @@ cipher.setAAD(Buffer.from(aad));
 /** The sealed account key followed by its tag. */
 const ciphertext = Buffer.concat([cipher.update(accountKey), cipher.final(), cipher.getAuthTag()]);
 
+/** The digest of the approval a passkey tap is bound to. */
+const approvalDigest = sha256(
+    Buffer.from("infraternal/secrets/qr/v1/approval\0"),
+    Buffer.from([b64(requestId), b64(approverKey), b64(nonce), b64(ciphertext)].map((field) => `${field}|`).join("")),
+);
+
 /** Everything the Rust test compares. */
 const vector = {
     origin,
@@ -99,6 +105,7 @@ const vector = {
     nonce: b64(nonce),
     account_key_hex: hex(accountKey),
     ciphertext: b64(ciphertext),
+    approval_digest: b64(approvalDigest),
 };
 
 writeFileSync(new URL("./qr-unlock-v1.json", import.meta.url), `${JSON.stringify(vector, null, 2)}\n`);

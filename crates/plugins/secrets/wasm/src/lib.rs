@@ -12,12 +12,13 @@
 //!   [`Session::qr_unlock_text`], then [`Session::finish_qr_unlock`] with the
 //!   server's answer;
 //! - unlocked device: [`Session::scan_qr`] with the code's text, fetch the record
-//!   it names, [`Session::review_qr`], show the confirmation, take the passkey
-//!   tap, then [`Session::approve_qr`].
+//!   it names, [`Session::review_qr`], show the confirmation, then
+//!   [`Session::approve_qr`], and take the passkey tap bound to the approval's
+//!   digest before sending it.
 
 use infraternal_plugin_secrets::unlock::{
     AccountKeyWrap, UnlockError, VaultLockState, VaultUnlockSession,
-    qr::{QrAnswer, QrRequest, QrReview, QrScan},
+    qr::{QrAnswer, QrApproval, QrRequest, QrReview, QrScan},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use wasm_bindgen::prelude::{JsError, JsValue, wasm_bindgen};
@@ -51,6 +52,15 @@ fn deeper<T>(operation: impl FnOnce() -> T) -> T {
 fn wipe_stack() {
     let mut area = [0u8; SCRUBBED_STACK_BYTES];
     std::hint::black_box(&mut area).zeroize();
+}
+
+/// The digest of an approval, which the passkey ceremony is started with.
+///
+/// # Errors
+/// Fails if `approval` is not an approval message.
+#[wasm_bindgen(js_name = approvalDigest)]
+pub fn approval_digest(approval: &str) -> Result<String, JsError> {
+    Ok(message::<QrApproval>(approval)?.digest())
 }
 
 /// What the confirmation shows for a reviewed request.
@@ -224,7 +234,8 @@ impl Session {
     }
 
     /// Seals the account key for the reviewed request; returns the approval for
-    /// the server. Call it only after the confirmation and the passkey tap.
+    /// the server. Call it after the confirmation, and send the approval only with
+    /// the passkey proof bound to its [`approval_digest`].
     ///
     /// # Errors
     /// Fails if nothing was reviewed, this device is locked, or the request ended.
