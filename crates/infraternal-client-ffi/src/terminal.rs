@@ -137,7 +137,7 @@ struct Resume {
 }
 
 /// Remember the grid so every fresh attachment reports the latest dimensions.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Grid {
     /// Character dimensions.
     cols: u16,
@@ -167,9 +167,11 @@ struct Attachment {
     head: usize,
     /// Whether the host confirmed replay and can now receive input.
     ready: bool,
-    /// Last cell grid `(cols, rows)` sent on this attachment, to suppress pixel-only bursts.
-    reported_grid: Option<(u16, u16)>,
-    /// True when a newer cell grid is waiting for in-flight input to drain before sending.
+    /// Last grid (cells and pixels) sent on this attachment, to suppress duplicate frames.
+    reported_grid: Option<Grid>,
+    /// True after one Resize was sent during the current input flight window.
+    resize_in_flight: bool,
+    /// True when a newer grid is waiting for the next Ack to flush without overflowing the FIFO.
     resize_pending: bool,
 }
 
@@ -441,6 +443,7 @@ impl State {
         if let Some(attachment) = &mut self.attachment {
             attachment.ready = false;
             attachment.reported_grid = None;
+            attachment.resize_in_flight = false;
             attachment.resize_pending = false;
         }
     }
@@ -489,6 +492,7 @@ impl State {
             head: 0,
             ready: false,
             reported_grid: None,
+            resize_in_flight: false,
             resize_pending: false,
         });
         update
@@ -730,24 +734,25 @@ impl Attachment {
         Ok(())
     }
 
-    /// Emit a Resize frame only when the cell grid changed and no input is in flight.
-    /// Otherwise mark a pending resize to flush once in-flight input drains.
+    /// Emit a Resize frame whenever cells or pixels changed, allowing at most one
+    /// Resize per input-flight/Ack cycle so drags never starve behind a long paste
+    /// and never overflow the server's 8-slot FIFO (`INPUT_FLIGHT` = 4 + 1 <= 8).
     fn maybe_report_resize(
         &mut self,
         grid: Grid,
         update: &mut TerminalUpdate,
     ) -> Result<(), TerminalError> {
-        let dims = (grid.cols, grid.rows);
-        if self.reported_grid == Some(dims) {
+        if self.reported_grid == Some(grid) {
             self.resize_pending = false;
             return Ok(());
         }
-        if !self.flight.is_empty() {
+        if !self.flight.is_empty() && self.resize_in_flight {
             self.resize_pending = true;
             return Ok(());
         }
         grid.report(self.stream, update)?;
-        self.reported_grid = Some(dims);
+        self.reported_grid = Some(grid);
+        self.resize_in_flight = !self.flight.is_empty();
         self.resize_pending = false;
         Ok(())
     }
@@ -778,7 +783,8 @@ impl Attachment {
                 }
                 if self.ready {
                     self.flush_input(update)?;
-                    if self.resize_pending && self.flight.is_empty()
+                    self.resize_in_flight = false;
+                    if self.resize_pending
                         && let Some(grid) = grid
                     {
                         self.maybe_report_resize(grid, update)?;
@@ -1298,24 +1304,31 @@ mod tests {
         // First cell-grid resize emits one Frame::Resize.
         let first = client.resize(80, 24, 800, 600).unwrap();
         assert_eq!(first.messages.len(), 1);
-        // Pixel-only drag at the same (cols, rows) emits nothing.
+        // Exact duplicate emits nothing.
+        let duplicate = client.resize(80, 24, 800, 600).unwrap();
+        assert_eq!(duplicate.messages, [] as [Vec<u8>; 0]);
+        // Pixel-only change at the same (cols, rows) IS sent so host px_w/px_h stays accurate (P3-1).
         let pixel_only = client.resize(80, 24, 804, 603).unwrap();
-        assert_eq!(pixel_only.messages, [] as [Vec<u8>; 0]);
+        assert_eq!(pixel_only.messages.len(), 1);
 
-        // Start a paste that fills the input flight window.
+        // Start a paste that keeps input in flight across multiple Acks.
         let paste = client.input(vec![b'a'; MAX_INPUT_FRAME * 2]).unwrap();
         assert_eq!(paste.messages.len(), 2);
 
-        // Rapid cell-grid drags while input is in flight emit zero Resize frames.
-        for cols in 81..=100 {
+        // First resize during in-flight paste sends immediately (never starves behind paste, P3-2);
+        // subsequent rapid drags coalesce into one pending resize until the next Ack.
+        let first_drag = client.resize(81, 25, 810, 625).unwrap();
+        assert_eq!(first_drag.messages.len(), 1);
+        for cols in 82..=100 {
             let drag = client.resize(cols, 25, cols * 10, 625).unwrap();
             assert!(
                 drag.messages.is_empty(),
-                "resize during in-flight input must be coalesced"
+                "further resizes in the same flight cycle must be coalesced"
             );
         }
 
-        // Partial Ack still has 1 frame in flight -> still no Resize frame.
+        // First Ack frees a FIFO slot while 1 input chunk is still in flight -> flushes the
+        // coalesced Resize immediately without waiting for flight to drain completely (P3-2).
         let partial = receive(
             &client,
             1,
@@ -1323,19 +1336,9 @@ mod tests {
                 in_seq_acked: MAX_INPUT_FRAME as u64,
             },
         );
-        assert_eq!(partial.messages, [] as [Vec<u8>; 0]);
-
-        // Final Ack drains flight -> emits exactly one coalesced Resize for the final grid.
-        let drained = receive(
-            &client,
-            1,
-            &Frame::Ack {
-                in_seq_acked: (MAX_INPUT_FRAME * 2) as u64,
-            },
-        );
-        assert_eq!(drained.messages.len(), 1);
+        assert_eq!(partial.messages.len(), 1);
         assert!(matches!(
-            decode_muxed_frame(&drained.messages[0]).unwrap().frame,
+            decode_muxed_frame(&partial.messages[0]).unwrap().frame,
             Frame::Resize {
                 cols: 100,
                 rows: 25,
@@ -1343,5 +1346,15 @@ mod tests {
                 px_h: 625,
             }
         ));
+
+        // Final Ack has no pending resize left.
+        let drained = receive(
+            &client,
+            1,
+            &Frame::Ack {
+                in_seq_acked: (MAX_INPUT_FRAME * 2) as u64,
+            },
+        );
+        assert_eq!(drained.messages, [] as [Vec<u8>; 0]);
     }
 }

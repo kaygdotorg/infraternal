@@ -165,9 +165,15 @@ class SignStaged(unittest.TestCase):
         contents = self.stage / "image/Infraternal.app/Contents"
         (contents / "Helpers").mkdir(parents=True)
         (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "kayg.infraternal.mac"}))
+        def fake_cert(cn):
+            raw = cn.encode("utf-8")
+            return b"\x30\x00\x06\x03\x55\x04\x03\x0c" + bytes([len(raw)]) + raw
+        self.fake_cert = fake_cert
         self.profile = self.folder / "app.provisionprofile"
         self.profile.write_bytes(plistlib.dumps({
             "TeamIdentifier": [TEAM],
+            "Platform": ["OSX"],
+            "DeveloperCertificates": [fake_cert("Developer ID Application: Stand-in (FAKETEAM01)")],
             "ExpirationDate": datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=30),
             "Entitlements": {
                 "com.apple.application-identifier": APP_ID,
@@ -277,6 +283,18 @@ class SignStaged(unittest.TestCase):
             (
                 "mismatched-app-id-prefix",
                 {**base, "Entitlements": {**base["Entitlements"], "com.apple.application-identifier": "OTHERTEAM1.kayg.infraternal.mac"}},
+            ),
+            (
+                "mac-app-store-cert",
+                {**base, "DeveloperCertificates": [self.fake_cert("3rd Party Mac Developer Application: Stand-in (FAKETEAM01)")]},
+            ),
+            (
+                "apple-distribution-cert",
+                {**base, "DeveloperCertificates": [self.fake_cert("Apple Distribution: Stand-in (FAKETEAM01)")]},
+            ),
+            (
+                "wrong-platform",
+                {**base, "Platform": ["iOS"]},
             ),
         ]
         for label, bad in cases:

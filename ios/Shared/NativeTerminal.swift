@@ -202,7 +202,9 @@ final class TerminalMetalRenderer: NSObject, MTKViewDelegate {
     private var drawing = false
     /// The engine or view changed since the last submission.
     private var dirty = true
-    /// The last cell grid reported to the host; pixel-only drags do not send resizes.
+    /// The last backing size reported to the host; pixel changes are paced in Rust.
+    private var geometry: SIMD2<UInt16> = .zero
+    /// The last cell grid fitted into the local terminal engine.
     private var grid: SIMD2<UInt16> = .zero
 
     /// Compile the small glyph pipeline once and reserve one reusable instance buffer.
@@ -256,6 +258,7 @@ final class TerminalMetalRenderer: NSObject, MTKViewDelegate {
         if atlas == nil || abs(nextScale - scale) > 0.05 {
             atlas = TerminalAtlas(device: device, scale: nextScale)
             scale = nextScale
+            geometry = .zero
             grid = .zero
         }
         guard let atlas else { return }
@@ -268,6 +271,9 @@ final class TerminalMetalRenderer: NSObject, MTKViewDelegate {
         if grid != nextGrid {
             grid = nextGrid
             screen.fit(cols: cols, rows: rows, cell: atlas.cell)
+        }
+        if geometry != fit {
+            geometry = fit
             resize(cols, rows, fit.x, fit.y)
         }
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
