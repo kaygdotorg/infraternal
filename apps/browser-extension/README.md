@@ -8,6 +8,50 @@ From this directory, run `bun test` and then `bun run build.ts https://your-depl
 
 Each build selects one HTTPS deployment provisionally. The toolbar action asks the browser for that host only. It registers a top-frame content script and opens the product. The worker and content script check the full origin including the port. They refuse private windows. The user can set the optional shortcut in their browser. Chromium 148 or later supplies structured clone for binary frames. Firefox already uses structured clone. Both browsers copy the frame at the extension process boundary.
 
+## Website releases and updates (D426)
+
+The public website can host versioned packages, release notes, and update
+feeds. A linked profile connects to the person's own infraternal node.
+Keep the extension JavaScript and WASM inside each signed package. The
+website and node can supply data and ordinary web pages. Extension
+signing requires the package to contain the code it executes.
+[Chrome remote code policy](https://developer.chrome.com/docs/extensions/develop/migrate/remote-hosted-code) ·
+[Firefox add-on policies](https://extensionworkshop.com/documentation/publish/add-on-policies/)
+
+| Browser | Website install and automatic update |
+| --- | --- |
+| Firefox desktop | Get each XPI signed by Mozilla on the unlisted distribution channel. Serve it from the website with `Content-Type: application/x-xpinstall`. Set `browser_specific_settings.gecko.update_url` to a stable HTTPS `updates.json`. Use one add-on ID and publish higher versions by putting the new signed XPI at a versioned HTTPS URL before updating the feed. |
+| Google Chrome on Linux | Serve a CRX with `Content-Type: application/x-chrome-extension`. Keep the signing key and extension ID stable. The manifest's HTTPS `update_url` points at an XML feed with the ID, version and CRX URL. Linux supports off-store packed installs. Its external extension configuration can also point at the feed. |
+| Managed Google Chrome on macOS or Windows | An administrator can install the self-hosted CRX through enterprise policy on an eligible enrolled device. macOS requires MDM, MCX domain management or Chrome Enterprise Core. Windows requires AD, Entra ID (Azure AD), or Chrome Enterprise Core. With `ExtensionInstallForcelist`, the policy URL sets the first install and the package URL normally sets later updates. Use `ExtensionSettings.override_update_url` when policy must control the feed after install. |
+| Unmanaged Google Chrome on macOS or Windows | Chrome blocks off-store CRX installs. Use the unpacked ZIP for manual dogfood. If automatic updates are required before a public listing, the website can link to an unlisted Chrome Web Store entry once the owner approves submission. Chrome installs and updates through the Store. |
+
+[Firefox self-distribution](https://extensionworkshop.com/documentation/publish/self-distribution/) ·
+[Firefox HTTPS update feeds](https://extensionworkshop.com/documentation/manage/updating-your-extension/) ·
+[Chrome distribution](https://developer.chrome.com/docs/extensions/how-to/distribute) ·
+[Chrome Linux hosting](https://developer.chrome.com/docs/extensions/how-to/distribute/host-on-linux) ·
+[Chrome force-install policy](https://chromium.googlesource.com/chromium/src/+/main/components/policy/resources/templates/policy_definitions/Extensions/ExtensionInstallForcelist.yaml) ·
+[Chrome update override](https://chromium.googlesource.com/chromium/src/+/main/components/policy/resources/templates/policy_definitions/Extensions/ExtensionSettings.yaml) ·
+[Chrome Store visibility](https://developer.chrome.com/docs/webstore/cws-dashboard-distribution)
+
+Use a stable update feed on the public site. Test install of version N
+and a browser-driven update to N+1 on each supported channel. Confirm
+that the profile identity, Pause, and site grant persist. Test a missing
+package and an invalid signature. Release fixes at a higher version so
+the automatic updater can deliver them. Browser update checks are
+periodic. Verify the installed version before switching the test node.
+
+Later public listings can coexist with the website downloads. An
+installed Firefox XPI keeps using its configured feed. Keep that feed
+online if website users should stay on it. For a move to AMO, test a
+signed same-ID update from the old feed that removes `update_url`.
+Check the next update from AMO before retiring the old feed.
+[Firefox feed retention](https://extensionworkshop.com/documentation/manage/updating-your-extension/) ·
+[Firefox channel transition](https://extensionworkshop.com/documentation/publish/distribute-manifest-versions/)
+
+The preview packages in this branch are unsigned. This note records the
+distribution path. A signed install and automatic update still need a
+release test. Clipboard scope is open under D426.
+
 ## Connections and terminal integration
 
 The product calls `src/tab.ts` from the account and terminal actions. A linked profile appears under its account. A new profile starts paused while enrollment is pending. After the person approves it in the product, the product passes the one-use ticket to the extension. Credentials used for signing into the product stay in that tab. Connection Details should identify the extension path and show the server path after a drop. A missing or refused extension route leaves the tab peer or server route available.
