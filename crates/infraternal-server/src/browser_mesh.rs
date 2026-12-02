@@ -325,21 +325,22 @@ async fn upgrade_relay(
         _ => None,
     };
 
-    let (revoked_rx, revocation_guard) = if let Some((account_id, session_token)) = session_binding
-    {
-        let Some((rx, guard)) = state.revocations.register(account_id, session_token) else {
-            return StatusCode::TOO_MANY_REQUESTS.into_response();
+    let (revoked_rx, revocation_guard, fallback_revoked_tx) =
+        if let Some((account_id, session_token)) = session_binding {
+            let Some((rx, guard)) = state.revocations.register(account_id, session_token) else {
+                return StatusCode::TOO_MANY_REQUESTS.into_response();
+            };
+            (rx, Some(guard), None)
+        } else {
+            let (tx, rx) = watch::channel(false);
+            (rx, None, Some(tx))
         };
-        (rx, Some(guard))
-    } else {
-        let (_tx, rx) = watch::channel(false);
-        (rx, None)
-    };
 
     ws.max_message_size(RELAY_WS_MAX_MESSAGE)
         .max_frame_size(RELAY_WS_MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let _guard = revocation_guard;
+            let _fallback_tx = fallback_revoked_tx;
             let mut stream = WsByteStream::new(socket, PRE_AUTH_READ_BUDGET);
             let budget_lifted = stream.budget_lifted_flag();
             let result = state
@@ -585,7 +586,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let cookie = format!("infraternal_session={token}");
+        let cookie = format!("__Host-infraternal={token}");
         (auth, user_id, cookie)
     }
 
