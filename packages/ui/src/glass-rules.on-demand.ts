@@ -15,6 +15,10 @@
 import { CARD_LEVELS, activeGlass, GLASS_ADAPT_VARS, TINT_USERS, THEMES, glassTint, levelName, levelOpacity, mix, type Theme } from "./themes";
 import { ADAPT_LIMIT, ANY_BACKDROP, MAX_DRIFT, MAX_SHIFT, hexToRgb, luminanceOf, solveGlass, type BackdropRange, type GlassFills, type GlassRole, type GlassSolution } from "./glass-contrast";
 
+// The product loads the glass solver and its colour roles through this same lazy boundary.
+export { GLASS_CEILING, MAX_DRIFT, MAX_SHIFT, hexToRgb, luminanceOf, solveGlass, type BackdropRange, type GlassSolution, type Rgb } from "./glass-contrast";
+export { cardSurface, contrast, repair, rolesOf } from "./theme-audit";
+
 /**
  * The fill opacity a glass card starts from: the active look's tint (0 to 1) when the root carries a look, else `undefined`.
  * Read from the root's own `--look-tint`, which `applyLook` writes, so nothing has to be told when a look changes.

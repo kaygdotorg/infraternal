@@ -3,7 +3,7 @@
 import { isAccent } from "../../../../packages/ui/src/accent-picker";
 import { fontById } from "../../../../packages/ui/src/fonts";
 import { loadUiFont, uiFontStack } from "../../../../packages/ui/src/ui-fonts";
-import { contrast, repair } from "../../../../packages/ui/src/theme-audit";
+import { contrast, repair } from "../../../../packages/ui/src/glass-rules.on-demand";
 import { THEMES } from "../../../../packages/ui/src/themes";
 import { DEFAULT_SHELL_APPEARANCE, lookBridge, themeStore } from "../canvas/themes/controller";
 

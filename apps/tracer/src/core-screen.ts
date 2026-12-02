@@ -153,7 +153,7 @@ export interface CoreScreen {
    */
   addPaletteSearch(search: (query: string) => Promise<PaletteEntry[]>): () => void;
   /** Uses the shared search catalogue during this shell's lifetime. */
-  usePaletteIndex(create: () => ReturnType<typeof createPaletteIndex>): () => void;
+  usePaletteIndex(create: (labelOf: (entry: PaletteEntry) => string) => ReturnType<typeof createPaletteIndex>): () => void;
   /** Refreshes visible contextual rows after authoritative data changes, keeping the query and selected action. */
   refreshPalette(): void;
   /**
@@ -660,7 +660,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   let extraRows: PaletteEntry[] = [];
   let searchTurn = 0;
   let visibleEntries: PaletteEntry[] = [];
-  let createIndex: (() => ReturnType<typeof createPaletteIndex>) | undefined;
+  let createIndex: Parameters<CoreScreen["usePaletteIndex"]>[0] | undefined;
   let paletteIndex: ReturnType<typeof createPaletteIndex> | undefined;
   let indexedRows: PaletteEntry[] = [];
   let indexedQuery: string | undefined;
@@ -744,7 +744,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   /** Replaces the worker catalogue only when its scope or its providers change. */
   const indexEntries = (): void => {
     if (!createIndex) return;
-    paletteIndex ??= createIndex();
+    paletteIndex ??= createIndex((entry) => titled(entry, false).label);
     paletteIndex.replace(scopedEntries ?? entries);
     indexedQuery = undefined;
     indexedRows = [];

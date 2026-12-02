@@ -7,7 +7,7 @@
  * same control. It only draws and reports: the caller applies and stores the colour.
  */
 import { THEMES } from "./themes";
-import { cardSurface, contrast } from "./theme-audit";
+import { cardSurface, contrast } from "./glass-rules.on-demand";
 
 /** The swatches offered besides the theme's own accent. */
 const SWATCHES = [

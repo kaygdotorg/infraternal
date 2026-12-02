@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Adapts the command palette's display rows to the D425 worker catalogue. */
 import type { PaletteEntry } from "./core-screen";
-import { titled } from "./palette-entry";
 import type { SearchIndex, SearchRow } from "./search-contract";
 
 /** The result window requested at a time as the user reads or steps through the list. */
 const PAGE_SIZE = 64;
 
 /** One palette open owns one catalogue and releases it on close. */
-export function createPaletteIndex(index: SearchIndex) {
+export function createPaletteIndex(index: SearchIndex, labelOf: (entry: PaletteEntry) => string) {
   let previousKeys = new Map<string, number>();
   let nextId = 0;
   let entries = new Map<number, PaletteEntry>();
@@ -20,7 +19,7 @@ export function createPaletteIndex(index: SearchIndex) {
     const values = new Map<number, PaletteEntry>();
     const counts = new Map<string, number>();
     const searchRows: SearchRow[] = rows.map((entry) => {
-      const { label } = titled(entry, false);
+      const label = labelOf(entry);
       const key = JSON.stringify([entry.action, entry.group, label]);
       const occurrence = counts.get(key) ?? 0;
       counts.set(key, occurrence + 1);

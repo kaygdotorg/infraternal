@@ -367,7 +367,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
   const offRoutes = onRoutesSource(refresh);
   const offUpdates = onUpdatesSource(refresh);
   const search = deps.createSearchIndex;
-  const stopIndex = search && deps.core.usePaletteIndex(() => createPaletteIndex(search()));
+  const stopIndex = search && deps.core.usePaletteIndex((labelOf) => createPaletteIndex(search(), labelOf));
   return () => {
     stopProvider();
     stopIndex?.();

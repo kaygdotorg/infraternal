@@ -16,7 +16,7 @@
  *   above 4.5:1 contrast across every colour scheme (D365).
  */
 import { hexToOklab, oklabToHex } from "./color";
-import { hexToRgb, type BackdropRange, type Rgb } from "./glass-contrast";
+import { hexToRgb, type BackdropRange, type Rgb } from "./glass-rules.on-demand";
 import type { Theme } from "./themes";
 
 /** The two shader-backed background families offered in Settings -> Appearance. */

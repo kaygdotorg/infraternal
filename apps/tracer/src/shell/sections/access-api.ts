@@ -2,7 +2,6 @@
 /** Read and write access rules through the same actions used by other infraternal surfaces. */
 import type { MeshTrafficPolicy } from "../../../../../packages/protocol/src/mesh";
 import { ActionRefused } from "../../connection";
-import { ACTION, networkGrantId } from "../../canvas/mesh/protocol";
 
 /** The signed-in action transport. The service checks all rule permissions. */
 export interface AccessActions {
@@ -127,11 +126,13 @@ export async function previewRule(actions: AccessActions, change: RuleDraft | st
 
 /** Delete by the server's canonical name after the person reads the removal preview. */
 export async function deleteRule(actions: AccessActions, name: string): Promise<void> {
+  const { ACTION } = await import("../../canvas/mesh/api-load.on-demand");
   await actions.call(ACTION.remove, { name });
 }
 
 /** Send the same rule that the person reviewed. */
 export async function addRule(actions: AccessActions, draft: RuleDraft): Promise<string> {
+  const { ACTION, networkGrantId } = await import("../../canvas/mesh/api-load.on-demand");
   const reply = await actions.call(ACTION.create, { ...draft });
   if (!natural(reply.grant_id)) throw new Error("The server did not return the new rule ID.");
   return networkGrantId(reply.grant_id);

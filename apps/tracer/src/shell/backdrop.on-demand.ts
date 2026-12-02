@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Mounts the product's still Mesh and Silk backgrounds beneath the shell. */
-import { createShaderBackdropHost } from "../../../../packages/ui/src/shader-backdrop";
 import { THEMES } from "../../../../packages/ui/src/themes";
 import { isShaderBackground } from "../canvas/themes/backgrounds";
+import { createShaderBackdropHost } from "../canvas/themes/gradients";
 import { themeStore } from "../canvas/themes/controller";
 
 /** Follows the selected theme until this shell is disposed. */

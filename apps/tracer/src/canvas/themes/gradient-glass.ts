@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Solves contrast for the translucent window and card materials over built-in gradients (D365, #694). */
-import { GLASS_CEILING, MAX_DRIFT, MAX_SHIFT, hexToRgb, solveGlass, type BackdropRange, type GlassSolution, type Rgb } from "../../../../../packages/ui/src/glass-contrast";
-import { glassFills, glassRoles } from "../../../../../packages/ui/src/glass-rules.on-demand";
-import { shaderBackdropBounds } from "../../../../../packages/ui/src/shader-backdrop";
-import { rolesOf } from "../../../../../packages/ui/src/theme-audit";
+import { GLASS_CEILING, MAX_DRIFT, MAX_SHIFT, glassFills, glassRoles, hexToRgb, rolesOf, solveGlass, type BackdropRange, type GlassSolution, type Rgb } from "../../../../../packages/ui/src/glass-rules.on-demand";
 import { glassTint, mix, type Ansi, type Theme } from "../../../../../packages/ui/src/themes";
-import { gradientsFor, isShaderBackground } from "./gradients";
+import { gradientsFor, isShaderBackground, shaderBackdropBounds } from "./gradients";
 
 /** The two glass materials and the terminal palette repaired against the window. */
 export interface GradientGlass {
