@@ -42,9 +42,13 @@ test("the compact dock keeps one existing mount across window steps", async ({ p
   const terminal = shell.locator("[data-interactive]");
   await expect(terminal.locator(".terminal-host")).toBeVisible();
   const slot = await terminal.getAttribute("data-window-id");
-  await shell.getByRole("button", { name: "Previous window", exact: true }).click();
+  const picker = shell.locator(".sh-dock-pill");
+  const terminalName = await picker.innerText();
+  await picker.click();
+  await page.getByRole("menuitem", { name: "Console", exact: true }).click();
   await expect(terminal).toBeHidden();
-  await shell.getByRole("button", { name: "Next window", exact: true }).click();
+  await picker.click();
+  await page.getByRole("menuitem", { name: terminalName, exact: true }).click();
   await expect(terminal).toHaveAttribute("data-window-id", slot!);
   await expect(terminal.locator(".terminal-host")).toBeVisible();
 });

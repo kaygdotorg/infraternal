@@ -8,8 +8,7 @@ import type { SettingsPanelContext } from "../canvas/views/settings-body.on-dema
 import type { RowsSource } from "../canvas/settings-rows/source";
 import type { MeshSource } from "../canvas/mesh/source";
 import { mountShell, sectionLabel, type Shell } from "./index";
-import { createShellLayout, mountShellStrip } from "./layout";
-import { mountShellPhone } from "./phone";
+import { createShellLayout } from "./layout";
 import { createWindowRegistry } from "./registry";
 import type { AddHostServices } from "./sections/add-host";
 import { registerDocs } from "./sections/docs";
@@ -66,11 +65,12 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const [
     { mountShellAppearance }, { mountShellBackdrop },
     { addHostTarget, registerAddHosts }, { consoleNavigation, registerConsole },
-    { registerMesh }, { mountQuickTerminal }, { registerSettings },
+    { registerMesh }, { mountQuickTerminal }, { registerSettings }, { mountShellPhone }, { mountShellStrip },
   ] = await Promise.all([
     import("./appearance"), import("./backdrop.on-demand"),
     import("./sections/add-host"), import("./sections/console"),
     import("./sections/mesh"), import("./sections/quick-terminal"), import("./sections/settings"),
+    import("./phone"), import("./window-strip"),
   ]);
   if (isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
   const { core, connection, mesh } = services;
