@@ -1661,6 +1661,17 @@ async fn scoped_root_approval_is_bound_to_the_target_and_single_use() {
         mode: InstallMode::Root,
         root_consent: true,
     };
+    let issued = f
+        .auth
+        .request_scoped_root_install(
+            &identity,
+            &target,
+            None,
+            infraternal_plugin_api::authority::Surface::Api,
+            NOW,
+        )
+        .await
+        .unwrap();
     let RootDecision::Needed(asked) = f
         .auth
         .admit_scoped_root_install(
@@ -1675,7 +1686,9 @@ async fn scoped_root_approval_is_bound_to_the_target_and_single_use() {
     else {
         panic!("root work reached admission before owner approval");
     };
-    let code = str_field(&asked, "request");
+    assert_eq!(issued.request_id, asked.request_id);
+    assert_eq!(issued.approval_url, asked.approval_url);
+    let code = &asked.request_id;
     let ceremony = f
         .auth
         .action_approvals
@@ -1713,7 +1726,7 @@ async fn scoped_root_approval_is_bound_to_the_target_and_single_use() {
     else {
         panic!("changed destination inherited approval");
     };
-    assert_ne!(replacement["request"], asked["request"]);
+    assert_ne!(replacement.request_id, asked.request_id);
     assert!(matches!(
         f.auth
             .admit_scoped_root_install(

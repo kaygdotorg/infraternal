@@ -10,6 +10,9 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
+/// The registry action that owns a root install intent.
+const ROOT_ACTION: &str = "ssh.start";
+
 /// Hosts scope that can ask for the root install. The owner still supplies the proof.
 #[cfg(feature = "ssh")]
 const ROOT_SCOPE: &str = "hosts:write";
@@ -131,7 +134,7 @@ impl Command {
             Self::Cancel { .. } => infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS[2].1.id,
             Self::Remove { .. } => infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS[3].1.id,
             #[cfg(feature = "ssh")]
-            Self::RootInstall { .. } => "ssh.root.install",
+            Self::RootInstall { .. } => ROOT_ACTION,
         }
     }
 
@@ -250,6 +253,31 @@ struct Entry {
     state: State,
 }
 
+/// Information the event route attaches to a checked challenge.
+pub(crate) struct ApprovalDelivery {
+    /// Opaque request code. The approval and result endpoints do their own authority checks.
+    pub(crate) request_id: String,
+    /// The configured product origin and the pending request fragment.
+    pub(crate) approval_url: String,
+    /// The comparison code printed by the requesting adapter.
+    pub(crate) user_code: String,
+    /// Request deadline, used when the stream has to wait for this exact approval.
+    pub(crate) expires: i64,
+}
+
+impl ApprovalDelivery {
+    /// Present the delivery in the existing clients until the typed event is integrated.
+    pub(crate) fn legacy_event(&self) -> Value {
+        json!({
+            "code": "approval_needed",
+            "request": self.request_id,
+            "approval_url": self.approval_url,
+            "user_code": self.user_code,
+            "expires": self.expires,
+        })
+    }
+}
+
 /// Short-lived CLI requests shared by the runtime auth adapter.
 #[derive(Clone, Default)]
 pub(super) struct PeopleCommands(Arc<Mutex<HashMap<String, Entry>>>);
@@ -299,6 +327,7 @@ impl PeopleCommands {
         let command = request.resolve(auth, now).await?;
         self.issue(auth, key, person, device, command, source, now)
             .await
+            .map(|delivery| delivery.legacy_event())
     }
 
     /// Use the same cap, binding and link contract for every pending action.
@@ -311,7 +340,7 @@ impl PeopleCommands {
         command: Command,
         source: ApprovalSource,
         now: i64,
-    ) -> Result<Value> {
+    ) -> Result<ApprovalDelivery> {
         let secret = random();
         let request = hash(&secret);
         // Derive the ceremony binding from the typed, immutable command and a
@@ -322,12 +351,7 @@ impl PeopleCommands {
             "infraternal/approval/v1|{request}|{argument_hash}"
         ));
         let action = command.action();
-        let expires = now
-            + if action == "ssh.root.install" {
-                600
-            } else {
-                CEREMONY
-            };
+        let expires = now + if action == ROOT_ACTION { 600 } else { CEREMONY };
         let mut pending = self.0.lock().await;
         pending.retain(|_, entry| {
             let deadline = if matches!(entry.state, State::Running) {
@@ -341,7 +365,7 @@ impl PeopleCommands {
             deadline > now
         });
         #[cfg(feature = "ssh")]
-        if action == "ssh.root.install"
+        if action == ROOT_ACTION
             && let Some(entry) = pending
                 .values()
                 .find(|entry| entry.grant.key == key && entry.argument_hash == argument_hash)
@@ -405,19 +429,18 @@ impl PeopleCommands {
     }
 
     /// Show the pending request. The code only names the review; it cannot approve.
-    fn approval_needed(auth: &Auth, secret: &str, action: &str, expires: i64) -> Value {
-        let fragment = if action == "ssh.root.install" {
+    fn approval_needed(auth: &Auth, secret: &str, action: &str, expires: i64) -> ApprovalDelivery {
+        let fragment = if action == ROOT_ACTION {
             "action-approval"
         } else {
             "people-request"
         };
-        json!({
-            "code": "approval_needed",
-            "request": secret,
-            "approval_url": format!("{}/#{fragment}={secret}", auth.origin()),
-            "user_code": &secret[..8],
-            "expires": expires,
-        })
+        ApprovalDelivery {
+            request_id: secret.to_owned(),
+            approval_url: format!("{}/#{fragment}={secret}", auth.origin()),
+            user_code: secret[..8].to_owned(),
+            expires,
+        }
     }
 
     /// Show the exact request only to its original key's account.
@@ -534,7 +557,7 @@ impl PeopleCommands {
                         && matches!(entry.state, State::Pending)
                 })
                 .ok_or(Error::Denied)?;
-            if entry.grant.action == "ssh.root.install" {
+            if entry.grant.action == ROOT_ACTION {
                 return Err(Error::Denied);
             }
             entry.state = State::Running;
@@ -614,7 +637,7 @@ impl PeopleCommands {
         };
         if entry.grant.key != key
             || entry.grant.person != person
-            || (entry.grant.action == "ssh.root.install") != root
+            || (entry.grant.action == ROOT_ACTION) != root
         {
             return Err(Error::Denied);
         }
@@ -651,13 +674,14 @@ impl PeopleCommands {
              FROM mesh_audit WHERE user_id=? AND resource=?
              AND action IN ('approval.run','approval.refused','approval.asked','approval.expired')
              AND json_extract(detail_json,'$.key')=?
-             AND (json_extract(detail_json,'$.action')='ssh.root.install')=?
+             AND (json_extract(detail_json,'$.action')=?)=?
              AND json_extract(detail_json,'$.expires')+?>MAX(?,unixepoch())
              ORDER BY id DESC LIMIT 1",
         )
         .bind(person)
         .bind(request)
         .bind(key)
+        .bind(ROOT_ACTION)
         .bind(root)
         .bind(super::people::APPROVAL_RETRY_SECONDS)
         .bind(now)

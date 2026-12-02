@@ -29,7 +29,7 @@ mod people_ca;
 #[cfg(feature = "remote")]
 mod people_command;
 #[cfg(all(feature = "remote", feature = "ssh"))]
-pub(crate) use people_command::RootDecision;
+pub(crate) use people_command::{ApprovalDelivery, RootDecision};
 /// Account retirement and durable host login cleanup.
 #[cfg(feature = "remote")]
 mod people_removal;
@@ -310,6 +310,27 @@ impl Auth {
     ) -> Result<()> {
         self.action_approvals
             .finish_root(self, request, succeeded, now)
+            .await
+    }
+
+    /// Issue the delivery for the common event route's scoped root challenge.
+    #[cfg(all(feature = "remote", feature = "ssh"))]
+    pub(crate) async fn request_scoped_root_install(
+        &self,
+        identity: &crate::api_actions::AuthorizedKey,
+        target: &infraternal_plugin_ssh::model::Target,
+        address: Option<std::net::IpAddr>,
+        surface: infraternal_plugin_api::authority::Surface,
+        now: i64,
+    ) -> Result<ApprovalDelivery> {
+        self.action_approvals
+            .issue_root(
+                self,
+                identity,
+                target,
+                people_command::ApprovalSource { address, surface },
+                now,
+            )
             .await
     }
 

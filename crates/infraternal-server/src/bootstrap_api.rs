@@ -641,16 +641,13 @@ async fn run(
                         } else {
                             Err(crate::auth::Error::Invalid)
                         };
-                        if let Ok(crate::auth::RootDecision::Needed(value)) = &decision {
-                            let Some(request) = value["request"].as_str() else {
-                                return Err(SocketFailure::AuthorityUnavailable);
-                            };
-                            let mut approval = api.auth.action_approval_events(request);
-                            let expires = value["expires"].as_i64().ok_or(SocketFailure::AuthorityUnavailable)?;
+                        if let Ok(crate::auth::RootDecision::Needed(delivery)) = &decision {
+                            let mut approval = api.auth.action_approval_events(&delivery.request_id);
+                            let expires = delivery.expires;
                             let remain = expires.saturating_sub(authorized_at);
                             let deadline = tokio::time::sleep(Duration::from_secs(remain.clamp(0, 600).unsigned_abs()));
                             tokio::pin!(deadline);
-                            send_live(socket, &api, &owner, token, &mut revocation, Some(value.to_string()), key_identity).await?;
+                            send_live(socket, &api, &owner, token, &mut revocation, Some(delivery.legacy_event().to_string()), key_identity).await?;
                             // Subscribe before rechecking to cover an approval
                             // sent between the response and the start of the wait.
                             loop {
@@ -692,7 +689,7 @@ async fn run(
                                 root_approval = Some(request);
                                 None
                             }
-                            Ok(crate::auth::RootDecision::Needed(value)) => Some(value),
+                            Ok(crate::auth::RootDecision::Needed(delivery)) => Some(delivery.legacy_event()),
                             Err(crate::auth::Error::Conflict) => Some(serde_json::json!({"error":"This exact root install was already claimed."})),
                             Err(crate::auth::Error::Throttled) => Some(serde_json::json!({"error":"rate_limited"})),
                             Err(_) => Some(serde_json::json!({"error":"Root install approval is unavailable."})),

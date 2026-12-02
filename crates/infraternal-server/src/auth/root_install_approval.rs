@@ -1,7 +1,8 @@
 //! Run one owner-approved root install through the same pending request and receipt store.
 
 use super::{
-    ApprovalSource, Auth, Command, Error, PeopleCommands, ROOT_SCOPE, Result, State, Value, hash,
+    ApprovalDelivery, ApprovalSource, Auth, Command, Error, PeopleCommands, ROOT_ACTION,
+    ROOT_SCOPE, Result, State, hash,
 };
 use zeroize::Zeroizing;
 
@@ -9,7 +10,7 @@ use zeroize::Zeroizing;
 #[cfg(feature = "ssh")]
 pub(crate) enum RootDecision {
     /// The stored request still needs the owner passkey.
-    Needed(Value),
+    Needed(ApprovalDelivery),
     /// The checked request was consumed for its one run.
     Run(String),
 }
@@ -25,17 +26,7 @@ impl PeopleCommands {
         source: ApprovalSource,
         now: i64,
     ) -> Result<RootDecision> {
-        use infraternal_plugin_ssh::model::{InstallMode, TargetAddress};
-        target.validate().map_err(|_| Error::Invalid)?;
-        if target.mode != InstallMode::Root
-            || target.credential.is_some()
-            || !matches!(&target.address, TargetAddress::Manual(_))
-        {
-            return Err(Error::Invalid);
-        }
-        let command = Command::RootInstall {
-            target: target.clone(),
-        };
+        let command = root_command(target)?;
         let argument_hash = Self::arguments(&command)?;
         let mut pending = self.0.lock().await;
         if let Some(entry) = pending.values_mut().find(|entry| {
@@ -92,17 +83,43 @@ impl PeopleCommands {
             return Ok(RootDecision::Run(entry.grant.request.clone()));
         }
         drop(pending);
+        auth.request_scoped_root_install(identity, target, source.address, source.surface, now)
+            .await
+            .map(RootDecision::Needed)
+    }
+
+    /// Issue the link for an already checked root intent. Proof and claim are separate.
+    pub(in crate::auth) async fn issue_root(
+        &self,
+        auth: &Auth,
+        identity: &crate::api_actions::AuthorizedKey,
+        target: &infraternal_plugin_ssh::model::Target,
+        source: ApprovalSource,
+        now: i64,
+    ) -> Result<ApprovalDelivery> {
+        let command = root_command(target)?;
+        let person = auth
+            .api_authorize_key_hash(&identity.key_id, ROOT_SCOPE)
+            .await?;
+        let owner: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1 AND removed_at IS NULL)",
+        )
+        .bind(&person)
+        .fetch_one(&auth.pool)
+        .await?;
+        if !owner || person != identity.person_id {
+            return Err(Error::Denied);
+        }
         self.issue(
             auth,
             identity.key_id.clone(),
-            identity.person_id.clone(),
+            person,
             identity.device.clone(),
             command,
             source,
             now,
         )
         .await
-        .map(RootDecision::Needed)
     }
 
     /// Only the original live owner can attach a verified proof to a root request.
@@ -124,7 +141,7 @@ impl PeopleCommands {
                     && session.user_id == entry.grant.person
                     && passkey.user() == entry.grant.person
                     && entry.grant.expires > now
-                    && entry.grant.action == "ssh.root.install"
+                    && entry.grant.action == ROOT_ACTION
                     && matches!(entry.state, State::Pending)
             })
             .ok_or(Error::Denied)?;
@@ -164,7 +181,7 @@ impl PeopleCommands {
     ) -> Result<()> {
         let mut pending = self.0.lock().await;
         let entry = pending.get(request).ok_or(Error::Denied)?;
-        if !matches!(entry.state, State::Running) || entry.grant.action != "ssh.root.install" {
+        if !matches!(entry.state, State::Running) || entry.grant.action != ROOT_ACTION {
             return Err(Error::Denied);
         }
         let phase = if succeeded {
@@ -191,4 +208,19 @@ impl PeopleCommands {
             State::Finished(Zeroizing::new(serde_json::to_string(&receipt)?));
         Ok(())
     }
+}
+
+/// Validate one explicit root target before deriving its canonical binding.
+fn root_command(target: &infraternal_plugin_ssh::model::Target) -> Result<Command> {
+    use infraternal_plugin_ssh::model::{InstallMode, TargetAddress};
+    target.validate().map_err(|_| Error::Invalid)?;
+    if target.mode != InstallMode::Root
+        || target.credential.is_some()
+        || !matches!(&target.address, TargetAddress::Manual(_))
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(Command::RootInstall {
+        target: target.clone(),
+    })
 }
