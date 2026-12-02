@@ -1,0 +1,294 @@
+//! Same-account inventory and fail-closed revocation on the real HTTP and SQLite paths.
+
+use super::*;
+use axum::http::StatusCode;
+
+/// Give an account a synthetic API key with an explicit device and deadline.
+async fn insert_key(
+    pool: &SqlitePool,
+    token: &str,
+    person: &str,
+    label: &str,
+    scopes: &[&str],
+    now: i64,
+    hard_expires_at: i64,
+) -> String {
+    let id = hash(token);
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,?,?,?,?,?)")
+        .bind(&id)
+        .bind(person)
+        .bind(label)
+        .bind(json!(scopes).to_string())
+        .bind(now)
+        .bind(now + 3600)
+        .bind(hard_expires_at)
+        .execute(pool)
+        .await
+        .unwrap();
+    id
+}
+
+/// A signed-in session with a closed admin window can revoke only its confirmed target.
+#[tokio::test]
+async fn browser_key_revocation_needs_the_name_and_a_live_session() {
+    let f = fixture().await;
+    let id = insert_key(
+        &f.auth.pool,
+        "target-a",
+        &f.user,
+        "runner",
+        &["status:read"],
+        NOW,
+        NOW + 7200,
+    )
+    .await;
+    let other = insert_key(
+        &f.auth.pool,
+        "target-b",
+        &f.user,
+        "runner",
+        &["status:read"],
+        NOW,
+        NOW + 7200,
+    )
+    .await;
+    insert_key(
+        &f.auth.pool,
+        "expired",
+        &f.user,
+        "past",
+        &["status:read"],
+        NOW,
+        NOW - 1,
+    )
+    .await;
+    sqlx::query("UPDATE sessions SET fresh=1")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    f.auth.set_test_http_time(NOW);
+    let app = crate::auth::http::router(f.auth.clone());
+    let cookie = format!("__Host-infraternal={}", f.session);
+    let (status, _, list) = http_post_json_with_cookie(&app, "api-list", json!({}), &cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    let keys = list.as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    assert!(
+        keys.iter()
+            .all(|key| key["device"] == "runner" && key["expires_at"] == NOW + 3600)
+    );
+    let (status, _, preview) =
+        http_post_json_with_cookie(&app, "api-revoke", json!({"id":id}), &cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preview["label"], "Revoke runner");
+    let (status, _, _) = http_post_json_with_cookie(
+        &app,
+        "api-revoke",
+        json!({"id":id,"confirm_name":"wrong"}),
+        &cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        f.auth
+            .api_authorize("target-a", "status:read")
+            .await
+            .unwrap(),
+        f.user
+    );
+    let events = f.auth.revocation_events(&f.user);
+    for changed in [true, false] {
+        let (status, _, result) = http_post_json_with_cookie(
+            &app,
+            "api-revoke",
+            json!({"id":id,"confirm_name":"runner"}),
+            &cookie,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["revoked"], changed);
+    }
+    assert!(events.has_changed().unwrap());
+    assert!(
+        f.auth
+            .api_authorize("target-a", "status:read")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        f.auth.api_list(&f.session, NOW).await.unwrap()[0]["id"],
+        other
+    );
+    let success: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mesh_audit WHERE action='keys.revoke' AND resource=?",
+    )
+    .bind(id)
+    .fetch_one(&f.auth.pool)
+    .await
+    .unwrap();
+    assert_eq!(success, 1);
+}
+
+/// The production router uses the same scoped HTTP path for callers reporting CLI and MCP.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn bearer_key_review_binds_actor_and_target_and_revocation_closes_authority() {
+    let _guard = SERIAL.lock().await;
+    let directory = std::env::temp_dir().join(format!("keys-{}", rand::random::<u64>()));
+    let (agent, _peer) = UnixStream::pair().unwrap();
+    let (app, setup) = router_with_agent(
+        ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            data_dir: directory.clone(),
+            public_origin: ORIGIN.to_owned(),
+            web_root: None,
+            tls: Some(TlsFiles {
+                certificate: PathBuf::from("unused.crt"),
+                private_key: PathBuf::from("unused.key"),
+            }),
+            behind_proxy: false,
+            trusted_proxies: Vec::new(),
+        },
+        EmbeddedAgent::from_test_socket(agent),
+    )
+    .await
+    .unwrap();
+    let (person, _) = register_over_http(&app, &setup).await;
+    let pool = SqlitePoolOptions::new()
+        .connect_with(SqliteConnectOptions::new().filename(directory.join("infraternal.sqlite")))
+        .await
+        .unwrap();
+    let now = crate::runtime::unix_seconds().unwrap();
+    sqlx::query("INSERT INTO users(id,name,username,owner,recovery_hash) VALUES('other','other','other',0,'fixture')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let reader = insert_key(
+        &pool,
+        "reader",
+        &person,
+        "runner",
+        &["keys:read"],
+        now,
+        now + 3600,
+    )
+    .await;
+    let writer = insert_key(
+        &pool,
+        "writer",
+        &person,
+        "runner",
+        &["keys:write"],
+        now,
+        now + 3600,
+    )
+    .await;
+    let foreign = insert_key(
+        &pool,
+        "foreign",
+        "other",
+        "foreign",
+        &["keys:read"],
+        now,
+        now + 3600,
+    )
+    .await;
+    let call = |actor, action, input| key_action_request(&app, actor, action, input);
+    let (status, value) = call("reader", "keys.list", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["keys"].as_array().unwrap().len(), 2);
+    let (status, _) = call("writer", "keys.list", json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call("reader", "keys.revoke", json!({"id":writer,"dry_run":true})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for id in [&foreign, &hash("unknown")] {
+        let (status, _) = call("writer", "keys.revoke", json!({"id":id,"dry_run":true})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    let (status, _) = call(
+        "writer",
+        "keys.revoke",
+        json!({"id":reader,"dry_run":false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, reviewed) =
+        call("writer", "keys.revoke", json!({"id":reader,"dry_run":true})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reviewed["device"], "runner");
+    let (status, _) = call(
+        "writer",
+        "keys.revoke",
+        json!({"id":writer,"dry_run":false,"review_token":reviewed["review_token"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, reviewed) = call("writer", "keys.revoke", json!({"id":reader,"dry_run":true})).await;
+    let commit = json!({"id":reader,"dry_run":false,"review_token":reviewed["review_token"]});
+    sqlx::query("CREATE TRIGGER fail_key_audit BEFORE INSERT ON mesh_audit WHEN new.action='keys.revoke' BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call("writer", "keys.revoke", commit).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        call("reader", "keys.list", json!({})).await.0,
+        StatusCode::OK
+    );
+    sqlx::query("DROP TRIGGER fail_key_audit")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, reviewed) = call("writer", "keys.revoke", json!({"id":reader,"dry_run":true})).await;
+    let commit = json!({"id":reader,"dry_run":false,"review_token":reviewed["review_token"]});
+    let (status, result) = call("writer", "keys.revoke", commit).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["revoked"], true);
+    assert_eq!(
+        call("reader", "keys.list", json!({})).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let audit: (String, String) = sqlx::query_as(
+        "SELECT resource,json_extract(detail_json,'$.source') FROM mesh_audit WHERE action='keys.revoke'",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(audit, (reader, "mcp".to_owned()));
+    sqlx::query("UPDATE users SET removed_at=? WHERE id=?")
+        .bind(now)
+        .bind(person)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call("writer", "keys.revoke", json!({"id":writer,"dry_run":true}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    drop(app);
+    pool.close().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Drive the real bearer adapter. The surface header affects audit attribution only.
+#[cfg(feature = "remote")]
+async fn key_action_request(
+    app: &axum::Router,
+    token: &str,
+    action: &str,
+    input: Value,
+) -> (StatusCode, Value) {
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/v1/actions/{action}"))
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .header("infraternal-surface", "mcp")
+        .body(axum::body::Body::from(input.to_string()))
+        .unwrap();
+    let reply = app.clone().oneshot(request).await.unwrap();
+    let status = reply.status();
+    let body = reply.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}

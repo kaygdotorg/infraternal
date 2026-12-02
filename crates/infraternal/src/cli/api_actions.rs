@@ -140,19 +140,27 @@ pub fn run(
                 let link = data["link"].as_str().unwrap_or_default();
                 let qr = sign_in::terminal_qr(link).unwrap_or_default();
                 Some(format!("{link}\n\n{qr}"))
+            } else if definition.id == "keys.list" && !json_output {
+                Some(key_list_body(&data))
             } else {
                 None
             };
-            let result = CommandResult::new(
-                &command,
-                CommandState::Ready,
-                if data["dry_run"] == true {
+            let message = match definition.id {
+                "keys.list" if data["keys"].as_array().is_some_and(Vec::is_empty) => {
+                    "No API keys.".to_owned()
+                }
+                "keys.revoke" if data["revoked"] == true => format!(
+                    "Revoked {}.",
+                    terminal_safe(data["device"].as_str().unwrap_or("the key")),
+                ),
+                "keys.revoke" => "This key no longer works.".to_owned(),
+                _ if data["dry_run"] == true => {
                     "Dry run: nothing was changed. Run it again without --dry-run to apply."
-                } else {
-                    success_message(definition.id)
-                },
-                data,
-            );
+                        .to_owned()
+                }
+                _ => success_message(definition.id).to_owned(),
+            };
+            let result = CommandResult::new(&command, CommandState::Ready, message, data);
             let result = if let Some(body) = body {
                 result.with_body(body)
             } else {
@@ -195,7 +203,16 @@ fn command_input(
     matches: &ArgMatches,
 ) -> Result<Value, ActionFailure> {
     match action.id {
-        "server.status" | "sessions.list" | "people.list" => Ok(json!({})),
+        "server.status" | "sessions.list" | "people.list" | "keys.list" => Ok(json!({})),
+        "keys.revoke" => {
+            let id = matches
+                .get_one::<String>("id")
+                .filter(|id| infraternal_plugin_api::is_api_key_id(id))
+                .ok_or_else(|| {
+                    ActionFailure::new(Exit::Usage, "Choose a key ID from `infraternal keys list`.")
+                })?;
+            Ok(json!({"id": id, "yes": matches.get_flag("yes")}))
+        }
         "people.invite.request"
         | "people.role.request"
         | "people.cancel.request"
@@ -297,8 +314,8 @@ async fn dispatch(
     match action.id {
         "ssh.start" => add_host(command, server, api_key, input, json_output).await,
         "remote.host.list" => list_hosts(server, api_key, input).await,
-        "remote.host.remove" | "remote.host.forget" => {
-            review_host_change(server, api_key, action.id, input, json_output).await
+        "remote.host.remove" | "remote.host.forget" | "keys.revoke" => {
+            review_change(server, api_key, action.id, input, json_output).await
         }
         "people.invite.request"
         | "people.role.request"
@@ -411,10 +428,10 @@ async fn post_action(
     post_json(server, api_key, &path, input).await
 }
 
-/// D28: removal and Forget show their own dry run before the person (or `--yes`) confirms.
+/// D28: show the named dry run before the person (or `--yes`) confirms.
 /// The mutation repeats the reviewed input with its single-use token, which is never printed.
 /// `--dry-run` stops after the review and changes nothing.
-async fn review_host_change(
+async fn review_change(
     server: &Url,
     api_key: &str,
     action_id: &str,
@@ -430,6 +447,20 @@ async fn review_host_change(
     input["dry_run"] = true.into();
     let mut review = post_action(server, api_key, action_id, &input).await?;
     let token = take_review_token(&mut review);
+    if action_id == "keys.revoke" {
+        if review["id"] != input["id"]
+            || !review["device"].is_string()
+            || !review["active"].is_boolean()
+        {
+            return Err(ActionFailure::new(
+                Exit::Failed,
+                "The server returned an invalid key review.",
+            ));
+        }
+        if review["active"] == false {
+            return Ok(json!({"id": review["id"], "device": review["device"], "revoked": false}));
+        }
+    }
     if review_only {
         return Ok(review);
     }
@@ -442,7 +473,11 @@ async fn review_host_change(
     if !confirm_removal(&review, yes, json_output) {
         return Err(ActionFailure::new(
             Exit::NotAllowed,
-            "Nothing changed. Confirm in a terminal, or check the dry run with `--dry-run` and pass `--yes`.",
+            if action_id == "keys.revoke" {
+                "Nothing changed. Confirm in a terminal, or pass `--yes` if you have reviewed the key."
+            } else {
+                "Nothing changed. Confirm in a terminal, or check the dry run with `--dry-run` and pass `--yes`."
+            },
         )
         .with_details(
             "The action needs a confirmation after its dry run.",
@@ -503,6 +538,57 @@ fn confirm_removal(review: &Value, yes: bool, json_output: bool) -> bool {
         .read_line(&mut answer)
         .is_ok()
         && answer.trim() == "yes"
+}
+
+/// Render the inventory with the shared terminal table while keeping absolute timestamps in JSON.
+fn key_list_body(data: &Value) -> String {
+    use std::{
+        io::IsTerminal as _,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    let Some(keys) = data["keys"].as_array().filter(|keys| !keys.is_empty()) else {
+        return String::new();
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let options = crate::cli::output::RenderOptions::detect(std::io::stdout().is_terminal());
+    let rows: Vec<Vec<String>> = keys
+        .iter()
+        .map(|key| {
+            let scopes = key["scopes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(terminal_safe)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ttl = key["expires_at"].as_u64().unwrap_or(0).saturating_sub(now);
+            let expiry = if ttl >= 86_400 {
+                format!("{}d {}h", ttl / 86_400, ttl % 86_400 / 3_600)
+            } else if ttl >= 3_600 {
+                format!("{}h {}m", ttl / 3_600, ttl % 3_600 / 60)
+            } else {
+                format!("{}m {}s", ttl / 60, ttl % 60)
+            };
+            vec![
+                terminal_safe(key["id"].as_str().unwrap_or_default()),
+                terminal_safe(key["device"].as_str().unwrap_or_default()),
+                scopes,
+                expiry,
+            ]
+        })
+        .collect();
+    infraternal_plugin_api::present::styled_terminal_table(
+        &["ID", "Name", "Scopes", "Expires in"],
+        &rows,
+        0,
+        options.usable_width(),
+        options.terminal,
+        options.color,
+    )
 }
 
 async fn list_hosts(server: &Url, api_key: &str, input: Value) -> Result<Value, ActionFailure> {
@@ -771,6 +857,7 @@ async fn post_json_inner(
             })?,
         )
         .header(CONTENT_TYPE, "application/json")
+        .header("infraternal-surface", "cli")
         .body(Full::new(bytes::Bytes::from(body)))
         .map_err(|_| {
             ActionFailure::new(Exit::Failed, "The server request could not be prepared.")
@@ -852,9 +939,14 @@ fn bad_request_failure(body: &[u8]) -> ActionFailure {
     }
 }
 
-/// Explain Forget's state conflict; keep authentication and other actions' shared diagnostics.
+/// Explain key lookup and Forget state failures in the words used by those commands.
 fn action_status_failure(path: &str, status: StatusCode) -> ActionFailure {
-    if path == "/v1/actions/remote.host.forget" && status == StatusCode::CONFLICT {
+    if path == "/v1/actions/keys.revoke" && status == StatusCode::NOT_FOUND {
+        ActionFailure::new(
+            Exit::NotFound,
+            "Key not found. Check the ID in `infraternal keys list`.",
+        )
+    } else if path == "/v1/actions/remote.host.forget" && status == StatusCode::CONFLICT {
         ActionFailure::new(
             Exit::NotAllowed,
             "This host no longer has pending cleanup. Refresh the host list.",
@@ -944,6 +1036,7 @@ fn success_message(action_id: &str) -> &'static str {
         "remote.host.list" => "The server host list was read.",
         "sessions.list" => "The server session list was read.",
         "people.list" => "People and open invites.",
+        "keys.list" => "API keys.",
         "people.invite.request" => "Invite ready.",
         "people.role.request" => "Role changed.",
         "people.cancel.request" => "Invite cancelled.",

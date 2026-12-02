@@ -97,6 +97,30 @@ The build writes `contracts/generated/actions.json`: every action with its
 schemas. The TypeScript client, the CLI and the MCP server come from this
 file. A test fails if the file is stale.
 
+### API key actions
+
+`keys.list` returns an object with a `keys` array. It requires `keys:read`.
+Each row has a one-way key ID, device name, scopes, effective expiry, and
+optional hard expiry. The caller sees active keys on their own account.
+Key metadata omits join history when the server has no recorded joins.
+
+`keys.revoke` requires `keys:write`. Send `{"id":"…","dry_run":true}` to
+review the key name and effect. Confirm the name once. Send the same ID with
+`dry_run:false` and the review token. The token is single use, lasts 120
+seconds, and is bound to the caller and exact key ID. A retry can review
+the same ID. An inactive key causes no further change. A foreign or unknown
+ID returns 404.
+
+A same-origin session can use `POST /auth/api-list` and
+`POST /auth/api-revoke` for the same account. The revoke route takes
+`{"id":"…"}` for a review and `{"id":"…","confirm_name":"…"}` to commit.
+A live session may revoke even after the admin window expires. Key creation
+still needs its own passkey approval.
+
+After a committed revoke, further uses of the key fail. Active bootstrap
+streams wake and check the key. The change and the audit receipt commit in
+one transaction.
+
 ## 4. One path for every call
 
 ```

@@ -374,18 +374,9 @@ impl Auth {
         if !readable_label(device)
             || scopes.is_empty()
             || scopes.len() > 32
-            || scopes.iter().any(|s| {
-                !matches!(
-                    s.as_str(),
-                    "hosts:read"
-                        | "hosts:write"
-                        | "sessions:read"
-                        | "status:read"
-                        | "terminal:connect"
-                        | "actions:dry-run"
-                        | "people:read"
-                        | "people:write"
-                )
+            || scopes.iter().any(|scope| {
+                !infraternal_sign_in::SCOPES.contains(&scope.as_str())
+                    && !infraternal_sign_in::ADDITIONAL_SCOPES.contains(&scope.as_str())
             })
         {
             return Err(Error::Invalid);
@@ -963,7 +954,7 @@ impl Auth {
     ) -> Result<Option<String>> {
         // Serialize expiry, policy clamping, renewal and revocation. A dead row
         // remains dead even if the owner subsequently lengthens the policy.
-        let row = sqlx::query("SELECT user_id,scopes,renewed_at,expires_at,hard_expires_at,dead,api_key_lifetime_days FROM api_keys CROSS JOIN server_settings WHERE server_settings.id=1 AND token_hash=?")
+        let row = sqlx::query("SELECT user_id,scopes,renewed_at,expires_at,hard_expires_at,dead,api_key_lifetime_days FROM api_keys CROSS JOIN server_settings WHERE server_settings.id=1 AND token_hash=? AND EXISTS(SELECT 1 FROM users WHERE id=api_keys.user_id AND removed_at IS NULL)")
             .bind(token_hash).fetch_optional(&mut **tx).await?;
         // Sample only after the caller acquired the writer and the key was read.
         let wall_time = match wall_time {
@@ -1010,41 +1001,6 @@ impl Auth {
                 .await?;
         }
         Ok(allowed.then(|| row.get("user_id")))
-    }
-
-    /// Revoke an API key belonging to this user after a fresh tap.
-    /// Retaining its one-way id lets denied actions keep accurate audit attribution until the
-    /// audit retention bound; `expires_at` becomes the revocation time so that bound counts
-    /// from here. The owner's live streams are woken after commit so a key-driven add-host
-    /// stream rechecks the key and ends (J137 P3-4).
-    pub async fn api_revoke(&self, session_token: &str, key_hash: &str, now: i64) -> Result<()> {
-        let session = self.session(session_token, now).await?;
-        session.require_admin_window(now)?;
-        let revoked = sqlx::query(
-            "UPDATE api_keys SET dead=1,expires_at=MIN(expires_at,?) WHERE token_hash=? AND user_id=?",
-        )
-        .bind(now)
-        .bind(key_hash)
-        .bind(&session.user_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        if revoked == 1 {
-            self.revocations.publish(&session.user_id, None);
-        }
-        Ok(())
-    }
-
-    /// List revocable API key identifiers without returning any bearer secret.
-    pub async fn api_list(&self, token: &str, now: i64) -> Result<Value> {
-        let session = self.session(token, now).await?;
-        let rows =
-            sqlx::query("SELECT token_hash,device,scopes FROM api_keys WHERE user_id=? AND dead=0")
-                .bind(session.user_id)
-                .fetch_all(&self.pool)
-                .await?;
-        let keys: Vec<Value> = rows.iter().map(|r| Ok(json!({"id":r.get::<String,_>("token_hash"),"device":r.get::<String,_>("device"),"scopes":serde_json::from_str::<Value>(r.get("scopes"))?}))).collect::<Result<_>>()?;
-        Ok(json!(keys))
     }
 }
 

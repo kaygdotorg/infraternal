@@ -42,6 +42,15 @@ Most of these keys you never see. They renew by themselves while a host is onlin
 
 These are the keys that get you into Infraternal, and back in when something goes wrong.
 
+### List or revoke an API key
+
+Sign in with `--scope keys:read` to run `infraternal keys list`.
+Add `--json` for scripts. The list shows active keys on your account.
+
+Sign in with `--scope keys:write` to run `infraternal keys revoke ID`.
+Check the key name at the prompt. Use `--yes` in scripts after checking
+the key ID. Apps using that key lose access as soon as it is revoked.
+
 ### Browser sign-in
 
 > [!FACTS]

@@ -130,6 +130,7 @@ export function keyLifetimeLabel(seconds: number): string {
   return `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`;
 }
 
+/** Scopes accepted by the existing device approval flow. */
 const DEVICE_APPROVAL_SCOPES = new Set([
   "hosts:read",
   "hosts:write",
@@ -137,6 +138,10 @@ const DEVICE_APPROVAL_SCOPES = new Set([
   "status:read",
   "terminal:connect",
   "actions:dry-run",
+  "people:read",
+  "people:write",
+  "keys:read",
+  "keys:write",
 ]);
 
 /**

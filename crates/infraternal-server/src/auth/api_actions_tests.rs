@@ -1,6 +1,7 @@
 //! Verifies API-key action attribution survives expiry and revocation boundaries.
 use super::*;
 
+/// A refused use still names the revoked key in the protected audit.
 #[tokio::test]
 async fn revoked_api_key_action_retains_its_key_and_person_audit_attribution() {
     let f = fixture().await;
@@ -16,7 +17,7 @@ async fn revoked_api_key_action_retains_its_key_and_person_audit_attribution() {
         .unwrap();
 
     f.auth
-        .api_revoke(&f.session, &token_hash, NOW)
+        .api_revoke(&f.session, &token_hash, Some("fixture-cli".into()), NOW)
         .await
         .unwrap();
     assert_eq!(f.auth.api_list(&f.session, NOW).await.unwrap(), json!([]));
@@ -396,7 +397,7 @@ async fn revocation_stamps_the_key_end_of_life() {
         .await
         .unwrap();
     f.auth
-        .api_revoke(&f.session, &token_hash, NOW)
+        .api_revoke(&f.session, &token_hash, Some("fixture-cli".into()), NOW)
         .await
         .unwrap();
     let expires_at: i64 = sqlx::query_scalar("SELECT expires_at FROM api_keys WHERE token_hash=?")
@@ -460,7 +461,7 @@ async fn revoking_a_key_wakes_its_owner_streams() {
         .unwrap();
     let events = f.auth.revocation_events(&f.user);
     f.auth
-        .api_revoke(&f.session, &token_hash, NOW)
+        .api_revoke(&f.session, &token_hash, Some("fixture-cli".into()), NOW)
         .await
         .unwrap();
     assert!(

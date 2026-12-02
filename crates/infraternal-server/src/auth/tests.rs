@@ -820,8 +820,8 @@ async fn recovery_session_delay_latency_at_capacity() {
     }
 }
 
+/// A sliding session keeps its original tap time and its key gets only approved scopes.
 #[tokio::test]
-// One flow: sliding, tap freshness and key scoping.
 async fn sessions_slide_but_fresh_tap_does_not_and_device_keys_are_scoped() {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
@@ -897,7 +897,7 @@ async fn sessions_slide_but_fresh_tap_does_not_and_device_keys_are_scoped() {
             .is_err()
     );
     f.auth
-        .api_revoke(&f.session, &hash(&key), NOW + 1)
+        .api_revoke(&f.session, &hash(&key), Some("cli".into()), NOW + 1)
         .await
         .unwrap();
     assert!(f.auth.api_authorize(&key, "hosts:read").await.is_err());
@@ -928,6 +928,7 @@ async fn sessions_slide_but_fresh_tap_does_not_and_device_keys_are_scoped() {
     assert!(f.auth.session(&f.session, NOW).await.is_err());
 }
 
+/// The approval shows each requested scope and refuses undeclared scopes.
 #[tokio::test]
 async fn device_keys_accept_declared_action_scopes_without_broadening_to_unknown_scopes() {
     let _guard = SERIAL.lock().await;
@@ -939,6 +940,8 @@ async fn device_keys_accept_declared_action_scopes_without_broadening_to_unknown
         "status:read",
         "terminal:connect",
         "actions:dry-run",
+        "keys:read",
+        "keys:write",
     ];
     let approval = f
         .auth
@@ -3919,6 +3922,9 @@ mod api_expiry;
 mod device_approval_tests;
 #[path = "key_lifetime_tests.rs"]
 mod key_lifetime_tests;
+/// Same-account inventory, confirmation and revocation on real SQLite and HTTP.
+#[path = "keys_tests.rs"]
+mod keys_tests;
 /// Community account and invitation regression tests.
 #[path = "people_tests.rs"]
 mod people_tests;

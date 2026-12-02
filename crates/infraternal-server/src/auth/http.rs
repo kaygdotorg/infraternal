@@ -283,10 +283,12 @@ fn approval_target<'a>(
         _ => Err(Error::Invalid),
     }
 }
+/// A session names one key to review or confirms the exact name shown by the review.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Revoke {
     id: String,
+    confirm_name: Option<String>,
 }
 
 /// The selected session bearer, or `Denied` when there is none.
@@ -950,8 +952,13 @@ async fn execute(
         "api-list" => auth.api_list(cookie(headers)?, now).await?,
         "api-revoke" => {
             let b: Revoke = body(value)?;
-            auth.api_revoke(cookie(headers)?, &b.id, now).await?;
-            json!({"ok":true})
+            let result = auth
+                .api_revoke(cookie(headers)?, &b.id, b.confirm_name, now)
+                .await?;
+            let Some(result) = result else {
+                return Ok(StatusCode::NOT_FOUND.into_response());
+            };
+            result
         }
         "logout" => {
             let b: Logout = body(value)?;

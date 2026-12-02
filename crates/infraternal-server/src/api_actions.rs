@@ -1,6 +1,13 @@
 //! Authenticates API-key action calls and applies the explicit scope boundary [16][202][303].
 
-use crate::{auth::Auth, remote_removal::Removal, websocket::WebSocketState};
+use crate::{
+    auth::{
+        Auth,
+        keys::{self, KeyActor, KeyConfirmation},
+    },
+    remote_removal::Removal,
+    websocket::WebSocketState,
+};
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -24,6 +31,7 @@ use uuid::Uuid;
 fn shared_action(state: &WebSocketState, action_id: &str) -> Option<ActionDef> {
     infraternal_plugin_api::CORE_API_ACTIONS
         .iter()
+        .chain(infraternal_plugin_api::KEY_ACTIONS)
         .find(|action| action.id == action_id)
         .copied()
         .or_else(|| state.plugins.action(action_id))
@@ -826,9 +834,17 @@ async fn action(
     let Ok(now) = crate::runtime::unix_seconds() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let surface = match headers
+        .get(keys::KEY_SURFACE_HEADER)
+        .and_then(|value| value.to_str().ok())
+    {
+        Some("cli") => "cli",
+        Some("mcp") => "mcp",
+        _ => "api",
+    };
     if action.effect == Effect::Read {
         // Reads are counted per key and minute, not written one row per call (J154 P2-1).
-        let result = run_action(&api, action, identity.clone(), input, now, 0).await;
+        let result = run_action(&api, action, identity.clone(), input, now, 0, surface).await;
         let ok = matches!(result, Ok((_, true)));
         if let Err(status) = api.guard.record_read(&identity, action.id, ok, now).await {
             return status.into_response();
@@ -839,7 +855,15 @@ async fn action(
             Err(status) => status.into_response(),
         };
     }
-    let target_id = audit_target(&input);
+    let target_id = if action.id == infraternal_plugin_api::KEYS_REVOKE.id {
+        input
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| infraternal_plugin_api::is_api_key_id(id))
+            .map(str::to_owned)
+    } else {
+        audit_target(&input)
+    };
     let audit_id = match api
         .guard
         .begin_audit(&identity, &action_id, target_id.as_deref(), now)
@@ -853,13 +877,22 @@ async fn action(
         Ok(review) => review,
         Err(response) => return *response,
     };
-    let result = run_action(&api, action, identity.clone(), input, now, audit_id).await;
+    let result = run_action(
+        &api,
+        action,
+        identity.clone(),
+        input,
+        now,
+        audit_id,
+        surface,
+    )
+    .await;
     match result {
-        // A completed host change finished its audit row in its own transaction.
+        // Host changes and key revokes finish their audit row in the writer transaction.
         Ok((value, true))
             if matches!(
                 action_id.as_str(),
-                "remote.host.remove" | "remote.host.forget"
+                "remote.host.remove" | "remote.host.forget" | "keys.revoke"
             ) && matches!(review, Some(ReviewStep::Reviewed)) =>
         {
             value.into_response()
@@ -958,8 +991,21 @@ async fn run_action(
     input: Value,
     now: i64,
     audit_id: i64,
+    surface: &'static str,
 ) -> Result<(Json<Value>, bool), StatusCode> {
     match action.id {
+        "keys.list" | "keys.revoke" => {
+            key_action(
+                &api.guard.auth,
+                action,
+                identity,
+                input,
+                now,
+                audit_id,
+                surface,
+            )
+            .await
+        }
         "server.status" if !action.fresh_passkey => {
             server_status(&api.pool).await.map(|value| (value, true))
         }
@@ -992,6 +1038,62 @@ async fn run_action(
             .await
             .map(|result| (Json(result.value), result.ok)),
     }
+}
+
+/// The review token is removed and verified by the action adapter before this input is read.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyRevokeInput {
+    id: String,
+    dry_run: bool,
+}
+
+/// Route both bearer key actions through the same account and storage checks as sessions.
+async fn key_action(
+    auth: &Auth,
+    action: ActionDef,
+    identity: AuthorizedKey,
+    input: Value,
+    now: i64,
+    audit_id: i64,
+    surface: &'static str,
+) -> Result<(Json<Value>, bool), StatusCode> {
+    let actor = KeyActor::Bearer {
+        id: identity.key_id,
+        surface,
+    };
+    let person = identity.person_id;
+    let result = if action.id == infraternal_plugin_api::KEYS_LIST.id {
+        if !input.as_object().is_some_and(serde_json::Map::is_empty) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        auth.keys_list(&actor, &person, now)
+            .await
+            .map(|keys| Some(json!({ "keys": keys })))
+    } else {
+        let input: KeyRevokeInput =
+            serde_json::from_value(input).map_err(|_| StatusCode::BAD_REQUEST)?;
+        if input.dry_run {
+            auth.keys_review(&actor, &person, &input.id, now).await
+        } else {
+            auth.keys_revoke(
+                actor,
+                person,
+                &input.id,
+                KeyConfirmation::Reviewed(audit_id),
+                now,
+            )
+            .await
+        }
+    };
+    let value = result
+        .map_err(|error| match error {
+            crate::auth::Error::Denied => StatusCode::FORBIDDEN,
+            crate::auth::Error::Invalid => StatusCode::BAD_REQUEST,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        })?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok((Json(value), true))
 }
 
 /// The audit names a target only as a parsed host UUID, never as caller-supplied text.
@@ -1190,6 +1292,7 @@ mod tests {
         let runtime = crate::plugins::compiled(&pool).await.unwrap();
         let actions: Vec<ActionDef> = infraternal_plugin_api::CORE_API_ACTIONS
             .iter()
+            .chain(infraternal_plugin_api::KEY_ACTIONS)
             .chain(runtime.actions())
             .chain(
                 infraternal_agent::plugins::descriptors()

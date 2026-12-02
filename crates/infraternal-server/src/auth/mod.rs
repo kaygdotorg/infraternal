@@ -21,6 +21,8 @@ pub(crate) use devices::ApprovedMachineJoin;
 #[cfg(all(feature = "remote", any(test, feature = "parser-checks")))]
 pub(crate) use devices::check_join_machine_sample;
 mod http;
+/// Same-account API key inventory and revocation.
+pub(crate) mod keys;
 /// Community invitations and administrator actions.
 mod people;
 /// Retires CA authority when People changes an administrator's role.
