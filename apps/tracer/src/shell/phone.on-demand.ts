@@ -13,7 +13,7 @@ import { shellButton } from "./sidebar";
 type Source = "pointer" | "keyboard";
 
 /** One reachable window in the current arrangement, in phone step order. */
-export interface PhoneWindow { readonly id: string; readonly name: string; readonly detail?: string; readonly passed?: string; readonly icon: string }
+export interface PhoneWindow { readonly id: string; readonly name: string; readonly detail?: string; readonly icon: string }
 
 /** Live inputs and commands owned by the composition root. */
 export interface PhoneHost {
@@ -202,9 +202,7 @@ export function mountShellPhone(host: PhoneHost): PhoneChrome {
     const item = windows[index];
     accessory.hidden = !item;
     if (!item) { animation?.cancel(); shown = undefined; return; }
-    // The phone has no header pill, so this one takes the heading that has scrolled past.
-    const shownName = item.passed ?? item.name;
-    if (name.textContent !== shownName) name.textContent = shownName;
+    if (name.textContent !== item.name) name.textContent = item.name;
     if (mark.dataset.icon !== item.icon) { mark.dataset.icon = item.icon; mark.innerHTML = item.icon.startsWith("<svg") ? item.icon : lineIcon(item.icon); }
     pill.setAttribute("aria-label", `${item.name}, window ${index + 1} of ${windows.length}`);
     syncControls(item, index, windows.length);

@@ -185,12 +185,20 @@
 .sh-body { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; outline: none; --sh-title-top: var(--sh-head-block); --sh-clear: calc(var(--sh-title-top) + var(--sh-title-gap) + var(--sh-lh-h1) + var(--sh-content-gap)); }
 .sh-body > .sh-h1 { position: absolute; top: var(--sh-title-top); right: 0; left: 0; }
 /* The large heading scrolls away with the content (frame.ts): below the edge's blur, transformed from the scroll event. */
-.sh-body:not([data-kind="live"]) > .sh-h1 { z-index: var(--z-content); pointer-events: none; transform-origin: left center; }
+.sh-body:not([data-kind="live"]) > .sh-h1 { z-index: var(--z-content); pointer-events: none; }
 .sh-body > .sh-h1[hidden] { display: none; }
 .sh-body:has(> .sh-h1[hidden]) { --sh-clear: calc(var(--sh-title-top) + var(--sh-content-gap)); }
-/* A heading that repeats the pill's words is not drawn beside the pill (frame.ts), and the page starts at its place. */
-.sh-root:not([data-phone]) .sh-body[data-repeat] { --sh-clear: calc(var(--sh-title-top) + var(--sh-content-gap)); }
-.sh-root:not([data-phone]) .sh-body[data-repeat] > .sh-h1 { width: 1px; height: 1px; padding: 0; clip-path: inset(50%); }
+/* A page that is worked in has no heading: the pill names it, and the page starts under the header (D432). */
+.sh-body[data-quiet] { --sh-clear: calc(var(--sh-title-top) + var(--sh-content-gap)); }
+.sh-body[data-quiet] > .sh-h1 { width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); }
+/* The heading that replaces the pill (title-pill.ts): the pill's shell and words step back and the heading stands in its place,
+   with opacity only, so that it can be interrupted. It leaves room for the header's actions. */
+.sh-root .ui-window-pill { position: relative; }
+.sh-pill-heading { position: absolute; inset-inline-start: 0; top: 50%; translate: 0 -50%; max-width: calc(100cqw - 8.5rem); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); font: var(--sh-type-h1); letter-spacing: var(--ui-tracking); opacity: 0; pointer-events: none; transition: opacity var(--t-press) var(--ease-out); }
+.sh-root .ui-window-pill > :not(.sh-pill-heading) { transition: opacity var(--t-press) var(--ease-out); }
+.sh-root .ui-window .ui-window-pill[data-heading] { border-color: transparent !important; background: transparent !important; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+.sh-root .ui-window-pill[data-heading] > .sh-pill-heading { opacity: 1; }
+.sh-root .ui-window-pill[data-heading] > :not(.sh-pill-heading) { opacity: 0; }
 .sh-root .sh-body > .sh-content { box-sizing: border-box; flex: 1; min-width: 0; min-height: 0; padding: var(--sh-clear) var(--sh-inset) var(--sh-inset); overflow: hidden auto; overscroll-behavior-y: contain; isolation: isolate; outline: none; }
 /* A documentation page: the reader's text on the shell's inset, title scale and edges. The content box is its container. */
 .sh-root .sh-docs { container-type: inline-size; }
@@ -206,6 +214,7 @@
 .sh-root .sh-live-body .terminal-host { padding: var(--sh-content-gap) var(--sh-inset) var(--sh-inset); }
 .sh-root .ui-edge, .terminal-screen[data-shell] .palette .ui-edge { z-index: calc(var(--z-content) + 1); }
 :is(.sh-root, .palette) .ui-edge::after { content: none; }
+:is(.sh-root, .palette) .ui-edge { --ui-edge-blur: 9px; } /* short and soft (D432) */
 /* An edge at the top or bottom of a window follows the window's rounded corners: it blurs nothing outside them. */
 .sh-main[data-style="cards"] .sh-column > .ui-window .ui-edge[data-side="top"] { border-radius: var(--sh-radius-window) var(--sh-radius-window) 0 0; }
 .sh-main[data-style="cards"] .sh-column > .ui-window .ui-edge[data-side="bottom"] { border-radius: 0 0 var(--sh-radius-window) var(--sh-radius-window); }

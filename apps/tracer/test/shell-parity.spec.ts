@@ -144,18 +144,30 @@ for (const width of [390, 1440]) {
   });
 }
 
+/** What stands at the top of the first visible window: its drawn H1, the pill's own words and the heading in the pill's place. */
+function topBand(page: Page): Promise<{ h1: string; pill: string; place: string }> {
+  return page.evaluate(() => {
+    const card = [...document.querySelectorAll<HTMLElement>(".sh-column > .ui-window")].find((el) => el.getClientRects().length)!;
+    const plain = (text: string | null | undefined): string => (text ?? "").replace(/\s+/g, " ").trim();
+    const heading = card.querySelector<HTMLElement>(".sh-h1");
+    const pill = card.querySelector<HTMLElement>(".ui-window-pill")!;
+    return {
+      h1: heading && heading.getBoundingClientRect().height > 2 && Number(getComputedStyle(heading).opacity) > 0.9 ? plain(heading.textContent) : "",
+      pill: plain(pill.querySelector(".ui-window-caption")?.textContent),
+      place: pill.hasAttribute("data-heading") ? plain(pill.querySelector(".sh-pill-heading")?.textContent) : "",
+    };
+  });
+}
+
 for (const width of [1100, 1440]) {
-  test(`the top band never says the same words twice at ${width}`, async ({ page }) => {
-    for (const hash of PAGES) {
+  test(`an information page has its heading under the pill, a page that is worked in has none, at ${width} (D432)`, async ({ page }) => {
+    for (const hash of ["#/mesh", "#/mesh/nodes/1", "#/mesh/access-rules", "#/settings/themes", "#/settings/layout", "#/settings/connection", "#/settings/developer"]) {
       await open(page, width, hash);
-      const twice = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".sh-column > .ui-window")].filter((card) => card.getClientRects().length).flatMap((card) => {
-        const plain = (text: string | null | undefined): string => (text ?? "").replace(/\s+/g, " ").trim().toLowerCase();
-        const heading = card.querySelector<HTMLElement>(".sh-h1");
-        const words = heading && heading.getBoundingClientRect().height > 2 ? plain(heading.textContent) : "";
-        return words && plain(card.querySelector(".ui-window-host")?.textContent) === words ? [words] : [];
-      }));
-      expect.soft(twice, hash).toEqual([]);
+      await expect.poll(async () => (await topBand(page)).h1, hash).not.toBe("");
+      expect.soft((await topBand(page)).place, hash).toBe("");
     }
+    await open(page, width, "#/console");
+    expect((await topBand(page)).h1).toBe("");
   });
 }
 
@@ -261,26 +273,43 @@ test("the phone's sidebar pushes the page aside and lists the section", async ({
 });
 
 for (const width of [390, 1440]) {
-  test(`the top band holds one row at ${width}: the heading collapses into the pill`, async ({ browser }) => {
+  test(`scrolling puts the heading in the pill's place at ${width}, and only the top brings the pill back (D432)`, async ({ browser }) => {
     const context = await browser.newContext({ hasTouch: width < PHONE });
     const page = await context.newPage();
     await open(page, width, "#/settings/themes");
     const heading = page.locator(".sh-h1:visible").first();
     const body = page.locator(".sh-content:visible").first();
-    const pill = width < PHONE ? page.locator(".sh-dock-name").first() : page.locator(".ui-window-host:visible").first();
     const scrollTo = (top: number): Promise<void> => body.evaluate((el, y) => { el.scrollTop = y; }, top);
     await expect(heading).toHaveCSS("opacity", "1");
-    await scrollTo(120);
-    // The large heading is gone before the pill names the page, so the words are never shown twice.
-    await expect(heading).toHaveCSS("opacity", "0");
-    await expect(pill).toContainText("Themes");
-    await scrollTo(400);
-    await expect(pill).toContainText("Colour");
-    await scrollTo(99_999);
-    await expect(pill).toContainText("Fonts");
+    // The blur is one short run at the very top: what stands at the header's end is nearly sharp.
+    await scrollTo(200);
+    const edge = page.locator('.sh-body > .ui-edge[data-side="top"][data-on]').first();
+    await expect(edge).toBeVisible();
+    expect((await edge.boundingBox())!.height).toBeLessThanOrEqual(width < PHONE ? 48 : 32);
+    if (width < PHONE) {
+      // A phone has no pill: the dock names the page, and scrolling does not change its words.
+      await expect(page.locator(".sh-dock-name").first()).toContainText("Themes");
+      await context.close();
+      return;
+    }
+    const pill = page.locator(".ui-window-pill:visible").first();
+    const label = await pill.getAttribute("aria-label");
+    const words = (await topBand(page)).pill;
+    for (const [top, want] of [[120, "Themes"], [400, "Colour"], [99_999, "Fonts"]] as const) {
+      await scrollTo(top);
+      await expect.poll(async () => (await topBand(page)).place, String(top)).toContain(want);
+      // The pill's own words never change, and it is still the same button.
+      expect(await topBand(page)).toMatchObject({ pill: words, h1: "" });
+      await expect(pill).toHaveAttribute("aria-label", label!);
+    }
+    // All of the heading is the pill: it opens the menu, and it covers no action.
+    await expect.poll(() => pill.evaluate((el) => el.getBoundingClientRect().right - el.querySelector(".sh-pill-heading")!.getBoundingClientRect().right)).toBeGreaterThanOrEqual(0);
+    await pill.click();
+    await expect(page.getByRole("menuitem").first()).toBeVisible();
+    await page.keyboard.press("Escape");
     await scrollTo(0);
+    await expect.poll(async () => (await topBand(page)).place).toBe("");
     await expect(heading).toHaveCSS("opacity", "1");
-    await expect(pill).toContainText("Themes");
     await context.close();
   });
 }
