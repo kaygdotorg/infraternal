@@ -62,6 +62,31 @@ signing. The Chrome ZIP is an input for the private listing. Each input
 still targets the test deployment. A signed install and automatic
 update still need a release test.
 
+## First use and link destination (D429)
+
+The first extension action is the toolbar button. Approve one deployment,
+close all infraternal tabs, and click the toolbar while on another site.
+The button opens that deployment. The product restores the account's
+workspace and lets the person resume an existing shell. The same action
+is available through the optional browser shortcut. The extension already
+opens the chosen deployment. Resuming through the encrypted extension
+route needs the product terminal caller and profile admission described below.
+
+When the server browser is available, offer an explicit **Open in server
+browser** action for a link. On its first use for a site, ask which
+machine should open that link and remember the choice after the person
+confirms. Leave the local tab open. On later uses for the same site, send
+that link to the chosen machine after the usual access checks. If the
+saved choice is no longer allowed, offer the chooser again. Keep choices
+with the signed-in deployment. The proposed site key is the URL origin,
+including its effective port. This preference selects a destination and
+the server still checks authority on every open.
+
+The link action needs a server browser caller and machine chooser. They
+belong to the server browser integration. The toolbar path can ship
+independently once the account and terminal calls work.
+[Browser grill, round 2](https://git.kayg.org/kayg/infraternal/src/branch/j1621-browser-grill/docs/design/browser-grill-2.md)
+
 ## Connections and terminal integration
 
 The product calls `src/tab.ts` from the account and terminal actions. A linked profile appears under its account. A new profile starts paused while enrollment is pending. After the person approves it in the product, the product passes the one-use ticket to the extension. Credentials used for signing into the product stay in that tab. Connection Details should identify the extension path and show the server path after a drop. A missing or refused extension route leaves the tab peer or server route available.
