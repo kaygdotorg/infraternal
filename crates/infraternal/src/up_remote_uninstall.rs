@@ -18,8 +18,8 @@
 //! rules and unit, files, and the journal last. A reboot, a failure or a stop at any point
 //! leaves the unit and the record, and the next run continues. The unit removes itself only
 //! when nothing is left, and removes its program link before its own file, so a run that
-//! finds no program only deletes the unit. `uninstall --system --keep` stops and removes
-//! the unit before it records anything, because the unit's removal keeps nothing.
+//! finds no program only deletes the unit. A local `--keep` reserves its
+//! data-preserving mode in the same journal before it stops the idle unit.
 
 use super::{existing, journal::Journal, uninstall};
 use crate::up::{SERVICE_BINARY, SYSTEMCTL_CANDIDATES, run_systemctl};
@@ -256,27 +256,6 @@ impl Removal {
     }
 }
 
-/// Sync the removal intent and keep the journal locked until the reply leaves the writer.
-///
-/// The removal unit may be reading the journal at this moment, so a busy journal is retried
-/// for a bounded time.
-fn record_removal(root: &Path, owner: u32, host: Uuid) -> io::Result<Journal> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match Journal::open_removal(root, owner) {
-            Ok((mut journal, state)) => {
-                if uninstall::host(root, owner, &state)? != host {
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                journal.ensure_removal(host, state.uninstalling)?;
-                return Ok(journal);
-            }
-            Err(error) if Instant::now() >= deadline => return Err(error),
-            Err(_) => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
-}
-
 impl AgentPlugin for Removal {
     /// Only the authenticated server link routes the private uninstall action.
     fn descriptor(&self) -> &'static PluginDescriptor {
@@ -297,6 +276,9 @@ impl AgentPlugin for Removal {
         }
         let review = uninstall::review_at(&self.root, self.owner, self.owner)
             .map_err(|_| PluginError::Rejected)?;
+        if review.keeping {
+            return Err(PluginError::Rejected);
+        }
         let Some(host) = review
             .host
             .filter(|host| host.simple().to_string() == request.host)
@@ -310,11 +292,18 @@ impl AgentPlugin for Removal {
                 after_write: None,
             });
         }
+        // Own the journal before touching the unit. A local keep can then
+        // either record its choice first or see the remote reply's lock.
+        let (mut journal, state) =
+            Journal::open_removal(&self.root, self.owner).map_err(|_| PluginError::Rejected)?;
+        if state.keeping || uninstall::host(&self.root, self.owner, &state).ok() != Some(host) {
+            return Err(PluginError::Rejected);
+        }
         if let Err(error) = self.install_unit(&request.host) {
             eprintln!("infraternal uninstall: {error}");
             let (root, systemctl) = (self.root.clone(), self.systemctl.clone());
             // A removal already under way keeps its unit.
-            if !review.resuming {
+            if state.uninstalling.is_none() {
                 let _ = remove_unit(&root, |arguments| {
                     run_systemctl(&systemctl, arguments, None)
                 });
@@ -324,18 +313,15 @@ impl AgentPlugin for Removal {
                 after_write: None,
             });
         }
-        let journal = match record_removal(&self.root, self.owner, host) {
-            Ok(journal) => journal,
-            Err(error) => {
-                // A failed sync can leave a complete entry. Keep the boot unit
-                // available to resume it if the journal proves it owns the install.
-                eprintln!("infraternal uninstall: the removal was not recorded: {error}");
-                return Ok(ActionReply {
-                    json: br#"{"state":"failed","cleanup":"not-started"}"#.to_vec(),
-                    after_write: None,
-                });
-            }
-        };
+        if let Err(error) = journal.ensure_removal(host, &state, false) {
+            // A failed sync can leave a complete entry. Keep the boot unit
+            // available to resume it if the journal proves it owns the install.
+            eprintln!("infraternal uninstall: the removal was not recorded: {error}");
+            return Ok(ActionReply {
+                json: br#"{"state":"failed","cleanup":"not-started"}"#.to_vec(),
+                after_write: None,
+            });
+        }
         Ok(ActionReply {
             json: reply(r#"{"state":"accepted","cleanup":"pending","left":["#, &left),
             // A failed write drops the same lock. The durable request then
@@ -404,6 +390,7 @@ fn finish_removal(
             Err(error) if error.kind() == io::ErrorKind::NotFound => return cleanup(),
             Err(error) if Instant::now() >= deadline => return Err(error),
             Ok(review) if review.host != Some(host) => return cleanup(),
+            Ok(review) if review.keeping => return Ok(()),
             Ok(review) if review.resuming => break review,
             Ok(_) if Instant::now() >= deadline => return Ok(()),
             // Not yet recorded, or the journal is busy being written.
@@ -528,6 +515,15 @@ mod tests {
                 .is_some()
         }
 
+        /// Read the synced receipt while its writer owns the exclusive lock.
+        fn assert_reply_holds_record(&self) {
+            assert!(Journal::open_removal(&self.root, self.owner).is_err());
+            let text = fs::read_to_string(self.root.join(".infraternal-up.journal")).unwrap();
+            let record: serde_json::Value =
+                serde_json::from_str(text.lines().last().unwrap()).unwrap();
+            assert_eq!(record["Uninstalling"]["host"], self.host.to_string());
+        }
+
         /// Assert that nothing of the installation or of the removal unit is left.
         fn assert_gone(&self) {
             for gone in [
@@ -609,8 +605,7 @@ mod tests {
         );
         let inode = |path: &str| fs::metadata(fixture.root.join(path)).unwrap().ino();
         assert_eq!(inode(PROGRAM), inode("var/lib/infraternal/bin/infraternal"));
-        assert!(fixture.recorded());
-        assert!(Journal::open_removal(&fixture.root, fixture.owner).is_err());
+        fixture.assert_reply_holds_record();
         (accepted.after_write.unwrap())();
         let (result, ran) = fixture.run(false);
         result.unwrap();
@@ -634,7 +629,7 @@ mod tests {
             .handler(true)
             .call_with_reply(UNINSTALL.id, &request)
             .unwrap();
-        assert!(fixture.recorded());
+        fixture.assert_reply_holds_record();
         drop(reply);
         let replay = fixture
             .handler(true)
@@ -666,6 +661,95 @@ mod tests {
         }
     }
 
+    /// Fence the two operation orders at the reply and at the local service-manager call.
+    #[test]
+    fn remote_uninstall_and_local_keep_respect_the_first_durable_intent() {
+        let remote_first = Installed::new();
+        let request = Installed::request(remote_first.host, false);
+        let reply = remote_first
+            .handler(true)
+            .call_with_reply(UNINSTALL.id, &request)
+            .unwrap();
+        let local_calls = Cell::new(0);
+        let keep = || {
+            uninstall::remove_at(
+                &remote_first.root,
+                remote_first.owner,
+                remote_first.host,
+                true,
+                &remote_first.anchor(),
+                |_| {
+                    local_calls.set(local_calls.get() + 1);
+                    Ok(())
+                },
+                |_, _| unreachable!("a competing keep must not retire resources"),
+            )
+        };
+        let overlap = keep();
+        assert!(overlap.is_err());
+        assert_eq!(
+            local_calls.get(),
+            0,
+            "holding the reply must protect the retry unit"
+        );
+        drop(reply);
+        assert!(keep().is_err(), "the accepted removal keeps its retry unit");
+        assert_eq!(local_calls.get(), 0);
+        for path in [UNIT, WANTS, PROGRAM] {
+            assert!(
+                remote_first.root.join(path).symlink_metadata().is_ok(),
+                "{path}"
+            );
+        }
+        let (result, ran) = remote_first.run(false);
+        result.unwrap();
+        assert!(ran);
+        remote_first.assert_gone();
+
+        let local_first = Installed::new();
+        let handler = std::cell::RefCell::new(local_first.handler(true));
+        handler
+            .borrow()
+            .install_unit(&local_first.host.simple().to_string())
+            .unwrap();
+        let request = Installed::request(local_first.host, false);
+        let reply_during_keep = Cell::new(false);
+        let interrupted = uninstall::remove_at(
+            &local_first.root,
+            local_first.owner,
+            local_first.host,
+            true,
+            &local_first.anchor(),
+            |args| {
+                if args == ["stop", UNIT_NAME] {
+                    let reply = handler.borrow_mut().call_with_reply(UNINSTALL.id, &request);
+                    reply_during_keep.set(true);
+                    assert!(reply.is_err());
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            },
+            |_, _| unreachable!("keep stopped before retiring resources"),
+        );
+        assert_eq!(interrupted.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(reply_during_keep.get());
+        assert!(
+            handler
+                .borrow_mut()
+                .call_with_reply(UNINSTALL.id, &request)
+                .is_err()
+        );
+        let (result, ran) = local_first.run(false);
+        result.unwrap();
+        assert!(!ran);
+        assert!(
+            local_first
+                .root
+                .join("var/lib/infraternal/agent/identity.json")
+                .is_file()
+        );
+    }
+
     /// The record and the unit are on disk, so a run after a reboot continues a removal that
     /// failed many times, and a repeat after the end succeeds without doing anything.
     #[test]
@@ -689,58 +773,56 @@ mod tests {
         assert!(!ran);
     }
 
-    /// `uninstall --system --keep` stops and removes the unit before it records the
-    /// removal, whether the server's request left the unit idle or already recorded. A
-    /// removal that then stops partway has nothing left that would delete the data.
+    /// An interruption after the idle unit is retired leaves a durable keep choice.
     #[test]
-    fn keep_removes_the_unit_before_it_records_the_removal() {
-        for recorded in [false, true] {
-            let fixture = Installed::new();
-            if recorded {
-                fixture.accept();
-            } else {
-                fixture
-                    .handler(true)
-                    .install_unit(&fixture.host.simple().to_string())
-                    .unwrap();
-            }
-            let calls = std::cell::RefCell::new(Vec::new());
-            let stopped = uninstall::remove_at(
-                &fixture.root,
-                fixture.owner,
-                fixture.host,
-                true,
-                &fixture.anchor(),
-                |arguments| {
-                    calls.borrow_mut().push(arguments.join(" "));
-                    if arguments == ["stop", UNIT_NAME] {
-                        assert_eq!(fixture.recorded(), recorded, "recorded before the stop");
-                    }
-                    if arguments == ["stop", SERVICE_NAME] {
-                        return Err(io::ErrorKind::Interrupted.into());
-                    }
-                    Ok(())
-                },
-                |_, _| Ok((Vec::new(), false)),
+    fn interrupted_keep_fences_remote_removal_after_unit_retirement() {
+        let fixture = Installed::new();
+        let mut handler = fixture.handler(true);
+        handler
+            .install_unit(&fixture.host.simple().to_string())
+            .unwrap();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let stopped = uninstall::remove_at(
+            &fixture.root,
+            fixture.owner,
+            fixture.host,
+            true,
+            &fixture.anchor(),
+            |arguments| {
+                calls.borrow_mut().push(arguments.join(" "));
+                if arguments == ["stop", UNIT_NAME] {
+                    fixture.assert_reply_holds_record();
+                }
+                if arguments == ["stop", SERVICE_NAME] {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            },
+            |_, _| Ok((Vec::new(), false)),
+        );
+        assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(
+            calls.into_inner(),
+            [
+                format!("stop {UNIT_NAME}"),
+                "daemon-reload".to_owned(),
+                format!("stop {SERVICE_NAME}"),
+            ]
+        );
+        for gone in [UNIT, WANTS, FOLDER] {
+            assert!(
+                fixture.root.join(gone).symlink_metadata().is_err(),
+                "{gone}"
             );
-            assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
-            assert_eq!(
-                calls.into_inner(),
-                [
-                    format!("stop {UNIT_NAME}"),
-                    "daemon-reload".to_owned(),
-                    format!("stop {SERVICE_NAME}"),
-                ]
-            );
-            for gone in [UNIT, WANTS, FOLDER] {
-                assert!(
-                    fixture.root.join(gone).symlink_metadata().is_err(),
-                    "{gone}"
-                );
-            }
-            let identity = "var/lib/infraternal/agent/identity.json";
-            assert!(fixture.root.join(identity).is_file());
         }
+        let request = Installed::request(fixture.host, false);
+        assert!(handler.call_with_reply(UNINSTALL.id, &request).is_err());
+        assert!(
+            fixture
+                .root
+                .join("var/lib/infraternal/agent/identity.json")
+                .is_file()
+        );
     }
 
     /// Where a link cannot cross filesystems the unit runs a private copy of the program.

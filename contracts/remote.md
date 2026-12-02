@@ -520,10 +520,10 @@ the installed program (a private copy where a link cannot cross filesystems).
 The handler syncs the uninstall intent before returning acceptance. It keeps
 the journal locked during the reply. The unit can resume the durable request
 after the connection or the process ends.
-The unit then runs the journaled removal of `infraternal uninstall --system` until
-it completes, across reboots, and removes itself last. That removal keeps nothing,
-so `infraternal uninstall --system --keep` stops and removes the unit before it
-records its own removal.
+The unit then runs the journaled removal of `infraternal uninstall --system`
+across reboots and removes itself last. A local `--keep` records its intent under
+the journal lock before stopping the idle unit. The first recorded choice wins.
+A data-preserving removal can only be resumed with `--keep`.
 Its input contains the exact host identity and a dry-run flag; paths never come
 from the action. It revalidates the owned root, marker, launcher, unit, enable
 link and absence of an in-progress bootstrap. A generic `after_write` plugin

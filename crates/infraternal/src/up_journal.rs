@@ -67,6 +67,9 @@ enum Record {
     Uninstalling {
         /// Exact enrollment previously stored in the owned agent directory.
         host: uuid::Uuid,
+        /// A local uninstall selected data preservation.
+        #[serde(default)]
+        keep: bool,
     },
 }
 
@@ -85,6 +88,8 @@ pub(super) struct Snapshot {
     pub(super) committed: bool,
     /// Host retained before any local enrollment or service files were removed.
     pub(super) uninstalling: Option<uuid::Uuid>,
+    /// The recorded removal must preserve data.
+    pub(super) keeping: bool,
 }
 
 impl Snapshot {
@@ -271,8 +276,11 @@ fn snapshot(file: &mut File, root: &Path) -> io::Result<Snapshot> {
             Record::Committed if begun && !state.committed => {
                 state.committed = true;
             }
-            Record::Uninstalling { host } if state.committed && state.uninstalling.is_none() => {
+            Record::Uninstalling { host, keep }
+                if state.committed && state.uninstalling.is_none() =>
+            {
                 state.uninstalling = Some(host);
+                state.keeping = keep;
             }
             _ => return Err(invalid()),
         }
@@ -358,11 +366,14 @@ impl Journal {
     pub(super) fn ensure_removal(
         &mut self,
         host: uuid::Uuid,
-        recorded: Option<uuid::Uuid>,
+        state: &Snapshot,
+        keep: bool,
     ) -> io::Result<()> {
-        if let Some(recorded) = recorded {
-            if recorded != host {
-                return Err(invalid());
+        if let Some(recorded) = state.uninstalling {
+            if recorded != host || state.keeping != keep {
+                return Err(refused(
+                    "A removal is already in progress with a different data retention choice.",
+                ));
             }
             return self.file.sync_all();
         }
@@ -377,7 +388,7 @@ impl Journal {
             .ok_or_else(invalid)?
             + 1;
         self.file.set_len(end as u64)?;
-        self.append(&Record::Uninstalling { host })
+        self.append(&Record::Uninstalling { host, keep })
     }
 
     /// Retire the lock after all owned resources are gone, fencing old openers.
