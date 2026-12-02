@@ -22,12 +22,12 @@ export const DEFAULT_CUSTOM_SOLID = "#3b4252";
 /** Reports whether an id names a solid background option. */
 export const isSolid = (background: string): boolean => background === "solid" || background.startsWith("solid-");
 /** The shader-backed perceptual OKLab background ids (J1574, #691). */
-export const SHADER_BACKGROUND_IDS = ["mesh", "silk"] as const;
-/** Reports whether an id selects one of the OKLab shader backgrounds (`mesh` or `silk`). */
+export const SHADER_BACKGROUND_IDS = ["mesh", "silk", "marble", "whirl", "dust", "lava", "ribbon", "smoke", "halo"] as const;
+/** Reports whether an id selects a shader background: the two OKLab ones or a Paper preset (`backdrop-presets.ts` holds their names; `model.test.ts` keeps the lists equal). */
 export const isShaderBackground = (background: string): background is (typeof SHADER_BACKGROUND_IDS)[number] =>
-  background === "mesh" || background === "silk";
+  (SHADER_BACKGROUND_IDS as readonly string[]).includes(background);
 /** The gradients every scheme gets, in the order they are offered (`gradients.ts` draws each). */
-export const GRADIENT_IDS: readonly string[] = ["mesh", "silk", "aurora", "dusk", "lagoon", "ember", "meadow", "orchid", "sunrise", "haze", "horizon"];
+export const GRADIENT_IDS: readonly string[] = ["mesh", "silk", "marble", "whirl", "dust", "lava", "ribbon", "smoke", "halo", "aurora", "dusk", "lagoon", "ember", "meadow", "orchid", "sunrise", "haze", "horizon"];
 /** The solid colours a scheme may offer, in order: its own, then one for each hue of its palette. */
 export const SOLID_IDS: readonly string[] = ["solid", "solid-accent", "solid-red", "solid-yellow", "solid-green", "solid-cyan", "solid-blue", "solid-magenta"];
 /** The gradient a theme starts with: the first one, the scheme's own accent with its cyan and magenta. */

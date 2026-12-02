@@ -69,6 +69,7 @@ release or the repository on 2026-11-04. Each font is fetched by a browser only 
 | 0xProto | github.com/0xType/0xProto 2.502 | SIL OFL 1.1 |
 | Lilex | github.com/mishamyrt/Lilex 2.630 | SIL OFL 1.1 |
 | Monaspace Argon, Xenon, Radon, Krypton | github.com/githubnext/monaspace v1.400 (the archive Monaspace Neon already comes from) | SIL OFL 1.1 |
+| OpenMono | github.com/anomalyco/openmono v1.001 (`OpenMono-1.001.zip`, sha256 `9432b508cb1e7a839262616e6967c58cdafcf18d1ef6dba46d11ac3695637477`) | SIL OFL 1.1, `fonts/openmono/OFL.txt` |
 
 ## Earlier fonts
 
@@ -172,4 +173,12 @@ Attribution and complete licence texts ship with the production build.
 
 The Tracer title pill uses Torph 0.1.4 under the MIT license. The license
 ships with the Tracer web assets as `licenses/Torph-MIT.txt`.
+
+### Paper Shaders
+
+The Marble, Whirl, Dust, Lava, Ribbon, Smoke and Halo backgrounds use the
+fragment shaders from [Paper Shaders](https://github.com/paper-design/shaders)
+0.0.83 under Apache-2.0. The license ships as `licenses/Apache-2.0.txt`.
+
+> Paper Shaders. Copyright 2026 Paper. Powered by Paper Shaders: https://shaders.paper.design
 [Source](https://github.com/lochie/torph)

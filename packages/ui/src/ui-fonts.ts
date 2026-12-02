@@ -11,7 +11,7 @@ import { fontStack, LATIN_RANGE, loadFont, type MonoFont } from "./fonts";
 export const X_HEIGHT: Readonly<Record<string, number>> = {
   "maple-mono-nf": 0.56, "geist-mono": 0.53, "jetbrains-mono": 0.55, "ibm-plex-mono": 0.52, "source-code-pro": 0.49, "fira-code": 0.54,
   "cascadia-code": 0.52, "commit-mono": 0.54, "intel-one-mono": 0.47, "iosevka": 0.52, "hack": 0.55, "inconsolata": 0.46,
-  "fantasque-sans-mono": 0.53, "0xproto": 0.55, "lilex": 0.52, "martian-mono": 0.6, "victor-mono": 0.57, "departure-mono": 0.55,
+  "fantasque-sans-mono": 0.53, "0xproto": 0.55, "lilex": 0.52, "martian-mono": 0.6, "victor-mono": 0.57, "departure-mono": 0.55, "openmono": 0.52,
   "monaspace-neon": 0.52, "monaspace-argon": 0.52, "monaspace-xenon": 0.52, "monaspace-radon": 0.54, "monaspace-krypton": 0.51,
 };
 /** The x-height every font is brought to: Maple Mono's (the default). */

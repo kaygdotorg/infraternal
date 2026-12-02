@@ -9,14 +9,36 @@
 import type { CoreScreen } from "../../core-screen";
 import { glassTint, THEMES } from "../../../../../packages/ui/src/themes";
 import { createShaderBackdropHost } from "../../../../../packages/ui/src/shader-backdrop";
+import { acquirePageMotion, loadPaperDriver } from "./backdrop-services";
+import { isShaderBackground } from "./backgrounds";
 import { backgroundCss } from "./gradients";
 import { gradientGlass } from "./gradient-glass";
 import { GLASS_ROLE_VARS, hexToRgb } from "../../../../../packages/ui/src/glass-rules.on-demand";
 import { grainImage } from "./grain";
 import type { AppearanceTheme } from "./model";
 
-/** The shell upgrades a CSS gradient to a still shader through the same paint entry. */
-export const mountShaderLayer = (stage: HTMLElement) => createShaderBackdropHost(stage);
+/** The shell paints the chosen background through the existing colour solver and shared backdrop host. */
+export function mountShaderLayer(stage: HTMLElement) {
+  const { motion, release } = acquirePageMotion();
+  const layer = createShaderBackdropHost(stage, { motion, paper: loadPaperDriver });
+  return {
+    set(theme: AppearanceTheme) {
+      const scheme = THEMES[theme.colors] ?? THEMES.ink!;
+      const { background } = theme;
+      if (background === "solid") {
+        layer.set(scheme, undefined);
+        delete stage.dataset.shaderBg;
+        return;
+      }
+      layer.set(scheme, {
+        css: backgroundCss(background, theme.custom, scheme, theme.customSolid),
+        ...(isShaderBackground(background) ? { kind: background } : {}),
+      });
+      stage.dataset.shaderBg = background;
+    },
+    dispose() { layer.dispose(); release(); delete stage.dataset.shaderBg; },
+  };
+}
 
 /** Puts the background image and the grain tile of `theme` on the page. */
 export function paintLook(core: CoreScreen, theme: AppearanceTheme): void {

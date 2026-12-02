@@ -29,6 +29,10 @@ import { MAX_THEMES } from "./model";
 import { gradientGlass } from "./gradient-glass";
 import { grainImage } from "./grain";
 import { FAMILIES, familyOf, versionIn } from "./colors";
+import { isShaderBackground } from "./backgrounds";
+import { acquirePageMotion, loadPaperDriver } from "./backdrop-services";
+import { renderShaderToCanvas } from "../../../../../packages/ui/src/shader-backdrop";
+import { isPaperPreset } from "../../../../../packages/ui/src/backdrop-presets";
 import { backgroundCss, CUSTOM_ID, customGradient, DEFAULT_GRADIENT, gradientsFor, isSolid, MAX_STOPS, MIN_STOPS, SOLID_CUSTOM_ID, solidsFor } from "./gradients";
 
 /** Terminal text behind every card's material: dense and plain, so a blur that is too weak shows at once. */
@@ -228,8 +232,12 @@ export function renderThemeEditor(pane: HTMLElement, showFonts = true): () => vo
   customBox.append(stopsRow, angle.root);
   const solidCustomGlide = glide(solidBox), customGlide = glide(customBox);
   const solidBlock = el("div", "cl-bg-block"), gradientBlock = el("div", "cl-bg-block");
+  // A line under the pictures that says why a pick may not show, or how a shader moves. It glides open only when it has something to say.
+  const noteText = el("p", "cl-bg-note");
+  noteText.setAttribute("role", "note");
+  const noteGlide = glide(noteText);
   solidBlock.append(solidGallery, solidCustomGlide);
-  gradientBlock.append(gradientGallery, customGlide);
+  gradientBlock.append(gradientGallery, customGlide, noteGlide);
   let stopsDrawn = -1;
   const drawStops = (list: string[]): void => {
     stopsRow.replaceChildren();
@@ -279,6 +287,46 @@ export function renderThemeEditor(pane: HTMLElement, showFonts = true): () => vo
       colors: halfOf(glass?.palette ?? theme), background: backgroundCss(p.background, p.custom, theme, p.customSolid), resettable: store.changed(p.id),
     };
   });
+  // True thumbnails: a shader tile is the shader itself drawn small at the page's layout, never a CSS stand-in. They are drawn one after the other (one WebGL
+  // context at a time, freed at once) and again only when the colour scheme changes.
+  const tileKey = new Map<string, string>();
+  const page = acquirePageMotion();
+  disposers.push(() => { tileKey.clear(); page.release(); });
+  let tileQueue: Promise<void> = Promise.resolve();
+  const drawTiles = (theme: Theme): void => {
+    const palette = `${theme.name}|${theme.bg}|${theme.accent}|${theme.ansi[4]}|${theme.ansi[5]}|${theme.ansi[6]}`;
+    for (const g of gradientsFor(theme)) {
+      if (!isShaderBackground(g.id) || tileKey.get(g.id) === palette) continue;
+      tileKey.set(g.id, palette);
+      const preview = swatches.get(g.id)!.querySelector<HTMLElement>(".cl-bg-preview")!;
+      let canvas = preview.querySelector<HTMLCanvasElement>("canvas");
+      if (!canvas) { canvas = document.createElement("canvas"); canvas.className = "cl-bg-tile"; canvas.hidden = true; preview.prepend(canvas); }
+      const target = canvas;
+      tileQueue = tileQueue.then(async () => {
+        if (tileKey.get(g.id) !== palette) return;
+        const shown = isPaperPreset(g.id)
+          ? await loadPaperDriver().then((paper) => paper.still(theme, g.id, target, 1440, 900, 24_000)).catch(() => false)
+          : renderShaderToCanvas(theme, g.id as "mesh" | "silk", target, 160, 100);
+        if (tileKey.get(g.id) !== palette) { target.width = 0; target.height = 0; return; }
+        target.hidden = !shown;
+        if (!shown) tileKey.delete(g.id);
+      });
+    }
+  };
+  /** What the line under the pictures says for the selected background; empty closes it. */
+  const noteFor = (background: string, tintNow: number): string => {
+    if (isSolid(background) && background !== "solid" && tintNow >= 100) return "Windows are solid at 100% Tint, so this colour shows only in the gaps. Lower Tint to see it behind them.";
+    if (!isSolid(background) && tintNow >= 100) return "Windows are solid at 100% Tint, so the background shows only in the gaps. Lower Tint to see it behind them.";
+    if (isPaperPreset(background)) {
+      switch (page.motion.reason()) {
+        case undefined: return "Moves slowly while this device charges, and stays still on battery.";
+        case "no-battery-api": return "This browser cannot tell whether the device is charging, so this background stays still.";
+        case "reduced-motion": return "Reduced motion is on, so this background stays still.";
+        default: return "Moves slowly while this device charges, and stays still on battery.";
+      }
+    }
+    return "";
+  };
   let shown = "";
   const paint = (): void => {
     const now = store.selected();
@@ -307,6 +355,11 @@ export function renderThemeEditor(pane: HTMLElement, showFonts = true): () => vo
     for (const x of solidsFor(theme)) paintSwatch(x.id, x.colour || theme.bg);
     paintSwatch(SOLID_CUSTOM_ID, now.customSolid);
     for (const g of gradientsFor(theme)) paintSwatch(g.id, g.css);
+    if (kind === "gradient") drawTiles(theme);
+    const note = noteFor(now.background, now.tint);
+    if (note) noteText.textContent = note;
+    noteGlide.toggleAttribute("data-open", note !== "");
+    noteGlide.firstElementChild!.toggleAttribute("inert", note === "");
     paintSwatch(CUSTOM_ID, customGradient(now.custom));
     for (const [id, b] of swatches) b.setAttribute("aria-checked", String(id === now.background));
     if (document.activeElement !== solidInput) solidInput.value = now.customSolid;
@@ -323,6 +376,8 @@ export function renderThemeEditor(pane: HTMLElement, showFonts = true): () => vo
   };
   paint();
   disposers.push(store.onChange(paint));
+  // The note names the reason a background is still; it follows the battery and the reduced-motion setting while the page is open.
+  disposers.push(page.motion.onChange(paint));
   // The first paint happens before the strip has a width; reveal the selected card once it has one.
   requestAnimationFrame(() => strip.reveal(store.selectedId()));
 
