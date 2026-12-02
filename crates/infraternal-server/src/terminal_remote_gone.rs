@@ -106,7 +106,7 @@ pub(crate) async fn expire_unreported(
     live: &[[u8; 16]],
     now: i64,
 ) -> Result<Expiry, sqlx::Error> {
-    let live: std::collections::HashSet<&[u8]> = live.iter().map(|id| id.as_slice()).collect();
+    let live: std::collections::HashSet<&[u8]> = live.iter().map(<[u8; 16]>::as_slice).collect();
     let cutoff = now - RESERVATION_GRACE_SECONDS;
     let mut tx = pool.begin().await?;
     let mut closed = 0;

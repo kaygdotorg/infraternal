@@ -98,7 +98,7 @@ async fn live_old_rows_do_not_hide_newer_abandoned_ones() {
     let now = 100_000;
     let old = now - RESERVATION_GRACE_SECONDS - 100;
     let mut live = Vec::new();
-    for _ in 0..(EXPIRE_BATCH as usize + 20) {
+    for _ in 0..(usize::try_from(EXPIRE_BATCH).unwrap() + 20) {
         live.push(row(&pool, host, old).await);
     }
     let abandoned = row(&pool, host, old + 50).await;

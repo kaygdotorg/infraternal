@@ -232,7 +232,7 @@ impl Denials {
         for live in woken {
             if let Some(signal) = inner.live.get(&live) {
                 signal.send_modify(|highest| {
-                    *highest = Some(highest.map_or(through, |h| h.max(through)))
+                    *highest = Some(highest.map_or(through, |h| h.max(through)));
                 });
             }
         }

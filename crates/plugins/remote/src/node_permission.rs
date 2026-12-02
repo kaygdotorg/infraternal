@@ -141,6 +141,7 @@ pub struct Permission {
 }
 
 /// Whether `value` is zero (the absent generation of a permission without one).
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if hands over a reference
 const fn is_zero(value: &u64) -> bool {
     *value == 0
 }
