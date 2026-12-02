@@ -18,6 +18,7 @@
 //! The same UDP port answers authenticated address probes (`probe`), which are
 //! taken out in front of quinn so a relay needs one port.
 
+use crate::refusals::{Reason, Refusals, Totals, write_summary};
 use crate::{
     probe::{self, ProbeKey},
     stream::{self, Frame},
@@ -35,7 +36,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll, ready},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -53,11 +54,9 @@ const PAIR_FORWARD_QUEUE_UNITS: usize = PAIR_FORWARD_QUEUE_BYTES / QUEUE_ACCOUNT
 const HOST_FORWARD_QUEUE_UNITS: usize = HOST_FORWARD_QUEUE_BYTES / QUEUE_ACCOUNTING_UNIT_BYTES;
 const MAX_HANDSHAKES: usize = 256;
 const MAX_HANDSHAKES_PER_IP: usize = 8;
-/// Both carriers of a relay share this interval, regardless of the dialer's address.
-const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Read a local QUIC TLS alert. An alert sent by the peer can claim any reason.
-fn quic_refusal(error: &quinn::ConnectionError) -> Option<&'static str> {
+fn quic_refusal(error: &quinn::ConnectionError) -> Option<Reason> {
     use rustls::AlertDescription::{
         BadCertificate, BadCertificateStatusResponse, CertificateExpired, CertificateRequired,
         CertificateRevoked, CertificateUnknown, DecryptError, NoApplicationProtocol, UnknownCA,
@@ -68,7 +67,7 @@ fn quic_refusal(error: &quinn::ConnectionError) -> Option<&'static str> {
     };
     let code = |alert: rustls::AlertDescription| quinn::TransportErrorCode::crypto(alert.into());
     if error.code == code(NoApplicationProtocol) {
-        return Some("ALPN mismatch");
+        return Some(Reason::Alpn);
     }
     // Rustls also uses decrypt_error for invalid certificate signatures.
     // Quinn keeps the local Rustls reason for this error. Use it only to
@@ -87,15 +86,15 @@ fn quic_refusal(error: &quinn::ConnectionError) -> Option<&'static str> {
     ]
     .into_iter()
     .any(|alert| error.code == code(alert));
-    (bad_signature || certificate_alert).then_some("certificate rejected")
+    (bad_signature || certificate_alert).then_some(Reason::Certificate)
 }
 
 /// Read only the local error from the stream's TLS acceptor.
-fn stream_refusal(error: &io::Error) -> Option<&'static str> {
+fn stream_refusal(error: &io::Error) -> Option<Reason> {
     match error.get_ref()?.downcast_ref::<rustls::Error>()? {
-        rustls::Error::NoApplicationProtocol => Some("ALPN mismatch"),
+        rustls::Error::NoApplicationProtocol => Some(Reason::Alpn),
         rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented => {
-            Some("certificate rejected")
+            Some(Reason::Certificate)
         }
         _ => None,
     }
@@ -668,8 +667,8 @@ struct Shared {
     counters: Counters,
     datagrams: Arc<QueueBudget>,
     pre_auth: Arc<PreAuthLimiter>,
-    /// One timestamp for both relay listeners. It retains no client information.
-    last_refusal_log: Mutex<Option<Instant>>,
+    /// Aggregate refusal counts for both carrier listeners.
+    refusals: Arc<Refusals>,
     limits: Limits,
     admission: Admission,
     /// Current mutual TLS configuration for new stream handshakes.
@@ -698,24 +697,6 @@ impl Shared {
         self.table
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Log a fixed local rejection reason at most once a minute per relay.
-    fn log_refusal(&self, reason: &'static str) {
-        if !tracing::enabled!(tracing::Level::WARN) {
-            return;
-        }
-        let mut last = self
-            .last_refusal_log
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = Instant::now();
-        if last.is_some_and(|previous| now.duration_since(previous) < REFUSAL_LOG_INTERVAL) {
-            return;
-        }
-        *last = Some(now);
-        drop(last);
-        tracing::warn!(reason, "relay connection refused");
     }
 
     /// Add an admitted host after rechecking its leaf under the host-table lock.
@@ -928,6 +909,8 @@ pub struct Relay {
     endpoint: quinn::Endpoint,
     shared: Arc<Shared>,
     accept: tokio::task::JoinHandle<()>,
+    /// Stops collecting when this relay closes.
+    refusal_reporter: tokio::task::JoinHandle<()>,
 }
 
 impl Relay {
@@ -940,6 +923,17 @@ impl Relay {
         limits: Limits,
         admission: Admission,
     ) -> io::Result<Self> {
+        Self::start_reporting(listen, credentials, limits, admission, write_summary)
+    }
+
+    /// Start the relay and send aggregated counts to its stderr writer.
+    fn start_reporting(
+        listen: SocketAddr,
+        credentials: tls::Credentials,
+        limits: Limits,
+        admission: Admission,
+        write: impl Fn(Totals) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
         let stream_tls = Arc::new(tls::stream_server_config(credentials)?);
         let config = tls::quic_server_config((*stream_tls).clone())?;
         let shared = Arc::new(Shared {
@@ -948,7 +942,7 @@ impl Relay {
             counters: Counters::default(),
             datagrams: Arc::new(QueueBudget::new(GLOBAL_FORWARD_QUEUE_UNITS)),
             pre_auth: PreAuthLimiter::new(limits.handshakes, limits.handshakes_per_ip),
-            last_refusal_log: Mutex::new(None),
+            refusals: Arc::default(),
             limits,
             admission,
             stream_tls: RwLock::new(stream_tls),
@@ -967,10 +961,12 @@ impl Relay {
             runtime,
         )?;
         let accept = tokio::spawn(accept(endpoint.clone(), shared.clone()));
+        let refusal_reporter = shared.refusals.clone().start(write);
         Ok(Self {
             endpoint,
             shared,
             accept,
+            refusal_reporter,
         })
     }
 
@@ -1002,6 +998,17 @@ impl Relay {
     /// # Errors
     /// Refuses credentials the TLS stack cannot use; the old leaf keeps serving.
     pub fn set_credentials(&self, credentials: tls::Credentials) -> io::Result<()> {
+        Self::start_reporting(listen, credentials, limits, admission, write_summary)
+    }
+
+    /// Start the relay and send aggregated counts to its stderr writer.
+    fn start_reporting(
+        listen: SocketAddr,
+        credentials: tls::Credentials,
+        limits: Limits,
+        admission: Admission,
+        write: impl Fn(Totals) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
         let stream_tls = Arc::new(tls::stream_server_config(credentials)?);
         let quic = tls::quic_server_config((*stream_tls).clone())?;
         self.endpoint.set_server_config(Some(quic));
@@ -1048,6 +1055,7 @@ impl Relay {
     pub async fn close(self) {
         self.close_streams();
         self.accept.abort();
+        self.refusal_reporter.abort();
         self.endpoint
             .close(quinn::VarInt::from_u32(0), b"relay stopped");
         let _ = tokio::time::timeout(Duration::from_secs(1), self.endpoint.wait_idle()).await;
@@ -1058,6 +1066,7 @@ impl Drop for Relay {
     fn drop(&mut self) {
         self.close_streams();
         self.accept.abort();
+        self.refusal_reporter.abort();
         self.endpoint
             .close(quinn::VarInt::from_u32(0), b"relay stopped");
     }
@@ -1080,7 +1089,7 @@ async fn serve(incoming: quinn::Incoming, shared: Arc<Shared>, pre_auth: PreAuth
         Ok(Ok(connection)) => connection,
         Ok(Err(error)) => {
             if let Some(reason) = quic_refusal(&error) {
-                shared.log_refusal(reason);
+                shared.refusals.record(reason);
             }
             return;
         }
@@ -1088,7 +1097,7 @@ async fn serve(incoming: quinn::Incoming, shared: Arc<Shared>, pre_auth: PreAuth
     };
     let host = tls::peer_host(&connection);
     if host.is_none() {
-        shared.log_refusal("certificate rejected");
+        shared.refusals.record(Reason::Certificate);
     }
     let Some(host) = host.filter(|host| (shared.admission)(*host)) else {
         connection.close(quinn::VarInt::from_u32(1), b"not admitted");
@@ -1103,7 +1112,7 @@ async fn serve(incoming: quinn::Incoming, shared: Arc<Shared>, pre_auth: PreAuth
         let mut hello = [0; 4];
         recv.read_exact(&mut hello).await.ok()?;
         if hello != tls::HELLO {
-            shared.log_refusal("malformed hello");
+            shared.refusals.record(Reason::Hello);
         }
         (hello == tls::HELLO).then_some((send, recv))
     })
@@ -1262,27 +1271,27 @@ impl StreamAcceptor {
                 Ok(stream) => stream,
                 Err(error) => {
                     if let Some(reason) = stream_refusal(&error) {
-                        shared.log_refusal(reason);
+                        shared.refusals.record(reason);
                     }
                     return None;
                 }
             };
             let peer = stream.get_ref().1;
             if peer.alpn_protocol() != Some(tls::ALPN) {
-                shared.log_refusal("ALPN mismatch");
+                shared.refusals.record(Reason::Alpn);
                 return None;
             }
             let leaf = peer.peer_certificates()?.first()?.as_ref();
             let host = tls::leaf_host(leaf);
             if host.is_none() {
-                shared.log_refusal("certificate rejected");
+                shared.refusals.record(Reason::Certificate);
             }
             let host = host.filter(|host| (shared.admission)(*host))?;
             let expires = tls::leaf_not_after(leaf)?;
             let mut hello = [0; tls::HELLO.len()];
             stream.read_exact(&mut hello).await.ok()?;
             if hello != tls::HELLO {
-                shared.log_refusal("malformed hello");
+                shared.refusals.record(Reason::Hello);
             }
             (hello == tls::HELLO).then_some((stream, host, expires))
         };
@@ -1548,3 +1557,9 @@ mod pre_auth_limit_tests {
         drop((second, replacement));
     }
 }
+
+/// Test the service sink and report backpressure over real relay handshakes.
+#[cfg(all(test, feature = "test-support"))]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+#[path = "relay_refusal_tests.rs"]
+mod relay_refusal_tests;
