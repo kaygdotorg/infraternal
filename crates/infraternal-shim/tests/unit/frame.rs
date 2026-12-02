@@ -539,8 +539,8 @@ fn query_reply_extension_is_bounded_and_fragment_safe() {
 #[test]
 fn capability_bits_are_distinct() {
     use crate::frame::{
-        APPROXIMATE_SNAPSHOT, CLOSE_SESSION, MULTI_WRITER, QUERY_REPLIES, SEQUENCED_INPUT,
-        SESSION_OWNER, SHARED_WRITER, SHELL_CLEANUP,
+        APPROXIMATE_SNAPSHOT, CLOSE_SESSION, MULTI_WRITER, PROGRAM_STATUS, QUERY_REPLIES,
+        SEQUENCED_INPUT, SESSION_LABEL, SESSION_OWNER, SHARED_WRITER, SHELL_CLEANUP,
     };
     let capabilities = [
         SEQUENCED_INPUT,
@@ -551,6 +551,9 @@ fn capability_bits_are_distinct() {
         QUERY_REPLIES,
         CLOSE_SESSION,
         SHELL_CLEANUP,
+        crate::frame::ECHO_STATE,
+        PROGRAM_STATUS,
+        SESSION_LABEL,
     ];
     for (index, capability) in capabilities.iter().enumerate() {
         assert_eq!((*capability).count_ones(), 1, "capability must use one bit");

@@ -312,7 +312,13 @@ impl Peer {
     }
     /// After live PTY output, report a changed label if the peer can take it.
     /// An idle or blocked peer consumes no timer, queue, or extra OS lookup.
-    fn report_label(&mut self, pty: &mut Pty, uid: u32, head: u64, exited: bool) -> io::Result<()> {
+    fn report_label(
+        &mut self,
+        pty: &mut Pty,
+        config: &Config,
+        head: u64,
+        exited: bool,
+    ) -> io::Result<()> {
         let Some(watch) = self.label_watch.as_mut() else {
             return Ok(());
         };
@@ -324,7 +330,8 @@ impl Peer {
         let label = if exited {
             None
         } else {
-            pty.session_label.report(&pty.master, uid)
+            pty.session_label
+                .report(&pty.master, config.uid, config.command.is_empty())
         };
         if watch.label != label {
             watch.label.clone_from(&label);
@@ -1193,7 +1200,7 @@ fn run_configured(
             }
             // Before output, so a flood cannot starve the report.
             p.report_echo(&pty, ring.head(), &mut echo_hidden)?;
-            p.report_label(&mut pty, config.uid, ring.head(), exit.is_some() && drained)?;
+            p.report_label(&mut pty, &config, ring.head(), exit.is_some() && drained)?;
             if p.pending.is_empty()
                 && let Some(request) = p.request.take()
             {
@@ -1790,7 +1797,8 @@ fn handle<'a>(
             let label = if exited {
                 None
             } else {
-                pty.session_label.report(&pty.master, config.uid)
+                pty.session_label
+                    .report(&pty.master, config.uid, config.command.is_empty())
             };
             p.label_watch = Some(Box::new(LabelWatch {
                 head: ring.head(),

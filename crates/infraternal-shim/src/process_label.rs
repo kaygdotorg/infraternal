@@ -24,9 +24,14 @@ pub(crate) struct LabelSampler {
 
 impl LabelSampler {
     /// Read the current short labels within the sampling budget.
-    pub(crate) fn report(&mut self, master: &File, uid: u32) -> Option<SessionLabel> {
+    pub(crate) fn report(
+        &mut self,
+        master: &File,
+        uid: u32,
+        login_shell: bool,
+    ) -> Option<SessionLabel> {
         let now = Instant::now();
-        self.refresh(now, || read(master, uid));
+        self.refresh(now, || read(master, uid, login_shell));
         self.value.clone()
     }
 
@@ -43,7 +48,7 @@ impl LabelSampler {
 }
 
 /// Confirm the process belongs to this PTY's session before and after inspecting it.
-fn read(master: &File, uid: u32) -> Option<SessionLabel> {
+fn read(master: &File, uid: u32, login_shell: bool) -> Option<SessionLabel> {
     let session = tcgetsid(master).ok()?;
     let group = tcgetpgrp(master).ok()?;
     if group.as_raw() <= 0 || getsid(Some(group)).ok()? != session {
@@ -51,7 +56,7 @@ fn read(master: &File, uid: u32) -> Option<SessionLabel> {
     }
 
     let user = User::from_uid(Uid::from_raw(uid)).ok()??;
-    let label = platform::read(group, session, &user.dir)?;
+    let label = platform::read(group, login_shell && group == session, &user.dir)?;
 
     (tcgetpgrp(master).ok()? == group && getsid(Some(group)).ok()? == session).then_some(label)
 }
@@ -95,11 +100,11 @@ mod platform {
     use std::{fs, os::fd::AsRawFd};
 
     /// Render one process group leader's executable and directory from procfs.
-    pub(super) fn read(group: Pid, session: Pid, home: &Path) -> Option<SessionLabel> {
+    pub(super) fn read(group: Pid, hide_shell: bool, home: &Path) -> Option<SessionLabel> {
         let directory = File::open(Path::new("/proc").join(group.to_string())).ok()?;
         let process = Path::new("/proc/self/fd").join(directory.as_raw_fd().to_string());
         let cwd = fs::read_link(process.join("cwd")).ok()?;
-        let program = if group == session {
+        let program = if hide_shell {
             None
         } else {
             fs::read_link(process.join("exe"))
@@ -130,7 +135,7 @@ mod platform {
     };
 
     /// Render cwd and executable from kernel-owned paths for this PID.
-    pub(super) fn read(group: Pid, session: Pid, home: &Path) -> Option<SessionLabel> {
+    pub(super) fn read(group: Pid, hide_shell: bool, home: &Path) -> Option<SessionLabel> {
         let mut cwd = MaybeUninit::<proc_vnodepathinfo>::zeroed();
         let size = i32::try_from(size_of::<proc_vnodepathinfo>()).ok()?;
         // SAFETY: The live output buffer has precisely the size and alignment of
@@ -154,7 +159,7 @@ mod platform {
         if path[0] == 0 {
             return None;
         }
-        let program = (group != session).then(|| executable(group)).flatten();
+        let program = if hide_shell { None } else { executable(group) };
         Some(SessionLabel {
             program,
             folder: folder(Path::new(path_bytes(path)), home),

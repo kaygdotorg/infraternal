@@ -562,7 +562,7 @@ impl Session {
             }
             p.report_label(
                 &mut self.pty,
-                self.config.uid,
+                &self.config,
                 self.ring.head(),
                 self.exit.is_some() && self.drained,
             )?;
