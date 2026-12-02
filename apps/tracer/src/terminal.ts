@@ -2239,10 +2239,15 @@ export class TerminalClient {
       if (this.terminal.cols !== cols || this.terminal.rows !== rows) {
         this.wakeTerminal();
         this.terminal.resize(cols, rows);
-      } else if (first && this.attached) {
-        // The grid already had the fitted size, so no resize event follows: report it here, once.
-        this.lastSize = this.terminalSize(cols, rows);
-        this.sendFrame(this.streamId, { type: "Resize", ...this.lastSize });
+      } else {
+        // The grid already has the fitted size, so no resize event follows. Report it here when the attach has not
+        // sent it yet (the first fit), or when the pixels of the same grid changed (a new font at a capped grid).
+        const size = this.terminalSize(cols, rows);
+        const pixelsChanged = !first && (size.pxW !== this.lastSize.pxW || size.pxH !== this.lastSize.pxH);
+        if ((first && this.attached) || pixelsChanged) {
+          this.lastSize = size;
+          if (this.attached) this.sendFrame(this.streamId, { type: "Resize", ...this.lastSize });
+        }
       }
     });
   }
