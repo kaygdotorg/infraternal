@@ -313,6 +313,7 @@ async fn busy_revocation(mode: &str) {
     );
 }
 
+/// Pending login reads stay restricted, and an expired idle socket loses authority.
 #[tokio::test(start_paused = true)]
 async fn review3_pending_routes_and_idle_expiry_recovery() {
     let _guard = SERIAL.lock().await;

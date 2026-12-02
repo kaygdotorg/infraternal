@@ -8,8 +8,9 @@ const USER = "11111111-1111-4111-8111-111111111111";
 
 /** The part of a passkey answer the sign-in sends to the server. */
 class Assertion { clientDataJSON = new Uint8Array(1); authenticatorData = new Uint8Array(1); signature = new Uint8Array(1); userHandle = null; }
-/** A passkey answer with no extension output, so the sign-in fails at its key step. */
+/** A passkey answer that can provide the fixture PRF output. */
 class Credential {
+  /** Choose whether the assertion can unwrap the fixture envelope. */
   constructor(private readonly hasPrf: boolean) {}
   id = "key"; type = "public-key"; rawId = new Uint8Array(16); response = new Assertion();
   /** The browser asks for extension output; this passkey has none. */
