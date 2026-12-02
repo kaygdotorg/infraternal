@@ -10,7 +10,7 @@ import { auditTheme, cardSurface, contrast, repair, rolesOf } from "./theme-audi
 import { THEMES } from "./themes";
 import { gradientGlass, isTerminalRole } from "../../../apps/tracer/src/canvas/themes/gradient-glass";
 import { gradientsFor, horizonBase, sampleGradientBackdrop, toned } from "../../../apps/tracer/src/canvas/themes/gradients";
-import { modernPaletteOklab } from "./shader-backdrop";
+import { modernPaletteOklab } from "./backdrop-colours";
 
 /** The rounded Oklab blend the shared secondary-text token asks the browser to paint. */
 const oklabMix = (foreground: string, background: string, foregroundWeight: number): string => {

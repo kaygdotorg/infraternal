@@ -2,8 +2,48 @@
 /** Shows the signed-in approval facts and owns one live, request-bound passkey action. */
 import { createImpactReview, type ImpactAction, type ImpactReview } from "../../../packages/ui/src/impact-review";
 import { createKeyValueList, type KeyValueRow } from "../../../packages/ui/src/kv-list";
-import { AuthError, finishActionApproval, refuseActionApproval, reviewActionApproval, startActionApproval, type ActionApprovalReview, type AuthStart } from "./auth";
+import { AuthError, credentialProof, post, requestOptions, type AuthStart } from "./auth";
 import { el } from "./canvas/dom";
+
+/** A scoped review read through the signed-in browser session. Request bindings stay in memory. */
+export interface ActionApprovalReview {
+  user_id: string;
+  requester: string;
+  device: string;
+  reported_surface: string;
+  observed_source: string | null;
+  user_code: string;
+  expires: number;
+  action: {
+    kind: "invite" | "role" | "cancel" | "remove" | "ssh.root.install" | "remote.host.remove" | "mesh.node.delete";
+    username?: string;
+    role?: "admin" | "member";
+    host?: string;
+    target?: string | { kind: "manual"; value: string };
+    effect?: string;
+  };
+}
+
+/** Reads the pending action. Opening or cancelling the review has no effect on the action. */
+export const reviewActionApproval = (token: string, signal: AbortSignal): Promise<ActionApprovalReview> =>
+  post("action-approval-review", { token }, {}, signal);
+
+/** Prepares the bound challenge before the click that starts WebAuthn. */
+export const startActionApproval = (token: string, signal: AbortSignal): Promise<AuthStart> =>
+  post("action-approve-start", { token }, {}, signal);
+
+/** Starts WebAuthn on the approval click and submits proof only for this request. */
+export async function finishActionApproval(token: string, start: AuthStart, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  const assertion = await navigator.credentials.get({ publicKey: requestOptions(start.options.publicKey), signal });
+  if (!(assertion instanceof PublicKeyCredential)) throw new AuthError("Passkey approval was cancelled.");
+  signal.throwIfAborted();
+  await post("action-approve-finish", { token, ceremony: start.ceremony, proof: credentialProof(assertion) }, {}, signal);
+}
+
+/** Refuses the pending request without running its action. */
+export const refuseActionApproval = (token: string, signal: AbortSignal): Promise<{ state: "refused" }> =>
+  post("action-approval-refuse", { token }, {}, signal);
 
 /** An address grants no authority. Keep it in memory and bind the returned review to the signed-in account. */
 export interface ScopedApproval {

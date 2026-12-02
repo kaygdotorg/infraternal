@@ -30,8 +30,7 @@ import { gradientGlass } from "./gradient-glass";
 import { grainImage } from "./grain";
 import { FAMILIES, familyOf, versionIn } from "./colors";
 import { isShaderBackground } from "./backgrounds";
-import { acquirePageMotion, loadPaperDriver } from "./backdrop-services";
-import { renderShaderToCanvas } from "../../../../../packages/ui/src/shader-backdrop";
+import { acquirePageMotion } from "./backdrop-services";
 import { isPaperPreset } from "../../../../../packages/ui/src/backdrop-presets";
 import { backgroundCss, CUSTOM_ID, customGradient, DEFAULT_GRADIENT, gradientsFor, isSolid, MAX_STOPS, MIN_STOPS, SOLID_CUSTOM_ID, solidsFor } from "./gradients";
 
@@ -293,6 +292,7 @@ export function renderThemeEditor(pane: HTMLElement, showFonts = true): () => vo
   const page = acquirePageMotion();
   disposers.push(() => { tileKey.clear(); page.release(); });
   let tileQueue: Promise<void> = Promise.resolve();
+  let galleryVisible = false;
   const drawTiles = (theme: Theme): void => {
     const palette = `${theme.name}|${theme.bg}|${theme.accent}|${theme.ansi[4]}|${theme.ansi[5]}|${theme.ansi[6]}`;
     for (const g of gradientsFor(theme)) {
@@ -304,15 +304,24 @@ export function renderThemeEditor(pane: HTMLElement, showFonts = true): () => vo
       const target = canvas;
       tileQueue = tileQueue.then(async () => {
         if (tileKey.get(g.id) !== palette) return;
-        const shown = isPaperPreset(g.id)
-          ? await loadPaperDriver().then((paper) => paper.still(theme, g.id, target, 1440, 900, 24_000)).catch(() => false)
-          : renderShaderToCanvas(theme, g.id as "mesh" | "silk", target, 160, 100);
+        if (!galleryVisible) { tileKey.delete(g.id); return; }
+        const shown = await import("./backdrop-tile.on-demand")
+          .then(({ drawBackdropTile }) => galleryVisible && tileKey.get(g.id) === palette && drawBackdropTile(theme, g.id, target))
+          .catch(() => false);
         if (tileKey.get(g.id) !== palette) { target.width = 0; target.height = 0; return; }
         target.hidden = !shown;
         if (!shown) tileKey.delete(g.id);
       });
     }
   };
+  // A restored or covered editor can exist before its gradient picker is on screen.
+  const visible = new IntersectionObserver(([entry]) => {
+    galleryVisible = entry?.isIntersecting === true;
+    if (galleryVisible) drawTiles(THEMES[store.selected().colors] ?? THEMES.mocha!);
+  });
+  visible.observe(gradientGallery);
+  disposers.push(() => visible.disconnect());
+
   /** What the line under the pictures says for the selected background; empty closes it. */
   const noteFor = (background: string, tintNow: number): string => {
     if (isSolid(background) && background !== "solid" && tintNow >= 100) return "Windows are solid at 100% Tint, so this colour shows only in the gaps. Lower Tint to see it behind them.";
@@ -355,7 +364,7 @@ export function renderThemeEditor(pane: HTMLElement, showFonts = true): () => vo
     for (const x of solidsFor(theme)) paintSwatch(x.id, x.colour || theme.bg);
     paintSwatch(SOLID_CUSTOM_ID, now.customSolid);
     for (const g of gradientsFor(theme)) paintSwatch(g.id, g.css);
-    if (kind === "gradient") drawTiles(theme);
+    if (kind === "gradient" && galleryVisible) drawTiles(theme);
     const note = noteFor(now.background, now.tint);
     if (note) noteText.textContent = note;
     noteGlide.toggleAttribute("data-open", note !== "");

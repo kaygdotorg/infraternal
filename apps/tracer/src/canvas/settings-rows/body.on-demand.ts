@@ -154,7 +154,16 @@ export function renderGroup(
   if (group.themes) {
     let gone = false, stop: (() => void) | undefined;
     if (renderThemes) stop = renderThemes(pane);
-    else void onDemand(() => import("../themes/editor.on-demand")).then((mod) => { if (!gone) stop = mod.renderThemeEditor(pane); });
+    else {
+      // Canvas can restore Settings offscreen. Wait for the window to enter the active view before loading its editor.
+      const shown = new IntersectionObserver(([entry]) => {
+        if (gone || !entry?.isIntersecting || !visible()) return;
+        shown.disconnect();
+        void onDemand(() => import("../themes/editor.on-demand")).then((mod) => { if (!gone) stop = mod.renderThemeEditor(pane); });
+      });
+      shown.observe(pane);
+      disposers.push(() => shown.disconnect());
+    }
     disposers.push(() => { gone = true; stop?.(); });
   }
 

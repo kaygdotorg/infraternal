@@ -29,46 +29,6 @@ export interface AuthSession {
   recovery_pending?: { ready_at: number } | null;
 }
 
-/** A scoped review read through the signed-in browser session. Request bindings stay in memory. */
-export interface ActionApprovalReview {
-  user_id: string;
-  requester: string;
-  device: string;
-  reported_surface: string;
-  observed_source: string | null;
-  user_code: string;
-  expires: number;
-  action: {
-    kind: "invite" | "role" | "cancel" | "remove" | "ssh.root.install" | "remote.host.remove" | "mesh.node.delete";
-    username?: string;
-    role?: "admin" | "member";
-    host?: string;
-    target?: string | { kind: "manual"; value: string };
-    effect?: string;
-  };
-}
-
-/** Reads the pending action. Opening or cancelling the review has no effect on the action. */
-export const reviewActionApproval = (token: string, signal: AbortSignal): Promise<ActionApprovalReview> =>
-  post("action-approval-review", { token }, {}, signal);
-
-/** Prepares the bound challenge before the click that starts WebAuthn. */
-export const startActionApproval = (token: string, signal: AbortSignal): Promise<AuthStart> =>
-  post("action-approve-start", { token }, {}, signal);
-
-/** Starts WebAuthn on the approval click and submits proof only for this request. */
-export async function finishActionApproval(token: string, start: AuthStart, signal: AbortSignal): Promise<void> {
-  signal.throwIfAborted();
-  const assertion = await navigator.credentials.get({ publicKey: requestOptions(start.options.publicKey), signal });
-  if (!(assertion instanceof PublicKeyCredential)) throw new AuthError("Passkey approval was cancelled.");
-  signal.throwIfAborted();
-  await post("action-approve-finish", { token, ceremony: start.ceremony, proof: credentialProof(assertion) }, {}, signal);
-}
-
-/** Refuses the pending request without running its action. */
-export const refuseActionApproval = (token: string, signal: AbortSignal): Promise<{ state: "refused" }> =>
-  post("action-approval-refuse", { token }, {}, signal);
-
 export interface Wrap {
   salt: string;
   nonce: string;
@@ -693,7 +653,7 @@ function takeEarlyAuth(action: string, body: unknown, headers: Readonly<Record<s
 }
 
 /** Sends a same-origin JSON POST to `/auth/<action>`, reusing an early startup fetch when available. */
-async function post<Result = unknown>(action: string, body: unknown, headers: Readonly<Record<string, string>> = {}, signal?: AbortSignal): Promise<Result> {
+export async function post<Result = unknown>(action: string, body: unknown, headers: Readonly<Record<string, string>> = {}, signal?: AbortSignal): Promise<Result> {
   let response: Response;
   try {
     response = await (takeEarlyAuth(action, body, headers) ?? fetch(`/auth/${action}`, {
@@ -741,7 +701,8 @@ function creationOptions(value: Record<string, unknown>): PublicKeyCredentialCre
   return options as unknown as PublicKeyCredentialCreationOptions;
 }
 
-function requestOptions(value: Record<string, unknown>): PublicKeyCredentialRequestOptions {
+/** Decodes server-issued options for a browser passkey assertion. */
+export function requestOptions(value: Record<string, unknown>): PublicKeyCredentialRequestOptions {
   return normalizePublicKey(value, false) as unknown as PublicKeyCredentialRequestOptions;
 }
 
@@ -834,7 +795,8 @@ function prfFrom(credential: PublicKeyCredential): Uint8Array | undefined {
   }
 }
 
-function credentialProof(credential: PublicKeyCredential): Record<string, unknown> {
+/** Serializes a browser credential for the auth endpoint that issued its challenge. */
+export function credentialProof(credential: PublicKeyCredential): Record<string, unknown> {
   const response = credential.response;
   const fields: Record<string, string | string[] | null> = {
     clientDataJSON: base64url(copyBytes(response.clientDataJSON, "clientDataJSON")),

@@ -19,7 +19,7 @@
  */
 import { hexToOklab, oklabToHex } from "./color";
 import { hexToRgb, type BackdropRange, type Rgb } from "./glass-contrast";
-import { modernPaletteOklab, type OklabTriple } from "./shader-backdrop";
+import { modernPaletteOklab, type OklabTriple } from "./backdrop-colours";
 import type { Theme } from "./themes";
 
 /** One preset of the background picker. */

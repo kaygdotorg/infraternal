@@ -2,7 +2,7 @@
 /** Follows the account's background below the signed-in shell. */
 import { onDemand } from "../on-demand";
 import { themeStore } from "../canvas/themes/controller";
-import type { mountShaderLayer } from "../canvas/themes/paint.on-demand";
+import type { mountShaderLayer } from "./shader-layer.on-demand";
 
 /** Follows the selected theme until this shell is disposed. */
 export function mountShellBackdrop(stage: HTMLElement): () => void {
@@ -23,7 +23,7 @@ export function mountShellBackdrop(stage: HTMLElement): () => void {
     if (layer) layer.set(selected);
     else if (!loading && background !== "solid") {
       loading = true;
-      void onDemand(() => import("../canvas/themes/paint.on-demand")).then(({ mountShaderLayer }) => {
+      void onDemand(() => import("./shader-layer.on-demand")).then(({ mountShaderLayer }) => {
         const next = store.selected();
         if (disposed || next.background === "solid") return;
         layer = mountShaderLayer(stage);

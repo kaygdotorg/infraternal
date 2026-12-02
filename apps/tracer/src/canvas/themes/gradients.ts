@@ -7,8 +7,8 @@
  * Custom gradients keep their chosen stops and angle and interpolate in OKLab.
  */
 import { hexToOklab, oklabToHex } from "../../../../../packages/ui/src/color";
-import { cssOklchBackdrop, sampleShaderBackdrop } from "../../../../../packages/ui/src/shader-backdrop";
-export { shaderBackdropBounds } from "../../../../../packages/ui/src/shader-backdrop";
+import { cssOklchBackdrop, sampleShaderBackdrop } from "../../../../../packages/ui/src/backdrop-colours";
+export { shaderBackdropBounds } from "../../../../../packages/ui/src/backdrop-colours";
 import { cssPaperBackdrop, isPaperPreset, PAPER_PRESETS, paperColours } from "../../../../../packages/ui/src/backdrop-presets";
 export { isPaperPreset, paperBackdropBounds } from "../../../../../packages/ui/src/backdrop-presets";
 import { mix, type Theme } from "../../../../../packages/ui/src/themes";

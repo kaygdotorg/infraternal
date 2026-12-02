@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Checks the static shader's CPU sample used by the glass contrast solver. */
 import { expect, test } from "bun:test";
-import { modernPaletteOklab, sampleShaderBackdrop } from "./shader-backdrop";
+import { modernPaletteOklab, sampleShaderBackdrop } from "./backdrop-colours";
 import { THEMES } from "./themes";
 
 test("both shader themes provide deterministic light contrast samples", () => {
