@@ -12,7 +12,7 @@
  * point, and the opacity is raised above it only where 4.5:1 cannot otherwise be reached (D365 wins only where it is needed). The
  * text colours are solved against that same fill, so the rules and the look can never disagree about what a card is painted with.
  */
-import { CARD_LEVELS, activeGlass, GLASS_ADAPT_VARS, TINT_USERS, THEMES, glassTint, levelName, levelOpacity, mix, type Theme } from "./themes";
+import { CARD_LEVELS, activeGlass, GLASS_ADAPT_VARS, TINT_USERS, THEMES, glassSelector, glassTint, levelName, levelOpacity, mix, type Theme } from "./themes";
 import { ADAPT_LIMIT, ANY_BACKDROP, MAX_DRIFT, MAX_SHIFT, hexToRgb, luminanceOf, solveGlass, type BackdropRange, type GlassFills, type GlassRole, type GlassSolution } from "./glass-contrast";
 import { cardSurface, contrast, repair, rolesOf } from "./theme-audit";
 
@@ -206,7 +206,7 @@ export function installGlassRules(): void {
   for (const level of [String(cardLevel)]) {
     const name = levelName(Number(level)).toLowerCase();
     const themed = memo("themed", active, Number(level), () => glassFor(active, Number(level)));
-    css.push(`:where(:root[data-card="${name}"]) :where(${TINT_USERS}) { ${write(themed, Number(level))} }`);
+    css.push(`${glassSelector(`:root[data-card="${name}"]`)} { ${write(themed, Number(level))} }`);
     // A themed card that cannot hold the line is the solid card; it has to beat a look's fill rule, so it is written at the floor's specificity.
     if (themed.solid) css.push(`:root[data-card="${name}"] :is(${TINT_USERS}) { ${write(themed, Number(level))} }`);
     // On the surface itself: `glass-under.on-demand.ts` marks the surface it finds over a picture or a terminal.
