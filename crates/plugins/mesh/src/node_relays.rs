@@ -94,6 +94,7 @@ pub fn set_credentials(source: CredentialSource) {
 /// with `test-support` (never shipped) reads one from the PEM files the proof names in
 /// `INFRATERNAL_TEST_RELAY_HOST_LEAF` (certificate then key) and `INFRATERNAL_TEST_RELAY_CA`.
 #[cfg(feature = "test-support")]
+#[must_use]
 pub fn test_credentials(websocket: Option<OpenCarrier>) -> Option<CredentialSource> {
     let leaf = std::env::var_os("INFRATERNAL_TEST_RELAY_HOST_LEAF")?;
     let ca = std::env::var_os("INFRATERNAL_TEST_RELAY_CA")?;
