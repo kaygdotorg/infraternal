@@ -2599,7 +2599,6 @@ dependencies = [
  "aes-gcm",
  "base16ct",
  "base64 0.23.1",
- "bip39",
  "hkdf",
  "infraternal-plugin-api",
  "infraternal-plugin-secrets",
