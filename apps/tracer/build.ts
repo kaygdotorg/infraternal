@@ -1,5 +1,7 @@
 /** Bundles the tracer and workers, copies licensed fonts, and writes static compressed encodings. */
 import { cp, mkdir, rm } from "node:fs/promises";
+import { verifySearchWorker } from "./check-search-assets";
+import { SEARCH_LOADER_PATH } from "./src/search-wire";
 import { precompress } from "./precompress";
 import { pngToIco } from "./favicon-ico";
 import { browserFileLoader } from "./browser-build";
@@ -102,7 +104,7 @@ const outputs = Object.fromEntries(Object.entries((build as unknown as { metafil
 /** The first screen and deferred assets, grouped for the transfer budget (D188). */
 const classes = classifyChunks(outputs);
 // The generated binding is loaded by name from the worker after its first request.
-classes.onDemand.push("search/infraternal_search.js");
+classes.onDemand.push(SEARCH_LOADER_PATH);
 await Bun.write(`${dist}/chunks.json`, JSON.stringify(classes, null, 1));
 // The first screen's code is fetched in parallel with the page instead of one import level per round trip (entry-preload.ts).
 // A device that has signed in before also gets the code of the screen it is about to open, so the terminal does not wait for the session answer.
@@ -126,5 +128,6 @@ if (searchAssets) {
   });
   if (await search.exited !== 0) throw new Error("search WebAssembly build failed");
 }
+await verifySearchWorker(dist);
 await precompress(dist);
 console.log(`built ${build.outputs.map((output) => output.path.split("/").at(-1)).join(", ")}`);

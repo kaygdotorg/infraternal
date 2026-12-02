@@ -90,3 +90,46 @@ fn rejects_invalid_input() {
             .is_err()
     );
 }
+
+/// A deep reverse-lexical page visits a bounded slice at a time and stays in source order.
+#[test]
+fn deep_window_steps_keep_source_ties() {
+    let cat = Catalogue::build(
+        (0..70_000)
+            .map(|id| {
+                row(
+                    id,
+                    &format!("network {:06}", 70_000 - id),
+                    &format!("keyword {id}"),
+                    None,
+                )
+            })
+            .collect(),
+    )
+    .unwrap();
+    let query = Query::new("network").unwrap();
+    let mut scan = super::WindowScan::new(&cat, query, Order::Ranked, 65_536, 3).unwrap();
+    assert!(scan.step(&cat).is_none());
+    let window = loop {
+        if let Some(window) = scan.step(&cat) {
+            break window;
+        }
+    };
+    assert_eq!(window.ids, [65_536, 65_537, 65_538]);
+    assert!(window.more);
+}
+
+/// Group promotion crosses scan boundaries and keeps independent titles in their own rank.
+#[test]
+fn group_promotion_crosses_blocks() {
+    let mut rows = vec![row(0, "other", "network", Some("remote"))];
+    rows.extend((1..1024).map(|id| row(id, "network routes", "", None)));
+    rows.push(row(1024, "network", "", Some("remote")));
+    let cat = Catalogue::build(rows).unwrap();
+    assert_eq!(
+        cat.window(&Query::new("network").unwrap(), Order::Ranked, 0, 4)
+            .unwrap()
+            .ids,
+        [0, 1024, 1, 2]
+    );
+}

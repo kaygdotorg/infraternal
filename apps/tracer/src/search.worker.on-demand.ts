@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** @file The search worker owns its WebAssembly memory and never polls while idle. */
-import { SEARCH_COUNTS, type SearchCommand, type SearchReply, type WireWindow } from "./search-wire";
+import { SEARCH_COUNTS, SEARCH_LOADER_PATH, type SearchCommand, type SearchReply, type WireWindow } from "./search-wire";
 
 /** The generated binding is shipped beside the lazy worker as a runtime module. */
 interface BrowserCatalogue {
@@ -8,19 +8,19 @@ interface BrowserCatalogue {
   begin_replace(): void;
   /** Accept one bounded batch. */
   append(data: string): void;
-  /** Drop any staged input. */
-  abort_replace(): void;
   /** Publish the replacement and return its count. */
   commit(): number;
-  /** Return IDs and an overflow bit as a small JSON reply. */
-  window(text: string, ranked: boolean, offset: number, limit: number): string;
+  /** Set the current query and its page bounds. */
+  begin_window(text: string, ranked: boolean, offset: number, limit: number): void;
+  /** Advance the page by one short slice. */
+  window_step(): string | undefined;
   /** Compute one slice of the current query's count. */
   count(offset: number, limit: number): number;
 }
 
 /** Load the production binding on the worker's first request. */
 async function open(): Promise<BrowserCatalogue> {
-  const path = new URL("./search/infraternal_search.js", import.meta.url);
+  const path = new URL(SEARCH_LOADER_PATH, import.meta.url);
   const binding = await import(path.href) as { default(): Promise<unknown>; BrowserCatalogue: new () => BrowserCatalogue };
   await binding.default();
   return new binding.BrowserCatalogue();
@@ -39,10 +39,19 @@ async function execute(command: SearchCommand): Promise<number | WireWindow | un
   const index = await (ready ??= open());
   switch (command.kind) {
     case "begin": index.begin_replace(); return undefined;
-    case "append": index.append(JSON.stringify(command.rows)); return undefined;
-    case "abort": index.abort_replace(); return undefined;
+    case "append": index.append(command.json); return undefined;
     case "commit": return index.commit();
-    case "window": return JSON.parse(index.window(command.text, command.ranked, command.offset, command.limit)) as WireWindow;
+    case "window": index.begin_window(command.text, command.ranked, command.offset, command.limit); return undefined;
+    case "step": {
+      // Spend at most one short slice past the deadline. No timer stays live between requests.
+      const deadline = performance.now() + 1;
+      for (let slice = 0; slice < 16; slice++) {
+        const json = index.window_step();
+        if (json !== undefined) return JSON.parse(json) as WireWindow;
+        if (performance.now() >= deadline) break;
+      }
+      return undefined;
+    }
     case "count": return index.count(command.offset, SEARCH_COUNTS);
   }
 }

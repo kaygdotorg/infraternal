@@ -1,11 +1,20 @@
 //! Bind the Rust catalogue to one browser worker through the approved WebAssembly binding.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::{Builder, Catalogue, Order, Query};
+use crate::{Builder, Catalogue, Order, Query, Window, WindowScan};
 use wasm_bindgen::prelude::wasm_bindgen;
 
 /// JSON from one detached worker batch is bounded before parsing it.
-const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
+const MAX_BATCH_BYTES: usize = 256 * 1024;
+
+/// The worker can reuse a total only if the scan examined every row.
+#[derive(serde::Serialize)]
+struct BrowserWindow {
+    #[serde(flatten)]
+    result: Window,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total: Option<usize>,
+}
 
 /// One published catalogue, with a staged replacement and the last submitted query.
 #[wasm_bindgen]
@@ -13,6 +22,7 @@ pub struct BrowserCatalogue {
     active: Catalogue,
     staged: Option<Builder>,
     query: Option<Query>,
+    scan: Option<WindowScan>,
 }
 
 #[wasm_bindgen]
@@ -24,6 +34,7 @@ impl BrowserCatalogue {
             active: Builder::default().finish(),
             staged: None,
             query: None,
+            scan: None,
         }
     }
 
@@ -44,15 +55,11 @@ impl BrowserCatalogue {
         if json.len() > MAX_BATCH_BYTES {
             return Err("search batch is too large".into());
         }
-        let batch = serde_json::from_str(json).map_err(|_| "invalid search batch")?;
+        let batch: Vec<crate::Row> =
+            serde_json::from_str(json).map_err(|_| "invalid search batch")?;
         staged.append(batch).map_err(|error| error.to_string())?;
         self.staged = Some(staged);
         Ok(())
-    }
-
-    /// Drop any incomplete replacement.
-    pub fn abort_replace(&mut self) {
-        self.staged = None;
     }
 
     /// Atomically replace the ready catalogue.
@@ -66,29 +73,46 @@ impl BrowserCatalogue {
             .ok_or("search replacement has not started")?;
         self.active = staged.finish();
         self.query = None;
+        self.scan = None;
         Ok(self.active.len())
     }
 
-    /// Return one bounded ranked or source-order page in a plain JSON envelope.
+    /// Begin a new window, discarding the previous query and its partial results.
     ///
     /// # Errors
     /// Rejects invalid input or page bounds.
-    pub fn window(
+    pub fn begin_window(
         &mut self,
         text: &str,
         ranked: bool,
         offset: usize,
         limit: usize,
-    ) -> Result<String, String> {
+    ) -> Result<(), String> {
+        self.scan = None;
         self.query = None;
         let query = Query::new(text).map_err(|error| error.to_string())?;
         let order = if ranked { Order::Ranked } else { Order::Source };
-        let window = self
-            .active
-            .window(&query, order, offset, limit)
+        let scan = WindowScan::new(&self.active, query.clone(), order, offset, limit)
             .map_err(|error| error.to_string())?;
         self.query = Some(query);
-        serde_json::to_string(&window).map_err(|error| error.to_string())
+        self.scan = Some(scan);
+        Ok(())
+    }
+
+    /// Run one short step. None means the caller can schedule a newer query before continuing.
+    ///
+    /// # Errors
+    /// Rejects a step without an active window.
+    pub fn window_step(&mut self) -> Result<Option<String>, String> {
+        let scan = self.scan.as_mut().ok_or("search window has not started")?;
+        let Some(result) = scan.step(&self.active) else {
+            return Ok(None);
+        };
+        let total = scan.total();
+        self.scan = None;
+        serde_json::to_string(&BrowserWindow { result, total })
+            .map(Some)
+            .map_err(|error| error.to_string())
     }
 
     /// Advance the last query's count by a bounded slice with no scheduler in Rust.
@@ -102,6 +126,7 @@ impl BrowserCatalogue {
 }
 
 impl Default for BrowserCatalogue {
+    /// Open an empty catalogue.
     fn default() -> Self {
         Self::new()
     }

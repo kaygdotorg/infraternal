@@ -2,7 +2,7 @@
 /** @file The worker queue must resolve superseded operations and report backend failures. */
 import { expect, test } from "bun:test";
 import { createSearchIndex } from "./search";
-import type { SearchCommand, SearchReply } from "./search-wire";
+import { SEARCH_BATCH_BYTES, type SearchCommand, type SearchReply } from "./search-wire";
 
 /** A manually driven worker with event-driven command observation. */
 class SearchTestWorker {
@@ -53,60 +53,103 @@ async function withTestWorker(run: (index: ReturnType<typeof createSearchIndex>)
   }
 }
 
-/** A burst of input keeps only the latest queued query. */
-test("retains only the newest window while another worker message is in flight", async () => {
+/** The current worker has one acknowledged message per step. */
+async function expectNext(worker: SearchTestWorker, kind: SearchCommand["kind"]): Promise<SearchCommand> {
+  const command = await worker.next();
+  expect(command.kind).toBe(kind);
+  return command;
+}
+
+/** Stage a one-row catalogue and return the published worker. */
+async function publish(index: ReturnType<typeof createSearchIndex>): Promise<SearchTestWorker> {
+  const pending = index.replace([{ id: 3, text: "First" }]);
+  const worker = SearchTestWorker.current!;
+  await expectNext(worker, "begin");
+  worker.reply({ ok: true });
+  await expectNext(worker, "append");
+  worker.reply({ ok: true });
+  await expectNext(worker, "commit");
+  worker.reply({ ok: true, value: 1 });
+  await pending;
+  return worker;
+}
+
+/** A newer window takes the next command slot after one in-flight step. */
+test("superseded search errors and steps yield to the latest window", async () => {
   await withTestWorker(async (index) => {
     const old = index.search("old");
+    const worker = SearchTestWorker.current!;
+    await expectNext(worker, "window");
+    worker.reply({ ok: true });
+    await expectNext(worker, "step");
     const middle = index.search("middle");
     const latest = index.search("latest");
-    const worker = SearchTestWorker.current!;
-    expect(await middle).toBeUndefined();
-    expect(await worker.next()).toMatchObject({ kind: "window", text: "old" });
-    worker.reply({ ok: true, value: { ids: [9], more: false } });
+    worker.reply({ ok: false, error: "stale worker failure" });
     expect(await old).toBeUndefined();
+    expect(await middle).toBeUndefined();
     expect(await worker.next()).toMatchObject({ kind: "window", text: "latest" });
+    worker.reply({ ok: true });
+    await expectNext(worker, "step");
     worker.reply({ ok: true, value: { ids: [3], more: true } });
     expect(await latest).toMatchObject({ ids: [3], more: true });
   });
 });
 
-/** A rejected replacement may not shrink an earlier committed count. */
-test("a superseded in-flight commit stays available if the next catalogue fails", async () => {
+/** A rejected isolated build preserves the prior snapshot and its count. */
+test("a rejected replacement leaves the published catalogue usable", async () => {
   await withTestWorker(async (index) => {
-    const first = index.replace([{ id: 3, text: "First" }]);
-    const worker = SearchTestWorker.current!;
-    expect((await worker.next()).kind).toBe("begin");
-    worker.reply({ ok: true });
-    expect((await worker.next()).kind).toBe("append");
-    worker.reply({ ok: true });
-    expect((await worker.next()).kind).toBe("commit");
-    const rejected = index.replace([{ id: 7, text: "Bad" }]);
+    const live = await publish(index);
+    const rejected = index.replace([{ id: 3, text: "First" }, { id: 3, text: "Duplicate" }]);
     const rejection = rejected.catch((error: unknown) => error);
-    worker.reply({ ok: true, value: 1 });
-    expect((await worker.next()).kind).toBe("begin");
-    worker.reply({ ok: true });
-    expect((await worker.next()).kind).toBe("append");
-    worker.reply({ ok: false, error: "invalid replacement" });
-    expect((await worker.next()).kind).toBe("abort");
-    worker.reply({ ok: true });
-    await first;
+    const stage = SearchTestWorker.current!;
+    expect(stage).not.toBe(live);
+    await expectNext(stage, "begin");
+    stage.reply({ ok: true });
+    await expectNext(stage, "append");
+    stage.reply({ ok: false, error: "invalid replacement" });
     expect(await rejection).toEqual(new Error("invalid replacement"));
     const result = index.search("first");
-    expect((await worker.next()).kind).toBe("window");
-    worker.reply({ ok: true, value: { ids: [3], more: false } });
+    await expectNext(live, "window");
+    live.reply({ ok: true });
+    await expectNext(live, "step");
+    live.reply({ ok: true, value: { ids: [3], more: false } });
     const window = await result;
     const count = window!.count();
-    expect((await worker.next()).kind).toBe("count");
-    const next = index.search("second");
-    worker.reply({ ok: true, value: 1 });
+    await expectNext(live, "count");
+    const latest = index.search("other");
+    live.reply({ ok: false, error: "old count failed" });
     expect(await count).toBeUndefined();
-    expect((await worker.next()).kind).toBe("window");
-    worker.reply({ ok: true, value: { ids: [], more: false } });
-    expect(await next).toMatchObject({ ids: [] });
+    await expectNext(live, "window");
+    live.reply({ ok: true });
+    await expectNext(live, "step");
+    live.reply({ ok: true, value: { ids: [], more: false } });
+    expect(await latest).toMatchObject({ ids: [] });
   });
 });
 
-/** Startup failure rejects the request and the rest of the worker's queue. */
+/** JSON escaping can expand valid fields. Every parcel still stays within the byte cap. */
+test("sizes catalogue batches by encoded bytes", async () => {
+  await withTestWorker(async (index) => {
+    const field = String.fromCharCode(0).repeat(4096);
+    const pending = index.replace(Array.from({ length: 24 }, (_, id) => ({ id, title: field, text: field, group: field })));
+    const worker = SearchTestWorker.current!;
+    await expectNext(worker, "begin");
+    worker.reply({ ok: true });
+    let rows = 0;
+    while (rows < 24) {
+      const batch = await expectNext(worker, "append");
+      if (batch.kind !== "append") throw new Error("missing append");
+      expect(new TextEncoder().encode(batch.json).length).toBeLessThanOrEqual(SEARCH_BATCH_BYTES);
+      rows += (JSON.parse(batch.json) as unknown[]).length;
+      worker.reply({ ok: true });
+    }
+    await expectNext(worker, "commit");
+    worker.reply({ ok: true, value: 24 });
+    await pending;
+  });
+});
+
+/** An active failure rejects, including a fatal worker startup error. */
 test("worker failure remains visible to the caller", async () => {
   await withTestWorker(async (index) => {
     const pending = index.search("offline");

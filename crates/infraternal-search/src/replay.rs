@@ -22,27 +22,55 @@ pub fn replay(bytes: &[u8]) {
                 id: u32::try_from(id).ok()?,
                 title: Some(title.into()),
                 text: text.into(),
-                group: None,
+                group: (id % 3 != 0).then(|| format!("group {}", id / 3)),
                 query_only: id % 3 == 0,
             })
         })
         .collect();
-    let Ok(cat) = Catalogue::build(rows) else {
+    let rows: Vec<Row> = rows;
+    let Ok(cat) = Catalogue::build(rows.clone()) else {
         return;
     };
     let mut source = Vec::new();
     let mut buckets: [Vec<u32>; 5] = std::array::from_fn(|_| Vec::new());
-    if query.words.is_empty() {
-        source.clone_from(&cat.visible);
-        buckets[0].clone_from(&source);
-    } else {
-        for (at, &id) in cat.ids.iter().enumerate() {
-            let Ok(pos) = u32::try_from(at) else { return };
-            if let Some(rank) = index::rank(cat.index.row(pos), &query) {
-                buckets[rank].push(id);
-                source.push(id);
+    let mut groups = std::collections::HashMap::new();
+    let hits = rows
+        .iter()
+        .filter_map(|row| {
+            let name = index::normalize(row.title.as_deref().unwrap_or_default());
+            let body = index::normalize(&row.text);
+            let rank = if query.words.is_empty() {
+                if row.query_only { 5 } else { 0 }
+            } else {
+                index::rank(
+                    index::Row {
+                        name: &name,
+                        body: &body,
+                    },
+                    &query,
+                )?
+            };
+            if rank == 5 {
+                return None;
             }
-        }
+            if let Some(key) = &row.group {
+                groups
+                    .entry(key)
+                    .and_modify(|old: &mut usize| *old = (*old).min(rank))
+                    .or_insert(rank);
+            }
+            Some((row, rank))
+        })
+        .collect::<Vec<_>>();
+    for (row, rank) in hits {
+        source.push(row.id);
+        buckets[row
+            .group
+            .as_ref()
+            .and_then(|key| groups.get(key))
+            .copied()
+            .unwrap_or(rank)]
+        .push(row.id);
     }
     assert_eq!(cat.count_chunk(&query, 0, 48), source.len());
     let ranked: Vec<_> = buckets.into_iter().flatten().collect();
