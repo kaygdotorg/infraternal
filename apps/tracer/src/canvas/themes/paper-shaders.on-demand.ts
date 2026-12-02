@@ -35,10 +35,15 @@ interface Scene {
   fragment: string;
   /** Milliseconds into the animation the still is taken at: chosen where the composition is calm and balanced. */
   frame: number;
-  /** Animation milliseconds that pass for every real millisecond while moving. Small: a background drifts. */
+  /** Animation milliseconds that pass for every real millisecond while moving. Chosen so the change in two seconds is plain to see (`lab.ts motion` measures it). */
   speed: number;
   noise?: true;
   uniforms(colours: PaperColours, noise: HTMLImageElement | undefined): ShaderMountUniforms;
+  /**
+   * For a shader that has no time input of its own: the uniforms to change `t` seconds into the movement. When present, a moving frame
+   * sets these instead of the frame time.
+   */
+  drive?(t: number): ShaderMountUniforms;
 }
 
 /** Colours as the shader wants them: four floats each. */
@@ -61,7 +66,7 @@ const OBJECT = { ...defaultObjectSizing, fit: "cover" } as const;
 const SCENES: Record<PaperId, Scene> = {
   marble: {
     noise: true,
-    fragment: warpFragmentShader, frame: 9000, speed: 0.35,
+    fragment: warpFragmentShader, frame: 9000, speed: 2,
     uniforms: (c, noise) => ({
       ...sizing(defaultPatternSizing, { scale: 1 }),
       u_colors: list([c.back, c.colors[0], c.back, c.colors[2], c.colors[1]]), u_colorsCount: 5,
@@ -70,7 +75,7 @@ const SCENES: Record<PaperId, Scene> = {
     }),
   },
   whirl: {
-    fragment: swirlFragmentShader, frame: 5000, speed: 0.3,
+    fragment: swirlFragmentShader, frame: 5000, speed: 1.5,
     uniforms: (c) => ({
       ...sizing(OBJECT, { scale: 1.6 }),
       u_colorBack: rgba(c.back), u_colors: list([c.colors[0], c.colors[1], c.colors[3]]), u_colorsCount: 3,
@@ -79,7 +84,7 @@ const SCENES: Record<PaperId, Scene> = {
   },
   dust: {
     noise: true,
-    fragment: grainGradientFragmentShader, frame: 3000, speed: 0.4,
+    fragment: grainGradientFragmentShader, frame: 3000, speed: 2.5,
     uniforms: (c, noise) => ({
       ...sizing(OBJECT),
       u_colorBack: rgba(c.back), u_colors: list([c.colors[0], c.colors[1], c.colors[2], c.colors[3]]), u_colorsCount: 4,
@@ -88,7 +93,7 @@ const SCENES: Record<PaperId, Scene> = {
   },
   lava: {
     noise: true,
-    fragment: metaballsFragmentShader, frame: 6000, speed: 0.35,
+    fragment: metaballsFragmentShader, frame: 6000, speed: 1.2,
     uniforms: (c, noise) => ({
       ...sizing(OBJECT),
       u_colorBack: rgba(c.back), u_colors: list([c.colors[0], c.colors[1], c.colors[2], c.colors[3]]), u_colorsCount: 4,
@@ -96,7 +101,7 @@ const SCENES: Record<PaperId, Scene> = {
     }),
   },
   ribbon: {
-    fragment: simplexNoiseFragmentShader, frame: 2000, speed: 0.3,
+    fragment: simplexNoiseFragmentShader, frame: 2000, speed: 1.5,
     uniforms: (c) => ({
       ...sizing(defaultPatternSizing, { scale: 1.6 }),
       u_colors: list([c.back, c.colors[0], c.colors[1], c.colors[2], c.colors[3]]), u_colorsCount: 5, u_stepsPerColor: 2, u_softness: 1,
@@ -104,7 +109,7 @@ const SCENES: Record<PaperId, Scene> = {
   },
   smoke: {
     noise: true,
-    fragment: smokeRingFragmentShader, frame: 3000, speed: 0.3,
+    fragment: smokeRingFragmentShader, frame: 3000, speed: 4,
     uniforms: (c, noise) => ({
       ...sizing(OBJECT),
       u_colorBack: rgba(c.back), u_colors: list([c.colors[0], c.colors[1], c.colors[3]]), u_colorsCount: 3,
@@ -112,7 +117,9 @@ const SCENES: Record<PaperId, Scene> = {
     }),
   },
   halo: {
-    fragment: staticRadialGradientFragmentShader, frame: 0, speed: 0,
+    fragment: staticRadialGradientFragmentShader, frame: 0, speed: 1,
+    // This shader has no time input: the bright focus circles the centre (30 degrees a second) and breathes in and out.
+    drive: (t) => ({ u_focalAngle: 35 + t * 30, u_focalDistance: 0.6 + 0.25 * Math.sin(t * 0.9) }),
     uniforms: (c) => ({
       ...sizing(OBJECT),
       u_colorBack: rgba(c.back), u_colors: list([c.colors[0], c.colors[1], c.colors[2]]), u_colorsCount: 3,
@@ -199,7 +206,7 @@ export const paperDriver: PaperDriver = {
   },
   start(theme, id, target, cssWidth, cssHeight, maxPixels) {
     const scene = SCENES[id as PaperId];
-    if (!scene || scene.speed === 0 || (scene.noise && !noiseImage)) return undefined;
+    if (!scene || (scene.noise && !noiseImage)) return undefined;
     const mounted = mountScene(scene, theme, scene.noise ? noiseImage : undefined, cssWidth, cssHeight, maxPixels);
     if (!mounted) return undefined;
     let timer = 0;
@@ -209,7 +216,9 @@ export const paperDriver: PaperDriver = {
     const tick = (): void => {
       const started = performance.now();
       if (mounted.mount.canvasElement.width > 0) {
-        mounted.mount.setFrame(scene.frame + (started - begin) * scene.speed);
+        const elapsed = started - begin;
+        if (scene.drive) mounted.mount.setUniforms(scene.drive(elapsed / 1000));
+        else mounted.mount.setFrame(scene.frame + elapsed * scene.speed);
         if (copyInto(target, mounted.mount.canvasElement)) frames += 1;
       }
       timer = window.setTimeout(tick, Math.max(0, interval - (performance.now() - started)));

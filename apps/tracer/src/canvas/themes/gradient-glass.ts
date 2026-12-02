@@ -3,6 +3,9 @@
 import { GLASS_CEILING, MAX_DRIFT, MAX_SHIFT, glassColours, glassFills, glassRoles, hexToRgb, solveGlass, type BackdropRange, type GlassSolution, type Rgb } from "../../../../../packages/ui/src/glass-rules.on-demand";
 import { glassTint, mix, type Ansi, type Theme } from "../../../../../packages/ui/src/themes";
 import { gradientsFor, isPaperPreset, paperBackdropBounds, shaderBackdropBounds } from "./gradients";
+import { ANY_BACKDROP, rgbToHex } from "../../../../../packages/ui/src/glass-contrast";
+import { PICTURE_ID } from "./backgrounds";
+import { loadedPictureRange, pictureFit, picturesEnabled } from "./pictures";
 
 /** The two glass materials and the terminal palette repaired against the window. */
 export interface GradientGlass {
@@ -71,16 +74,37 @@ function solveWindow(theme: Theme, nominal: number, range: BackdropRange): Glass
  */
 export function gradientGlass(theme: Theme, gradient: string, tint: number): GradientGlass | undefined {
   if (tint === 100) return undefined;
+  if (gradient === PICTURE_ID) return picturesEnabled() ? pictureGlass(theme, tint, loadedPictureRange(), pictureFit() === "fit") : undefined;
   const key = `${theme.name}|${gradient}|${tint}`;
   const saved = materials.get(key);
   if (saved) return saved;
   const range = rangeOf(theme, gradient);
   if (!range) return undefined;
+  const solution = solveFor(theme, tint, range);
+  if (materials.size >= 512) materials.clear();
+  materials.set(key, solution);
+  return solution;
+}
+
+/** Solves both glass materials against the same backdrop range. */
+function solveFor(theme: Theme, tint: number, range: BackdropRange): GradientGlass {
   const limits = { range, maxAlpha: GLASS_CEILING, maxShift: MAX_SHIFT, maxDrift: MAX_DRIFT };
   const nominal = tint / 100;
   const window = solveWindow(theme, nominal, range);
   const overlay = solveGlass(hexToRgb(glassTint(theme)), nominal, theme.dark, glassRoles(theme), { ...limits, fills: glassFills(theme) });
-  const solution = { window, overlay, range, palette: terminalPalette(theme, window.colours) };
+  return { window, overlay, range, palette: terminalPalette(theme, window.colours) };
+}
+/**
+ * The glass for a Picture background. `range` is the picture's own widest colours (`rangeOfPixels`), or unknown (anything may be behind) until it is
+ * loaded. A Fit picture also shows the scheme's colour around it, so that colour joins the range.
+ */
+export function pictureGlass(theme: Theme, tint: number, range: BackdropRange | undefined, fit: boolean): GradientGlass | undefined {
+  if (tint === 100) return undefined;
+  const behind = range ? bounds([rgbToHex(range.dark), rgbToHex(range.light), ...(fit ? [theme.bg] : [])]) : ANY_BACKDROP;
+  const key = `${theme.name}|picture|${tint}|${behind.dark.join(",")};${behind.light.join(",")}`;
+  const saved = materials.get(key);
+  if (saved) return saved;
+  const solution = solveFor(theme, tint, behind);
   if (materials.size >= 512) materials.clear();
   materials.set(key, solution);
   return solution;

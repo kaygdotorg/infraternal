@@ -21,6 +21,8 @@ export const SOLID_CUSTOM_ID = "solid-custom";
 export const DEFAULT_CUSTOM_SOLID = "#3b4252";
 /** Reports whether an id names a solid background option. */
 export const isSolid = (background: string): boolean => background === "solid" || background.startsWith("solid-");
+/** The Picture background: one of the pictures kept on this device (`pictures.ts`). Its pictures are not part of the account look. */
+export const PICTURE_ID = "picture";
 /** The shader-backed perceptual OKLab background ids (J1574, #691). */
 export const SHADER_BACKGROUND_IDS = ["mesh", "silk", "marble", "whirl", "dust", "lava", "ribbon", "smoke", "halo"] as const;
 /** Reports whether an id selects a shader background: the two OKLab ones or a Paper preset (`backdrop-presets.ts` holds their names; `model.test.ts` keeps the lists equal). */

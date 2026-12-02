@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Follows the account's background below the signed-in shell. */
 import { onDemand } from "../on-demand";
+import type { CoreScreen } from "../core-screen";
+import { applyLook } from "../canvas/themes/apply";
 import { themeStore } from "../canvas/themes/controller";
 import type { mountShaderLayer } from "./shader-layer.on-demand";
 
 /** Follows the selected theme until this shell is disposed. */
-export function mountShellBackdrop(stage: HTMLElement): () => void {
+export function mountShellBackdrop(core: CoreScreen): () => void {
   const store = themeStore();
   if (!store) return () => undefined;
   let layer: ReturnType<typeof mountShaderLayer> | undefined;
@@ -26,7 +28,7 @@ export function mountShellBackdrop(stage: HTMLElement): () => void {
       void onDemand(() => import("./shader-layer.on-demand")).then(({ mountShaderLayer }) => {
         const next = store.selected();
         if (disposed || next.background === "solid") return;
-        layer = mountShaderLayer(stage);
+        layer = mountShaderLayer(core.stage, (theme) => applyLook(core, theme));
         layer.set(next);
       }, () => undefined).finally(() => { loading = false; });
     }

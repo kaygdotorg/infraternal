@@ -18,7 +18,7 @@ const FONT_IDS = [
 
 /** Reuses the full editor and adds one shared inset group with four font selectors. */
 export function mountShellThemeEditor(pane: HTMLElement, stage: HTMLElement): () => void {
-  const stopEditor = renderThemeEditor(pane, false);
+  const stopEditor = renderThemeEditor(pane, false, true);
   const store = themeStore();
   const look = lookBridge();
   if (!store || !look) return stopEditor;

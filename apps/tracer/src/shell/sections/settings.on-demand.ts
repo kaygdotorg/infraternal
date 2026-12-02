@@ -22,6 +22,7 @@ import { setAppShellEnabled } from "../preferences.on-demand";
 import type { MountedView, ViewContext, WindowPlacement, WindowRegistry, WindowTarget } from "../registry";
 import { suffixRoute } from "../route";
 import { quickTerminalEnabled, setQuickTerminalEnabled } from "./quick-terminal.on-demand";
+import { onPicturesChange, picturesEnabled, setPicturesEnabled } from "../../canvas/themes/pictures";
 import { mountFrameMeter } from "../settings-meter";
 
 /** The existing signed-in Settings services and the shell's opener. */
@@ -237,17 +238,24 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         spec: { kind: "switch", default: false },
         onSave: (on) => setQuickTerminalEnabled(on === true),
       });
+      const pictures = createSettingRow({
+        id: "picture-backgrounds", title: "Picture backgrounds", explain: "", layout: "inline", value: picturesEnabled(),
+        spec: { kind: "switch", default: false },
+        onSave: (on) => setPicturesEnabled(on === true),
+      });
+      const offPictures = onPicturesChange(() => pictures.set(picturesEnabled()));
       drawer.root.classList.add("ui-list-tint");
       row.root.classList.add("ui-list-tint");
       shellSwitch.root.classList.add("ui-list-tint");
       group.card.append(row.root);
-      shell.card.append(shellSwitch.root, drawer.root);
+      pictures.root.classList.add("ui-list-tint");
+      shell.card.append(shellSwitch.root, drawer.root, pictures.root);
       if (shellSwitch.note) shell.root.append(shellSwitch.note);
       context.body.append(shell.root, group.root);
       /** Matches the meter state when another Developer window changes it. */
       const sync = (): void => { row.set(Boolean(stopMeter)); };
       meterListeners.add(sync);
-      return { dispose() { meterListeners.delete(sync); shellSwitch.dispose(); drawer.dispose(); row.dispose(); } };
+      return { dispose() { meterListeners.delete(sync); offPictures(); pictures.dispose(); shellSwitch.dispose(); drawer.dispose(); row.dispose(); } };
     },
   });
 

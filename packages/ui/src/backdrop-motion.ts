@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * When a background may move (#691, J1636; owner: "slow movement while on charge, still while on battery").
+ * When a background may move (#691, J1636; D432). A shader background moves all the time by default. It is still when any of these holds:
  *
- * A background moves only when all of these hold:
+ * - The person asked for reduced motion (`prefers-reduced-motion: reduce`).
+ * - The page is hidden (`document.hidden`).
+ * - The person turned on "Animate only on power" and the device is not charging. The Battery Status API (`navigator.getBattery()`)
+ *   answers that; a browser without it (Firefox, Safari: https://developer.mozilla.org/docs/Web/API/Battery_Status_API) cannot tell,
+ *   so with the switch on it stays still there. With the switch off the API is never asked.
  *
- * - The device reports that it is charging (the Battery Status API, `navigator.getBattery()`). A browser without that API
- *   (Firefox, Safari) never reports it, so its backgrounds stay still. This is a platform limit, not a choice:
- *   https://developer.mozilla.org/docs/Web/API/Battery_Status_API lists Firefox and Safari as not supporting it.
- * - The person has not asked for reduced motion (`prefers-reduced-motion: reduce`).
- * - The page is visible (`document.hidden` is false).
- *
- * Nothing here polls. It wakes on three events only: `chargingchange`, the reduced-motion media query and
- * `visibilitychange`. Between those events the module costs nothing, and while the answer is "no" the background owner
- * keeps no timer, no animation frame and no WebGL context.
+ * Nothing here polls. It wakes on `chargingchange` (only while the switch is on), the reduced-motion media query and
+ * `visibilitychange`. While the answer is "no" the background owner keeps no timer, no animation frame and no WebGL context.
  */
 
 /** The part of the Battery Status API this module reads. */
@@ -41,6 +38,10 @@ export interface BackdropMotion {
   moving(): boolean;
   /** Why not, when {@link moving} is false. `unknown` lasts only until the battery answers the first time. */
   reason(): StillReason | undefined;
+  /** True when the person limits movement to a device that is charging. */
+  onlyOnPower(): boolean;
+  /** Turns "Animate only on power" on or off; asks the battery the first time it is on. */
+  setOnlyOnPower(on: boolean): void;
   /** Calls `listener` whenever the answer may have changed; returns its remover. */
   onChange(listener: () => void): () => void;
   /** Removes every listener the module added. */
@@ -58,7 +59,8 @@ export function pageEnvironment(): MotionEnvironment {
 }
 
 /** Starts watching `env`. One instance serves the whole page. */
-export function createBackdropMotion(env: MotionEnvironment = pageEnvironment()): BackdropMotion {
+export function createBackdropMotion(env: MotionEnvironment = pageEnvironment(), options: { onlyOnPower?: boolean; save?(on: boolean): void } = {}): BackdropMotion {
+  let powerOnly = options.onlyOnPower ?? false;
   const listeners = new Set<() => void>();
   let battery: BatteryLike | undefined;
   let asked = false;
@@ -67,22 +69,43 @@ export function createBackdropMotion(env: MotionEnvironment = pageEnvironment())
   const reason = (): StillReason | undefined => {
     if (env.reduced.matches) return "reduced-motion";
     if (env.doc.hidden) return "hidden";
+    if (!powerOnly) return undefined;
     if (!asked) return "unknown";
     if (!battery) return "no-battery-api";
     return battery.charging ? undefined : "on-battery";
   };
   env.reduced.addEventListener("change", notify);
   env.doc.addEventListener("visibilitychange", notify);
-  void env.battery().then((found) => {
-    if (disposed) return;
-    asked = true;
-    battery = found;
-    battery?.addEventListener("chargingchange", notify);
-    notify();
-  });
+  let asking = false;
+  /** Asks the battery once, the first time the answer matters. */
+  const askBattery = (): void => {
+    if (asking || disposed) return;
+    asking = true;
+    void env.battery().then((found) => {
+      if (disposed) return;
+      asked = true;
+      battery = found;
+      if (powerOnly) battery?.addEventListener("chargingchange", notify);
+      notify();
+    });
+  };
+  if (powerOnly) askBattery();
   return {
     moving: () => reason() === undefined,
     reason,
+    onlyOnPower: () => powerOnly,
+    setOnlyOnPower(on) {
+      if (on === powerOnly) return;
+      powerOnly = on;
+      options.save?.(on);
+      if (on) {
+        if (asked) battery?.addEventListener("chargingchange", notify);
+        else askBattery();
+      } else {
+        battery?.removeEventListener("chargingchange", notify);
+      }
+      notify();
+    },
     onChange(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     dispose() {
       disposed = true;

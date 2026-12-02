@@ -101,7 +101,7 @@ const ROWS: Row[] = [
   { name: "themes", query: "state=themes", hash: "#/settings/themes" },
   { name: "bg-mesh", query: "state=console&flat=cards&bg=mesh", missing: "D427: measured apart, 70 pixel comparisons of every background" },
   { name: "bg-silk", query: "state=console&flat=cards&bg=silk", missing: "D427: measured apart, 70 pixel comparisons of every background" },
-  { name: "bg-mesh-themes", query: "state=themes&bg=mesh", hash: "#/settings/themes", material: "Frosted", async port(page) { await page.locator('.cl-bg-swatch[data-id="mesh"]').evaluate((el) => (el as HTMLElement).click()); } },
+  { name: "bg-mesh-themes", query: "state=themes&bg=mesh", hash: "#/settings/themes", material: "Frosted", async port(page) { await page.getByRole("tab", { name: "Shader", exact: true }).click(); await page.locator('.cl-bg-swatch[data-id="mesh"]').click(); } },
   { name: "follow-card", query: "state=mesh&follow=1", hash: "#/mesh", async port(page) { await page.keyboard.press("Control+`"); await page.locator(".ui-follow-head").waitFor({ timeout: 4000 }); } },
   { name: "palette-quick", query: "state=mesh&palette=quick", hash: "#/mesh", port: quick },
   { name: "palette-long", query: "state=mesh&palette=1", hash: "#/mesh", port: search },

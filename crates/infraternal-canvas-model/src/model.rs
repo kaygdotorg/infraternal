@@ -240,6 +240,7 @@ const BACKGROUND_IDS: &[&str] = &[
     "ribbon",
     "smoke",
     "halo",
+    "picture",
     "aurora",
     "dusk",
     "lagoon",

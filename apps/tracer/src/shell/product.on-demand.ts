@@ -165,7 +165,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   });
   shell = mounted;
   const stopAppearance = mountShellAppearance(core.stage);
-  const stopBackdrop = mountShellBackdrop(core.stage);
+  const stopBackdrop = mountShellBackdrop(core);
   const phone = mountShellPhone({
     ...mounted,
     isTerminal: (target) => Boolean(target.closest(".terminal-host")),
