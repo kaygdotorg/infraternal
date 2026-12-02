@@ -641,7 +641,20 @@ async fn execute(
                 .ok_or(Error::RemoteUnavailable)?;
             let key = people_command_bearer(headers)?;
             auth.action_approvals
-                .start(auth, key, body(value)?, now)
+                .start_from(
+                    auth,
+                    key,
+                    body(value)?,
+                    super::people_command::ApprovalSource {
+                        address: (!source.is_unspecified()).then_some(source),
+                        surface: infraternal_plugin_api::authority::Surface::reported(
+                            headers
+                                .get(infraternal_plugin_api::authority::SURFACE_HEADER)
+                                .and_then(|value| value.to_str().ok()),
+                        ),
+                    },
+                    now,
+                )
                 .await?
         }
         #[cfg(feature = "remote")]
@@ -653,7 +666,15 @@ async fn execute(
                 .await?
         }
         #[cfg(feature = "remote")]
-        "people-command-review" => {
+        "action-approval-result" => {
+            let key = people_command_bearer(headers)?;
+            let b: Token = body(value)?;
+            auth.action_approvals
+                .result_scoped(auth, key, &b.token, true, now)
+                .await?
+        }
+        #[cfg(feature = "remote")]
+        "people-command-review" | "action-approval-review" => {
             let b: Token = body(value)?;
             auth.action_approvals
                 .review(auth, cookie(headers)?, &b.token, now)
@@ -1222,7 +1243,11 @@ async fn ingress(
     // CLI approval polling uses its own bearer capability, never a browser cookie.
     if !matches!(
         action,
-        "device-start" | "device-redeem" | "people-command-start" | "people-command-result"
+        "device-start"
+            | "device-redeem"
+            | "people-command-start"
+            | "people-command-result"
+            | "action-approval-result"
     ) && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(auth.origin())
     {
         return Err(Error::Denied);

@@ -28,6 +28,8 @@ mod people_ca;
 /// Passkey approval and receipt delivery for CLI People requests.
 #[cfg(feature = "remote")]
 mod people_command;
+#[cfg(all(feature = "remote", feature = "ssh"))]
+pub(crate) use people_command::RootDecision;
 /// Account retirement and durable host login cleanup.
 #[cfg(feature = "remote")]
 mod people_removal;
@@ -292,6 +294,41 @@ pub struct Auth {
 // any invalid/expired capability returns Denied; database failures return Storage.
 #[allow(clippy::missing_errors_doc)]
 impl Auth {
+    /// Subscribe only to the exact pending action. Notification never grants authority.
+    #[cfg(all(feature = "remote", feature = "ssh"))]
+    pub(crate) fn action_approval_events(&self, request: &str) -> AccountSubscription {
+        self.join_approval_changes.subscribe(&hash(request))
+    }
+
+    /// Write the runner's final receipt under its original request ID.
+    #[cfg(all(feature = "remote", feature = "ssh"))]
+    pub(crate) async fn finish_scoped_root_install(
+        &self,
+        request: &str,
+        succeeded: bool,
+        now: i64,
+    ) -> Result<()> {
+        self.action_approvals
+            .finish_root(self, request, succeeded, now)
+            .await
+    }
+
+    /// Require the existing action approval before one key can start root SSH work.
+    #[cfg(all(feature = "remote", feature = "ssh"))]
+    pub(crate) async fn admit_scoped_root_install(
+        &self,
+        identity: &crate::api_actions::AuthorizedKey,
+        target: &infraternal_plugin_ssh::model::Target,
+        address: Option<std::net::IpAddr>,
+        surface: infraternal_plugin_api::authority::Surface,
+        now: i64,
+    ) -> Result<RootDecision> {
+        let source = people_command::ApprovalSource { address, surface };
+        self.action_approvals
+            .admit_root(self, identity, target, source, now)
+            .await
+    }
+
     /// Let sibling server adapters share the pool used by auth transactions.
     #[must_use]
     pub(crate) fn pool(&self) -> &SqlitePool {

@@ -49,6 +49,10 @@ struct Api {
 #[derive(Clone)]
 struct ApiKeyCaller {
     identity: AuthorizedKey,
+    /// Observed address from the trusted runtime, absent in standalone fixtures.
+    address: Option<std::net::IpAddr>,
+    /// The label claimed by the calling adapter.
+    surface: infraternal_plugin_api::authority::Surface,
 }
 
 /// Mount an additive router with a trusted runtime backend; unavailable enrollment fails before mutation.
@@ -192,6 +196,7 @@ impl ConfirmationAuthority for LiveConfirmation {
 
 async fn upgrade(
     State(api): State<Arc<Api>>,
+    #[cfg(feature = "remote")] source: Option<axum::Extension<crate::runtime::ClientAddress>>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -226,7 +231,15 @@ async fn upgrade(
         (
             identity.person_id.clone(),
             Secret::new(Vec::new()),
-            Some(ApiKeyCaller { identity }),
+            Some(ApiKeyCaller {
+                identity,
+                address: source.map(|axum::Extension(source)| source.0),
+                surface: infraternal_plugin_api::authority::Surface::reported(
+                    headers
+                        .get(infraternal_plugin_api::authority::SURFACE_HEADER)
+                        .and_then(|value| value.to_str().ok()),
+                ),
+            }),
         )
     } else {
         match authenticate_headers(&api, &headers).await {
@@ -539,6 +552,8 @@ async fn run(
     let mut batch: Option<Batch> = None;
     let mut changed: Option<tokio::sync::watch::Receiver<u64>> = None;
     let mut after = 0;
+    #[cfg(feature = "remote")]
+    let mut root_approval = None;
     // A wholly idle socket has one session-expiry deadline, not a polling loop.
     let mut expiry = Box::pin(tokio::time::sleep(Duration::from_hours(30 * 24)));
     'connection: loop {
@@ -611,6 +626,80 @@ async fn run(
                             break 'connection;
                         }
                     };
+                    if batch.is_none()
+                        && let Ok(Request::Start { targets, credential, auth_once }) = decoded.as_ref()
+                        && targets.iter().any(|target| target.mode == infraternal_plugin_ssh::model::InstallMode::Root)
+                    {
+                        // One tap names one root target. No SSH connection or
+                        // credential lookup happens before this check admits it.
+                        let caller = api_key.as_ref().ok_or(SocketFailure::AuthorityUnavailable)?;
+                        let valid = targets.len() == 1 && credential.is_none() && auth_once.is_empty();
+                        let mut decision = if valid {
+                            api.auth.admit_scoped_root_install(identity, &targets[0], caller.address, caller.surface, authorized_at).await
+                        } else {
+                            Err(crate::auth::Error::Invalid)
+                        };
+                        if let Ok(crate::auth::RootDecision::Needed(value)) = &decision {
+                            let Some(request) = value["request"].as_str() else {
+                                return Err(SocketFailure::AuthorityUnavailable);
+                            };
+                            let mut approval = api.auth.action_approval_events(request);
+                            let expires = value["expires"].as_i64().ok_or(SocketFailure::AuthorityUnavailable)?;
+                            let remain = expires.saturating_sub(authorized_at);
+                            let deadline = tokio::time::sleep(Duration::from_secs(remain.clamp(0, 600).unsigned_abs()));
+                            tokio::pin!(deadline);
+                            send_live(socket, &api, &owner, token, &mut revocation, Some(value.to_string()), key_identity).await?;
+                            // Subscribe before rechecking to cover an approval
+                            // sent between the response and the start of the wait.
+                            loop {
+                                let time = now().map_err(|()| SocketFailure::AuthorityUnavailable)?;
+                                if time >= expires {
+                                    send_live(socket, &api, &owner, token, &mut revocation, Some(r#"{"error":"Root install approval expired. Ask again."}"#.to_owned()), key_identity).await?;
+                                    continue 'connection;
+                                }
+                                decision = api.auth.admit_scoped_root_install(identity, &targets[0], caller.address, caller.surface, time).await;
+                                if !matches!(decision, Ok(crate::auth::RootDecision::Needed(_))) {
+                                    break;
+                                }
+                                tokio::select! {
+                                    biased;
+                                    _ = enabled.changed() => break 'connection,
+                                    () = &mut deadline => {
+                                        send_live(socket, &api, &owner, token, &mut revocation, Some(r#"{"error":"Root install approval expired. Ask again."}"#.to_owned()), key_identity).await?;
+                                        continue 'connection;
+                                    }
+                                    change = revocation.changed() => {
+                                        change.map_err(|_| SocketFailure::AuthorityUnavailable)?;
+                                        if !authorized_api_key(&api, identity, &owner).await {
+                                            break 'connection;
+                                        }
+                                    }
+                                    incoming = socket.recv() => {
+                                        if !matches!(incoming, Some(Ok(Message::Ping(_) | Message::Pong(_)))) {
+                                            break 'connection;
+                                        }
+                                    }
+                                    notification = approval.changed() => {
+                                        notification.map_err(|_| SocketFailure::AuthorityUnavailable)?;
+                                    }
+                                }
+                            }
+                        }
+                        let reply = match decision {
+                            Ok(crate::auth::RootDecision::Run(request)) => {
+                                root_approval = Some(request);
+                                None
+                            }
+                            Ok(crate::auth::RootDecision::Needed(value)) => Some(value),
+                            Err(crate::auth::Error::Conflict) => Some(serde_json::json!({"error":"This exact root install was already claimed."})),
+                            Err(crate::auth::Error::Throttled) => Some(serde_json::json!({"error":"rate_limited"})),
+                            Err(_) => Some(serde_json::json!({"error":"Root install approval is unavailable."})),
+                        };
+                        if let Some(value) = reply {
+                            send_live(socket, &api, &owner, token, &mut revocation, Some(value.to_string()), key_identity).await?;
+                            continue;
+                        }
+                    }
                     let mut audit_ids = Vec::with_capacity(target_ids.len());
                     for target_id in target_ids {
                         let Ok(audit_id) = api
@@ -777,6 +866,12 @@ async fn run(
                     }
                 }
                 if let Err(error) = result {
+                    #[cfg(feature = "remote")]
+                    if batch.is_none() && let Some(request) = root_approval.take() {
+                        let time = now().map_err(|()| SocketFailure::AuthorityUnavailable)?;
+                        api.auth.finish_scoped_root_install(&request, false, time).await
+                            .map_err(|_| SocketFailure::AuthorityUnavailable)?;
+                    }
                     send_live(socket, &api, &owner, token, &mut revocation, serde_json::to_string(&serde_json::json!({"error":error})).ok(), #[cfg(feature = "remote")] key_identity).await?;
                 }
                     }
@@ -802,6 +897,20 @@ async fn run(
                 .await?;
             }
             for event in events {
+                #[cfg(feature = "remote")]
+                if matches!(
+                    event.step,
+                    infraternal_plugin_ssh::model::Step::Done
+                        | infraternal_plugin_ssh::model::Step::Failed
+                ) && let Some(request) = root_approval.take()
+                {
+                    let time = now().map_err(|()| SocketFailure::AuthorityUnavailable)?;
+                    let succeeded = event.step == infraternal_plugin_ssh::model::Step::Done;
+                    api.auth
+                        .finish_scoped_root_install(&request, succeeded, time)
+                        .await
+                        .map_err(|_| SocketFailure::AuthorityUnavailable)?;
+                }
                 // Revocation interrupts a stalled five-second send too. No remote
                 // mutation is admitted by a socket that has lost owner authority.
                 #[cfg(feature = "remote")]

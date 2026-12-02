@@ -453,6 +453,8 @@ pub(super) struct CommandGrant {
     pub(super) key: String,
     /// The command name in the action catalogue.
     pub(super) action: &'static str,
+    /// Stable target selected before the browser reviews the action.
+    pub(super) target: String,
     /// The proof held by the shared approval ceremony's one claimed request.
     pub(super) verified: Option<std::sync::Arc<super::VerifiedPasskey>>,
     /// Last instant at which the request can authorize a write.
@@ -460,6 +462,7 @@ pub(super) struct CommandGrant {
 }
 
 /// How long an authenticated caller can recover a safe receipt after the request ends.
+#[cfg(feature = "remote")]
 pub(super) const APPROVAL_RETRY_SECONDS: i64 = 600;
 
 /// Save the safe receipt in the transaction that changes the account or invite.
@@ -473,23 +476,37 @@ pub(super) async fn finish_command_receipt(
     let Some(command) = command else {
         return Ok(());
     };
-    let detail = serde_json::json!({
-        "key": command.key,
-        "action": command.action,
-        "target": target,
-        "expires": command.expires.saturating_add(APPROVAL_RETRY_SECONDS),
-    });
-    sqlx::query(
-        "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
-         VALUES (?,'approval.run',?,0,MAX(?,unixepoch()),?)",
-    )
-    .bind(&command.person)
-    .bind(&command.request)
-    .bind(now)
-    .bind(detail.to_string())
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
+    command.audit(&mut **tx, "approval.run", target, now).await
+}
+
+impl CommandGrant {
+    /// Record one outcome without retaining the link code or any passkey proof.
+    pub(super) async fn audit<'e>(
+        &self,
+        database: impl sqlx::SqliteExecutor<'e>,
+        phase: &'static str,
+        target: &str,
+        now: i64,
+    ) -> Result<()> {
+        let detail = serde_json::json!({
+            "key": self.key,
+            "action": self.action,
+            "target": target,
+            "expires": self.expires,
+        });
+        sqlx::query(
+            "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
+             VALUES (?,?,?,0,MAX(?,unixepoch()),?)",
+        )
+        .bind(&self.person)
+        .bind(phase)
+        .bind(&self.request)
+        .bind(now)
+        .bind(detail.to_string())
+        .execute(database)
+        .await?;
+        Ok(())
+    }
 }
 
 /// Check the operative role in the transaction that spends the action's proof.
@@ -540,6 +557,9 @@ pub(super) async fn spend_admin_tap(
             if verified.user() != user || !holds_credential {
                 return Err(Error::Denied);
             }
+            command
+                .audit(&mut **tx, "approval.approved", &command.target, now)
+                .await?;
             return Ok(user);
         }
         bound = TapAction::PeopleCommand {
@@ -550,6 +570,11 @@ pub(super) async fn spend_admin_tap(
         action
     };
     super::require_tap_tx(tx, session, &user, action, now).await?;
+    if let Some(command) = command {
+        command
+            .audit(&mut **tx, "approval.approved", &command.target, now)
+            .await?;
+    }
     Ok(user)
 }
 

@@ -335,20 +335,7 @@ async fn approve_people_command(
         })
         .ok_or_else(invalid)?;
     let request = Zeroizing::new(request.to_owned());
-    let mut link = server.clone();
-    link.set_fragment(Some(&format!("people-request={}", request.as_str())));
-    let code = start["user_code"]
-        .as_str()
-        .filter(|code| request.get(..8) == Some(*code))
-        .ok_or_else(invalid)?;
-    eprintln!(
-        "Approval needed. Open this link and confirm with your passkey:\n{link}\nCode {code}"
-    );
-    if std::io::IsTerminal::is_terminal(&std::io::stderr())
-        && let Some(qr) = sign_in::terminal_qr(link.as_str())
-    {
-        eprintln!("{qr}");
-    }
+    print_action_approval(server, "people-request", &start).ok_or_else(invalid)?;
     let end = tokio::time::Instant::now() + Duration::from_secs(300);
     loop {
         let reply = post_json(
@@ -372,6 +359,12 @@ async fn approve_people_command(
                 }
                 return Ok(reply);
             }
+            Some("ask_again" | "expired") => {
+                return Err(ActionFailure::new(
+                    Exit::NotAllowed,
+                    "The approval is no longer available. Ask again.",
+                ));
+            }
             Some("refused") => {
                 let message = reply["message"].as_str().map_or_else(
                     || "The server refused the People change.".to_owned(),
@@ -389,6 +382,32 @@ async fn approve_people_command(
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
+}
+
+/// Show a link, short code and terminal QR using the saved server origin.
+fn print_action_approval(server: &Url, fragment: &str, reply: &Value) -> Option<()> {
+    let request = reply["request"].as_str()?;
+    if !infraternal_sign_in::server_capability_has_shape(request, 43) {
+        return None;
+    }
+    let code = reply["user_code"].as_str()?;
+    if request.get(..8) != Some(code) {
+        return None;
+    }
+    let mut link = server.clone();
+    link.set_fragment(Some(&format!("{fragment}={request}")));
+    if reply["approval_url"].as_str() != Some(link.as_str()) {
+        return None;
+    }
+    eprintln!(
+        "Approval needed. Open this link and confirm with your passkey:\n{link}\nCode {code}"
+    );
+    if std::io::IsTerminal::is_terminal(&std::io::stderr())
+        && let Some(qr) = sign_in::terminal_qr(link.as_str())
+    {
+        eprintln!("{qr}");
+    }
+    Some(())
 }
 
 /// Only print a server-local HTTPS invite with the expected fragment shape.
@@ -576,8 +595,13 @@ async fn add_host(
     input: Value,
     json_output: bool,
 ) -> Result<Value, ActionFailure> {
+    let timeout = if input["targets"][0]["mode"] == "root" {
+        ADD_HOST_TIMEOUT + Duration::from_secs(600)
+    } else {
+        ADD_HOST_TIMEOUT
+    };
     let result = tokio::time::timeout(
-        ADD_HOST_TIMEOUT,
+        timeout,
         add_host_stream(command, server, api_key, input, json_output),
     )
     .await
@@ -602,6 +626,7 @@ async fn add_host_stream(
         .method("GET")
         .uri(websocket_url(server))
         .header(HOST, host_header(server))
+        .header(SURFACE_HEADER, Surface::Cli.label())
         .header(
             AUTHORIZATION,
             bearer_header(api_key).map_err(|()| {
@@ -653,6 +678,15 @@ async fn add_host_stream(
                     )
                 })?;
                 event = scrub_value(event, api_key);
+                if event["code"] == "approval_needed" {
+                    print_action_approval(server, "action-approval", &event).ok_or_else(|| {
+                        ActionFailure::new(
+                            Exit::Failed,
+                            "The server returned an invalid root install approval.",
+                        )
+                    })?;
+                    continue;
+                }
                 let step = event["step"].as_str().unwrap_or_default();
                 let message = event["message"]
                     .as_str()

@@ -1,4 +1,4 @@
-//! Temporary CLI requests. A key can request a change and read its receipt after a browser tap.
+//! Scoped action requests and receipts. The browser verifies one tap for each immutable request.
 use super::{
     Auth, CEREMONY, Error, Result, Value, hash, json,
     people::{CommandGrant, Role},
@@ -9,6 +9,10 @@ use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
+
+/// Hosts scope that can ask for the root install. The owner still supplies the proof.
+#[cfg(feature = "ssh")]
+const ROOT_SCOPE: &str = "hosts:write";
 
 /// Limit temporary requests per administrator, regardless of the number of keys they hold.
 const PER_PERSON: usize = 2;
@@ -111,16 +115,33 @@ enum Command {
         id: String,
         username: String,
     },
+    /// The exact root SSH target awaiting an owner tap (D339).
+    #[cfg(feature = "ssh")]
+    RootInstall {
+        target: infraternal_plugin_ssh::model::Target,
+    },
 }
 
 impl Command {
     /// Identify the exact registered request behind the approval.
     fn action(&self) -> &'static str {
         match self {
-            Self::Invite { .. } => "people.invite.request",
-            Self::Role { .. } => "people.role.request",
-            Self::Cancel { .. } => "people.cancel.request",
-            Self::Remove { .. } => "people.remove.request",
+            Self::Invite { .. } => infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS[0].1.id,
+            Self::Role { .. } => infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS[1].1.id,
+            Self::Cancel { .. } => infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS[2].1.id,
+            Self::Remove { .. } => infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS[3].1.id,
+            #[cfg(feature = "ssh")]
+            Self::RootInstall { .. } => "ssh.root.install",
+        }
+    }
+
+    /// The target used in the request audit. Invitations start with a username.
+    fn target(&self) -> &str {
+        match self {
+            Self::Invite { username, .. } => username,
+            Self::Role { id, .. } | Self::Cancel { id, .. } | Self::Remove { id, .. } => id,
+            #[cfg(feature = "ssh")]
+            Self::RootInstall { target } => &target.id,
         }
     }
 
@@ -130,11 +151,26 @@ impl Command {
             Self::Invite { username, role } => {
                 json!({"kind":"invite","username":username,"role":role})
             }
-            Self::Role { username, role, .. } => {
-                json!({"kind":"role","username":username,"role":role})
+            Self::Role { id, username, role } => {
+                json!({"kind":"role","target_id":id,"username":username,"role":role,
+                    "effect":"This changes the account's administrator access."})
             }
-            Self::Cancel { username, .. } => json!({"kind":"cancel","username":username}),
-            Self::Remove { username, .. } => json!({"kind":"remove","username":username}),
+            Self::Cancel { id, username } => {
+                json!({"kind":"cancel","target_id":id,"username":username,
+                "effect":"The invitation link stops working."})
+            }
+            Self::Remove { id, username } => {
+                json!({"kind":"remove","target_id":id,"username":username,
+                "effect":"The person loses access. Their sessions close and their personal machines are removed."})
+            }
+            #[cfg(feature = "ssh")]
+            Self::RootInstall { target } => json!({
+                "kind":"ssh.root.install",
+                "target":target.address,
+                "target_id":target.id,
+                "mode":"root",
+                "effect":"Install and run infraternal as a system service.",
+            }),
         }
     }
 
@@ -167,6 +203,8 @@ impl Command {
                     .remove_with_proof(auth, token, id, now, Some(grant))
                     .await
             }
+            #[cfg(feature = "ssh")]
+            Self::RootInstall { .. } => Err(Error::Denied),
         }
     }
 }
@@ -177,8 +215,23 @@ enum State {
     Pending,
     /// The one write is in progress.
     Running,
+    /// The exact root install can proceed after checking the live approver again.
+    #[cfg(feature = "ssh")]
+    RootApproved {
+        session_hash: String,
+        passkey: super::VerifiedPasskey,
+    },
     /// A specialized invite link or refusal reply can be delivered once.
     Finished(Zeroizing<String>),
+}
+
+/// Trusted request address and the client-reported surface shown in the review.
+#[derive(Clone, Copy)]
+pub(super) struct ApprovalSource {
+    /// Address resolved by the server's trusted ingress policy.
+    pub(super) address: Option<std::net::IpAddr>,
+    /// Claimed adapter name. It supplies no authority or device proof.
+    pub(super) surface: infraternal_plugin_api::authority::Surface,
 }
 
 /// One approval request, scoped to its original key and its account.
@@ -186,6 +239,14 @@ struct Entry {
     grant: CommandGrant,
     command: Command,
     device: String,
+    /// Source information captured at the scoped request boundary.
+    source: ApprovalSource,
+    /// Recover the same approval link when the root requester retries its exact input.
+    #[cfg(feature = "ssh")]
+    link_code: Zeroizing<String>,
+    /// Digest of the typed arguments, independent of the unique link code.
+    #[cfg(feature = "ssh")]
+    argument_hash: String,
     state: State,
 }
 
@@ -193,8 +254,16 @@ struct Entry {
 #[derive(Clone, Default)]
 pub(super) struct PeopleCommands(Arc<Mutex<HashMap<String, Entry>>>);
 
+/// The same approval store checks the root SSH runner boundary (D339).
+#[cfg(feature = "ssh")]
+#[path = "root_install_approval.rs"]
+mod root_install;
+#[cfg(feature = "ssh")]
+pub(crate) use root_install::RootDecision;
+
 impl PeopleCommands {
-    /// Authenticate a scoped key and return the browser link for one request.
+    /// Start a request in a fixture with no network address.
+    #[cfg(test)]
     pub(super) async fn start(
         &self,
         auth: &Auth,
@@ -202,20 +271,91 @@ impl PeopleCommands {
         request: Request,
         now: i64,
     ) -> Result<Value> {
+        self.start_from(
+            auth,
+            bearer,
+            request,
+            ApprovalSource {
+                address: None,
+                surface: infraternal_plugin_api::authority::Surface::Cli,
+            },
+            now,
+        )
+        .await
+    }
+
+    /// Authenticate a scoped key and return the browser link for one request.
+    pub(super) async fn start_from(
+        &self,
+        auth: &Auth,
+        bearer: &str,
+        request: Request,
+        source: ApprovalSource,
+        now: i64,
+    ) -> Result<Value> {
         let key = hash(bearer);
         let (person, device) = auth.api_authorize_context(&key, SCOPE).await?;
         auth.people_list_for_key(&person, now).await?;
         let command = request.resolve(auth, now).await?;
+        self.issue(auth, key, person, device, command, source, now)
+            .await
+    }
+
+    /// Use the same cap, binding and link contract for every pending action.
+    async fn issue(
+        &self,
+        auth: &Auth,
+        key: String,
+        person: String,
+        device: String,
+        command: Command,
+        source: ApprovalSource,
+        now: i64,
+    ) -> Result<Value> {
         let secret = random();
         let request = hash(&secret);
         // Derive the ceremony binding from the typed, immutable command and a
         // unique request. Neither a changed argument nor another identical
         // request can spend this tap.
-        let canonical = serde_json::to_string(&command)?;
-        let binding = hash(&format!("infraternal/approval/v1|{request}|{canonical}"));
-        let expires = now + CEREMONY;
+        let argument_hash = Self::arguments(&command)?;
+        let binding = hash(&format!(
+            "infraternal/approval/v1|{request}|{argument_hash}"
+        ));
+        let action = command.action();
+        let expires = now
+            + if action == "ssh.root.install" {
+                600
+            } else {
+                CEREMONY
+            };
         let mut pending = self.0.lock().await;
-        pending.retain(|_, entry| entry.grant.expires > now);
+        pending.retain(|_, entry| {
+            let deadline = if matches!(entry.state, State::Running) {
+                entry
+                    .grant
+                    .expires
+                    .saturating_add(super::people::APPROVAL_RETRY_SECONDS)
+            } else {
+                entry.grant.expires
+            };
+            deadline > now
+        });
+        #[cfg(feature = "ssh")]
+        if action == "ssh.root.install"
+            && let Some(entry) = pending
+                .values()
+                .find(|entry| entry.grant.key == key && entry.argument_hash == argument_hash)
+        {
+            if !matches!(entry.state, State::Pending | State::RootApproved { .. }) {
+                return Err(Error::Conflict);
+            }
+            return Ok(Self::approval_needed(
+                auth,
+                &entry.link_code,
+                action,
+                entry.grant.expires,
+            ));
+        }
         if pending.len() >= MAX
             || pending
                 .values()
@@ -225,31 +365,59 @@ impl PeopleCommands {
         {
             return Err(Error::Throttled);
         }
-        let code = &secret[..8];
+        let answer = Self::approval_needed(auth, &secret, action, expires);
+        let grant = CommandGrant {
+            request,
+            binding,
+            person,
+            key,
+            action,
+            target: command.target().to_owned(),
+            verified: None,
+            expires,
+        };
+        grant
+            .audit(&auth.pool, "approval.asked", &grant.target, now)
+            .await?;
         pending.insert(
-            request.clone(),
+            grant.request.clone(),
             Entry {
-                grant: CommandGrant {
-                    request,
-                    binding,
-                    person,
-                    key,
-                    action: command.action(),
-                    verified: None,
-                    expires,
-                },
+                grant,
                 command,
                 device,
+                source,
+                #[cfg(feature = "ssh")]
+                link_code: Zeroizing::new(secret),
+                #[cfg(feature = "ssh")]
+                argument_hash,
                 state: State::Pending,
             },
         );
-        Ok(json!({
+        Ok(answer)
+    }
+
+    /// Hash canonical typed arguments before attaching a unique request ID.
+    fn arguments(command: &Command) -> Result<String> {
+        let canonical = serde_json::to_string(command)?;
+        Ok(hash(&format!(
+            "infraternal/approval-arguments/v1|{canonical}"
+        )))
+    }
+
+    /// Show the pending request. The code only names the review; it cannot approve.
+    fn approval_needed(auth: &Auth, secret: &str, action: &str, expires: i64) -> Value {
+        let fragment = if action == "ssh.root.install" {
+            "action-approval"
+        } else {
+            "people-request"
+        };
+        json!({
             "code": "approval_needed",
             "request": secret,
-            "approval_url": format!("{}/#people-request={secret}", auth.origin()),
-            "user_code": code,
+            "approval_url": format!("{}/#{fragment}={secret}", auth.origin()),
+            "user_code": &secret[..8],
             "expires": expires,
-        }))
+        })
     }
 
     /// Show the exact request only to its original key's account.
@@ -277,6 +445,8 @@ impl PeopleCommands {
             "user_id": session.user_id,
             "requester": session.username,
             "device": entry.device,
+            "reported_surface": entry.source.surface.label(),
+            "observed_source": entry.source.address,
             "action": entry.command.review(),
             "user_code": request.get(..8).ok_or(Error::Denied)?,
             "expires": entry.grant.expires,
@@ -297,7 +467,7 @@ impl PeopleCommands {
         auth.start_bound_approval(
             token,
             person,
-            "people.action".to_owned(),
+            "scoped.action".to_owned(),
             binding.to_owned(),
             "link",
             now,
@@ -319,8 +489,12 @@ impl PeopleCommands {
         let review = self.review(auth, token, request, now).await?;
         let binding = review["request"].as_str().ok_or(Error::Denied)?;
         let (_, verified) = auth
-            .finish_bound_approval(token, binding, Some("people.action"), ceremony, proof, now)
+            .finish_bound_approval(token, binding, Some("scoped.action"), ceremony, proof, now)
             .await?;
+        #[cfg(feature = "ssh")]
+        if review["action"]["kind"] == "ssh.root.install" {
+            return self.approve_root(auth, token, request, verified, now).await;
+        }
         self.apply(auth, removal, token, request, Some(verified), now)
             .await
     }
@@ -360,6 +534,9 @@ impl PeopleCommands {
                         && matches!(entry.state, State::Pending)
                 })
                 .ok_or(Error::Denied)?;
+            if entry.grant.action == "ssh.root.install" {
+                return Err(Error::Denied);
+            }
             entry.state = State::Running;
             let mut grant = entry.grant.clone();
             grant.verified = verified.map(Arc::new);
@@ -386,6 +563,9 @@ impl PeopleCommands {
                     json!({"state":"refused","message":"The server refused the People change."})
                 }
             };
+            if result.is_err() {
+                grant.audit(&auth.pool, "approval.refused", &grant.target, now).await?;
+            }
             let mut pending = service.0.lock().await;
             if result.is_ok() && grant.action != "people.invite.request" {
                 pending.remove(&request);
@@ -408,20 +588,41 @@ impl PeopleCommands {
         request: &str,
         now: i64,
     ) -> Result<Value> {
+        self.result_scoped(auth, bearer, request, false, now).await
+    }
+
+    /// Read the receipt through its original area scope and exact requesting key.
+    pub(super) async fn result_scoped(
+        &self,
+        auth: &Auth,
+        bearer: &str,
+        request: &str,
+        root: bool,
+        now: i64,
+    ) -> Result<Value> {
         let key = hash(bearer);
-        let person = auth.api_authorize_key_hash(&key, SCOPE).await?;
+        let scope = if root { "hosts:write" } else { SCOPE };
+        let person = auth.api_authorize_key_hash(&key, scope).await?;
         let request = hash(request);
         let mut pending = self.0.lock().await;
-        pending.retain(|_, entry| entry.grant.expires > now);
-        let Some(entry) = pending.get(&request) else {
+        let Some(entry) = pending
+            .get(&request)
+            .filter(|entry| entry.grant.expires > now)
+        else {
             drop(pending);
-            return Self::safe_receipt(auth, &person, &key, &request, now).await;
+            return Self::safe_receipt(auth, &person, &key, &request, root, now).await;
         };
-        if entry.grant.key != key || entry.grant.person != person {
+        if entry.grant.key != key
+            || entry.grant.person != person
+            || (entry.grant.action == "ssh.root.install") != root
+        {
             return Err(Error::Denied);
         }
         match &entry.state {
             State::Pending | State::Running => Ok(json!({"state":"pending"})),
+            #[cfg(feature = "ssh")]
+            State::RootApproved { .. } => Ok(json!({"state":"approved"})),
+            State::Finished(receipt) if root => Ok(serde_json::from_str(receipt)?),
             State::Finished(_) => {
                 let Some(Entry {
                     state: State::Finished(receipt),
@@ -441,25 +642,56 @@ impl PeopleCommands {
         person: &str,
         key: &str,
         request: &str,
+        root: bool,
         now: i64,
     ) -> Result<Value> {
-        let row: Option<(i64, String, String)> = sqlx::query_as(
-            "SELECT id,json_extract(detail_json,'$.action'),json_extract(detail_json,'$.target')
-             FROM mesh_audit WHERE user_id=? AND action='approval.run' AND resource=?
+        let row: Option<(i64, String, String, String, i64)> = sqlx::query_as(
+            "SELECT id,json_extract(detail_json,'$.action'),json_extract(detail_json,'$.target'),
+                    action,json_extract(detail_json,'$.expires')
+             FROM mesh_audit WHERE user_id=? AND resource=?
+             AND action IN ('approval.run','approval.refused','approval.asked','approval.expired')
              AND json_extract(detail_json,'$.key')=?
-             AND json_extract(detail_json,'$.expires')>MAX(?,unixepoch())
+             AND (json_extract(detail_json,'$.action')='ssh.root.install')=?
+             AND json_extract(detail_json,'$.expires')+?>MAX(?,unixepoch())
              ORDER BY id DESC LIMIT 1",
         )
         .bind(person)
         .bind(request)
         .bind(key)
+        .bind(root)
+        .bind(super::people::APPROVAL_RETRY_SECONDS)
         .bind(now)
         .fetch_optional(&auth.pool)
         .await?;
-        let (audit_id, action, target) = row.ok_or(Error::Denied)?;
+        let (mut audit_id, action, target, phase, expires) = row.ok_or(Error::Denied)?;
+        let (state, outcome) = match phase.as_str() {
+            "approval.run" => ("done", "success"),
+            "approval.refused" => ("refused", "refused"),
+            "approval.expired" => ("expired", "expired"),
+            _ if expires <= now => {
+                audit_id = sqlx::query_scalar(
+                    "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
+                     SELECT user_id,'approval.expired',resource,0,MAX(?,unixepoch()),detail_json
+                     FROM mesh_audit WHERE id=?
+                     AND NOT EXISTS(SELECT 1 FROM mesh_audit
+                      WHERE user_id=? AND resource=?
+                      AND action IN ('approval.run','approval.refused','approval.expired'))
+                     RETURNING id",
+                )
+                .bind(now)
+                .bind(audit_id)
+                .bind(person)
+                .bind(request)
+                .fetch_optional(&auth.pool)
+                .await?
+                .ok_or(Error::Conflict)?;
+                ("expired", "expired")
+            }
+            _ => ("ask_again", "pending_request_lost"),
+        };
         Ok(json!({
-            "id": request, "state": "done", "action": action, "target": target,
-            "outcome": "success", "audit_id": audit_id,
+            "id": request, "state": state, "action": action, "target": target,
+            "outcome": outcome, "audit_id": audit_id,
         }))
     }
 }

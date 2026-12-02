@@ -1629,3 +1629,113 @@ async fn people_j1479_demote_then_promote_keeps_link_dead() {
     println!("J1479 demote+promote: preview={preview} joined={joined}");
     assert!(!preview && !joined);
 }
+
+/// A scoped root request needs its owner and only admits its exact target once.
+#[cfg(all(feature = "remote", feature = "ssh"))]
+#[tokio::test]
+async fn scoped_root_approval_is_bound_to_the_target_and_single_use() {
+    use super::super::{RootDecision, people_removal::PeopleRemoval};
+    use infraternal_plugin_ssh::model::{InstallMode, Target, TargetAddress};
+
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let key_hash = hash(&random());
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'fixture','[\"hosts:write\"]',?,?,?)")
+        .bind(&key_hash).bind(&f.user).bind(NOW).bind(NOW+DAY).bind(NOW+DAY)
+        .execute(&f.auth.pool).await.unwrap();
+    let identity = crate::api_actions::AuthorizedKey {
+        key_id: key_hash,
+        person_id: f.user.clone(),
+        device: "fixture".to_owned(),
+    };
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let removal = PeopleRemoval::new(
+        crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
+        EmbeddedAgent::from_test_socket(socket),
+        crate::remote_runtime::RemoteHosts::from_source(None),
+    );
+    let mut target = Target {
+        id: "fixture".to_owned(),
+        address: TargetAddress::Manual("operator@fixture.invalid".to_owned()),
+        credential: None,
+        mode: InstallMode::Root,
+        root_consent: true,
+    };
+    let RootDecision::Needed(asked) = f
+        .auth
+        .admit_scoped_root_install(
+            &identity,
+            &target,
+            None,
+            infraternal_plugin_api::authority::Surface::Api,
+            NOW,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("root work reached admission before owner approval");
+    };
+    let code = str_field(&asked, "request");
+    let ceremony = f
+        .auth
+        .action_approvals
+        .approval_start(&f.auth, &f.session, code, NOW)
+        .await
+        .unwrap();
+    let proof = f.software.login(&ceremony, ORIGIN, true);
+    f.auth
+        .action_approvals
+        .approval_finish(
+            &f.auth,
+            &removal,
+            &f.session,
+            code,
+            str_field(&ceremony, "ceremony"),
+            proof,
+            NOW,
+        )
+        .await
+        .unwrap();
+
+    let original = target.clone();
+    target.address = TargetAddress::Manual("operator@replacement.invalid".to_owned());
+    let RootDecision::Needed(replacement) = f
+        .auth
+        .admit_scoped_root_install(
+            &identity,
+            &target,
+            None,
+            infraternal_plugin_api::authority::Surface::Api,
+            NOW,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("changed destination inherited approval");
+    };
+    assert_ne!(replacement["request"], asked["request"]);
+    assert!(matches!(
+        f.auth
+            .admit_scoped_root_install(
+                &identity,
+                &original,
+                None,
+                infraternal_plugin_api::authority::Surface::Api,
+                NOW
+            )
+            .await,
+        Ok(RootDecision::Run(_))
+    ));
+    assert!(matches!(
+        f.auth
+            .admit_scoped_root_install(
+                &identity,
+                &original,
+                None,
+                infraternal_plugin_api::authority::Surface::Api,
+                NOW
+            )
+            .await,
+        Err(Error::Conflict)
+    ));
+}
