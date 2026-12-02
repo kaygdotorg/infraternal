@@ -600,13 +600,13 @@ mod tests {
         let browser_events = browser
             .receive_datagram_events(resp)
             .expect("browser recv resp");
-        assert!(!browser_events.is_empty());
+        assert_ne!(browser_events, Vec::new());
         for event in browser_events {
             if let PeerEvent::SendToRelay(keepalive) = event {
                 let ack = server
                     .receive_datagram_events(&keepalive)
                     .expect("server recv keepalive");
-                assert!(ack.is_empty());
+                assert_eq!(ack, Vec::new());
             }
         }
         (browser, server)
