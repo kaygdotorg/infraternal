@@ -852,7 +852,10 @@ impl Updater {
         let mut state = status_of(&self.directory, &self.current);
         let before = state.clone();
         let mut publication = StageChange::Keep;
-        if self.inspect_staged(&mut state, &mut publication).await.is_ok()
+        if self
+            .inspect_staged(&mut state, &mut publication)
+            .await
+            .is_ok()
             && publication.commit(&lock).is_ok()
             && state != before
         {
