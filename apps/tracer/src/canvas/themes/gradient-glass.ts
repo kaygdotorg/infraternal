@@ -2,9 +2,10 @@
 /** Solves contrast for the translucent window and card materials over built-in gradients (D365, #694). */
 import { GLASS_CEILING, MAX_DRIFT, MAX_SHIFT, hexToRgb, solveGlass, type BackdropRange, type GlassSolution, type Rgb } from "../../../../../packages/ui/src/glass-contrast";
 import { glassFills, glassRoles } from "../../../../../packages/ui/src/glass-rules.on-demand";
+import { shaderBackdropBounds } from "../../../../../packages/ui/src/shader-backdrop";
 import { rolesOf } from "../../../../../packages/ui/src/theme-audit";
 import { glassTint, mix, type Ansi, type Theme } from "../../../../../packages/ui/src/themes";
-import { gradientsFor } from "./gradients";
+import { gradientsFor, isShaderBackground } from "./gradients";
 
 /** The two glass materials and the terminal palette repaired against the window. */
 export interface GradientGlass {
@@ -60,7 +61,9 @@ export function gradientGlass(theme: Theme, gradient: string, tint: number): Gra
   if (saved) return saved;
   const css = gradientsFor(theme).find((row) => row.id === gradient)?.css;
   if (!css) return undefined;
-  const range = bounds([theme.bg, ...(css.match(/#[a-f0-9]{6}(?![a-f0-9])/gi) ?? [])]);
+  const range = isShaderBackground(gradient)
+    ? shaderBackdropBounds(theme, gradient)
+    : bounds([theme.bg, ...(css.match(/#[a-f0-9]{6}(?![a-f0-9])/gi) ?? [])]);
   const limits = { range, maxAlpha: GLASS_CEILING, maxShift: MAX_SHIFT, maxDrift: MAX_DRIFT };
   const nominal = tint / 100;
   const window = solveWindow(theme, nominal, range);

@@ -389,7 +389,9 @@ export function startThemes(core: CoreScreen, options: StartThemesOptions = {}):
   window.addEventListener("tracer:ui-font", onUiFont);
 
   const removeProvider = core.addPaletteProvider((): PaletteEntry[] => store.themes().map((theme) => ({
-    group: "Theme", glyph: "◫", label: `Theme: ${theme.name}`, hint: `${theme.tint}% tint · ${theme.blur}% blur`, action: `themes:${theme.id}`,
+    group: "Theme", glyph: "◫", label: `Theme: ${theme.name}`, hint: `${theme.tint}% tint, ${theme.blur}% blur`, action: `themes:${theme.id}`,
+    // The row's icon is the theme's colour sample, as on the Colour rows.
+    swatch: THEMES[theme.colors] ?? THEMES.mocha!,
   })));
   const onAction = (event: Event): void => { const id = (event as CustomEvent<{ id?: string }>).detail?.id; if (id) store.select(id); };
   window.addEventListener("tracer:themes-action", onAction);
