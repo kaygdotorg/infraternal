@@ -380,7 +380,9 @@ async fn declared_selection_mismatch_and_missing_verification_withhold_private_i
         command.args([
             "-c",
             &format!(
-                "printf 'STEP upload\\n%s' {}; cat > {}",
+                // End the receipt stream but keep recording stdin through EOF.
+                // Otherwise a missing receipt leaves both sides waiting for EOF.
+                "printf 'STEP upload\\n%s' {}; exec 1>&-; cat > {}",
                 shell_quote(receipt),
                 shell_quote(path.to_str().unwrap())
             ),
@@ -398,11 +400,10 @@ async fn declared_selection_mismatch_and_missing_verification_withhold_private_i
             HANG_GUARD,
         )
         .await;
-        let bytes = std::fs::read(&path).unwrap_or_default();
+        assert_eq!(std::fs::read(&path).unwrap(), b"public-frame");
         assert!(
-            !bytes
-                .windows(b"synthetic-invitation".len())
-                .any(|b| b == b"synthetic-invitation")
+            !matches!(&result, Err(failure) if failure.message == "The SSH operation timed out."),
+            "the receipt must end negotiation without the hang guard"
         );
         assert!(
             result.is_err()
