@@ -346,7 +346,12 @@ impl BrowserLeaseVerifier {
         challenge: &[u8; 32],
         challenge_signature: &[u8; 64],
     ) -> Result<BrowserLeasePayload, LeaseError> {
-        self.verify_at(signed_lease, challenge, challenge_signature, unix_now_secs())
+        self.verify_at(
+            signed_lease,
+            challenge,
+            challenge_signature,
+            unix_now_secs(),
+        )
     }
 
     /// Verify a wire-encoded signed lease and challenge signature at an explicit Unix timestamp.
@@ -466,7 +471,11 @@ mod tests {
     }
 
     /// Sign a relay challenge bound to `lease_id` using `pair`.
-    fn sign_challenge(pair: &Ed25519KeyPair, challenge: &[u8; 32], lease_id: &[u8; 16]) -> [u8; 64] {
+    fn sign_challenge(
+        pair: &Ed25519KeyPair,
+        challenge: &[u8; 32],
+        lease_id: &[u8; 16],
+    ) -> [u8; 64] {
         let msg = challenge_signing_input(challenge, lease_id);
         pair.sign(&msg).as_ref().try_into().unwrap()
     }
@@ -489,7 +498,10 @@ mod tests {
         // Replaying the exact same lease with a new challenge is refused.
         let c2 = random_challenge().unwrap();
         let s2 = sign_challenge(&signer, &c2, &payload.lease_id);
-        assert_eq!(verifier.verify(&signed, &c2, &s2), Err(LeaseError::Replayed));
+        assert_eq!(
+            verifier.verify(&signed, &c2, &s2),
+            Err(LeaseError::Replayed)
+        );
     }
 
     /// Verify unsigned, tampered, expired, and wrong-signer leases are refused.

@@ -271,7 +271,10 @@ impl BrowserPeer {
             self.next_send_seq = self.next_send_seq.wrapping_add(1);
             let ipv4 = build_ipv4_udp_segment(self.local_ip, self.remote_ip, flags, seq, chunk)?;
             let packet = Packet::from_bytes(BytesMut::from(ipv4.as_slice()));
-            if let Some(wg) = self.tunnel.handle_outgoing_packet(packet, Some(&mut self.mtu)) {
+            if let Some(wg) = self
+                .tunnel
+                .handle_outgoing_packet(packet, Some(&mut self.mtu))
+            {
                 out.push(wire_bytes(wg));
             }
         }
@@ -306,9 +309,12 @@ impl BrowserPeer {
                     .map_err(|_| PeerError::MalformedSegment)?
                     .left()
                     .ok_or(PeerError::MalformedSegment)?;
-                if let Some(message) =
-                    parse_ipv4_udp_segment(ipv4.into_bytes().as_ref(), self.remote_ip, self.local_ip, &mut self.reassembly)?
-                {
+                if let Some(message) = parse_ipv4_udp_segment(
+                    ipv4.into_bytes().as_ref(),
+                    self.remote_ip,
+                    self.local_ip,
+                    &mut self.reassembly,
+                )? {
                     events.push(PeerEvent::Message(message));
                 }
             }
@@ -584,7 +590,9 @@ mod tests {
             .expect("server peer");
 
         let init = browser.initiate_native().expect("init");
-        let server_events = server.receive_datagram_events(&init).expect("server recv init");
+        let server_events = server
+            .receive_datagram_events(&init)
+            .expect("server recv init");
         assert_eq!(server_events.len(), 1);
         let PeerEvent::SendToRelay(resp) = &server_events[0] else {
             panic!("expected handshake response");
@@ -670,8 +678,7 @@ mod tests {
     fn key_and_address_lengths_are_validated() {
         let key = LocalKey::generate_native();
         assert_eq!(
-            key.connect(&[0; 31], &[10, 0, 0, 1], &[10, 0, 0, 2])
-                .err(),
+            key.connect(&[0; 31], &[10, 0, 0, 1], &[10, 0, 0, 2]).err(),
             Some(PeerError::InvalidKeyLength)
         );
         assert_eq!(

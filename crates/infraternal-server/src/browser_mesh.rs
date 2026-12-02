@@ -38,9 +38,7 @@ use infraternal_plugin_relay::{
     relay::{Limits, LocalRelayEvent, LocalRelayPeer, StreamAcceptor},
     wire::{HostId, LinkId, Notice, Token},
 };
-use infraternal_protocol::{
-    Frame, MAX_FRAME_LEN, decode_muxed_frame, encode_muxed_frame_into,
-};
+use infraternal_protocol::{Frame, MAX_FRAME_LEN, decode_muxed_frame, encode_muxed_frame_into};
 use rand::random;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -310,9 +308,7 @@ async fn upgrade_relay(
                 })
                 .await;
             if result.is_err() {
-                stream
-                    .close_policy("lease refused")
-                    .await;
+                stream.close_policy("lease refused").await;
             }
         })
 }
@@ -1195,10 +1191,8 @@ mod tests {
             let mut req = format!("ws://{addr}{BROWSER_RELAY_PATH}")
                 .into_client_request()
                 .unwrap();
-            req.headers_mut().insert(
-                header::ORIGIN,
-                "https://test.example".parse().unwrap(),
-            );
+            req.headers_mut()
+                .insert(header::ORIGIN, "https://test.example".parse().unwrap());
             tokio_tungstenite::connect_async(req).await.unwrap().0
         };
 
@@ -1240,8 +1234,7 @@ mod tests {
             let sig = signer.sign(&challenge_signing_input(&challenge, &lease_id));
             let mut resp_frame = Vec::with_capacity(3 + signed_lease.len() + 64);
             resp_frame.push(HANDSHAKE_RESPONSE);
-            resp_frame
-                .extend_from_slice(&u16::try_from(signed_lease.len()).unwrap().to_be_bytes());
+            resp_frame.extend_from_slice(&u16::try_from(signed_lease.len()).unwrap().to_be_bytes());
             resp_frame.extend_from_slice(&signed_lease);
             resp_frame.extend_from_slice(sig.as_ref());
             ws.send(ClientMessage::Binary(resp_frame.into()))
@@ -1348,8 +1341,7 @@ mod tests {
             let sig = signer.sign(&challenge_signing_input(&challenge, &lease_id));
             let mut resp_frame = Vec::with_capacity(3 + signed_lease.len() + 64);
             resp_frame.push(HANDSHAKE_RESPONSE);
-            resp_frame
-                .extend_from_slice(&u16::try_from(signed_lease.len()).unwrap().to_be_bytes());
+            resp_frame.extend_from_slice(&u16::try_from(signed_lease.len()).unwrap().to_be_bytes());
             resp_frame.extend_from_slice(&signed_lease);
             resp_frame.extend_from_slice(sig.as_ref());
             ws.send(ClientMessage::Binary(resp_frame.into()))

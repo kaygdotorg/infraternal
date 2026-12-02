@@ -13,7 +13,8 @@ out_dir="$repo_root/packages/browser-peer/vendor"
 : "${CARGO_TARGET_DIR:?set a private CARGO_TARGET_DIR before building}"
 
 temp_dir=$(mktemp -d "${TMPDIR:-$HOME/.t}/bpw.XXXX")
-trap 'rm -rf -- "$temp_dir"' EXIT
+cp "$repo_root/Cargo.lock" "$temp_dir/Cargo.lock.orig"
+trap 'cp "$temp_dir/Cargo.lock.orig" "$repo_root/Cargo.lock" 2>/dev/null || true; rm -rf -- "$temp_dir"' EXIT
 
 # Locate the pinned GotaTun checkout in Cargo's git cache, or fetch it into temp_dir.
 gotatun_src=""

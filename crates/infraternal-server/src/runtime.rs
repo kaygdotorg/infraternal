@@ -977,12 +977,9 @@ async fn build_router_core(
     #[cfg(not(feature = "remote"))]
     let auth_api = auth::router(auth.clone());
     #[cfg(feature = "mesh")]
-    let browser_mesh_api = crate::browser_mesh::router(
-        auth.clone(),
-        pool.clone(),
-        ws_state.agent(),
-    )
-    .map_err(ServerError::Listener)?;
+    let browser_mesh_api =
+        crate::browser_mesh::router(auth.clone(), pool.clone(), ws_state.agent())
+            .map_err(ServerError::Listener)?;
     let app = Router::new()
         .route("/healthz", get(health))
         .with_state(pool)
