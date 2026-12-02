@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/**
+ * Holds the product shell to the approved mockup (#691, D427). `fixtures/shell-parity.json` is what `shell-measure.ts` read
+ * from the mockup; the product must give the same numbers for every part both draw. The audit then walks the wide matrix
+ * of widths, pages, colour schemes and UI sizes and looks for small targets, unnamed controls and things that do not fit.
+ *
+ * To record the mockup again, open its build and write `measure(page)` for the widths and pages in the fixture.
+ */
+import { readFileSync } from "node:fs";
+import { expect, test, type Page } from "playwright/test";
+import { audit, measure, type Measures } from "./shell-measure";
+
+/** The mockup's numbers, by width and page. */
+const MOCKUP = JSON.parse(readFileSync(new URL("./fixtures/shell-parity.json", import.meta.url), "utf8")) as Record<string, Record<string, Measures>>;
+/** Every width the owner named, from the smallest phone to a large display. */
+const WIDTHS = [320, 360, 375, 390, 402, 430, 600, 768, 834, 1024, 1180, 1280, 1440, 1728, 1920, 2560];
+/** The product's live pages that need no second account. */
+const PAGES = ["#/console", "#/mesh", "#/mesh/nodes/1", "#/mesh/access-rules", "#/settings/themes", "#/settings/layout", "#/settings/connection", "#/settings/developer", "#/docs"];
+/** Below this width the shell is the phone's. */
+const PHONE = 640;
+
+/** Opens the shell with a mesh of four machines at one address. */
+async function open(page: Page, width: number, hash: string, theme = "ink"): Promise<void> {
+  await page.setViewportSize({ width, height: width < PHONE ? 844 : 900 });
+  await page.request.post("/__mock/reset");
+  await page.request.post("/__mock/mesh", { data: { grants: [{ id: "g1", from: "build-01", to: "nix-cache" }] } });
+  await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
+  await page.goto(`/?mock=1&proto=product&fresh=1&theme=${theme}${hash}`);
+  await settle(page, hash);
+}
+
+/** Waits until the page of an address is drawn: its heading, its rows and the mesh it needs. */
+async function settle(page: Page, hash: string): Promise<void> {
+  await expect(page.locator(".sh-root .sh-column > .ui-window:visible").first()).toBeVisible({ timeout: 15_000 });
+  if (hash.startsWith("#/mesh")) await expect(page.locator(".sh-root .ui-grouped-row:visible, .sh-root .ui-kv-row:visible").first()).toBeVisible();
+  if (hash === "#/settings/themes") await expect(page.locator(".sh-root .ui-theme").first()).toBeVisible();
+  await page.evaluate(() => document.fonts.ready.then(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))));
+}
+
+/** What the product's page is for a page of the mockup. The mockup opens Mesh with a node beside the list. */
+const ADDRESS: Record<string, string> = { mesh: "#/mesh", themes: "#/settings/themes" };
+
+for (const [width, pages] of Object.entries(MOCKUP)) {
+  test(`the shell has the mockup's measures at ${width}`, async ({ browser }) => {
+    const phone = Number(width) < PHONE;
+    const context = await browser.newContext({ hasTouch: phone, isMobile: phone && browser.browserType().name() === "chromium" });
+    const page = await context.newPage();
+    for (const [name, want] of Object.entries(pages)) {
+      await open(page, Number(width), ADDRESS[name]!);
+      if (name === "mesh" && !phone) { await page.locator(".ui-grouped-row").first().click(); await expect(page.locator(".ui-kv-row").first()).toBeVisible(); }
+      const got = await measure(page);
+      for (const [part, sizes] of Object.entries(want)) {
+        if (!got[part]) { expect.soft(part === "title mark", `${name} at ${width}: ${part} is not drawn`).toBe(true); continue; }
+        for (const [key, value] of Object.entries(sizes)) {
+          const have = got[part][key];
+          if (typeof value === "number") expect.soft(Math.abs(Number(have) - value), `${name} at ${width}: ${part} ${key} is ${have}, the mockup has ${value}`).toBeLessThanOrEqual(0.5);
+          else expect.soft(have, `${name} at ${width}: ${part} ${key}`).toBe(value);
+        }
+      }
+    }
+    await context.close();
+  });
+}
+
+for (const theme of ["ink", "paper"]) {
+  test(`every page fits and every target is reachable at every width, ${theme}`, async ({ browser }) => {
+    test.setTimeout(600_000);
+    for (const width of WIDTHS) {
+      const phone = width < PHONE;
+      const context = await browser.newContext({ hasTouch: phone, isMobile: phone && browser.browserType().name() === "chromium" });
+      const page = await context.newPage();
+      for (const hash of PAGES) {
+        await open(page, width, hash, theme);
+        expect.soft(await audit(page, phone ? 44 : 0), `${hash} at ${width} in ${theme}`).toEqual([]);
+      }
+      if (phone) {
+        await page.getByRole("button", { name: "Show sidebar" }).click();
+        await expect(page.locator(".sh-root[data-phone-sidebar]")).toHaveCount(1);
+        expect.soft(await audit(page, 44), `the sidebar at ${width} in ${theme}`).toEqual([]);
+      }
+      await context.close();
+    }
+  });
+}
+
+for (const size of [90, 130]) {
+  test(`the pages fit at a UI size of ${size} %`, async ({ page }) => {
+    test.setTimeout(300_000);
+    for (const width of [320, 390, 768, 1440]) for (const hash of PAGES) {
+      await open(page, width, hash);
+      await page.evaluate((scale) => { document.documentElement.style.setProperty("--ui-scale", String(scale)); window.dispatchEvent(new Event("resize")); }, size / 100);
+      await settle(page, hash);
+      const faults = (await audit(page, 0)).filter(({ kind }) => kind === "overflow" || kind === "clipped");
+      expect.soft(faults, `${hash} at ${width}, ${size} %`).toEqual([]);
+    }
+  });
+}
+
+test("the arrows preview a row, Escape goes back and Return keeps it", async ({ page }) => {
+  await open(page, 1440, "#/console");
+  const at = page.url();
+  const head = page.locator('.sh-block-app .bm-sec[data-id="console"] > .bm-head');
+  await head.focus();
+  // The last row of Console is above the next section's head.
+  for (let step = 0; step < 6; step++) {
+    if (await page.evaluate(() => document.activeElement?.closest(".bm-sec")?.getAttribute("data-id") === "mesh")) break;
+    await page.keyboard.press("ArrowDown");
+  }
+  await expect(page.locator(".sh-h1:visible").first()).toHaveText("Mesh");
+  expect(page.url(), "a preview does not change the address").toBe(at);
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".sh-h1:visible").first()).toHaveText("Console");
+  await page.locator('.sh-block-app .bm-sec[data-id="mesh"] > .bm-head').focus();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/#\/mesh$/);
+});
+
+test("a maximised window covers the app and Escape brings it back", async ({ page }) => {
+  await open(page, 1440, "#/mesh");
+  await page.locator(".sh-column > .ui-window:visible").first().getByRole("button", { name: "Maximise" }).click();
+  const box = await page.locator(".ui-window[data-maximised]").boundingBox();
+  expect(box).toEqual({ x: 0, y: 0, width: 1440, height: 900 });
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".ui-window[data-maximised]")).toHaveCount(0);
+});
+
+test("the phone's sidebar pushes the page aside and lists the section", async ({ browser }) => {
+  const context = await browser.newContext({ hasTouch: true });
+  const page = await context.newPage();
+  await open(page, 390, "#/mesh");
+  await page.getByRole("button", { name: "Show sidebar" }).click();
+  await expect(page.locator(".sh-sidebar-title")).toHaveText("Mesh");
+  await expect.poll(() => page.locator(".sh-main").evaluate((el) => el.getBoundingClientRect().left)).toBe(390);
+  await page.locator(".sh-sidebar .bm-leaf", { hasText: "nix-cache" }).click();
+  await expect(page.locator(".sh-h1:visible").first()).toHaveText("nix-cache");
+  await expect.poll(() => page.locator(".sh-main").evaluate((el) => el.getBoundingClientRect().left)).toBe(0);
+  await context.close();
+});

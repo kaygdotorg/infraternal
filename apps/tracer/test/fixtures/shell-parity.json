@@ -1,0 +1,713 @@
+{
+ "320": {
+  "mesh": {
+   "window": {
+    "y": 0,
+    "bottom": 0
+   },
+   "heading": {
+    "x": 0,
+    "y": 0,
+    "h": 44,
+    "pad": "16px 16px 0px",
+    "font": "22/28 600"
+   },
+   "content": {
+    "x": 0,
+    "y": 0,
+    "right": 0,
+    "bottom": 0,
+    "pad": "56px 16px 124px"
+   },
+   "card": {
+    "x": 16,
+    "right": 16,
+    "radius": "0px"
+   },
+   "list row": {
+    "x": 17,
+    "right": 17,
+    "h": 60,
+    "pad": "0px",
+    "gap": "normal",
+    "font": "17/24.75 500"
+   },
+   "list title": {
+    "x": 61,
+    "font": "17/24 500"
+   },
+   "dock": {
+    "x": 0,
+    "bottom": 0,
+    "right": 0,
+    "h": 116
+   },
+   "window bar": {
+    "x": 8,
+    "right": 8,
+    "h": 46,
+    "radius": "999px"
+   },
+   "window bar name": {
+    "h": 44,
+    "font": "16/24 500"
+   },
+   "tab bar": {
+    "x": 8,
+    "h": 50,
+    "radius": "999px"
+   },
+   "tab": {
+    "h": 48
+   },
+   "search button": {
+    "right": 8,
+    "w": 44,
+    "h": 44,
+    "radius": "999px"
+   }
+  },
+  "themes": {
+   "window": {
+    "y": 0,
+    "bottom": 0
+   },
+   "heading": {
+    "x": 0,
+    "y": 0,
+    "h": 44,
+    "pad": "16px 16px 0px",
+    "font": "22/28 600"
+   },
+   "content": {
+    "x": 0,
+    "right": 0,
+    "pad": "56px 16px 124px"
+   },
+   "card": {
+    "x": 16,
+    "right": 16
+   },
+   "dock": {
+    "x": 0,
+    "bottom": 0,
+    "right": 0,
+    "h": 116
+   },
+   "window bar": {
+    "x": 8,
+    "right": 8,
+    "h": 46,
+    "radius": "999px"
+   },
+   "window bar name": {
+    "h": 44,
+    "font": "16/24 500"
+   },
+   "tab bar": {
+    "x": 8,
+    "h": 50,
+    "radius": "999px"
+   },
+   "tab": {
+    "h": 48
+   },
+   "search button": {
+    "right": 8,
+    "w": 44,
+    "h": 44,
+    "radius": "999px"
+   }
+  }
+ },
+ "390": {
+  "mesh": {
+   "window": {
+    "y": 0,
+    "bottom": 0
+   },
+   "heading": {
+    "x": 0,
+    "y": 0,
+    "h": 44,
+    "pad": "16px 16px 0px",
+    "font": "22/28 600"
+   },
+   "content": {
+    "x": 0,
+    "y": 0,
+    "right": 0,
+    "bottom": 0,
+    "pad": "56px 16px 140px"
+   },
+   "card": {
+    "x": 16,
+    "right": 16,
+    "radius": "0px"
+   },
+   "list row": {
+    "x": 17,
+    "right": 17,
+    "h": 60,
+    "pad": "0px",
+    "gap": "normal",
+    "font": "17/24.75 500"
+   },
+   "list title": {
+    "x": 61,
+    "font": "17/24 500"
+   },
+   "dock": {
+    "x": 0,
+    "bottom": 0,
+    "right": 0,
+    "h": 132
+   },
+   "window bar": {
+    "x": 12,
+    "right": 12,
+    "h": 54,
+    "radius": "999px"
+   },
+   "window bar name": {
+    "h": 44,
+    "font": "16/24 500"
+   },
+   "tab bar": {
+    "x": 12,
+    "h": 58,
+    "radius": "999px"
+   },
+   "tab": {
+    "h": 48
+   },
+   "search button": {
+    "right": 12,
+    "w": 56,
+    "h": 56,
+    "radius": "999px"
+   }
+  },
+  "themes": {
+   "window": {
+    "y": 0,
+    "bottom": 0
+   },
+   "heading": {
+    "x": 0,
+    "y": 0,
+    "h": 44,
+    "pad": "16px 16px 0px",
+    "font": "22/28 600"
+   },
+   "content": {
+    "x": 0,
+    "right": 0,
+    "pad": "56px 16px 140px"
+   },
+   "card": {
+    "x": 16,
+    "right": 16
+   },
+   "dock": {
+    "x": 0,
+    "bottom": 0,
+    "right": 0,
+    "h": 132
+   },
+   "window bar": {
+    "x": 12,
+    "right": 12,
+    "h": 54,
+    "radius": "999px"
+   },
+   "window bar name": {
+    "h": 44,
+    "font": "16/24 500"
+   },
+   "tab bar": {
+    "x": 12,
+    "h": 58,
+    "radius": "999px"
+   },
+   "tab": {
+    "h": 48
+   },
+   "search button": {
+    "right": 12,
+    "w": 56,
+    "h": 56,
+    "radius": "999px"
+   }
+  }
+ },
+ "768": {
+  "mesh": {
+   "sidebar": {
+    "x": 0,
+    "y": 0,
+    "w": 264,
+    "h": 900
+   },
+   "wordmark": {
+    "x": 12,
+    "y": 18,
+    "h": 20,
+    "font": "14/20 600"
+   },
+   "sidebar toggle": {
+    "y": 12,
+    "w": 32,
+    "h": 32,
+    "radius": "999px"
+   },
+   "section head": {
+    "x": 12,
+    "right": 12,
+    "h": 28,
+    "pad": "0px 8px",
+    "gap": "8px",
+    "font": "13/20 500"
+   },
+   "section mark": {
+    "x": 20,
+    "w": 16,
+    "h": 16
+   },
+   "section name": {
+    "x": 44
+   },
+   "current head": {
+    "font": "13/20 500"
+   },
+   "row": {
+    "x": 28,
+    "right": 12,
+    "h": 28,
+    "pad": "0px 8px",
+    "gap": "8px",
+    "font": "13/20 450"
+   },
+   "row mark": {
+    "x": 36,
+    "w": 16,
+    "h": 16
+   },
+   "current row": {
+    "radius": "6px",
+    "font": "13/20 450"
+   },
+   "sidebar search": {
+    "bottom": 12,
+    "w": 40,
+    "h": 40
+   },
+   "window": {
+    "y": 0,
+    "bottom": 0
+   },
+   "header": {
+    "x": 0,
+    "y": 0,
+    "right": 0
+   },
+   "title pill": {
+    "x": 16,
+    "y": 12,
+    "h": 32,
+    "radius": "999px",
+    "pad": "0px 10px 0px 8px",
+    "gap": "8px",
+    "font": "13/normal 500"
+   },
+   "window actions": {
+    "y": 12,
+    "h": 32,
+    "radius": "999px"
+   },
+   "window action": {
+    "w": 28,
+    "h": 28,
+    "radius": "50%"
+   },
+   "heading": {
+    "x": 0,
+    "y": 44,
+    "h": 38,
+    "pad": "12px 16px 0px",
+    "font": "20/26 600"
+   },
+   "content": {
+    "x": 0,
+    "y": 0,
+    "right": 0,
+    "bottom": 0,
+    "pad": "94px 16px 16px"
+   },
+   "card": {
+    "x": 16,
+    "right": 16,
+    "radius": "0px"
+   },
+   "list row": {
+    "x": 17,
+    "right": 17,
+    "h": 44,
+    "pad": "0px",
+    "gap": "normal",
+    "font": "13/18.75 500"
+   },
+   "list title": {
+    "x": 53,
+    "font": "13/20 500"
+   }
+  },
+  "themes": {
+   "sidebar": {
+    "x": 0,
+    "y": 0,
+    "w": 264,
+    "h": 900
+   },
+   "wordmark": {
+    "x": 12,
+    "y": 18,
+    "h": 20,
+    "font": "14/20 600"
+   },
+   "sidebar toggle": {
+    "y": 12,
+    "w": 32,
+    "h": 32,
+    "radius": "999px"
+   },
+   "section head": {
+    "x": 12,
+    "right": 12,
+    "h": 28,
+    "pad": "0px 8px",
+    "gap": "8px",
+    "font": "13/20 500"
+   },
+   "section mark": {
+    "x": 20,
+    "w": 16,
+    "h": 16
+   },
+   "section name": {
+    "x": 44
+   },
+   "current head": {
+    "font": "13/20 500"
+   },
+   "row": {
+    "x": 28,
+    "right": 12,
+    "h": 28,
+    "pad": "0px 8px",
+    "gap": "8px",
+    "font": "13/20 450"
+   },
+   "row mark": {
+    "x": 36,
+    "w": 16,
+    "h": 16
+   },
+   "current row": {
+    "radius": "6px",
+    "font": "13/20 450"
+   },
+   "sidebar search": {
+    "bottom": 12,
+    "w": 40,
+    "h": 40
+   },
+   "window": {
+    "y": 0,
+    "bottom": 0
+   },
+   "header": {
+    "x": 0,
+    "y": 0,
+    "right": 0
+   },
+   "title pill": {
+    "x": 16,
+    "y": 12,
+    "h": 32,
+    "radius": "999px",
+    "pad": "0px 10px 0px 8px",
+    "gap": "8px",
+    "font": "13/normal 500"
+   },
+   "title mark": {
+    "x": 25,
+    "w": 16,
+    "h": 16
+   },
+   "window actions": {
+    "y": 12,
+    "h": 32,
+    "radius": "999px"
+   },
+   "window action": {
+    "w": 28,
+    "h": 28,
+    "radius": "50%"
+   },
+   "heading": {
+    "x": 0,
+    "y": 44,
+    "h": 38,
+    "pad": "12px 16px 0px",
+    "font": "20/26 600"
+   },
+   "content": {
+    "x": 0,
+    "right": 0,
+    "pad": "94px 16px 16px"
+   },
+   "card": {
+    "x": 16,
+    "right": 16
+   }
+  }
+ },
+ "1440": {
+  "mesh": {
+   "sidebar": {
+    "x": 0,
+    "y": 0,
+    "w": 264,
+    "h": 900
+   },
+   "wordmark": {
+    "x": 12,
+    "y": 18,
+    "h": 20,
+    "font": "14/20 600"
+   },
+   "sidebar toggle": {
+    "y": 12,
+    "w": 32,
+    "h": 32,
+    "radius": "999px"
+   },
+   "section head": {
+    "x": 12,
+    "right": 12,
+    "h": 28,
+    "pad": "0px 8px",
+    "gap": "8px",
+    "font": "13/20 500"
+   },
+   "section mark": {
+    "x": 20,
+    "w": 16,
+    "h": 16
+   },
+   "section name": {
+    "x": 44
+   },
+   "current head": {
+    "font": "13/20 500"
+   },
+   "row": {
+    "x": 28,
+    "right": 12,
+    "h": 28,
+    "pad": "0px 8px",
+    "gap": "8px",
+    "font": "13/20 450"
+   },
+   "row mark": {
+    "x": 36,
+    "w": 16,
+    "h": 16
+   },
+   "current row": {
+    "radius": "6px",
+    "font": "13/20 450"
+   },
+   "sidebar search": {
+    "bottom": 12,
+    "w": 40,
+    "h": 40
+   },
+   "window": {
+    "y": 0,
+    "bottom": 0
+   },
+   "header": {
+    "x": 0,
+    "y": 0,
+    "right": 0
+   },
+   "title pill": {
+    "x": 16,
+    "y": 12,
+    "h": 32,
+    "radius": "999px",
+    "pad": "0px 10px 0px 8px",
+    "gap": "8px",
+    "font": "13/normal 500"
+   },
+   "title mark": {
+    "x": 25,
+    "w": 16,
+    "h": 16
+   },
+   "window actions": {
+    "y": 12,
+    "h": 32,
+    "radius": "999px"
+   },
+   "window action": {
+    "w": 28,
+    "h": 28,
+    "radius": "50%"
+   },
+   "heading": {
+    "x": 0,
+    "y": 44,
+    "h": 38,
+    "pad": "12px 16px 0px",
+    "font": "20/26 600"
+   },
+   "content": {
+    "x": 0,
+    "y": 0,
+    "right": 0,
+    "bottom": 0,
+    "pad": "94px 16px 16px"
+   },
+   "card": {
+    "x": 16,
+    "right": 16,
+    "radius": "0px"
+   },
+   "list row": {
+    "x": 17,
+    "right": 17,
+    "h": 44,
+    "pad": "0px",
+    "gap": "normal",
+    "font": "13/18.75 500"
+   },
+   "list title": {
+    "x": 53,
+    "font": "13/20 500"
+   }
+  },
+  "themes": {
+   "sidebar": {
+    "x": 0,
+    "y": 0,
+    "w": 264,
+    "h": 900
+   },
+   "wordmark": {
+    "x": 12,
+    "y": 18,
+    "h": 20,
+    "font": "14/20 600"
+   },
+   "sidebar toggle": {
+    "y": 12,
+    "w": 32,
+    "h": 32,
+    "radius": "999px"
+   },
+   "section head": {
+    "x": 12,
+    "right": 12,
+    "h": 28,
+    "pad": "0px 8px",
+    "gap": "8px",
+    "font": "13/20 500"
+   },
+   "section mark": {
+    "x": 20,
+    "w": 16,
+    "h": 16
+   },
+   "section name": {
+    "x": 44
+   },
+   "current head": {
+    "font": "13/20 500"
+   },
+   "row": {
+    "x": 28,
+    "right": 12,
+    "h": 28,
+    "pad": "0px 8px",
+    "gap": "8px",
+    "font": "13/20 450"
+   },
+   "row mark": {
+    "x": 36,
+    "w": 16,
+    "h": 16
+   },
+   "current row": {
+    "radius": "6px",
+    "font": "13/20 450"
+   },
+   "sidebar search": {
+    "bottom": 12,
+    "w": 40,
+    "h": 40
+   },
+   "window": {
+    "y": 0,
+    "bottom": 0
+   },
+   "header": {
+    "x": 0,
+    "y": 0,
+    "right": 0
+   },
+   "title pill": {
+    "x": 16,
+    "y": 12,
+    "h": 32,
+    "radius": "999px",
+    "pad": "0px 10px 0px 8px",
+    "gap": "8px",
+    "font": "13/normal 500"
+   },
+   "title mark": {
+    "x": 25,
+    "w": 16,
+    "h": 16
+   },
+   "window actions": {
+    "y": 12,
+    "h": 32,
+    "radius": "999px"
+   },
+   "window action": {
+    "w": 28,
+    "h": 28,
+    "radius": "50%"
+   },
+   "heading": {
+    "x": 0,
+    "y": 44,
+    "h": 38,
+    "pad": "12px 16px 0px",
+    "font": "20/26 600"
+   },
+   "content": {
+    "x": 0,
+    "right": 0,
+    "pad": "94px 16px 16px"
+   },
+   "card": {
+    "x": 16,
+    "right": 16
+   }
+  }
+ }
+}

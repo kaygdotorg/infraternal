@@ -270,7 +270,11 @@ export function mountShell(options: ShellOptions): Shell {
       if ("section" in place && place.section === id && target) {
         const hash = formatAddress(registry, { section: id, target });
         if (hash && navigationRows.has(hash)) active = hash;
-        else active = [...navigationRows].find(([, row]) => sameTarget(row.target, target))?.[0] ?? active;
+        else {
+          // A list lights the row of the choice that its window beside shows.
+          const chosen = layout.active().columns.flatMap((column) => column.windows).find((item) => registry.get(item.target)?.list === target.kind)?.target ?? target;
+          active = [...navigationRows].find(([, row]) => sameTarget(row.target, chosen))?.[0] ?? active;
+        }
       }
     }
     sidebar.render({ workspaces, sections, active, current, title: current === "workspaces" ? "Workspaces" : sectionLabel(current) });
@@ -492,7 +496,8 @@ export function mountShell(options: ShellOptions): Shell {
     const covering = arrangement.maximised;
     for (const [id, slot] of slots) if (id !== arrangement.focus) slot.frame.present(false, !document.hidden && !narrow.matches && (!covering || covering === id));
     const focused = arrangement.focus ? slots.get(arrangement.focus) : undefined;
-    focused?.frame.present(!document.hidden && !overlayActive, !document.hidden && (!covering || covering === arrangement.focus));
+    // A previewed window is only looked at: the keys stay on the sidebar row.
+    focused?.frame.present(!document.hidden && !overlayActive && !layout.previewing(), !document.hidden && (!covering || covering === arrangement.focus));
     for (const [id, slot] of slots) slot.frame.setMaximised(covering === id);
     area.toggleAttribute("data-covering", Boolean(covering));
     empty.update(windows.length === 0, "workspace" in current);
