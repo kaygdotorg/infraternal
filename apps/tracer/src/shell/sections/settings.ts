@@ -66,7 +66,10 @@ function heading(body: HTMLElement, title: string): void {
 }
 
 /** Stable group links within the live Themes page. */
-const THEME_GROUPS = new Set(["ui-size", "colour", "backgrounds", "windows", "accent", "fonts"]);
+const THEME_GROUPS = new Map([
+  ["ui-size", "UI size"], ["colour", "Colour"], ["backgrounds", "Backgrounds"],
+  ["windows", "Window materials"], ["accent", "Accent colour"], ["fonts", "Fonts"],
+]);
 
 /** Updates the existing frame pill on scroll when a new section passes under the title. */
 function followHeading(context: ViewContext): void {
@@ -316,7 +319,12 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
     const live = available();
     const rows = deps.rows.outline?.entries() ?? [];
     return [
-      ...live.map((spot) => entry(spot.group.title, ICON_OF[spot.comp.icon], targetFor(spot), spot.comp.title)),
+      ...live.flatMap((spot) => {
+        const icon = ICON_OF[spot.comp.icon];
+        const page = entry(spot.group.title, icon, targetFor(spot), spot.comp.title);
+        if (!spot.group.themes) return [page];
+        return [page, ...Array.from(THEME_GROUPS, ([id, label]) => entry(label, icon, targetFor(spot, id), "Appearance"))];
+      }),
       ...rows.flatMap((row) => {
         const [page, group, id] = row.action.slice("canvas:settings:".length).split(".");
         if (!id) return [];

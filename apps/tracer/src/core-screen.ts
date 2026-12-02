@@ -1108,6 +1108,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     renderPalette(paletteInput.value);
   });
   paletteInput.addEventListener("keydown", (event) => {
+    if (event.isComposing) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       const delta = event.key === "ArrowDown" ? 1 : -1;
       if (delta === 1 && indexedMore && !indexPending && selected === indexedRows.length - 1) {
