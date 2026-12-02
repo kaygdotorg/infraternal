@@ -77,6 +77,7 @@ const panelsOf = (group: GroupDef): readonly PanelId[] => group.panel === undefi
 export function renderGroup(
   cx: SettingsPanelContext, pane: HTMLElement, windowId: string, { comp, group }: Spot,
   visible: () => boolean, renderThemes?: (pane: HTMLElement) => () => void,
+  onNavigation?: (listener: () => void) => () => void,
 ): () => void {
   const disposers: Array<() => void> = [];
   const mine = new Map<string, SettingRow>();
@@ -155,14 +156,22 @@ export function renderGroup(
     let gone = false, stop: (() => void) | undefined;
     if (renderThemes) stop = renderThemes(pane);
     else {
-      // Canvas can restore Settings offscreen. Wait for the window to enter the active view before loading its editor.
-      const shown = new IntersectionObserver(([entry]) => {
-        if (gone || !entry?.isIntersecting || !visible()) return;
+      let loading = false;
+      let inView = false;
+      /** Both entering Settings and crossing the viewport can make the restored card visible. */
+      const show = (): void => {
+        if (gone || loading || !inView || !visible()) return;
+        loading = true;
         shown.disconnect();
         void onDemand(() => import("../themes/editor.on-demand")).then((mod) => { if (!gone) stop = mod.renderThemeEditor(pane); });
+      };
+      const shown = new IntersectionObserver(([entry]) => {
+        inView = entry?.isIntersecting === true;
+        show();
       });
-      shown.observe(pane);
+      shown.observe(pane.closest(".ui-window") ?? pane);
       disposers.push(() => shown.disconnect());
+      if (onNavigation) disposers.push(onNavigation(show));
     }
     disposers.push(() => { gone = true; stop?.(); });
   }

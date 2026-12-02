@@ -75,7 +75,9 @@ export function createRowsSource(options: RowsOptions): RowsSource {
       if (spot.group.people) return options.people?.(section, pane, cx);
       let gone = false, stop: (() => void) | undefined;
       void onDemand(() => import("./body.on-demand")).then((mod) => {
-        if (!gone) stop = mod.renderGroup(cx, pane, `s-${section}`, spot, () => cx.state.currentView === "settings");
+        if (!gone) stop = mod.renderGroup(
+          cx, pane, `s-${section}`, spot, () => cx.state.currentView === "settings", undefined, cx.nav.onLockChange,
+        );
       });
       return () => { gone = true; stop?.(); };
     },

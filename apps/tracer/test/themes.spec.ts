@@ -44,7 +44,7 @@ test.describe("the Themes window", () => {
     const cards = page.locator(`${WINDOW} .ui-theme`);
     await expect(cards).toHaveCount(3);
     expect(await cards.locator(".ui-theme-name").allTextContents()).toEqual(["Solid", "Tinted", "Frosted"]);
-    expect(await cards.locator(".ui-theme-meta").allTextContents()).toEqual(["100% tint · 0% blur", "75% tint · 25% blur", "50% tint · 50% blur"]);
+    expect(await cards.locator(".ui-theme-meta").allTextContents()).toEqual(["100% tint, 0% blur", "75% tint, 25% blur", "50% tint, 50% blur"]);
     await expect(page.locator(`${WINDOW} .ui-theme-add`)).toBeVisible();
     await expect(page.locator(`${WINDOW} .ui-theme[data-id="tinted"] .ui-theme-pick`)).toHaveAttribute("aria-checked", "true");
     expect(await look(page)).toMatchObject({ id: "tinted", tint: "0.75", blur: "6px", scheme: "dark", theme: "mocha", grain: false });
@@ -66,7 +66,7 @@ test.describe("the Themes window", () => {
     await page.locator(`${WINDOW} .ui-theme-add`).click();
     const made = page.locator(`${WINDOW} .ui-theme[data-selected]`);
     await expect(made.locator(".ui-theme-name")).toHaveText("Theme 4");
-    await expect(made.locator(".ui-theme-meta")).toHaveText("50% tint · 50% blur");
+    await expect(made.locator(".ui-theme-meta")).toHaveText("50% tint, 50% blur");
     expect(await page.locator(`${WINDOW} .ui-theme`).count()).toBe(4);
     const name = page.locator(`${WINDOW} .cl-theme-name-input`);
     await name.fill("Night");
