@@ -13,6 +13,9 @@ pub mod retention;
 pub mod service;
 #[cfg(feature = "server")]
 mod socket;
+/// A caller the check always admits, for this crate's own tests.
+#[cfg(all(test, feature = "server"))]
+mod test_caller;
 /// The server's own update check, download and staging (#211 S3).
 #[cfg(feature = "server")]
 pub mod update;

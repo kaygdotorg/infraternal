@@ -441,7 +441,77 @@ pub const ACTIONS: &[ActionDef] = &[
         permission: One("mesh.manage_roles"),
         effect: Effect::Destructive,
     },
+    PUBLISH_LIST,
+    PUBLISH_MARK,
+    PUBLISH_UNMARK,
 ];
+
+/// Who may use the publish node actions, said the same way on every surface.
+const PUBLISH_WHO: &str = "You need to be the owner or an administrator, or hold a Mesh role with mesh.manage_nodes that covers every tag of the node; an untagged node needs a role that is not scoped to a tag. In the web app this needs a passkey tap in the last 15 minutes; an approved key with mesh:write needs no further tap; on the server machine, root or the server's account runs it directly.";
+/// The input that names one node for a publish assignment.
+const PUBLISH_NODE_INPUT: infraternal_plugin_api::SchemaRef = infraternal_plugin_api::SchemaRef(
+    r#"{"type":"object","properties":{"node":{"type":"string","minLength":1,"maxLength":253,"description":"Mesh name or node number."}},"required":["node"],"additionalProperties":false}"#,
+);
+
+/// List the mesh nodes that hold the Publish role (#640, D410).
+pub const PUBLISH_LIST: ActionDef = ActionDef {
+    id: "mesh.publish.assignment.list",
+    summary: "List the publish nodes.",
+    instructions: &[
+        "Read the mesh nodes that hold the Publish role; the list shows role assignments, not each node's local state.",
+        "A Mesh role scoped to tags lists only the nodes it covers.",
+        "A long list comes in pages: pass next_after as after to read the rest.",
+    ],
+    input: infraternal_plugin_api::SchemaRef(
+        r#"{"type":"object","properties":{"after":{"type":"integer","minimum":0,"description":"Continue after this node number."}},"additionalProperties":false}"#,
+    ),
+    output: infraternal_plugin_api::SchemaRef("PublishNodes"),
+    permission: One("mesh.manage_nodes"),
+    effect: Effect::Read,
+    target: infraternal_plugin_api::Target::Global,
+    dry_run: infraternal_plugin_api::DryRun::Unsupported,
+    opens: None,
+    api_scope: Some("mesh:read"),
+    fresh_passkey: false,
+};
+/// Give one eligible mesh node the Publish role (#640, D410).
+pub const PUBLISH_MARK: ActionDef = ActionDef {
+    id: "mesh.publish.assignment.mark",
+    summary: "Make a mesh node a publish node.",
+    instructions: &[
+        "Give the mesh name or node number.",
+        "Only a Linux node installed as root can be a publish node.",
+        PUBLISH_WHO,
+    ],
+    input: PUBLISH_NODE_INPUT,
+    output: infraternal_plugin_api::SchemaRef("PublishAssignment"),
+    permission: One("mesh.manage_nodes"),
+    effect: Effect::Write,
+    target: infraternal_plugin_api::Target::Node,
+    dry_run: infraternal_plugin_api::DryRun::Unsupported,
+    opens: None,
+    api_scope: Some("mesh:write"),
+    fresh_passkey: false,
+};
+/// Take the Publish role away from one mesh node (#640, D410).
+pub const PUBLISH_UNMARK: ActionDef = ActionDef {
+    id: "mesh.publish.assignment.unmark",
+    summary: "Remove the Publish role from a mesh node.",
+    instructions: &["Give the mesh name or node number.", PUBLISH_WHO],
+    input: PUBLISH_NODE_INPUT,
+    output: infraternal_plugin_api::SchemaRef("PublishAssignment"),
+    permission: One("mesh.manage_nodes"),
+    effect: Effect::Write,
+    target: infraternal_plugin_api::Target::Node,
+    dry_run: infraternal_plugin_api::DryRun::Unsupported,
+    opens: None,
+    api_scope: Some("mesh:write"),
+    fresh_passkey: false,
+};
+/// The publish node actions every surface runs through the one authority check (D318, D410,
+/// #686). The admitted node's own `mesh.publish.assignment` control message is separate: it
+/// carries the coordinator's decision to the node.
+pub const PUBLISH_ACTIONS: [ActionDef; 3] = [PUBLISH_LIST, PUBLISH_MARK, PUBLISH_UNMARK];
 /// The server part requires an existing server; a future node part joins this same plugin [201].
 pub const DESCRIPTOR: PluginDescriptor = PluginDescriptor {
     defaults: &[infraternal_plugin_api::SettingDefault {

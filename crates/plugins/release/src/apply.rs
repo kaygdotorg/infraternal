@@ -680,6 +680,8 @@ pub struct RollbackPlan {
     pub to_version: String,
     /// When the D295 database copy was taken (Unix seconds). Everything written after it is lost.
     pub copy_taken_at: i64,
+    /// Opaque identity of the database snapshot this plan would restore.
+    pub copy_id: String,
 }
 
 /// What a manual roll back of the committed update would do now, or `None` when there is nothing to go
@@ -707,7 +709,22 @@ pub fn rollback_plan(data: &Path, current: &str, artifact: &str) -> Option<Rollb
     Some(RollbackPlan {
         to_version: previous.version,
         copy_taken_at: i64::try_from(taken.as_secs()).ok()?,
+        copy_id: copy_identity(&copy),
     })
+}
+
+/// Identify a snapshot without reading its database pages into a status request.
+fn copy_identity(metadata: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt as _;
+    let identity = format!(
+        "{}:{}:{}:{}:{}",
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+    );
+    hex(&Sha256::digest(identity.as_bytes()))
 }
 
 /// Begin the owner's roll back of the committed update: mark phase [`Phase::Rollback`] (reason [`MANUAL`]) and
@@ -718,7 +735,9 @@ pub fn rollback_plan(data: &Path, current: &str, artifact: &str) -> Option<Rollb
 /// The boot pointer moves to the previous release first (a hard link of its image under `releases/`, so a
 /// later update replacing `previous/` cannot leave `current` dangling): a cold start after the undo must run
 /// the version the owner chose. `own_sha256` is the SHA-256 of the running image. A refused exec is undone
-/// with [`cancel_manual_rollback`].
+/// with [`cancel_manual_rollback`]. `authorize` checks the actual target and current caller
+/// with the update lock held after hashing and again before moving the boot pointer,
+/// so authority lost while copying the previous web build stops the rollback.
 /// # Errors
 /// Nothing to go back to, a switch in flight, or the marker or pointer could not be saved.
 pub fn begin_manual_rollback(
@@ -726,6 +745,7 @@ pub fn begin_manual_rollback(
     artifact: &str,
     current: &str,
     own_sha256: &str,
+    mut authorize: impl FnMut(&str, &str) -> Result<(), &'static str>,
 ) -> Result<Undo, &'static str> {
     let updates = data.join("updates");
     let lock = Locked::open(&updates)?;
@@ -737,6 +757,10 @@ pub fn begin_manual_rollback(
         .ok_or("there is no earlier version to go back to")?;
     let image = updates.join("previous").join(artifact);
     let sha256 = digest(&open_private(&image)?)?;
+    let copy = std::fs::metadata(updates.join("previous").join(DATABASE))
+        .map_err(|_| "the earlier database copy could not be read")?;
+    let copy_id = copy_identity(&copy);
+    authorize(&previous.version, &copy_id)?;
     let saved = "the earlier version could not be prepared";
     // The pointer: releases/<previous>/<image> is a hard link of the kept image.
     let releases = updates.join("releases");
@@ -751,6 +775,7 @@ pub fn begin_manual_rollback(
         crate::web::mirror(&kept_web, &folder.join(crate::web::FOLDER))?;
     }
     sync(&folder).map_err(|()| saved)?;
+    authorize(&previous.version, &copy_id)?;
     point_current(&lock, &previous.version)?;
     let pending = Pending {
         phase: Phase::Rollback,

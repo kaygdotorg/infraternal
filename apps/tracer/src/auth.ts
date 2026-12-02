@@ -1,6 +1,6 @@
 /** Implements the same-origin passkey ceremonies and browser-only key wrapping contract. */
 import { onDemand } from "./on-demand";
-import { announceSignedInAgain } from "./session-lifetime";
+import { announceSignedInAgain, retractSignedInAgain, type SignedInAgain } from "./session-lifetime";
 
 const KEY_CONTEXT = "infraternal/keywrap/v1";
 const encoder = new TextEncoder();
@@ -130,13 +130,24 @@ export function keyLifetimeLabel(seconds: number): string {
   return `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`;
 }
 
-const DEVICE_APPROVAL_SCOPES = new Set([
+/**
+ * The key scopes an approval page may show; a request naming any other is refused. The one list is
+ * `SCOPES` and `ADDITIONAL_SCOPES` of the sign-in crate, which the server and the command also use; `approval-scopes.test.ts`
+ * fails when this copy and that list differ in either direction.
+ */
+export const DEVICE_APPROVAL_SCOPES = new Set([
   "hosts:read",
   "hosts:write",
   "sessions:read",
   "status:read",
   "terminal:connect",
   "actions:dry-run",
+  "people:read",
+  "people:write",
+  "settings:read",
+  "settings:write",
+  "mesh:read",
+  "mesh:write",
 ]);
 
 /**
@@ -593,12 +604,13 @@ async function unlockWithPasskey(
 
     // Keep completion in this page call; shared cookies cannot identify which tab unwrapped.
     const transaction = requiredString(pending?.pending_transaction, "pending login transaction");
+    let announced: SignedInAgain | undefined;
     try {
-      const session = await post<AuthSession>("unlock-session", {});
+      const session = await post<AuthSession>("unlock-session", { pending_transaction: transaction });
       userId = canonicalUuid(session?.user_id, "session user id");
       if (expectedUser && userId !== expectedUser) throw new AuthError("Choose a passkey for the account you are adding to.");
       // Told before the new session is switched on, so a reconnect that lands in between already belongs to it (#706).
-      if (session.session_incarnation) announceSignedInAgain({ userId, incarnation: session.session_incarnation });
+      if (session.session_incarnation) announceSignedInAgain(announced = { userId, incarnation: session.session_incarnation });
       const stored = await post<StoredWrap[]>("wraps", {});
       const keyId = base64url(copyBytes(assertion.rawId, "rawId"));
       const entry = stored.find((entry) => entry.kind === "passkey" && entry.key_id === keyId);
@@ -617,10 +629,22 @@ async function unlockWithPasskey(
       unlockedKey = await unwrapDek(prf, envelope, userId, "passkey");
       if (unlockedKey.byteLength !== 32) throw new AuthError("Couldn't unlock your account key. Try your passkey again.");
       if (!useKey) { unlockedKey.fill(0); unlockedKey = undefined; }
-      await post("unlock-finish", { pending_transaction: transaction });
     } catch (error: unknown) {
+      // Local unwrap failed before activation, so this page can retract immediately.
+      if (announced) retractSignedInAgain(announced);
       try { await post("logout", { pending_transaction: transaction }); }
       catch { throw new AuthError("Your account key was not unlocked. Sign in again; this incomplete session cannot access the terminal."); }
+      throw error;
+    }
+    try {
+      await finishUnlock(transaction);
+    } catch (error) {
+      // An unresolved reply can still be followed by a Welcome for this exact
+      // incarnation. Keep the label until the connection sees the actual session.
+      if (definiteUnlockRefusal(error)) {
+        if (announced) retractSignedInAgain(announced);
+        await post("logout", { pending_transaction: transaction }).catch(() => undefined);
+      }
       throw error;
     }
     if (useKey && unlockedKey) await useKey(unlockedKey);
@@ -629,6 +653,22 @@ async function unlockWithPasskey(
     prf?.fill(0);
     unlockedKey?.fill(0);
   }
+}
+
+/** Resolve a lost reply by completing the same cookie-bound transaction once more. */
+async function finishUnlock(transaction: string): Promise<void> {
+  const payload = { pending_transaction: transaction };
+  try {
+    await post("unlock-finish", payload);
+  } catch (error) {
+    if (definiteUnlockRefusal(error)) throw error;
+    await post("unlock-finish", payload);
+  }
+}
+
+/** A rejected request had an HTTP reply that rules out activation by that request. */
+function definiteUnlockRefusal(error: unknown): boolean {
+  return error instanceof AuthError && error.status !== undefined && error.status < 500 && error.status !== 429;
 }
 
 declare global {
