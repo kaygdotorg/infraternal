@@ -5903,3 +5903,172 @@ access (#341 B19).
      - **sqlx goes, and the D379 check may use production's data:** "get rid
        of the sqlx? it's just my own data so production wuld really be a
        hosted cloud. you're free to copy it to test."
+
+422. **Browser tab as a mesh peer, small answers (owner, 2026-12-02, #580;
+     follows D163):**
+     - **Fallback.** When the mesh path fails while the person types, the tab
+       returns to the server path silently. The connection details show which
+       path is used ("agreed").
+     - **Hidden tab.** A hidden tab sleeps and reconnects when the person
+       returns ("agreed, please extensively measure battery. our resource
+       footprint should be as minimal as possible").
+
+423. **App shell headers and answers, admin window, browser peer (owner,
+     2026-12-02, #691, #686, #580):** the owner agreed to the recommended
+     option unless a quote says otherwise.
+     - **The title pill shows the current heading (amends the blur part of
+       D418).** "We should replace the title pill with the current heading so
+       we take up less vertical space and tapping the heading should just
+       behave like the machine pill does with the overflow menu and its
+       actions." While the content scrolls, the pill shows the current heading
+       and changes with the torph animation. Progressive blur starts at the
+       lower end of the header, never as a band, and nothing behind it takes a
+       pointer. *Corrected by D424:* this entry first said that no window has
+       a separate heading; the owner did not mean that.
+     - **Title pills have one format** (`web-api → Logs`). No middle dots in
+       text.
+     - **Drag.** While a window is dragged, no other element reacts (hover,
+       click, cursor).
+     - **Guided flows** open as a window that becomes the result.
+     - **Lists.** Up and Down select, Right goes to the details, Left goes
+       back, Return runs the main action. Typing filters, with "the same
+       engine as our search engine which should be extremely performant at an
+       incredible amount of items".
+     - **Palette.** Return jumps, ⌘Return opens a new window beside it,
+       ⌥Return opens a separate app or browser window.
+     - **Option-click (Alt-click) on a row** opens a new window on the web.
+       ⌘-click keeps the browser's meaning. The menu entry stays.
+     - **Mac app.** System structure with our look; first a working app.
+     - **One workspace is shown in one app window;** opening it again brings
+       that window forward. What a separate window opens is still open.
+     - **iPhone.** A two-finger sideways swipe in a terminal steps between
+       windows. The edge and middle swipes are still open.
+     - **Before the canvas goes:** Console, Mesh, Settings, Add hosts, Docs and
+       app windows work on desktop and phone and meet the speed targets.
+     - **Access rules are one list** with a filter (changes the headings of
+       D252): "we need to carefully design this ux to hand-hold the user when
+       adding/removing a new rule". The word for a rule is still open.
+     - **Admin window (amends the 15 minutes of D333 and the decisions that
+       repeat it):** 60 minutes after the last passkey by default,
+       configurable ("agreed but configurable"). Ordinary use never extends
+       it. Actions that ask each time do not change.
+     - **Browser tab as a mesh peer:** automatic once it measures faster and
+       battery stays low; until then behind a Developer switch. "We need to
+       discuss the ux of when and how it happens."
+
+424. **Headings, rule explanations, the joined tab, saved views, the server's
+     trust (owner, 2026-12-02, #691, #686, #580):** the owner agreed unless a
+     quote says otherwise.
+     - **Headings (corrects D423).** "I am not saying we shouldn't display
+       headings alongwith the pill. we should, in most cases, but in
+       consoles/terminal style things it doesn't make sense. it does make
+       sense when it's information, not when it's interactive things like
+       consoles (app-windows, containers, terminals, etc)."
+     - **A rule explains itself.** "Hovering over the access rule or maybe
+       expanding it (etiher a preview or a expansion) should explain point-wise
+       what it means in broader detail but still keep the wording very very
+       human readable and concise", and "we defniteiely also need to have a
+       markdown notes section".
+     - **Adding a rule** is step by step: "agreed but we need to carefully
+       design the UI around this too!" **Removing a rule** first shows who
+       loses access.
+     - **Browser tab on the mesh.** It joins when the first terminal opens. It
+       is shown under the account ("identity is the account!"). The path is
+       shown "just int the connections tab".
+     - **No handoff feature.** "Workspaces are exactly this and it doesn't make
+       sense to have both. besides everything should be automatically saved
+       (the view basically) so opening from another device should really just
+       get me back to where i was autoamtaically."
+     - **The server (direction; D8 holds for now).** "We are decoupling much of
+       the functionality from the server such taht the server won't see any
+       traffic. not that we consider server as compromised. it's more about
+       never caring if the server is compromised or not! it's trusted for now
+       and we are slowly moving to an untrusted design."
+
+425. **Approval links on every surface, additive rules, one search core, the
+     test server (owner, 2026-12-02, #686, #580, #691):**
+     - **No surface skips a passkey check (extends D371, D333).** "every action
+       on every surface for MCP, API, CLI, and apps, all of them should have a
+       proper verified way to pass on authorization links for highly destructive
+       actions. So, for the things that we ask for a passkey to tap on the web
+       UI, those will be converted to a QR code sign-in link that requires a
+       passkey to go." "through MCP CLI API or the apps, it doesn't mean that
+       they get to bypass that check."
+     - **Rules only add (changes D216).** "rules should be additive in nature
+       only yes". Adding a rule never takes access away. The options text the
+       owner answered: a visible starter rule holds the open Community default,
+       and narrowing replaces that rule in a separate, reviewed step.
+     - **Search.** "a 100 times yes!" to our own Rust search core for lists and
+       the palette on web, Mac and iPhone; in a browser it runs as WebAssembly
+       in a worker.
+     - **The test server** takes builds without asking the owner: "who cares
+       about the test server and why are you even asking? just do it".
+     - **The shell mockup** may be ported now, in parallel: "it is mostly really
+       good btw so you can already start parallely porting it".
+
+426. **Direct terminals, the extension, backgrounds, phone removal (owner,
+     2026-12-02, #580, #691):**
+     - **Sign-out** closes direct terminals at once: "agreed, ofc the program
+       keeps running, everything runs in our multiplexer remember?"
+     - **Permit length.** "if the server is out the last rules should still
+       apply so 15 mins is fine". How a machine applies its last rules to new
+       terminals in an outage is still open.
+     - **Reconnect** to your own terminal without a fresh permit: "agreed".
+     - **Browser client.** A public domain and your own node serve the same
+       signed files ("agreed"). Mesh names in ordinary tabs use published HTTPS
+       links or the native app ("agreed").
+     - **Extension.** It connects when needed and sleeps after: "yes, very
+       resource efficient". Pause stops it, sign-out revokes it ("agreed").
+       Installing: "relaeses on our website now with reliable auto-update and
+       public store listings once stable".
+     - **Background movement:** "slow movement while on charge, still while on
+       battery".
+     - **Removing a phone from the mesh:** "I should be able to remove it from
+       any device where i am admin and is a "ui" node".
+     - **iPhone left edge** stays iOS Back until the owner has tried it
+       ("sure").
+
+427. **Grill answers: server browser, extension, rules, keys, untrusted server,
+     the shell (owner, 2026-12-02, #580, #686, #691):** the owner agreed to the
+     recommended option unless a quote says otherwise.
+     - **One event route, several adapters.** "remember one event route,
+       multiple adapters." A passkey tap or an OIDC sign-in is one typed
+       challenge, and each adapter (web, CLI, API, MCP, apps) knows how to pass
+       it on: "this is why we need ways to relay what a passkey tap or an oidc
+       login means for every adapter through our event routes". Deleting a
+       host, removing a person and wiping data need a tap each time.
+     - **Server out.** Machines apply their last rules to new terminals for at
+       most 7 days (the grant key). The listener is on, on the mesh address
+       only.
+     - **Removing a device:** "i think it should be one button for any
+       device!" It ends mesh access and the Console sign-in.
+     - **Skills** must work for small models: "you should try with the latest
+       haiku, luna and older gemini models with reasoning turned off."
+     - **Server-side browser.** First use: a NAS page on one Linux host.
+       Reach: "it may reach anything, its just a browser that the user
+       controls! and later we can audit/log". Its own UI (tabs, address) syncs
+       state; only web pages are streamed: "we should sync state rather than
+       stream picture - of course webpages have to be streamed". Viewing and
+       driving come under "one umbrella" with app windows. AI agents: "it can
+       definitely act as me or use its own browser". Closing the window stops
+       the video and suspends the browser after 10 minutes. Text clipboard and
+       files first.
+     - **Extension.** Firefox from our site; Chrome through a private store
+       listing now. Clipboard: "should be automatically on".
+     - **Rules.** The word is "rule". An action is picked first. No duplicates:
+       "we must not allow adding dupes". Whoever may edit a rule edits its note.
+       End dates are Community; requests are Enterprise.
+     - **Keys and Owner.** CLI, API and MCP first. Revoking your own key needs
+       one confirmation. Manual mesh enrol goes. Only the Owner seat moves in a
+       transfer.
+     - **Untrusted server.** In an outage open shells continue and new root,
+       Secrets and Publish use expires. "why through the server? the server
+       should see nothing": no path may show the server any traffic. Recordings:
+       "only the people admins choose". The owner approves stable releases.
+     - **The shell.** "we shouldn't have a two row top band ever!": the pill
+       becomes the heading, the heading changes with the section scrolled to,
+       and the machine pill returns only at the very top. Progressive blur stays.
+       Section headings start at the card's edge and are larger than row text.
+       "please make sure every animation is 120 fps (8.3 ms)". The port to the
+       product is checked detail by detail by a Claude job with a UI audit at
+       several widths.
