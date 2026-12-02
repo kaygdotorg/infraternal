@@ -257,6 +257,7 @@ export class AppBinding implements SessionBinding {
 
   // ---- state ----------------------------------------------------------------------------------------------------
 
+  /** Updates the picture, window status, and input ownership when the stream changes state. */
   private paintState(state: StreamState): void {
     if (this.disposed) return;
     this.lastState = state;
@@ -268,6 +269,7 @@ export class AppBinding implements SessionBinding {
     if (state.kind !== "live") this.stopInput();
   }
 
+  /** Updates the state card while keeping its button and focus when the message is unchanged. */
   private paintCard(view: StateView, state: StreamState): void {
     const card = this.card;
     const spec = view.card;
