@@ -4,11 +4,12 @@ set -euo pipefail
 
 # Ghostty VT and vendored C share the one checksum-pinned Zig [94][213].
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
-target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
+target_dir="${CARGO_TARGET_DIR:-${VERIFY_TARGET_DIR:-$repo_root/target}}"
 [[ "$target_dir" = /* ]] || target_dir="$repo_root/$target_dir"
-# Exported so unit tests that place private fixtures under the target folder
-# (release staging tests) find it whether or not the caller set it.
-export CARGO_TARGET_DIR="$target_dir"
+# Scoped calls below still supply the artifact path to scripts that read it.
+# The Cargo entry point removes the variable before invoking the compiler.
+unset CARGO_TARGET_DIR
+export VERIFY_TARGET_DIR="$target_dir"
 # A gate builds each crate once, so incremental caches never get reused but cost about a fifth of
 # the target (12 of 56 GB, #574). Callers that iterate on one checkout may still set it to 1.
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
@@ -45,7 +46,7 @@ if [[ "${1:-}" == latency && -n "${INFRATERNAL_LATENCY_BINARY:-}" ]]; then
 fi
 
 if [[ "$prebuilt_latency" == 0 ]]; then
-    "$repo_root/scripts/auth-toolchain"
+    CARGO_TARGET_DIR="$target_dir" "$repo_root/scripts/auth-toolchain"
     export PATH="$target_dir/auth-tools/zig:$PATH"
 
     # Nix hosts may expose Rust but omit OpenSSL's native build drivers. CI installs
@@ -63,6 +64,24 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "${script_dir}/verify.d/rust.sh"
 source "${script_dir}/verify.d/ts.sh"
 source "${script_dir}/verify.d/quick.sh"
+
+# Route nested Cargo calls too, including static-cargo and the Python fixture
+# builders. Resolve the toolchain again at each gate entry, even for nested gates.
+if [[ "$prebuilt_latency" == 0 ]]; then
+    cargo_adapter="$script_dir/verify.d/bin"
+    cargo_bin=""
+    while IFS= read -r candidate; do
+        [[ "$candidate" -ef "$cargo_adapter/cargo" || "$candidate" == */scripts/verify.d/bin/cargo ]] && continue
+        cargo_bin="$(cd -- "$(dirname -- "$candidate")" && pwd -P)/cargo"
+        break
+    done < <(type -aP cargo)
+    if [[ -z "$cargo_bin" ]]; then
+        printf 'verify requires Cargo on PATH\n' >&2
+        exit 1
+    fi
+    export VERIFY_CARGO_BIN="$cargo_bin"
+    export PATH="$cargo_adapter:$PATH"
+fi
 
 # The latency profile (D375): runs every producer of a D375 row, keeps the whole
 # output as evidence outside the checkout, and ends with the ten-row table. The
@@ -87,9 +106,9 @@ verify_latency() {
 # The measuring steps of the latency profile; verify_latency records and reports them.
 verify_latency_steps() {
     local repo_dir="$(cd -- "${script_dir}/.." && pwd)"
-    local target_dir="${CARGO_TARGET_DIR:-$repo_dir/target}"
+    local target_dir="$VERIFY_TARGET_DIR"
     local failed=0
-    export CARGO_TARGET_DIR="$target_dir"
+    local -x CARGO_TARGET_DIR="$target_dir"
     export TRACER_TEST_PORT="${TRACER_TEST_PORT:-4621}"
     # Production (ssh.kayg.org) serves HTTP/2; default first-paint-network.spec.ts to http2
     # while keeping FIRST_PAINT_PROTOCOL=http1 (or both) selectable (#573).
@@ -190,8 +209,8 @@ verify_latency_steps() {
 # on real sessions (apps/tracer/real). INFRATERNAL_BIN overrides the binary that is built here.
 verify_integration() {
     local repo_dir="$(cd -- "${script_dir}/.." && pwd)"
-    local target_dir="${CARGO_TARGET_DIR:-$repo_dir/target}"
-    export CARGO_TARGET_DIR="$target_dir"
+    local target_dir="$VERIFY_TARGET_DIR"
+    local -x CARGO_TARGET_DIR="$target_dir"
     if [[ -z "${INFRATERNAL_BIN:-}" ]]; then
         scripts/static-cargo build --locked --release --package infraternal --target x86_64-unknown-linux-musl || return 1
         export INFRATERNAL_BIN="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/infraternal"
@@ -215,7 +234,7 @@ fi
 case "$1" in
     quick)
         # Pre-check before the gate (#329): never a substitute for "fast".
-        verify_quick
+        CARGO_TARGET_DIR="$target_dir" verify_quick
         ;;
     fast|iterate)
         # "fast" is the full final gate. "iterate" is the cheaper loop for use
@@ -232,8 +251,8 @@ case "$1" in
         python3 "${script_dir}/release/staging_artifacts_test.py"
         bun test "${script_dir}/release/deploy-review.test.ts"
         python3 "${script_dir}/latency_proxy.py" self-test --samples 3 --forwarding-only
-        rust_verify_fast "$mode"
-        ts_verify_fast
+        CARGO_TARGET_DIR="$target_dir" rust_verify_fast "$mode"
+        CARGO_TARGET_DIR="$target_dir" ts_verify_fast
         if [[ "$mode" == iterate ]]; then
             printf '\nITERATE gate passed. This is not the final gate: run scripts/verify fast before reporting done.\n'
         fi
@@ -252,12 +271,12 @@ case "$1" in
             VT_SNAPSHOT_INITIAL=RIS cargo test --release --locked -p infraternal-shim --lib fidelity_extended_nightly \
                 -- --ignored --nocapture --test-threads=1 2>&1 | tr -c '[:print:]\n' '.'
         }
-        rust_run_gate "VT nightly corpus" vt_nightly_corpus
+        CARGO_TARGET_DIR="$target_dir" rust_run_gate "VT nightly corpus" vt_nightly_corpus
         rust_print_summary
         exit "$RUST_GATE_FAILED"
         ;;
     browser)
-        "${script_dir}/verify-auth-browser"
+        CARGO_TARGET_DIR="$target_dir" "${script_dir}/verify-auth-browser"
         ;;
     latency)
         verify_latency
