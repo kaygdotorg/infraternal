@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/** Live Mesh inventory and the Access and People entry points in the signed-in shell. */
+import { createGroupedList, type ListItem } from "../../../../../packages/ui/src/grouped-list";
+import { ensureHostMarks, hostIconMarkup, hostPlatformName } from "../../../../../packages/ui/src/host-icons";
+import { ICONS } from "../../../../../packages/ui/src/icons";
+import { createKeyValueList, type KeyValueRow } from "../../../../../packages/ui/src/kv-list";
+import { el } from "../../canvas/dom";
+import type { MeshSource } from "../../canvas/mesh/source";
+import { ICON } from "../../canvas/views/icons";
+import type { CoreScreen } from "../../core-screen";
+import type { MountedView, ViewContext, WindowRegistry, WindowTarget } from "../registry";
+import { registerAccess } from "./access";
+import type { AccessActions } from "./access-api";
+import { suffixRoute } from "../route";
+import { mountShellPeople } from "./shell-people";
+
+/** The signed-in services shared with the existing Mesh and People surfaces. */
+export interface MeshSectionServices {
+  readonly mesh: MeshSource;
+  readonly actions: AccessActions;
+  readonly core: CoreScreen;
+  /** Administrator permission from the session identity. */
+  readonly peopleAdmin: boolean;
+}
+
+/** Registers the live section and its exact deep-link patterns. */
+export function registerMesh(registry: WindowRegistry, services: MeshSectionServices): void {
+  const { mesh, actions, core, peopleAdmin } = services;
+  registry.register({
+    section: "mesh", kind: "nodes", title: "Mesh", icon: ICON.node, route: suffixRoute([]),
+    navigation: () => mesh.canView() ? "" : undefined,
+    mount: (context) => mountNodes(context, mesh),
+  });
+  registry.register({
+    section: "mesh", kind: "node", title: "Mesh node", icon: ICON.node, route: suffixRoute(["nodes"], "required"),
+    mount: (context) => mountNode(context, mesh),
+  });
+  registry.register({
+    section: "settings", kind: "people", title: "People", icon: ICONS.gear, route: suffixRoute(["people"]),
+    navigation: () => peopleAdmin ? "" : undefined,
+    mount: (context) => mountShellPeople(context, core),
+  });
+  registry.register({
+    section: "settings", kind: "people-invite", title: "Invite someone", icon: ICONS.plus,
+    route: suffixRoute(["people", "invite"]), persist: false,
+    mount: (context) => mountShellPeople(context, core, true),
+  });
+  registerAccess(registry, mesh, actions, peopleAdmin);
+}
+
+/** Render one live node list. Pushes update it and the list keeps its own selection and focus. */
+function mountNodes(context: ViewContext, mesh: MeshSource): MountedView {
+  const { body, signal } = context;
+  context.setHeading("Mesh");
+  const status = el("p");
+  status.setAttribute("role", "status");
+  const retry = el("button", "ui-btn ui-btn-quiet", "Try again");
+  retry.type = "button";
+  retry.addEventListener("click", () => { status.textContent = "Loading the mesh…"; retry.hidden = true; mesh.retry(); }, { signal });
+  const access = el("a", "ui-btn ui-btn-quiet", "Access rules");
+  const rules: WindowTarget = { section: "mesh", kind: "rules", ref: "" };
+  access.href = context.link(rules) ?? "";
+  const open = (ref: string): void => context.open({ section: "mesh", kind: "node", ref });
+  const list = createGroupedList({
+    label: "Mesh nodes", stage: context.stage, onSelect: (id, source) => { if (source === "pointer" && matchMedia("(pointer: coarse)").matches) open(id); },
+    onOpen: open, onExit: (direction) => { if (direction === "right" && list.selected) open(list.selected); },
+    actions: (id) => [{ id: "details", label: "Show details", icon: ICONS.next, run: () => open(id) }],
+  });
+  body.append(access, status, retry, list.root);
+  /** Read only the permission-filtered source. When access is withdrawn, clear cached rows at once. */
+  const update = (): void => {
+    const state = mesh.status();
+    retry.hidden = state !== "error";
+    access.hidden = state !== "ready" || !mesh.canView();
+    const nodes = access.hidden ? [] : [...mesh.data().nodes.values()];
+    void ensureHostMarks(nodes.map((node) => node.os));
+    const items: ListItem[] = nodes.map((node) => ({
+      id: String(node.id), title: node.name,
+      ...(node.address ? { detail: node.address } : {}),
+      trailing: node.state === "offline" ? "Offline" : "Online",
+      mark: hostIconMarkup(node.os ?? "unknown", "ui-host-mark"),
+      tone: node.state === "offline" ? "off" : "ok",
+    }));
+    status.textContent = state === "loading" ? "Loading the mesh…"
+      : state === "unavailable" ? "Mesh is unavailable for this account."
+        : state === "error" ? "Couldn’t load the mesh. Try again."
+          : !items.length ? "No nodes on this mesh yet." : "";
+    status.hidden = status.textContent === "";
+    list.set(items.length ? [{ id: "nodes", items }] : [], list.selected || items[0]?.id || "");
+  };
+  const off = mesh.onChange(update);
+  update();
+  return { focus: list.focus, dispose: () => { off(); list.dispose(); } };
+}
+
+/** Keep a node link stable across renames and omit fields the server did not report. */
+function mountNode(context: ViewContext, mesh: MeshSource): MountedView {
+  const { body, target } = context;
+  const status = el("p");
+  status.setAttribute("role", "status");
+  const facts = createKeyValueList("Node details");
+  body.append(status, facts.root);
+  /** Clear details immediately if the node leaves the visible inventory. */
+  const update = (): void => {
+    const node = mesh.status() === "ready" && mesh.canView()
+      ? [...mesh.data().nodes.values()].find((item) => String(item.id) === target.ref) : undefined;
+    context.setTitle(node?.name ?? "Mesh node", "Mesh");
+    context.setHeading(node?.name ?? "Mesh node");
+    status.textContent = mesh.status() === "loading" ? "Loading this node…"
+      : node ? "" : "This node is unavailable.";
+    status.hidden = status.textContent === "";
+    const rows: KeyValueRow[] = [];
+    if (node) {
+      rows.push({ key: "Status", value: node.state === "offline" ? "Offline" : "Online", mark: node.state === "offline" ? "off" : "ok" });
+      if (node.address) rows.push({ key: "Mesh address", value: node.address });
+      if (node.os && node.os !== "unknown") rows.push({ key: "Operating system", value: hostPlatformName(node.os) });
+      if (node.tags.length) rows.push({ key: "Tags", value: node.tags.join(", ") });
+    }
+    if (node) rows.push({ key: "", value: "Access rules", wide: true, press: {
+      tip: `Access rules for ${node.name}`,
+      run: () => context.open({ section: "mesh", kind: "rules-for-node", ref: target.ref }),
+    } });
+    facts.set(rows);
+    facts.root.hidden = !node;
+  };
+  const off = mesh.onChange(update);
+  update();
+  return { dispose: () => { off(); facts.dispose(); } };
+}
