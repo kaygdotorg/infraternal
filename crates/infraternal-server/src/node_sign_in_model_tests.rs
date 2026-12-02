@@ -750,7 +750,7 @@ impl M {
         }
         // A person who is signed in and allowed keeps the open connection: when its
         // end is near and the sign-in reaches further, the renewal has been sent.
-        if state.alive && state.allowed && state.link_up && state.fault != Fault::NoRenewal {
+        if state.alive && state.allowed && state.link_up {
             if let Some((generation, ..)) = state.row {
                 let extendable = (state.t + MAXS).min(state.signin_end).min(CERT_END);
                 for &(g, end, ..) in &state.conns {
