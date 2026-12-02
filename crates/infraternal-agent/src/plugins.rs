@@ -92,6 +92,8 @@ pub(crate) fn registry_at(
         installation,
         #[cfg(feature = "remote")]
         None,
+        #[cfg(all(feature = "mesh", target_os = "linux"))]
+        None,
     )
 }
 
@@ -122,6 +124,9 @@ pub(crate) fn registry_at_with_mesh_state(
     installation: Option<&Installation>,
     #[cfg(feature = "remote")] network_changes: Option<
         &infraternal_plugin_api::network_change::NetworkChanges,
+    >,
+    #[cfg(all(feature = "mesh", target_os = "linux"))] relay_wakes: Option<
+        tokio::sync::broadcast::Sender<infraternal_protocol::RelayWake>,
     >,
 ) -> Result<PluginRegistry, PluginError> {
     #[cfg(any(
@@ -159,6 +164,7 @@ pub(crate) fn registry_at_with_mesh_state(
             infraternal_plugin_mesh::node_actions::MeshNodePlugin::default,
             infraternal_plugin_mesh::node_actions::MeshNodePlugin::new,
         );
+        let plugin = plugin.with_relay_wakes(relay_wakes);
         #[cfg(feature = "remote")]
         let plugin = match network_changes {
             Some(changes) => plugin.with_network_changes(changes),

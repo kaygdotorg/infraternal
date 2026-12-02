@@ -83,6 +83,7 @@ pub(crate) enum Message {
     Result(u32, u32, bool, Vec<u8>),
     Deferred(u32, u32, infraternal_plugin_api::ActionReply),
     Event(u32, Vec<u8>),
+    RelayWake(infraternal_protocol::RelayWake),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Exited(u32, Vec<u8>, oneshot::Sender<()>),
     Pong(u32, u64, u64),
@@ -552,6 +553,7 @@ async fn write_message(
             deferred_reply(tx, socket, stream, call_id, reply).await?;
         }
         Message::Event(stream, json) => write_event(tx, socket, stream, &json).await?,
+        Message::RelayWake(wake) => tx.send(socket, 0, &Frame::MeshRelayWake(wake)).await?,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Message::Exited(stream, json, delivered) => {
             write_event(tx, socket, stream, &json).await?;

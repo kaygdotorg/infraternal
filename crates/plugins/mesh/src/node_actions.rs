@@ -447,6 +447,19 @@ impl MeshNodePlugin {
         self
     }
 
+    /// Put Linux direct-path notices on the existing coordinator transport.
+    #[cfg(all(feature = "relay", target_os = "linux"))]
+    #[must_use]
+    pub fn with_relay_wakes(
+        self,
+        sender: Option<tokio::sync::broadcast::Sender<infraternal_protocol::RelayWake>>,
+    ) -> Self {
+        if let Some(relays) = &self.relays {
+            relays.set_wake_sender(sender);
+        }
+        self
+    }
+
     /// Return the attached host network-change bus, if one was provided
     /// (J1552 P2-5, #580).
     #[must_use]
@@ -666,6 +679,13 @@ static CREDENTIAL_PROXY_CONTROL_ACTIONS: std::sync::LazyLock<Vec<ActionDef>> =
     });
 
 impl AgentPlugin for MeshNodePlugin {
+    #[cfg(feature = "relay")]
+    fn receive_relay_wake(&mut self, wake: infraternal_protocol::RelayWake) {
+        if let Some(relays) = &self.relays {
+            relays.receive_wake(wake);
+        }
+    }
+
     fn preferred_server(&self) -> Option<std::net::IpAddr> {
         let mut owner = self.owner.lock().ok()?;
         let node = owner.node().ok()?;
@@ -1119,6 +1139,12 @@ impl AgentPlugin for MeshNodePlugin {
             && let (Some(relays), Some((config, _))) = (&self.relays, &observed_config)
         {
             relays.configured(config.as_ref(), started, relay_counters.as_ref());
+        }
+        #[cfg(all(feature = "relay", target_os = "linux"))]
+        if action == "mesh.relays"
+            && let Some(relays) = &self.relays
+        {
+            relays.refresh_direct();
         }
         if let Some((config, userspace_filter)) = observed_config
             && let Some(observer) = &self.configuration_observer

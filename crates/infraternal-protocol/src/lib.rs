@@ -173,6 +173,26 @@ pub enum Frame<'a> {
         /// JSON event bytes.
         event_json: &'a [u8],
     },
+    /// A private mesh relay wake, admitted only on an authenticated node's control stream.
+    MeshRelayWake(RelayWake),
+}
+
+/// Opaque routing and rendezvous values for a relay wake (D313, D402 Q8).
+///
+/// The authenticated connection supplies the sender identity. No address, host identifier,
+/// or packet body goes on the wire in this message.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RelayWake {
+    /// Pair selector computed from the two signed mesh public keys.
+    pub pair: [u8; 16],
+    /// The existing pair session token for the selected relay.
+    pub session: [u8; 16],
+}
+
+impl std::fmt::Debug for RelayWake {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("RelayWake")
+    }
 }
 
 /// A decoded frame and the number of bytes it occupied in the input.
@@ -702,7 +722,7 @@ fn decode_body(frame_type: u8, body: &[u8]) -> Result<Frame<'_>, DecodeError> {
     match frame_type {
         0x00 | 0x01 | 0x02 | 0x08 | 0x09 | 0x0f => decode_connection_body(frame_type, body),
         0x10..=0x17 => decode_terminal_body(frame_type, body),
-        0x30..=0x33 => decode_control_body(frame_type, body),
+        0x30..=0x34 => decode_control_body(frame_type, body),
         #[cfg(any(test, feature = "desktop"))]
         0x40..=0x48 => desktop::decode(frame_type, body).map(Frame::Desktop),
         _ => Err(DecodeError::UnknownType(frame_type)),
@@ -886,6 +906,15 @@ fn decode_control_body(frame_type: u8, body: &[u8]) -> Result<Frame<'_>, DecodeE
                 })
             }
         }
+        0x34 => {
+            if body.len() != 32 {
+                return Err(invalid_body(frame_type, "relay wake must be 32 bytes"));
+            }
+            Ok(Frame::MeshRelayWake(RelayWake {
+                pair: *body_array(frame_type, body, 0)?,
+                session: *body_array(frame_type, body, 16)?,
+            }))
+        }
         _ => Err(DecodeError::UnknownType(frame_type)),
     }
 }
@@ -1027,6 +1056,7 @@ fn body_len(frame: &Frame<'_>) -> Result<usize, EncodeError> {
         Frame::Event { event_json, .. } => 4_usize
             .checked_add(event_json.len())
             .ok_or(EncodeError::LengthOverflow),
+        Frame::MeshRelayWake(_) => Ok(32),
     }
 }
 
@@ -1079,6 +1109,7 @@ pub fn frame_type(frame: &Frame<'_>) -> u8 {
         Frame::Result { .. } => 0x31,
         Frame::Subscribe { .. } => 0x32,
         Frame::Event { .. } => 0x33,
+        Frame::MeshRelayWake(_) => 0x34,
     }
 }
 
@@ -1106,7 +1137,8 @@ fn append_frame_body(frame: &Frame<'_>, output: &mut Vec<u8>) -> Result<(), Enco
         Frame::Call { .. }
         | Frame::Result { .. }
         | Frame::Subscribe { .. }
-        | Frame::Event { .. } => append_control_body(frame, output),
+        | Frame::Event { .. }
+        | Frame::MeshRelayWake(_) => append_control_body(frame, output),
     }
 }
 
@@ -1225,6 +1257,10 @@ fn append_control_body(frame: &Frame<'_>, output: &mut Vec<u8>) -> Result<(), En
         Frame::Event { sub_id, event_json } => {
             output.extend_from_slice(&sub_id.to_le_bytes());
             output.extend_from_slice(event_json);
+        }
+        Frame::MeshRelayWake(wake) => {
+            output.extend_from_slice(&wake.pair);
+            output.extend_from_slice(&wake.session);
         }
         _ => return Err(EncodeError::LengthOverflow),
     }

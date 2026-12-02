@@ -97,6 +97,16 @@ pub struct Peer {
 }
 
 impl Peer {
+    /// The key currently owning this peer's routes and relay session.
+    #[must_use]
+    pub fn active_key(&self) -> PublicKey {
+        if self.previous_active {
+            self.previous_key.unwrap_or(self.key)
+        } else {
+            self.key
+        }
+    }
+
     /// The mesh addresses this node should route to the peer: always the IPv4 one, and the IPv6
     /// one unless the peer is [`ipv4_only`](Self::ipv4_only). Every place that installs a peer
     /// route or allowed IP uses this one list, so IPv4-only peers are skipped everywhere alike.

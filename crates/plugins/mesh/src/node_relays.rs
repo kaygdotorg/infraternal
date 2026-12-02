@@ -23,6 +23,10 @@
 //! listed relay with its keep-alive (see `tls::KEEP_ALIVE`).
 
 use super::Owner;
+/// Event-driven Linux direct-path health checks.
+#[cfg(target_os = "linux")]
+#[path = "direct_monitor.rs"]
+mod direct_monitor;
 /// Local stream entrance owned by the relay role.
 #[path = "relay_stream_bridge.rs"]
 mod stream_bridge;
@@ -151,6 +155,10 @@ struct State {
     /// The relay each relayed pair uses now, by pair label, from the paths' events.
     active: HashMap<HostId, Option<usize>>,
     schedule: Schedule,
+    /// One Link request per pair and configuration generation.
+    attaching: HashMap<NodeId, u64>,
+    #[cfg(target_os = "linux")]
+    wake_sender: Option<tokio::sync::broadcast::Sender<infraternal_protocol::RelayWake>>,
     /// A changed list or identity needs to replace running or starting paths.
     starting: bool,
     /// Bumped by every start; a start that finishes after a newer one began closes its own.
@@ -239,6 +247,8 @@ pub(super) struct RelayManager {
     /// Serializes `redirect` updates so rapid snapshots never install an older candidate list
     /// over a newer one (#580, P2-5).
     redirect_lock: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(target_os = "linux")]
+    monitor: Mutex<Option<direct_monitor::Monitor>>,
 }
 
 impl Drop for RelayManager {
@@ -367,6 +377,115 @@ impl RelayManager {
             state: Arc::new(Mutex::new(state)),
             runtime: OnceLock::new(),
             redirect_lock: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(target_os = "linux")]
+            monitor: Mutex::default(),
+        }
+    }
+
+    /// Keep private notices on the control transport. With no receiver, the active side can
+    /// still ask its relay, and two active peers can form the link on their own.
+    #[cfg(target_os = "linux")]
+    pub(super) fn set_wake_sender(
+        &self,
+        sender: Option<tokio::sync::broadcast::Sender<infraternal_protocol::RelayWake>>,
+    ) {
+        lock(&self.state).wake_sender = sender;
+    }
+
+    /// A relay list can arrive after the first complete configuration.
+    #[cfg(target_os = "linux")]
+    pub(super) fn refresh_direct(&self) {
+        if let Ok(config) =
+            OwnerUpdater(self.owner.clone()).with_node(|node| Ok(node.config().cloned()))
+        {
+            self.watch_direct(config.as_ref());
+        }
+    }
+
+    /// Subscribe only while a configured Linux mesh has an available relay list.
+    #[cfg(target_os = "linux")]
+    fn watch_direct(&self, config: Option<&Config>) {
+        let mut monitor = lock(&self.monitor);
+        let Some(config) = config.filter(|config| {
+            config.local_key.is_some()
+                && self.has_relays()
+                && config
+                    .peers
+                    .values()
+                    .any(crate::dataplane::PeerPolicy::has_network_access)
+        }) else {
+            monitor.take();
+            return;
+        };
+        let Ok(Some(port)) =
+            OwnerUpdater(self.owner.clone()).with_node(|node| Ok(node.listen_port()))
+        else {
+            monitor.take();
+            return;
+        };
+        let result = if let Some(monitor) = monitor.as_mut().filter(|monitor| monitor.port == port)
+        {
+            monitor.update(config)
+        } else {
+            monitor.take();
+            let Some(handle) = self.handle() else {
+                return;
+            };
+            direct_monitor::Monitor::start(
+                &handle,
+                self.owner.clone(),
+                self.state.clone(),
+                port,
+                config,
+            )
+            .map(|watch| *monitor = Some(watch))
+        };
+        if let Err(error) = result {
+            // The data plane and its ordinary install deadline remain available.
+            tracing::warn!(kind = ?error.kind(), "relay: could not watch Linux direct traffic");
+        }
+    }
+
+    /// Only a peer in the applied snapshot can join a wake. Match its existing rendezvous
+    /// token locally before touching the engine, and never emit a wake in response.
+    pub(super) fn receive_wake(&self, wake: infraternal_protocol::RelayWake) {
+        let relays = lock(&self.state).relays.clone();
+        let peer = OwnerUpdater(self.owner.clone()).with_node(|node| {
+            let config = node.config().ok_or(io::ErrorKind::NotConnected)?;
+            let (peer, policy) = infraternal_mesh_node::relay_wake::allowed_peer(config, wake.pair)
+                .ok_or(io::ErrorKind::PermissionDenied)?;
+            let secret = node_pair_secret(node)?;
+            if relays.iter().any(|relay| {
+                secret
+                    .token(&policy.peer.active_key(), &relay.name)
+                    .is_some_and(|token| token.0 == wake.session)
+            }) {
+                Ok(peer)
+            } else {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        });
+        let Ok(peer) = peer else {
+            return;
+        };
+        let generation = lock(&self.state)
+            .schedule
+            .pairs
+            .get(&peer)
+            .map(|pair| pair.generation);
+        if let Some(generation) = generation {
+            let owner = self.owner.clone();
+            let state = self.state.clone();
+            self.spawn(async move {
+                judge(
+                    &owner,
+                    &state,
+                    peer,
+                    generation,
+                    Some(Reason::NoDirectAnswer),
+                )
+                .await;
+            });
         }
     }
 
@@ -521,6 +640,8 @@ impl RelayManager {
 
     /// Stop pair paths after the node removes its mesh interface and private key.
     pub(super) fn mesh_down(&self) {
+        #[cfg(target_os = "linux")]
+        lock(&self.monitor).take();
         let paths = {
             let mut state = lock(&self.state);
             state.paths_generation = state.paths_generation.wrapping_add(1);
@@ -562,7 +683,7 @@ impl RelayManager {
         self.spawn(async move {
             // sleep: this pair's one deadline.
             tokio::time::sleep(wait).await;
-            judge(&owner, &state, node, generation, false).await;
+            judge(&owner, &state, node, generation, None).await;
         });
     }
 
@@ -724,6 +845,8 @@ impl RelayManager {
                 .apply(config, started, SystemTime::now(), counters);
             (listed, changes)
         };
+        #[cfg(target_os = "linux")]
+        self.watch_direct(Some(config));
         let paths = lock(&self.state)
             .paths
             .as_ref()
@@ -1032,11 +1155,11 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
             return;
         }
     };
-    for (node, pair_generation) in rejudge {
+    for (node, pair_generation, reason) in rejudge {
         let owner = owner.clone();
         let state = state.clone();
         spawn(async move {
-            judge(&owner, &state, node, pair_generation, true).await;
+            judge(&owner, &state, node, pair_generation, Some(reason)).await;
         });
     }
     let events_state = state.clone();
@@ -1067,13 +1190,13 @@ fn node_pair_secret(node: &crate::node::Node) -> io::Result<relay_path::PairSecr
 }
 
 /// The deadline of one installed peer: relay it if it has had no handshake since then, or
-/// at once when `relayed` (it was relayed before and its paths were replaced).
+/// at once on an explicit failure or when replacing paths for a previously relayed peer.
 async fn judge(
     owner: &Arc<Mutex<Owner>>,
     state: &Arc<Mutex<State>>,
     node: NodeId,
     generation: u64,
-    relayed: bool,
+    reason: Option<Reason>,
 ) {
     let (pair, paths) = {
         let state = lock(state);
@@ -1093,7 +1216,7 @@ async fn judge(
             state.paths.as_ref().map(|paths| paths.running.clone()),
         )
     };
-    let failed = relayed || {
+    let failed = reason.is_some() || {
         let mut owner = lock(owner);
         let Ok(node) = owner.node() else {
             return;
@@ -1106,6 +1229,7 @@ async fn judge(
     if !failed {
         return;
     }
+    let reason = reason.unwrap_or(Reason::NoHandshake);
     let Some(paths) = paths else {
         // No relay connection yet: this pair is the first that needs one. Mark it, start the
         // paths, and they relay it as soon as they run (see `run_paths`).
@@ -1115,10 +1239,28 @@ async fn judge(
             .get_mut(&node)
             .filter(|entry| entry.generation == generation)
         {
-            entry.relayed = Some(Reason::NoHandshake);
+            entry.relayed = Some(reason);
         }
         start_paths_now(owner.clone(), state.clone());
         return;
+    };
+    let _attaching = {
+        let mut current = lock(state);
+        if current.attaching.get(&node) == Some(&generation)
+            || !current
+                .schedule
+                .pairs
+                .get(&node)
+                .is_some_and(|pair| pair.generation == generation && pair.relayed.is_none())
+        {
+            return;
+        }
+        current.attaching.insert(node, generation);
+        Attaching {
+            state,
+            node,
+            generation,
+        }
     };
     let mut updater = OwnerUpdater(owner.clone());
     match paths
@@ -1126,27 +1268,43 @@ async fn judge(
         .await
     {
         Ok(endpoint) => {
-            if !mark_relayed_if_current(&paths, state, node, generation, endpoint).await {
+            if !mark_relayed_if_current(&paths, state, node, generation, endpoint, reason).await {
                 return;
             }
-            tracing::info!(
-                peer = node.0,
-                because = Reason::NoHandshake.sentence(),
-                "relay: pair relayed"
-            );
+            tracing::info!(because = reason.sentence(), "relay: pair relayed");
         }
-        Err(error) => tracing::warn!(peer = node.0, %error, "relay: could not relay the pair"),
+        Err(error) => tracing::warn!(kind = ?error.kind(), "relay: could not relay the pair"),
+    }
+}
+
+/// Release the slot on completion or when a replaced configuration cancels the task.
+struct Attaching<'a> {
+    state: &'a Mutex<State>,
+    node: NodeId,
+    generation: u64,
+}
+
+impl Drop for Attaching<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(self.state);
+        if state.attaching.get(&self.node) == Some(&self.generation) {
+            state.attaching.remove(&self.node);
+        }
     }
 }
 
 /// Take only already-failed pairs when relay paths are replaced; their original deadline tasks
 /// remain the only timers for every pair that has not failed yet.
-fn take_rejudges(state: &mut State) -> Vec<(NodeId, u64)> {
+fn take_rejudges(state: &mut State) -> Vec<(NodeId, u64, Reason)> {
     state
         .schedule
         .pairs
         .iter_mut()
-        .filter_map(|(node, pair)| pair.relayed.take().map(|_| (*node, pair.generation)))
+        .filter_map(|(node, pair)| {
+            pair.relayed
+                .take()
+                .map(|reason| (*node, pair.generation, reason))
+        })
         .collect()
 }
 
@@ -1158,6 +1316,7 @@ async fn mark_relayed_if_current(
     node: NodeId,
     generation: u64,
     endpoint: SocketAddr,
+    reason: Reason,
 ) -> bool {
     let current = {
         let mut state = lock(state);
@@ -1167,7 +1326,7 @@ async fn mark_relayed_if_current(
             .get_mut(&node)
             .filter(|pair| pair.generation == generation)
         {
-            pair.relayed.get_or_insert(Reason::NoHandshake);
+            pair.relayed.get_or_insert(reason);
             true
         } else {
             false
@@ -1234,7 +1393,10 @@ mod tests {
             .pairs
             .insert(failed, pair(12, Some(Reason::NoHandshake)));
 
-        assert_eq!(take_rejudges(&mut state), vec![(failed, 12)]);
+        assert_eq!(
+            take_rejudges(&mut state),
+            vec![(failed, 12, Reason::NoHandshake)]
+        );
         assert_eq!(state.schedule.pairs[&waiting].relayed, None);
         assert_eq!(state.schedule.pairs[&failed].relayed, None);
     }
@@ -1560,7 +1722,9 @@ mod stale_relay_path_review_tests {
             .unwrap();
         let state = Arc::new(Mutex::new(State::default()));
 
-        assert!(!mark_relayed_if_current(&paths, &state, node, 9, local).await);
+        assert!(
+            !mark_relayed_if_current(&paths, &state, node, 9, local, Reason::NoHandshake).await
+        );
         assert!(!paths.has_registered_peer_for_test(host));
         paths.shutdown(false).await;
     }

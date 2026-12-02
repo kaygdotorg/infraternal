@@ -72,6 +72,9 @@ the only QUIC carrier while the pair is carrying traffic.
 `--direct-cuts 20` makes 20 full-cone pairs and cuts direct UDP after each pair
 has been idle. Only the sender starts traffic after the cut. Run with
 `INFRATERNAL_MESH_ENGINE=gotatun` and `INFRATERNAL_MESH_ENGINE=kernel` to cover both engines.
+Use `--direct-case` to exercise traffic from both ends, coordinator unavailability,
+or a healthy path with 1% loss and 200 ms jitter. The inherited control fixture can
+forward private wakes for the already admitted pair.
 
 NAT model
 ---------
@@ -553,12 +556,16 @@ class Topology:
         self.ports = dict(ports)
         self.propagate()
         self.install()
+        self.impair_edges(self.scenario.delay_ms, self.scenario.jitter_ms, self.scenario.loss_percent)
+
+    def impair_edges(self, delay: int, jitter: int, loss: float) -> None:
+        """Set delay and loss on the isolated uplinks only."""
         for router in self.unique_routers():
             if router.edge:
                 command = ["tc", "qdisc", "replace", "dev", router.wan, "root", "netem",
-                           "delay", f"{self.scenario.delay_ms}ms", f"{self.scenario.jitter_ms}ms"]
-                if self.scenario.loss_percent:
-                    command += ["loss", f"{self.scenario.loss_percent}%"]
+                           "delay", f"{delay}ms", f"{jitter}ms"]
+                if loss:
+                    command += ["loss", f"{loss}%"]
                 ns(router.namespace, *command)
 
     def install(self) -> None:
@@ -1059,7 +1066,8 @@ def cut_quic(topology: Topology, members: list, pinger: Pinger, port: int, phase
 
 
 def cut_direct(
-    topology: Topology, members: list, pingers: list[Pinger], target: str, phase_ms: int,
+    topology: Topology, members: list, pingers: list[Pinger], targets: list[str],
+    phase_ms: int, case: str, measure_idle: bool,
 ) -> dict:
     """Cut direct UDP after the installed pair has settled, leaving its relay reachable."""
     from mesh_agent_fixture import switch_growth, thread_switches
@@ -1071,42 +1079,94 @@ def cut_direct(
         raise RuntimeError("the direct path did not settle before the cut")
     if any(relay_status(node).get("relayed") for node in members):
         raise RuntimeError("the pair used a relay before the cut")
+    if case == "loss-jitter":
+        topology.impair_edges(delay=200, jitter=200, loss=1)
+        return direct_without_flap(members, pinger)
     pinger.stop()
-    before = [thread_switches(node.pid) for node in members]
-    # sleep: measure the settled pair with no test traffic and cover a keepalive.
-    time.sleep(DIRECT_CUT_IDLE_SECONDS)
-    idle_switches = [switch_growth(sample, thread_switches(node.pid))
-                     for sample, node in zip(before, members, strict=True)]
-    if any(relay_status(node).get("relayed") for node in members):
-        raise RuntimeError("the pair switched paths during the idle window")
-    # One direction is enough to interrupt all requests from A. B stays passive, as it
-    # would for a service waiting for a client. Its route to the relay remains usable.
+    # Allow the final echo replies and their checks to finish. The passive peer
+    # must have no outstanding probe when the cut starts.
+    time.sleep(1)
+    idle_switches = []
+    if measure_idle:
+        before = [thread_switches(node.pid) for node in members]
+        # sleep: measure the settled pair with no test traffic and cover a keepalive.
+        time.sleep(DIRECT_CUT_IDLE_SECONDS)
+        idle_switches = [switch_growth(sample, thread_switches(node.pid))
+                         for sample, node in zip(before, members, strict=True)]
+        if any(relay_status(node).get("relayed") for node in members):
+            raise RuntimeError("the pair switched paths during the idle window")
+    sides = ("A", "B") if case.startswith("two-sided") else ("A",)
     started = time.monotonic()
-    apply_nft(topology.nodes["A"], f"""table ip direct_cut {{
-        chain output {{
-            type filter hook output priority filter; policy accept;
-            ip daddr {topology.public_address["B"]} meta l4proto udp counter drop
-        }}
-    }}""")
+    for side in sides:
+        other = "B" if side == "A" else "A"
+        apply_nft(topology.nodes[side], f"""table ip direct_cut {{
+            chain output {{
+                type filter hook output priority filter; policy accept;
+                ip daddr {topology.public_address[other]} meta l4proto udp counter drop
+            }}
+        }}""")
     installed = time.monotonic()
-    pinger = Pinger(topology.nodes["A"], target)
-    pingers.append(pinger)
-    first = pinger.first_after(installed, 2, sent_after=True)
+    active = [Pinger(topology.nodes[side], target) for side, target in zip(sides, targets)]
+    pingers.extend(active)
+    replies, notices = wait_for_relay(members, active, installed, case.endswith("-offline"))
+    first = max(replies) if all(reply is not None for reply in replies) else None
     via = [next((pair.get("via") for pair in relay_status(node).get("relayed", [])
                  if pair.get("via")), None) for node in members]
-    rules = json.loads(ns(topology.nodes["A"], "nft", "-j", "list", "table", "ip", "direct_cut"))
-    blocked = sum(expr["counter"]["packets"] for item in rules["nftables"]
-                  for expr in item.get("rule", {}).get("expr", []) if "counter" in expr)
-    if blocked == 0:
-        raise RuntimeError("the fixture did not intercept any direct UDP")
+    blocked = []
+    for side in sides:
+        rules = json.loads(ns(topology.nodes[side], "nft", "-j", "list", "table", "ip", "direct_cut"))
+        blocked.append(sum(expr["counter"]["packets"] for item in rules["nftables"]
+                           for expr in item.get("rule", {}).get("expr", []) if "counter" in expr))
+    if not all(blocked):
+        raise RuntimeError("the fixture did not intercept direct UDP on every cut side")
     return {
+        "case": case,
         "phase_ms": phase_ms,
         "blocked_direct_packets": blocked,
-        "idle_window_s": DIRECT_CUT_IDLE_SECONDS,
+        "idle_window_s": DIRECT_CUT_IDLE_SECONDS if measure_idle else 0,
         "idle_context_switches": idle_switches,
         "first_reply_ms": round((installed - started + first) * 1000, 3)
         if first is not None else None,
+        "per_direction_ms": [round(reply * 1000, 3) if reply is not None else None for reply in replies],
+        "control_wakes": notices,
         "via": via,
+    }
+
+
+def wait_for_relay(
+    members: list, pingers: list[Pinger], installed: float, offline: bool,
+) -> tuple[list[float | None], list[int]]:
+    """Carry notices over the trusted fixture links while pings measure both directions."""
+    notices = [0, 0]
+    with ThreadPoolExecutor(max_workers=len(pingers)) as executor:
+        replies = [executor.submit(pinger.first_after, installed, 2, sent_after=True)
+                   for pinger in pingers]
+        while not all(reply.done() for reply in replies):
+            readable, _, _ = select.select([node.sock for node in members], [], [], 0.02)
+            for index, node in enumerate(members):
+                if node.sock not in readable:
+                    continue
+                stream, kind, body = node.read()
+                if (stream, kind) == (0, 0x34) and len(body) == 32:
+                    notices[index] += 1
+                    if not offline:
+                        members[1 - index].send(kind, body)
+        return [reply.result() for reply in replies], notices
+
+
+def direct_without_flap(members: list, pinger: Pinger) -> dict:
+    """Keep traffic on the impaired but working direct path for 30 seconds."""
+    start = time.monotonic()
+    pinger.take()
+    observations = []
+    for tick in range(30 * 5):
+        time.sleep(max(0, start + tick / 5 - time.monotonic()))
+        observations.append([bool(relay_status(node).get("relayed")) for node in members])
+    return {
+        "case": "loss-jitter",
+        "relayed_during_trial": any(any(sample) for sample in observations),
+        "replies": len(pinger.take()),
+        "seconds": round(time.monotonic() - start, 3),
     }
 
 
@@ -1116,6 +1176,8 @@ def run_relay_profile(
     block_quic_relay: bool = False,
     cut_phase_ms: int | None = None,
     direct_cut_phase_ms: int | None = None,
+    direct_case: str = "one-sided",
+    measure_idle: bool = True,
 ) -> dict[str, object]:
     """The relay model: candidates plus a relay node on the public core (module docs)."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1223,7 +1285,10 @@ def run_relay_profile(
             row["quic_cut"] = cut_quic(topology, members, pinger, served["serving"], cut_phase_ms)
             return row
         if direct_cut_phase_ms is not None:
-            row["direct_cut"] = cut_direct(topology, members, pingers, target, direct_cut_phase_ms)
+            row["direct_cut"] = cut_direct(
+                topology, members, pingers, [target, snapshot["addresses"][0]["ipv4"]],
+                direct_cut_phase_ms, direct_case, measure_idle,
+            )
             return row
         pinger.take()
         # sleep: one second of unloaded pings gives the at-rest round-trip baseline.
@@ -1305,6 +1370,8 @@ def run_profile(
     block_quic_relay: bool = False,
     cut_phase_ms: int | None = None,
     direct_cut_phase_ms: int | None = None,
+    direct_case: str = "one-sided",
+    measure_idle: bool = True,
 ) -> dict[str, object]:
     """Build the network, start both nodes, connect them as production would, and measure."""
     if model == "product":
@@ -1312,7 +1379,7 @@ def run_profile(
     if model == "relay":
         return run_relay_profile(scenario, binary, coordinator_path, scratch, relay_fixture,
                                  relay_https_fixture, block_quic_relay, cut_phase_ms,
-                                 direct_cut_phase_ms)
+                                 direct_cut_phase_ms, direct_case, measure_idle)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from mesh_agent_fixture import BinaryNode, CoordinatorFixture
 
@@ -1421,7 +1488,8 @@ def inner(args: argparse.Namespace) -> int:
     try:
         row = run_profile(scenario, args.binary, args.coordinator, args.scratch, args.model,
                           args.relay_fixture, args.relay_https_fixture, args.block_quic_relay,
-                          args.cut_phase_ms, args.direct_cut_phase_ms)
+                          args.cut_phase_ms, args.direct_cut_phase_ms, args.direct_case,
+                          not args.skip_direct_idle)
     except Exception as error:
         row = {"scenario": scenario.name, "harness_error": f"{type(error).__name__}: {error}"}
     print("ROW " + json.dumps(row, sort_keys=True), flush=True)
@@ -1436,13 +1504,14 @@ def outer(args: argparse.Namespace) -> int:
     rows = []
     selected *= args.quic_cuts or args.direct_cuts or 1
     kernel_tools = {}
-    if args.direct_cuts and os.environ.get("INFRATERNAL_MESH_ENGINE") == "kernel":
-        # Check tool ownership before unshare remaps the host's root uid.
+    if args.direct_cuts:
+        # Both engines use nftables for activity samples. Check tool ownership
+        # before unshare remaps the host's root uid.
         verifier = runpy.run_path(str(Path(__file__).with_name("verify-privileged")))
         name = verifier["TEST_ROOT_OWNED_NFT_ENV"]
         checked = verifier["sandbox_test_environment"](Path(__file__).resolve().parents[1])
         if name not in checked:
-            raise RuntimeError("the kernel fixture needs the host's validated nftables tools")
+            raise RuntimeError("the direct-loss fixture needs the host's validated nftables tools")
         kernel_tools[name] = checked[name]
     for trial, scenario in enumerate(selected):
         # Short per-profile directory: node sockets live under it and Unix paths stop at 108 bytes.
@@ -1461,7 +1530,10 @@ def outer(args: argparse.Namespace) -> int:
         if args.quic_cuts:
             command += ["--cut-phase-ms", str((trial * 137) % 1000)]
         if args.direct_cuts:
-            command += ["--direct-cut-phase-ms", str((trial * 137) % 1000)]
+            command += ["--direct-cut-phase-ms", str((trial * 137) % 1000),
+                        "--direct-case", args.direct_case]
+            if args.skip_direct_idle or trial > 0:
+                command.append("--skip-direct-idle")
         started = time.monotonic()
         environment = {**os.environ, **kernel_tools, "TMPDIR": str(state)}
         if args.model == "relay":
@@ -1499,8 +1571,27 @@ def outer(args: argparse.Namespace) -> int:
         return int(p99 is None or p99 >= 2_000)
     if args.direct_cuts:
         cuts = [row.get("direct_cut") or {} for row in rows]
-        recovered = [cut["first_reply_ms"] for cut in cuts
-                     if cut.get("first_reply_ms") is not None and cut.get("via") == [RELAY_NAME] * 2]
+        if args.direct_case == "one-sided-offline":
+            # Both ends must ask for the same session token. Until the home-relay
+            # wake exists, the isolated sender does not bring its passive peer up.
+            waiting = sum(cut.get("control_wakes") == [1, 0]
+                          and cut.get("first_reply_ms") is None
+                          and cut.get("via") == [None, None] for cut in cuts)
+            print(json.dumps({"cuts": len(cuts), "awaiting_home_relay": waiting}))
+            return int(waiting != len(cuts))
+        if args.direct_case == "loss-jitter":
+            stable = sum(cut.get("replies", 0) > 0 and cut.get("relayed_during_trial") is False
+                         for cut in cuts)
+            print(json.dumps({"trials": len(cuts), "kept_direct": stable}))
+            return int(stable != len(cuts))
+        required_wakes = {"one-sided": [1, 0], "two-sided-offline": [1, 1]}.get(args.direct_case)
+        recovered = [
+            cut["first_reply_ms"]
+            for cut in cuts
+            if cut.get("first_reply_ms") is not None
+            and cut.get("via") == [RELAY_NAME] * 2
+            and (required_wakes is None or cut.get("control_wakes") == required_wakes)
+        ]
         spread = {"min_ms": min(recovered, default=None), "p50_ms": percentile(recovered, 0.5),
                   "p95_ms": percentile(recovered, 0.95), "max_ms": max(recovered, default=None)}
         print(json.dumps({"cuts": len(cuts), "recovered": len(recovered), **spread}))
@@ -1557,6 +1648,10 @@ def main() -> None:
     parser.add_argument("--cut-phase-ms", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--direct-cuts", type=int, default=0, help="repeat a silent cut of established direct UDP")
     parser.add_argument("--direct-cut-phase-ms", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--direct-case", default="one-sided", choices=(
+        "one-sided", "two-sided", "one-sided-offline", "two-sided-offline", "loss-jitter",
+    ), help="select the traffic direction and coordinator availability for the direct-path proof")
+    parser.add_argument("--skip-direct-idle", action="store_true", help="skip the 30 second idle baseline")
     parser.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.list:

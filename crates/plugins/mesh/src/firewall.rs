@@ -970,7 +970,7 @@ fn publish_host_listener(udp_port: Option<u16>) -> io::Result<()> {
 ///
 /// A refused batch reports the tool, its path and the tool's own stderr, so a
 /// rejected rule names its cause instead of a bare permission error.
-fn run(program: &Path, args: &[&str], script: &str) -> io::Result<()> {
+pub(crate) fn run(program: &Path, args: &[&str], script: &str) -> io::Result<()> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())

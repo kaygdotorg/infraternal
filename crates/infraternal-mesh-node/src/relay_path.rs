@@ -1801,10 +1801,7 @@ impl RelayPaths {
         }
         // Tokens from the key the peer's sessions use now: during a key overlap that is the
         // previous key until the switch (`previous_active`), the same choice as its routes.
-        let key = match (kernel.previous_active, kernel.previous_key) {
-            (true, Some(previous)) => previous,
-            _ => kernel.key,
-        };
+        let key = kernel.active_key();
         let tokens = self
             .shared
             .relays

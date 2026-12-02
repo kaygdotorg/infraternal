@@ -53,6 +53,7 @@ const MAX_MESH_SUBSCRIPTIONS: usize = MAX_SUBSCRIPTIONS;
 pub struct MeshPlugin {
     mesh: MeshService,
     mesh_work: Arc<Semaphore>,
+    wakes: Arc<crate::wake_coordinator::Coordinator>,
 }
 impl MeshPlugin {
     /// Creates the plugin on the server's database pool.
@@ -92,6 +93,7 @@ impl MeshPlugin {
         Self {
             mesh,
             mesh_work: Arc::new(Semaphore::new(capacity)),
+            wakes: Arc::default(),
         }
     }
 
@@ -122,18 +124,15 @@ impl Plugin for MeshPlugin {
         let service = self.mesh.clone();
         let store = service.dataplane();
         let work = self.mesh_work.clone();
-        if !channel.is_server() {
-            return Some(Box::pin(crate::node_coordination::run(
-                store, service, channel, work,
-            )));
-        }
-        // The server's own channel also reads who is online; the two end together (presence.rs, #236).
+        let is_server = channel.is_server();
+        let wakes = self.wakes.clone().run(store.clone(), channel.clone());
         let presence = crate::presence::run(service.clone(), channel.clone());
         let coordination = crate::node_coordination::run(store, service, channel, work);
         Some(Box::pin(async move {
             tokio::select! {
                 () = coordination => {}
-                () = presence => {}
+                () = presence, if is_server => {}
+                () = wakes => {}
             }
         }))
     }

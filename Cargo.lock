@@ -2406,6 +2406,7 @@ dependencies = [
  "bytes",
  "dns-lookup",
  "hickory-proto",
+ "infraternal-protocol",
  "openssl",
  "ring",
  "serde",

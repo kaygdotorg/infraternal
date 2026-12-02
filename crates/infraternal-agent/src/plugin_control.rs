@@ -27,6 +27,8 @@ pub(crate) struct Registry {
     #[cfg(any(test, feature = "native-streams"))]
     shared: std::sync::Arc<std::sync::OnceLock<crate::plugins::SharedRegistry>>,
     events: tokio::sync::broadcast::Sender<Vec<u8>>,
+    #[cfg(feature = "mesh")]
+    relay_wakes: tokio::sync::broadcast::Sender<infraternal_protocol::RelayWake>,
     pending: std::sync::Arc<std::sync::Mutex<Option<PendingWorker>>>,
     paths: tokio::sync::watch::Sender<Option<std::net::IpAddr>>,
     link: std::sync::Arc<std::sync::Mutex<infraternal_plugin_api::server_path::ServerLink>>,
@@ -52,6 +54,8 @@ type PreparedReply = infraternal_plugin_api::Operation<
 #[cfg(not(any(test, feature = "native-streams")))]
 type PreparedReply = infraternal_plugin_api::ActionReply;
 enum Job {
+    #[cfg(feature = "mesh")]
+    RelayWake(infraternal_protocol::RelayWake),
     #[cfg(any(test, feature = "native-streams"))]
     Capabilities,
     #[cfg(all(feature = "remote", any(test, feature = "native-streams")))]
@@ -209,6 +213,10 @@ impl Registry {
         }
         // The compiled catalog is constant. An absent provider needs no erased
         // factory or retained state; dynamic test fixtures still supply a factory.
+        #[cfg(feature = "mesh")]
+        let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
+        #[cfg(all(feature = "mesh", target_os = "linux"))]
+        let wake_sender = relay_wakes.clone();
         let registry = Self::from_factory(if crate::plugins::descriptors().is_empty() {
             None
         } else {
@@ -220,9 +228,16 @@ impl Registry {
                     installation.as_ref(),
                     #[cfg(feature = "remote")]
                     network_changes.as_ref(),
+                    #[cfg(all(feature = "mesh", target_os = "linux"))]
+                    Some(wake_sender),
                 )
             }))
         });
+        #[cfg(feature = "mesh")]
+        let registry = Self {
+            relay_wakes,
+            ..registry
+        };
         if matches!(mode, crate::plugins::ExecutionMode::Embedded) {
             registry.set_server_link(infraternal_plugin_api::server_path::ServerLink {
                 kind: infraternal_plugin_api::server_path::ServerLinkKind::Local,
@@ -273,6 +288,8 @@ impl Registry {
             #[cfg(any(test, feature = "native-streams"))]
             shared: std::sync::Arc::default(),
             events,
+            #[cfg(feature = "mesh")]
+            relay_wakes: tokio::sync::broadcast::channel(8).0,
             paths: tokio::sync::watch::channel(None).0,
             link: std::sync::Arc::default(),
             pending: std::sync::Arc::new(std::sync::Mutex::new(
@@ -347,6 +364,8 @@ impl Registry {
                             capabilities.load(std::sync::atomic::Ordering::Acquire),
                         );
                         match job {
+                            #[cfg(feature = "mesh")]
+                            Job::RelayWake(wake) => registry.receive_relay_wake(wake),
                             #[cfg(any(test, feature = "native-streams"))]
                             Job::Capabilities => {}
                             #[cfg(all(feature = "remote", any(test, feature = "native-streams")))]
@@ -482,6 +501,22 @@ impl Registry {
     #[cfg(any(test, target_os = "linux", target_os = "macos"))]
     pub(crate) fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<u8>> {
         self.events.subscribe()
+    }
+
+    /// Use a separate lane so private mesh payloads never appear in public plugin events.
+    pub(crate) fn relay_wakes(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<infraternal_protocol::RelayWake>> {
+        #[cfg(feature = "mesh")]
+        return Some(self.relay_wakes.subscribe());
+        #[cfg(not(feature = "mesh"))]
+        None
+    }
+
+    /// Queue a coordinator wake without waiting on the plugin worker or sending a reply.
+    #[cfg(feature = "mesh")]
+    pub(crate) fn offer_relay_wake(&self, wake: infraternal_protocol::RelayWake) {
+        let _ = self.sender.try_send(Job::RelayWake(wake));
     }
     #[cfg(test)]
     pub(crate) async fn call(

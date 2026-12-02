@@ -51,6 +51,8 @@ pub mod netlink;
 pub mod wireguard;
 
 #[cfg(all(feature = "relay", target_os = "linux"))]
+mod direct_activity;
+#[cfg(all(feature = "relay", target_os = "linux"))]
 pub mod seam;
 
 #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
@@ -220,6 +222,8 @@ mod test_caller;
 
 #[cfg(feature = "server")]
 pub mod node_coordination;
+#[cfg(feature = "server")]
+mod wake_coordinator;
 
 /// The coordinator's durable `WireGuard` key rotation driver (D166, #285).
 #[cfg(feature = "server")]

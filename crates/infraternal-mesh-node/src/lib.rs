@@ -71,6 +71,8 @@ pub mod relay_peers;
 /// The relay shim’s local datagram socket and its descriptor boundary.
 #[cfg(all(unix, feature = "relay"))]
 mod relay_socket;
+/// Match an opaque wake selector against a node's current access view.
+pub mod relay_wake;
 /// Checksummed mesh revision journal frames and replay.
 pub mod state_journal;
 

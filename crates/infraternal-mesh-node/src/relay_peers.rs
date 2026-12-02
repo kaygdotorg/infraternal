@@ -21,6 +21,8 @@ pub const GRACE: Duration = Duration::from_millis(5_500);
 pub enum Reason {
     /// No `WireGuard` handshake within [`GRACE`] of installing the peer.
     NoHandshake,
+    /// Real outbound traffic started a direct probe and it received no answer.
+    NoDirectAnswer,
 }
 
 impl Reason {
@@ -29,6 +31,7 @@ impl Reason {
     pub fn sentence(self) -> &'static str {
         match self {
             Self::NoHandshake => "no direct handshake within 5 seconds",
+            Self::NoDirectAnswer => "no answer on the direct path",
         }
     }
 }

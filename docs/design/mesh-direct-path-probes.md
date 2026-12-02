@@ -82,3 +82,34 @@ the step that turns the measured choice on for real nodes.
 | probes of the bound port | `crates/plugins/mesh/src/gotatun_node.rs` |
 | direct candidate in the pair rule, standby relays | `crates/plugins/mesh/src/relay_path.rs` |
 | netns + `tc netem` proof | `scripts/mesh-direct-path-proof.py` with the `relay_fixture` example |
+
+## Silent loss on an established Linux path (#705)
+
+The Linux mesh interface reports the first outbound packet for a peer to the
+relay manager. The observer uses a kernel rate limit and copies metadata only.
+No packet bytes leave the kernel through this observer. Both Linux engines use
+the same trigger. WireGuard keepalives do not pass through it.
+
+Outbound data starts a same-port probe with a random challenge. Three copies
+share one challenge and one 800 ms deadline. A reply must match the challenge
+and the endpoint. Only pending probes set a deadline. The existing userspace
+probe handler answers on GotaTun. The kernel engine answers via its filtered
+packet socket. It sends one same-size reply for a known, accessible endpoint.
+
+The first unanswered probe starts the local relay request. It also sends a
+private wake over the authenticated coordinator connection. The message has
+two opaque fields, a selector derived from the mesh public keys and the
+existing relay session token. The coordinator checks the current pair access
+and limits wakes per node and pair. It sends no result to the caller. The
+receiver checks the selector against its applied configuration and verifies
+the token before asking the relay. It does not send another wake.
+
+When the coordinator is unreachable, two peers with outbound traffic each
+request the relay on their own. A passive peer stays on the direct path. That
+one-sided case needs the home-relay wake described in D166, D285 and D313 Q2. The
+namespace proof covers both cases with `--direct-case two-sided-offline` and
+`--direct-case one-sided-offline`.
+
+[nftables log and rate limit rules](https://netfilter.org/projects/nftables/manpage.html)
+and [Linux NFLOG metadata mode](https://github.com/torvalds/linux/blob/master/include/uapi/linux/netfilter/nfnetlink_log.h)
+define the observer interface.
