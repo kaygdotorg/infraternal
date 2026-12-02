@@ -9,14 +9,33 @@ fail() { printf 'the Mac Console needs a matching Developer ID app provisioning 
 [[ "$profile" = /* && -f "$profile" && -r "$profile" ]] || fail
 /usr/bin/security cms -D -i "$profile" 2>/dev/null |
     /usr/bin/python3 -I -c '
-import plistlib, re, sys
+import datetime, plistlib, re, sys
 app, team, output = sys.argv[1:]
 try:
     profile = plistlib.loads(sys.stdin.buffer.read())
     with open(app + "/Contents/Info.plist", "rb") as file:
         bundle = plistlib.load(file)["CFBundleIdentifier"]
-    app_id = profile["Entitlements"]["com.apple.application-identifier"]
-    if team not in profile["TeamIdentifier"] or not re.fullmatch(r"[A-Z0-9]{10}\." + re.escape(bundle), app_id):
+    entitlements = profile["Entitlements"]
+    app_id = entitlements["com.apple.application-identifier"]
+    team_ids = profile["TeamIdentifier"]
+    entitlement_team = entitlements.get("com.apple.developer.team-identifier")
+    expiration = profile["ExpirationDate"]
+    if not isinstance(expiration, datetime.datetime):
+        sys.exit(1)
+    if expiration.tzinfo is None:
+        expiration = expiration.replace(tzinfo=datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if (
+        not isinstance(team_ids, list)
+        or team not in team_ids
+        or entitlement_team != team
+        or not re.fullmatch(r"[A-Z0-9]{10}", team)
+        or app_id != f"{team}.{bundle}"
+        or "ProvisionedDevices" in profile
+        or entitlements.get("get-task-allow") is True
+        or entitlements.get("com.apple.security.get-task-allow") is True
+        or expiration <= now
+    ):
         sys.exit(1)
     with open(output, "wb") as file:
         plistlib.dump({"com.apple.application-identifier": app_id}, file)

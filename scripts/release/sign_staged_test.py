@@ -8,6 +8,7 @@ however it ends, that the keychain search list comes back, and that no secret re
 argument list or the output.
 """
 import base64
+import datetime
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,7 @@ SCRIPT = ROOT / "scripts/release/macos-sign-staged"
 PASSWORD = "stand-in-certificate-password"
 CERTIFICATE = b"stand-in-p12-bytes"
 NOTARY_KEY = "stand-in-notary-key-bytes"
-TEAM = "STANDINTEAM"
+TEAM = "FAKETEAM01"
 APP_ID = "FAKETEAM01.kayg.infraternal.mac"
 SIGNER = "Stand-in Signer Name"
 LOGIN = "/Users/someone/Library/Keychains/login.keychain-db"
@@ -167,7 +168,11 @@ class SignStaged(unittest.TestCase):
         self.profile = self.folder / "app.provisionprofile"
         self.profile.write_bytes(plistlib.dumps({
             "TeamIdentifier": [TEAM],
-            "Entitlements": {"com.apple.application-identifier": APP_ID},
+            "ExpirationDate": datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=30),
+            "Entitlements": {
+                "com.apple.application-identifier": APP_ID,
+                "com.apple.developer.team-identifier": TEAM,
+            },
         }))
         (self.stage / "BUILD").write_text("1.2.3\nabcdef123456\n")
         self.asc = self.folder / "asc"
@@ -247,6 +252,41 @@ class SignStaged(unittest.TestCase):
         self.assertIn("matching Developer ID app provisioning profile", run.stderr)
         self.assertFalse(self.output.exists())
         self.assert_left_nothing()
+
+    def test_development_debuggable_expired_and_mismatched_profiles_are_refused(self):
+        """Reject Development, Ad-Hoc, debuggable, expired, and team-mismatched profiles."""
+        base = plistlib.loads(self.profile.read_bytes())
+        cases = [
+            ("ProvisionedDevices", {**base, "ProvisionedDevices": ["00008103-0000000000000001"]}),
+            ("get-task-allow", {**base, "Entitlements": {**base["Entitlements"], "get-task-allow": True}}),
+            (
+                "security-get-task-allow",
+                {**base, "Entitlements": {**base["Entitlements"], "com.apple.security.get-task-allow": True}},
+            ),
+            (
+                "expired",
+                {
+                    **base,
+                    "ExpirationDate": datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=5),
+                },
+            ),
+            (
+                "mismatched-entitlement-team",
+                {**base, "Entitlements": {**base["Entitlements"], "com.apple.developer.team-identifier": "OTHERTEAM1"}},
+            ),
+            (
+                "mismatched-app-id-prefix",
+                {**base, "Entitlements": {**base["Entitlements"], "com.apple.application-identifier": "OTHERTEAM1.kayg.infraternal.mac"}},
+            ),
+        ]
+        for label, bad in cases:
+            with self.subTest(case=label):
+                self.profile.write_bytes(plistlib.dumps(bad))
+                run = self.sign()
+                self.assertEqual(run.returncode, 1, f"{label}: {run.stdout} {run.stderr}")
+                self.assertIn("matching Developer ID app provisioning profile", run.stderr)
+                self.assertFalse(self.output.exists())
+                self.assert_left_nothing()
 
     def test_a_refused_notarization_publishes_nothing(self):
         """A status other than Accepted ends the run."""
