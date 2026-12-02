@@ -1,0 +1,451 @@
+//! Approve a browser installation for the current web session, then prove its key without cookies.
+use super::{Auth, B64, Engine, crypto, http};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware,
+    routing::post,
+};
+use ring::signature::{ED25519, UnparsedPublicKey};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+const MAX_APPROVALS: usize = 64;
+const MAX_PROFILES: usize = 64;
+const APPROVAL_SECONDS: i64 = 60;
+const PATH: &str = "/v1/mesh/browser-extension";
+type HttpResult<T> = Result<T, StatusCode>;
+
+/// This first admission slice keeps grants within one server process. A restart drops all grants.
+#[derive(Default)]
+pub(super) struct Profiles(Mutex<Grants>);
+
+#[derive(Default)]
+struct Grants {
+    approvals: HashMap<String, Approval>,
+    profiles: HashMap<String, Profile>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct WebSession {
+    user: String,
+    hash: String,
+}
+
+#[derive(Clone)]
+struct Approval {
+    session: WebSession,
+    key: [u8; 32],
+    expires: i64,
+}
+
+struct Profile {
+    session: WebSession,
+    key: [u8; 32],
+    expires: i64,
+}
+
+impl Profiles {
+    /// Remove pending and completed grants after the matching sign-out commits.
+    pub(super) fn revoke_session(&self, hash: &str) {
+        let mut grants = self.0.lock().unwrap();
+        grants
+            .approvals
+            .retain(|_, grant| grant.session.hash != hash);
+        grants
+            .profiles
+            .retain(|_, profile| profile.session.hash != hash);
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Key {
+    public_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Id {
+    id: String,
+}
+
+pub(super) fn router(auth: Auth) -> Router {
+    Router::new()
+        .route(&format!("{PATH}/approve"), post(approve))
+        .route(&format!("{PATH}/redeem"), post(redeem))
+        .route(&format!("{PATH}/status"), post(status))
+        .route(&format!("{PATH}/revoke"), post(revoke))
+        .layer(DefaultBodyLimit::max(1024))
+        .layer(middleware::map_response(http::no_store))
+        .with_state(auth)
+}
+
+/// A web page needs the normal unlocked session and the deployment's exact Origin.
+async fn web_session(auth: &Auth, headers: &HeaderMap, now: i64) -> HttpResult<WebSession> {
+    if headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        != Some(auth.origin())
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let cookie = http::cookie(headers).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let session = auth.session(cookie, now).await.map_err(authority_error)?;
+    Ok(WebSession {
+        user: session.user_id,
+        hash: crypto::hash(cookie),
+    })
+}
+
+fn authority_error(error: super::Error) -> StatusCode {
+    match error {
+        super::Error::Denied => StatusCode::UNAUTHORIZED,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+fn public_key(body: &Key) -> HttpResult<[u8; 32]> {
+    B64.decode(&body.public_key)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or(StatusCode::BAD_REQUEST)
+}
+
+fn now(auth: &Auth) -> HttpResult<i64> {
+    http::current_time(auth).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+/// Reuse the ordinary authority read. The extension never gets the session cookie.
+async fn session_expiry(auth: &Auth, session: &WebSession, time: i64) -> HttpResult<i64> {
+    auth.live_expiry_for_hash(session.hash.clone(), &session.user, time, ())
+        .await
+        .map_err(authority_error)
+}
+
+async fn approve(
+    State(auth): State<Auth>,
+    headers: HeaderMap,
+    Json(body): Json<Key>,
+) -> HttpResult<Json<Value>> {
+    let time = now(&auth)?;
+    let session = web_session(&auth, &headers, time).await?;
+    let key = public_key(&body)?;
+    let ticket = crypto::random();
+    {
+        let mut grants = auth.extension_profiles.0.lock().unwrap();
+        grants.approvals.retain(|_, grant| grant.expires > time);
+        if grants.approvals.len() == MAX_APPROVALS {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        grants.approvals.insert(
+            crypto::hash(&ticket),
+            Approval {
+                session: session.clone(),
+                key,
+                expires: time + APPROVAL_SECONDS,
+            },
+        );
+    }
+    // If logout committed before insertion, the database check also refuses the ticket.
+    session_expiry(&auth, &session, now(&auth)?).await?;
+    Ok(Json(json!({ "ticket": ticket })))
+}
+
+fn proof_headers(headers: &HeaderMap) -> HttpResult<(&str, [u8; 64])> {
+    let ticket = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Infraternal-Extension "))
+        .filter(|value| value.len() == 43)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let proof = headers
+        .get("x-infraternal-proof")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| B64.decode(value).ok())
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    Ok((ticket, proof))
+}
+
+/// Verify the exact bytes signed by the installation before using up the one-use ticket.
+async fn redeem(
+    State(auth): State<Auth>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> HttpResult<Json<Value>> {
+    let (ticket, proof) = proof_headers(&headers)?;
+    let time = now(&auth)?;
+    let ticket_hash = crypto::hash(ticket);
+    let approval = auth
+        .extension_profiles
+        .0
+        .lock()
+        .unwrap()
+        .approvals
+        .get(&ticket_hash)
+        .filter(|grant| grant.expires > time)
+        .cloned()
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let body = std::str::from_utf8(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let key: Key = serde_json::from_str(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if public_key(&key)? != approval.key {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let transcript = serde_json::to_vec(&[
+        "infraternal.browser-extension.v1",
+        auth.origin(),
+        "redeem",
+        ticket,
+        body,
+    ])
+    .map_err(|_| StatusCode::BAD_REQUEST)?;
+    UnparsedPublicKey::new(&ED25519, approval.key)
+        .verify(&transcript, &proof)
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+
+    let expires = session_expiry(&auth, &approval.session, now(&auth)?).await?;
+    let time = now(&auth)?;
+    let mut grants = auth.extension_profiles.0.lock().unwrap();
+    // Recheck under the same lock used by logout. Two redemptions can verify but only one commits.
+    let approved = grants
+        .approvals
+        .remove(&ticket_hash)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if approved.expires <= time || expires <= time {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if let Some((id, profile)) = grants
+        .profiles
+        .iter_mut()
+        .find(|(_, profile)| profile.key == approved.key && profile.session == approved.session)
+    {
+        profile.expires = expires;
+        return Ok(Json(json!({ "id": id })));
+    }
+    grants.profiles.retain(|_, profile| profile.expires > time);
+    if grants.profiles.len() == MAX_PROFILES {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let id = crypto::random();
+    grants.profiles.insert(
+        id.clone(),
+        Profile {
+            session: approved.session,
+            key: approved.key,
+            expires,
+        },
+    );
+    Ok(Json(json!({ "id": id })))
+}
+
+/// The tab can distinguish a live profile from stale extension storage after a restart or logout.
+async fn status(
+    State(auth): State<Auth>,
+    headers: HeaderMap,
+    Json(body): Json<Id>,
+) -> HttpResult<Json<Value>> {
+    let time = now(&auth)?;
+    let caller = web_session(&auth, &headers, time).await?;
+    let owner = auth
+        .extension_profiles
+        .0
+        .lock()
+        .unwrap()
+        .profiles
+        .get(&body.id)
+        .filter(|profile| profile.session.user == caller.user)
+        .map(|profile| profile.session.clone())
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let expires = match session_expiry(&auth, &owner, now(&auth)?).await {
+        Err(StatusCode::UNAUTHORIZED) => return Err(StatusCode::NOT_FOUND),
+        result => result?,
+    };
+    let mut grants = auth.extension_profiles.0.lock().unwrap();
+    let profile = grants
+        .profiles
+        .get_mut(&body.id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    profile.expires = expires;
+    Ok(Json(json!({ "id": body.id })))
+}
+
+/// An authenticated account can unlink its installation from another browser session.
+async fn revoke(
+    State(auth): State<Auth>,
+    headers: HeaderMap,
+    Json(body): Json<Id>,
+) -> HttpResult<StatusCode> {
+    let caller = web_session(&auth, &headers, now(&auth)?).await?;
+    let mut grants = auth.extension_profiles.0.lock().unwrap();
+    if !grants
+        .profiles
+        .get(&body.id)
+        .is_some_and(|profile| profile.session.user == caller.user)
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    grants.profiles.remove(&body.id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+        response::Response,
+    };
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use tower::ServiceExt;
+
+    const ORIGIN: &str = "https://auth.example.test";
+    const NOW: i64 = 1_800_000_000;
+
+    async fn post(app: &Router, action: &str, headers: &HeaderMap, body: &str) -> Response {
+        let mut request = Request::post(format!("{PATH}/{action}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        request.headers_mut().extend(headers.clone());
+        app.clone().oneshot(request).await.unwrap()
+    }
+
+    async fn field(response: Response, field: &str) -> String {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()[field]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn profile_proof_is_one_use_and_sign_out_revokes_pending_and_active_profiles() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let auth = Auth::new(pool.clone(), "auth.example.test", ORIGIN)
+            .await
+            .unwrap();
+        auth.set_test_http_time(NOW);
+        let token = "s".repeat(43);
+        let other = "t".repeat(43);
+        let expiry = NOW + 30 * 86_400;
+        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('u','owner',1,'unused','owner','Owner')")
+            .execute(&pool).await.unwrap();
+        for (value, seq) in [(&token, 1), (&other, 2)] {
+            sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,login_sequence,unlocked) VALUES (?,'u','browser',?,?,?,1)")
+                .bind(crypto::hash(value)).bind(expiry).bind(NOW).bind(seq)
+                .execute(&pool).await.unwrap();
+        }
+        let app = http::router(auth.clone());
+        let web_headers = |value: &str, seq| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ORIGIN, ORIGIN.parse().unwrap());
+            headers.insert(
+                header::COOKIE,
+                format!("__Host-infraternal-session-{seq}-{expiry}={value}")
+                    .parse()
+                    .unwrap(),
+            );
+            headers
+        };
+        let web = web_headers(&token, 1);
+        let observer = web_headers(&other, 2);
+        let key = Ed25519KeyPair::from_seed_unchecked(&[23; 32]).unwrap();
+        let body = json!({"public_key": B64.encode(key.public_key().as_ref())}).to_string();
+        let signed = |ticket: &str, signed_body: &str| {
+            let transcript = serde_json::to_vec(&[
+                "infraternal.browser-extension.v1",
+                ORIGIN,
+                "redeem",
+                ticket,
+                signed_body,
+            ])
+            .unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Infraternal-Extension {ticket}").parse().unwrap(),
+            );
+            headers.insert(
+                "x-infraternal-proof",
+                B64.encode(key.sign(&transcript).as_ref()).parse().unwrap(),
+            );
+            headers
+        };
+
+        let mut cross_site = web.clone();
+        cross_site.insert(
+            header::ORIGIN,
+            "https://other.example.test".parse().unwrap(),
+        );
+        assert_eq!(
+            post(&app, "approve", &cross_site, &body).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let ticket = field(post(&app, "approve", &web, &body).await, "ticket").await;
+        let tampered = format!(" {body}");
+        assert_eq!(
+            post(&app, "redeem", &signed(&ticket, &body), &tampered)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        assert_eq!(
+            post(&app, "redeem", &observer, &body).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let proof = signed(&ticket, &body);
+        let redeemed = post(&app, "redeem", &proof, &body).await;
+        let id = field(redeemed, "id").await;
+        assert_eq!(
+            post(&app, "redeem", &proof, &body).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let id_body = json!({ "id": id }).to_string();
+        assert_eq!(
+            field(post(&app, "status", &observer, &id_body).await, "id").await,
+            id
+        );
+
+        assert_eq!(
+            post(&app, "revoke", &observer, &id_body).await.status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            post(&app, "status", &observer, &id_body).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        let again = field(post(&app, "approve", &web, &body).await, "ticket").await;
+        let active_id = field(
+            post(&app, "redeem", &signed(&again, &body), &body).await,
+            "id",
+        )
+        .await;
+        let pending = field(post(&app, "approve", &web, &body).await, "ticket").await;
+
+        auth.logout(&token).await.unwrap();
+        assert_eq!(
+            post(&app, "redeem", &signed(&pending, &body), &body)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let active_body = json!({ "id": active_id }).to_string();
+        assert_eq!(
+            post(&app, "status", &observer, &active_body).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+}

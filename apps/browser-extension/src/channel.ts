@@ -33,6 +33,43 @@ export function isMuxBuffer(value: unknown): value is ArrayBuffer {
 export const record = (value: unknown): Record<string, unknown> | undefined =>
   typeof value === "object" && value !== null ? value as Record<string, unknown> : undefined;
 
+/** The first message on a product port. Rebuild it before crossing into the extension. */
+export type Request =
+  | { type: "status" | "identity" }
+  | { type: "pause" | "signed-out"; id?: string }
+  | { type: "resume"; id: string }
+  | { type: "redeem"; ticket: string }
+  | { type: "open"; id: string; ticket: string };
+
+/** Only recognized, size-checked fields cross the page and worker boundary. */
+export function readRequest(value: unknown): Request | undefined {
+  const input = record(value);
+  switch (input?.type) {
+    case "status":
+    case "identity":
+      return { type: input.type };
+    case "pause":
+    case "signed-out":
+      if (input.id === undefined) return { type: input.type };
+      if (isProfileId(input.id)) return { type: input.type, id: input.id };
+      return;
+    case "resume":
+      if (isProfileId(input.id)) return { type: input.type, id: input.id };
+      return;
+    case "redeem":
+      if (isTicket(input.ticket)) return { type: input.type, ticket: input.ticket };
+      return;
+    case "open":
+      if (isProfileId(input.id) && isTicket(input.ticket)) return { type: input.type, id: input.id, ticket: input.ticket };
+  }
+}
+
+/** Stop work has its own capacity so a burst of ordinary requests cannot hold it back. */
+export function requestLane(request: Request): "stop" | "terminal" | "control" {
+  if (request.type === "pause" || request.type === "signed-out") return "stop";
+  return request.type === "open" ? "terminal" : "control";
+}
+
 /** Parse a deployment origin without accepting userinfo, paths, or non-TLS endpoints. */
 export function deploymentOrigin(input: string): string {
   const url = new URL(input);
@@ -42,7 +79,8 @@ export function deploymentOrigin(input: string): string {
   return url.origin;
 }
 
-/** Browser host permission patterns do not take a port, so the receiver still checks the exact origin. */
-export function hostPattern(origin: string): string {
-  return `https://${new URL(origin).hostname}/*`;
+/** Firefox requires a host-only pattern. Chromium can constrain the browser grant to one port. */
+export function hostPattern(origin: string, exactPort = false): string {
+  const url = new URL(origin);
+  return `https://${url.hostname}${exactPort ? ":" + (url.port || "443") : ""}/*`;
 }

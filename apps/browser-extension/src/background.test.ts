@@ -15,6 +15,7 @@ let fetchStarted: ReturnType<typeof Promise.withResolvers<AbortSignal | null | u
 
 mock.module("./browser", () => ({
   origin,
+  hostGrant: { origins: [origin + "/*"] },
   extension: {
     runtime: { onConnect: { addListener(fn: typeof accept) { accept = fn; } } },
     action: { onClicked: { addListener() {} } },
@@ -107,4 +108,49 @@ test("a lost committed reply keeps the identity for explicit recovery with a fre
   retry.send({ type: "confirm", id: profileId });
   await drain();
   expect(stored).toEqual({ ...key, id: profileId, paused: false });
+});
+
+test("a pending approval times out and leaves the saved identity paused", async () => {
+  const tab = port();
+  tab.send({ type: "redeem", ticket });
+  const signal = await fetchStarted.promise;
+  expect(signal).toBeDefined();
+  await new Promise<void>((resolve) => signal!.addEventListener("abort", () => resolve(), { once: true }));
+  fetchReply.resolve(reply());
+  await drain();
+  expect(stored).toEqual(key);
+}, 3500);
+
+test("Pause stops pending enrollment without queuing behind its fetch", async () => {
+  const tab = port();
+  tab.send({ type: "redeem", ticket });
+  const signal = await fetchStarted.promise;
+  const pause = port();
+  pause.send({ type: "pause" });
+  expect(await pause.response).toEqual({ type: "result", result: { paused: true } });
+  expect(signal?.aborted).toBe(true);
+  fetchReply.resolve(reply());
+  await drain();
+  expect(stored).toEqual(key);
+}, 500);
+
+test("a matching account-side unlink clears local authority so the installation can re-link", async () => {
+  stored = { ...key, id: profileId, paused: false };
+  const unlink = port();
+  unlink.send({ type: "signed-out", id: profileId });
+  expect(await unlink.response).toEqual({ type: "result", result: {} });
+  expect(stored).toBeUndefined();
+  const identity = port();
+  identity.send({ type: "identity" });
+  expect(await identity.response).toEqual({ type: "result", result: { publicKey: key.publicKey } });
+  expect(stored).toEqual(key);
+});
+
+test("a large approval reply cannot become a profile", async () => {
+  const tab = port();
+  tab.send({ type: "redeem", ticket });
+  const signal = await fetchStarted.promise;
+  fetchReply.resolve(new Response(JSON.stringify({ id: profileId, padding: "x".repeat(1024) })));
+  await new Promise<void>((resolve) => signal!.addEventListener("abort", () => resolve(), { once: true }));
+  expect(stored).toEqual(key);
 });

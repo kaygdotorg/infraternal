@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Admit only approved product tabs and stop all peer traffic on pause, revoke, or tab departure. */
-import { extension, origin, type Port } from "./browser";
-import { EXTENSION_CHANNEL, hostPattern, isMuxBuffer, isProfileId, isTicket, record } from "./channel";
+import { extension, hostGrant, origin, type Port } from "./browser";
+import { EXTENSION_CHANNEL, isMuxBuffer, isProfileId, readRequest, record, requestLane, type Request } from "./channel";
 import { openExtensionPeer } from "./engine";
 import { ExtensionPeer } from "./peer";
 import { createProfile, readProfile, saveProfile, sign } from "./profile";
@@ -15,17 +15,20 @@ let profileChange: Promise<unknown> = Promise.resolve();
 /** One enrollment per installation, including time spent waiting for the tab to acknowledge. */
 let enrollment: AbortController | undefined;
 
+/** Bound admitted work across all product tabs. The isolated script validates before opening a port. */
+const limits = { terminal: 32, control: 8, stop: 8 };
+const active = { terminal: 0, control: 0, stop: 0 };
+let opening = 0;
+
 function changeProfile<T>(change: () => Promise<T>): Promise<T> {
   const result = profileChange.then(change);
   profileChange = result.catch(() => {});
   return result;
 }
 
-/** The browser grant covers HTTPS on the configured host. Sender checks pin the exact origin. */
-const hostGrant = { origins: [hostPattern(origin)] };
-
 /** Invoke only from the toolbar gesture so the browser can grant the optional host access. */
 async function openProduct(request: boolean): Promise<void> {
+  if (!origin || !hostGrant) return;
   const allowed = request
     ? await extension.permissions.request(hostGrant)
     : await extension.permissions.contains(hostGrant);
@@ -51,7 +54,7 @@ function stopTerminals(id?: string): void {
 }
 
 /** Handle profile controls without handing the tab a reusable authentication credential. */
-async function control(message: Record<string, unknown>): Promise<unknown> {
+async function control(message: Request): Promise<unknown> {
   let profile = await readProfile();
   switch (message.type) {
     case "status":
@@ -103,6 +106,7 @@ async function readApproval(response: Response, signal: AbortSignal): Promise<st
 
 /** Obtain a receipt without writing local authority before the initiating tab sees it. */
 async function prepareEnrollment(ticket: string, signal: AbortSignal): Promise<Profile & { id: string }> {
+  if (!origin || !hostGrant) throw new Error("Deployment access unavailable");
   await profileChange;
   const profile = await readProfile();
   if (!profile || profile.id || !(await extension.permissions.contains(hostGrant))) throw new Error("Invalid approval");
@@ -121,7 +125,7 @@ async function prepareEnrollment(ticket: string, signal: AbortSignal): Promise<P
 
 /** Bind a port to one terminal or one profile operation and refuse untrusted binary input. */
 function accept(port: Port): void {
-  if (port.name !== EXTENSION_CHANNEL || port.sender?.frameId !== 0 ||
+  if (!origin || !hostGrant || opening >= 16 || port.name !== EXTENSION_CHANNEL || port.sender?.frameId !== 0 ||
     !port.sender.tab || port.sender.tab.incognito || !port.sender.url ||
     new URL(port.sender.url).origin !== origin) {
     port.disconnect();
@@ -131,13 +135,20 @@ function accept(port: Port): void {
   let current: ExtensionPeer | undefined;
   let confirm: ((id: string) => void) | undefined;
   let cancel: (() => void) | undefined;
-  let used = false;
+  let lane: ReturnType<typeof requestLane> | undefined;
+  let holdLane = false;
+  opening++;
+  /** No browser connection may occupy an unclassified port indefinitely. */
+  const openingDeadline = setTimeout(() => stop(), 1000);
   let closed = false;
   let disconnected = false;
   /** Let native port disconnects and explicit Pause share the same close path. */
   const stop = () => {
     if (closed) return;
     closed = true;
+    clearTimeout(openingDeadline);
+    if (!lane) opening--;
+    else if (!holdLane) active[lane]--;
     cancel?.();
     terminals.delete(stop);
     if (current) current.stop();
@@ -151,14 +162,21 @@ function accept(port: Port): void {
     if (closed) return;
     const message = record(raw);
     if (!message) return;
-    if (used) {
+    if (lane) {
       if (message.type === "bytes" && isMuxBuffer(message.bytes)) current?.send(message.bytes);
       if (message.type === "confirm" && isProfileId(message.id)) confirm?.(message.id);
       return;
     }
-    used = true;
-    if (message.type === "open" && isProfileId(message.id) && isTicket(message.ticket)) {
-      const { id, ticket } = message;
+    const request = readRequest(message);
+    if (!request) { stop(); return; }
+    const nextLane = requestLane(request);
+    if (active[nextLane] >= limits[nextLane]) { stop(); return; }
+    clearTimeout(openingDeadline);
+    opening--;
+    lane = nextLane;
+    active[lane]++;
+    if (request.type === "open") {
+      const { id, ticket } = request;
       terminals.set(stop, id);
       current = new ExtensionPeer(async (signal) => {
         await profileChange;
@@ -171,6 +189,7 @@ function accept(port: Port): void {
         return openExtensionPeer(origin, ticket, (body) => sign(profile, origin, "lease", ticket, body), signal);
       }, (event) => {
         if (event.type === "closed") {
+          if (!closed && lane) active[lane]--;
           closed = true;
           terminals.delete(stop);
         }
@@ -183,7 +202,7 @@ function accept(port: Port): void {
       return;
     }
 
-    if (message.type === "redeem" && isTicket(message.ticket)) {
+    if (request.type === "redeem") {
       if (enrollment) { stop(); return; }
       const operation = new AbortController();
       enrollment = operation;
@@ -195,7 +214,7 @@ function accept(port: Port): void {
         if (enrollment === operation) enrollment = undefined;
       };
       signal.addEventListener("abort", stop, { once: true });
-      void prepareEnrollment(message.ticket, signal).then((profile) => {
+      void prepareEnrollment(request.ticket, signal).then((profile) => {
         signal.throwIfAborted();
         confirm = (id) => {
           if (id !== profile.id) { stop(); return; }
@@ -216,15 +235,19 @@ function accept(port: Port): void {
       return;
     }
 
-    if (message.type === "pause" || message.type === "signed-out") {
-      if (message.id === undefined) enrollment?.abort();
-      if (isProfileId(message.id)) stopTerminals(message.id);
+    if (request.type === "pause" || request.type === "signed-out") {
+      if (request.id === undefined) enrollment?.abort();
+      else stopTerminals(request.id);
     }
-    const change = changeProfile(() => control(message));
+    holdLane = true;
+    const change = changeProfile(() => control(request));
     void change.then(
       (result) => { if (!closed) port.postMessage({ type: "result", result }); },
       () => { if (!closed) port.postMessage({ type: "refused" }); },
-    ).catch(() => {}).finally(stop);
+    ).catch(() => {}).finally(() => {
+      active[nextLane]--;
+      stop();
+    });
   });
 }
 
@@ -234,7 +257,7 @@ extension.commands.onCommand.addListener((command) => {
   if (command === "open-product") void openProduct(false).catch(() => {});
 });
 extension.permissions.onRemoved.addListener(({ origins }) => {
-  if (origins?.includes(hostGrant.origins[0]!)) {
+  if (hostGrant && origins?.includes(hostGrant.origins[0]!)) {
     enrollment?.abort();
     stopTerminals();
   }

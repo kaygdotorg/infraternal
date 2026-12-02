@@ -1,21 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-/** Bundle a common extension for the two Manifest V3 background hosts. */
-import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
+/** Bundle the same source for both MV3 targets and produce stable, unsigned release inputs. */
+import { chmod, copyFile, mkdir, mkdtemp, rm, utimes } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { deploymentOrigin, hostPattern } from "./src/channel";
 import pkg from "./package.json";
 
-/** Produce the minimum permissions and event contexts for each browser. */
-function manifest(browser: "chromium" | "firefox", origin: string) {
+const firefoxId = "browser-peer@infraternal.com";
+const firefoxFeed = "https://infraternal.com/releases/browser-extension/firefox/updates.json";
+type Browser = "chromium" | "firefox";
+
+function manifest(browser: Browser, version: string, grant: string | undefined, release: boolean) {
   return {
     manifest_version: 3,
     name: "infraternal",
-    version: pkg.version,
+    description: "Connect a browser profile to your infraternal account.",
+    version,
     incognito: "not_allowed",
-    action: { default_title: "Open infraternal" },
+    action: { default_title: "Open infraternal", default_icon: { 32: "icon-32.png" } },
+    icons: { 32: "icon-32.png", 192: "icon-192.png" },
     commands: { "open-product": { description: "Open infraternal" } },
     permissions: ["scripting"],
-    optional_host_permissions: [hostPattern(origin)],
+    optional_host_permissions: grant ? [grant] : [],
     content_security_policy: { extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" },
     ...(browser === "chromium" ? {
       background: { service_worker: "background.js", type: "module" },
@@ -24,21 +29,56 @@ function manifest(browser: "chromium" | "firefox", origin: string) {
     } : {
       background: { scripts: ["background.js"], type: "module" },
       browser_specific_settings: {
-        gecko: { id: "browser-peer@infraternal.com", strict_min_version: "140.0", data_collection_permissions: { required: ["none"] } },
+        gecko: {
+          id: firefoxId,
+          strict_min_version: "140.0",
+          ...(release ? { update_url: firefoxFeed } : {}),
+          data_collection_permissions: { required: ["authenticationInfo"] },
+        },
       },
     }),
   };
 }
 
-const [input, output = "dist"] = Bun.argv.slice(2);
-if (!input) throw new Error("Usage: bun run build.ts https://your-deployment.example [output]");
-/** One configured deployment is compiled into each target. */
-const origin = deploymentOrigin(input);
+const [input, output = "dist", releaseVersion, ...extra] = Bun.argv.slice(2);
+const release = input === "--release";
+const version = release ? releaseVersion : pkg.version;
+if (!input || extra.length || (!release && releaseVersion) || !version ||
+    !/^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/.test(version) ||
+    version === "0.0.0" || version.split(".").some((part) => Number(part) > 65_535)) {
+  throw new Error("Use: bun run build.ts <HTTPS deployment> [output] or bun run build.ts --release <output> <major.minor.patch>");
+}
 
-/** Build the same entry points for both browsers with the right module settings. */
-async function build(browser: "chromium" | "firefox"): Promise<void> {
-  const outdir = join(output, browser);
+const origin = release ? undefined : deploymentOrigin(input);
+const root = resolve(output);
+await mkdir(root, { recursive: true });
+
+/** Pin ZIP entry order, timestamps, modes and compression so time and directory do not change the archive. */
+async function archive(directory: string, finalPath: string): Promise<void> {
+  const entries = ["background.js", "content.js", "icon-192.png", "icon-32.png", "manifest.json"];
+  const epoch = new Date("2000-01-01T00:00:00Z");
+  for (const entry of entries) {
+    const path = join(directory, entry);
+    await chmod(path, 0o644);
+    await utimes(path, epoch, epoch);
+  }
+  const scratch = await mkdtemp(join(root, ".extension-"));
+  try {
+    const file = join(scratch, "input.zip");
+    const zip = Bun.spawnSync(["zip", "-0", "-D", "-X", "-q", file, ...entries], {
+      cwd: directory, env: { PATH: process.env.PATH, TZ: "UTC" }, stderr: "inherit",
+    });
+    if (zip.exitCode !== 0) throw new Error("Could not create the extension ZIP");
+    await copyFile(file, finalPath);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+async function build(browser: Browser): Promise<void> {
+  const outdir = join(root, browser);
   await mkdir(outdir, { recursive: true });
+  const grant = origin ? hostPattern(origin, browser === "chromium") : undefined;
   const result = await Bun.build({
     entrypoints: ["src/background.ts", "src/content.ts"],
     target: "browser",
@@ -46,10 +86,22 @@ async function build(browser: "chromium" | "firefox"): Promise<void> {
     format: "iife",
     minify: true,
     naming: { asset: "[name].[ext]" },
-    define: { DEPLOYMENT_ORIGIN: JSON.stringify(origin) },
+    define: {
+      DEPLOYMENT_ORIGIN: origin ? JSON.stringify(origin) : "undefined",
+      DEPLOYMENT_GRANT: grant ? JSON.stringify(grant) : "undefined",
+    },
   });
   if (!result.success) throw new AggregateError(result.logs, `${browser} build failed`);
-  await Bun.write(join(outdir, "manifest.json"), JSON.stringify(manifest(browser, origin), null, 2) + "\n");
+  await Bun.write(join(outdir, "manifest.json"), JSON.stringify(manifest(browser, version!, grant, release), null, 2) + "\n");
+  await Promise.all([
+    copyFile("../tracer/icons/dark-32.png", join(outdir, "icon-32.png")),
+    copyFile("../tracer/icons/dark-192.png", join(outdir, "icon-192.png")),
+  ]);
+  if (release) {
+    const channel = browser === "chromium" ? "chrome-private" : "firefox-signing";
+    await archive(outdir, join(root, `infraternal-${channel}-${version}.zip`));
+  }
 }
 
+process.umask(0o022);
 await Promise.all([build("chromium"), build("firefox")]);

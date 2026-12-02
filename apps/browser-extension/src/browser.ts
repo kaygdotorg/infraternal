@@ -37,10 +37,12 @@ interface ExtensionBrowser {
 }
 
 /** The build replaces this constant with the single approved deployment for this package. */
-declare const DEPLOYMENT_ORIGIN: string;
+declare const DEPLOYMENT_ORIGIN: string | undefined;
+declare const DEPLOYMENT_GRANT: string | undefined;
 
 /** Compare the origin of every browser-supplied sender against the exact deployment. */
 export const origin = DEPLOYMENT_ORIGIN;
+export const hostGrant = DEPLOYMENT_GRANT && { origins: [DEPLOYMENT_GRANT] };
 
 /** Both manifest targets expose this promise-based subset. */
 const api = globalThis as typeof globalThis & { browser?: ExtensionBrowser; chrome: ExtensionBrowser };

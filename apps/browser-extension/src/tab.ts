@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Product-side bridge for a terminal action on a signed-in, visible tab. */
-import { EXTENSION_CHANNEL, isMuxBuffer, isProfileId, record } from "./channel";
+import { EXTENSION_CHANNEL, isMuxBuffer, isProfileId, record, type Request } from "./channel";
 
 /** Configuration and account actions available through the browser profile. */
-export type ProfileRequest =
-  | { type: "status" | "identity" }
-  | { type: "pause" | "signed-out"; id?: string }
-  | { type: "resume"; id: string }
-  | { type: "redeem"; ticket: string };
+export type ProfileRequest = Exclude<Request, { type: "open" }>;
 
 /** Open a one-use channel only when a product action needs the extension. */
-function requestPort(request: ProfileRequest | { type: "open"; id: string; ticket: string }): MessagePort {
+function requestPort(request: Request): MessagePort {
   const { port1, port2 } = new MessageChannel();
   window.postMessage({ channel: EXTENSION_CHANNEL, request }, location.origin, [port2]);
   return port1;

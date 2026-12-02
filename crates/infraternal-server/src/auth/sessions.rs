@@ -598,6 +598,7 @@ impl Auth {
         let session_hash = hash(token);
         let account = account.map(str::to_owned);
         let revocations = self.revocations.clone();
+        let extension_profiles = self.extension_profiles.clone();
         // Pool waiters remain cancellable. Only work that already owns a connection
         // is detached, so the pool also bounds unfinished logout tasks.
         let mut connection = self.pool.acquire().await?;
@@ -617,6 +618,7 @@ impl Auth {
             .fetch_all(&mut *connection)
             .await?;
             if let Some(user) = users.pop() {
+                extension_profiles.revoke_session(&session_hash);
                 revocations.publish(&user, Some(session_hash));
             }
             Ok(())
@@ -722,9 +724,19 @@ impl Auth {
         now: i64,
         hold: impl Send + 'static,
     ) -> impl std::future::Future<Output = Result<i64>> + Send + 'static {
+        self.live_expiry_for_hash(hash(token), user, now, hold)
+    }
+
+    /// Check the originating web session without storing its bearer with a browser profile.
+    pub(super) fn live_expiry_for_hash(
+        &self,
+        token_hash: String,
+        user: &str,
+        now: i64,
+        hold: impl Send + 'static,
+    ) -> impl std::future::Future<Output = Result<i64>> + Send + 'static {
         let pool = self.pool.clone();
         let db = self.db.clone();
-        let token_hash = hash(token);
         let user = user.to_owned();
         #[cfg(test)]
         let reads = self.authority_reads.clone();

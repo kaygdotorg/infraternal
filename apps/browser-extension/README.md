@@ -1,12 +1,23 @@
 # Browser extension peer
 
-J1601 implements the extension side of the account peer in [#580](https://git.kayg.org/kayg/infraternal/issues/580). It uses the same `packages/browser-peer` engine as the tab. The integration needs J1556's worker entry point, a deployment that supports extension profile admission, and the Connections and terminal callers described below.
+J1601 defines the extension side of the account peer in [#580](https://git.kayg.org/kayg/infraternal/issues/580).
+The target machine ends the tunnel. The current build refuses terminal
+admission until the shared engine and terminal caller connect to the extension.
 
 ## Build
 
-From this directory, run `bun test` and then `bun run build.ts https://your-deployment.example`. The package needs the shared browser peer source and its generated WASM. It produces `dist/chromium` and `dist/firefox`. Load the first directory unpacked. In Firefox, load the second directory's manifest temporarily from `about:debugging`. These directories are unsigned.
+Run `bun test` from this directory. For an unsigned developer preview, run
+`bun run build.ts https://your-deployment.example`. It builds
+`dist/chromium` and `dist/firefox`. In Chromium, load the first directory
+unpacked. In Firefox, load the second directory's manifest through
+`about:debugging`.
 
-Each build selects one HTTPS deployment provisionally. The toolbar action asks the browser for that host only. It registers a top-frame content script and opens the product. The worker and content script check the full origin including the port. They refuse private windows. The user can set the optional shortcut in their browser. Chromium 148 or later supplies structured clone for binary frames. Firefox already uses structured clone. Both browsers copy the frame at the extension process boundary.
+A preview selects one HTTPS deployment for the toolbar. The toolbar asks
+for optional host permission on a user gesture. Chromium asks for the
+selected HTTPS host and port. Firefox asks for HTTPS across ports on that
+host. Both browsers check the exact origin including port in the worker
+and the top-frame content script. Both refuse private windows. Chromium
+148 or later supplies structured clone for the binary port.
 
 ## Website releases and updates (D426, D427)
 
@@ -53,18 +64,26 @@ Check the next update from AMO before retiring the old feed.
 [Firefox feed retention](https://extensionworkshop.com/documentation/manage/updating-your-extension/) ·
 [Firefox channel transition](https://extensionworkshop.com/documentation/publish/distribute-manifest-versions/)
 
-The two channel inputs use the same JavaScript and WASM as the previews.
-They add the existing product icon and release metadata. The Firefox
-input uses the proposed stable feed at
+Run `bun run build.ts --release dist 0.1.1` to create reproducible, unsigned ZIP inputs.
+This build embeds no test or live deployment address. It installs with no
+host permission and leaves the toolbar flow off until setup can record the
+selected deployment. Both release channels remain off.
+
+Firefox uses `browser-peer@infraternal.com` and the stable HTTPS feed at
 `https://infraternal.com/releases/browser-extension/firefox/updates.json`.
-The release website currently rejects that feed path and serves a
-versioned XPI as `application/octet-stream`. Allow the exact feed path
-as mutable, and serve `.xpi` as `application/x-xpinstall`. Use the
-existing versioned release paths for the signed XPI. Confirm both
-response headers and Firefox's data transmission declaration before
-signing. The Chrome ZIP is an input for the private listing. Each input
-still targets the test deployment. A signed install and automatic
-update still need a release test.
+The website serves the exact feed with `Cache-Control: no-store` and
+versioned XPI downloads with `Content-Type: application/x-xpinstall`.
+The package test advances a private feed from 0.1.0 to 0.1.1 and verifies
+download bytes with a throwaway Ed25519 key. The browser-trusted update
+still needs Mozilla's unlisted signing service and the Chrome private listing.
+
+The Firefox declaration names `authenticationInfo`. Enrollment sends the
+installation public key, its signature, and a one-use approval ticket to
+the selected node. The worker omits cookies from that request. The private
+key stays in the browser. A future terminal build also needs to account for
+the transport's public keys, lease and encrypted terminal input and output
+in its release disclosure. This build transmits none of that terminal data.
+[Firefox data consent](https://extensionworkshop.com/documentation/develop/firefox-builtin-data-consent/)
 
 ## First use and link destination (D429)
 
@@ -98,14 +117,13 @@ independently once the account and terminal calls work.
 
 The product calls `src/tab.ts` from the account and terminal actions. A linked profile appears under its account. A new profile starts paused while enrollment is pending. After the person approves it in the product, the product passes the one-use ticket to the extension. Credentials used for signing into the product stay in that tab. Connection Details should identify the extension path and show the server path after a drop. A missing or refused extension route leaves the tab peer or server route available.
 
-- `identity` returns the extension's Ed25519 public key. Its private key is non-extractable and lives in extension IndexedDB. `status` returns the profile ID and paused state.
-- `redeem` redeems an approval ticket at `POST /v1/mesh/browser-extension/redeem`. A successful reply contains `{ "id": "<profile id>" }`. The server issues the ticket only after explicit approval in the account UI. Bind it to the authenticated account, the current session and the submitted public key. Keep the existing passkey policy.
-- The product requests a second, one-use terminal ticket from a signed-in, same-origin endpoint for the enrolled profile. Bind the ticket to the profile, the approved terminal action and the current account session. Construct `ExtensionTerminalSocket` with that profile ID and ticket. Attach the socket to the existing terminal multiplexer.
-- `POST /v1/mesh/browser-extension/lease` receives the shared engine's WireGuard and relay-signing public keys. Return its existing lease response shape with `relay_path: "/v1/mesh/browser-extension/relay"`. Require a valid terminal ticket and installation proof before issuing the lease or allocating a bridge. Apply the terminal action's usual access rules, including on attach. The extension-specific relay entrance uses signed lease and challenge admission. It needs no web session cookie or broad CORS grant. Apply an opening budget before authentication.
-- Both extension POSTs send `Authorization: Infraternal-Extension <ticket>` and `X-Infraternal-Proof: <base64url signature>`. Verify Ed25519 over the UTF-8 bytes of the exact JSON array `["infraternal.browser-extension.v1", origin, action, ticket, rawRequestBody]`. The action is `redeem` or `lease`. Recompute the origin from deployment configuration. Verify the signature before atomically consuming the ticket. A copied ticket alone is unusable.
-- `pause` closes the profile's active and pending terminals before storing the paused state. `resume` allows the next demand to open a fresh lease. After server sign-out commits, send `signed-out` with the current profile ID so the extension also deletes its local key. The server must revoke that profile with its web session and close active bridges on account-side revoke. Local cleanup alone cannot revoke the server grant.
+- `identity` returns the installation public key. Its private key lives in extension IndexedDB. Local `status` reports the profile ID and Pause state.
+- The deployment's same-origin `approve` endpoint binds a 60-second ticket to the public key and the current unlocked web session. The worker sends the ticket and Ed25519 proof to `redeem`. It signs the exact UTF-8 bytes of `["infraternal.browser-extension.v1", origin, "redeem", ticket, rawRequestBody]`. The server pins its configured origin and uses the ticket once.
+- The worker returns a receipt to the tab. Only that tab can confirm it on the same port before the enrollment deadline. A lost reply leaves the local key paused. A fresh approval for the same key and web session recovers the profile ID while the server still holds it. The preview server holds these grants in memory and requires a new approval after restart.
+- Account `status` verifies the profile's originating session. Account `revoke` removes the stored profile. Committed sign-out removes the session's pending approvals and profiles. Send `signed-out` to the worker after that commit. Pause and sign-out cancel pending enrollment as well as active ports. Account UI calls still need wiring.
+- The terminal caller will need a one-use ticket bound to the account, installation, target machine and requested shell. The target machine ends the tunnel. Relay admission must reject cookies alone. The extension opener must abort the relay handshake when its signal fires. A refused extension path leaves the existing tab and server paths available. Prove same-shell resume and fallback when wiring this caller.
 
-The extension opens a peer on an approved terminal action. Closing or hiding the tab, removing host permission, pausing or signing out cancels admission and closes active sockets. MV3 background eviction also closes the path. The next approved action can wake a fresh context. The extension uses no idle timer. J1556's shared engine currently runs a 10-second WireGuard timer while a socket is open. If a stop happens during the shared relay handshake, the adapter closes a late socket when that handshake settles. An abort hook in the shared handshake is needed to cancel that interval immediately.
+A toolbar click, a scoped profile operation, or traffic on an active port wakes the extension. Open and enrollment requests use one-shot deadlines. Live sockets must stop on Pause, sign-out, tab closure or hiding, and permission removal. There is no idle timer.
 
 D427 turns extension clipboard on for the focused Screen sharing viewer when the person copies or pastes. The product must pass a user copy or paste intent from that viewer. Recheck viewer focus before applying an asynchronous result and drop it if the viewer closed or lost focus. Reuse the browser's trusted paste event and gesture-backed copy path from J1567. The packaged extension still needs the product's viewer intent handoff. See the [J1567 clipboard measurements](https://git.kayg.org/kayg/infraternal/src/branch/j1567-clipboard-probe/research/clipboard-probe/REPORT.md).
 

@@ -104,11 +104,13 @@ impl HttpState {
 }
 
 fn router_with_state(state: HttpState) -> Router {
+    let profiles = super::extension_profiles::router(state.auth.clone());
     Router::new()
         .route("/auth/{action}", post(dispatch))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(axum::middleware::map_response(no_store))
         .with_state(state)
+        .merge(profiles)
 }
 
 // One typed body per action; unknown fields (including PRF/DEK plaintext) fail closed.
@@ -494,7 +496,7 @@ pub(crate) async fn refresh_api_cookie(
     refresh_session_cookie(&auth, &path, &headers, response).await
 }
 
-async fn no_store(mut response: Response) -> Response {
+pub(super) async fn no_store(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
