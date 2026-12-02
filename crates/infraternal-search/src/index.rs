@@ -122,11 +122,24 @@ fn has(text: &str, word: &str) -> bool {
 
 /// Find one exact or one-edit word in a normalized field.
 fn has_word(field: &str, word: &str, fuzzy: bool) -> bool {
-    has(field, word)
-        || (fuzzy
-            && field
-                .split_ascii_whitespace()
-                .any(|term| one_edit(word, term)))
+    if has(field, word) {
+        return true;
+    }
+    if !fuzzy {
+        return false;
+    }
+    let edges = edit_edges(word);
+    field.split_ascii_whitespace().any(|term| {
+        edges.is_none_or(|(prefix, suffix)| term.starts_with(prefix) || term.ends_with(suffix))
+            && one_edit(word, term)
+    })
+}
+
+/// A single edit leaves one edge intact when a whole scalar separates the edges.
+fn edit_edges(word: &str) -> Option<(&str, &str)> {
+    let (prefix_end, _) = word.char_indices().nth(2)?;
+    let (suffix_start, _) = word.char_indices().nth_back(1)?;
+    (prefix_end < suffix_start).then(|| (&word[..prefix_end], &word[suffix_start..]))
 }
 
 /// Whole query on one field.
@@ -188,6 +201,42 @@ mod tests {
                     edit_units(&units_a, &units_b),
                     "{a:?} {b:?}"
                 );
+            }
+        }
+    }
+
+    /// Each real edit preserves at least one edge, including edits beside surrogate pairs.
+    #[test]
+    fn edit_edges_keep_every_one_edit_match() {
+        let alphabet = ['a', 'β', '旅', '𐐀', '𐐁'];
+        for word in ["aβ旅𐐀z", "𐐀𐐁旅𐐀𐐁", "旅程日誌帳錄", "ab", "modes"] {
+            let chars: Vec<_> = word.chars().collect();
+            let mut candidates = vec![word.to_owned()];
+            for at in 0..=chars.len() {
+                for ch in alphabet {
+                    let mut insertion = chars.clone();
+                    insertion.insert(at, ch);
+                    candidates.push(insertion.iter().collect());
+                    if at < chars.len() {
+                        let mut substitution = chars.clone();
+                        substitution[at] = ch;
+                        candidates.push(substitution.iter().collect());
+                    }
+                }
+                if at < chars.len() {
+                    let mut deletion = chars.clone();
+                    deletion.remove(at);
+                    candidates.push(deletion.iter().collect());
+                }
+                if at + 1 < chars.len() {
+                    let mut swap = chars.clone();
+                    swap.swap(at, at + 1);
+                    candidates.push(swap.iter().collect());
+                }
+            }
+            for term in candidates {
+                let expected = term.contains(word) || one_edit(word, &term);
+                assert_eq!(has_word(&term, word, true), expected, "{word:?} {term:?}");
             }
         }
     }
