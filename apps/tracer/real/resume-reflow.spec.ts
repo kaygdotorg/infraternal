@@ -196,7 +196,7 @@ test("the repaint after a wider reopen replaces the screen within one painted fr
     await page.setViewportSize({ width: 1440, height: 852 });
     await page.goto(url);
     // The canvas exists once the terminal mounts; sample every frame from there, before the replay and the repaint.
-    await page.locator('.cl[data-view="console"] .terminal-host canvas').waitFor();
+    await page.locator('.cl[data-view="console"] .terminal-host canvas').first().waitFor();
     await installFrameSampler(page, 1);
     await page.evaluate(() => window.__repaintFrames!.arm(1));
     await expect.poll(() => connections.length).toBeGreaterThan(before);
