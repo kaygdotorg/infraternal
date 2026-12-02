@@ -129,6 +129,9 @@ struct M {
     conns: BTreeSet<(u8, u8, u8, i8)>,
     /// Permits signed and not yet presented: (generation, issued at, end signed).
     permits: BTreeSet<(u8, u8, u8)>,
+    /// Streams that were admitted and may be resumed with their expired permission
+    /// until their own end: (generation, end). Only the time scope uses it.
+    resumes: BTreeSet<(u8, u8)>,
     /// A server-route viewer is attached.
     viewer: bool,
     /// The shell the node opened: `Some(true)` runs as root, `Some(false)` as the
@@ -203,6 +206,7 @@ impl M {
             listening: false,
             conns: BTreeSet::new(),
             permits: BTreeSet::new(),
+            resumes: BTreeSet::new(),
             viewer: false,
             shell: None,
             host_has_account: true,
@@ -441,9 +445,24 @@ impl M {
                     let wall = s.skew;
                     if end > s.t {
                         s.conns.insert((generation, end, s.t, wall_end(end, wall)));
+                        if s.timed {
+                            s.resumes.insert((generation, end));
+                        }
                     }
                 }
                 next.push(s);
+            }
+            // A closed stream is resumed with its expired permission, within its end.
+            for &(generation, end) in &self.resumes {
+                if generation > self.denied
+                    && end > self.t
+                    && !self.conns.iter().any(|c| c.0 == generation)
+                {
+                    let mut s = self.clone();
+                    s.conns
+                        .insert((generation, end, s.t, wall_end(end, s.skew)));
+                    next.push(s);
+                }
             }
         }
         // Node: restore the saved view and publish it. With an endpoint the dial
@@ -521,7 +540,12 @@ impl M {
         // activity, so an active person's end is always far beyond a permit's
         // seven days; the model lets it move only before the first permit, where
         // it can still change what that permit is signed for.
-        if self.timed && self.alive && self.extensions < 1 && self.issues == 0 && self.issuing.is_none() {
+        if self.timed
+            && self.alive
+            && self.extensions < 1
+            && self.issues == 0
+            && self.issuing.is_none()
+        {
             let mut s = self.clone();
             s.signin_end += 1;
             s.extensions += 1;
@@ -613,6 +637,7 @@ impl M {
             }
         });
         s.permits.retain(|&(_, issued, _)| t < issued + PERMIT_LIFE);
+        s.resumes.retain(|&(_, end)| end > t);
         let retention = if fault == Fault::ShortRetention {
             1
         } else {
@@ -750,6 +775,7 @@ fn explore(fault: Fault, timed: bool) -> Result<usize, String> {
     let run = || {
         let mut seen = HashSet::new();
         let mut queue = VecDeque::new();
+        let mut next_report = 5_000_000;
         for https_only in [false, true] {
             let start = M::new(fault, https_only, timed);
             seen.insert(start.clone());
@@ -758,8 +784,13 @@ fn explore(fault: Fault, timed: bool) -> Result<usize, String> {
         while let Some(state) = queue.pop_front() {
             state.check();
             state.quiesce();
-            if seen.len() % 1_000_000 == 0 {
-                eprintln!("MODEL progress {fault:?} timed={timed}: {} seen, {} queued", seen.len(), queue.len());
+            if seen.len() >= next_report {
+                next_report += 5_000_000;
+                eprintln!(
+                    "MODEL progress {fault:?} timed={timed}: {} seen, {} queued",
+                    seen.len(),
+                    queue.len()
+                );
             }
             for next in state.steps() {
                 if seen.insert(next.clone()) {
