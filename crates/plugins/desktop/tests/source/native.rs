@@ -23,7 +23,6 @@ use infraternal_protocol::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    future::Future,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     sync::{
         Arc, Mutex, OnceLock,
