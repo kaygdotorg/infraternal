@@ -234,29 +234,41 @@ usable meanwhile, and each item can be changed without touching the rest.
   `terminal.login.revoke`), concurrently with a bound and a timeout for each
   send. The node closes every connection admitted under the sign-in (the shell
   keeps running), writes the denial durably and only then acknowledges; it keeps
-  it for 24 hours and refuses any permission that names it, so a node restart
+  it for 8 days and refuses any permission that names it, so a node restart
   keeps a denial it acknowledged. An unacknowledged end is kept in the database
   and retried after 5 seconds, 30 seconds, 5 minutes and then every 30 minutes,
-  for 24 hours. The number of rows and of pending ends is bounded; at the bound
+  for 8 days (longer than any bound below, so a node that returns is still cut). The number of rows and of pending ends is bounded; at the bound
   the coordinator refuses a new permission (the client uses another path) rather
   than drop a record. A node the coordinator cannot reach keeps its open
-  connections until the end arrives, and new ones are admitted until their
-  permission expires (at most 960 seconds by the node's clock). The node processes
+  connections until the end arrives or the connection reaches its local bound
+  of 7 days (the pass expiry, D432), whichever is first; the node closes it by
+  its own clock with no help from the coordinator. New connections are admitted
+  until their permission expires (at most 960 seconds by the node's clock). The node processes
   an expired permission only after reading a bounded payload and before it
   verifies it: the size bound comes first, the signature after.
 - **A narrowed login rule cuts exactly the admitted sessions it no longer
-  allows (D242).** When login rules or people change, the coordinator reads each
-  affected person's grant on each node again and checks every recorded session on
-  its own against the account its shell runs as (the node's default account needs
-  any non-empty grant). A session the rules no longer allow gets
-  `node.sign_in.end {"sign_in", "session"}` for that terminal only; a session an
-  earlier, wider rule allowed and the rules still allow is never cut, whatever
-  narrower permission was issued later. An own-name rule replaced by an explicit
-  rule for the same name changes nothing. A grant that only widens cuts nothing,
-  and a grant that cannot be read cuts nothing. An attach, direct or through the
-  server, is checked against the account the shell already runs as; a shell the
-  server did not record has no account on record and needs a non-empty grant (the
-  node checks the rest). The connections close and the shells keep running.
+  allows (D242).** Every commit of a login rule or a person bumps a durable rule
+  revision in the same transaction. The coordinator applies each revision
+  after it starts too, so a commit made while it was down or while a permission
+  was being issued is not missed. It reads each affected person's grant again
+  and checks every recorded session on its own against the account its shell
+  runs as; a session the rules no longer allow gets
+  `node.sign_in.end {"sign_in", "session", "through": N}` for that terminal only.
+  A grant that cannot be read cuts nothing and is retried.
+- **Authorizations are ordered.** Each permission carries a per-terminal
+  `generation`, recorded with its row in one transaction under an unchanged rule
+  revision. A cut says "through generation N": the node refuses and closes
+  generations up to N and leaves a higher one alone, so a restored rule issues
+  N+1 under the same sign-in and a late repeat of the old cut cannot kill it. A
+  whole-sign-in end (no `through`) is separate and covers every generation. A
+  node admits a connection and registers it for cuts under one lock, so an end
+  never falls between the check and the registration.
+- **A missing account is not safe.** A shell whose account is unknown (no
+  record, a NULL, or the default account the node resolved) needs the rule that
+  allows any account, on the direct path and the server path alike, until the
+  node reports the account it ran. New records store the resolved account, and
+  the node refuses a direct open of an account it does not have rather than fall
+  back to root. The connections close and the shells keep running.
 - **Permissions last 15 minutes and the client renews them silently.** The
   limit of section 2 stays. A client asks `session.permit` again before its
   permission expires, over the signed-in socket it already holds. Nothing is

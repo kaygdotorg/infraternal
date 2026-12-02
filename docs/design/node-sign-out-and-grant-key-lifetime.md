@@ -88,7 +88,7 @@ list that is only sometimes current is not a control.
    direct connection whose permission carries that `sign_in`. The shell keeps
    running (it does when a browser tab closes), so the person can sign in again
    and attach.
-5. **The node remembers the end.** It keeps a marker for `sign_in` for 24 hours
+5. **The node remembers the end.** It keeps a marker for `sign_in` for 8 days
    (as built) and refuses an admission that
    carries it. That closes the 960 s window for new connections.
 
@@ -96,7 +96,7 @@ list that is only sometimes current is not a control.
 
 - The push is idempotent and durable. The server keeps the undelivered
   `node.sign_in.end` for each host in its database and retries it (5 s, 30 s,
-  5 min, then every 30 min, for 24 h), woken by events and one timer for the
+  5 min, then every 30 min, for 8 days), woken by events and one timer for the
   earliest retry; an idle server has no wake-up. The node acknowledges an end only
   once it has stored it durably, so a node restart keeps a denial it acknowledged.
   Accepted by the owner (D432): while a node is unreachable the end waits, and the
@@ -104,8 +104,10 @@ list that is only sometimes current is not a control.
 - **Bound while partitioned from the server:**
   - New connection with a permission already issued: at most 960 s after the
     sign-out (its own expiry), as today.
-  - Connection already open: **no bound** until the link heals and the end is
-    delivered, or the shell ends, or either side drops.
+  - Connection already open: cut when the link heals and the end is delivered,
+    or at the connection's local bound of 7 days (the pass expiry, D432) by the
+    node's own clock, or when the shell ends or either side drops. The bound
+    needs no coordinator and no renewal.
 - A bound for open connections needs the node to ask for a fresh permission every
   T minutes over the open connection. After T without one it closes. That bounds
   the exposure to T, but it also ends a working session when the coordinator has
@@ -122,5 +124,5 @@ terms, so both stay best effort while partitioned.
 
 One extra payload field, one table, one control action, one node map from
 `sign_in` to connection handles (a few words per connection), and a marker
-for 24 hours. No extra round trip for a connection, and no work for a sign-out
+for 8 days. No extra round trip for a connection, and no work for a sign-out
 when the person has no direct connections.
