@@ -2336,6 +2336,7 @@ dependencies = [
  "infraternal-plugin-mesh",
  "infraternal-plugin-release",
  "infraternal-plugin-remote",
+ "infraternal-plugin-secrets",
  "infraternal-plugin-ssh",
  "infraternal-protocol",
  "infraternal-server",
@@ -2643,6 +2644,19 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "serde_json",
+]
+
+[[package]]
+name = "infraternal-secrets-wasm"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "infraternal-plugin-secrets",
+ "ring",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "zeroize",
 ]
 
 [[package]]

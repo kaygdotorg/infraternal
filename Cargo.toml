@@ -34,6 +34,7 @@ members = [
     "crates/plugins/release",
     "crates/plugins/desktop",
     "crates/plugins/secrets",
+    "crates/plugins/secrets/wasm",
 ]
 
 [workspace.package]

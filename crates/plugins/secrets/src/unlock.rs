@@ -24,6 +24,9 @@
 //!    trusted device encrypt `AccountDek` under the SAS-authenticated ECDH key.
 //!    The server sees only ciphertext and has at most one `1 / 2^33` guess.
 
+/// Unlocking a signed-in device by scanning its QR code with an unlocked one.
+pub mod qr;
+
 use crate::envelope::{
     VaultEnvelope, VaultId, VaultKey, account_key_binding, verify_and_open_vault_envelope,
 };
@@ -132,43 +135,105 @@ pub enum UnlockError {
     /// Underlying cryptographic primitive failed unexpectedly.
     #[error("cryptographic operation failed")]
     CryptoFailed,
+    /// The scanned text is not an unlock code of this app.
+    #[error("this is not an unlock code")]
+    InvalidQrCode,
+    /// The session already holds the account key, so there is nothing to ask for.
+    #[error("vault is already unlocked")]
+    AlreadyUnlocked,
+    /// The unlock code was made by the app of another server.
+    #[error("the unlock code belongs to another server")]
+    WrongServer,
+    /// This device already approved the code.
+    #[error("the unlock code was already used")]
+    AlreadyUsed,
     /// Vault envelope verification failed after unwrapping the vault key.
     #[error("vault envelope verification failed: {0}")]
     Envelope(#[from] crate::envelope::EnvelopeError),
 }
 
-/// A 32-byte account Data Encryption Key (`DEK`) from `contracts/keywrap.md`.
-///
-/// Zeroized automatically on drop and redacted from `Debug` output.
-#[derive(Clone)]
-pub struct AccountDek([u8; KEY_BYTES]);
+/// Thirty-two secret bytes in one place on the heap, wiped when dropped. Moving
+/// it moves a pointer, so no copy of the bytes is left behind, and it is filled
+/// in place. This matters in a browser, where freed memory and the stack stay
+/// readable in the module's memory.
+pub(crate) struct SecretBytes(Box<[u8; KEY_BYTES]>);
 
-impl Drop for AccountDek {
+impl SecretBytes {
+    /// Thirty-two zero bytes, to be filled in place.
+    pub(crate) fn zeroed() -> Self {
+        Self(Box::new([0u8; KEY_BYTES]))
+    }
+}
+
+impl Clone for SecretBytes {
+    fn clone(&self) -> Self {
+        let mut copy = Self::zeroed();
+        copy.copy_from_slice(self.as_slice());
+        copy
+    }
+}
+
+impl std::ops::Deref for SecretBytes {
+    type Target = [u8; KEY_BYTES];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SecretBytes {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for SecretBytes {
     fn drop(&mut self) {
         self.0.zeroize();
     }
 }
 
+/// A 32-byte account Data Encryption Key (`DEK`) from `contracts/keywrap.md`.
+///
+/// Held in one wiped place and redacted from `Debug` output.
+#[derive(Clone)]
+pub struct AccountDek(SecretBytes);
+
 impl ZeroizeOnDrop for AccountDek {}
 
 impl AccountDek {
-    /// Wraps raw 32-byte account DEK material.
+    /// Takes raw 32-byte account DEK material. The argument is wiped; the caller
+    /// wipes any copy of its own.
     #[must_use]
-    pub const fn from_bytes(bytes: [u8; KEY_BYTES]) -> Self {
-        Self(bytes)
+    pub fn from_bytes(mut bytes: [u8; KEY_BYTES]) -> Self {
+        let mut key = SecretBytes::zeroed();
+        key.copy_from_slice(&bytes);
+        bytes.zeroize();
+        Self(key)
+    }
+
+    /// Copies decrypted key material straight into its wiped place; `None` unless
+    /// it is 32 bytes.
+    pub(crate) fn from_slice(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != KEY_BYTES {
+            return None;
+        }
+        let mut key = SecretBytes::zeroed();
+        key.copy_from_slice(bytes);
+        Some(Self(key))
     }
 
     /// Generates a fresh random 32-byte account DEK.
     #[must_use]
     pub fn generate() -> Self {
-        let mut bytes = [0u8; KEY_BYTES];
-        rand::rng().fill_bytes(&mut bytes);
-        Self(bytes)
+        let mut key = SecretBytes::zeroed();
+        rand::rng().fill_bytes(key.as_mut_slice());
+        Self(key)
     }
 
     /// Borrows the raw 32-byte DEK for local cryptographic operations.
     #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; KEY_BYTES] {
+    pub fn as_bytes(&self) -> &[u8; KEY_BYTES] {
         &self.0
     }
 }
@@ -251,9 +316,7 @@ pub fn wrap_account_dek(
     rand::rng().fill_bytes(&mut nonce_bytes);
 
     let info = format!("infraternal/keywrap/v1|{user_id}|{}", kind.as_str());
-    let mut wrapping_key = hkdf_derive_32(Some(&salt), ikm, info.as_bytes())?;
-    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(wrapping_key));
-    wrapping_key.zeroize();
+    let cipher = derived_cipher(&salt, ikm, info.as_bytes())?;
 
     let ciphertext = cipher
         .encrypt(
@@ -289,9 +352,7 @@ pub fn unwrap_account_dek(
     let ciphertext: [u8; WRAP_CIPHERTEXT_BYTES] = decode_fixed_b64(&wrap.ciphertext, "ciphertext")?;
 
     let info = format!("infraternal/keywrap/v1|{user_id}|{}", kind.as_str());
-    let mut wrapping_key = hkdf_derive_32(Some(&salt), ikm, info.as_bytes())?;
-    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(wrapping_key));
-    wrapping_key.zeroize();
+    let cipher = derived_cipher(&salt, ikm, info.as_bytes())?;
 
     let plaintext = Zeroizing::new(
         cipher
@@ -304,11 +365,7 @@ pub fn unwrap_account_dek(
             )
             .map_err(|_| UnlockError::AuthenticationFailed)?,
     );
-    let dek_bytes: [u8; KEY_BYTES] = plaintext
-        .as_slice()
-        .try_into()
-        .map_err(|_| UnlockError::AuthenticationFailed)?;
-    Ok(AccountDek::from_bytes(dek_bytes))
+    AccountDek::from_slice(&plaintext).ok_or(UnlockError::AuthenticationFailed)
 }
 
 /// Encrypted personal [`VaultKey`] wrapped under the account's [`AccountDek`].
@@ -356,9 +413,7 @@ pub fn wrap_vault_key(
         vault_id.as_str()
     );
     let aad = format!("{info}|{binding}");
-    let mut wrapping_key = hkdf_derive_32(Some(&salt), account_dek.as_bytes(), info.as_bytes())?;
-    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(wrapping_key));
-    wrapping_key.zeroize();
+    let cipher = derived_cipher(&salt, account_dek.as_bytes(), info.as_bytes())?;
 
     let ciphertext = cipher
         .encrypt(
@@ -418,9 +473,7 @@ pub fn unwrap_vault_key(
         expected_vault_id.as_str()
     );
     let aad = format!("{info}|{}", wrap.account_key_binding);
-    let mut wrapping_key = hkdf_derive_32(Some(&salt), account_dek.as_bytes(), info.as_bytes())?;
-    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(wrapping_key));
-    wrapping_key.zeroize();
+    let cipher = derived_cipher(&salt, account_dek.as_bytes(), info.as_bytes())?;
 
     let plaintext = Zeroizing::new(
         cipher
@@ -897,11 +950,7 @@ impl PendingUnlockClient {
                 )
                 .map_err(|_| UnlockError::AuthenticationFailed)?,
         );
-        let dek_bytes: [u8; KEY_BYTES] = plaintext
-            .as_slice()
-            .try_into()
-            .map_err(|_| UnlockError::AuthenticationFailed)?;
-        Ok(AccountDek::from_bytes(dek_bytes))
+        AccountDek::from_slice(&plaintext).ok_or(UnlockError::AuthenticationFailed)
     }
 }
 
@@ -1189,9 +1238,7 @@ pub fn seal_account_dek_to_device(
     rand::rng().fill_bytes(&mut nonce_bytes);
 
     let info = format!("infraternal/secrets/device-seal/v1|{user_id}|{device_id}");
-    let mut wrapping_key = hkdf_derive_32(Some(&salt), device_key.as_bytes(), info.as_bytes())?;
-    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(wrapping_key));
-    wrapping_key.zeroize();
+    let cipher = derived_cipher(&salt, device_key.as_bytes(), info.as_bytes())?;
 
     let ciphertext = cipher
         .encrypt(
@@ -1239,9 +1286,7 @@ pub fn unseal_account_dek_from_device(
 
     let info =
         format!("infraternal/secrets/device-seal/v1|{expected_user_id}|{expected_device_id}");
-    let mut wrapping_key = hkdf_derive_32(Some(&salt), device_key.as_bytes(), info.as_bytes())?;
-    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(wrapping_key));
-    wrapping_key.zeroize();
+    let cipher = derived_cipher(&salt, device_key.as_bytes(), info.as_bytes())?;
 
     let plaintext = Zeroizing::new(
         cipher
@@ -1254,11 +1299,7 @@ pub fn unseal_account_dek_from_device(
             )
             .map_err(|_| UnlockError::AuthenticationFailed)?,
     );
-    let dek_bytes: [u8; KEY_BYTES] = plaintext
-        .as_slice()
-        .try_into()
-        .map_err(|_| UnlockError::AuthenticationFailed)?;
-    Ok(AccountDek::from_bytes(dek_bytes))
+    AccountDek::from_slice(&plaintext).ok_or(UnlockError::AuthenticationFailed)
 }
 
 /// Client-side vault unlock session enforcing that locked clients cannot open vaults.
@@ -1270,6 +1311,9 @@ pub struct VaultUnlockSession {
     user_id: String,
     device_id: String,
     state: VaultSessionState,
+    /// Checks and approves other devices' QR requests. It outlives locking, so a
+    /// code stays used.
+    qr_approver: qr::QrApprover,
 }
 
 /// Observable non-secret lock state of a [`VaultUnlockSession`].
@@ -1293,6 +1337,8 @@ enum VaultSessionState {
     LockedNoPrf,
     /// Waiting for a trusted device to approve `pending`.
     WaitingForApproval(Box<PendingUnlockClient>),
+    /// Showing a QR code and waiting for the phone that scans it.
+    WaitingForQr(Box<qr::QrNewDevice>),
     /// Holds the unlocked [`AccountDek`] in memory.
     Unlocked(AccountDek),
 }
@@ -1304,7 +1350,7 @@ impl std::fmt::Debug for VaultUnlockSession {
             .field("user_id", &self.user_id)
             .field("device_id", &self.device_id)
             .field("state", &self.lock_state())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -1320,6 +1366,7 @@ impl VaultUnlockSession {
             user_id: user_id.to_owned(),
             device_id: device_id.to_owned(),
             state: VaultSessionState::LockedAwaitingPasskey,
+            qr_approver: qr::QrApprover::new(user_id, device_id)?,
         })
     }
 
@@ -1329,7 +1376,9 @@ impl VaultUnlockSession {
         match &self.state {
             VaultSessionState::LockedAwaitingPasskey => VaultLockState::LockedAwaitingPasskey,
             VaultSessionState::LockedNoPrf => VaultLockState::LockedNoPrf,
-            VaultSessionState::WaitingForApproval(_) => VaultLockState::WaitingForApproval,
+            VaultSessionState::WaitingForApproval(_) | VaultSessionState::WaitingForQr(_) => {
+                VaultLockState::WaitingForApproval
+            }
             VaultSessionState::Unlocked(_) => VaultLockState::Unlocked,
         }
     }
@@ -1464,9 +1513,15 @@ impl VaultUnlockSession {
         pending.confirm_match_words(confirmed_words)
     }
 
-    /// Cancels or handles denial of an in-flight trusted-device approval request, staying locked.
+    /// Cancels or handles denial of a waiting approval or QR request, staying
+    /// locked. A session that waits for nothing is left as it is.
     pub fn cancel_or_deny_approval(&mut self) {
-        self.state = VaultSessionState::LockedNoPrf;
+        if matches!(
+            self.state,
+            VaultSessionState::WaitingForApproval(_) | VaultSessionState::WaitingForQr(_)
+        ) {
+            self.state = VaultSessionState::LockedNoPrf;
+        }
     }
 
     /// Completes an in-flight approval after explicit user match-word confirmation,
@@ -1510,6 +1565,102 @@ impl VaultUnlockSession {
         let seal = seal_account_dek_to_device(device_key, &dek, &self.user_id, &self.device_id)?;
         self.state = VaultSessionState::Unlocked(dek);
         Ok(seal)
+    }
+
+    /// Starts unlocking this device by QR code. Returns the message for the server.
+    ///
+    /// # Errors
+    /// Returns [`UnlockError`] if the session is already unlocked or the device
+    /// name is malformed.
+    pub fn start_qr_unlock(
+        &mut self,
+        device_name: &str,
+        now: i64,
+    ) -> Result<qr::QrStart, UnlockError> {
+        if matches!(self.state, VaultSessionState::Unlocked(_)) {
+            return Err(UnlockError::AlreadyUnlocked);
+        }
+        let pending = qr::QrNewDevice::start(&self.user_id, &self.device_id, device_name, now)?;
+        let message = pending.message().clone();
+        self.state = VaultSessionState::WaitingForQr(Box::new(pending));
+        Ok(message)
+    }
+
+    /// The text of the QR code to show while waiting.
+    ///
+    /// # Errors
+    /// Returns [`UnlockError::Locked`] if no QR request is waiting.
+    pub fn qr_unlock_text(&self, origin: &str) -> Result<Zeroizing<String>, UnlockError> {
+        let VaultSessionState::WaitingForQr(ref pending) = self.state else {
+            return Err(UnlockError::Locked);
+        };
+        pending.qr_text(origin)
+    }
+
+    /// Takes the server's record of the waiting QR request.
+    ///
+    /// # Errors
+    /// Returns [`UnlockError`] and ends the request if the record is not its own.
+    pub fn accept_qr_record(&mut self, record: &qr::QrRequest) -> Result<(), UnlockError> {
+        let VaultSessionState::WaitingForQr(ref mut pending) = self.state else {
+            return Err(UnlockError::Locked);
+        };
+        let result = pending.accept_record(record);
+        if result.is_err() {
+            self.state = VaultSessionState::LockedNoPrf;
+        }
+        result
+    }
+
+    /// Ends the waiting QR request with the server's answer. The account key stays
+    /// in memory only: after a lock or a restart the device asks again.
+    ///
+    /// # Errors
+    /// Returns [`UnlockError`] and stays locked if the answer does not open.
+    pub fn finish_qr_unlock(&mut self, answer: &qr::QrAnswer, now: i64) -> Result<(), UnlockError> {
+        if !matches!(self.state, VaultSessionState::WaitingForQr(_)) {
+            return Err(UnlockError::Locked);
+        }
+        let waiting = std::mem::replace(&mut self.state, VaultSessionState::LockedNoPrf);
+        let VaultSessionState::WaitingForQr(pending) = waiting else {
+            return Err(UnlockError::Locked);
+        };
+        self.state = VaultSessionState::Unlocked((*pending).open(answer, now)?);
+        Ok(())
+    }
+
+    /// Checks another device's QR request from this unlocked device.
+    ///
+    /// # Errors
+    /// Returns [`UnlockError::Locked`] if this device is not unlocked, or any
+    /// error from [`qr::QrApprover::review`].
+    pub fn review_qr_unlock(
+        &self,
+        scan: qr::QrScan,
+        record: &qr::QrRequest,
+        now: i64,
+    ) -> Result<qr::QrReview, UnlockError> {
+        let VaultSessionState::Unlocked(_) = self.state else {
+            return Err(UnlockError::Locked);
+        };
+        self.qr_approver.review(scan, record, now)
+    }
+
+    /// Seals the account key for a reviewed QR request, after the confirmation and
+    /// the passkey tap.
+    ///
+    /// # Errors
+    /// Returns [`UnlockError::Locked`] if this device is not unlocked, or any
+    /// error from [`qr::QrApprover::approve`].
+    pub fn approve_qr_unlock(
+        &mut self,
+        review: qr::QrReview,
+        now: i64,
+    ) -> Result<qr::QrApproval, UnlockError> {
+        let VaultSessionState::Unlocked(ref dek) = self.state else {
+            return Err(UnlockError::Locked);
+        };
+        self.qr_approver.approve(review, dek, now)
     }
 
     /// Locks the session immediately and zeroizes the in-memory [`AccountDek`].
@@ -1603,6 +1754,16 @@ impl VaultUnlockSession {
             verify_and_open_vault_envelope(envelope, vault_id, min_generation, &vault_key)?;
         Ok((vault_key, plaintext))
     }
+}
+
+/// An AES-256-GCM cipher keyed by HKDF-SHA256 over `ikm`. The key is derived
+/// into one wiped place and never returned by value.
+fn derived_cipher(salt: &[u8], ikm: &[u8], info: &[u8]) -> Result<Aes256Gcm, UnlockError> {
+    let mut key = Zeroizing::new([0u8; KEY_BYTES]);
+    Hkdf::<Sha256>::new(Some(salt), ikm)
+        .expand(info, key.as_mut_slice())
+        .map_err(|_| UnlockError::CryptoFailed)?;
+    Aes256Gcm::new_from_slice(key.as_slice()).map_err(|_| UnlockError::CryptoFailed)
 }
 
 /// Derives a 32-byte key using HKDF-SHA256.
