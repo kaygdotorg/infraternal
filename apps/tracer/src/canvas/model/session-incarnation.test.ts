@@ -2,7 +2,7 @@
 import { expect, test } from "bun:test";
 import { ServerCanvasStore, type LayoutTransport } from "./server-store";
 import { LayoutJournal } from "./journal";
-import { announceSignedInAgain } from "../../session-lifetime";
+import { announceSignedInAgain, retractSignedInAgain } from "../../session-lifetime";
 import type { CanvasDocument } from "./schema";
 
 const document = (name = "Saved"): CanvasDocument => ({ format: "infraternal.canvas", version: 1, revision: 1, views: [{ id: "console", kind: "console", name, cell: { x: 0, y: 0 }, layout: { type: "tiled", columns: [] } }] });
@@ -221,4 +221,22 @@ test("the canvas names the confirmed lifetime at once, and stops listening when 
     confirm();
     expect(open.lifetime).toBe("confirmed"); expect(closed.lifetime).toBe("original");
   } finally { open.dispose(); }
+});
+
+test("a confirmation that fails after its announcement leaves the canvas on its own lifetime (#706)", async () => {
+  const transport = new Transport(); const lost: string[] = [];
+  const store = new ServerCanvasStore(transport, "session-test", () => {}, (work) => { lost.push(work); });
+  try {
+    transport.snapshot();
+    confirm();
+    expect(store.lifetime).toBe("confirmed");
+    // The unlock failed and the new session was rolled back, for this account and for another one.
+    retractSignedInAgain({ userId: "someone-else", incarnation: "confirmed" });
+    expect(store.lifetime).toBe("confirmed");
+    retractSignedInAgain({ userId: "session-test", incarnation: "confirmed" });
+    expect(store.lifetime).toBe("original");
+    // A welcome under the dead label no longer continues the canvas.
+    transport.sessionIncarnation = "confirmed"; transport.open();
+    expect(lost).toEqual(["none"]);
+  } finally { store.dispose(); }
 });

@@ -1,4 +1,4 @@
-//! Proves edition defaults, directed port narrowing and reach-loss previews using the real coordinator [164,216].
+//! Proves the open default, directed port narrowing and reach-loss previews using the real coordinator [164,216].
 #![allow(clippy::unwrap_used)]
 use infraternal_plugin_mesh::{
     configuration,
@@ -48,18 +48,6 @@ fn explicit_mesh_suffix_overrides_the_public_origin_default() {
 
     assert_eq!(config.dns_suffix, "mesh.kayg.org");
 }
-#[test]
-fn edition_default_is_explicit_and_build_selected() {
-    assert_eq!(
-        DefaultPolicy::default(),
-        if cfg!(feature = "ee") {
-            DefaultPolicy::Deny
-        } else {
-            DefaultPolicy::Allow
-        }
-    );
-}
-
 #[test]
 fn compiled_mesh_snapshot_carries_stable_proxy_name_and_dns_suffix() {
     let config = configuration::compile(

@@ -29,7 +29,7 @@ export function createAccountMock(core: CoreScreen, data: DataMode): AccountMock
     openSettings: (section) => window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action: `canvas:settings:${section}`, source: "pointer" } })),
   });
   // The toggle's data set replaces the person at the double (never in the markup).
-  const stopData = data.subscribe((id) => { if (double.scenario() !== `data:${id}` && !(id === "demo" && double.scenario() === "community")) double.setData(id); });
+  const stopData = data.subscribe((id) => { if (double.scenario() !== `data:${id}` && !(id === "demo" && double.scenario() === "owner")) double.setData(id); });
   return {
     double, mount,
     entries: () => [

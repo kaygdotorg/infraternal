@@ -6,7 +6,7 @@ output="${1:?Cargo OUT_DIR required}"
 # Native app bundles call this recipe directly, outside Cargo's OUT_DIR setup.
 mkdir -p -- "$output"
 version=1.0.2
-target_root="${CARGO_TARGET_DIR:-$root/target}"
+target_root="${CARGO_TARGET_DIR:-${INFRATERNAL_BUILD_TARGET_DIR:-$root/target}}"
 [[ "$target_root" = /* ]] || target_root="$root/$target_root"
 "$root/scripts/auth-toolchain"
 zig="$target_root/auth-tools/zig/zig"

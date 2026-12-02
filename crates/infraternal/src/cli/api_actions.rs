@@ -11,6 +11,7 @@ use hyper::{
     Request, StatusCode,
     header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderValue},
 };
+use infraternal_plugin_api::authority::{SURFACE_HEADER, Surface};
 use serde_json::{Value, json};
 use std::{collections::HashSet, fmt::Write as _, pin::Pin, process::ExitCode, time::Duration};
 use tokio::net::TcpStream;
@@ -20,6 +21,9 @@ use zeroize::Zeroizing;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const ADD_HOST_TIMEOUT: Duration = Duration::from_secs(240);
+/// A governed action may download and verify a release; wait a little longer than the server does.
+#[cfg(feature = "release")]
+const GOVERNED_TIMEOUT: Duration = Duration::from_secs(160);
 const MAX_RESPONSE: usize = 256 * 1024;
 const MAX_DIAGNOSTIC: usize = 16 * 1024;
 const MAX_HOST_PAGES: usize = 24;
@@ -565,6 +569,7 @@ async fn add_host(
 }
 
 // Keep progress, captured failure detail and stream closure handling in one loop.
+/// Run hosted SSH setup over the scoped action stream and render its replies.
 async fn add_host_stream(
     command: &str,
     server: &Url,
@@ -576,6 +581,7 @@ async fn add_host_stream(
         .method("GET")
         .uri(websocket_url(server))
         .header(HOST, host_header(server))
+        .header(SURFACE_HEADER, Surface::Cli.label())
         .header(
             AUTHORIZATION,
             bearer_header(api_key).map_err(|()| {
@@ -627,6 +633,9 @@ async fn add_host_stream(
                     )
                 })?;
                 event = scrub_value(event, api_key);
+                if is_challenge(&event) {
+                    return Err(challenge_failure(event));
+                }
                 let step = event["step"].as_str().unwrap_or_default();
                 let message = event["message"]
                     .as_str()
@@ -703,6 +712,7 @@ fn host_setup_failure(event: Value) -> ActionFailure {
     ActionFailure::new(exit, "Host setup failed.").with_details(details, event)
 }
 
+/// Present the bootstrap route’s refusal without choosing the required proof.
 fn bootstrap_event_failure(event: Value) -> ActionFailure {
     let (exit, message) = match event["error"].as_str().unwrap_or_default() {
         "rate_limited" => (
@@ -740,62 +750,27 @@ async fn post_json_inner(
     path: &str,
     body: &Value,
 ) -> Result<Value, ActionFailure> {
-    let stream = tls_stream(server).await.map_err(|()| {
-        ActionFailure::new(
-            Exit::Unreachable,
-            "The server could not be reached securely.",
-        )
-    })?;
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
-            .await
-            .map_err(|_| {
-                ActionFailure::new(
-                    Exit::Unreachable,
-                    "The secure server request could not start.",
-                )
-            })?;
-    let task = Connection(tokio::spawn(async move {
-        let _ = connection.await;
-    }));
-    let body = serde_json::to_vec(body)
-        .map_err(|_| ActionFailure::new(Exit::Failed, "The action input could not be encoded."))?;
-    let request = Request::builder()
-        .method("POST")
-        .uri(path)
-        .header(HOST, host_header(server))
-        .header(
-            AUTHORIZATION,
-            bearer_header(api_key).map_err(|()| {
-                ActionFailure::new(Exit::Failed, "The saved server key is invalid.")
-            })?,
-        )
-        .header(CONTENT_TYPE, "application/json")
-        .body(Full::new(bytes::Bytes::from(body)))
-        .map_err(|_| {
-            ActionFailure::new(Exit::Failed, "The server request could not be prepared.")
-        })?;
-    let response = sender.send_request(request).await.map_err(|_| {
-        ActionFailure::new(
-            Exit::Unreachable,
-            "The server did not answer the action request.",
-        )
-    })?;
-    let status = response.status();
-    if !status.is_success() && status != StatusCode::BAD_REQUEST {
-        return Err(action_status_failure(path, status));
-    }
-    let bytes = Limited::new(response.into_body(), MAX_RESPONSE)
-        .collect()
+    let (status, bytes) = exchange(server, api_key, path, body, Surface::Cli)
         .await
-        .map_err(|_| {
-            ActionFailure::new(
+        .map_err(|failure| match failure {
+            Exchange::Connect => ActionFailure::new(
+                Exit::Unreachable,
+                "The server could not be reached securely.",
+            ),
+            Exchange::Start => ActionFailure::new(
+                Exit::Unreachable,
+                "The secure server request could not start.",
+            ),
+            Exchange::Prepare(message) => ActionFailure::new(Exit::Failed, message),
+            Exchange::NoAnswer => ActionFailure::new(
+                Exit::Unreachable,
+                "The server did not answer the action request.",
+            ),
+            Exchange::Oversized => ActionFailure::new(
                 Exit::Failed,
                 "The server returned an oversized action result.",
-            )
-        })?
-        .to_bytes();
-    drop(task);
+            ),
+        })?;
     if status == StatusCode::BAD_REQUEST {
         return Err(if path == "/auth/people-command-start" {
             people_request_failure(&bytes)
@@ -803,12 +778,232 @@ async fn post_json_inner(
             bad_request_failure(&bytes)
         });
     }
+    if status == StatusCode::PRECONDITION_REQUIRED
+        && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+        && is_challenge(&value)
+    {
+        return Err(challenge_failure(scrub_value(value, api_key)));
+    }
+    if !status.is_success() {
+        return Err(action_status_failure(path, status));
+    }
     serde_json::from_slice(&bytes).map_err(|_| {
         ActionFailure::new(
             Exit::Failed,
             "The server returned an invalid action result.",
         )
     })
+}
+
+/// A typed challenge is a route result. Error text alone never requests another sign-in.
+fn is_challenge(value: &Value) -> bool {
+    value["type"] == "challenge"
+        && value["action_id"].is_string()
+        && matches!(
+            value["code"].as_str(),
+            Some("proof_required" | "approval_needed")
+        )
+        && matches!(
+            value["challenge"]["kind"].as_str(),
+            Some("passkey" | "oidc")
+        )
+}
+
+/// Present a route challenge. Keep its fields for JSON output and show issued delivery in text.
+fn challenge_failure(event: Value) -> ActionFailure {
+    ActionFailure::new(Exit::NotAllowed, "Approval needed.")
+        .with_details(challenge_details(&event), event)
+}
+
+/// Render the issued URL and code for the person running the command.
+pub(crate) fn challenge_details(event: &Value) -> String {
+    if let (Some(url), Some(code)) = (event["approval_url"].as_str(), event["user_code"].as_str()) {
+        format!(
+            "Open {} and match code {}.",
+            terminal_safe(url),
+            terminal_safe(code)
+        )
+    } else {
+        "The server asked for approval before it can run this action.".to_owned()
+    }
+}
+
+/// How one request can fail before there is an answer to read.
+enum Exchange {
+    /// No secure connection: nothing was sent.
+    Connect,
+    /// The HTTP session did not start: nothing was sent.
+    Start,
+    /// The request could not be built; the sentence says why.
+    Prepare(&'static str),
+    /// The request was sent and no answer came: its effect is unknown.
+    NoAnswer,
+    /// The answer was larger than the CLI reads.
+    Oversized,
+}
+
+/// Post one action to `server` with the key, naming the client `surface` for the server's audit,
+/// and read the status and the bounded body.
+async fn exchange(
+    server: &Url,
+    api_key: &str,
+    path: &str,
+    body: &Value,
+    surface: Surface,
+) -> Result<(StatusCode, bytes::Bytes), Exchange> {
+    let stream = tls_stream(server).await.map_err(|()| Exchange::Connect)?;
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .map_err(|_| Exchange::Start)?;
+    let task = Connection(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
+    let body = serde_json::to_vec(body)
+        .map_err(|_| Exchange::Prepare("The action input could not be encoded."))?;
+    let request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header(HOST, host_header(server))
+        .header(
+            AUTHORIZATION,
+            bearer_header(api_key)
+                .map_err(|()| Exchange::Prepare("The saved server key is invalid."))?,
+        )
+        .header(CONTENT_TYPE, "application/json")
+        .header(SURFACE_HEADER, surface.label())
+        .body(Full::new(bytes::Bytes::from(body)))
+        .map_err(|_| Exchange::Prepare("The server request could not be prepared."))?;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|_| Exchange::NoAnswer)?;
+    let status = response.status();
+    let bytes = Limited::new(response.into_body(), MAX_RESPONSE)
+        .collect()
+        .await
+        .map_err(|_| Exchange::Oversized)?
+        .to_bytes();
+    drop(task);
+    Ok((status, bytes))
+}
+
+/// A signed-in server for the commands and the MCP server that run governed actions with this
+/// machine's saved key (#686). The key never leaves this struct except in the request header,
+/// and every answer is scrubbed of it and made safe for a terminal before it is returned.
+#[cfg(feature = "release")]
+pub(crate) struct Remote {
+    /// The server's origin.
+    server: Url,
+    /// The saved API key.
+    api_key: Zeroizing<String>,
+    /// The scopes the key was approved with.
+    scopes: Vec<String>,
+    /// How the server's audit names this client.
+    surface: Surface,
+}
+
+/// Why a remote governed call has no result.
+#[cfg(feature = "release")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RemoteFailure {
+    /// Nothing reached the server.
+    NotSent,
+    /// The request was sent and no usable answer came: it may have run.
+    NoAnswer,
+    /// The server refused, with its status and its own sentence when it sent one.
+    Refused(StatusCode, Option<String>),
+    /// The route asked the caller to complete this proof.
+    Challenge(Value),
+    /// The answer could not be read.
+    Unreadable,
+}
+
+#[cfg(feature = "release")]
+impl Remote {
+    /// Read the key saved for `server` (or the only one saved) from the private credential store.
+    ///
+    /// # Errors
+    /// The sentence and exit code saying how to sign in or choose a server.
+    pub(crate) fn signed_in(
+        server: Option<&str>,
+        surface: Surface,
+    ) -> Result<Self, (String, Exit)> {
+        let refusal = |failure: ActionFailure| (failure.message, failure.exit);
+        let credential = sign_in::load_api_credential(server)
+            .map_err(|error| refusal(credential_failure(error)))?;
+        let server = Url::parse(&credential.server).map_err(|_| {
+            (
+                "The saved server address is invalid. Run sign-in again with an HTTPS origin."
+                    .to_owned(),
+                Exit::Usage,
+            )
+        })?;
+        Ok(Self {
+            server,
+            api_key: credential.api_key,
+            scopes: credential.scopes,
+            surface,
+        })
+    }
+
+    /// The server's origin, for next steps.
+    pub(crate) fn server(&self) -> String {
+        self.server.origin().ascii_serialization()
+    }
+
+    /// Say how to get `scope` when the saved key was not approved with it.
+    ///
+    /// # Errors
+    /// The sentence naming the missing scope and the sign-in command.
+    pub(crate) fn require_scope(&self, scope: &str) -> Result<(), String> {
+        if self.scopes.iter().any(|granted| granted == scope) {
+            return Ok(());
+        }
+        Err(format!(
+            "This device key does not include {scope}. Run `infraternal sign-in {} --scope {scope}` and approve with your passkey.",
+            self.server()
+        ))
+    }
+
+    /// Run one governed action and return its result.
+    ///
+    /// # Errors
+    /// See [`RemoteFailure`].
+    pub(crate) async fn call(
+        &self,
+        action_id: &str,
+        input: &Value,
+    ) -> Result<Value, RemoteFailure> {
+        let path = format!("/v1/actions/{action_id}");
+        let (status, bytes) = tokio::time::timeout(
+            GOVERNED_TIMEOUT,
+            exchange(&self.server, &self.api_key, &path, input, self.surface),
+        )
+        .await
+        .map_err(|_| RemoteFailure::NoAnswer)?
+        .map_err(|failure| match failure {
+            Exchange::Connect | Exchange::Start | Exchange::Prepare(_) => RemoteFailure::NotSent,
+            Exchange::NoAnswer => RemoteFailure::NoAnswer,
+            Exchange::Oversized => RemoteFailure::Unreadable,
+        })?;
+        let value = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .map(|value| scrub_value(value, &self.api_key));
+        match (status.is_success(), value) {
+            (true, Some(value)) => Ok(value),
+            (true, None) => Err(RemoteFailure::Unreadable),
+            (false, Some(value))
+                if status == StatusCode::PRECONDITION_REQUIRED && is_challenge(&value) =>
+            {
+                Err(RemoteFailure::Challenge(value))
+            }
+            (false, value) => Err(RemoteFailure::Refused(
+                status,
+                value.and_then(|value| value["error"].as_str().map(str::to_owned)),
+            )),
+        }
+    }
 }
 
 /// Explain invalid People input using only fixed codes from the request route.

@@ -1123,6 +1123,15 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
     expected.push(("index".into(), "terminal_sessions_remote_host_seen".into()));
     expected.push(("index".into(), "sessions_native_console".into()));
     expected.push(("index".into(), "sessions_native_host".into()));
+    // The action audit table with its lookup and retention indexes (#686).
+    expected.push(("table".into(), "action_audit".into()));
+    for index in [
+        "action_audit_counted",
+        "action_audit_reads",
+        "action_audit_time",
+    ] {
+        expected.push(("index".into(), index.into()));
+    }
     expected.sort();
     assert_eq!(
         schema_objects(&pool).await,

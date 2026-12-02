@@ -23,15 +23,17 @@ export function ago(at: number, now: number): string {
 /** The status row: its value, the mark before it (`ok` a tick, `warn` a waiting item, `off` something that did not work, `busy` work now), and an optional meter. */
 export interface StatusLine { value: string; mark?: "ok" | "off" | "warn" | "busy"; meter?: number; detail?: string }
 
-/** What the Status row says for a state. `quietMinutes` is only used by the waiting state. */
-export function statusLine(state: UpdateState, quietMinutes: number): StatusLine {
+/** What the Status row says for a state. `quietMinutes` and `automatic` (whether a staged version installs by itself) are only used by the waiting state. */
+export function statusLine(state: UpdateState, quietMinutes: number, automatic = true): StatusLine {
   switch (state.kind) {
-    case "off": return { value: "Automatic updates are off", mark: "off", detail: state.reason };
+    // This server cannot update at all; the Automatic updates switch is a different thing and keeps its own name.
+    case "off": return { value: "Updates are not available", mark: "off", detail: state.reason };
     case "never": return { value: "Not checked yet" };
     case "current": return { value: "Up to date", mark: "ok" };
     case "checking": return { value: "Checking for updates…", mark: "busy" };
     case "downloading": return { value: `Downloading ${state.version}`, mark: "busy", meter: state.percent, detail: `${Math.round(state.percent)}%` };
-    case "ready": return { value: `${state.version} is ready`, mark: "warn", detail: `It installs when nobody has typed for ${quietMinutes} min, or now if you choose.` };
+    case "ready": return { value: `${state.version} is ready`, mark: "warn",
+      detail: automatic ? `It installs when nobody has typed for ${quietMinutes} min, or now if you choose.` : "It installs when you choose Update now." };
     case "applying": return { value: state.phase === "switching" ? `Installing ${state.version}…` : `Checking ${state.version}…`, mark: "busy",
       detail: state.phase === "switching" ? "Your sessions stay open." : "If it does not start well within 2 minutes, the previous version comes back." };
     case "rolled-back": return { value: `${state.version} was undone`, mark: "warn", detail: state.reason };
@@ -62,8 +64,9 @@ export function rollbackConfirm(to: string, lost: string): { title: string; effe
 export const inboxTitle = (version: string): string => `Update ready · ${version}`;
 
 /** The Inbox item's body: why it waits and what Update now does. */
-export function inboxBody(version: string, quietMinutes: number): string {
-  return `${version} is downloaded and checked. It installs by itself once nobody has typed for ${quietMinutes} min. Installing restarts the server, keeps your sessions open and reloads this page when you are idle.`;
+export function inboxBody(version: string, quietMinutes: number, automatic = true): string {
+  const when = automatic ? `It installs by itself once nobody has typed for ${quietMinutes} min.` : "Automatic updates are off, so it waits for Update now.";
+  return `${version} is downloaded and checked. ${when} Installing restarts the server, keeps your sessions open and reloads this page when you are idle.`;
 }
 
 /** The question before the channel moves to Edge: names the risk (D185 labels edge as may break) and what stays safe. */

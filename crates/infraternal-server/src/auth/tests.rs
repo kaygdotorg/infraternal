@@ -928,6 +928,7 @@ async fn sessions_slide_but_fresh_tap_does_not_and_device_keys_are_scoped() {
     assert!(f.auth.session(&f.session, NOW).await.is_err());
 }
 
+/// Every scope a client can request is accepted and shown for review exactly; nothing broader is.
 #[tokio::test]
 async fn device_keys_accept_declared_action_scopes_without_broadening_to_unknown_scopes() {
     let _guard = SERIAL.lock().await;
@@ -939,6 +940,12 @@ async fn device_keys_accept_declared_action_scopes_without_broadening_to_unknown
         "status:read",
         "terminal:connect",
         "actions:dry-run",
+        "people:read",
+        "people:write",
+        "settings:read",
+        "settings:write",
+        "mesh:read",
+        "mesh:write",
     ];
     let approval = f
         .auth
@@ -960,7 +967,14 @@ async fn device_keys_accept_declared_action_scopes_without_broadening_to_unknown
         json!(scopes),
         "the browser must review the exact requested grants"
     );
-    for scope in ["admin", "hosts:*", "*", "session:write"] {
+    for scope in [
+        "admin",
+        "hosts:*",
+        "settings:*",
+        "mesh",
+        "*",
+        "session:write",
+    ] {
         assert!(
             f.auth
                 .device_start("cli", vec![scope.to_owned()], TEST_SOURCE, NOW)
@@ -3440,6 +3454,75 @@ async fn native_sign_in_security_invariants() {
             .is_err(),
         "deleting the passkey before redeem must refuse activation"
     );
+}
+
+/// `native-authorize` mints a one-use app code and sets no browser cookie, so it must
+/// return early in `refresh_session_cookie` without retiring an observed browser cookie.
+#[tokio::test]
+async fn native_authorize_preserves_observed_browser_cookie() {
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    f.auth.set_test_http_time(NOW);
+    let app = router(f.auth.clone());
+
+    let verifier = random();
+    let challenge = hash(&verifier);
+    let action = TapAction::NativeSignIn {
+        challenge: challenge.clone(),
+    };
+    let start = f
+        .auth
+        .discoverable_login_start_from(NOW, None, Some(&action))
+        .await
+        .unwrap();
+    let mut proof = f.software.login(&start, ORIGIN, true);
+    proof["response"]["userHandle"] =
+        json!(B64.encode(Uuid::parse_str(&f.user).unwrap().as_bytes()));
+    let pending = f
+        .auth
+        .pending_login_finish(str_field(&start, "ceremony"), proof, "Native app", NOW)
+        .await
+        .unwrap();
+    let existing_seq: i64 =
+        sqlx::query_scalar("SELECT login_sequence FROM sessions WHERE token_hash=?")
+            .bind(hash(&f.session))
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    let pending_seq: i64 =
+        sqlx::query_scalar("SELECT login_sequence FROM sessions WHERE token_hash=?")
+            .bind(hash(&pending))
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    let cookies = format!(
+        "__Host-infraternal-session-{existing_seq}-{}={}; __Host-infraternal-session-{pending_seq}-{}={}",
+        NOW + 300,
+        f.session,
+        NOW + 300,
+        pending.as_str(),
+    );
+    let (status, headers, body) = http_post_json_with_cookie(
+        &app,
+        "native-authorize",
+        json!({
+            "pending_transaction": super::sessions::pending_transaction(&pending),
+            "challenge": challenge,
+        }),
+        &cookies,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert!(body["code"].as_str().is_some_and(|c| c.len() == 43));
+    assert_eq!(
+        headers
+            .get_all(axum::http::header::SET_COOKIE)
+            .iter()
+            .count(),
+        0,
+        "native-authorize must not retire observed browser cookies"
+    );
+    assert!(f.auth.session(&f.session, NOW).await.is_ok());
 }
 /// Independent audit: browser-bound ceremonies cannot be redeemed in another cookie context.
 #[tokio::test]
