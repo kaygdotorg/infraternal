@@ -213,6 +213,8 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     // the layout is waiting and already says to keep the tab open. A second transient toast said the same and stacked on it (#377).
   }, options.onSessionRevoked, (look) => {
     if (!disposed) lookBridge()?.lookRefused(look);
+  }, () => {
+    if (!disposed) core.toast.show({ message: "A layout change may not have saved. The saved layout is shown.", tone: "error", duration: 5000 });
   });
   const pendingNotice = mountToast(core.stage, { aboveNotifications: true });
   // Shown only when an edit is still unsaved after about a second, so a normal move never flashes it (D358).
@@ -312,7 +314,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   let accountLoading: Promise<import("./account/session.on-demand").AccountSession> | undefined;
   const shellListeners = new Set<() => void>();
   const loadAccount = (): Promise<import("./account/session.on-demand").AccountSession> => accountLoading ??= onDemand(() => import("./account/session.on-demand")).then((module) => {
-    const session = module.createAccountSession({ person: person!, accountId: options.accountId, sessionIncarnation: options.sessionIncarnation, toast: core.toast });
+    const session = module.createAccountSession({ person: person!, accountId: options.accountId, lifetime: () => store.lifetime ?? options.sessionIncarnation, toast: core.toast });
     accountLoaded = session;
     // One subscription covers both rows: the model drives the text, and the passkey row's own busy state reports through it.
     session.statuses[0]?.onChange(() => { for (const listener of shellListeners) listener(); });

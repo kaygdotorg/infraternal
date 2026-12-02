@@ -2229,9 +2229,9 @@ dependencies = [
  "openssl",
  "qrcodegen",
  "rustix",
+ "rusqlite",
  "serde",
  "serde_json",
- "sqlx",
  "thiserror 2.0.21",
  "tokio",
  "tokio-openssl",
@@ -2339,6 +2339,7 @@ dependencies = [
  "infraternal-plugin-mesh",
  "infraternal-plugin-release",
  "infraternal-plugin-remote",
+ "infraternal-plugin-secrets",
  "infraternal-plugin-ssh",
  "infraternal-protocol",
  "infraternal-server",
@@ -2561,6 +2562,7 @@ dependencies = [
  "infraternal-plugin-api",
  "infraternal-protocol",
  "nix 0.32.0",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
@@ -2649,6 +2651,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "infraternal-secrets-wasm"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "infraternal-plugin-secrets",
+ "ring",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "zeroize",
+]
+
+[[package]]
 name = "infraternal-server"
 version = "0.1.0"
 dependencies = [
@@ -2677,6 +2692,7 @@ dependencies = [
  "infraternal-plugin-relay",
  "infraternal-plugin-release",
  "infraternal-plugin-remote",
+ "infraternal-plugin-secrets",
  "infraternal-plugin-ssh",
  "infraternal-protocol",
  "infraternal-shim",

@@ -68,6 +68,15 @@ pub(crate) fn mac_request(input: &[u8]) -> Option<LatestInput> {
     matches!(parsed.platform, LatestPlatform::Macos).then_some(parsed)
 }
 
+/// Read both channel settings from one row so a concurrent change cannot split them.
+const CHANNEL_SETTINGS_SQL: &str = "SELECT enabled,COALESCE(json_extract(settings,'$.channel'),'stable') FROM plugin_settings WHERE role='server' AND plugin='release'";
+
+/// Read the switch under the writer lock before replacing the channel.
+const CHANNEL_ENABLED_SQL: &str = "SELECT COALESCE((SELECT enabled FROM plugin_settings WHERE role='server' AND plugin='release'),1)";
+
+/// Change only the channel so updates to other settings are preserved.
+const SAVE_CHANNEL_SQL: &str = "INSERT INTO plugin_settings(role,plugin,enabled,settings) VALUES('server','release',1,json_object('channel',?)) ON CONFLICT(role,plugin) DO UPDATE SET settings=json_set(plugin_settings.settings,'$.channel',?)";
+
 /// Read the release plugin's switch and channel from the server database, with the
 /// plugin's defaults (on, stable) when nothing is saved.
 ///
@@ -77,12 +86,76 @@ pub(crate) fn mac_request(input: &[u8]) -> Option<LatestInput> {
 /// A fixed public reason when the database cannot be read or an enabled plugin's
 /// saved channel is neither stable nor edge.
 pub async fn settings(pool: &SqlitePool) -> Result<(bool, String), &'static str> {
-    let (enabled, channel): (bool, String) = sqlx::query_as("SELECT enabled,COALESCE(json_extract(settings,'$.channel'),'stable') FROM plugin_settings WHERE role='server' AND plugin='release'")
-        .fetch_optional(pool).await.map_err(|_| "release unavailable")?.unwrap_or((true,"stable".into()));
+    let saved = sqlx::query_as(CHANNEL_SETTINGS_SQL)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| "release unavailable")?;
+    checked_settings(saved)
+}
+
+/// Apply the shared defaults and validate the channel only when release is enabled.
+fn checked_settings(saved: Option<(bool, String)>) -> Result<(bool, String), &'static str> {
+    let (enabled, channel) = saved.unwrap_or_else(|| (true, "stable".into()));
     if enabled && !matches!(channel.as_str(), "stable" | "edge") {
         return Err("invalid release channel setting");
     }
     Ok((enabled, channel))
+}
+
+/// Read or change the channel of an existing server as its local operator.
+///
+/// The caller checks ownership and file permissions before calling this entry point.
+/// Open without CREATE and leave the file's existing journal mode in place.
+///
+/// # Errors
+/// Returns the same public errors as the socket service for unavailable or invalid
+/// settings and unconfirmed edge changes.
+pub async fn local_channel(
+    path: std::path::PathBuf,
+    new_channel: Option<String>,
+    confirmed: bool,
+) -> Result<String, &'static str> {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+
+    tokio::task::spawn_blocking(move || {
+        let unavailable = |_| "release unavailable";
+        let mut conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|_| "existing server unavailable")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "existing server unavailable")?;
+        conn.pragma_update(None, "foreign_keys", true)
+            .map_err(|_| "existing server unavailable")?;
+
+        if let Some(channel) = new_channel {
+            check_channel_switch(&channel, confirmed)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(unavailable)?;
+            let enabled: bool = tx
+                .query_row(CHANNEL_ENABLED_SQL, [], |row| row.get(0))
+                .map_err(unavailable)?;
+            if !enabled {
+                return Err("release unavailable");
+            }
+            tx.execute(SAVE_CHANNEL_SQL, [&channel, &channel])
+                .map_err(unavailable)?;
+            tx.commit().map_err(unavailable)?;
+            return Ok(channel);
+        }
+        let saved = conn
+            .query_row(CHANNEL_SETTINGS_SQL, [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
+            .map_err(unavailable)?;
+        let (enabled, channel) = checked_settings(saved)?;
+        enabled.then_some(channel).ok_or("release unavailable")
+    })
+    .await
+    .map_err(|_| "release unavailable")?
 }
 
 /// [`settings`] as the reader the updater takes.
@@ -146,6 +219,17 @@ pub const MAX_QUIET_MINUTES: u32 = 1440;
 fn parse_channel_set(input: &[u8]) -> Result<ChannelSet, serde_json::Error> {
     serde_json::from_slice(input)
 }
+
+/// Enforce the same channel names and edge confirmation for local and socket calls.
+fn check_channel_switch(channel: &str, confirmed: bool) -> Result<(), &'static str> {
+    if !matches!(channel, "stable" | "edge") {
+        return Err("invalid input");
+    }
+    if channel == "edge" && !confirmed {
+        return Err(EDGE_WARNING);
+    }
+    Ok(())
+}
 #[inline(never)]
 fn parse_empty(input: &[u8]) -> Result<Empty, serde_json::Error> {
     serde_json::from_slice(input)
@@ -194,12 +278,7 @@ impl ReleaseService {
         }
         if action == CHANNEL_SET.id {
             let setting = parse_channel_set(input).map_err(|_| "invalid input")?;
-            if !matches!(setting.channel.as_str(), "stable" | "edge") {
-                return Err("invalid input");
-            }
-            if setting.channel == "edge" && !setting.confirmed {
-                return Err(EDGE_WARNING);
-            }
+            check_channel_switch(&setting.channel, setting.confirmed)?;
             // BEGIN IMMEDIATE may wait on another writer for SQLite's busy timeout.
             // Admit one release writer so waiters do not occupy shared authority slots.
             let _writer = self
@@ -210,13 +289,19 @@ impl ReleaseService {
             let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool)
                 .await
                 .map_err(|_| "release unavailable")?;
-            let enabled: bool = sqlx::query_scalar("SELECT COALESCE((SELECT enabled FROM plugin_settings WHERE role='server' AND plugin='release'),1)")
-                .fetch_one(&mut *tx).await.map_err(|_| "release unavailable")?;
+            let enabled: bool = sqlx::query_scalar(CHANNEL_ENABLED_SQL)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| "release unavailable")?;
             if !enabled {
                 return Err("release unavailable");
             }
-            sqlx::query("INSERT INTO plugin_settings(role,plugin,enabled,settings) VALUES('server','release',1,json_object('channel',?)) ON CONFLICT(role,plugin) DO UPDATE SET settings=json_set(plugin_settings.settings,'$.channel',?)")
-                .bind(&setting.channel).bind(&setting.channel).execute(&mut *tx).await.map_err(|_| "release unavailable")?;
+            sqlx::query(SAVE_CHANNEL_SQL)
+                .bind(&setting.channel)
+                .bind(&setting.channel)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| "release unavailable")?;
             // Writes may trigger authority changes. Recheck owner/freshness after the write, where rollback still protects the setting.
             if let Some(host) = host {
                 let owner: bool = sqlx::query_scalar(

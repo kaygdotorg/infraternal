@@ -156,6 +156,7 @@ async fn review_stalled_commit_keeps_its_separate_proof_bound() {
     assert!(!proofs.committed.load(Ordering::SeqCst));
 }
 
+/// A runner with one staged installation whose commit command the test observes.
 fn context() -> (Bootstrap, Authority, Installation, Arc<Proofs>, uuid::Uuid) {
     let proofs = Arc::new(Proofs::default());
     let runner = Bootstrap::new(
@@ -185,7 +186,13 @@ fn context() -> (Bootstrap, Authority, Installation, Arc<Proofs>, uuid::Uuid) {
         url: "https://fixture.test/join".into(),
         stdin: Secret::new(Vec::new()),
     };
-    let installation = Installation::new(Arc::new(Commit(proofs.clone())), &target, &join).unwrap();
+    let installation = Installation::new(
+        Arc::new(Commit(proofs.clone())),
+        &target,
+        &join,
+        crate::release_check::HostTrust::Unsigned,
+    )
+    .unwrap();
     (runner, authority, installation, proofs, host)
 }
 

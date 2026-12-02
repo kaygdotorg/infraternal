@@ -108,8 +108,11 @@ If removal is interrupted, rerun the same command. If its PATH entry or installe
 binary is already gone, use an up-to-date downloaded binary. Run it with
 administrator access for a system installation.
 
-If the server still lists the host, use **Remove** in the machine list, then
-**Forget** if the server reports that cleanup is pending.
+Uninstall asks the server to remove the machine and waits up to 30 seconds for
+the server to confirm it. If the server cannot confirm it, the command says so.
+Open the command palette in the web app. For a machine listed as removal pending,
+choose **Forget**. For a machine still listed as offline, choose **Remove host**,
+then **Forget**.
 
 ---
 

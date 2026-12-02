@@ -36,6 +36,9 @@ mod people_removal;
 pub(crate) use http::{AdmittedBrowserSession, refresh_api_cookie};
 mod recovery;
 mod recovery_rotation;
+/// QR unlock of a signed-in device (#609, D419).
+#[cfg(feature = "secrets")]
+mod secrets_unlock;
 mod security_settings;
 mod sessions;
 mod setup;
@@ -172,6 +175,10 @@ pub enum Error {
     Throttled,
     #[error("enrollment unavailable")]
     RemoteUnavailable,
+    /// The QR unlock relay refused the call (#609).
+    #[cfg(feature = "secrets")]
+    #[error("unlock request refused")]
+    SecretsUnlock(infraternal_plugin_secrets::unlock::relay::RelayError),
 }
 // JSON diagnostics can echo attacker-supplied strings; never retain them in auth errors.
 impl From<serde_json::Error> for Error {

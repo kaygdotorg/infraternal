@@ -1103,6 +1103,16 @@ impl<H: NodeHost> Node<H> {
             .map_or_else(|| Ok(CounterMap::new()), Worker::counters)
     }
 
+    /// Whether this userspace node may start relayed sessions from both ends of a pair.
+    ///
+    /// A userspace engine settles crossing starts without tearing down a live session, so
+    /// either end can initiate immediately after restart or wake.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    pub fn relay_starts_from_both_ends(&self) -> bool {
+        true
+    }
+
     /// Return a relay callback that points `peer` at its relay shim and starts a handshake.
     /// # Errors
     /// Reports a stopped worker or a peer without a relay shim endpoint.
@@ -1118,6 +1128,24 @@ impl<H: NodeHost> Node<H> {
             .ok_or(io::ErrorKind::NotConnected)?;
         let endpoint = peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?;
         Ok(worker.handshake_starter(crate::candidate_walks::active_peer_key(peer), endpoint))
+    }
+
+    /// Return a relay callback that sends `peer` a fresh handshake at its current address,
+    /// even while a session is live or an earlier initiation is unanswered (see
+    /// [`crate::relay_path::EndpointUpdater::rehandshake`]).
+    /// # Errors
+    /// Reports a stopped worker.
+    #[cfg(feature = "relay")]
+    pub fn relay_rehandshake(
+        &self,
+        peer: &crate::dataplane::Peer,
+    ) -> io::Result<std::sync::Arc<dyn Fn() + Send + Sync>> {
+        let worker = self
+            .state
+            .worker
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?;
+        Ok(worker.rehandshaker(crate::candidate_walks::active_peer_key(peer)))
     }
 
     /// Return a relay callback that preserves a live session or resets an incomplete handshake.
@@ -1189,6 +1217,25 @@ impl<H: NodeHost> Node<H> {
         Option<tokio::sync::mpsc::Receiver<crate::direct_probe::Answer>>,
     )> {
         self.state.worker.as_ref()?.direct_probes()
+    }
+
+    /// How long the first peer took to answer after the start, the latest wake and the
+    /// latest network change; `None` while no worker runs.
+    #[must_use]
+    pub fn recovery_report(&self) -> Option<crate::recovery::Report> {
+        self.state.worker.as_ref()?.recovery_report().ok()
+    }
+
+    /// Watch the rounds this node runs after a wake or a network change (#580).
+    /// # Errors
+    /// Reports a stopped worker.
+    #[cfg(feature = "relay")]
+    pub fn recoveries(&self) -> io::Result<tokio::sync::watch::Receiver<crate::recovery::Round>> {
+        self.state
+            .worker
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .recoveries()
     }
 
     /// Initiate a fresh handshake on the current direct endpoint after a network move.

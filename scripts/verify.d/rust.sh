@@ -377,6 +377,22 @@ rust_check_ios_compile() {
     return "$failed"
 }
 
+# Check the shared Windows libraries (#70) with the pinned Rust standard
+# library. Cargo reuses the gate's target directory. This set needs no Windows
+# SDK or linker, so Linux can check it on every run. The host runtime and its
+# native dependencies need a separate toolchain until the port lands.
+rust_check_windows_compile() {
+    if [[ "$(uname -s)" != Linux ]]; then
+        printf 'SKIP Windows compile: Linux cross-check only\n'
+        return 77
+    fi
+    cargo check --locked --target x86_64-pc-windows-msvc --lib \
+        --package infraternal-protocol --features infraternal-protocol/desktop \
+        --package infraternal-canvas-model \
+        --package infraternal-sign-in \
+        --package infraternal-plugin-desktop
+}
+
 # The "iOS dependency guard" row (#580, T3). `cargo tree` for aarch64-apple-ios
 # resolves the iOS dependency graph without building anything, so it needs no
 # SDK and no linker. scripts/verify.d/ios-dependency-guard.py fails the row when
@@ -395,6 +411,13 @@ rust_check_ios_dependency_guard() {
     tree="$(cargo tree --locked --target aarch64-apple-ios -e normal,features --prefix none --package infraternal-mesh-node --features "$IOS_MESH_NODE_FEATURES")" || return 1
     printf '%s\n' "$tree" | python3 scripts/verify.d/ios-dependency-guard.py || failed=1
     return "$failed"
+}
+
+# The "browser core" row (#609). Lints and builds the Secrets unlock core for
+# WebAssembly and runs one unlock through the built module in Node, so a change
+# that breaks the build, the loader or the module fails here.
+rust_check_browser_core() {
+    scripts/build-secrets-wasm --check
 }
 
 # The shim's library tests under each shim feature set the product ships (#555).
@@ -563,9 +586,13 @@ rust_verify_fast() {
     # iPhone targets, type-checked from Linux, and what must stay out of their dependency graph (#580).
     rust_run_gate_skippable "iOS compile" rust_check_ios_compile
     rust_run_gate "iOS dependency guard" rust_check_ios_dependency_guard
+    rust_run_gate_skippable "Windows compile" rust_check_windows_compile
+    # The Secrets core as the web app runs it (#609).
+    rust_run_gate "browser core" rust_check_browser_core
     rust_run_gate "SSH runtime test helper" cargo build --locked -p infraternal-plugin-ssh --example recovery-helper
     rust_run_gate "real-binary fixture paths" python3 scripts/test-agent-fixture.py
     rust_run_gate "latency report (D375)" python3 scripts/test-latency-report.py
+    rust_run_gate "latency fixture (D375)" python3 scripts/test-verify-latency.py
     rust_run_gate "nightly latency run" python3 scripts/test-nightly-latency.py
     # The head-to-head kit is versioned here, so its own tests gate every change (#260); ~5 s.
     rust_run_gate "head-to-head kit tests" python3 -m unittest discover -s research/head-to-head/kit -p "test_*.py"

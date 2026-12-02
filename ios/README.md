@@ -13,7 +13,10 @@ accepted a join, the extension keeps the key's handle and the certificates in it
 own keychain item and resumes them at the next tunnel start, until the 7-day
 device certificate ends or the server removes the device. While a join is kept,
 the app offers Connect, Disconnect and "Forget this device", never a second
-join. Forgetting stops the tunnel, starts the extension only to erase its keychain
+join. The Mesh tab shows the connection and peers, and its iOS full-page screenshot
+includes all form rows. Settings shows the device details, the bundled Maple Mono NF
+licence and the action to forget the join. Forgetting stops the tunnel, starts
+the extension only to erase its keychain
 item and mesh directory, and removes the VPN profile once the extension confirms.
 "Connected" means a peer answered a handshake recently; otherwise the app says
 "Signed in · no peer path yet" and lists each peer's path. Rust builds the CSR, checks the returned

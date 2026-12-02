@@ -38,6 +38,8 @@ pub(crate) struct Review {
     pub paths: Vec<PathBuf>,
     /// Existing paths whose exact inode the privileged step needs to check.
     pub conditional: Vec<PathBuf>,
+    /// The journal already records this removal, so it continues where it stopped.
+    pub resuming: bool,
 }
 
 /// Select a committed Linux join or an unfinished removal of that join.
@@ -46,7 +48,7 @@ pub(crate) fn review(caller: u32) -> io::Result<Review> {
 }
 
 /// Keep fixture discovery on the same path as the production review.
-fn review_at(root: &Path, owner: u32, caller: u32) -> io::Result<Review> {
+pub(super) fn review_at(root: &Path, owner: u32, caller: u32) -> io::Result<Review> {
     let state = journal::inspect(root, owner)?;
     let anchor = root.join(journal::NAME);
     let mut paths = vec![anchor.clone()];
@@ -86,6 +88,7 @@ fn review_at(root: &Path, owner: u32, caller: u32) -> io::Result<Review> {
             anchor,
             paths,
             conditional,
+            resuming: false,
         });
     }
     let host = host(root, owner, &state)?;
@@ -106,6 +109,7 @@ fn review_at(root: &Path, owner: u32, caller: u32) -> io::Result<Review> {
         anchor,
         paths,
         conditional: Vec::new(),
+        resuming: state.uninstalling.is_some(),
     })
 }
 
@@ -158,7 +162,7 @@ pub(crate) fn remove(expected: Uuid, keep: bool, anchor: &str) -> io::Result<Vec
     let root = Path::new("/");
     let manager = crate::trusted_program::trusted_program(&SYSTEMCTL_CANDIDATES, 0)
         .map_err(|_| refused("Could not resolve the system service manager."))?;
-    remove_at(
+    remove_system(
         root,
         0,
         expected,
@@ -187,8 +191,9 @@ pub(crate) fn remove(expected: Uuid, keep: bool, anchor: &str) -> io::Result<Vec
     )
 }
 
-/// Remove the reviewed join in restartable order. Callbacks keep fixtures off the real systemd and kernel.
-fn remove_at(
+/// The whole system uninstall: the journaled removal, then the unit that a server's Remove
+/// may have set up (#715). That unit goes last, once nothing is left for it to resume.
+pub(super) fn remove_system(
     root: &Path,
     owner: u32,
     expected: Uuid,
@@ -197,6 +202,27 @@ fn remove_at(
     manager: impl Fn(&[&str]) -> io::Result<()>,
     retire: impl FnOnce(&Path, &Snapshot) -> io::Result<(Vec<String>, bool)>,
 ) -> io::Result<Vec<String>> {
+    let left = remove_at(root, owner, expected, keep, anchor, &manager, retire)?;
+    super::remote_uninstall::remove_unit(root, &manager)?;
+    Ok(left)
+}
+
+/// Remove the reviewed join in restartable order. Callbacks keep fixtures off the real systemd and kernel.
+pub(super) fn remove_at(
+    root: &Path,
+    owner: u32,
+    expected: Uuid,
+    keep: bool,
+    anchor: &str,
+    manager: impl Fn(&[&str]) -> io::Result<()>,
+    retire: impl FnOnce(&Path, &Snapshot) -> io::Result<(Vec<String>, bool)>,
+) -> io::Result<Vec<String>> {
+    // The unit a server's Remove set up deletes the data. With `--keep` it goes before
+    // this removal is recorded, so it can never finish a removal that stops partway. Its
+    // running helper also holds the journal, so this comes before the journal is opened.
+    if keep {
+        super::remote_uninstall::retire_unit(root, &manager)?;
+    }
     let (mut journal, state) = Journal::open_removal(root, owner)?;
     let current = fs::symlink_metadata(root.join(journal::NAME))?;
     if format!("{}:{}", current.dev(), current.ino()) != anchor
@@ -347,7 +373,7 @@ fn journaled_policy(root: &Path, state: &Snapshot, owner: u32) -> io::Result<Opt
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     //! Exercise actual journal and filesystem transitions with an isolated service manager.
     #![allow(clippy::unwrap_used)]
     use super::*;
@@ -357,7 +383,7 @@ mod tests {
     };
 
     /// Seed the same committed journal and public layout that a Linux join leaves.
-    fn installed(root: &Path, owner: u32, host: Uuid) {
+    pub(in super::super) fn installed(root: &Path, owner: u32, host: Uuid) {
         let (mut journal, _) = Journal::open(root, owner).unwrap();
         journal.begin().unwrap();
         for (name, dir, enrollment) in [

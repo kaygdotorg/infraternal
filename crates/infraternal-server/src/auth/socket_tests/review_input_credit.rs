@@ -331,23 +331,18 @@ async fn browser_route_probes_natively_while_visible_and_not_at_all_while_hidden
         },
     )
     .await;
-    assert!(matches!(
-        decode_muxed_frame(&read_client_frame(&mut browser).await)
-            .unwrap()
-            .frame,
-        Frame::Ack { in_seq_acked: 0 }
-    ));
+    // Wait for AttachTerm Ack and settle the startup native probe so `acked != 0` with no probe in flight.
+    read_attach_ack_and_settle_startup(&mut browser, 900).await;
 
-    // Visible: 3 s of 30 ms steps outlasts the 2 s startup ceiling and D300's
-    // two-miss retirement many times, so only correlated native Pongs keep it.
+    // Visible: 5 idle steps (~5 s) outlast the 2 s startup ceiling and D300's
+    // two-miss retirement, so only correlated native Pongs keep it [#317, #727].
     // Each fence proves the server read that Pong before time moves again.
     let mut last = 0;
-    for step in 0..100 {
-        tokio::time::advance(Duration::from_millis(30)).await;
+    for step in 0..5 {
+        tokio::time::advance(Duration::from_millis(1050)).await;
         let probe = receive_native_probe(&mut browser).await;
-        assert_eq!(probe.len(), 16);
+        assert_eq!(probe.len(), 8);
         let nonce = u64::from_le_bytes(probe[..8].try_into().unwrap());
-        assert_eq!(nonce, u64::from_le_bytes(probe[8..].try_into().unwrap()));
         assert!(nonce > last, "probe correlations must increase");
         last = nonce;
         browser.send(Message::Pong(probe)).await.unwrap();
@@ -411,11 +406,190 @@ async fn browser_route_probes_natively_while_visible_and_not_at_all_while_hidden
     .await;
     tokio::time::advance(Duration::from_millis(30)).await;
     let probe = receive_native_probe(&mut browser).await;
-    assert_eq!(probe.len(), 16);
+    assert_eq!(probe.len(), 8);
     browser.send(Message::Pong(probe)).await.unwrap();
     fence(&mut browser, 4).await;
     server.abort();
     backend.abort();
+}
+
+/// Active browser traffic suppresses idle native probes, probes use a compact 8-byte payload, and
+/// silence still retires a dead browser within two D300 allowances after one idle gap [#727, D300].
+#[tokio::test(start_paused = true)]
+async fn browser_route_suppresses_probes_while_data_flows_and_uses_compact_payload() {
+    let _guard = SERIAL.lock().await;
+    let _clock = FrozenSocketTime::new().await;
+    let f = fixture().await;
+    let session = [74_u8; 16];
+    sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen) VALUES(?,?,unixepoch(),unixepoch())")
+        .bind(session.as_slice())
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let (socket, peer) = UnixStream::pair().unwrap();
+    let (address, server) = credit_server(&f, socket).await;
+    let (observed, mut inputs) = tokio::sync::mpsc::channel(32);
+    let backend = tokio::spawn(input_backend(peer, observed));
+    let cookie = format!("__Host-infraternal={}", f.session);
+    let (mut browser, _) = connect_async(test_ws_request(address, &cookie))
+        .await
+        .unwrap();
+    assert_server_hello(&mut browser).await;
+    client_ws_send(
+        &mut browser,
+        0,
+        &Frame::Hello {
+            version: 1,
+            caps: 4,
+            client_info: "compact-liveness",
+        },
+    )
+    .await;
+    read_welcome(&mut browser).await;
+    client_ws_send(
+        &mut browser,
+        1,
+        &Frame::AttachTerm {
+            session_id: &session,
+            last_out_seq: 0,
+            last_in_seq: 0,
+        },
+    )
+    .await;
+    // Wait for AttachTerm Ack and settle the startup native probe at LAN RTT (~0 ms).
+    read_attach_ack_and_settle_startup(&mut browser, 10).await;
+
+    // After one idle gap (1 s), a compact 8-byte native probe arrives.
+    tokio::time::advance(Duration::from_millis(1050)).await;
+    let startup = receive_native_probe(&mut browser).await;
+    assert_eq!(
+        startup.len(),
+        8,
+        "native probe must carry only the 8-byte nonce"
+    );
+    browser.send(Message::Pong(startup)).await.unwrap();
+    fence(&mut browser, 13).await;
+
+    // While the browser sends input every 250 ms for 3 s, no idle native Ping should be sent.
+    for step in 0..12_u64 {
+        tokio::time::advance(Duration::from_millis(250)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        client_ws_send(
+            &mut browser,
+            1,
+            &Frame::Input {
+                in_seq: step,
+                bytes: b"a",
+            },
+        )
+        .await;
+        assert_eq!(inputs.recv().await, Some(Observed::Input(step, 1)));
+    }
+    // A fence Pong must arrive with zero native Pings queued ahead of it.
+    client_ws_send(
+        &mut browser,
+        0,
+        &Frame::Ping {
+            nonce: 14,
+            sent_us: 14,
+        },
+    )
+    .await;
+    loop {
+        match browser
+            .next()
+            .await
+            .expect("websocket message")
+            .expect("websocket frame")
+        {
+            Message::Binary(wire) => {
+                if let Frame::Pong { nonce: 14, .. } = decode_muxed_frame(&wire).unwrap().frame {
+                    break;
+                }
+            }
+            Message::Ping(payload) => {
+                panic!(
+                    "unexpected native ping while inbound data flowed (len={})",
+                    payload.len()
+                );
+            }
+            Message::Pong(_) | Message::Frame(_) => {}
+            other => panic!("unexpected frame during active data flow: {other:?}"),
+        }
+    }
+
+    // Once idle past the 1 s browser gap, one compact native probe arrives.
+    tokio::time::advance(Duration::from_millis(1050)).await;
+    let idle_probe = receive_native_probe(&mut browser).await;
+    assert_eq!(idle_probe.len(), 8);
+
+    // Silence after the idle probe retires the socket within two LAN allowances (500 ms).
+    tokio::time::advance(Duration::from_millis(550)).await;
+    let closed = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            match browser.next().await {
+                None | Some(Err(_) | Ok(Message::Close(_))) => break,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "unanswered idle probe must retire the dead browser socket"
+    );
+
+    server.abort();
+    backend.abort();
+}
+
+/// Reads the initial `AttachTerm` Ack, guarantees at least one compact 8-byte startup native probe
+/// is answered at ~0 ms RTT, and fences twice so `acked != 0` and no startup probe remains in flight
+/// before advancing across [`crate::liveness::BROWSER_IDLE_GAP`] under [`FrozenSocketTime`] [#727].
+async fn read_attach_ack_and_settle_startup(
+    browser: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    base_nonce: u64,
+) {
+    let mut saw_probe = false;
+    loop {
+        match browser
+            .next()
+            .await
+            .expect("websocket message")
+            .expect("websocket frame")
+        {
+            Message::Ping(payload) => {
+                assert_eq!(
+                    payload.len(),
+                    8,
+                    "startup native probe must carry only the 8-byte nonce"
+                );
+                browser.send(Message::Pong(payload)).await.unwrap();
+                saw_probe = true;
+            }
+            Message::Binary(wire) => {
+                if let Frame::Ack { in_seq_acked: 0 } = decode_muxed_frame(&wire).unwrap().frame {
+                    break;
+                }
+            }
+            Message::Pong(_) | Message::Frame(_) => {}
+            other => panic!("unexpected frame while waiting for attach ack: {other:?}"),
+        }
+    }
+    if !saw_probe {
+        let probe = receive_native_probe(browser).await;
+        assert_eq!(
+            probe.len(),
+            8,
+            "startup native probe must carry only the 8-byte nonce"
+        );
+        browser.send(Message::Pong(probe)).await.unwrap();
+    }
+    fence(browser, base_nonce).await;
+    fence(browser, base_nonce + 1).await;
 }
 
 /// Wait for the server's next probe. A muxed application Ping on a browser route is a regression.

@@ -159,6 +159,11 @@ fn observed(counters: &CounterMap) -> Observed {
         .collect()
 }
 
+/// Initiations of one recovery round sent together.
+const ROUND_BATCH: usize = 128;
+/// The pause between two batches of a recovery round: 4,096 peers take 310 ms.
+const ROUND_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+
 impl<H: HostNet> RuntimeState<H> {
     /// Bring the walks in line with what the device now runs, right after an apply was answered.
     ///
@@ -341,6 +346,63 @@ impl<H: HostNet> RuntimeState<H> {
             .write(async |device| device.add_or_update_peers(peers).await)
             .await
             .map_err(|_| io::Error::other("WireGuard peer endpoint could not be installed."))
+    }
+
+    /// Start new handshakes with the configured peers that may exchange packets, even over a
+    /// live or an expired session, after a wake or a network change (#580):
+    /// [`crate::recovery::RoundMemory::round`] picks them from `silent_since`, their last
+    /// handshakes and what `memory` holds. The initiations leave [`ROUND_BATCH`] at a time,
+    /// [`ROUND_PAUSE`] apart, so a large mesh is not one burst. Returns the number of peers
+    /// asked in this round.
+    pub(super) async fn rehandshake_configured(
+        &mut self,
+        number: u64,
+        silent_since: Option<std::time::SystemTime>,
+        memory: &mut crate::recovery::RoundMemory<PublicKey>,
+    ) -> usize {
+        let source = crate::recovery::default_source();
+        let moved = memory.moved_to(source);
+        let counters = self.counters().await.unwrap_or_default();
+        let peers = self
+            .config
+            .as_ref()
+            .into_iter()
+            .flat_map(installed_peers)
+            .map(|policy| crate::candidate_walks::active_peer_key(&policy.peer))
+            .map(|key| {
+                let last = counters
+                    .get(&key)
+                    .and_then(crate::peer_stats::Counters::handshake_at);
+                (key, last)
+            });
+        let keys: Vec<_> = memory
+            .round(
+                number,
+                silent_since,
+                moved,
+                std::time::SystemTime::now(),
+                peers,
+            )
+            .into_iter()
+            .map(|key| X25519PublicKey::from(key.0))
+            .collect();
+        let asked_count = keys.len();
+        let Some(device) = self.device.as_ref().map(Arc::clone) else {
+            return 0;
+        };
+        if keys.is_empty() {
+            return 0;
+        }
+        self.handshakes.spawn(async move {
+            for (batch, keys) in keys.chunks(ROUND_BATCH).enumerate() {
+                if batch > 0 {
+                    // sleep: spreads a large round over time.
+                    tokio::time::sleep(ROUND_PAUSE).await;
+                }
+                let _ = tokio::time::timeout(HANDSHAKE_WAIT, device.rehandshake_all(keys)).await;
+            }
+        });
+        asked_count
     }
 
     /// Send a new handshake initiation to each of `keys` at its current address now, even over a

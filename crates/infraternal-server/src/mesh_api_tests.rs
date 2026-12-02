@@ -104,12 +104,27 @@ async fn call(
     service.execute(actor, action, &input, now).await
 }
 
-async fn enroll(service: &MeshService, name: &str, key_byte: u8) -> u64 {
+/// Create the live host record that an enrolled key belongs to, one for each `key_byte`
+/// (#722), and return its identity.
+async fn host_for(pool: &SqlitePool, key_byte: u8) -> String {
+    let host = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 + u128::from(key_byte));
+    sqlx::query("INSERT OR IGNORE INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,?,'rootful',0,1)")
+        .bind(host.as_bytes().as_slice())
+        .bind(OWNER)
+        .execute(pool)
+        .await
+        .unwrap();
+    host.to_string()
+}
+
+/// Enrol a key of repeated `key_byte` for its own fixture host as the owner; returns the node id.
+async fn enroll(service: &MeshService, pool: &SqlitePool, name: &str, key_byte: u8) -> u64 {
+    let host = host_for(pool, key_byte).await;
     call(
         service,
         OWNER,
         "mesh.node.enroll",
-        json!({"name":name,"public_key":vec![key_byte;32]}),
+        json!({"name":name,"public_key":vec![key_byte;32],"host_id":host}),
         NOW,
     )
     .await
@@ -145,12 +160,13 @@ fn parser_rejects_unknown_fields_user_endpoints_and_invalid_bounds() {
     }
 }
 
+/// Each inventory edit keeps policy identities stable and writes one audit row.
 #[tokio::test]
 async fn inventory_lifecycle_preserves_policy_identity_and_audits_every_edit() {
     let fixture = Fixture::new().await;
     let service = &fixture.service;
-    let first = enroll(service, "db-1", 1).await;
-    let second = enroll(service, "web-1", 2).await;
+    let first = enroll(service, &fixture.pool, "db-1", 1).await;
+    let second = enroll(service, &fixture.pool, "web-1", 2).await;
     call(
         service,
         OWNER,
@@ -359,12 +375,13 @@ async fn inventory_lifecycle_preserves_policy_identity_and_audits_every_edit() {
     fixture.cleanup().await;
 }
 
+/// A tag-scoped role sees and grants only inside its tags.
 #[tokio::test]
 async fn scoped_grant_role_filters_inventory_and_cannot_cross_tags() {
     let fixture = Fixture::new().await;
     let service = &fixture.service;
-    let prod_node = enroll(service, "prod-db", 3).await;
-    let dev_node = enroll(service, "dev-db", 4).await;
+    let prod_node = enroll(service, &fixture.pool, "prod-db", 3).await;
+    let dev_node = enroll(service, &fixture.pool, "dev-db", 4).await;
     for tag in ["prod", "dev"] {
         call(service, OWNER, "mesh.tag.create", json!({"name":tag}), NOW)
             .await
@@ -495,7 +512,7 @@ async fn scoped_grant_role_filters_inventory_and_cannot_cross_tags() {
             service,
             MEMBER,
             "mesh.node.enroll",
-            json!({"name":"new","public_key":vec![5_u8;32]}),
+            json!({"name":"new","public_key":vec![5_u8;32],"host_id":"00000000-0000-4000-8000-000000000005"}),
             NOW
         )
         .await,
@@ -537,7 +554,7 @@ async fn scoped_grant_role_filters_inventory_and_cannot_cross_tags() {
         .unwrap();
     assert_eq!(before_denied, audits);
 
-    let multi_tag_node = enroll(service, "multi-tag-db", 5).await;
+    let multi_tag_node = enroll(service, &fixture.pool, "multi-tag-db", 5).await;
     for tag in ["prod", "dev"] {
         call(
             service,
@@ -571,7 +588,7 @@ async fn scoped_grant_role_filters_inventory_and_cannot_cross_tags() {
         .await,
         Err(MeshApiError::Denied),
     );
-    let untagged_node = enroll(service, "untagged-db", 6).await;
+    let untagged_node = enroll(service, &fixture.pool, "untagged-db", 6).await;
     assert_eq!(
         call(
             service,
@@ -611,10 +628,10 @@ async fn delete_grant(
 async fn retargeted_grant_is_removed_by_name_and_judged_on_its_current_ends() {
     let fixture = Fixture::new().await;
     let service = &fixture.service;
-    let first = enroll(service, "prod-a", 3).await;
-    let second = enroll(service, "prod-b", 4).await;
-    let spare = enroll(service, "prod-c", 5).await;
-    let outside = enroll(service, "dev-a", 6).await;
+    let first = enroll(service, &fixture.pool, "prod-a", 3).await;
+    let second = enroll(service, &fixture.pool, "prod-b", 4).await;
+    let spare = enroll(service, &fixture.pool, "prod-c", 5).await;
+    let outside = enroll(service, &fixture.pool, "dev-a", 6).await;
     for tag in ["prod", "dev"] {
         call(service, OWNER, "mesh.tag.create", json!({"name":tag}), NOW)
             .await

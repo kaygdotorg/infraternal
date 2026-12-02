@@ -1,10 +1,11 @@
 //! Real SQLite evidence for null role scopes becoming global Mesh authority [D154, D187, #108].
 use super::*;
 
+/// A role defined without scopes grants no access that was denied before.
 #[tokio::test]
 async fn review_null_role_scopes_preserve_denied_inventory_access() {
     let fixture = Fixture::new().await;
-    enroll(&fixture.service, "private-host", 1).await;
+    enroll(&fixture.service, &fixture.pool, "private-host", 1).await;
     let before = fixture
         .service
         .list(MEMBER, MeshFilter::default(), NOW)
@@ -42,7 +43,7 @@ async fn review_null_role_scopes_preserve_denied_inventory_access() {
         &fixture.service,
         MEMBER,
         "mesh.node.enroll",
-        json!({"name":"member-host","public_key":vec![2_u8;32]}),
+        json!({"name":"member-host","public_key":vec![2_u8;32],"host_id":"00000000-0000-4000-8000-000000000002"}),
         NOW,
     )
     .await;

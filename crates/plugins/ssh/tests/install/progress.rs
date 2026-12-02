@@ -37,7 +37,13 @@ out.write(b'STEP start\nSESSION {id}\n')
     let (_, checked) = Installation::check_channel(session.as_ref(), "true")
         .await
         .unwrap();
-    let transaction = Installation::new(session, &f.target, &f.join).unwrap();
+    let transaction = Installation::new(
+        session,
+        &f.target,
+        &f.join,
+        infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
+    )
+    .unwrap();
     let binary = f.binary.clone();
     let running =
         tokio::spawn(async move { transaction.stage_session_on(&binary, Some(checked)).await });

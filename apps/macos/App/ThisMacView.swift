@@ -83,6 +83,7 @@ struct ThisMacView: View {
                 FactRow(label: "Peers", value: "\(mesh.answering) of \(mesh.peers) answering")
                 // Always present, so the rows below never move when a relay starts or stops.
                 FactRow(label: "Relay", value: mesh.relayed == 0 ? "Not in use" : "\(mesh.relayed) through a relay")
+                if let row = mesh.recovery?.row { FactRow(label: row.label, value: row.value) }
             }
             ValueRow(label: "Version", value: status.version)
         }

@@ -26,6 +26,10 @@ main() {
   output=""
   server=""
   join=0
+  # The publisher's Apple team, which every Mac program must be signed by. The
+  # site build writes it from its own configuration; the repository holds only
+  # this placeholder, so a copy from the source tree cannot add a Mac.
+  apple_team="@INFRATERNAL_APPLE_TEAM_ID@"
   default_origin="https://infraternal.com"
   origin="${INFRATERNAL_RELEASE_ORIGIN:-$default_origin}"
 
@@ -148,6 +152,14 @@ main() {
     require_tools id shasum /usr/bin/ditto /usr/bin/codesign /usr/sbin/spctl
     [ "$(id -u)" != 0 ] || { printf 'Run this command as your Mac account without sudo.\n' >&2; exit 1; }
     valid_origin "$server" 0 || { printf 'Use an HTTPS server address without a path.\n' >&2; exit 2; }
+    # An Apple team ID is ten capital letters or digits. Anything else would
+    # change the signing requirement below, so stop before any download.
+    # awk in the C locale, so a letter range never follows the user's collation.
+    if ! printf '%s\n' "$apple_team" |
+      LC_ALL=C awk 'length($0) == 10 && $0 !~ /[^A-Z0-9]/ { ok = 1 } END { exit(!ok) }'; then
+      printf 'This installer cannot check who signed the Mac programs. Use the command from the Add hosts screen.\n' >&2
+      exit 1
+    fi
     server="${server%/}"
     payload=infraternal-macos-arm64.zip
     hash_tool=shasum
@@ -405,9 +417,10 @@ EOF
     cli="$1/infraternal"
     helper="$1/infraternal-desktop-helper"
     app="$1/InfraternalCaptureHelper.app"
-    # Developer ID Application certificate requirement. Apple issues online
+    # A Developer ID Application certificate of the publisher's own team: any
+    # other Apple developer can also sign and notarize. Apple issues online
     # tickets for the two executables and a stapled ticket for the capture app.
-    requirement='=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+    requirement="=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$apple_team\""
     if ! /usr/bin/codesign --verify --strict --check-notarization -R "$requirement" "$cli" "$helper" >/dev/null 2>&1 ||
        ! /usr/bin/codesign --verify --strict -R "$requirement" "$app" >/dev/null 2>&1 ||
        ! /usr/sbin/spctl --assess --type execute "$app" >/dev/null 2>&1; then

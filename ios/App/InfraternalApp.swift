@@ -8,12 +8,25 @@ import UIKit
 import os
 
 @main
-/// The application entry point and root scene for the join screen.
+/// The application entry point and root scene for Mesh and Settings.
 struct InfraternalApp: App {
     /// Owns the join flow while SwiftUI redraws its status.
     @StateObject private var model = JoinModel()
 
-    /// The Console uses a person session independently of this phone's mesh join.
+    /// Give the native tab labels the face used by the rest of the canvas.
+    init() {
+        let font = UIFont(name: "MapleMono-NF-SemiBold", size: 11) ?? .systemFont(ofSize: 11)
+        let scaled = UIFontMetrics(forTextStyle: .caption2).scaledFont(for: font)
+        let bar = UITabBarAppearance()
+        for layout in [bar.stackedLayoutAppearance, bar.inlineLayoutAppearance, bar.compactInlineLayoutAppearance] {
+            layout.normal.titleTextAttributes = [.font: scaled]
+            layout.selected.titleTextAttributes = [.font: scaled]
+        }
+        UITabBar.appearance().standardAppearance = bar
+    }
+
+    /// Opens the Console and Mesh tabs.
+    /// Console uses a person session that ends when this enrolled device is removed (D427).
     var body: some Scene {
         WindowGroup {
             TabView {
@@ -60,6 +73,10 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     @Published var report: MeshReport?
     /// Whether the join is being erased.
     @Published var forgetting = false
+    /// Keeps the result of a failed Forget visible after the VPN changes status.
+    @Published private(set) var forgetFailure: String?
+    /// Whether Connect is reading or saving the VPN settings.
+    @Published private(set) var preparingConnect = false
 #if INFRATERNAL_RELAY_DIAGNOSTICS
     /// The last reading from the extension, refreshed by a diagnostics action.
     @Published private(set) var diagnostics: ExtensionDiagnostics?
@@ -78,11 +95,11 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         DeviceStanding.of(keepsJoin: kept != nil, joining: busy, tunnelUp: tunnelUp, forgetting: forgetting)
     }
 
-    /// The link state in a few words. While the tunnel is up the extension's report
-    /// speaks, because only it knows whether any peer answers.
-    var linkTitle: String { standing == .on ? report?.headline ?? status : status }
-    /// What the link state means.
-    var linkDetail: String { standing == .on ? report?.explanation ?? detail : detail }
+    /// Read the server connection separately from the peer list.
+    var linkTitle: String {
+        guard standing == .on else { return status }
+        return report?.headline ?? "Checking the server connection"
+    }
 
     /// The app-owned VPN profile currently loaded from Network Extension.
     private var manager: NETunnelProviderManager?
@@ -130,14 +147,33 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
 
     /// Starts the tunnel again for the kept join; no approval is needed.
     func connect() async {
-        guard standing == .off, let session = manager?.connection as? NETunnelProviderSession else { return }
+        guard standing == .off, !preparingConnect, let saved = kept else { return }
+        preparingConnect = true
+        defer { preparingConnect = false }
+        status = "Connecting"
+        detail = "Starting the VPN."
         do {
-            status = "Connecting"
-            detail = "Starting the VPN."
-            try session.startVPNTunnel(options: nil)
+            let profile = try await SavedTunnelStart.prepare(profileID: saved.profile) {
+                try await NETunnelProviderManager.loadAllFromPreferences()
+            }
+            guard let session = profile.connection as? NETunnelProviderSession else {
+                throw SavedTunnelStart.MissingProfile()
+            }
+            manager = profile
+            if !Self.isUp(session.status) {
+                try session.startVPNTunnel(options: nil)
+            }
+            tunnelUp = Self.isUp(session.status)
+        } catch is SavedTunnelStart.MissingProfile {
+            status = "VPN off"
+            detail = "The saved VPN profile is missing. Check VPN in iPhone Settings."
         } catch {
-            status = "Disconnected"
-            detail = "The VPN could not be started."
+            let failure = error as NSError
+            if failure.domain == NEVPNErrorDomain {
+                logger.notice("J687_CONNECT_FAILED vpn_code=\(failure.code, privacy: .public)")
+            }
+            status = "VPN off"
+            detail = "The VPN could not start. Try Connect again. Your approval is saved."
         }
     }
 
@@ -261,8 +297,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
 
     /// The id the extension ties its saved join to.
     private static func profileID(of manager: NETunnelProviderManager?) -> String? {
-        (manager?.protocolConfiguration as? NETunnelProviderProtocol)?
-            .providerConfiguration?["profile"] as? String
+        manager?.savedProfileID
     }
 
     /// Whether a status means the tunnel is up or on its way up.
@@ -274,14 +309,21 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     /// profile. Also stops a join in progress.
     func stop() {
         // One erase at a time: it stops and starts the tunnel itself.
-        guard !forgetting else { return }
+        guard !forgetting, !preparingConnect else { return }
         forgetting = true
+        forgetFailure = nil
         waiting = nil
-        joinTask?.cancel()
+        let joining = joinTask
+        joining?.cancel()
         joinTask = nil
         authSession?.cancel()
         authSession = nil
-        Task { await forgetAndRemoveProfile() }
+        Task {
+            // A cancelled join may still be saving the profile. Let it finish
+            // that step before deciding which profile to erase.
+            await joining?.value
+            await forgetAndRemoveProfile()
+        }
     }
 
     /// Shows why the tunnel ended whenever the extension takes it down itself.
@@ -478,14 +520,16 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             detail = "This device's key is erased."
         } catch {
             status = "Not forgotten"
-            detail = String(describing: ForgetDevice.NotErased())
+            let message = String(describing: ForgetDevice.NotErased())
+            detail = message
+            forgetFailure = message
         }
         busy = false
     }
 
     /// Asks a running extension to erase its join.
     fileprivate func askToErase(_ session: NETunnelProviderSession) async -> Bool {
-        guard let bytes = try? await sendProviderMessage(session, command: "forget"),
+        guard let bytes = try? await sendProviderMessage(session, command: "forget", timeout: .seconds(10)),
               let reply = try? JSONDecoder().decode([String: Bool].self, from: bytes) else { return false }
         return reply["erased"] == true
     }
@@ -501,6 +545,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         deviceName: String
     ) async throws -> (session: NETunnelProviderSession, wasRunning: Bool) {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+        try Task.checkCancellation()
         let manager = managers.first ?? NETunnelProviderManager()
         // A tunnel that already keeps a join is shown, never rewritten.
         if let running = manager.connection as? NETunnelProviderSession, running.status == .connected,
@@ -532,14 +577,15 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         manager.localizedDescription = "Infraternal"
         manager.isEnabled = true
         try await manager.saveToPreferences()
+        self.manager = manager
         try await manager.loadFromPreferences()
+        try Task.checkCancellation()
         guard let session = manager.connection as? NETunnelProviderSession else {
             throw JoinFlowError.extensionUnavailable
         }
         let wasRunning = session.status == .connected
         // Tell the extension this start is for a new join, not a resume.
         try session.startVPNTunnel(options: ["join": NSNumber(value: true)])
-        self.manager = manager
         try await waitUntilConnected(session)
         return (session, wasRunning)
     }
@@ -590,35 +636,40 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     private func sendProviderMessage(
         _ session: NETunnelProviderSession,
         command: String? = nil,
-        invitation: String? = nil
+        invitation: String? = nil,
+        timeout: Duration? = nil
     ) async throws -> Data {
         let message = ProviderMessage(command: command, invitation: invitation)
         let encoded = try JSONEncoder().encode(message)
-        return try await withCheckedThrowingContinuation { continuation in
-            do {
-                try session.sendProviderMessage(encoded) { response in
-                    guard let response else {
-                        continuation.resume(throwing: JoinFlowError.badResponse)
-                        return
-                    }
-                    if let envelope = try? JSONDecoder().decode(ProviderReply.self, from: response) {
-                        if let error = envelope.error {
-                            continuation.resume(throwing: JoinFlowError.provider(error))
-                        } else if let data = envelope.data {
-                            continuation.resume(returning: data)
-                        } else if let result = envelope.result {
-                            continuation.resume(returning: result)
-                        } else {
-                            continuation.resume(returning: response)
-                        }
-                    } else {
-                        continuation.resume(returning: response)
-                    }
+        return try await ProviderReplyWait.receive(timeout: timeout) { reply in
+            try session.sendProviderMessage(encoded) { response in
+                guard let response else {
+                    reply(.failure(JoinFlowError.badResponse))
+                    return
                 }
-            } catch {
-                continuation.resume(throwing: error)
+                let envelope = try? JSONDecoder().decode(ProviderReply.self, from: response)
+                if let error = envelope?.error {
+                    reply(.failure(JoinFlowError.provider(error)))
+                } else {
+                    reply(.success(envelope?.data ?? envelope?.result ?? response))
+                }
             }
         }
+    }
+}
+
+/// Use the saved join's identity and the shared settings update for explicit VPN starts.
+extension NETunnelProviderManager: SavedTunnelProfile {
+    /// The profile identity stored alongside the extension's enrollment.
+    var savedProfileID: String? {
+        (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["profile"] as? String
+    }
+
+    /// Save the enabled state and obtain the connection the system now owns.
+    func enableAndReload() async throws {
+        isEnabled = true
+        try await saveToPreferences()
+        try await loadFromPreferences()
     }
 }
 
@@ -638,9 +689,7 @@ private struct SystemTunnel: ForgettableTunnel {
     /// Enables the profile, which another VPN app may have switched off, and
     /// starts the extension to erase.
     func startToForget() async throws {
-        manager.isEnabled = true
-        try await manager.saveToPreferences()
-        try await manager.loadFromPreferences()
+        try await manager.enableAndReload()
         guard let session = manager.connection as? NETunnelProviderSession else {
             throw ForgetDevice.NotErased()
         }
@@ -735,104 +784,196 @@ private extension TunnelStart.Status {
     }
 }
 
-/// The one screen for starting the join and reading the current extension state.
-private struct ContentView: View {
-    /// The join flow and display state owned by the root app scene.
-    @ObservedObject var model: JoinModel
-    /// Whether the person is being asked to confirm forgetting the join.
-    @State private var confirmingForget = false
-    /// Polling stops while the app is off the screen.
-    @Environment(\.scenePhase) private var scenePhase
+/// Tabs that contain a working part of the iPhone app.
+private enum AppTab: Hashable {
+    case mesh
+    case settings
+}
 
-    /// Presents server, device, join and measured memory state in one form.
+/// Keeps the tunnel observers alive when the user changes tabs.
+private struct ContentView: View {
+    /// Shared join and tunnel state for both tabs.
+    @ObservedObject var model: JoinModel
+    /// Stops mesh polling while the app is in the background.
+    @Environment(\.scenePhase) private var scenePhase
+    /// Gives the full-page screenshot the same appearance as Mesh.
+    @Environment(\.colorScheme) private var colorScheme
+    /// Retains the user's text size in the screenshot.
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    /// The selected destination and the screen the screenshot service can export.
+    @State private var tab: AppTab = .mesh
+    /// The user's filter stays in place across live reports.
+    @State private var peerQuery = ""
+    /// A detail uses the same peer address as the engine's live report.
+    @State private var meshPath: [String] = []
+    /// Preserves whether the review build's diagnostics rows are open.
+    @State private var diagnosticsExpanded = false
+
+    /// Shows the two native tabs and runs the observers once for the whole app.
     var body: some View {
-        NavigationStack {
-            Form {
-                // The address is asked only while a join can start. Later the
-                // kept join, or the request that waits, takes the top of the screen.
-                if model.standing.mayJoin {
-                    Section("Server") {
-                        TextField("https://server.example", text: $model.server)
-                            .textInputAutocapitalization(.never)
-                            .keyboardType(.URL)
-                            .autocorrectionDisabled()
-                        TextField("Device name", text: $model.deviceName)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                    }
-                }
-                Section("Device link") {
-                    Label(
-                        model.linkTitle,
-                        systemImage: model.linkTitle.hasPrefix("Connected") ? "checkmark.circle.fill" : "network"
-                    )
-                    Text(model.linkDetail).font(.footnote).foregroundStyle(.secondary)
-                }
-#if INFRATERNAL_RELAY_DIAGNOSTICS
-                if model.standing == .on {
-                    Section {
-                        DisclosureGroup("Diagnostics") {
-                            diagnosticsRows
-                        }
-                    }
-                }
-#endif
-                if let kept = model.kept {
-                    Section("This device") {
-                        LabeledContent("Name", value: kept.deviceName)
-                        LabeledContent("Server", value: kept.server)
-                    }
-                }
-                if let waiting = model.waiting {
-                    ApprovalSections(waiting: waiting, approveHere: model.approveHere)
-                }
-                if model.standing == .on, let peers = model.report?.peers, !peers.isEmpty {
-                    Section("Mesh peers") {
-                        ForEach(peers, id: \.address) { peer in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(peer.address)
-                                Text(peer.pathLabel).font(.footnote)
-                                Text(peer.trafficSummary).font(.footnote).foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
+        TabView(selection: $tab) {
+            Tab("Mesh", systemImage: "network", value: .mesh) {
+                NavigationStack(path: $meshPath) {
+                    Form { meshSections(exporting: false) }
+                        .canvasTitle("Mesh")
+                        .toolbar {
+                            if model.standing == .joining {
+                                ToolbarItem(placement: .topBarTrailing) {
+                                    // The approval form scrolls below the navigation
+                                    // bar. Keep its cancel action in reach throughout.
+                                    Button("Stop", role: .destructive, action: model.stop)
+                                        .font(.canvas())
+                                }
                             }
                         }
-                    }
-                }
-                Section {
-                    switch model.standing {
-                    case .notJoined:
-                        Button("Join device", action: model.beginJoin)
-                    case .joining:
-                        Button("Stop", role: .destructive, action: model.stop)
-                    case .off:
-                        Button("Connect") { Task { await model.connect() } }
-                    case .forgetting:
-                        Button("Forgetting") {}.disabled(true)
-                    case .on:
-                        Button("Disconnect", action: model.disconnect)
-                    }
-                    if model.standing == .off || model.standing == .on {
-                        Button("Forget this device", role: .destructive) { confirmingForget = true }
-                            .confirmationDialog(
-                                "Forget this device?",
-                                isPresented: $confirmingForget,
-                                titleVisibility: .visible
-                            ) {
-                                Button("Forget this device", role: .destructive, action: model.stop)
-                            } message: {
-                                Text("The phone deletes its key and VPN profile. Joining again adds a new device on the server; remove this one on the web.")
+                        .navigationDestination(for: String.self) { address in
+                            if let peer = model.report?.peers?.first(where: { $0.address == address }) {
+                                PeerDetails(peer: peer)
+                            } else {
+                                ContentUnavailableView("Peer unavailable", systemImage: "network")
+                                    .canvasTitle(address)
                             }
-                    }
+                        }
                 }
             }
-            .navigationTitle("Infraternal")
-            .navigationBarTitleDisplayMode(.inline)
+            Tab("Settings", systemImage: "gearshape", value: .settings) {
+                DeviceSettings(model: model)
+            }
         }
-        .fontDesign(.monospaced)
+        .font(.canvas())
+        .background {
+            MeshScreenshot { width in
+                guard tab == .mesh, meshPath.isEmpty else { return nil }
+                return FullMeshPage.render(width: width, colorScheme: colorScheme,
+                                           dynamicTypeSize: dynamicTypeSize) {
+                    meshSections(exporting: true)
+                }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
         .task { await model.loadExistingProfile() }
         .task { await model.watchTunnel() }
         .task(id: scenePhase) {
             if scenePhase == .active { await model.watchMesh() }
+        }
+    }
+
+    /// Use the same row content for the live form and the expanded screenshot.
+    @ViewBuilder
+    private func meshSections(exporting: Bool) -> some View {
+        // The address is asked only while a join can start. Later the
+        // kept join, or the request that waits, takes the top of the screen.
+        if model.standing.mayJoin {
+            Section("Server") {
+                if exporting {
+                    Text(model.server.isEmpty ? "https://server.example" : model.server)
+                    Text(model.deviceName.isEmpty ? "Device name" : model.deviceName)
+                } else {
+                    TextField("https://server.example", text: $model.server)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                    TextField("Device name", text: $model.deviceName)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+            }
+        }
+        Section("This iPhone") {
+            Label(
+                model.linkTitle,
+                systemImage: model.report?.signedIn == true ? "checkmark.circle.fill" : "network"
+            )
+            if model.standing != .on {
+                Text(model.detail).font(.canvas(.footnote)).foregroundStyle(.secondary)
+            }
+        }
+#if INFRATERNAL_RELAY_DIAGNOSTICS
+        if model.standing == .on {
+            Section {
+                DisclosureGroup("Diagnostics", isExpanded: $diagnosticsExpanded) {
+                    diagnosticsRows
+                }
+            }
+        }
+#endif
+        if let waiting = model.waiting {
+            ApprovalSections(waiting: waiting, approveHere: model.approveHere)
+        }
+        if model.standing == .on, let peers = model.report?.peers {
+            peerSections(peers, exporting: exporting)
+        }
+        if model.standing != .joining {
+            Section {
+                switch model.standing {
+                case .notJoined:
+                    if model.forgetFailure == nil {
+                        Button("Join device", action: model.beginJoin)
+                    } else {
+                        Button("Retry removal", role: .destructive, action: model.stop)
+                    }
+                case .joining:
+                    EmptyView()
+                case .off:
+                    Button("Connect") { Task { await model.connect() } }
+                        .disabled(model.preparingConnect)
+                case .forgetting:
+                    Button("Forgetting") {}.disabled(true)
+                case .on:
+                    Button("Disconnect", action: model.disconnect)
+                }
+            }
+        }
+    }
+
+    /// Present an instant filter and keep the reachable group ahead of the rest.
+    @ViewBuilder
+    private func peerSections(_ peers: [PeerLine], exporting: Bool) -> some View {
+        let groups = MeshPeerGroups(peers: peers, query: peerQuery)
+        Section {
+            Text(groups.summary).font(.canvas(.footnote, semibold: true))
+            if !peers.isEmpty {
+                if exporting {
+                    if !peerQuery.isEmpty { Text(peerQuery) }
+                } else {
+                    Label {
+                        TextField("Filter peers", text: $peerQuery)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    } icon: {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        if !groups.reachable.isEmpty {
+            peerGroup("Reachable", peers: groups.reachable, exporting: exporting)
+        }
+        if !groups.noPath.isEmpty {
+            peerGroup("No path", peers: groups.noPath, exporting: exporting)
+        }
+        if !peers.isEmpty && groups.reachable.isEmpty && groups.noPath.isEmpty {
+            Section { Text("No matching peers").foregroundStyle(.secondary) }
+        }
+    }
+
+    /// Use the same one-line rows in the native form and its expanded PDF.
+    private func peerGroup(_ title: String, peers: [PeerLine], exporting: Bool) -> some View {
+        Section {
+            ForEach(peers, id: \.address) { peer in
+                if exporting {
+                    PeerRow(peer: peer)
+                } else {
+                    Button { meshPath.append(peer.address) } label: {
+                        PeerRow(peer: peer)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("peer-\(peer.address)")
+                }
+            }
+        } header: {
+            Text("\(title) (\(peers.count))").textCase(nil)
         }
     }
 
@@ -853,7 +994,7 @@ private struct ContentView: View {
                 Button("Read measurements") { Task { await model.measure(.refresh) } }
             } else {
                 Text("Leave the VPN connected and the phone idle. Return here to finish the sample.")
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.canvas(.footnote)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Button(model.idleStart == nil ? "Start idle sample" : "Finish idle sample") {
@@ -868,13 +1009,119 @@ private struct ContentView: View {
                 }
             }
             if let feedback = model.diagnosticsFeedback, feedback != "Report copied" {
-                Text(feedback).font(.footnote).foregroundStyle(.secondary)
+                Text(feedback).font(.canvas(.footnote)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
         .disabled(model.diagnosticsBusy)
     }
 #endif
+}
+
+/// A peer's name and one marked state in a row that fits the phone.
+private struct PeerRow: View {
+    /// Latest facts for this peer.
+    let peer: PeerLine
+
+    /// Reserve enough space for the state before shortening a long machine name.
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(peer.label)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            HStack(spacing: 5) {
+                Image(systemName: peer.path == .noPath ? "circle" : "circle.fill")
+                    .font(.system(size: 7))
+                    .foregroundStyle(mark)
+                    .accessibilityHidden(true)
+                Text(peer.path.rawValue)
+                    .font(.canvas(.footnote))
+                    .foregroundStyle(.secondary)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+
+    /// The text still identifies the state when the marks have the same colour.
+    private var mark: Color {
+        switch peer.path {
+        case .direct: .green
+        case .relay: .blue
+        case .noPath: .secondary
+        }
+    }
+}
+
+/// The peer facts collected by the tunnel, with a row for each value.
+private struct PeerDetails: View {
+    /// The selected peer from the latest report.
+    let peer: PeerLine
+
+    /// Keep counters out of the list and put right-aligned values here.
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("Path", value: peer.path.rawValue)
+                LabeledContent("Relay", value: peer.relay ?? "—")
+                LabeledContent("Handshake", value: peer.handshakeLabel)
+                LabeledContent("Sent", value: peer.sentLabel)
+                LabeledContent("Received", value: peer.receivedLabel)
+                LabeledContent("Address", value: peer.address)
+            }
+        }
+        .canvasTitle(peer.label)
+    }
+}
+
+/// Device details and actions that change this phone's enrollment.
+private struct DeviceSettings: View {
+    /// The enrollment shown in Settings and the actions it supports.
+    @ObservedObject var model: JoinModel
+    /// The last row asks before it erases the enrollment.
+    @State private var confirmingForget = false
+
+    /// Shows device details, the font licence and a final destructive action.
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("This device") {
+                    LabeledContent("Name", value: model.kept?.deviceName ?? model.deviceName)
+                    if let kept = model.kept {
+                        LabeledContent("Server", value: kept.server)
+                    }
+                }
+                Section {
+                    NavigationLink("Font licence") { FontLicence() }
+                }
+                if model.standing == .off || model.standing == .on {
+                    Section {
+                        Button(role: .destructive) { confirmingForget = true } label: {
+                            Text("Forget this device")
+                                .frame(maxWidth: .infinity)
+                                .contentShape(Rectangle())
+                        }
+                        .disabled(model.preparingConnect)
+                        if let failure = model.forgetFailure {
+                            Text(failure).font(.canvas(.footnote)).foregroundStyle(.secondary)
+                        }
+                    }
+                } else if model.standing == .forgetting {
+                    Section { Text("Removing this iPhone…") }
+                }
+            }
+            .canvasTitle("Settings")
+            // The system keeps both choices visible above the tab bar.
+            .alert("Forget this device?", isPresented: $confirmingForget) {
+                Button("Keep", role: .cancel) {}
+                Button("Forget", role: .destructive, action: model.stop)
+            } message: {
+                Text("This deletes the VPN profile and its key. Remove the device on the web to revoke its access.")
+            }
+        }
+    }
 }
 
 /// The match words of a waiting request and the three ways to approve it: on
@@ -894,7 +1141,7 @@ private struct ApprovalSections: View {
                     Text(word)
                 }
             }
-            .font(.title3.weight(.semibold))
+            .font(.canvas(.title3, semibold: true))
             .frame(maxWidth: .infinity)
             .padding(.vertical, 4)
             .accessibilityElement(children: .ignore)
@@ -926,7 +1173,7 @@ private struct ApprovalSections: View {
         } header: {
             Text("Approve")
         } footer: {
-            Text("Only the owner of the server can approve, with a passkey. The link ends after 10 minutes.")
+            Text("A server owner or admin can approve with a passkey. The link ends after 10 minutes.")
         }
     }
 }

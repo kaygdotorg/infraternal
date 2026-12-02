@@ -99,9 +99,11 @@ impl CleanupSlots {
 /// to uninstall itself (#409). In order: the login revocation and its durable
 /// receipt (D352); then, if the removal asked for it and the host has not
 /// accepted yet, the uninstall request; then one transaction records the
-/// host's answer and confirms the receipt, which retires the entry. The
+/// host's acceptance and confirms the receipt, which retires the entry. The
 /// receipt is in before the uninstall can stop the agent, and a lost answer
-/// confirms nothing, so the next reconnect asks again.
+/// confirms nothing, so the next reconnect asks again. A refusal confirms
+/// nothing either (#715, D134): the entry stays listed as removal pending,
+/// recorded as `unreachable`, until the host accepts or a person forgets it.
 async fn deliver_login_cleanup(
     authority: AuthorityGuard,
     link: RemoteLink,
@@ -147,9 +149,15 @@ async fn deliver_login_cleanup(
                         // Its report of the kernel objects it leaves is kept
                         // with the answer, for the removal result (#235, #409).
                         crate::remote_removal::UninstallReply::Accepted(left) => Some((revoked, Some(("requested", left)))),
-                        // The host answered no: the install stays, and the
-                        // removal toast already handed over the manual command.
-                        crate::remote_removal::UninstallReply::Refused => Some((revoked, Some(("unreachable", Vec::new())))),
+                        // The host answered no: the install stays, so the entry
+                        // does too. The removal toast already handed over the
+                        // manual command, and Forget stays available (D369).
+                        crate::remote_removal::UninstallReply::Refused => {
+                            if let Err(error) = store.record_uninstall_refused(host, person).await {
+                                tracing::warn!(%error, "a refused uninstall could not be recorded");
+                            }
+                            None
+                        }
                         crate::remote_removal::UninstallReply::Lost => None,
                     }
                 } => delivered,

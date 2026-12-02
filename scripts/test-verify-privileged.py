@@ -45,6 +45,10 @@ def userns_available():
 class PrivilegedAreas(unittest.TestCase):
     """Trigger the namespace tests only for relevant code paths."""
 
+    def setUp(self):
+        """Keep branch-mode cases independent of the parent gate's release setting."""
+        self.enterContext(mock.patch.dict(os.environ, {'VERIFY_PRIVILEGED_ALL': '0'}))
+
     def test_namespace_gets_only_host_verified_firewall_tool_paths(self):
         """The user namespace can trust a firewall tool only after the host checks its fixed path."""
         root = Path(__file__).resolve().parents[1]
@@ -155,6 +159,32 @@ class PrivilegedAreas(unittest.TestCase):
             p.main()
         self.assertEqual(stop.exception.code, p.SKIP_EXIT)
 
+    def test_release_mode_runs_all_areas_on_an_empty_diff(self):
+        """A dev-head release gate selects all four areas and reports its base."""
+        with mock.patch.dict(os.environ, {'VERIFY_PRIVILEGED_ALL': '1'}), \
+                mock.patch.object(p.subprocess, 'check_output', side_effect=['dev-sha\n', b'', b'']), \
+                mock.patch.object(sys, 'argv', ['verify-privileged', '--base', 'origin/dev']), \
+                mock.patch.object(p.os, 'access', return_value=True), \
+                mock.patch.object(p, 'run', return_value=[]) as run, \
+                mock.patch('builtins.print') as output:
+            p.main()
+        self.assertEqual(run.call_args.args[1], {'install', 'proxy', 'mesh', 'shim'})
+        output.assert_any_call(
+            'privileged integration: comparison base=origin/dev merge-base=dev-sha; 0 changed paths',
+            flush=True,
+        )
+
+    def test_release_mode_requires_mesh_frontends(self):
+        """The release gate must fail when a host cannot run its full set."""
+        with mock.patch.object(p.subprocess, 'check_output', side_effect=['dev-sha\n', b'', b'']), \
+                mock.patch.object(sys, 'argv', ['verify-privileged', '--all']), \
+                mock.patch.object(p.os, 'access', return_value=False), \
+                mock.patch.object(p, 'run') as run, \
+                self.assertRaises(SystemExit) as stop:
+            p.main()
+        self.assertIn('FAIL (host lacks nf_tables frontend:', str(stop.exception.code))
+        run.assert_not_called()
+
     def test_gate_prints_skip_for_77(self):
         """Only an opted-in row records 77 as SKIP; an ordinary row records FAIL (77) (J270 P3-2)."""
         rust = Path(__file__).resolve().parent / 'verify.d/rust.sh'
@@ -181,12 +211,13 @@ class PrivilegedAreas(unittest.TestCase):
                              text=True).stdout
         self.assertIn('leak|PASS', out)
 
-    def test_only_the_privileged_row_is_skippable(self):
-        """Only the privileged row and the macOS and iOS compile rows (Linux cross-checks that skip off Linux) opt in."""
+    def test_only_approved_rows_are_skippable(self):
+        """Allow skips for the privileged row and for cross-checks that run on Linux."""
         rust = (Path(__file__).resolve().parent / 'verify.d/rust.sh').read_text()
         calls = [line.strip() for line in rust.splitlines() if line.strip().startswith('rust_run_gate_skippable ')]
         self.assertEqual(calls, ['rust_run_gate_skippable "macOS compile" rust_check_macos_compile',
                                  'rust_run_gate_skippable "iOS compile" rust_check_ios_compile',
+                                 'rust_run_gate_skippable "Windows compile" rust_check_windows_compile',
                                  'rust_run_gate_skippable "privileged integration" verify_privileged'])
 
     def test_gaps_are_named(self):
