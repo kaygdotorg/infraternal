@@ -304,6 +304,16 @@ struct Entry {
 }
 
 impl Entry {
+    /// A live writer can still publish its receipt after the original tap deadline.
+    fn receipt_deadline(&self) -> i64 {
+        let expires = self.grant.expires;
+        if matches!(self.state, State::Running) {
+            expires.saturating_add(super::people::APPROVAL_RETRY_SECONDS)
+        } else {
+            expires
+        }
+    }
+
     /// The original account can review or settle a live, unclaimed request.
     fn pending_for(&self, session: &super::Session, now: i64) -> bool {
         self.grant.person == session.user_id
@@ -471,17 +481,7 @@ impl PeopleCommands {
             auth.join_approval_changes
                 .publish(&entry.grant.request, None);
         }
-        pending.retain(|_, entry| {
-            let deadline = if matches!(entry.state, State::Running) {
-                entry
-                    .grant
-                    .expires
-                    .saturating_add(super::people::APPROVAL_RETRY_SECONDS)
-            } else {
-                entry.grant.expires
-            };
-            deadline > now
-        });
+        pending.retain(|_, entry| entry.receipt_deadline() > now);
         // Transient People replies can be evicted ahead of any live request.
         let has_reply = |entry: &Entry| matches!(entry.state, State::Finished(_));
         if pending
@@ -797,6 +797,26 @@ impl PeopleCommands {
                 return Err(Error::Denied);
             }
         }
+        if let Command::HostRemove { intent } = &entry.command
+            && let HostRemoveActor::Key { audit_id } = intent.actor
+        {
+            let changed = sqlx::query(
+                "UPDATE api_action_audit SET state='denied',result='approval_refused',completed_at=MAX(?,unixepoch())
+                 WHERE id=? AND key_id=? AND person_id=? AND action_id=? AND target_id=? AND state='pending'",
+            )
+            .bind(now)
+            .bind(audit_id)
+            .bind(&entry.grant.key)
+            .bind(&entry.grant.person)
+            .bind(entry.grant.action)
+            .bind(&entry.grant.target)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if changed != 1 {
+                return Err(Error::Conflict);
+            }
+        }
         entry
             .grant
             .audit(&mut *tx, "approval.refused", &entry.grant.target, now)
@@ -873,8 +893,18 @@ impl PeopleCommands {
         let session = auth.session(token, now).await?;
         let requester = hash(token);
         let request = hash(request);
+        let pending = self.0.lock().await;
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&auth.pool).await?;
         super::require_live_session_tx(&mut tx, &requester, &session.user_id, now).await?;
+        if let Some(entry) = pending.get(&request)
+            && entry.grant.person == session.user_id
+            && entry.grant.key == requester
+            && entry.receipt_deadline() > now
+            && matches!(&entry.command, Command::HostRemove { intent } if matches!(intent.actor, HostRemoveActor::Session))
+        {
+            tx.commit().await?;
+            return Ok(json!({"state":"pending","expires":entry.receipt_deadline()}));
+        }
         let receipt =
             Self::safe_receipt(&mut tx, &session.user_id, &requester, &request, true, now).await?;
         if receipt["action"] != managed_host::HOST_REMOVE_ACTION {
@@ -882,6 +912,46 @@ impl PeopleCommands {
         }
         tx.commit().await?;
         Ok(receipt)
+    }
+
+    /// Wait for an active host writer after a lost Finish reply, without browser polling.
+    pub(super) async fn wait_for_browser_host_result(
+        &self,
+        auth: &Auth,
+        token: &str,
+        request: &str,
+        now: i64,
+    ) -> Result<Value> {
+        let mut changes = auth.join_approval_changes.subscribe(&hash(request));
+        let session = auth.session(token, now).await?;
+        let mut revoked = auth.revocation_events(&session.user_id);
+        let mut receipt = self.browser_host_result(auth, token, request, now).await?;
+        if receipt["state"] != "pending" {
+            return Ok(receipt);
+        }
+        let _permit = auth
+            .join_approval_waiters
+            .try_acquire()
+            .map_err(|_| Error::Throttled)?;
+        loop {
+            let clock = crate::runtime::unix_seconds().map_err(|_| Error::Denied)?;
+            let expires = receipt["expires"].as_i64().ok_or(Error::Denied)?;
+            let wait = std::time::Duration::from_secs(
+                u64::try_from(expires.saturating_sub(clock)).unwrap_or_default(),
+            );
+            let changed = tokio::select! {
+                result = changes.changed() => result.is_ok(),
+                result = revoked.changed() => result.is_ok(),
+                () = tokio::time::sleep(wait) => false,
+            };
+            let clock = crate::runtime::unix_seconds().map_err(|_| Error::Denied)?;
+            receipt = self
+                .browser_host_result(auth, token, request, clock)
+                .await?;
+            if receipt["state"] != "pending" || !changed {
+                return Ok(receipt);
+            }
+        }
     }
 
     /// Read the receipt through its original area scope and exact requesting key.
@@ -910,7 +980,7 @@ impl PeopleCommands {
         }
         let Some(entry) = pending
             .get(&request)
-            .filter(|entry| entry.grant.expires > now)
+            .filter(|entry| entry.receipt_deadline() > now)
         else {
             let receipt =
                 Self::safe_receipt(&mut tx, &person, &key, &request, host_scope, now).await;

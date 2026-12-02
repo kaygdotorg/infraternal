@@ -703,9 +703,16 @@ async fn execute(
         "action-approval-result" => {
             let b: ApprovalPoll = body(value)?;
             if !headers.contains_key(header::AUTHORIZATION) {
-                auth.action_approvals
-                    .browser_host_result(auth, cookie(headers)?, &b.token, now)
-                    .await?
+                let token = cookie(headers)?;
+                if b.wait {
+                    auth.action_approvals
+                        .wait_for_browser_host_result(auth, token, &b.token, now)
+                        .await?
+                } else {
+                    auth.action_approvals
+                        .browser_host_result(auth, token, &b.token, now)
+                        .await?
+                }
             } else if b.wait {
                 let key = people_command_bearer(headers)?;
                 auth.action_approvals

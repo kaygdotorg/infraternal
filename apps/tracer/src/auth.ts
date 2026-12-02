@@ -587,14 +587,14 @@ export function refuseActionApproval(token: string): Promise<{ state: "refused" 
   return post("action-approval-refuse", { token });
 }
 
-/** Read the safe receipt of a managed removal started by this browser session. */
+/** Wait for the safe receipt of a managed removal started by this browser session. */
 export function readHostApprovalReceipt(token: string): Promise<{
   state: string;
   action: string;
   target: string;
   audit_id: number;
 }> {
-  return post("action-approval-result", { token });
+  return post("action-approval-result", { token, wait: true });
 }
 
 /** Completes a UV-required passkey login and verifies its DEK envelope locally. */
