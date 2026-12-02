@@ -1210,7 +1210,7 @@ mod tests {
     }
 
     /// Control subscription 1 requires Welcome, ignores non-snapshot events without wiping
-    /// sessions, and bounds session_ids and payload size (J1709 P2 #5).
+    /// sessions, and bounds `session_ids` and payload size (J1709 P2 #5).
     #[test]
     fn session_events_require_welcome_preserve_list_and_enforce_limits() {
         let client = TerminalClient::new();
@@ -1298,7 +1298,7 @@ mod tests {
         assert_eq!(first.messages.len(), 1);
         // Pixel-only drag at the same (cols, rows) emits nothing.
         let pixel_only = client.resize(80, 24, 804, 603).unwrap();
-        assert!(pixel_only.messages.is_empty());
+        assert_eq!(pixel_only.messages, [] as [Vec<u8>; 0]);
 
         // Start a paste that fills the input flight window.
         let paste = client.input(vec![b'a'; MAX_INPUT_FRAME * 2]).unwrap();
@@ -1321,7 +1321,7 @@ mod tests {
                 in_seq_acked: MAX_INPUT_FRAME as u64,
             },
         );
-        assert!(partial.messages.is_empty());
+        assert_eq!(partial.messages, [] as [Vec<u8>; 0]);
 
         // Final Ack drains flight -> emits exactly one coalesced Resize for the final grid.
         let drained = receive(
