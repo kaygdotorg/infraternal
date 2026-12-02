@@ -36,7 +36,7 @@ pub(super) fn title_window(
             }
             for &sibling in members {
                 let row = catalogue.entry(sibling as usize).fields;
-                budget = budget.checked_sub(row.name.len() + row.body.len())?;
+                budget = budget.checked_sub(index::match_work(row, query))?;
                 if index::matches_row(row, query) {
                     exact.push(sibling);
                 }
@@ -54,7 +54,7 @@ pub(super) fn title_window(
                 continue;
             }
             let entry = catalogue.entry(pos);
-            budget = budget.checked_sub(entry.fields.name.len() + entry.fields.body.len())?;
+            budget = budget.checked_sub(index::match_work(entry.fields, query))?;
             let mut eligible = title_prefix(entry.fields.name, &query.phrase);
             if !eligible && let Some(group) = entry.group {
                 let members = catalogue.group(group);

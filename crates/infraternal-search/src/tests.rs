@@ -185,3 +185,46 @@ fn sparse_hints_never_hide_one_edit_matches() {
         );
     }
 }
+
+/// Exact matches fill a page from large groups without falling back to full ranking passes.
+#[test]
+fn a_proven_best_rank_shortcuts_large_groups() {
+    for group_size in [17, 64, 1000] {
+        let rows = (0..8000)
+            .map(|id| row(id, "mesh", "", Some(&format!("group {}", id / group_size))))
+            .collect();
+        let catalogue = Catalogue::build(rows).unwrap();
+        let query = Query::new("mesh").unwrap();
+        let mut page = super::WindowScan::new(&catalogue, query, Order::Ranked, 0, 24).unwrap();
+        assert!(page.step(&catalogue).is_none());
+        let window = page.step(&catalogue).unwrap();
+        assert_eq!(window.ids, (0..24).collect::<Vec<_>>());
+        assert!(window.more);
+        assert!(page.total().is_none());
+    }
+}
+
+/// A heavy count consumes a short slice and resumes every row exactly once.
+#[test]
+fn count_tracks_the_next_row_after_partial_slices() {
+    let near = "京都京都 ".repeat(300) + "旅考記録帳一 旅考記録帳丁";
+    let catalogue = Catalogue::build(
+        (0..17)
+            .map(|id| row(id, "", if id % 2 == 0 { &near } else { "other" }, None))
+            .collect(),
+    )
+    .unwrap();
+    let query = Query::new("旅行記録帳一 旅行記録帳丁").unwrap();
+    let mut offset = 0;
+    let mut total = 0;
+    let mut slices = 0;
+    while offset < catalogue.len() {
+        let (count, next) = catalogue.count_step(&query, offset);
+        assert!(next > offset);
+        offset = next;
+        total += count;
+        slices += 1;
+    }
+    assert!(slices > 1);
+    assert_eq!(total, 9);
+}

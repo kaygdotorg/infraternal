@@ -8,7 +8,7 @@ use crate::{
 /// Bound the number of rows examined by a visible window step.
 pub const WINDOW_CHUNK: usize = 256;
 /// Bound text examined in a step, even with long titles and descriptions.
-const STEP_BYTES: usize = 16 * 1024;
+pub(super) const STEP_BYTES: usize = 16 * 1024;
 /// Signature checks let one bounded slice reject many blocks without decoding rows.
 const SKIP_ROWS: usize = HINT_ROWS * 1024;
 /// Five existing palette ranks, followed by a marker for no match.
@@ -129,7 +129,7 @@ impl WindowScan {
             }
             examined += 1;
             let entry = catalogue.entry(at);
-            work += entry.fields.name.len() + entry.fields.body.len();
+            work += index::match_work(entry.fields, &self.query);
             self.cursor += 1;
             match self.phase {
                 Phase::Source => {
@@ -286,6 +286,11 @@ impl WindowScan {
         let Some(group) = group else {
             return Some(rank);
         };
+        // This row proves the group's best rank without visiting its siblings.
+        if rank == self.best_possible {
+            self.group_ranks[group] = rank;
+            return Some(rank);
+        }
         if self.group_ranks[group] != MISSED {
             return Some(self.group_ranks[group]);
         }
@@ -299,7 +304,7 @@ impl WindowScan {
                 break;
             }
             let row = catalogue.entry(member as usize).fields;
-            group_work += row.name.len() + row.body.len();
+            group_work += index::match_work(row, &self.query);
             if group_work > STEP_BYTES {
                 return None;
             }

@@ -61,10 +61,37 @@ fn one_edit(left: &str, right: &str) -> bool {
     if left.is_ascii() && right.is_ascii() {
         return edit_units(left.as_bytes(), right.as_bytes());
     }
-    edit_units(
-        &left.encode_utf16().collect::<Vec<_>>(),
-        &right.encode_utf16().collect::<Vec<_>>(),
-    )
+    edit_utf16(left, right)
+}
+
+/// Compare UTF-16 lazily so each candidate avoids allocating two scratch arrays.
+fn edit_utf16(left: &str, right: &str) -> bool {
+    let mut a = left.encode_utf16();
+    let mut b = right.encode_utf16();
+    let left_len = a.clone().count();
+    let right_len = b.clone().take(left_len + 2).count();
+    if left_len.abs_diff(right_len) > 1 {
+        return false;
+    }
+    if left_len > right_len {
+        std::mem::swap(&mut a, &mut b);
+    }
+    while let (Some(x), Some(y)) = (a.next(), b.next()) {
+        if x == y {
+            continue;
+        }
+        return if left_len == right_len {
+            a.clone().eq(b.clone()) || (a.next() == Some(y) && b.next() == Some(x) && a.eq(b))
+        } else {
+            std::iter::once(x).chain(a).eq(b)
+        };
+    }
+    left_len != right_len
+}
+
+/// Estimate a row's verification work when each term can revisit both fields.
+pub(super) fn match_work(row: Row<'_>, query: &Query) -> usize {
+    (row.name.len() + row.body.len()).saturating_mul(query.words.len().max(1))
 }
 
 /// Compare equal units and count one insertion, deletion, substitution or adjacent swap.
@@ -131,5 +158,37 @@ pub(super) fn rank(row: Row<'_>, query: &Query) -> Option<usize> {
         Some(4)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Check the allocation-free UTF-16 path against the slice implementation.
+
+    use super::*;
+
+    /// Include a surrogate pair, insertion, deletion, substitution, and adjacent swaps.
+    #[test]
+    fn streaming_utf16_preserves_edit_rules() {
+        let mut words = vec![String::new()];
+        for _ in 0..3 {
+            words.extend(
+                words
+                    .clone()
+                    .iter()
+                    .flat_map(|word| ['a', 'β', '𐐀'].map(|unit| format!("{word}{unit}"))),
+            );
+        }
+        for a in &words {
+            for b in &words {
+                let units_a: Vec<_> = a.encode_utf16().collect();
+                let units_b: Vec<_> = b.encode_utf16().collect();
+                assert_eq!(
+                    edit_utf16(a, b),
+                    edit_units(&units_a, &units_b),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
     }
 }

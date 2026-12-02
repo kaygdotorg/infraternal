@@ -16,6 +16,13 @@ struct BrowserWindow {
     total: Option<usize>,
 }
 
+/// A count command yields its actual cursor so the adapter can resume without skipped rows.
+#[derive(serde::Serialize)]
+struct BrowserCount {
+    matches: usize,
+    next: usize,
+}
+
 /// One published catalogue, with a staged replacement and the last submitted query.
 #[wasm_bindgen]
 pub struct BrowserCatalogue {
@@ -119,9 +126,10 @@ impl BrowserCatalogue {
     ///
     /// # Errors
     /// A window must have started a query on this catalogue.
-    pub fn count(&self, offset: usize, limit: usize) -> Result<usize, String> {
+    pub fn count_step(&self, offset: usize) -> Result<String, String> {
         let query = self.query.as_ref().ok_or("search has not started")?;
-        Ok(self.active.count_chunk(query, offset, limit))
+        let (matches, next) = self.active.count_step(query, offset);
+        serde_json::to_string(&BrowserCount { matches, next }).map_err(|error| error.to_string())
     }
 }
 

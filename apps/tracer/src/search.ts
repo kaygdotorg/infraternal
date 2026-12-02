@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** @file Lazy D425 worker adapter for the palette and grouped list filters. */
 import type { SearchIndex, SearchOptions, SearchRow, SearchWindow } from "./search-contract";
-import { SEARCH_BATCH_BYTES, SEARCH_COUNTS, SEARCH_WORKER_PATH, type SearchCommand, type SearchReply } from "./search-wire";
+import { SEARCH_BATCH_BYTES, SEARCH_WORKER_PATH, type SearchCommand, type SearchReply } from "./search-wire";
 
 /** Caps match the shared Rust input limits. */
 const MAX_ROWS = 1_000_000;
@@ -162,7 +162,7 @@ class WorkerCatalogue implements SearchIndex {
     try {
       let result = await this.current.send({ kind: "window", text: query, ranked: options.order !== "source", offset, limit });
       while (result && turn === this.turn) {
-        if (typeof result.value === "object") {
+        if (typeof result.value === "object" && "ids" in result.value) {
           let count: Promise<number | undefined> | undefined;
           const { ids, more, total } = result.value;
           return { ids, more, count: () => count ??= this.count(turn, total) };
@@ -217,11 +217,15 @@ class WorkerCatalogue implements SearchIndex {
     if (known !== undefined) return turn === this.turn ? known : undefined;
     let total = 0;
     try {
-      for (let offset = 0; turn === this.turn && offset < this.size; offset += SEARCH_COUNTS) {
+      for (let offset = 0; turn === this.turn && offset < this.size;) {
         const reply = await this.current.send({ kind: "count", offset });
         if (!reply || turn !== this.turn) return undefined;
-        if (typeof reply.value !== "number") throw new Error("invalid search count reply");
-        total += reply.value;
+        const value = reply.value;
+        if (typeof value !== "object" || !("next" in value) || value.next <= offset || value.next > this.size) {
+          throw new Error("invalid search count reply");
+        }
+        total += value.matches;
+        offset = value.next;
       }
     } catch (error) {
       if (turn === this.turn) throw error;

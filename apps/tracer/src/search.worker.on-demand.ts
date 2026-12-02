@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** @file The search worker owns its WebAssembly memory and never polls while idle. */
-import { SEARCH_COUNTS, SEARCH_LOADER_PATH, type SearchCommand, type SearchReply, type WireWindow } from "./search-wire";
+import { SEARCH_LOADER_PATH, type SearchCommand, type SearchReply, type WireCount, type WireWindow } from "./search-wire";
 
 /** The generated binding is shipped beside the lazy worker as a runtime module. */
 interface BrowserCatalogue {
@@ -15,7 +15,7 @@ interface BrowserCatalogue {
   /** Advance the page by one short slice. */
   window_step(): string | undefined;
   /** Compute one slice of the current query's count. */
-  count(offset: number, limit: number): number;
+  count_step(offset: number): string;
 }
 
 /** Load the production binding on the worker's first request. */
@@ -35,7 +35,7 @@ const scope = globalThis as unknown as {
 };
 
 /** A bounded mailbox operation returns before another command is sent. */
-async function execute(command: SearchCommand): Promise<number | WireWindow | undefined> {
+async function execute(command: SearchCommand): Promise<number | WireWindow | WireCount | undefined> {
   const index = await (ready ??= open());
   switch (command.kind) {
     case "begin": index.begin_replace(); return undefined;
@@ -45,7 +45,7 @@ async function execute(command: SearchCommand): Promise<number | WireWindow | un
       index.begin_window(command.text, command.ranked, command.offset, command.limit);
       return advance(index);
     case "step": return advance(index);
-    case "count": return index.count(command.offset, SEARCH_COUNTS);
+    case "count": return JSON.parse(index.count_step(command.offset)) as WireCount;
   }
 }
 

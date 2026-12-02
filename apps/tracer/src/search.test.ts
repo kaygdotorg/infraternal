@@ -177,3 +177,27 @@ test("uses a complete window returned by the opening request", async () => {
     expect(await pending).toMatchObject({ ids: [7], more: false });
   });
 });
+
+/** A shorter worker slice resumes at its returned cursor. */
+test("counts from the cursor returned by the worker", async () => {
+  await withTestWorker(async (index) => {
+    const pending = index.replace([{ id: 1, text: "mesh" }, { id: 2, text: "other" }]);
+    const worker = SearchTestWorker.current!;
+    await expectNext(worker, "begin");
+    worker.reply({ ok: true });
+    await expectNext(worker, "append");
+    worker.reply({ ok: true });
+    await expectNext(worker, "commit");
+    worker.reply({ ok: true, value: 2 });
+    await pending;
+    const result = index.search("mesh");
+    await expectNext(worker, "window");
+    worker.reply({ ok: true, value: { ids: [1], more: false } });
+    const count = (await result)!.count();
+    expect(await expectNext(worker, "count")).toMatchObject({ offset: 0 });
+    worker.reply({ ok: true, value: { matches: 1, next: 1 } });
+    expect(await expectNext(worker, "count")).toMatchObject({ offset: 1 });
+    worker.reply({ ok: true, value: { matches: 0, next: 2 } });
+    expect(await count).toBe(1);
+  });
+});

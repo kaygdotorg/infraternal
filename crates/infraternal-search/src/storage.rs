@@ -361,6 +361,31 @@ impl Catalogue {
         self.title_hints.may_match(query)
     }
 
+    /// Count a variable-sized worker slice and return its actual next source position.
+    #[cfg(any(test, all(target_arch = "wasm32", feature = "wasm")))]
+    pub(super) fn count_step(&self, query: &Query, offset: usize) -> (usize, usize) {
+        let end = offset.saturating_add(COUNT_CHUNK).min(self.len());
+        let mut matches = 0;
+        let mut work = 0;
+        let mut next = offset.min(end);
+        while next < end {
+            let row = self.entry(next);
+            let cost = index::match_work(row.fields, query);
+            if next > offset && work + cost > crate::window::STEP_BYTES {
+                break;
+            }
+            work += cost;
+            let matched = if query.words.is_empty() {
+                row.visible
+            } else {
+                index::matches_row(row.fields, query)
+            };
+            matches += usize::from(matched);
+            next += 1;
+        }
+        (matches, next)
+    }
+
     /// Count a bounded slice of rows on demand. The caller chooses when to run another slice.
     #[must_use]
     pub fn count_chunk(&self, query: &Query, offset: usize, limit: usize) -> usize {
