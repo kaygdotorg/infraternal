@@ -184,6 +184,22 @@ checks.test("only a recent handshake counts as connected") {
     )
 }
 
+checks.test("the last wake is shown with the time its first peer took") {
+    func row(_ recovery: String) -> (label: String, value: String)? {
+        let mesh = mesh(signedIn: true, peers: 2, answering: 2)
+            .replacingOccurrences(of: "\"relayed\":", with: "\"recovery\":\(recovery),\"relayed\":")
+        return joined(mesh: mesh).mesh?.recovery?.row
+    }
+    let woke = row("{\"start\":{\"at\":1,\"first_peer_ms\":300,\"after_change_ms\":300},"
+        + "\"wake\":{\"at\":2,\"first_peer_ms\":450,\"after_change_ms\":150}}")
+    checks.equal(woke?.label, "Last wake")
+    checks.equal(woke?.value, "First peer in 450 ms (150 ms after the network)")
+    let start = row("{\"start\":{\"at\":1,\"first_peer_ms\":null,\"after_change_ms\":null}}")
+    checks.equal(start?.label, "Last start")
+    checks.equal(start?.value, "No peer has answered yet")
+    checks.equal(joined(mesh: mesh(signedIn: true, peers: 1, answering: 1)).mesh?.recovery?.row?.label, nil)
+}
+
 checks.test("a pending update or a newer install is never shown as simply connected") {
     func pending(_ value: String) -> Standing {
         let json = """

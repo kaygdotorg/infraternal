@@ -179,6 +179,10 @@ pub(super) struct RelayManager {
     /// park when nothing is relayed, so an idle node pays no wakeups (D81); a node with no
     /// relays and no role never creates it.
     runtime: OnceLock<tokio::runtime::Runtime>,
+    /// Shared host network-change bus handed in by the infraternal agent for
+    /// Slice R relay recovery (J1552 P2-5, #580).
+    #[allow(dead_code)]
+    network_changes: Option<infraternal_plugin_api::network_change::NetworkChanges>,
 }
 
 impl Drop for RelayManager {
@@ -271,7 +275,26 @@ impl RelayManager {
             owner,
             state: Arc::new(Mutex::new(state)),
             runtime: OnceLock::new(),
+            network_changes: None,
         }
+    }
+
+    /// Attach the host network-change bus so relay recovery can subscribe to
+    /// kernel and wake events (J1552 P2-5, #580).
+    pub(super) fn set_network_changes(
+        &mut self,
+        changes: infraternal_plugin_api::network_change::NetworkChanges,
+    ) {
+        self.network_changes = Some(changes);
+    }
+
+    /// Return the attached host network-change bus, if the infraternal agent
+    /// provided one (J1552 P2-5, #580).
+    #[allow(dead_code)]
+    pub(super) fn network_changes(
+        &self,
+    ) -> Option<&infraternal_plugin_api::network_change::NetworkChanges> {
+        self.network_changes.as_ref()
     }
 
     /// The relay runtime's handle, creating the runtime on first use.

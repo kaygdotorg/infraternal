@@ -24,12 +24,17 @@ use openssl::{
 use std::{
     io,
     pin::Pin,
-    task::{Context, Poll, ready},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Waker, ready},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
+    sync::watch,
     time::{Instant, Interval, MissedTickBehavior},
 };
 use tokio_openssl::SslStream;
@@ -38,6 +43,10 @@ use tokio_tungstenite::{
     tungstenite::{self, Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 use url::Url;
+
+/// The last address each origin resolved to.
+#[path = "remote_websocket_addresses.rs"]
+mod addresses;
 
 const HANDSHAKE: Duration = Duration::from_secs(5);
 /// How often an idle link sends a WebSocket ping, so proxies that close idle
@@ -80,6 +89,89 @@ pub enum PreflightFailure {
     Link,
 }
 
+/// On-demand liveness probe attached to a live [`WebSocketCarrier`] (#580).
+///
+/// Causes no periodic idle wakeups: a caller invokes [`Self::ping_within`] only
+/// after a host network-change event. That queues one WebSocket `Ping` frame on
+/// the carrier, wakes the carrier's read task to flush it, and waits up to the
+/// caller's deadline for a `Pong` or any inbound binary frame from the server.
+#[derive(Clone, Default)]
+pub struct WebSocketProbe {
+    inner: Arc<ProbeState>,
+}
+
+/// Shared state between a [`WebSocketProbe`] and its [`WebSocketCarrier`].
+struct ProbeState {
+    /// Set when a caller requests one immediate WebSocket `Ping`.
+    ping_requested: AtomicBool,
+    /// Monotonic counter incremented when the carrier reads a `Pong` or `Binary` frame.
+    ///
+    /// Stored in a `watch` channel so an answer arriving between snapshot and
+    /// await can never be lost across worker threads.
+    answered: watch::Sender<u64>,
+    /// Waker of the carrier's `poll_read` task so a probe flushes even while idle.
+    reader_waker: Mutex<Option<Waker>>,
+}
+
+impl Default for ProbeState {
+    fn default() -> Self {
+        let (answered, _) = watch::channel(0);
+        Self {
+            ping_requested: AtomicBool::new(false),
+            answered,
+            reader_waker: Mutex::new(None),
+        }
+    }
+}
+
+impl WebSocketProbe {
+    /// Send one WebSocket `Ping` on the carrier and return `true` if a `Pong` or
+    /// any server data frame arrives within `deadline`.
+    pub async fn ping_within(&self, deadline: Duration) -> bool {
+        let mut rx = self.inner.answered.subscribe();
+        let before = *rx.borrow_and_update();
+        // Subscribe and snapshot `before` before waking the carrier so a fast
+        // Pong arriving on another thread is stored in `watch` and never lost.
+        self.inner.ping_requested.store(true, Ordering::Release);
+        if let Some(waker) = self
+            .inner
+            .reader_waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            waker.wake();
+        }
+        tokio::time::timeout(deadline, rx.wait_for(|&count| count != before))
+            .await
+            .is_ok_and(|res| res.is_ok())
+    }
+
+    /// Record the carrier's current read waker so a future probe can wake it.
+    fn register_waker(&self, waker: &Waker) {
+        let mut slot = self
+            .inner
+            .reader_waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !slot.as_ref().is_some_and(|saved| saved.will_wake(waker)) {
+            *slot = Some(waker.clone());
+        }
+    }
+
+    /// Take a pending probe ping request, if any.
+    fn take_ping_request(&self) -> bool {
+        self.inner.ping_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// Record that the server answered (a `Pong` or any `Binary` frame arrived).
+    fn record_answer(&self) {
+        self.inner.answered.send_modify(|count| {
+            *count = count.wrapping_add(1);
+        });
+    }
+}
+
 /// A WebSocket used as an ordered byte stream: every write becomes one binary
 /// message, and reads return the bytes of the binary messages in order.
 ///
@@ -96,6 +188,8 @@ pub struct WebSocketCarrier<T> {
     pending: Bytes,
     /// Ticks every [`KEEPALIVE`] while reads wait.
     keepalive: Option<Interval>,
+    /// Optional on-demand network-change liveness probe (#580).
+    probe: Option<WebSocketProbe>,
     /// A keepalive ping is due but the socket could not take it yet.
     ping_due: bool,
     /// A ping was queued from the read side and still has to be flushed.
@@ -116,12 +210,20 @@ impl<T> WebSocketCarrier<T> {
         carrier
     }
 
+    /// Attach an on-demand liveness probe to this carrier (#580).
+    #[must_use]
+    pub fn with_probe(mut self, probe: WebSocketProbe) -> Self {
+        self.probe = Some(probe);
+        self
+    }
+
     /// Carry bytes and answer WebSocket pings without scheduling any local keepalive.
     pub fn without_keepalive(socket: WebSocketStream<T>) -> Self {
         Self {
             socket,
             pending: Bytes::new(),
             keepalive: None,
+            probe: None,
             ping_due: false,
             ping_unflushed: false,
             finished: false,
@@ -149,6 +251,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WebSocketCarrier<T> {
     /// Queue and flush a keepalive ping when its timer is due. Never blocks
     /// the read: a socket that cannot take the ping yet keeps it due.
     fn poll_keepalive(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if self
+            .probe
+            .as_ref()
+            .is_some_and(WebSocketProbe::take_ping_request)
+        {
+            self.ping_due = true;
+        }
         if self
             .keepalive
             .as_mut()
@@ -194,11 +303,24 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for WebSocketCarrier<T> {
             if this.finished || buf.remaining() == 0 {
                 return Poll::Ready(Ok(()));
             }
+            if let Some(probe) = &this.probe {
+                probe.register_waker(cx.waker());
+            }
             this.poll_keepalive(cx)?;
             match ready!(Pin::new(&mut this.socket).poll_next(cx)) {
-                Some(Ok(Message::Binary(data))) => this.pending = data,
-                // Answered (pings) or expected (pongs) by the WebSocket layer.
-                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                Some(Ok(Message::Binary(data))) => {
+                    if let Some(probe) = &this.probe {
+                        probe.record_answer();
+                    }
+                    this.pending = data;
+                }
+                Some(Ok(Message::Pong(_))) => {
+                    if let Some(probe) = &this.probe {
+                        probe.record_answer();
+                    }
+                }
+                // Answered (pings) by the WebSocket layer.
+                Some(Ok(Message::Ping(_) | Message::Frame(_))) => {}
                 Some(Ok(Message::Close(_))) | None => this.finished = true,
                 Some(Ok(Message::Text(_))) => {
                     return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
@@ -331,6 +453,28 @@ pub async fn connect(
     https_system_roots: bool,
     server: &ServerTrust<'_>,
 ) -> io::Result<TcpTls> {
+    let (channel, _) = connect_probed(
+        public_origin,
+        identity,
+        https_root,
+        https_system_roots,
+        server,
+    )
+    .await?;
+    Ok(channel)
+}
+
+/// Same as [`connect`], also returning a [`WebSocketProbe`] for on-demand
+/// network-change liveness checks without periodic idle wakeups (#580).
+/// # Errors
+/// Returns the same errors as [`connect`].
+pub async fn connect_probed(
+    public_origin: &str,
+    identity: &Identity,
+    https_root: Option<&X509>,
+    https_system_roots: bool,
+    server: &ServerTrust<'_>,
+) -> io::Result<(TcpTls, WebSocketProbe)> {
     let socket = upgraded(public_origin, WS_PATH, https_root, https_system_roots)
         .await
         .map_err(preflight_io)?;
@@ -340,8 +484,11 @@ pub async fn connect(
             "Check that this machine's saved enrollment is readable and belongs to this account.",
         )
     })?;
+    let probe = WebSocketProbe::default();
     let connection = remote_tls::dial_over(
-        WebSocketCarrier::new(socket).into_carrier(),
+        WebSocketCarrier::new(socket)
+            .with_probe(probe.clone())
+            .into_carrier(),
         server.server_name,
         &config,
     )
@@ -364,7 +511,7 @@ pub async fn connect(
             "The server offered an older certificate. Ask the server administrator to check the server's certificate and clock.",
         )
     })?;
-    Ok(connection.channel)
+    Ok((connection.channel, probe))
 }
 
 /// Prove that the target can complete the app's WebSocket route and that a
@@ -431,6 +578,10 @@ pub async fn open_carrier(
         .map_err(preflight_io)
 }
 
+/// Where each origin last resolved to, shared by every link over the public origin.
+static LAST_ADDRESSES: std::sync::LazyLock<addresses::Addresses> =
+    std::sync::LazyLock::new(addresses::Addresses::default);
+
 /// Dial the origin, complete the outer TLS session and the WebSocket upgrade.
 async fn upgraded(
     public_origin: &str,
@@ -441,21 +592,42 @@ async fn upgraded(
     let (mut url, host, port) =
         origin(public_origin).map_err(|_| PreflightFailure::InvalidOrigin)?;
     let connector = https_connector(root, system_roots).map_err(|_| PreflightFailure::Tls)?;
-    let addresses = tokio::time::timeout(HANDSHAKE, tokio::net::lookup_host((host.as_str(), port)))
+    infraternal_plugin_api::startup::mark(infraternal_plugin_api::startup::Step::ServerDial);
+    // The address reached last stands in while the resolver cannot say, as right after a
+    // wake (#580).
+    // A URL writes an IPv6 literal in brackets; the lookup takes it without.
+    let name = host.trim_matches(['[', ']']).to_owned();
+    let addresses = LAST_ADDRESSES
+        .resolve(
+            &host,
+            port,
+            // One family at a time: a slow answer for one must not hold up the dial.
+            async move {
+                infraternal_plugin_api::name_lookup::lookup(&name, port)
+                    .await
+                    .map(Vec::into_iter)
+            },
+            HANDSHAKE,
+        )
         .await
-        .map_err(|_| PreflightFailure::Dns)?
-        .map_err(|_| PreflightFailure::Dns)?
-        .collect::<Vec<_>>();
-    if addresses.is_empty() {
-        return Err(PreflightFailure::Dns);
-    }
-    let stream = tokio::time::timeout(HANDSHAKE, TcpStream::connect(addresses.as_slice()))
+        .ok_or(PreflightFailure::Dns)?;
+    // One address may stay silent, and the family that was late for the lookup may be
+    // the one that answers.
+    let name = host.trim_matches(['[', ']']);
+    let dial = infraternal_plugin_api::name_lookup::connect(name, port, &addresses);
+    let (stream, address) = tokio::time::timeout(HANDSHAKE, dial)
         .await
         .map_err(|_| PreflightFailure::Connect)?
-        .map_err(|_| PreflightFailure::Connect)?;
+        .map_err(|failure| {
+            LAST_ADDRESSES.failed(&host, port, &failure.refused);
+            PreflightFailure::Connect
+        })?;
+    // From here on only the address that connected is judged.
+    let addresses = [address];
     stream
         .set_nodelay(true)
         .map_err(|_| PreflightFailure::Connect)?;
+    remote_tls::bound_silence(&stream);
     let ssl = connector
         .configure()
         .map_err(|_| PreflightFailure::Tls)?
@@ -465,7 +637,12 @@ async fn upgraded(
     tokio::time::timeout(HANDSHAKE, Pin::new(&mut tls).connect())
         .await
         .map_err(|_| PreflightFailure::Tls)?
-        .map_err(|_| PreflightFailure::Tls)?;
+        .map_err(|_| {
+            // Something answered there and it is not this server.
+            LAST_ADDRESSES.failed(&host, port, &addresses);
+            PreflightFailure::Tls
+        })?;
+    LAST_ADDRESSES.reached(&host, port, &addresses);
     url.set_scheme("wss")
         .map_err(|()| PreflightFailure::InvalidOrigin)?;
     url.set_path(path);
@@ -489,8 +666,130 @@ mod tests {
     //! The byte carrier over a real in-memory WebSocket pair.
     use super::*;
     use futures_util::{SinkExt, StreamExt};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::protocol::Role;
+
+    /// J1481: the dial remembers an address that completed the outer TLS handshake, and
+    /// forgets it when something there answers and fails it.
+    #[tokio::test]
+    async fn the_dial_keeps_and_forgets_addresses() {
+        use crate::remote_tls::tests::{leaf, root};
+        let ca = root();
+        let server = leaf(&ca, true);
+        let mut acceptor =
+            openssl::ssl::SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+        acceptor.set_private_key(&server.key).unwrap();
+        acceptor.set_certificate(&server.certificate).unwrap();
+        let acceptor = acceptor.build();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let origin = format!("https://localhost:{port}/");
+        // The first connection completes TLS and then ends; the second is not TLS at all.
+        let serve = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let ssl = openssl::ssl::Ssl::new(acceptor.context()).unwrap();
+            let mut tls = SslStream::new(ssl, socket).unwrap();
+            Pin::new(&mut tls).accept().await.unwrap();
+            drop(tls);
+            let (socket, _) = listener.accept().await.unwrap();
+            drop(socket);
+        });
+        let remembered = || {
+            let failing = std::future::ready(Err::<std::vec::IntoIter<_>, _>(io::Error::from(
+                io::ErrorKind::NotFound,
+            )));
+            LAST_ADDRESSES.resolve("localhost", port, failing, HANDSHAKE)
+        };
+        let trusted = Some(&ca.certificate);
+
+        let first = upgraded(&origin, "/remote/agent", trusted, false).await;
+        assert!(matches!(first, Err(PreflightFailure::Upgrade)), "{first:?}");
+        // The address that connected, not every address the name has.
+        let connected = SocketAddr::from(([127, 0, 0, 1], port));
+        assert_eq!(remembered().await, Some(vec![connected]));
+
+        let second = upgraded(&origin, "/remote/agent", trusted, false).await;
+        assert!(matches!(second, Err(PreflightFailure::Tls)), "{second:?}");
+        assert_eq!(remembered().await, None);
+        serve.await.unwrap();
+    }
+
+    /// J1495-7: the dial asks each address family on its own, and when no address that
+    /// came in time accepts, it connects over the family that came late.
+    #[tokio::test]
+    async fn the_dial_reaches_the_family_that_came_late() {
+        use infraternal_plugin_api::name_lookup::test_names;
+        let host = "late4.websocket.names.test";
+        let both = [Ipv6Addr::LOCALHOST.into(), Ipv4Addr::LOCALHOST.into()];
+        test_names::answer_for(host, &both, Duration::from_millis(400), Duration::ZERO);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("https://{host}:{}/", listener.local_addr().unwrap().port());
+        let serve = tokio::spawn(async move { drop(listener.accept().await.unwrap()) });
+        let ca = crate::remote_tls::tests::root();
+        let ran = upgraded(&origin, "/remote/agent", Some(&ca.certificate), false).await;
+        // Past the TCP connect: the server answered and was no TLS server.
+        assert!(matches!(ran, Err(PreflightFailure::Tls)), "{ran:?}");
+        serve.await.unwrap();
+    }
+
+    /// J1495-7: an address that refuses the connection is forgotten.
+    #[tokio::test]
+    async fn the_dial_forgets_an_address_that_refuses() {
+        use infraternal_plugin_api::name_lookup::test_names;
+        let host = "refused.websocket.names.test";
+        test_names::answer_for(host, &[], Duration::ZERO, Duration::ZERO);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refusing = listener.local_addr().unwrap();
+        drop(listener);
+        let port = refusing.port();
+        LAST_ADDRESSES.reached(host, port, &[refusing]);
+        let origin = format!("https://{host}:{port}/");
+        let ca = crate::remote_tls::tests::root();
+        let ran = upgraded(&origin, "/remote/agent", Some(&ca.certificate), false).await;
+        assert!(matches!(ran, Err(PreflightFailure::Connect)), "{ran:?}");
+        let failing = std::future::ready(Err::<std::vec::IntoIter<_>, _>(io::Error::from(
+            io::ErrorKind::NotFound,
+        )));
+        let kept = LAST_ADDRESSES.resolve(host, port, failing, HANDSHAKE).await;
+        assert_eq!(kept, None);
+    }
+
+    /// The HTTPS link's socket has the same limits on silence as the direct TCP link, so
+    /// a link whose address went away does not wait for the kernel's retry limit (#580).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_https_link_bounds_its_silence() {
+        use crate::remote_tls::tests::{leaf, root};
+        use nix::sys::socket::{getsockopt, sockopt};
+        let ca = root();
+        let server = leaf(&ca, true);
+        let mut acceptor =
+            openssl::ssl::SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+        acceptor.set_private_key(&server.key).unwrap();
+        acceptor.set_certificate(&server.certificate).unwrap();
+        let acceptor = acceptor.build();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serve = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let ssl = openssl::ssl::Ssl::new(acceptor.context()).unwrap();
+            let mut tls = SslStream::new(ssl, socket).unwrap();
+            Pin::new(&mut tls).accept().await.unwrap();
+            tokio_tungstenite::accept_async(tls).await.unwrap()
+        });
+        let origin = format!("https://localhost:{port}/");
+        let link = upgraded(&origin, "/remote/agent", Some(&ca.certificate), false)
+            .await
+            .unwrap();
+        let socket = link.get_ref().get_ref();
+        assert!(getsockopt(socket, sockopt::KeepAlive).unwrap());
+        assert_eq!(getsockopt(socket, sockopt::TcpKeepIdle).unwrap(), 30);
+        assert_eq!(getsockopt(socket, sockopt::TcpKeepInterval).unwrap(), 10);
+        assert_eq!(getsockopt(socket, sockopt::TcpKeepCount).unwrap(), 3);
+        assert_eq!(getsockopt(socket, sockopt::TcpUserTimeout).unwrap(), 60_000);
+        serve.await.unwrap();
+    }
 
     /// A connected client/server WebSocket pair over an in-memory pipe.
     async fn pair() -> (
@@ -629,5 +928,50 @@ mod tests {
         };
         server.send(Message::Binary(vec![7].into())).await.unwrap();
         assert_eq!(reader.await.unwrap().unwrap(), 7);
+    }
+
+    /// On-demand probe sends one WebSocket Ping with no periodic timer and
+    /// succeeds when the peer answers Pong; fails at deadline when silent (#580).
+    #[tokio::test]
+    async fn probe_ping_answers_on_pong_and_times_out_when_silent() {
+        let (client, mut server) = pair().await;
+        let probe = WebSocketProbe::default();
+        let mut client = WebSocketCarrier::without_keepalive(client).with_probe(probe.clone());
+        let reader = tokio::spawn(async move {
+            let mut byte = [0; 1];
+            let _ = client.read(&mut byte).await;
+        });
+        let responder = tokio::spawn(async move {
+            if let Some(Ok(Message::Ping(payload))) = server.next().await {
+                let _ = server.send(Message::Pong(payload)).await;
+            }
+            server
+        });
+        assert!(probe.ping_within(Duration::from_secs(1)).await);
+        let _server = responder.await.unwrap();
+        // Now the server is silent (never reads or answers): probe times out.
+        assert!(!probe.ping_within(Duration::from_millis(80)).await);
+        reader.abort();
+    }
+
+    /// J1552 P1-1: a Pong recorded concurrently on another worker thread must
+    /// never be lost between snapshot and await in `WebSocketProbe::ping_within`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn probe_ping_never_loses_concurrent_pong_on_multi_thread_runtime() {
+        let probe = WebSocketProbe::default();
+        for _ in 0..200 {
+            let responder_probe = probe.clone();
+            let responder = tokio::spawn(async move {
+                while !responder_probe.take_ping_request() {
+                    tokio::task::yield_now().await;
+                }
+                responder_probe.record_answer();
+            });
+            assert!(
+                probe.ping_within(Duration::from_millis(200)).await,
+                "concurrent Pong must wake ping_within without lost-wakeup timeout"
+            );
+            responder.await.unwrap();
+        }
     }
 }

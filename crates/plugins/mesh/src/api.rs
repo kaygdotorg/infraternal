@@ -678,7 +678,7 @@ impl MeshService {
         true
     }
 
-    /// Bind destructive browser authority to the transaction that commits the edit.
+    /// Bind the browser's admin-window authority to the transaction that commits the edit.
     /// Direct service callers remain responsible for authenticating their adapter.
     #[must_use]
     pub fn with_fresh_authority(&self, token_hash: String) -> Self {

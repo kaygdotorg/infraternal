@@ -2,12 +2,13 @@
 
 use crate::{
     cli::command_tree::{build, selected},
-    cli::output::Exit,
-    component_cli::{add_cli_values, component_error_exit, component_error_result},
+    cli::output::{CommandState, Exit},
+    component_cli::{add_cli_values, component_error_exit, component_error_result, state_of},
 };
 use infraternal_plugin_api::{
     ActionContract, ActionDefinition, ActionEffect, ActionRegistry, ActionTarget,
     CliDryRun as DryRun, JsonSchema, PluginDefinition,
+    present::{Presented, Tone},
 };
 use serde_json::{Value, json};
 
@@ -156,6 +157,20 @@ fn missing_component_action_results_keep_the_code_and_one_line_message() {
     assert!(!result.ok);
     assert_eq!(result.message, "No publication matches 3000.");
     assert_eq!(result.error.expect("D303 error").code, "missing");
+}
+
+/// A failed plugin presentation must produce the CLI's failed command state.
+#[test]
+fn failed_plugin_tone_maps_to_failed_command_state() {
+    let presented = Presented {
+        tone: Tone::Failure,
+        message: "The action failed.".to_owned(),
+        body: String::new(),
+        next: Vec::new(),
+        data: json!({}),
+    };
+
+    assert_eq!(state_of(&presented), CommandState::Failed);
 }
 
 /// Root Add host discovery refuses a state directory from a user-owned unit.

@@ -143,3 +143,9 @@ Attribution and complete licence texts ship with the production build.
     `3a1a0337ab1937ec894fc0088218147f2936a627`, pinned in `Cargo.toml`.
     Upstream repository: <https://github.com/sseemayer/keepass-rs> (v0.17.0,
     Stefan Seemayer and contributors; full MIT licence text in `LICENSE` there).
+- `dns-lookup` 4.0.2 (Rust crate, a wrapper around the system's `getaddrinfo`,
+  built into binaries that look up a server or relay name):
+  - Licence: MIT OR Apache-2.0; infraternal uses it under MIT (complete terms at
+    `/licenses/MIT.txt`).
+  - Copyright (c) 2016 keeperofdakeys. Copyright for portions is held by The Rust
+    Project Developers as part of The Rust Project.

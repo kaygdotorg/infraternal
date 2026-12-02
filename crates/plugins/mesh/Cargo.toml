@@ -32,7 +32,7 @@ mesh-dns = ["dep:hickory-proto", "dep:url", "infraternal-mesh-node/mesh-dns"]
 
 [dependencies]
 infraternal-mesh-node = { version = "0.1.0", path = "../../infraternal-mesh-node" }
-infraternal-plugin-api = { workspace = true, features = ["socket-host"] }
+infraternal-plugin-api = { workspace = true, features = ["socket-host", "native-wire"] }
 infraternal-protocol.workspace = true
 infraternal-mesh = { version = "0.1.0", path = "../../infraternal-mesh" }
 infraternal-linux-tun = { version = "0.1.0", path = "../../infraternal-linux-tun", optional = true }

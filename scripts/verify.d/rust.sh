@@ -305,6 +305,7 @@ rust_apple_check_env() {
 # native check there. It runs every check after a failure, so one log shows all.
 rust_check_macos_compile() {
     local failed=0
+    local default_check_started
     local release_macos_host_cargo_args release_macos_helper_cargo_args
     if [[ "$(uname -s)" != Linux ]]; then
         printf 'SKIP macOS compile: Linux cross-check only; use scripts/macos-build-check on a Mac\n'
@@ -320,6 +321,12 @@ rust_check_macos_compile() {
         --features infraternal-plugin-mesh/agent --lib --tests -- -D warnings || failed=1
     "${clippy[@]}" --package infraternal-agent --features mesh,desktop --lib --tests -- -D warnings || failed=1
     "${clippy[@]}" --package infraternal-plugin-desktop --features desktop --lib --bins --tests -- -D warnings || failed=1
+    # Cargo defaults are a supported Mac build too. Keep this arm64 check here
+    # because the shipping feature sets above do not compile that combination.
+    default_check_started=$SECONDS
+    env "${env[@]}" cargo check --locked --target aarch64-apple-darwin \
+        --package infraternal --bin infraternal || failed=1
+    printf '(default-feature macOS arm64 check: %ss)\n' "$((SECONDS - default_check_started))"
     return "$failed"
 }
 
@@ -368,6 +375,22 @@ rust_check_ios_compile() {
         env "${APPLE_CHECK_ENV[@]}" cargo check --locked --target "$target" --package infraternal-mesh-node --features "$IOS_MESH_NODE_FEATURES" || failed=1
     done
     return "$failed"
+}
+
+# Check the shared Windows libraries (#70) with the pinned Rust standard
+# library. Cargo reuses the gate's target directory. This set needs no Windows
+# SDK or linker, so Linux can check it on every run. The host runtime and its
+# native dependencies need a separate toolchain until the port lands.
+rust_check_windows_compile() {
+    if [[ "$(uname -s)" != Linux ]]; then
+        printf 'SKIP Windows compile: Linux cross-check only\n'
+        return 77
+    fi
+    cargo check --locked --target x86_64-pc-windows-msvc --lib \
+        --package infraternal-protocol --features infraternal-protocol/desktop \
+        --package infraternal-canvas-model \
+        --package infraternal-sign-in \
+        --package infraternal-plugin-desktop
 }
 
 # The "iOS dependency guard" row (#580, T3). `cargo tree` for aarch64-apple-ios
@@ -556,6 +579,7 @@ rust_verify_fast() {
     # iPhone targets, type-checked from Linux, and what must stay out of their dependency graph (#580).
     rust_run_gate_skippable "iOS compile" rust_check_ios_compile
     rust_run_gate "iOS dependency guard" rust_check_ios_dependency_guard
+    rust_run_gate_skippable "Windows compile" rust_check_windows_compile
     rust_run_gate "SSH runtime test helper" cargo build --locked -p infraternal-plugin-ssh --example recovery-helper
     rust_run_gate "real-binary fixture paths" python3 scripts/test-agent-fixture.py
     rust_run_gate "latency report (D375)" python3 scripts/test-latency-report.py

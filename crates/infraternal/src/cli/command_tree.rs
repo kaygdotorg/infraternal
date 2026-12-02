@@ -64,7 +64,8 @@ pub fn build(registry: &ActionRegistry) -> Command {
 pub fn build_for_terminal(registry: &ActionRegistry) -> Command {
     use std::io::{self, IsTerminal as _};
 
-    let color = super::output::RenderOptions::detect(io::stdout().is_terminal()).color;
+    let color = super::output::RenderOptions::detect(io::stdout().is_terminal()).color
+        != infraternal_plugin_api::present::ColorDepth::None;
     let mut command = build(registry)
         .color(if color {
             clap::ColorChoice::Auto

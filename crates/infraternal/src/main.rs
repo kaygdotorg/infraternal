@@ -52,6 +52,9 @@ mod restart_image;
     any(feature = "remote", target_os = "linux")
 ))]
 mod server_control;
+/// Detects the login shell and builds safe PATH setup lines for Mac installs.
+#[cfg(any(target_os = "macos", test))]
+mod shell_path;
 mod shim_cli;
 #[cfg(feature = "remote")]
 mod sign_in;
@@ -166,6 +169,8 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// The process entry point: initialize OpenSSL, then dispatch the invocation.
 fn main() -> ExitCode {
+    // The start-up timeline in the status output counts from here (#580).
+    infraternal_plugin_api::startup::begin();
     // OpenSSL's first initialization decides, once for the process, whether it registers
     // `OPENSSL_cleanup` with `atexit` (#578). Some `openssl` crate calls (X25519 key generation,
     // for one) initialize without opting out, so the mesh node's first key used to register
@@ -236,6 +241,9 @@ fn run_invocation() -> ExitCode {
     // joins every agent registry through this hook (#221).
     #[cfg(all(feature = "ssh", feature = "plugin-mesh", target_os = "linux"))]
     infraternal_agent::plugins::set_mesh_service(mesh_ssh_service);
+    // An install made with `up` removes itself when its server asks (#715).
+    #[cfg(all(machine_up, target_os = "linux"))]
+    infraternal_agent::plugins::set_install_removal(up::linux_remote_uninstall::handler);
     #[cfg(all(feature = "remote", target_os = "linux"))]
     if let Some(result) =
         infraternal_plugin_remote::runtime_lock::command(&mut std::env::args_os().skip(1))
@@ -244,6 +252,10 @@ fn run_invocation() -> ExitCode {
     }
     #[cfg(all(feature = "remote", target_os = "linux"))]
     if let Some(result) = remote::uninstall_if_requested() {
+        return result;
+    }
+    #[cfg(all(machine_up, target_os = "linux"))]
+    if let Some(result) = up::linux_remote_uninstall::run_if_requested() {
         return result;
     }
     #[cfg(machine_up)]
