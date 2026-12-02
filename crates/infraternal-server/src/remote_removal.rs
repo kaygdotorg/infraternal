@@ -781,7 +781,8 @@ impl Removal {
                 }
             }
             tx.commit().await?;
-            let (message, manual) = outcome(&cleanup, &mode, &name, &[], installation, true);
+            let cleanup = outbox_cleanup(&cleanup);
+            let (message, manual) = outcome(cleanup, &mode, &name, &[], installation, true);
             return Ok(json!({
                 "host_id": entry.host,
                 "state": "pending",
@@ -816,7 +817,14 @@ impl Removal {
         sqlx::query(
             "UPDATE remote_host_removals SET host_cleanup=?,completed_at=? WHERE host_id=?",
         )
-        .bind(cleanup)
+        // The ledger has a fixed set of states. Immediate attempts used this
+        // value for both missing replies and refusals; expose the latter only
+        // when the server knows the host answered.
+        .bind(if cleanup == "refused" {
+            "unreachable"
+        } else {
+            cleanup
+        })
         .bind(live)
         .bind(entry.host.as_bytes().as_slice())
         .execute(&mut *tx)
@@ -884,9 +892,9 @@ impl Removal {
                 } else {
                     ("pending", true)
                 };
-                let cleanup = answer.cleanup;
+                let cleanup = outbox_cleanup(&answer.cleanup);
                 let (message, manual) =
-                    outcome(&cleanup, &mode, &name, &left, installation, pending);
+                    outcome(cleanup, &mode, &name, &left, installation, pending);
                 return Ok(
                     json!({"host_id":entry.host,"state":state,"host_cleanup":cleanup,"up_install":up_install,"message":message,"manual":manual,"left":left}),
                 );
@@ -907,6 +915,16 @@ enum Installation<'a> {
     Mac(&'a str),
     /// A device-approved installation made with `infraternal up`.
     Up,
+}
+
+/// The outbox writes its legacy unreachable state only after an explicit refusal.
+/// A lost connection leaves the request pending and never reports a refusal.
+fn outbox_cleanup(value: &str) -> &str {
+    if value == "unreachable" {
+        "refused"
+    } else {
+        value
+    }
 }
 
 /// Describe removal once, distinguishing pending cleanup from completed retirement.
@@ -975,6 +993,10 @@ fn outcome(
                     Some(commands),
                 )
             }
+            "refused" if installation.is_none() => (
+                "the host replied but could not uninstall infraternal. If it is still installed, remove it there, then choose Forget".to_owned(),
+                None,
+            ),
             _ if installation.is_none() => (
                 "choose Forget if you've already uninstalled infraternal from the machine"
                     .to_owned(),
@@ -1103,9 +1125,9 @@ pub(crate) async fn ask_uninstall(
 
 /// Ask a connected host's infraternal agent to uninstall itself, once, now.
 ///
-/// `requested` only when the host accepted the exact action; any refusal, error
-/// or absent connection is `unreachable`, which the caller reports as a leftover
-/// installation. Only removals with no outbox use it (legacy owners), plus the
+/// `requested` only when the host accepted the exact action. An explicit reply
+/// can be `refused`; an error or absent connection is `unreachable`. Only
+/// removals with no outbox use it (legacy owners), plus the
 /// real-binary removal check (#235).
 pub(crate) async fn request_uninstall(
     hosts: &RemoteHosts,
@@ -1116,7 +1138,8 @@ pub(crate) async fn request_uninstall(
     };
     match ask_uninstall(&actor, host).await {
         UninstallReply::Accepted(left) => ("requested", left),
-        UninstallReply::Refused | UninstallReply::Lost => ("unreachable", Vec::new()),
+        UninstallReply::Refused => ("refused", Vec::new()),
+        UninstallReply::Lost => ("unreachable", Vec::new()),
     }
 }
 /// Take one of the removal service's bounded work permits, or say the service is busy.

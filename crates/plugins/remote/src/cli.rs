@@ -191,12 +191,6 @@ pub fn remove_action() -> ActionDefinition {
                         "Finish the removal with your passkey proof, read from standard input.",
                     ),
                 ),
-                (
-                    "retain".to_owned(),
-                    JsonSchema::boolean(
-                        "Cut the host's access but leave the infraternal agent installed on it.",
-                    ),
-                ),
             ],
             ["host".to_owned(), "server".to_owned()],
         ),
