@@ -13,6 +13,8 @@ pub mod config;
 /// Fixed setup facts extracted from OpenSSH's local diagnostics.
 mod connection_diagnostics;
 pub mod credentials;
+/// Public records shared by the CLI and server during direct setup.
+pub mod direct_setup;
 pub mod duplex;
 pub mod install;
 mod lifecycle;

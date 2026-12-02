@@ -29,6 +29,10 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+/// Enrollment exchange for the CLI's direct SSH install.
+#[cfg(feature = "remote")]
+#[path = "bootstrap_direct_api.rs"]
+mod direct_api;
 #[cfg(feature = "remote")]
 #[path = "bootstrap_setup_api.rs"]
 mod setup_api;
@@ -88,6 +92,7 @@ pub(crate) fn router_with_ssh_key_and_action_guard(
     build_router_state(auth, runner, ssh_key, action_guard)
 }
 
+/// Mount both SSH setup paths under the same activity and action guard.
 #[cfg(feature = "remote")]
 fn build_router_state(
     auth: Auth,
@@ -100,7 +105,12 @@ fn build_router_state(
         get(public_ssh_key).post(public_ssh_key),
     );
     #[cfg(feature = "remote")]
-    let router = router.route("/v1/bootstrap/setup/ws", get(setup_api::upgrade));
+    let router = router
+        .route("/v1/bootstrap/setup/ws", get(setup_api::upgrade))
+        .route(
+            infraternal_plugin_ssh::direct_setup::PATH,
+            get(direct_api::upgrade),
+        );
     router.with_state(Arc::new(Api {
         auth,
         runner,
@@ -190,6 +200,7 @@ impl ConfirmationAuthority for LiveConfirmation {
     }
 }
 
+/// Admit the existing server-driven setup socket.
 async fn upgrade(
     State(api): State<Arc<Api>>,
     headers: HeaderMap,
@@ -215,12 +226,7 @@ async fn upgrade(
         // `hosts:write` could otherwise park all of them and block the owner's add-host.
         // Rejected: a per-account share of the sockets, which still lets several non-owner
         // accounts together exhaust the pool for a call that can never succeed.
-        let owner: Option<bool> = sqlx::query_scalar("SELECT owner=1 FROM users WHERE id=?")
-            .bind(&identity.person_id)
-            .fetch_optional(api.auth.pool())
-            .await
-            .unwrap_or(None);
-        if owner != Some(true) {
+        if !key_owner(&api, &identity).await {
             return StatusCode::FORBIDDEN.into_response();
         }
         (
@@ -258,6 +264,16 @@ async fn upgrade(
             api_key,
         },
     )
+}
+
+/// Only an active owner's key can occupy either setup socket pool.
+#[cfg(feature = "remote")]
+async fn key_owner(api: &Api, identity: &AuthorizedKey) -> bool {
+    sqlx::query_scalar::<_, bool>("SELECT owner=1 FROM users WHERE id=? AND removed_at IS NULL")
+        .bind(&identity.person_id)
+        .fetch_optional(api.auth.pool())
+        .await
+        .is_ok_and(|owner| owner == Some(true))
 }
 
 /// Both socket kinds share one upgrade task type; limits and authority remain

@@ -4,6 +4,87 @@ use super::*;
 use crate::test_common as common;
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
 
+/// Refuse a release reference that could select another origin or URL path.
+#[test]
+fn direct_download_uses_only_the_exact_release_version() {
+    use crate::probe::Architecture::X86_64;
+    let script = direct_download("0.1.0", X86_64).unwrap();
+    assert!(script.contains("https://infraternal.com/releases/0.1.0"));
+    assert!(script.contains("infraternal-x86_64-musl"));
+    for version in ["../0.1.0", "0.1.0?x=y", "https://example.invalid/0.1.0"] {
+        assert!(direct_download(version, X86_64).is_err());
+    }
+}
+
+/// The target verifier accepts the signed payload, and refuses a replay, a
+/// changed payload or no network before making a program executable.
+#[test]
+fn direct_download_checks_signed_bytes_before_execution() {
+    use sha2::{Digest, Sha256};
+
+    /// Public name fetched by the target.
+    const ARTIFACT: &str = "infraternal-x86_64-musl";
+    /// Stand-in bytes for the signed executable.
+    const CONTENT: &[u8] = b"verified program fixture";
+    let sums = format!(
+        "{:x}  VERSION\n{:x}  {ARTIFACT}\n",
+        base16ct::HexDisplay(&Sha256::digest(b"0.1.0\n")),
+        base16ct::HexDisplay(&Sha256::digest(CONTENT))
+    );
+    let fixture = Fixture::with_sums("infraternal-release", sums.into_bytes());
+    std::fs::write(fixture.root.join("VERSION"), b"0.1.0\n").unwrap();
+    std::fs::write(fixture.root.join(ARTIFACT), CONTENT).unwrap();
+    let curl = fixture.root.join("curl");
+    std::fs::write(
+        &curl,
+        r#"#!/bin/sh
+set -eu
+[ "$#" -eq 14 ] && [ "$1 $2 $3 $4 $5" = "-qfsSL --proto =https --proto-redir =https" ] || exit 1
+[ "${12}" = "--output" ] && [ "${14%/*}" = "$fixture_url" ] || exit 1
+cp "$fixture_files/${14##*/}" "${13}"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let downloaded = |version: &str, label: &str| {
+        let stage = fixture.root.join(label);
+        std::fs::create_dir(&stage).unwrap();
+        let script = direct_download(version, crate::probe::Architecture::X86_64).unwrap();
+        let script = script.replace(
+            &shell_quote(include_str!("../../../../release/allowed_signers")),
+            &shell_quote(&fixture.signers),
+        );
+        let result = Command::new("sh")
+            .args(["-euC", "-c", &script])
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    fixture.root.display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .env(
+                "fixture_url",
+                format!("https://infraternal.com/releases/{version}"),
+            )
+            .env("fixture_files", &fixture.root)
+            .env("stage", &stage)
+            .output()
+            .unwrap();
+        let executable = std::fs::metadata(stage.join("payload"))
+            .is_ok_and(|m| m.permissions().mode() & 0o111 != 0);
+        assert_eq!(result.status.success(), executable);
+        result.status.code().unwrap()
+    };
+    assert_eq!(downloaded("0.1.0", "valid"), 0);
+    assert_eq!(downloaded("0.1.1", "wrong-version"), i32::from(REJECTED));
+    std::fs::write(fixture.root.join(ARTIFACT), b"wrong bytes").unwrap();
+    assert_eq!(downloaded("0.1.0", "changed-payload"), i32::from(REJECTED));
+    std::fs::remove_file(fixture.root.join(ARTIFACT)).unwrap();
+    assert_eq!(downloaded("0.1.0", "offline"), i32::from(DOWNLOAD_FAILED));
+}
+
 /// A digest the fixture release names as the x86-64 add-host program.
 const PROGRAM: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 /// A digest the fixture release names, but as a web archive, which no host may run.
@@ -22,6 +103,16 @@ struct Fixture {
 impl Fixture {
     /// Sign the list with a new key in `namespace`.
     fn new(namespace: &str) -> Self {
+        let sums = format!(
+            "{PROGRAM}  infraternal-x86_64-musl\n{ARCHIVE}  infraternal-web.tar\n{UNLISTED_OTHER}  licenses/libghostty-vt/README.md\n",
+            UNLISTED_OTHER = "4".repeat(64),
+        )
+        .into_bytes();
+        Self::with_sums(namespace, sums)
+    }
+
+    /// Sign a caller-supplied list with this test's new key.
+    fn with_sums(namespace: &str, sums: Vec<u8>) -> Self {
         let scratch = common::scratch();
         let root = scratch.join(format!("release-check-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir(&root).unwrap();
@@ -41,11 +132,6 @@ impl Fixture {
         let signers = format!(
             "# fixture\nrelease@infraternal.com namespaces=\"infraternal-release\" ssh-ed25519 {blob} fixture\n"
         );
-        let sums = format!(
-            "{PROGRAM}  infraternal-x86_64-musl\n{ARCHIVE}  infraternal-web.tar\n{UNLISTED_OTHER}  licenses/libghostty-vt/README.md\n",
-            UNLISTED_OTHER = "4".repeat(64),
-        )
-        .into_bytes();
         let list = root.join("SHA256SUMS");
         std::fs::write(&list, &sums).unwrap();
         assert!(

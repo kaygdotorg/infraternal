@@ -40,6 +40,8 @@ impl Drop for Secret {
 
 /// Network-only attempts exclude local identities; later material is requested lazily per attempt.
 pub enum Credentials {
+    /// Use the SSH agent already running on the person's CLI device.
+    LocalAgent,
     /// Authenticate with the mesh network identity only: no key, password or agent.
     Network,
     /// Try methods in order; the provider hands out each credential only when asked.

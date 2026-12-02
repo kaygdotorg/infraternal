@@ -356,7 +356,12 @@ fn run_invocation() -> ExitCode {
             selected.path.first().map(String::as_str),
             Some("up" | "__up-system")
         );
-    if json_output && !scoped_up {
+    let direct_setup = cfg!(all(
+        feature = "remote",
+        feature = "ssh",
+        feature = "plugin-server"
+    )) && selected.path == ["hosts", "add"];
+    if json_output && !scoped_up && !direct_setup {
         // One envelope per command, also when Ctrl-C stops it (D303/D305).
         let command = if selected.path.is_empty() {
             "infraternal".to_owned()

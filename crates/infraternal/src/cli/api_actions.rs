@@ -1,11 +1,10 @@
 //! Sends registered CLI actions to their signed-in server over bearer-only HTTPS [16][202][303].
 
 use crate::{
-    cli::output::{CommandResult, CommandState, Exit, emit, print_progress},
+    cli::output::{CommandResult, CommandState, Exit, emit},
     sign_in,
 };
 use clap::ArgMatches;
-use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Request, StatusCode,
@@ -14,12 +13,14 @@ use hyper::{
 use serde_json::{Value, json};
 use std::{collections::HashSet, fmt::Write as _, pin::Pin, process::ExitCode, time::Duration};
 use tokio::net::TcpStream;
-use tokio_tungstenite::{client_async, tungstenite::Message};
 use url::Url;
 use zeroize::Zeroizing;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
-const ADD_HOST_TIMEOUT: Duration = Duration::from_secs(240);
+/// Local transport for the scoped add-host command.
+#[cfg(feature = "ssh")]
+#[path = "client_host_setup.rs"]
+mod client_host_setup;
 const MAX_RESPONSE: usize = 256 * 1024;
 const MAX_DIAGNOSTIC: usize = 16 * 1024;
 const MAX_HOST_PAGES: usize = 24;
@@ -124,14 +125,7 @@ pub fn run(
     };
     let result = crate::block_on(
         &runtime,
-        dispatch(
-            &command,
-            definition,
-            &server,
-            &credential.api_key,
-            input,
-            json_output,
-        ),
+        dispatch(definition, &server, &credential.api_key, input, json_output),
     );
     match result {
         Ok(data) => {
@@ -160,11 +154,17 @@ pub fn run(
             };
             emit(result, json_output, Exit::Ok)
         }
-        Err(failure) => emit_failure(
-            &command,
-            scrub_failure(failure, credential.api_key.as_str()),
-            json_output,
-        ),
+        Err(failure) => {
+            #[cfg(feature = "ssh")]
+            if failure.exit == Exit::Interrupted {
+                client_host_setup::interrupted(&command, json_output);
+            }
+            emit_failure(
+                &command,
+                scrub_failure(failure, credential.api_key.as_str()),
+                json_output,
+            )
+        }
     }
 }
 
@@ -235,13 +235,7 @@ fn command_input(
                     )
                 })?;
                 let root = matches.get_flag("root");
-                let target = json!({
-                    "id": uuid::Uuid::new_v4().to_string(),
-                    "address": {"kind":"manual","value":address},
-                    "mode": if root { "root" } else { "rootless" },
-                    "root_consent": root,
-                });
-                Ok(json!({"action":"start","targets":[target]}))
+                Ok(json!({"address":address,"root":root}))
             }
             #[cfg(not(feature = "ssh"))]
             {
@@ -287,7 +281,6 @@ fn people_input(action: &str, matches: &ArgMatches) -> Result<Value, ActionFailu
 
 /// Send hosted actions through their existing review or progress adapter.
 async fn dispatch(
-    command: &str,
     action: infraternal_plugin_api::ActionDef,
     server: &Url,
     api_key: &str,
@@ -295,7 +288,8 @@ async fn dispatch(
     json_output: bool,
 ) -> Result<Value, ActionFailure> {
     match action.id {
-        "ssh.start" => add_host(command, server, api_key, input, json_output).await,
+        #[cfg(feature = "ssh")]
+        "ssh.start" => client_host_setup::run(server, api_key, &input, json_output).await,
         "remote.host.list" => list_hosts(server, api_key, input).await,
         "remote.host.remove" | "remote.host.forget" => {
             review_host_change(server, api_key, action.id, input, json_output).await
@@ -543,140 +537,8 @@ async fn list_hosts(server: &Url, api_key: &str, input: Value) -> Result<Value, 
     ))
 }
 
-async fn add_host(
-    command: &str,
-    server: &Url,
-    api_key: &str,
-    input: Value,
-    json_output: bool,
-) -> Result<Value, ActionFailure> {
-    let result = tokio::time::timeout(
-        ADD_HOST_TIMEOUT,
-        add_host_stream(command, server, api_key, input, json_output),
-    )
-    .await
-    .map_err(|_| {
-        ActionFailure::new(
-            Exit::Partial,
-            "Host setup is still running, but the progress stream timed out.",
-        )
-    })??;
-    Ok(result)
-}
-
-// Keep progress, captured failure detail and stream closure handling in one loop.
-async fn add_host_stream(
-    command: &str,
-    server: &Url,
-    api_key: &str,
-    input: Value,
-    json_output: bool,
-) -> Result<Value, ActionFailure> {
-    let request = Request::builder()
-        .method("GET")
-        .uri(websocket_url(server))
-        .header(HOST, host_header(server))
-        .header(
-            AUTHORIZATION,
-            bearer_header(api_key).map_err(|()| {
-                ActionFailure::new(Exit::Failed, "The saved server key is invalid.")
-            })?,
-        );
-    let request = request.body(()).map_err(|_| {
-        ActionFailure::new(
-            Exit::Failed,
-            "The host setup request could not be prepared.",
-        )
-    })?;
-    let stream = tls_stream(server).await.map_err(|()| {
-        ActionFailure::new(
-            Exit::Unreachable,
-            "The server could not be reached securely.",
-        )
-    })?;
-    let (mut socket, _) = client_async(request, stream)
-        .await
-        .map_err(|error| match error {
-            tokio_tungstenite::tungstenite::Error::Http(response) => {
-                status_failure(response.status())
-            }
-            _ => ActionFailure::new(
-                Exit::Unreachable,
-                "The secure host setup stream could not be opened.",
-            ),
-        })?;
-    let request = serde_json::to_string(&input).map_err(|_| {
-        ActionFailure::new(Exit::Failed, "The host setup request could not be encoded.")
-    })?;
-    socket
-        .send(Message::Text(request.into()))
-        .await
-        .map_err(|_| {
-            ActionFailure::new(
-                Exit::Unreachable,
-                "The host setup request could not be sent.",
-            )
-        })?;
-    while let Some(message) = socket.next().await {
-        match message {
-            Ok(Message::Text(text)) => {
-                let mut event: Value = serde_json::from_str(text.as_str()).map_err(|_| {
-                    ActionFailure::new(
-                        Exit::Failed,
-                        "The server returned an invalid host setup event.",
-                    )
-                })?;
-                event = scrub_value(event, api_key);
-                let step = event["step"].as_str().unwrap_or_default();
-                let message = event["message"]
-                    .as_str()
-                    .unwrap_or("Host setup is continuing.")
-                    .to_owned();
-                let mut progress = CommandResult::new(
-                    command,
-                    CommandState::Running,
-                    terminal_safe(&message),
-                    event.clone(),
-                );
-                progress = progress.with_body(format!(
-                    "{}  {}",
-                    step_label(step),
-                    terminal_safe(&message)
-                ));
-                print_progress(&progress, json_output, false);
-                if step.eq_ignore_ascii_case("done") {
-                    return Ok(event);
-                }
-                if step.eq_ignore_ascii_case("failed") {
-                    return Err(host_setup_failure(event));
-                }
-                if event.get("error").is_some() {
-                    return Err(bootstrap_event_failure(event));
-                }
-            }
-            Ok(Message::Ping(bytes)) => {
-                socket.send(Message::Pong(bytes)).await.map_err(|_| {
-                    ActionFailure::new(
-                        Exit::Unreachable,
-                        "The host setup stream stopped responding.",
-                    )
-                })?;
-            }
-            Ok(Message::Close(_) | Message::Binary(_)) | Err(_) => {
-                return Err(ActionFailure::new(
-                    Exit::Partial,
-                    "The host setup stream ended before the server confirmed completion.",
-                ));
-            }
-            Ok(Message::Pong(_) | Message::Frame(_)) => {}
-        }
-    }
-    Err(ActionFailure::new(
-        Exit::Partial,
-        "The host setup stream ended before the server confirmed completion.",
-    ))
-}
-
+/// Convert a scoped host setup failure into the shared CLI envelope.
+#[cfg(any(feature = "ssh", test))]
 fn host_setup_failure(event: Value) -> ActionFailure {
     let failure = &event["failure"];
     let reason = failure["message"]
@@ -703,6 +565,8 @@ fn host_setup_failure(event: Value) -> ActionFailure {
     ActionFailure::new(exit, "Host setup failed.").with_details(details, event)
 }
 
+/// Convert a scoped host setup failure into the shared CLI envelope.
+#[cfg(any(feature = "ssh", test))]
 fn bootstrap_event_failure(event: Value) -> ActionFailure {
     let (exit, message) = match event["error"].as_str().unwrap_or_default() {
         "rate_limited" => (
@@ -917,24 +781,9 @@ fn bearer_header(api_key: &str) -> Result<HeaderValue, ()> {
     HeaderValue::from_bytes(&bytes).map_err(|_| ())
 }
 
+/// Keep the signed-in server's host and port for its HTTPS and WebSocket requests.
 fn host_header(server: &Url) -> String {
     server[url::Position::BeforeHost..url::Position::AfterPort].to_owned()
-}
-
-fn websocket_url(server: &Url) -> String {
-    format!("wss://{}{}/v1/bootstrap/ws", host_header(server), "")
-}
-
-fn step_label(step: &str) -> &'static str {
-    match step.to_ascii_lowercase().as_str() {
-        "check" => "Check",
-        "install" => "Install",
-        "facts" => "Facts",
-        "connect" => "Connect",
-        "done" => "Done",
-        "failed" => "Failed",
-        _ => "Setup",
-    }
 }
 
 /// Describe the completed hosted action without implying machine cleanup after Forget.

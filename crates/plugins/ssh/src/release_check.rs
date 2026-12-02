@@ -21,7 +21,7 @@
 //! multiply them inside the one kernel argument a root command must fit, #230), and nothing that
 //! reads stdin, where payload bytes may already be waiting.
 
-use crate::model::Failure;
+use crate::{model::Failure, probe::Architecture, transport::shell_quote};
 use std::{fmt::Write as _, sync::Arc};
 
 /// The largest release list sent to a host. A real list is about 3 KiB; the bound keeps the root
@@ -44,6 +44,37 @@ const PROGRAMS: [&str; 5] = [
 pub(crate) const REJECTED: u8 = 82;
 /// Exit status: the host cannot check release signatures.
 pub(crate) const CANNOT_CHECK: u8 = 83;
+/// The target could not fetch the requested public release.
+pub(crate) const DOWNLOAD_FAILED: u8 = 84;
+
+/// Stage the exact signed server version in the target's private transaction.
+///
+/// The CLI carries the verifier and its pinned public keys. Only the version
+/// comes from the server. The target downloads the signed list and checks both
+/// VERSION and the architecture-specific file before marking it executable.
+pub(crate) fn direct_download(
+    version: &str,
+    architecture: Architecture,
+) -> Result<String, Failure> {
+    if infraternal_plugin_api::release_version::channel(version).is_none() {
+        return Err(Failure::install(
+            "The server has no published release for direct SSH setup.",
+        ));
+    }
+    let artifact = match architecture {
+        Architecture::X86_64 => "infraternal-x86_64-musl",
+        Architecture::Aarch64 => "infraternal-aarch64-musl",
+    };
+    let signers = include_str!("../../../../release/allowed_signers");
+    Ok(format!(
+        "release_version={}\nrelease_base={}\nrelease_artifact={}\nrelease_signers={}\n{}",
+        shell_quote(version),
+        shell_quote(&format!("https://infraternal.com/releases/{version}")),
+        shell_quote(artifact),
+        shell_quote(signers),
+        include_str!("direct_release.sh")
+    ))
+}
 
 /// What a host must prove about a program before it runs it.
 #[derive(Clone)]
@@ -52,7 +83,8 @@ pub enum HostTrust {
     Release(Arc<SignedRelease>),
     /// A development build. No signature exists, so only the digest check applies [225].
     Unsigned,
-    /// This installation only cleans up: any attempt to stage a program fails on the host.
+    /// This installation accepts no streamed program. Cleanup uses no program,
+    /// and direct setup verifies its own download on the target.
     NoPrograms,
 }
 

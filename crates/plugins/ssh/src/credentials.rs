@@ -59,14 +59,25 @@ pub struct CredentialSession {
     agent: Option<KeyHelper>,
     /// Task serving the password/passphrase over the askpass socket.
     askpass: Option<JoinHandle<()>>,
-    /// The credential is a password (not a key), so only password authentication is enabled.
-    password: bool,
-    /// Network-identity mode: no local secret, all password/key methods are disabled.
-    network: bool,
+    /// Exactly one authentication policy applies to each master.
+    mode: CredentialMode,
     /// An askpass script exists in the directory (it refuses when there is no secret).
     prompt_helper: bool,
     /// Lets the prompt machinery tell the caller about prompts it saw.
     pub(crate) prompt_parent: PromptParent,
+}
+
+/// Controls which credential source the SSH child can use.
+#[derive(PartialEq, Eq)]
+enum CredentialMode {
+    /// Authenticate using network identity without an SSH credential.
+    Network,
+    /// Use the local device's existing SSH agent.
+    LocalAgent,
+    /// Use the temporary agent holding one explicitly supplied private key.
+    ScopedKey,
+    /// Answer one SSH password prompt.
+    Password,
 }
 
 impl CredentialSession {
@@ -75,8 +86,8 @@ impl CredentialSession {
     /// Takes ownership of `credentials` and consumes them. For a key, the key is
     /// loaded into the scoped agent and the passphrase task is stopped again right
     /// after. For a password, the askpass task stays alive until
-    /// `Self::authenticated` or drop. The `Network` kind creates only the
-    /// directory. `Credentials::Automatic` is refused: it must go through the
+    /// `Self::authenticated` or drop. Network identity and the local SSH agent
+    /// only need the control socket directory. `Credentials::Automatic` must go through the
     /// ordered auth adapter first.
     /// # Errors
     /// Refuses invalid material, long socket paths or unavailable/refusing helpers.
@@ -84,20 +95,27 @@ impl CredentialSession {
         adapter: &CredentialConfig,
         credentials: Credentials,
     ) -> Result<Self, Failure> {
+        let (mode, key, prompt_secret) = match credentials {
+            Credentials::Network => (CredentialMode::Network, None, None),
+            Credentials::LocalAgent => (CredentialMode::LocalAgent, None, None),
+            Credentials::PrivateKey { key, passphrase } => {
+                (CredentialMode::ScopedKey, Some(key), passphrase)
+            }
+            Credentials::Password(password) => (CredentialMode::Password, None, Some(password)),
+            Credentials::Automatic(_) => {
+                return Err(Failure::install(
+                    "Automatic SSH authentication requires its ordered adapter.",
+                ));
+            }
+        };
         let mut session = Self {
             directory: None,
             agent: None,
             askpass: None,
-            password: false,
-            network: matches!(credentials, Credentials::Network),
+            mode,
             prompt_helper: false,
             prompt_parent: PromptParent::default(),
         };
-        if matches!(credentials, Credentials::Automatic(_)) {
-            return Err(Failure::install(
-                "Automatic SSH authentication requires its ordered adapter.",
-            ));
-        }
         // Configured test adapters may use a short owned fixture root. A long
         // data prefix must never constrain the kernel's Unix-socket address.
         let scratch = if adapter.scratch.as_os_str().len() + 48 >= 108 {
@@ -145,17 +163,12 @@ impl CredentialSession {
                 Failure::install("The private SSH helper directory could not be created.")
             })?;
         session.directory = Some(directory.clone());
-        if session.network {
+        if matches!(
+            session.mode,
+            CredentialMode::Network | CredentialMode::LocalAgent
+        ) {
             return Ok(session);
         }
-        let (key, prompt_secret) = match credentials {
-            Credentials::Network | Credentials::Automatic(_) => unreachable!(),
-            Credentials::PrivateKey { key, passphrase } => (Some(key), passphrase),
-            Credentials::Password(password) => {
-                session.password = true;
-                (None, Some(password))
-            }
-        };
         // Missing passphrases must refuse through the private route rather than
         // allowing ssh-add to open the server operator's controlling terminal.
         session.prepare_prompt(adapter, &directory, prompt_secret)?;
@@ -371,13 +384,14 @@ impl CredentialSession {
 
     /// Apply credential paths and authentication policy to one OpenSSH child.
     ///
-    /// Always drops the inherited agent and turns off identity files,
-    /// certificates, PKCS#11 providers, host-based and GSSAPI delegation. Then
-    /// exactly one method stays enabled: none (network identity), password only,
-    /// or public key only (via the scoped agent). Keyboard-interactive is always off.
+    /// Only the local CLI mode retains the inherited agent. All modes turn off
+    /// identity files, certificates, PKCS#11 providers, host-based authentication,
+    /// GSSAPI delegation, and keyboard-interactive authentication.
     pub fn configure(&self, command: &mut Command) {
         // Replace the inherited agent only with this scope's helper, if any.
-        command.env_remove("SSH_AUTH_SOCK");
+        if self.mode != CredentialMode::LocalAgent {
+            command.env_remove("SSH_AUTH_SOCK");
+        }
         self.configure_helpers(command);
         command.env("LC_ALL", "C");
         // No method may accidentally use system identity files, certificates or
@@ -394,7 +408,10 @@ impl CredentialSession {
             "-o",
             "GSSAPIDelegateCredentials=no",
         ]);
-        if self.network {
+        if self.mode == CredentialMode::LocalAgent {
+            command.args(["-o", "IdentitiesOnly=no", "-o", "PubkeyAuthentication=yes"]);
+        }
+        if self.mode == CredentialMode::Network {
             command
                 .env_remove("SSH_AUTH_SOCK")
                 .env_remove("SSH_ASKPASS")
@@ -427,7 +444,7 @@ impl CredentialSession {
                 ));
             }
         }
-        if self.password {
+        if self.mode == CredentialMode::Password {
             command.args([
                 "-o",
                 "IdentityAgent=none",

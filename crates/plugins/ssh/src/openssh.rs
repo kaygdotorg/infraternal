@@ -258,6 +258,17 @@ pub(crate) async fn effective_destination(
             "The saved SSH settings could not be used to add this host.",
         ));
     }
+    if std::str::from_utf8(&configuration.stdout).is_ok_and(|config| {
+        config.lines().any(|line| {
+            line.split_once(' ').is_some_and(|(name, value)| {
+                matches!(name, "proxyjump" | "proxycommand") && value.trim() != "none"
+            })
+        })
+    }) {
+        return Err(Failure::unsupported(
+            "This host uses an SSH ProxyJump or ProxyCommand. Direct host setup requires an address this device can reach without a proxy.",
+        ));
+    }
     PublicSshConfiguration::parse(destination, &configuration.stdout).ok_or_else(|| {
         Failure::unsupported("This SSH proxy or address cannot be used to add the host.")
     })
