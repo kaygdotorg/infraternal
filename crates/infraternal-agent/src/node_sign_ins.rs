@@ -438,14 +438,15 @@ impl Denials {
         }
         let ends_at = ends_at(unix_now(), boot_now(), until, u64::MAX);
         for open in &inner.streams {
-            // The renewal names the newest generation the coordinator holds; an
-            // older connection of the same terminal, person and account is the same
-            // access and is renewed with it, unless a cut covers its own generation.
-            // A permission that named no account (an attach) joins any account the
+            // A renewal moves only the connections of the exact generation it names.
+            // An older generation may have a cut the coordinator owes and the node
+            // has not yet heard; renewing it past that cut's give-up time would let
+            // it outlive the record of the cut (found by the time-scope model). It
+            // keeps its natural end. A permission that named no account (an attach) joins any account the
             // coordinator verified for the shell.
             if open.sign_in == sign_in
                 && open.session == session
-                && open.generation <= generation
+                && open.generation == generation
                 && open.stream.person == Some(person)
                 && (open.stream.account.is_none() || open.stream.account.as_deref() == account)
                 && !inner.denied(sign_in, Some(session), open.generation)
