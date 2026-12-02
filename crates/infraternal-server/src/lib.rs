@@ -66,11 +66,11 @@ pub mod update_apply;
 /// Preserves the wire writer-ID clock across D295 database restores (#211).
 #[cfg(feature = "release")]
 mod update_writer_clock;
+#[cfg(feature = "release")]
+pub use release_latest::{local_release_latest, release_service};
 #[cfg(feature = "parser-checks")]
 #[doc(hidden)]
 pub use infraternal_plugin_api::terminal_queries::verify_terminal_query_sample;
-#[cfg(feature = "release")]
-pub use release_latest::release_service;
 #[cfg(feature = "parser-checks")]
 #[doc(hidden)]
 pub use websocket::receive_checks::verify_receive_wire_sample;
