@@ -445,6 +445,12 @@ impl SecretsUnlock {
         self.0.ceremonies.lock().await.len()
     }
 
+    /// Takes the table of open requests, to hold a call between its steps in tests.
+    #[cfg(test)]
+    pub(super) async fn hold_relay(&self) -> tokio::sync::MutexGuard<'_, UnlockRelay> {
+        self.0.relay.lock().await
+    }
+
     /// How many requests have a device waiting, for tests.
     #[cfg(test)]
     pub(super) fn waiting(&self) -> usize {

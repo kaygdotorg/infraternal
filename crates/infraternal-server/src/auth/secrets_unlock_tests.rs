@@ -706,6 +706,71 @@ fn ceremony_id(start: &Value) -> &str {
     start["ceremony"].as_str().unwrap()
 }
 
+/// A finish spends its ceremony whatever the proof: after a proof from another
+/// passkey and after the right one, no ceremony stays open for the request.
+#[tokio::test]
+async fn a_finished_ceremony_is_spent_by_a_bad_proof_and_by_a_good_one() {
+    let _guard = SERIAL.lock().await;
+    let mut b = browsers().await;
+    let (service, device, record) = service_request(&b).await;
+    let phone_id = session_label(&b.f.auth, &b.phone).await;
+    let approval = sealed(&b, &device, &record, &phone_id);
+    let (auth, id, digest) = (&b.f.auth, &record.request_id, approval.digest());
+
+    let start = service
+        .approve_start(auth, &b.phone, id, &digest, NOW)
+        .await
+        .unwrap();
+    assert_eq!(service.ceremonies_open().await, 1);
+    let mut stranger = Software::new();
+    let wrong = stranger.login(&start, ORIGIN, true);
+    let refused = service
+        .approve_finish(
+            auth,
+            &b.phone,
+            ceremony_id(&start),
+            wrong,
+            approval.clone(),
+            NOW,
+        )
+        .await;
+    assert!(refused.is_err());
+    assert_eq!(service.ceremonies_open().await, 0, "a bad proof spends it");
+
+    let start = service
+        .approve_start(auth, &b.phone, id, &digest, NOW)
+        .await
+        .unwrap();
+    let proof = b.f.software.login(&start, ORIGIN, true);
+    service
+        .approve_finish(auth, &b.phone, ceremony_id(&start), proof, approval, NOW)
+        .await
+        .unwrap();
+    assert_eq!(service.ceremonies_open().await, 0, "a good proof spends it");
+}
+
+/// A ceremony that a new start replaces leaves the server's pending sign-ins at
+/// once, not when it expires.
+#[tokio::test]
+async fn a_replaced_ceremony_leaves_the_pending_sign_ins() {
+    let _guard = SERIAL.lock().await;
+    let b = browsers().await;
+    let (service, device, record) = service_request(&b).await;
+    let phone_id = session_label(&b.f.auth, &b.phone).await;
+    let digest = sealed(&b, &device, &record, &phone_id).digest();
+    let first = service
+        .approve_start(&b.f.auth, &b.phone, &record.request_id, &digest, NOW)
+        .await
+        .unwrap();
+    let second = service
+        .approve_start(&b.f.auth, &b.phone, &record.request_id, &digest, NOW)
+        .await
+        .unwrap();
+    let pending = b.f.auth.pending.lock().await;
+    assert!(!pending.logins.contains_key(ceremony_id(&first)));
+    assert!(pending.logins.contains_key(ceremony_id(&second)));
+}
+
 /// A refusal drops the ceremony that was open for the request, the same way.
 #[tokio::test]
 async fn a_refusal_drops_the_open_ceremony() {
@@ -731,6 +796,73 @@ async fn a_refusal_drops_the_open_ceremony() {
             .logins
             .contains_key(ceremony_id(&start))
     );
+}
+
+/// A phone whose login ends after the tap was checked, while the approval waits
+/// for the table of requests, approves nothing and leaves no audit row. This is
+/// the check in the same transaction as the audit row, not the earlier one.
+#[tokio::test]
+async fn a_phone_signed_out_during_the_approval_approves_nothing() {
+    let _guard = SERIAL.lock().await;
+    let mut b = browsers().await;
+    let (service, device, record) = service_request(&b).await;
+    let phone_id = session_label(&b.f.auth, &b.phone).await;
+    let approval = sealed(&b, &device, &record, &phone_id);
+    let start = service
+        .approve_start(
+            &b.f.auth,
+            &b.phone,
+            &record.request_id,
+            &approval.digest(),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let proof = b.f.software.login(&start, ORIGIN, true);
+    // The approval cannot finish while this is held.
+    let table = service.hold_relay().await;
+    let finishing = {
+        let (service, auth) = (service.clone(), b.f.auth.clone());
+        let (token, id) = (b.phone.clone(), ceremony_id(&start).to_owned());
+        tokio::spawn(async move {
+            service
+                .approve_finish(&auth, &token, &id, proof, approval, NOW)
+                .await
+        })
+    };
+    // Until the tap is checked: the server drops a ceremony when it is spent.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while b
+            .f
+            .auth
+            .pending
+            .lock()
+            .await
+            .logins
+            .contains_key(ceremony_id(&start))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the tap is checked");
+    sqlx::query("DELETE FROM sessions WHERE token_hash=?")
+        .bind(hash(&b.phone))
+        .execute(&b.f.auth.pool)
+        .await
+        .unwrap();
+    drop(table);
+    let result = tokio::time::timeout(Duration::from_secs(10), finishing)
+        .await
+        .expect("the approval ends")
+        .unwrap();
+    assert!(matches!(result, Err(Error::Denied)), "{result:?}");
+    assert_eq!(audit_rows(&b.f.auth).await, Vec::new());
+    let tablet = session_for(&b.f.auth, &b.f.user).await;
+    let read = service
+        .read(&b.f.auth, &tablet, &record.request_id, NOW)
+        .await;
+    assert!(read.is_ok(), "the request was not answered: {read:?}");
 }
 
 /// A refusal is recorded before the request changes: when the audit row cannot
