@@ -129,7 +129,7 @@
 .sh-root :is(.ui-kv-group, .ui-ts-title) { margin: var(--sh-h2-above) 0 0; padding: 0 0 var(--sh-h2-below); font: var(--sh-type-h2); letter-spacing: var(--ui-tracking); text-transform: none; color: var(--fg); }
 /* The first group of any page stands right under the H1 (or its tools), at one distance on every page. */
 .sh-root .sh-content > :is(.ui-kv, .ui-grouped-list):not(:is(.ui-kv, .ui-grouped-list) ~ *) > :first-child > .ui-kv-group:first-child,
-.sh-root .sh-content > :is(.sh-group, .ui-grouped-section):not(:is(.sh-group, .ui-grouped-section) ~ *) > :is(.ui-kv-group, .ui-ts-title):first-child { margin-top: 0; }
+.sh-root .sh-content > :is(.sh-group, .ui-grouped-section):not(:is(.sh-group, .ui-grouped-section, .ui-sp) ~ *) > :is(.ui-kv-group, .ui-ts-title):first-child { margin-top: 0; }
 .sh-root .ui-grouped-section + .ui-grouped-section { margin-top: 0; }
 .sh-root .sh-content > .sh-approval-banner { margin: 0 0 var(--sh-space-12); padding: var(--sh-space-12) var(--sh-space-16); border-radius: var(--sh-radius, 0.75rem); background: color-mix(in oklab, var(--fg) 5%, transparent); color: var(--fg); font-size: var(--text-body); line-height: 1.45; }
 .sh-root .sh-content > .sh-approval-banner[data-state="approved"] { background: color-mix(in oklab, var(--ok) 14%, transparent); }
