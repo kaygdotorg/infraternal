@@ -519,6 +519,36 @@ struct Peer {
     received_us: Box<[AtomicU64]>,
     /// Serializes endpoint changes and tracks which path work has been sent to the engine.
     publishing: tokio::sync::Mutex<Publication>,
+    /// Every engine write of this registration passes here, until it is retired.
+    writes: Arc<WriteGate>,
+    /// The task that waits for the latest direct move's proof.
+    proof: Mutex<Option<AbortHandle>>,
+}
+
+/// Admits the engine writes of one registration and refuses all of them once it is retired.
+///
+/// A write runs on a blocking thread and can outlive the task that asked for it, so holding the
+/// publication lock alone is not enough. Each write keeps the gate from its check to its end:
+/// after [`WriteGate::close`] returns, none is running and none can start, and a replacement
+/// for the same peer, even with the same key, is the only writer.
+#[derive(Default)]
+struct WriteGate {
+    /// Whether the registration is retired.
+    retired: Mutex<bool>,
+}
+
+impl WriteGate {
+    /// Run `write` unless the registration is retired.
+    fn run<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
+        let retired = lock(&self.retired);
+        (!*retired).then(write)
+    }
+
+    /// Wait for the running write, then refuse every later one.
+    async fn close(self: &Arc<Self>) {
+        let gate = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || *lock(&gate.retired) = true).await;
+    }
 }
 
 /// Work tied to the last path published for a peer.
@@ -528,9 +558,53 @@ struct Publication {
     direct: Option<ProofToken>,
     /// Invalidates delayed relay work after a direct move, link loss or new relay preparation.
     relay_start: u64,
+    /// The registration was removed or its paths stopped: publish nothing more.
+    retired: bool,
 }
 
 impl Peer {
+    /// End every pending piece of work of a registration that left [`Shared::peers`].
+    ///
+    /// Under the publication lock it drops the links, the published relay and the waiting
+    /// proof, and makes queued route writes, deadlines and relay starts stale. It returns once
+    /// no engine write of this registration runs or can start. Returns the relay slots whose
+    /// link or link request the caller still has to withdraw.
+    async fn retire(&self) -> Vec<usize> {
+        let mut turn = self.publishing.lock().await;
+        turn.retired = true;
+        turn.relay_start = turn.relay_start.wrapping_add(1);
+        let requested = {
+            let mut state = lock(&self.state);
+            let requested = state.retire();
+            advance_generation(self);
+            requested
+        };
+        // A settle task that still sleeps must not send into the closed loopback socket.
+        *write(&self.active) = None;
+        self.end_proof();
+        self.writes.close().await;
+        requested
+    }
+
+    /// Stop waiting for the latest direct proof, which also ends the engine's work for it.
+    fn end_proof(&self) {
+        if let Some(proof) = lock(&self.proof).take() {
+            proof.abort();
+        }
+    }
+
+    /// Run one engine write on a blocking thread, unless this registration is retired.
+    async fn engine_write<T: Send + 'static>(
+        &self,
+        write: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let gate = Arc::clone(&self.writes);
+        tokio::task::spawn_blocking(move || gate.run(write))
+            .await
+            .ok()
+            .flatten()
+    }
+
     /// Return the published relay if the pair still wants a relay endpoint.
     fn current_relay(&self) -> Option<(Arc<Live>, LinkId)> {
         if lock(&self.state).on_direct() {
@@ -608,6 +682,8 @@ struct PeerState {
     /// Whether a pair on the direct path asked its relays for standby links (see
     /// [`consider_relays`]). Until then it requests none.
     want_relay: bool,
+    /// The registration was removed: no task may ask for links or select a path for it.
+    retired: bool,
 }
 
 impl PeerState {
@@ -628,7 +704,28 @@ impl PeerState {
             direct: None,
             direct_epoch: 0,
             want_relay: false,
+            retired: false,
         }
+    }
+
+    /// Forget every link, request, probe and path of a removed registration and make its proof
+    /// stale. Returns the relay slots that still hold a link or a request for it.
+    fn retire(&mut self) -> Vec<usize> {
+        self.retired = true;
+        let held = (0..self.links.len())
+            .filter(|&index| self.requested[index] || self.links[index].is_some())
+            .collect();
+        self.links.fill(None);
+        self.requested.fill(false);
+        self.probing.fill(None);
+        self.active = None;
+        if let Some((_, timer)) = self.standby_deadline.take() {
+            timer.abort();
+        }
+        if let Some(direct) = self.direct.as_mut() {
+            direct.network_changed();
+        }
+        held
     }
 
     /// The same state for a pair with a known direct endpoint. `on` says whether the direct
@@ -1727,6 +1824,8 @@ impl RelayPaths {
             next_round_ms: AtomicU64::new(0),
             received_us: (0..relays).map(|_| AtomicU64::new(0)).collect(),
             publishing: tokio::sync::Mutex::default(),
+            writes: Arc::default(),
+            proof: Mutex::default(),
         });
         write(&self.shared.by_token).extend(tokens.into_iter().map(|token| (token, peer)));
         write(&self.shared.peers).insert(peer, shim.clone());
@@ -1882,9 +1981,8 @@ impl RelayPaths {
         let Some(shim) = write(&self.shared.peers).remove(&peer) else {
             return;
         };
-        // Clear the active link before stopping the shim so any settle task still sleeping
-        // sees `None` and never fires `handshake_starter` against the closed loopback socket.
-        *write(&shim.active) = None;
+        let requested = shim.retire().await;
+        carry::forget(&self.shared, peer);
         {
             let mut by_token = write(&self.shared.by_token);
             for token in &shim.tokens {
@@ -1896,12 +1994,6 @@ impl RelayPaths {
         if let Some(task) = lock(&self.shims).remove(&peer) {
             task.abort();
         }
-        let requested: Vec<usize> = {
-            let state = lock(&shim.state);
-            (0..self.shared.relays.len())
-                .filter(|&index| state.requested[index] || state.links[index].is_some())
-                .collect()
-        };
         for index in requested {
             if let Some(live) = live(&self.shared, index) {
                 let _ = live.client.unlink(shim.tokens[index]).await;
@@ -2096,7 +2188,8 @@ impl RelayPaths {
             .collect();
         write(&self.shared.by_token).clear();
         for peer in peers {
-            *write(&peer.active) = None;
+            // Only the restore below writes to the engine for this registration from here on.
+            peer.retire().await;
             if restore_direct {
                 let generation = {
                     let mut state = lock(&peer.state);
@@ -2729,7 +2822,7 @@ fn switched(shared: &Arc<Shared>, peer: &Arc<Peer>) {
 async fn request_everywhere(shared: &Arc<Shared>, peer: &Arc<Peer>) {
     {
         let state = lock(&peer.state);
-        if state.on_direct() && !state.want_relay {
+        if state.retired || state.on_direct() && !state.want_relay {
             return;
         }
     }
@@ -2741,7 +2834,7 @@ async fn request_everywhere(shared: &Arc<Shared>, peer: &Arc<Peer>) {
             let mut state = lock(&peer.state);
             // Every relay, not only while unlinked: a second link is the pair's ready
             // alternative, both for a failover and for a measured move.
-            let send = state.links[index].is_none() && !state.requested[index];
+            let send = !state.retired && state.links[index].is_none() && !state.requested[index];
             if send {
                 state.requested[index] = true;
             }
@@ -2764,6 +2857,9 @@ async fn request_everywhere(shared: &Arc<Shared>, peer: &Arc<Peer>) {
 async fn settle(shared: &Arc<Shared>, peer: &Arc<Peer>) {
     let changed = {
         let mut state = lock(&peer.state);
+        if state.retired {
+            return;
+        }
         let kept = state
             .active
             .filter(|&(index, id)| state.links[index] == Some(id) && state.eligible(index))
@@ -2807,6 +2903,9 @@ async fn settle(shared: &Arc<Shared>, peer: &Arc<Peer>) {
 /// prepares only if the pair had no published link.
 async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
     let mut turn = peer.publishing.lock().await;
+    if turn.retired {
+        return;
+    }
     let (active, route_mtu_generation, proof_token) = {
         let state = lock(&peer.state);
         (
@@ -2831,6 +2930,8 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
         return;
     }
     turn.direct = proof_token;
+    // Each publication replaces the path the last proof was about.
+    peer.end_proof();
     let was_linked = read(&peer.active).is_some();
     let prepare_relay = linked && (prepare || !was_linked);
     if !linked || prepare_relay {
@@ -2886,12 +2987,12 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
                     .find(|(address, _)| *address == token.address)
                     .map(|(_, use_direct)| use_direct.clone());
                 let failed = if let Some(use_direct) = use_direct {
-                    match tokio::task::spawn_blocking(move || use_direct()).await {
-                        Ok(Ok(Some(proof))) => {
+                    match peer.engine_write(move || use_direct()).await {
+                        Some(Ok(Some(proof))) => {
                             await_proof(shared, peer, token, proof);
                             false
                         }
-                        Ok(Ok(None)) => false,
+                        Some(Ok(None)) => false,
                         _ => {
                             tracing::warn!(
                                 "Could not move the engine endpoint back to the direct path"
@@ -2927,9 +3028,10 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
             if turn.relay_start != generation || peer.current_relay().is_none() {
                 return;
             }
-            let prepared = tokio::task::spawn_blocking(move || prepare_handshake())
-                .await
-                .is_ok_and(|result| result.is_ok());
+            let prepared = matches!(
+                peer.engine_write(move || prepare_handshake()).await,
+                Some(Ok(()))
+            );
             if !prepared || !initiates {
                 return;
             }
@@ -2947,7 +3049,7 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
                 if fresh || carry::recently_changed(&shared) {
                     carry::request_link_rehandshake(&shared, live.index, peer.host);
                 } else {
-                    let _ = tokio::task::spawn_blocking(move || handshake_starter()).await;
+                    let _ = peer.engine_write(move || handshake_starter()).await;
                 }
             }
         });
@@ -2991,15 +3093,29 @@ fn apply_network_change(shared: &Shared, woke: bool) {
 /// (older than a network change, return to relay, or newer move) is ignored; a failed
 /// current proof backs off the address and settles the pair back onto a relay.
 fn await_proof(shared: &Arc<Shared>, peer: &Arc<Peer>, token: ProofToken, proof: DirectProof) {
+    let waiting = peer.clone();
     let (shared, peer) = (shared.clone(), peer.clone());
-    tokio::spawn(async move {
+    // Held over the spawn, so the task cannot finish before its handle is stored.
+    let mut slot = lock(&waiting.proof);
+    let task = tokio::spawn(async move {
         let succeeded = proof.await;
+        // The result is taken: a publication that follows must not end this task mid-settle.
+        {
+            let mut slot = lock(&peer.proof);
+            if slot
+                .as_ref()
+                .is_some_and(|task| task.id() == tokio::task::id())
+            {
+                slot.take();
+            }
+        }
         let outcome = lock(&peer.state).finish_direct_proof(token, succeeded, shared.now());
         if matches!(outcome, ProofOutcome::Rejected { left_direct: true }) {
             tracing::warn!("A direct path answered probes but no handshake; back to the relay");
             settle(&shared, &peer).await;
         }
     });
+    *slot = Some(task.abort_handle());
 }
 
 /// Install one peer's newly derived direct or relayed route budget on a blocking netlink worker.
@@ -3271,6 +3387,10 @@ async fn receive_notices(shared: &Arc<Shared>, live: &Live, mut notices: Session
         }
         {
             let mut state = lock(&peer.state);
+            if state.retired {
+                // Removed while this notice waited; its replacement asks for its own link.
+                continue;
+            }
             if link.is_none() {
                 // A link we still held ended from the peer's side, so our
                 // request stays pending at the relay. A link we already
@@ -4312,6 +4432,8 @@ mod review_j375_tests {
             next_round_ms: AtomicU64::new(0),
             received_us: Box::new([AtomicU64::new(0)]),
             publishing: tokio::sync::Mutex::default(),
+            writes: Arc::default(),
+            proof: Mutex::default(),
         });
         let (events, _rx) = mpsc::channel(16);
         let shared = Arc::new(Shared {

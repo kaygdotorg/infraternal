@@ -54,6 +54,13 @@ Every timer in `pair_path.rs` names the engine timer it depends on:
 | Any | `readdress(addresses)` | `on && addresses.contains(&endpoint)` | Direct | Prunes `backoff` entries not in `addresses`; updates `others`. `endpoint` and `epoch` stay intact. |
 | Any | `readdress(addresses)` | `!on` or `!addresses.contains(&endpoint)` | Relayed | Prunes `backoff` entries not in `addresses`. If `on`, leaves direct (`on = false`, `epoch += 1`, caller resets selector). Sets `endpoint = addresses[0]`, resets `samples`/`answered`/`heard`, updates `others`. |
 
+## Pair registrations
+
+Each `add_peer` makes one registration. Removing or replacing it calls `Peer::retire` before a
+new one can start. Under the publication lock, `retire` drops the links, the published relay and
+the waiting proof, makes queued route writes stale, and closes the registration's `WriteGate`.
+Every engine write passes that gate and holds it until it ends.
+
 ## What proves a direct move
 
 `direct_proof.rs` runs the proof for both engine workers. A completed handshake counts only if:
@@ -72,5 +79,7 @@ ends the proof.
 1. **No permanent ban.** Every failed-proof back-off expires at `now >= until` (30 s to 10 min) on every OS, even when no network-change event arrives.
 2. **No stale proof can revert or back off a newer state.** Any network change, return to relay, address replacement leaving `endpoint`, or new direct move bumps `epoch`.
 3. **A node never probes or answers itself.** `DirectProbes` ignores pings whose token is in its own `in_flight` map, and `probe_round` filters out `is_own_address(target, wg_port)`.
-4. **An old or relayed reply proves nothing.** See "What proves a direct move".
-5. **One proof covers two handshake attempts.** `DIRECT_PROOF_WAIT` (12 s) exceeds two `REKEY_TIMEOUT` intervals with max jitter (10.666 s).
+4. **A removed pair writes nothing.** After `retire` returns, no engine write of that
+   registration runs or can start, also when its replacement has the same key.
+5. **An old or relayed reply proves nothing.** See "What proves a direct move".
+6. **One proof covers two handshake attempts.** `DIRECT_PROOF_WAIT` (12 s) exceeds two `REKEY_TIMEOUT` intervals with max jitter (10.666 s).

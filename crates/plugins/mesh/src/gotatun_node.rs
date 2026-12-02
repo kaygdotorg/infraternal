@@ -1590,15 +1590,18 @@ impl RuntimeState {
         if has_session {
             return self.set_endpoint(key, endpoint, true).await;
         }
-        let policy =
-            self.config
-                .as_ref()
-                .and_then(|config| {
-                    config.peers.values().find(|policy| {
-                        policy.peer.key == key || policy.peer.previous_key == Some(key)
-                    })
-                })
-                .ok_or(io::ErrorKind::NotFound)?;
+        let policy = self
+            .config
+            .as_ref()
+            .and_then(|config| {
+                // Only the key that carries the sessions now: a delayed callback for the
+                // other overlap key must not clear this one's endpoint.
+                config
+                    .peers
+                    .values()
+                    .find(|policy| active_peer_key(&policy.peer) == key)
+            })
+            .ok_or(io::ErrorKind::NotFound)?;
         // The endpoint-less responder will learn the main-port-only relay shim.
         let mut peers = peer_for_policy_with(policy, false)?;
         // Drop the direct-path attempt still in flight: GotaTun's forced handshake would wait

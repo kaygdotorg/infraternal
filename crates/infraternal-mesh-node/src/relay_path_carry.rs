@@ -153,6 +153,13 @@ pub(super) fn request_link_rehandshake(shared: &Shared, index: usize, host: Host
     shared.carry.notify.notify_one();
 }
 
+/// Drop the queued handshakes of a removed pair, so a replacement does not inherit them.
+pub(super) fn forget(shared: &Shared, host: HostId) {
+    for slot in lock(&shared.carry.slots).iter_mut() {
+        slot.pending_links.remove(&host);
+    }
+}
+
 /// What has arrived on `live` so far: every datagram of a QUIC connection,
 /// acknowledgements included; the relayed datagrams and notices of a TCP one.
 fn arrivals(live: &Live) -> u64 {
@@ -395,6 +402,6 @@ pub(super) async fn rehandshake_on_relay(peer: Arc<Peer>, live: Arc<Live>) {
         .is_some_and(|(on, _)| Arc::ptr_eq(&on, &live))
     {
         let rehandshake = peer.rehandshake.clone();
-        let _ = tokio::task::spawn_blocking(move || rehandshake()).await;
+        let _ = peer.engine_write(move || rehandshake()).await;
     }
 }

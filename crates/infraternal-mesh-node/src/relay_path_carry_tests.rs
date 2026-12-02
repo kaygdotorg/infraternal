@@ -644,6 +644,8 @@ async fn many_peers_fixture(
             next_round_ms: AtomicU64::new(0),
             received_us: Box::new([AtomicU64::new(0)]),
             publishing: tokio::sync::Mutex::default(),
+            writes: Arc::default(),
+            proof: Mutex::default(),
         });
         peers.insert(host, peer);
     }
@@ -717,6 +719,125 @@ async fn direct_move_wins_over_queued_relay_rehandshake() {
     assert_eq!(moves.load(Ordering::SeqCst), 1);
     endpoint.close(0_u32.into(), b"done");
     relay.close().await;
+}
+
+/// A failed direct proof may have already queued settle when the same peer is re-added.
+/// That settle must never publish the old relay shim.
+#[tokio::test]
+async fn retired_peer_cannot_publish_after_same_key_replacement() {
+    let pair = RelayedPair::start_quic(false).await;
+    let first = &pair.ends[0];
+    let shared = &first.paths.shared;
+    let host = HostId([2; 16]);
+    let retired = read(&shared.peers).get(&host).unwrap().clone();
+    let key = retired.key;
+    {
+        let mut state = lock(&retired.state);
+        assert!(state.links[0].is_some());
+        // A direct attempt temporarily clears the selected relay but keeps its link.
+        state.active = None;
+    }
+    let (resume, delayed) = tokio::sync::oneshot::channel();
+    let publication = tokio::spawn({
+        let shared = shared.clone();
+        let retired = retired.clone();
+        async move {
+            delayed.await.unwrap();
+            settle(&shared, &retired).await;
+        }
+    });
+    first.paths.release(host).await;
+    first
+        .paths
+        .relay_with_endpoint(
+            &mut Recorder::default(),
+            host,
+            &dataplane::Peer {
+                key,
+                previous_key: None,
+                previous_active: false,
+                addresses: crate::policy::model::Addresses {
+                    ipv4: Ipv4Addr::new(10, 254, 0, 1),
+                    ipv6: "fd01::2".parse().unwrap(),
+                },
+                endpoint: None,
+                candidates: Vec::new(),
+                ipv4_only: false,
+                side_port: false,
+            },
+        )
+        .await
+        .unwrap();
+    let current = read(&shared.peers).get(&host).unwrap().clone();
+    assert_eq!(current.key, retired.key);
+    assert!(!Arc::ptr_eq(&current, &retired));
+    resume.send(()).unwrap();
+    publication.await.unwrap();
+    let republished = read(&retired.active).is_some();
+    pair.close().await;
+    assert!(!republished, "retired registration published its old shim");
+}
+
+/// Releasing a pair waits for its running engine write. A write queued behind it, a later
+/// publication, a relay start and the waiting proof then do nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_ends_every_engine_write_of_the_old_registration() {
+    let pair = RelayedPair::start_quic(false).await;
+    let paths = &pair.ends[0].paths;
+    let shared = &paths.shared;
+    let host = HostId([2; 16]);
+    let old = read(&shared.peers).get(&host).unwrap().clone();
+    let carrier = live(shared, 0).unwrap();
+    let before = pair.ends[0].recorder.rehandshakes();
+
+    // A direct move whose proof never ends by itself.
+    let (watching, dropped) = tokio::sync::oneshot::channel::<()>();
+    await_proof(
+        shared,
+        &old,
+        ProofToken {
+            epoch: 1,
+            address: (Ipv4Addr::LOCALHOST, 9).into(),
+        },
+        Box::pin(async move {
+            let _watching = watching;
+            pending::<bool>().await
+        }),
+    );
+    let (entered, running) = tokio::sync::oneshot::channel();
+    let (finish, finished) = std::sync::mpsc::channel::<()>();
+    let write_one = tokio::spawn({
+        let old = old.clone();
+        async move {
+            old.engine_write(move || {
+                let _ = entered.send(());
+                let _ = finished.recv();
+            })
+            .await
+        }
+    });
+    running.await.unwrap();
+    let mut release = Box::pin(paths.release(host));
+    // sleep: long enough for a release that did not wait to return.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut release)
+            .await
+            .is_err(),
+        "release must wait for the running write"
+    );
+    finish.send(()).unwrap();
+    release.await;
+    assert_eq!(write_one.await.unwrap(), Some(()));
+    assert_eq!(old.engine_write(|| ()).await, None);
+    assert!(dropped.await.is_err(), "the waiting proof was dropped");
+
+    *write(&old.active) = Some((carrier.clone(), LinkId(1)));
+    carry::rehandshake_on_relay(old.clone(), carrier).await;
+    publish(shared, &old, true).await;
+    request_everywhere(shared, &old).await;
+    assert_eq!(pair.ends[0].recorder.rehandshakes(), before);
+    assert_eq!(lock(&old.state).requested, vec![false]);
+    pair.close().await;
 }
 
 /// An answer updates only the pair registration that sent the probe, even when
