@@ -3,8 +3,11 @@
 import { describe, expect, test } from "bun:test";
 import { clampRect, limitsFor, moveRect, rectOfShare, resizeRect, shareOf, type Edge8, type Rect } from "./floating-rect";
 
+/** The screen the card floats on in these tests. */
 const stage = { w: 1000, h: 700 };
+/** The card's size limits on that screen. */
 const limits = limitsFor(stage, 320, 200, 8, 900, 600);
+/** Where each drag or resize starts. */
 const start: Rect = { x: 300, y: 200, w: 400, h: 300 };
 
 describe("moveRect", () => {

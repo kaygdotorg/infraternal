@@ -57,7 +57,7 @@
 .sh-drop-label:empty { display: none; }
 .sh-root .ui-window[data-lifted] { opacity: 0.45; }
 :root[data-shell-dragging] .sh-window-track > .sh-column { transition: translate var(--t-pop) var(--ease-out); }
-@media (prefers-reduced-motion: reduce) { .sh-window-track > .sh-column, .sh-drop { transition: opacity var(--t-press) ease !important; } .sh-root .sh-ghost-window > .ui-window { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .sh-window-track > .sh-column, .sh-drop { transition: opacity var(--t-press) var(--ease-out) !important; } .sh-root .sh-ghost-window > .ui-window { animation: none; } }
 :root[data-shell-dragging], :root[data-shell-dragging] * { cursor: grabbing !important; -webkit-user-select: none; user-select: none; }
 
 .sh-dock { display: none; }
