@@ -19,7 +19,6 @@ use crate::{
     plugin::{MAX_STAGED_BYTES_PER_ACTOR, MAX_TOTAL_STAGED_BYTES, StagedTable},
     store::{SecretsNodeStore, StorageError, WriteReceipt, create_private_file},
 };
-use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -567,10 +566,7 @@ impl VaultWriteStream {
         let root_dir = store.root_dir();
         store.ensure_vault_dir()?;
 
-        let mut suffix_bytes = [0u8; 8];
-        rand::rng().fill_bytes(&mut suffix_bytes);
-        let mut suffix_hex = [0u8; 16];
-        let suffix = base16ct::lower::encode_str(&suffix_bytes, &mut suffix_hex).unwrap_or("tmp");
+        let suffix = crate::public_ids::PublicBytes::<8>::draw().hex();
         let tmp_path = root_dir.join(format!(".stream.{}.{suffix}.tmp", vault_id.as_str()));
 
         let file = StreamFile::default();

@@ -58,37 +58,4 @@ mod tests {
     fn empty_buffer_is_fine() {
         assert_eq!(fill(&mut []), Ok(()));
     }
-
-    /// Cost per call of an operating-system draw against the seeded generator
-    /// it replaces, for 12-byte nonces and 32-byte keys. Run with
-    /// `cargo test -p infraternal-plugin-secrets --release --lib -- --ignored --nocapture cost_per_call`
-    /// and quote the printed numbers. The bound is loose on purpose: it only
-    /// catches a draw that has become a hundred times slower than a microsecond.
-    #[test]
-    #[ignore = "measurement, run by hand with --nocapture"]
-    fn cost_per_call() {
-        use rand::Rng as _;
-        const RUNS: u32 = 200_000;
-        let time = |mut draw: Box<dyn FnMut()>| {
-            let start = std::time::Instant::now();
-            for _ in 0..RUNS {
-                draw();
-            }
-            start.elapsed().as_nanos() / u128::from(RUNS)
-        };
-        for size in [12usize, 32] {
-            let os = time(Box::new(move || {
-                let mut buf = [0u8; 32];
-                fill(&mut buf[..size]).expect("draw");
-                std::hint::black_box(buf);
-            }));
-            let seeded = time(Box::new(move || {
-                let mut buf = [0u8; 32];
-                rand::rng().fill_bytes(&mut buf[..size]);
-                std::hint::black_box(buf);
-            }));
-            println!("{size} bytes: operating system {os} ns/call, rand::rng() {seeded} ns/call");
-            assert!(os < 100_000, "an operating-system draw took {os} ns");
-        }
-    }
 }

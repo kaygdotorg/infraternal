@@ -33,7 +33,6 @@ use aes_gcm::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use hkdf::Hkdf;
-use rand::Rng as _;
 use ring::{agreement, rand::SystemRandom};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -425,9 +424,7 @@ impl QrNewDevice {
         validate_id(device_id)?;
         validate_device_name(device_name)?;
         let (private_key, public_key) = one_time_key()?;
-        let mut request_id = [0u8; REQUEST_ID_BYTES];
         let mut secret = SecretBytes::zeroed();
-        rand::rng().fill_bytes(&mut request_id);
         // Straight from the operating system: the seeded generator keeps what it
         // draws, and the state that can draw it again, in memory.
         crate::os_random::fill(secret.as_mut_slice()).map_err(|_| UnlockError::CryptoFailed)?;
@@ -436,7 +433,7 @@ impl QrNewDevice {
             device_id: device_id.to_owned(),
             message: QrStart {
                 purpose: QrPurpose::VaultUnlock,
-                request_id: B64.encode(request_id),
+                request_id: crate::public_ids::PublicBytes::<REQUEST_ID_BYTES>::draw().base64url(),
                 device_name: device_name.to_owned(),
                 public_key: B64.encode(public_key),
             },

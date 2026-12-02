@@ -13,7 +13,6 @@ use aes_gcm::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use hkdf::Hkdf;
-use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -101,10 +100,7 @@ impl VaultId {
     /// Generates a fresh random opaque vault identifier.
     #[must_use]
     pub fn generate() -> Self {
-        let mut raw = [0u8; 16];
-        rand::rng().fill_bytes(&mut raw);
-        let mut hex_buf = [0u8; 32];
-        let hex = base16ct::lower::encode_str(&raw, &mut hex_buf).unwrap_or("");
+        let hex = crate::public_ids::PublicBytes::<16>::draw().hex();
         Self(format!("{VAULT_ID_PREFIX}{hex}"))
     }
 

@@ -38,7 +38,6 @@ use aes_gcm::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use hkdf::Hkdf;
-use rand::Rng as _;
 use ring::{
     agreement,
     rand::SystemRandom,
@@ -780,11 +779,9 @@ impl PendingUnlockClient {
             .map_err(|_| UnlockError::InvalidPublicKey)?;
         let requester_public_key = B64.encode(requester_public_key_bytes);
 
-        let mut req_id_bytes = [0u8; 32];
-        rand::rng().fill_bytes(&mut req_id_bytes);
         let commit_nonce = crate::os_random::array::<COMMIT_NONCE_BYTES>()
             .map_err(|_| UnlockError::CryptoFailed)?;
-        let request_id = B64.encode(req_id_bytes);
+        let request_id = crate::public_ids::PublicBytes::<32>::draw().base64url();
         let commit_bytes = compute_unlock_commitment(
             user_id,
             &request_id,
