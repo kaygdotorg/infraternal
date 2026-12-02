@@ -468,9 +468,7 @@ async fn a_key_seen_expired_never_reappears_and_reads_do_not_write() {
             .await
             .unwrap()
     };
-    // Seen as expired through the list and through a review.
-    let listed = f.auth.api_list(&f.session, NOW + 7200).await.unwrap();
-    assert_eq!(listed.as_array().unwrap().len(), 1);
+    // Seen as expired through a review first: a read, so the database is not written.
     let review = f
         .auth
         .api_revoke(&f.session, &id, true, None, NOW + 7200)
@@ -478,7 +476,11 @@ async fn a_key_seen_expired_never_reappears_and_reads_do_not_write() {
         .unwrap()
         .unwrap();
     assert_eq!(review["active"], false);
-    assert_eq!(stored().await, NOW, "reads must not write the database");
+    assert_eq!(stored().await, NOW, "a review must not write the key floor");
+    // The list writes its once-a-minute receipt, and the floor goes with that write.
+    let listed = f.auth.api_list(&f.session, NOW + 7200).await.unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(stored().await, NOW + 7200);
     // The clock returns to the earlier time: the expired key is not active again.
     let listed = f.auth.api_list(&f.session, NOW).await.unwrap();
     assert_eq!(listed.as_array().unwrap().len(), 1);

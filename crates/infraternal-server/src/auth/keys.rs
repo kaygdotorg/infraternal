@@ -424,8 +424,7 @@ impl Auth {
     /// Keep at most one browser inventory receipt per person per minute.
     async fn audit_browser_inventory(&self, person: &str, now: i64, deadline: i64) -> Result<()> {
         let mut tx = begin_immediate(&self.pool).await?;
-        persist_key_floor(&mut tx, deadline).await?;
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
              SELECT ?,'keys.list','',0,?,'{\"source\":\"web\",\"outcome\":\"allowed\"}'
              WHERE COALESCE((SELECT occurred_at FROM mesh_audit
@@ -436,7 +435,12 @@ impl Auth {
         .bind(person)
         .bind(now - now.rem_euclid(60))
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+        // Persist the key floor only with a receipt that is written anyway, at most once a minute.
+        if inserted > 0 {
+            persist_key_floor(&mut tx, deadline).await?;
+        }
         self.finish_key_audit(tx, now).await
     }
 
