@@ -83,7 +83,7 @@ async fn watch(
     owner: Arc<Mutex<Owner>>,
     state: Arc<Mutex<State>>,
     seam: DirectSeam,
-    activity: Arc<tokio::io::unix::AsyncFd<crate::netlink::Socket>>,
+    activity: Arc<direct_activity::Listener>,
 ) {
     let mut pending = HashMap::<NodeId, Pending>::new();
     let mut scratch = [0; 8192];
