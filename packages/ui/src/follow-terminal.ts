@@ -92,7 +92,7 @@ export interface FollowTerminal {
   close(source?: "pointer" | "keyboard"): void;
   toggle(source?: "pointer" | "keyboard"): void;
   /** Docks the open card as a window (at `landing` when a drag chose a place) and morphs it into the tile. */
-  dock(landing?: object): void;
+  dock(landing?: object, source?: "pointer" | "keyboard"): void;
   /** Phone: follows a finger dragging in from the right edge; `progress` is 0 (closed) to 1 (fully open). */
   peek(progress: number): void;
   /** Phone: ends a `peek` or a drag-out by opening or closing from where it is, carrying the finger's speed (px per ms). */
@@ -246,7 +246,7 @@ export function createFollowTerminal(host: FollowTerminalHost): FollowTerminal {
     emit();
   });
   keysBtn.setAttribute("aria-pressed", "false");
-  const dockBtn = actionButton("Dock here", FOLLOW_GLYPH.dock, () => dock());
+  const dockBtn = actionButton("Dock here", FOLLOW_GLYPH.dock, (event) => dock(undefined, event.detail ? "pointer" : "keyboard"));
   const moreBtn = actionButton("More actions", ICONS.more, (event) => {
     moreBtn.setAttribute("aria-expanded", "true");
     openWindowMenu(host.stage, moreBtn, [
@@ -540,14 +540,14 @@ export function createFollowTerminal(host: FollowTerminalHost): FollowTerminal {
   }
 
   // ---- Docking: the card flies into the tile it becomes ---------------------------------------------------------------
-  const dock = (landing?: object): void => {
+  const dock = (landing?: object, source: "pointer" | "keyboard" = "pointer"): void => {
     if (!isOpen) return;
     const ref = currentRef;
     isOpen = false;
     const id = host.onDock(ref, landing);
     previousFocus = null;
-    const finish = (): void => { spring.configure({ visualDuration: reducedMotion() ? 0.12 : 0.24 }); spring.set(0, false); emit(); };
-    if (isSheet() || !id) { finish(); return; }
+    const finish = (): void => { spring.configure({ visualDuration: reducedMotion() ? 0.12 : 0.24 }); spring.set(0, source === "keyboard"); emit(); };
+    if (source === "keyboard" || isSheet() || !id) { finish(); return; }
     // The tile exists once the host has laid it out; the card shrinks into its box (frame, radius and place), and the
     // terminal inside fades out as the real window's own content takes over.
     requestAnimationFrame(() => {

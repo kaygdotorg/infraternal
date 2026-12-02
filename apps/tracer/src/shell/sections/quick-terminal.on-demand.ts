@@ -4,7 +4,7 @@ import { writeClipboard } from "../../../../../packages/ui/src/copy-feedback";
 import { createFollowTerminal, type FollowSession, type MorphAnchor } from "../../../../../packages/ui/src/follow-terminal";
 import { hostIconMarkup } from "../../../../../packages/ui/src/host-icons";
 import { readLocal, writeLocal } from "../../../../../packages/ui/src/local-pref";
-import { bindCombo, platformCombo } from "../../../../../packages/ui/src/shortcuts";
+import { bindCombo, bindShortcut, platformCombo, registerShortcuts } from "../../../../../packages/ui/src/shortcuts";
 import type { ShellDestination } from "../layout";
 import type { WindowTarget } from "../registry";
 import { consoleTarget, terminalIdentity, terminalTarget } from "./console-targets";
@@ -55,7 +55,7 @@ export interface QuickTerminalController {
   show(ref: string, source: "keyboard" | "pointer", from?: MorphAnchor): void;
   isOpen(): boolean;
   /** Docks the open card as a window beside the one with the keys. */
-  dock(): void;
+  dock(source?: "keyboard" | "pointer"): void;
   /** Phone: the sheet follows a finger from the right edge, from 0 to 1. */
   peek(progress: number): void;
   /** Phone: lets go of the sheet, with the finger's speed in pixels for each millisecond. */
@@ -204,12 +204,18 @@ export function mountQuickTerminal(host: QuickTerminalHost, services: TerminalSe
   /** Acts on a chord once, also while the card's own terminal takes every key. */
   const ready = (event: KeyboardEvent): boolean => !event.defaultPrevented && entries.length > 0 &&
     (open || (!host.stage.closest("[data-shell-capture]") && !document.querySelector("[data-capturing]")));
+  const toggleCombo = platformCombo({ code: "Backquote", key: "`", ctrl: true }, { code: "Backquote", key: "`", mod: true });
+  const dockCombo = platformCombo({ code: "Backquote", key: "~", ctrl: true, shift: true }, { code: "Backquote", key: "~", mod: true, shift: true });
   const offKeys = [
-    bindCombo(platformCombo({ code: "Backquote", key: "`", ctrl: true }, { code: "Backquote", key: "`", mod: true }),
-      (event) => { if (!event.repeat) toggle("keyboard"); }, ready),
-    // The toggle's chord with Shift docks the card.
-    bindCombo(platformCombo({ code: "Backquote", key: "~", ctrl: true, shift: true }, { code: "Backquote", key: "~", mod: true, shift: true }),
-      (event) => { if (!event.repeat) card?.dock(); }, (event) => open && ready(event)),
+    registerShortcuts({ id: "quick-terminal", title: "Quick Terminal", area: "terminal", shortcuts: [
+      { id: "toggle-follow-terminal", label: "Toggle quick terminal", keys: "", combo: toggleCombo },
+      { id: "dock-follow-terminal", label: "Dock quick terminal as a window", keys: "", combo: dockCombo },
+    ] }),
+    bindShortcut("toggle-follow-terminal", (event) => { if (!event.repeat) toggle("keyboard"); }, ready),
+    bindShortcut("dock-follow-terminal", (event) => { if (!event.repeat) card?.dock(undefined, "keyboard"); }, (event) => open && ready(event)),
+    // The default toggle also releases a card that takes every key.
+    bindCombo(toggleCombo, (event) => { if (!event.repeat) toggle("keyboard"); },
+      (event) => open && ready(event) && Boolean(card?.root.querySelector("[data-capturing]"))),
   ];
   return {
     available: () => entries.length > 0,
@@ -217,7 +223,7 @@ export function mountQuickTerminal(host: QuickTerminalHost, services: TerminalSe
     sessions: () => entries,
     show(ref, source, from) { if (selection(ref)) (card ??= make()).open(ref, source, from); },
     isOpen: () => open,
-    dock() { card?.dock(); },
+    dock(source) { card?.dock(undefined, source); },
     peek(progress) { if (entries.length) (card ??= make()).peek(progress); },
     settle(next, velocity) { card?.settle(next, velocity); },
     dispose() {
