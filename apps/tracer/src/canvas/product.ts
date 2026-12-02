@@ -330,7 +330,10 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   }
   // Positions the person pinned in the Mesh graph come back from the canvas document (D180).
   const savedMesh = saved?.views.find((v) => v.id === "mesh");
-  const mesh = createLazyMeshApi({ transport: connectionTransport(connection), pins: savedMesh?.layout.type === "graph" ? savedMesh.layout.pinned : {} });
+  const mesh = createLazyMeshApi({
+    transport: connectionTransport(connection, options.showShell ? "welcome" : "terminal"),
+    pins: savedMesh?.layout.type === "graph" ? savedMesh.layout.pinned : {},
+  });
   // A saved layout with a group needs the grouped module before its views are built (D212). Any other canvas starts the
   // fetch in createCanvas and does not wait for it.
   if (saved && docHasGroups(saved)) await loadGroups();
