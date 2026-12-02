@@ -730,6 +730,17 @@ async fn execute(
             let state = auth.cookie_state(&token, now).await?.ok_or(Error::Denied)?;
             json!({"cookie": session_cookie_pair(&token, state.login_sequence, state.expires)})
         }
+        "native-sessions" => {
+            json!(
+                auth.native_sessions(cookie(headers)?, body(value)?, now)
+                    .await?
+            )
+        }
+        "native-revoke" => {
+            auth.native_revoke(cookie(headers)?, body(value)?, now)
+                .await?;
+            json!({"ok": true})
+        }
         "session" => {
             return Ok(Json(authenticated_session(
                 auth.session(cookie(headers)?, now).await?,

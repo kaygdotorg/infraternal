@@ -5,7 +5,7 @@
 //! Keeping the row in `sessions` lets account and passkey revocation keep
 //! their usual authority during the exchange.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::{Auth, Error, Result, SESSION, TapAction, action_tap, crypto, hash, random};
@@ -28,6 +28,42 @@ pub(super) struct Redeem {
     pub code: String,
     /// App-generated base64url verifier, absent from the web sheet.
     pub verifier: String,
+}
+
+/// A public Console session handle scoped to the signed-in account.
+#[derive(Serialize)]
+pub(super) struct ConsoleSession {
+    /// The monotonic login number, encoded as text for browser callers.
+    id: String,
+    /// Name recorded for the Console.
+    name: String,
+    /// Current sliding expiry in Unix seconds.
+    expires_at: i64,
+}
+
+/// End one Console session by its public handle.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RevokeConsole {
+    /// The decimal login number returned by the list.
+    id: String,
+}
+
+/// List one bounded page of live Console logins.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ListConsole {
+    /// Continue before the last returned login number.
+    before: Option<String>,
+}
+
+/// Only accept the canonical public handle emitted by the Console list.
+fn console_id(text: &str) -> Result<i64> {
+    let id = text.parse::<i64>().map_err(|_| Error::Invalid)?;
+    if id <= 0 || id.to_string() != text {
+        return Err(Error::Invalid);
+    }
+    Ok(id)
 }
 
 /// The prefix excludes grant rows from every ordinary session-token lookup.
@@ -80,7 +116,7 @@ impl Auth {
         Ok(code)
     }
 
-    /// Consume the code and activate the app credential in one writer statement.
+    /// Consume the code, activate the app credential and audit the sign-in together.
     pub(super) async fn native_redeem(
         &self,
         request: Redeem,
@@ -94,10 +130,12 @@ impl Auth {
         };
         let token = Zeroizing::new(random());
         // The passkey opened the app. A native credential starts with no admin window.
-        let changed = sqlx::query(
-            "UPDATE sessions SET token_hash=?,unlocked=1,expires=MAX(?,unixepoch())+?,fresh=0,tap_action=NULL \
+        let mut tx = self.pool.begin().await?;
+        let owner: Option<(String, i64)> = sqlx::query_as(
+            "UPDATE sessions SET token_hash=?,unlocked=1,expires=MAX(?,unixepoch())+?,fresh=0,tap_action=NULL,native_console=1 \
              WHERE token_hash=? AND unlocked=0 AND tap_action=? AND expires>MAX(?,unixepoch()) \
-             AND EXISTS(SELECT 1 FROM passkeys WHERE id=sessions.passkey_id AND user_id=sessions.user_id)",
+             AND EXISTS(SELECT 1 FROM passkeys WHERE id=sessions.passkey_id AND user_id=sessions.user_id) \
+             RETURNING user_id,login_sequence",
         )
         .bind(hash(&token))
         .bind(now)
@@ -105,12 +143,79 @@ impl Auth {
         .bind(grant_key(&request.code))
         .bind(action_tap::digest(&action))
         .bind(now)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        if changed != 1 {
-            return Err(Error::Denied);
-        }
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (owner, sequence) = owner.ok_or(Error::Denied)?;
+        sqlx::query(
+            "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json) \
+             VALUES(?,'auth.native.sign-in',?,0,MAX(?,unixepoch()),'{}')",
+        )
+        .bind(&owner)
+        .bind(sequence.to_string())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(token)
+    }
+
+    /// List this person's live Console logins without returning bearer hashes.
+    pub(super) async fn native_sessions(
+        &self,
+        token: &str,
+        request: ListConsole,
+        now: i64,
+    ) -> Result<Vec<ConsoleSession>> {
+        let before = request.before.as_deref().map(console_id).transpose()?;
+        let owner = self.session(token, now).await?;
+        let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+            "SELECT login_sequence,device,expires FROM sessions \
+             WHERE user_id=? AND native_console=1 AND expires>MAX(?,unixepoch()) \
+             AND (?3 IS NULL OR login_sequence<?3) \
+             ORDER BY login_sequence DESC LIMIT 128",
+        )
+        .bind(&owner.user_id)
+        .bind(now)
+        .bind(before)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, name, expires_at)| ConsoleSession {
+                id: id.to_string(),
+                name,
+                expires_at,
+            })
+            .collect())
+    }
+
+    /// Revoke only an active Console login owned by the currently authorized person.
+    pub(super) async fn native_revoke(
+        &self,
+        token: &str,
+        request: RevokeConsole,
+        now: i64,
+    ) -> Result<()> {
+        let id = console_id(&request.id)?;
+        let actor = hash(token);
+        let revocations = self.revocations.clone();
+        let mut connection = self.pool.acquire().await?;
+        super::committed::run(Box::pin(async move {
+            let mut rows: Vec<(String, String)> = sqlx::query_as(
+                "DELETE FROM sessions WHERE native_console=1 AND login_sequence=? AND expires>MAX(?,unixepoch()) \
+                 AND user_id=(SELECT user_id FROM sessions WHERE token_hash=? AND unlocked=1 AND expires>MAX(?,unixepoch())) \
+                 RETURNING user_id,token_hash",
+            )
+            .bind(id)
+            .bind(now)
+            .bind(actor)
+            .bind(now)
+            .fetch_all(&mut *connection)
+            .await?;
+            let (owner, target) = rows.pop().ok_or(Error::Denied)?;
+            revocations.publish(&owner, Some(target));
+            Ok(())
+        }))
+        .await
     }
 }

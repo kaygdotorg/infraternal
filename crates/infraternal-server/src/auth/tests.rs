@@ -3278,8 +3278,47 @@ async fn native_passkey_code_cannot_act_as_a_cookie_or_cross_verifiers() {
     };
     assert_eq!(f.auth.session(&token, NOW).await.unwrap().user_id, f.user);
     assert!(f.auth.fresh_session(&token, NOW).await.is_err());
-    f.auth.logout(&token).await.unwrap();
-    assert!(f.auth.session(&token, NOW).await.is_err());
+    assert_native_console_revocation(&f, &token).await;
+}
+
+/// The sign-in audit is unique, and another account cannot list or revoke this Console.
+async fn assert_native_console_revocation(f: &Fixture, token: &str) {
+    let app = router(f.auth.clone());
+    let cookie = format!("__Host-infraternal={}", f.session);
+    let (status, _, sessions) =
+        http_post_json_with_cookie(&app, "native-sessions", json!({}), &cookie).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let sessions = sessions.as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["name"], "Native app");
+    let id = sessions[0]["id"].as_str().unwrap();
+    let audit: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT user_id,resource,detail_json FROM mesh_audit WHERE action='auth.native.sign-in'",
+    )
+    .fetch_all(&f.auth.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit, [(f.user.clone(), id.to_owned(), "{}".into())]);
+    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('other','other',0,'unused','other','Other')")
+        .execute(&f.auth.pool).await.unwrap();
+    let intruder = random();
+    sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,'other','Browser',?,0,1)")
+        .bind(hash(&intruder)).bind(NOW + 60).execute(&f.auth.pool).await.unwrap();
+    let other_cookie = format!("__Host-infraternal={intruder}");
+    let (status, _, others) =
+        http_post_json_with_cookie(&app, "native-sessions", json!({}), &other_cookie).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(others, json!([]));
+    let (status, _, _) =
+        http_post_json_with_cookie(&app, "native-revoke", json!({"id":id}), &other_cookie).await;
+    assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+    let mut revocations = f.auth.revocation_events(&f.user);
+    let (status, _, _) =
+        http_post_json_with_cookie(&app, "native-revoke", json!({"id":id}), &cookie).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(*revocations.borrow_and_update(), Some(hash(token)));
+    assert!(f.auth.session(token, NOW).await.is_err());
     assert!(f.auth.session(&f.session, NOW).await.is_ok());
 }
 /// Independent audit: browser-bound ceremonies cannot be redeemed in another cookie context.
