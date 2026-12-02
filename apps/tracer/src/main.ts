@@ -813,44 +813,12 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
     if (generation !== sessionGeneration) { client.dispose(); markLateTerminal(mockMode, "disposed"); return; }
     currentTerminal = client;
     screen.bindTerminal(client);
-    if (canvasMode && mockMode && query.get("fixture") !== "none") void seedItalicFixture(client);
     performanceProbe?.bind(client);
     if (mockMode) {
-      window.__tracerTestDouble = {
-        isConnected: () => currentTerminal?.isConnected === true,
-        dropConnection: () => currentTerminal?.forceDrop(),
-        screenText: () => currentTerminal?.readScreenText() ?? "",
-        graphemeText: () => currentTerminal?.readGraphemeText() ?? "",
-        selectionText: () => currentTerminal?.readSelectionText() ?? "",
-        injectInput: (data) => currentTerminal?.injectInput(data),
-        seedPrompt: () => currentTerminal?.seedPromptForTest() ?? Promise.resolve(),
-        writeText: (text) => currentTerminal?.writeTextForTest(text) ?? Promise.resolve(),
-        setPredictiveEcho: (enabled) => currentTerminal?.setPredictiveEchoForTest(enabled),
-        baselineScreenText: (bytes) => currentTerminal?.baselineScreenText(Uint8Array.from(bytes)) ?? Promise.resolve(""),
-        predictiveEcho: () => currentTerminal?.predictiveEchoState,
-        themeHistoryColors: () => currentTerminal?.readThemeHistoryColors() ?? { rows: 0, indexed: [], truecolor: [] },
-        rendererMetrics: () => currentTerminal?.rendererMetrics,
-        benchmarkFullRedraw: (iterations) => {
-          if (!currentTerminal) return undefined;
-          return (currentTerminal as unknown as { benchmarkFullRedraw: (count: number) => number[] }).benchmarkFullRedraw(iterations);
-        },
-        freezeCursorForTest: () => currentTerminal?.freezeCursorForTest(),
-        cursorLayerState: () => currentTerminal?.cursorLayerState,
-        benchmarkOutputAt10MBps: () => {
-          if (!currentTerminal) return undefined;
-          return (currentTerminal as unknown as {
-            benchmarkOutputAt10MBps: () => Promise<{
-              bytes: number;
-              elapsedMs: number;
-              writeCpuMs: number;
-              p95FrameMs: number;
-              maxFrameMs: number;
-              wasmMemoryBytes: number;
-            }>;
-          }).benchmarkOutputAt10MBps();
-        },
-        trace: () => performanceProbe?.traceSamples() ?? [],
-      };
+      const { exposeTerminalFixture, seedItalicFixture } = await onDemand(() => import("./terminal-fixture.on-demand"));
+      if (generation !== sessionGeneration) return;
+      exposeTerminalFixture(() => currentTerminal, () => performanceProbe?.traceSamples() ?? []);
+      if (canvasMode && query.get("fixture") !== "none") void seedItalicFixture(client);
     }
   } catch (error: unknown) {
     // A terminal that was cancelled, or that failed after the session ended, has nothing to tell the person on the sign-in screen.
@@ -1012,23 +980,4 @@ function mustGet<ElementType extends HTMLElement = HTMLElement>(selector: string
 
 function missingMount(): never {
   throw new Error("tracer mount point is missing");
-}
-
-/**
- * Preview only: writes a prompt line and italic, bold and bold-italic output into the fresh mock
- * terminal, so every font in the picker can be judged on slanted text (a font without a real italic
- * is slanted by the browser, which is part of what the owner compares). `?fixture=none` skips it.
- */
-async function seedItalicFixture(client: import("./terminal").TerminalClient): Promise<void> {
-  for (let attempt = 0; attempt < 40 && !client.isConnected; attempt++) await new Promise((resolve) => setTimeout(resolve, 100));
-  const text = [
-    "infraternal-dev:~$ printf '\\e[3mitalic\\e[0m'",
-    "\u001b[3mitalic: the quick brown fox jumps over the lazy dog\u001b[0m",
-    "\u001b[1mbold\u001b[0m regular \u001b[1;3mbold italic\u001b[0m \u001b[3m0123456789 -> => != ===\u001b[0m",
-    "",
-    "infraternal-dev:~$ ",
-  ].join("\r\n");
-  try {
-    await fetch("/__mock/text-output", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
-  } catch { /* a resumed session or a closed socket: the fixture is a convenience, never an error */ }
 }
