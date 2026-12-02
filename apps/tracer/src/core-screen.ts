@@ -639,13 +639,21 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     staticEntries.forEach(indexEntry);
   };
   let contextual: PaletteEntry[] = [];
+  /** The shell opens its own resources. Keep only built-in actions that still have a live surface. */
+  const availableInShell = (entry: PaletteEntry): boolean => {
+    if (entry.open) return true;
+    const action = entry.action ?? "";
+    return action.startsWith("theme:") || action.startsWith("themes:")
+      || action.startsWith("font:") || action === "account:recovery";
+  };
   const refreshEntries = (): void => {
     for (const entry of contextual) { paletteSearchText.delete(entry); paletteOptionIds.delete(entry); }
     // Context first: a provider's rows (actions on the current window) lead the list.
     contextual = [...providers].flatMap((provider) => provider());
     contextual.forEach((entry, index) => indexEntry(entry, 1000 + index));
     entries.length = 0;
-    entries.push(...contextual, ...staticEntries);
+    const offered = [...contextual, ...staticEntries];
+    entries.push(...(stage.hasAttribute("data-shell") ? offered.filter(availableInShell) : offered));
   };
   refreshEntries();
   // Searches that add rows for what is typed (addPaletteSearch). Their rows are kept only for the query they answered.
