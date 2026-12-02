@@ -43,9 +43,11 @@ impl WireLane for UnusedLane {
 async fn attach_refuses_each_closed_admission_gate() {
     type CloseGate = fn(&mut State, Uuid);
     let cases: [(&str, CloseGate); 5] = [
-        ("disabled", |state, _| state.enabled = false),
+        ("disabled", |state, _| {
+            state.enabled = false;
+        }),
         ("no desktop capability", |state, _| {
-            state.native_caps = Some(0)
+            state.native_caps = Some(0);
         }),
         ("stopping", |state, id| {
             state.prepared.get_mut(&id).unwrap().stopping = true;
