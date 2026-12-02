@@ -34,7 +34,7 @@ mod output;
 #[path = "client/apple.rs"]
 mod apple;
 #[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
-pub use apple::MacLogin;
+pub use apple::{MacLogin, MacSessionChoice, MacSessionOffer};
 
 /// Admission for the named local console process.
 #[cfg(any(target_os = "linux", target_os = "macos"))]

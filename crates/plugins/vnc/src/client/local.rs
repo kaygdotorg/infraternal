@@ -65,10 +65,12 @@ impl Client<LocalConsole> {
     /// The holder must verify the Mac on the enclosing transport before calling
     /// this method. The local check confirms only which process owns that endpoint.
     /// The closure obtains credentials after the local endpoint and protocol checks.
-    /// The probe closes after reading the redacted framebuffer description.
+    /// If the Mac offers a session choice, the selector picks an offered option
+    /// or cancels with `None`. It must return within the probe's startup budget.
+    /// The probe closes after the session grant and keeps only redacted geometry.
     ///
     /// # Errors
-    /// Refuses unverified local endpoints, expired startup and failed account login.
+    /// Refuses unverified endpoints, expired startup, and failed login or session choice.
     #[cfg(feature = "apple-login")]
     pub fn probe_mac_login(
         path: &Path,
@@ -76,10 +78,11 @@ impl Client<LocalConsole> {
         console_pid: u32,
         credentials: impl FnOnce()
             -> io::Result<(zeroize::Zeroizing<String>, zeroize::Zeroizing<String>)>,
+        choose: impl FnOnce(super::MacSessionOffer) -> Option<super::MacSessionChoice>,
     ) -> io::Result<super::MacLogin> {
         let deadline = Instant::now() + MESSAGE_TIMEOUT;
         let mut transport = verified_local(path, owner_uid, console_pid, deadline)?;
-        super::apple::login(&mut transport, credentials)
+        super::apple::login(&mut transport, credentials, choose)
     }
 }
 
