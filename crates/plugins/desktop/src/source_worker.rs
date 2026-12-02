@@ -19,6 +19,7 @@
 //! result is reported separately from the session's own result.
 use crate::{
     backlog::{Admission, Backlog},
+    cross_user::ConsoleWatch,
     media::{ASSEMBLY_TIMEOUT, Video},
     protocol::{self, Input, Kind, Size},
     source::{Control, Metadata, Outcome},
@@ -72,16 +73,14 @@ impl Attachment {
     }
     /// Echoes readiness on the reliable lane. The relay uses this to bind
     /// incoming datagrams before any fragment can enter reassembly.
-    async fn accept(&self) -> Result<(), PluginError> {
+    async fn accept(lane: &dyn WireLane, id: &[u8; 16]) -> Result<(), PluginError> {
         let mut packet = Vec::new();
         encode_frame_into(
-            &Frame::Desktop(Message::AttachAccepted {
-                attachment_id: &self.id,
-            }),
+            &Frame::Desktop(Message::AttachAccepted { attachment_id: id }),
             &mut packet,
         )
         .map_err(|_| PluginError::Rejected)?;
-        tokio::time::timeout(ASSEMBLY_TIMEOUT, self.lane.send(&packet))
+        tokio::time::timeout(ASSEMBLY_TIMEOUT, lane.send(&packet))
             .await
             .map_err(|_| PluginError::Rejected)?
             .map_err(|()| PluginError::Rejected)
@@ -120,6 +119,8 @@ struct Pending {
     deadline: tokio::time::Instant,
     /// The reply kind that answers it. Replies must come back in order.
     expected: Kind,
+    /// The requested producer state if this receipt acknowledges a transition.
+    viewer: Option<bool>,
     /// Where to pass the reply body on, for requests that want it.
     reply: Option<tokio::sync::oneshot::Sender<Result<Value, PluginError>>>,
 }
@@ -293,21 +294,38 @@ pub(super) async fn run(config: Config, mut leg: Capture) -> Outcome {
             () = crate::cross_user::someone_at_screen() => {}
         }
     }
+    let console = match ConsoleWatch::new(config.cross_user.is_some()) {
+        Ok(watch) => Arc::new(watch),
+        Err(_) => {
+            if !*leg.cancelled.borrow() {
+                leg.metadata.console_changed();
+            }
+            return Outcome::failed(Ok(()));
+        }
+    };
     let mut helper = match Helper::start(&config, &mut leg.cancelled).await {
         Ok(helper) => helper,
-        Err(error) => return Outcome::failed(error.cleanup()),
+        Err(error) => {
+            if !*leg.cancelled.borrow() && !console.current() {
+                leg.metadata.console_changed();
+            }
+            return Outcome::failed(error.cleanup());
+        }
     };
     // A session first shown for one person never shows another's screen: a
     // leg whose helper runs for someone else ends the session before `Start`.
-    if !leg.metadata.bind_console(helper.console_uid()) {
+    if !*leg.cancelled.borrow()
+        && (!console.current() || !leg.metadata.bind_console(helper.console_uid()))
+    {
+        leg.metadata.console_changed();
+        leg.incoming.close();
+        attachment.lane.retire();
         return Outcome::failed(helper.stop().await.map_err(|_| PluginError::Rejected));
     }
     let mut attachment = Some(attachment);
     let result = async {
-        if attachment
-            .as_ref()
-            .is_some_and(|lane| lane.done.is_closed())
-        {
+        let lane = attachment.as_mut().ok_or(PluginError::Rejected)?;
+        if lane.done.is_closed() || *leg.cancelled.borrow() {
             return Ok(());
         }
         let start = leg
@@ -317,9 +335,11 @@ pub(super) async fn run(config: Config, mut leg: Capture) -> Outcome {
             .map_err(|_| PluginError::Rejected)?
             .clone();
         let opening = serde_json::to_vec(&start).map_err(|_| PluginError::Rejected)?;
-        let started: std::io::Result<()> = tokio::select! { biased;
-            _ = leg.cancelled.changed() => Ok(()),
-            result = async {
+        let started: Option<std::io::Result<()>> = tokio::select! { biased;
+            _ = leg.cancelled.changed() => return Ok(()),
+            () = console.changed() => return Err(PluginError::Rejected),
+            () = lane.done.closed() => return Ok(()),
+            result = console.while_current(async {
                 let (kind, body) = tokio::time::timeout(CONTROL_TIMEOUT, async {
                     helper.send(Kind::Start, &opening).await?;
                     helper.receive().await
@@ -332,18 +352,26 @@ pub(super) async fn run(config: Config, mut leg: Capture) -> Outcome {
                     return Err(std::io::ErrorKind::PermissionDenied.into());
                 }
                 Ok(())
-            } => result,
+            }) => result,
         };
-        started.map_err(|_| PluginError::Rejected)?;
-        if *leg.cancelled.borrow() {
-            Ok(())
-        } else {
-            serve_attachments(&mut helper, &mut leg, &mut attachment).await
-        }
+        started
+            .ok_or(PluginError::Rejected)?
+            .map_err(|_| PluginError::Rejected)?;
+        serve_attachments(&mut helper, &mut leg, &mut attachment, &console).await
     }
     .await;
-    let cancelled = *leg.cancelled.borrow();
+    leg.incoming.close();
+    if let Some(lane) = &attachment {
+        lane.lane.retire();
+    }
+    if !*leg.cancelled.borrow() && !console.current() {
+        leg.metadata.console_changed();
+    }
     let cleanup = helper.stop().await.map_err(|_| PluginError::Rejected);
+    let cancelled = *leg.cancelled.borrow();
+    if !cancelled && !console.current() {
+        leg.metadata.console_changed();
+    }
     if let Some(attachment) = attachment {
         attachment.finish(if cleanup.is_ok() && (cancelled || result.is_ok()) {
             Ok(())
@@ -366,20 +394,45 @@ async fn serve_attachments(
     helper: &mut Helper,
     leg: &mut Capture,
     attachment: &mut Option<Attachment>,
+    console: &Arc<ConsoleWatch>,
 ) -> Result<(), PluginError> {
     let mut pending = VecDeque::new();
     let mut deadline = None;
     loop {
-        let lane = attachment.as_ref().ok_or(PluginError::Rejected)?;
-        lane.accept().await?;
-        let LaneEnd::Lost { delivered } = pump(helper, leg, lane, &mut pending, deadline).await?
-        else {
+        let lane = attachment.as_mut().ok_or(PluginError::Rejected)?;
+        if *leg.cancelled.borrow() || !console.current() {
             return Ok(());
+        }
+        let accepted = tokio::select! { biased;
+            _ = leg.cancelled.changed() => return Ok(()),
+            () = console.changed() => return Ok(()),
+            () = wait_for_deadline(deadline) => return Ok(()),
+            () = lane.done.closed() => false,
+            result = console.while_current(Attachment::accept(lane.lane.as_ref(), &lane.id)) => {
+                matches!(result, Some(Ok(())))
+            },
+        };
+        let delivered = if accepted {
+            let LaneEnd::Lost { delivered } =
+                pump(helper, leg, lane, &mut pending, deadline, console).await?
+            else {
+                return Ok(());
+            };
+            delivered
+        } else {
+            lane.lane.retire();
+            false
         };
         let expires = deadline
             .filter(|_| !delivered)
             .unwrap_or_else(|| tokio::time::Instant::now() + REATTACH_GRACE);
         deadline = Some(expires);
+        if !matches!(
+            detached(helper, leg, &mut pending, expires, false, console).await?,
+            Detached::Ready
+        ) {
+            return Ok(());
+        }
         // Turn off the indicator and release held keys and buttons. Its reply
         // also fences input and size changes already sent on the old lane.
         forward(
@@ -388,6 +441,7 @@ async fn serve_attachments(
             Kind::Control,
             br#"{"active":false}"#,
             None,
+            console,
         )
         .await?;
         forward(
@@ -396,10 +450,11 @@ async fn serve_attachments(
             Kind::Viewer,
             br#"{"active":false}"#,
             None,
+            console,
         )
         .await?;
         if !matches!(
-            detached(helper, leg, &mut pending, expires, false).await?,
+            detached(helper, leg, &mut pending, expires, false, console).await?,
             Detached::Ready
         ) {
             return Ok(());
@@ -408,7 +463,8 @@ async fn serve_attachments(
             .take()
             .ok_or(PluginError::Rejected)?
             .finish(Err(()));
-        let Detached::Attached(next) = detached(helper, leg, &mut pending, expires, true).await?
+        let Detached::Attached(next) =
+            detached(helper, leg, &mut pending, expires, true, console).await?
         else {
             return Ok(());
         };
@@ -419,16 +475,17 @@ async fn serve_attachments(
             Kind::Viewer,
             br#"{"active":true}"#,
             None,
+            console,
         )
         .await?;
         if !matches!(
-            detached(helper, leg, &mut pending, expires, false).await?,
+            detached(helper, leg, &mut pending, expires, false, console).await?,
             Detached::Ready
         ) {
             return Ok(());
         }
         // No delta from the detached interval can be decoded on the replacement lane.
-        forward(helper, &mut pending, Kind::Keyframe, b"{}", None).await?;
+        forward(helper, &mut pending, Kind::Keyframe, b"{}", None, console).await?;
     }
 }
 
@@ -450,9 +507,10 @@ async fn detached(
     pending: &mut VecDeque<Pending>,
     deadline: tokio::time::Instant,
     wait_for_lane: bool,
+    console: &ConsoleWatch,
 ) -> Result<Detached, PluginError> {
     loop {
-        if *leg.cancelled.borrow() {
+        if *leg.cancelled.borrow() || !console.current() || Instant::now() >= deadline {
             return Ok(Detached::Ended);
         }
         if !wait_for_lane && pending.is_empty() {
@@ -460,31 +518,24 @@ async fn detached(
         }
         tokio::select! { biased;
             _ = leg.cancelled.changed() => return Ok(Detached::Ended),
+            () = console.changed() => return Ok(Detached::Ended),
             () = reply_deadline(pending) => return Err(PluginError::Rejected),
             () = tokio::time::sleep_until(deadline) => return Ok(Detached::Ended),
             incoming = leg.incoming.recv(), if wait_for_lane => {
                 match incoming {
                     Some(next) if next.done.is_closed() => next.finish(Err(())),
-                    Some(next) => {
-                        // No console timer runs without a viewer. Recheck the
-                        // root helper's console before letting it send again.
-                        if !helper.console_matches() {
-                            leg.metadata.console_changed();
-                            next.finish(Err(()));
-                            return Err(PluginError::Rejected);
-                        }
-                        return Ok(Detached::Attached(next));
-                    }
+                    Some(next) => return Ok(Detached::Attached(next)),
                     None => return Ok(Detached::Ended),
                 }
             }
             Some(request) = leg.requests.recv(), if wait_for_lane && pending.len() < 64 => {
-                forward(helper, pending, request.kind, b"{}", request.reply).await?;
+                forward(helper, pending, request.kind, b"{}", request.reply, console).await?;
             }
             message = helper.receive() => {
                 let (kind, body) = message.map_err(|_| PluginError::Rejected)?;
                 if kind != Kind::Video {
-                    receive_reply(&leg.metadata, pending, kind, &body)?;
+                    console.with_current(|| receive_reply(&leg.metadata, pending, kind, &body))
+                        .ok_or(PluginError::Rejected)??;
                 }
             }
         }
@@ -499,18 +550,33 @@ async fn forward(
     kind: Kind,
     body: &[u8],
     reply: Option<oneshot::Sender<Result<Value, PluginError>>>,
+    console: &ConsoleWatch,
 ) -> Result<(), PluginError> {
     let deadline = tokio::time::Instant::now() + CONTROL_TIMEOUT;
     let send_deadline = pending
         .front()
         .map_or(deadline, |response| response.deadline.min(deadline));
-    tokio::time::timeout_at(send_deadline, helper.send(kind, body))
+    console
+        .while_current(tokio::time::timeout_at(
+            send_deadline,
+            helper.send(kind, body),
+        ))
         .await
+        .ok_or(PluginError::Rejected)?
         .map_err(|_| PluginError::Rejected)?
         .map_err(|_| PluginError::Rejected)?;
     pending.push_back(Pending {
         deadline,
         expected: reply_kind(kind),
+        viewer: if kind == Kind::Viewer {
+            Some(
+                serde_json::from_slice::<protocol::Activity>(body)
+                    .map_err(|_| PluginError::Rejected)?
+                    .active,
+            )
+        } else {
+            None
+        },
         reply,
     });
     Ok(())
@@ -537,6 +603,14 @@ fn receive_reply(
         }
         crate::measurement::control("source_control_ack", kind);
         let response = pending.pop_front().ok_or(PluginError::Rejected)?;
+        if let Some(expected) = response.viewer
+            && serde_json::from_slice::<Value>(body)
+                .ok()
+                .and_then(|value| value["viewer"].as_bool())
+                != Some(expected)
+        {
+            return Err(PluginError::Rejected);
+        }
         if let Some(reply) = response.reply {
             let value = serde_json::from_slice(body).map_err(|_| PluginError::Rejected);
             let _ = reply.send(value);
@@ -572,9 +646,10 @@ enum LaneEnd {
 async fn pump(
     helper: &mut Helper,
     leg: &mut Capture,
-    attachment: &Attachment,
+    attachment: &mut Attachment,
     pending: &mut VecDeque<Pending>,
     grace: Option<tokio::time::Instant>,
+    console: &Arc<ConsoleWatch>,
 ) -> Result<LaneEnd, PluginError> {
     let (send, receive) = pending_video(grace);
     let lane = attachment.lane.clone();
@@ -582,21 +657,26 @@ async fn pump(
     let id = leg.id;
     let attachment_id = attachment.id;
     let mode = attachment.delivery;
-    let mut sender =
-        tokio::spawn(
-            async move { send_video(lane, mode, id, attachment_id, receive, repair).await },
-        );
+    let sender_console = console.clone();
+    let mut sender = tokio::spawn(async move {
+        send_video(
+            lane,
+            mode,
+            id,
+            attachment_id,
+            receive,
+            repair,
+            sender_console,
+        )
+        .await
+    });
     let mut repair_owed = false;
-    let mut console = helper.console_watch();
     let result = async {
         loop {
-            if *leg.cancelled.borrow() { return Ok(true); }
+            if *leg.cancelled.borrow() || !console.current() { return Ok(true); }
             tokio::select! { biased;
                 _ = leg.cancelled.changed() => return Ok(true),
-                () = console.changed() => {
-                    leg.metadata.console_changed();
-                    return Err(PluginError::Rejected);
-                }
+                () = console.changed() => return Ok(true),
                 () = reply_deadline(pending) => return Err(PluginError::Rejected),
                 () = wait_for_deadline(grace), if !send.waiting.delivery.delivered() => {
                     if send.waiting.delivery.expired() {
@@ -604,16 +684,17 @@ async fn pump(
                     }
                 }
                 _ = &mut sender => return Ok(false),
+                () = attachment.done.closed() => return Ok(false),
                 packet = attachment.lane.receive(), if pending.len() < 64 => {
                     let Ok(packet) = packet else { return Ok(false); };
                     let (kind, body) = command(&packet, &leg.metadata)?;
                     crate::measurement::control("source_control_receive", kind);
-                    forward(helper, pending, kind, &body, None).await?;
+                    forward(helper, pending, kind, &body, None, console).await?;
                     crate::measurement::control("source_control_sent", kind);
                 },
                 request = leg.requests.recv(), if pending.len() < 64 => {
                     let Some(request) = request else { return Ok(true); };
-                    forward(helper, pending, request.kind, b"{}", request.reply).await?;
+                    forward(helper, pending, request.kind, b"{}", request.reply, console).await?;
                 },
                 message = helper.receive() => {
                     let (kind, body) = message.map_err(|_| PluginError::Rejected)?;
@@ -625,7 +706,8 @@ async fn pump(
                             repair_owed = leg.repair.try_send(Control { kind: Kind::Keyframe, reply: None }).is_err();
                         }
                     } else {
-                        receive_reply(&leg.metadata, pending, kind, &body)?;
+                        console.with_current(|| receive_reply(&leg.metadata, pending, kind, &body))
+                            .ok_or(PluginError::Rejected)??;
                     }
                 },
             }
@@ -801,6 +883,7 @@ async fn send_video(
     attachment_id: [u8; 16],
     frames: Arc<Waiting>,
     repair: mpsc::Sender<Control>,
+    console: Arc<ConsoleWatch>,
 ) -> Result<(), PluginError> {
     let datagrams = match mode {
         Delivery::Reliable => None,
@@ -861,11 +944,18 @@ async fn send_video(
                     )
                     .map_err(|_| ())?;
                     let write = datagrams.send(&wire);
-                    if previous == 0 && (offset as usize + chunk.len()) == video.bytes.len() {
-                        frames.delivery.finish_write(write).await?;
-                    } else {
-                        write.await?;
-                    }
+                    let first_end =
+                        previous == 0 && (offset as usize + chunk.len()) == video.bytes.len();
+                    console
+                        .while_current(async {
+                            if first_end {
+                                frames.delivery.finish_write(write).await
+                            } else {
+                                write.await
+                            }
+                        })
+                        .await
+                        .ok_or(())??;
                 }
                 Ok(())
             } else {
@@ -880,11 +970,16 @@ async fn send_video(
                 )
                 .map_err(|_| ())?;
                 let write = lane.send(&wire);
-                if previous == 0 {
-                    frames.delivery.finish_write(write).await
-                } else {
-                    write.await
-                }
+                console
+                    .while_current(async {
+                        if previous == 0 {
+                            frames.delivery.finish_write(write).await
+                        } else {
+                            write.await
+                        }
+                    })
+                    .await
+                    .ok_or(())?
             }
         };
         tokio::time::timeout(ASSEMBLY_TIMEOUT, send)
@@ -1127,6 +1222,7 @@ mod pacing_tests {
             [8; 16],
             receive,
             repair,
+            Arc::new(ConsoleWatch::new(false).unwrap()),
         ));
         publisher.publish(frame(1));
         for sequence in 2..=6 {
@@ -1165,6 +1261,7 @@ mod pacing_tests {
             [8; 16],
             receive,
             repair,
+            Arc::new(ConsoleWatch::new(false).unwrap()),
         ));
         publisher.publish(frame(1));
         assert_eq!(packets.recv().await, Some(1));
@@ -1195,6 +1292,7 @@ mod pacing_tests {
             [8; 16],
             receive,
             repair,
+            Arc::new(ConsoleWatch::new(false).unwrap()),
         ));
         publisher.publish(frame(1));
         assert_eq!(packets.recv().await, Some(1));
@@ -1234,6 +1332,7 @@ mod pacing_tests {
             [8; 16],
             receive,
             repair,
+            Arc::new(ConsoleWatch::new(false).unwrap()),
         ));
         publisher.publish(frame(1));
         assert_eq!(packets.recv().await, Some(1));

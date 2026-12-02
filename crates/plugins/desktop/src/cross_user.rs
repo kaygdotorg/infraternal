@@ -29,8 +29,8 @@
 //!    code signature, read by audit token, must be the helper's identifier
 //!    signed by the agent's own signer ([`VerifyPeer`]). The first 32 bytes
 //!    the helper sends must equal the token, compared in constant time.
-//! 5. *While it runs.* [`ConsoleWatch`] checks the console owner once a
-//!    second (one `stat`). When the person at the screen changes (fast user
+//! 5. *While it runs.* A capture watches the console vnode for the whole
+//!    capture lifetime. When the person at the screen changes (fast user
 //!    switching, logout), the leg ends, its helper is retired, and the
 //!    session ends for good, whole-screen sessions included: a session first
 //!    shown for one person is never shown for another (owner decision
@@ -70,7 +70,7 @@ use std::{
 pub const BASE: &str = "/private/var/run/ifd";
 /// The device whose owner is the person at the screen.
 const CONSOLE: &str = "/dev/console";
-/// How often a running leg checks that the same person is at the screen.
+/// How often an unstarted leg checks for someone at the screen.
 const CONSOLE_CHECK: Duration = Duration::from_secs(1);
 
 /// Builds the start of the command that places a program in a user's GUI
@@ -257,39 +257,151 @@ pub async fn someone_at_screen() {
     }
 }
 
-/// Watches that the person at the screen stays the one a leg's helper runs
-/// as. A same-user leg never changes.
-pub struct ConsoleWatch {
-    /// The uid the helper runs as, and the timer between checks.
-    watched: Option<(u32, tokio::time::Interval)>,
+/// Watches a root capture's console from before Start until cleanup.
+#[cfg(feature = "source")]
+pub(crate) struct ConsoleWatch {
+    /// Once continuity is lost, this capture can never reopen admission.
+    lost: std::sync::Mutex<bool>,
+    #[cfg(target_os = "macos")]
+    /// Keeps the kernel subscription and the watched vnode alive.
+    events: Option<ConsoleEvents>,
 }
 
+#[cfg(feature = "source")]
 impl ConsoleWatch {
-    /// A watch for a helper running as `uid`; `None` watches nothing.
-    #[must_use]
-    pub fn new(uid: Option<u32>) -> Self {
-        Self {
-            watched: uid.map(|uid| {
-                let mut timer = tokio::time::interval(CONSOLE_CHECK);
-                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                (uid, timer)
-            }),
+    /// Starts watching before the source chooses the helper account.
+    pub(crate) fn new(cross_user: bool) -> io::Result<Self> {
+        #[cfg(not(target_os = "macos"))]
+        if cross_user {
+            return Err(io::Error::other("The console watch is unavailable."));
         }
+        Ok(Self {
+            lost: std::sync::Mutex::new(false),
+            #[cfg(target_os = "macos")]
+            events: cross_user
+                .then(|| ConsoleEvents::new(Path::new(CONSOLE)))
+                .transpose()?,
+        })
     }
 
-    /// Resolves once the console belongs to someone else (or nobody). Never
-    /// resolves for a same-user leg. Cancellation-safe: a dropped call loses
-    /// at most one check.
-    pub async fn changed(&mut self) {
-        let Some((uid, timer)) = self.watched.as_mut() else {
-            return std::future::pending().await;
-        };
-        loop {
-            timer.tick().await;
-            if console_user().map(|user| user.uid) != Some(*uid) {
-                return;
+    /// Polls the event queue under the same lock used to admit output.
+    /// Reading only the currently sampled UID would miss a switch away and back.
+    fn permits(&self, lost: &mut bool) -> bool {
+        #[cfg(target_os = "macos")]
+        if !*lost && let Some(events) = &self.events {
+            *lost = events.changed();
+        }
+        !*lost
+    }
+
+    /// Checks continuity before resuming, publishing or accepting a new command.
+    pub(crate) fn current(&self) -> bool {
+        self.with_current(|| ()).is_some()
+    }
+
+    /// Serializes a synchronous admission decision with the console event.
+    pub(crate) fn with_current<T>(&self, operation: impl FnOnce() -> T) -> Option<T> {
+        let mut lost = self.lost.lock().ok()?;
+        self.permits(&mut lost).then(operation)
+    }
+
+    /// Resolves once the console changes or the watch cannot prove continuity.
+    /// Same-user captures do not subscribe to the machine console.
+    pub(crate) async fn changed(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(events) = &self.events {
+            loop {
+                if !self.current() {
+                    return;
+                }
+                let Ok(mut ready) = events.queue.readable().await else {
+                    if let Ok(mut lost) = self.lost.lock() {
+                        *lost = true;
+                    }
+                    return;
+                };
+                ready.clear_ready();
             }
         }
+        std::future::pending().await
+    }
+
+    /// Fences one nonblocking operation poll against a ready console event.
+    /// A pending poll releases the gate while it waits to run again.
+    pub(crate) async fn while_current<F: std::future::Future>(
+        &self,
+        operation: F,
+    ) -> Option<F::Output> {
+        let mut operation = std::pin::pin!(operation);
+        std::future::poll_fn(|context| {
+            self.with_current(|| operation.as_mut().poll(context).map(Some))
+                .unwrap_or(std::task::Poll::Ready(None))
+        })
+        .await
+    }
+}
+
+/// A one-shot change watch for the same macOS console vnode used for admission.
+/// An attribute event is sticky even when subsequent ownership changes coalesce.
+#[cfg(all(feature = "source", target_os = "macos"))]
+struct ConsoleEvents {
+    queue: tokio::io::unix::AsyncFd<nix::sys::event::Kqueue>,
+    /// The open vnode is owned for the lifetime of the filter.
+    _console: fs::File,
+}
+
+#[cfg(all(feature = "source", target_os = "macos"))]
+impl ConsoleEvents {
+    /// Opens the vnode for events only and registers before returning.
+    fn new(path: &Path) -> io::Result<Self> {
+        use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+        use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
+        use std::os::{fd::AsRawFd as _, unix::fs::OpenOptionsExt as _};
+        let console = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_EVTONLY | nix::libc::O_CLOEXEC)
+            .open(path)?;
+        let queue = Kqueue::new()?;
+        fcntl(&queue, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+        let registration = KEvent::new(
+            usize::try_from(console.as_raw_fd()).map_err(io::Error::other)?,
+            EventFilter::EVFILT_VNODE,
+            EvFlags::EV_ADD | EvFlags::EV_ONESHOT,
+            FilterFlag::NOTE_ATTRIB
+                | FilterFlag::NOTE_REVOKE
+                | FilterFlag::NOTE_DELETE
+                | FilterFlag::NOTE_RENAME,
+            0,
+            0,
+        );
+        queue.kevent(
+            &[registration],
+            &mut [],
+            Some(nix::sys::time::TimeSpec::new(0, 0)),
+        )?;
+        Ok(Self {
+            queue: tokio::io::unix::AsyncFd::with_interest(queue, tokio::io::Interest::READABLE)?,
+            _console: console,
+        })
+    }
+
+    /// A queued event or kernel error closes admission without sampling a new UID.
+    fn changed(&self) -> bool {
+        use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent};
+        let mut event = [KEvent::new(
+            0,
+            EventFilter::EVFILT_VNODE,
+            EvFlags::empty(),
+            FilterFlag::empty(),
+            0,
+            0,
+        )];
+        !matches!(
+            self.queue
+                .get_ref()
+                .kevent(&[], &mut event, Some(nix::sys::time::TimeSpec::new(0, 0))),
+            Ok(0)
+        )
     }
 }
 
@@ -344,19 +456,49 @@ mod tests {
     }
 
     /// A same-user leg's watch never fires.
+    #[cfg(feature = "source")]
     #[tokio::test(start_paused = true)]
     async fn same_user_watch_never_fires() {
-        let mut watch = ConsoleWatch::new(None);
+        let watch = ConsoleWatch::new(false).unwrap();
         let fired = tokio::time::timeout(Duration::from_secs(5), watch.changed()).await;
         assert!(fired.is_err());
     }
 
-    /// A watch for a uid that is not at the console fires at its first check.
-    #[tokio::test(start_paused = true)]
-    async fn watch_fires_when_someone_else_is_at_the_screen() {
-        let mut watch = ConsoleWatch::new(Some(u32::MAX - 7));
-        tokio::time::timeout(Duration::from_secs(5), watch.changed())
-            .await
-            .unwrap();
+    /// A ready revocation closes admission before an already ready send.
+    #[cfg(feature = "source")]
+    #[tokio::test]
+    async fn console_revocation_is_sticky_before_any_output() {
+        let watch = ConsoleWatch::new(false).unwrap();
+        *watch.lost.lock().unwrap() = true;
+        assert!(!watch.current());
+        assert!(
+            watch
+                .while_current(async { unreachable!("console gate reopened") })
+                .await
+                .is_none()
+        );
+    }
+
+    /// An attribute change remains visible when the original value has returned.
+    #[cfg(all(feature = "source", target_os = "macos"))]
+    #[tokio::test]
+    async fn console_vnode_reports_an_away_and_back_change() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let template = std::env::temp_dir().join("if-console-XXXXXX");
+        let directory = nix::unistd::mkdtemp(template.as_path()).unwrap();
+        let fixture = directory.join("console");
+        fs::File::create(&fixture).unwrap();
+        let original = fs::metadata(&fixture).unwrap().permissions();
+        let watch = ConsoleWatch {
+            lost: std::sync::Mutex::new(false),
+            events: Some(ConsoleEvents::new(&fixture).unwrap()),
+        };
+        fs::set_permissions(&fixture, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&fixture, original).unwrap();
+        let lost = tokio::time::timeout(Duration::from_secs(1), watch.changed()).await;
+        let still_closed = !watch.current();
+        drop(watch);
+        fs::remove_dir_all(directory).unwrap();
+        assert!(lost.is_ok() && still_closed);
     }
 }

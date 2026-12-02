@@ -17,7 +17,7 @@
 //! created, so a swapped-in path is never removed.
 use crate::{
     component::DesktopComponent,
-    cross_user::{self, ConsoleUser, ConsoleWatch, CrossUser, Token},
+    cross_user::{self, ConsoleUser, CrossUser, Token},
     protocol::{self, Kind},
     socket,
 };
@@ -354,16 +354,6 @@ impl Helper {
     /// The console uid a cross-user helper runs as; `None` for same-user.
     pub fn console_uid(&self) -> Option<u32> {
         self.console
-    }
-    /// A watch that resolves when the person at the screen is no longer the
-    /// one this helper runs as. A same-user helper's watch never resolves.
-    pub fn console_watch(&self) -> ConsoleWatch {
-        ConsoleWatch::new(self.console)
-    }
-    /// Checks the bound console once before a parked root helper may resume.
-    pub fn console_matches(&self) -> bool {
-        self.console
-            .is_none_or(|uid| cross_user::console_user().is_some_and(|user| user.uid == uid))
     }
     /// Validates `body` as a command of `kind`, then writes it as one framed
     /// packet. Fails if the command is invalid or the write takes over 3 seconds.
