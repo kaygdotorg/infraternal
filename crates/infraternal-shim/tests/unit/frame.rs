@@ -330,6 +330,7 @@ fn deferred_frame_keeps_its_borrowed_storage_and_ordered_trailing_bytes() {
 }
 
 #[test]
+/// Pause and retry a maximum-sized frame without growing the decoder.
 fn maximum_deferred_frame_retries_without_growing_storage() {
     let wire = Frame::SequencedInput(0, vec![0; MAX_FRAME - 9])
         .encode()
