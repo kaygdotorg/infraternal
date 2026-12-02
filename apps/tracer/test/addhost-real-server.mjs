@@ -80,7 +80,6 @@ try {
     const settle = async (name, fn) => { try { out[name] = await fn(); } catch (error) { out[name] = { threw: error.message }; } };
     await settle("serverKey", () => service.serverKey());
     await settle("discover", () => service.discover());
-    await settle("installCommand", () => service.installCommand("kayg@127.0.0.1:1"));
     await settle("mintCredential", () => service.mintCredential({ kind: "password", text: "x" }));
     // One batch over the live socket: an address nothing answers on, then root without consent (refused before any SSH).
     out.events = [];

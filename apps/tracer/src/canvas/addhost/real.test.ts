@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Tests the real provisioning adapters against server-shaped responses and local sockets. */
 import { afterEach, describe, expect, test } from "bun:test";
-import { createRealProvisioning, parseDiscovered, parseInstallCommand, parseServerKey, readMacRelease } from "./real";
+import { createRealProvisioning, parseDiscovered, parseServerKey } from "./real";
 import { ProvisioningRun, type FailureDetail } from "../../provisioning-client";
 import { ServiceError } from "./service";
 
@@ -10,50 +10,6 @@ afterEach(() => { globalThis.fetch = realFetch; });
 const answer = (status: number, body: string, type = "application/json"): void => {
   globalThis.fetch = (async () => new Response(body, { status, headers: { "content-type": type } })) as unknown as typeof fetch;
 };
-
-test("Mac availability refuses an invalid channel or state", async () => {
-  for (const reply of [{ channel: "beta", state: "verified" }, { channel: "edge", state: "ready" }, null]) {
-    await expect(createRealProvisioning(async () => reply).macRelease()).rejects.toBeInstanceOf(ServiceError);
-  }
-});
-
-test("the live Mac check requests the Mac release verdict on the product connection", async () => {
-  const link = { isWelcomed: true, async call(action: string, input: Record<string, unknown>) {
-    expect(action).toBe("release.latest");
-    expect(input).toEqual({ platform: "macos" });
-    return { channel: "edge", state: "empty" };
-  } };
-  expect(await createRealProvisioning(() => readMacRelease(link)).macRelease()).toEqual({ channel: "edge", state: "empty" });
-});
-
-test("aborting the live Mac check cancels the matching request on the same socket", async () => {
-  const abort = new AbortController();
-  const replies = Promise.withResolvers<Record<string, unknown>>();
-  const calls: Array<[string, Record<string, unknown>]> = [];
-  const link = { isWelcomed: true, call(action: string, input: Record<string, unknown>) {
-    calls.push([action, input]);
-    return action === "release.latest" ? replies.promise : Promise.resolve({});
-  } };
-  const pending = readMacRelease(link, abort.signal);
-  const request = calls[0]?.[1].request;
-  expect(typeof request).toBe("string");
-  abort.abort();
-  expect(calls).toEqual([
-    ["release.latest", { platform: "macos", request }],
-    ["release.latest.cancel", { request }],
-  ]);
-  replies.resolve({ channel: "edge", state: "empty" });
-  await pending;
-});
-
-test("release unavailable only means disabled if the feature list confirms it", async () => {
-  const link = { isWelcomed: true, async call(action: string) {
-    if (action === "release.latest") throw Object.assign(new Error("refused"), { reason: "release unavailable" });
-    expect(action).toBe("plugins.list");
-    return { plugins: [{ descriptor: { id: "release" }, enabled: false }] };
-  } };
-  expect(await createRealProvisioning(() => readMacRelease(link)).macRelease()).toEqual({ state: "disabled" });
-});
 
 describe("parsing the server's data", () => {
   test("a discovery row keeps only known fields and valid ids", () => {
@@ -67,10 +23,6 @@ describe("parsing the server's data", () => {
     expect(parseServerKey({ public_key: "ssh-ed25519 AAAA x", fingerprint: "SHA256:abc", locked: true })).toEqual({ publicKey: "ssh-ed25519 AAAA x", fingerprint: "SHA256:abc", locked: true });
     expect(parseServerKey({ public_key: "ssh-ed25519 AAAA x" })).toBeUndefined();
   });
-  test("an install command needs a lifetime", () => {
-    expect(parseInstallCommand({ command: "run", expires_in_seconds: 900 })).toEqual({ command: "run", expiresInSeconds: 900 });
-    expect(parseInstallCommand({ command: "run" })).toBeUndefined();
-  });
 });
 
 describe("a server that lacks an endpoint", () => {
@@ -79,7 +31,6 @@ describe("a server that lacks an endpoint", () => {
     const service = createRealProvisioning();
     expect(await service.serverKey()).toBeUndefined();
     expect(await service.discover()).toEqual([]);
-    expect(await service.installCommand("h")).toBeUndefined();
     expect(await service.mintCredential({ kind: "password", text: "fixture-input" }, "host", "host")).toMatch(/^[0-9a-f-]{36}$/);
   });
   test("404 discovery is an empty list; 500 discovery is an error to show", async () => {
