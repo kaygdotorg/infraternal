@@ -2148,7 +2148,8 @@ mod relay_tests {
     #[derive(Clone)]
     pub(super) struct TestTunnel {
         fd: Arc<AsyncFd<OwnedFd>>,
-        _peer: Arc<OwnedFd>,
+        /// The test's end of the tunnel, used to inject packets.
+        peer_fd: Arc<OwnedFd>,
         mtu: Arc<watch::Sender<u16>>,
         filter: Arc<PacketFilter>,
         /// Simulate the unprivileged adapter's root helper being offline.
@@ -2183,7 +2184,7 @@ mod relay_tests {
             let (mtu, _) = watch::channel(crate::mesh_mtu::IPV6_MINIMUM_MTU);
             Ok(TestTunnel {
                 fd,
-                _peer: Arc::new(OwnedFd::from(b)),
+                peer_fd: Arc::new(OwnedFd::from(b)),
                 mtu: Arc::new(mtu),
                 filter,
                 helper_offline: Arc::new(AtomicBool::new(false)),
@@ -2349,7 +2350,7 @@ mod relay_tests {
         }
     }
 
-    /// Derive a deterministic WireGuard public key from `byte`.
+    /// Derive a deterministic `WireGuard` public key from `byte`.
     pub(super) fn key(byte: u8) -> PublicKey {
         let secret = StaticSecret::from([byte; 32]);
         PublicKey(*X25519PublicKey::from(&secret).as_bytes())
@@ -2537,7 +2538,7 @@ mod relay_tests {
 
         let tunnel = state.utun.as_ref().unwrap();
         let input =
-            AsyncUnixDatagram::from_std(UnixDatagram::from(tunnel._peer.try_clone().unwrap()))
+            AsyncUnixDatagram::from_std(UnixDatagram::from(tunnel.peer_fd.try_clone().unwrap()))
                 .unwrap();
         let bulk = relay_test_frame(304);
         let reply = relay_test_frame(80);
@@ -2809,7 +2810,7 @@ mod relay_tests {
         let _ = state.stop().await;
     }
 
-    /// `WorkerCommand::Rehandshake` sends a fresh WireGuard handshake initiation to the peer's
+    /// `WorkerCommand::Rehandshake` sends a fresh `WireGuard` handshake initiation to the peer's
     /// relay shim, both after a fresh preparation and over an unanswered initiation.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn worker_rehandshaker_sends_a_fresh_initiation_over_one_in_flight() {
