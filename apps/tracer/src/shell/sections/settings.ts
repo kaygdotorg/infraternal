@@ -232,7 +232,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
       const shellSwitch = createSettingRow({
         id: "app-shell", title: "App shell", explain: "Use the app shell on this device.", layout: "inline", value: appShellEnabled(),
         spec: { kind: "switch", default: false },
-        onSave: (on) => setAppShellEnabled(on === true),
+        onSave: async (on) => setAppShellEnabled(on === true),
       });
       const row = createSettingRow({
         id: "frame-rate-meter", title: "Frame rate meter", explain: "", layout: "inline", value: Boolean(stopMeter),
