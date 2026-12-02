@@ -934,6 +934,13 @@ mod input_ack_order_tests {
             return;
         }
 
+        // Block SIGCHLD on the test thread before spawning the shim thread so
+        // every thread in this isolated child process has SIGCHLD masked and
+        // `run_with_retention`'s signalfd always receives the PTY exit signal.
+        let mut sigchld = SigSet::empty();
+        sigchld.add(Signal::SIGCHLD);
+        sigchld.thread_block().unwrap();
+
         let state = std::env::var_os("INFRATERNAL_TEST_STATE_ROOT")
             .map_or_else(std::env::temp_dir, PathBuf::from)
             .join(format!("j1710-m11-{}", std::process::id()));
