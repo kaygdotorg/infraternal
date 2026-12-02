@@ -17,6 +17,7 @@ use std::{
 #[derive(Default)]
 pub(crate) struct LabelSampler {
     /// Account home resolved once at PTY startup, before either pump runs.
+    /// Empty when startup could not provide it; a folder then keeps its name.
     home: PathBuf,
     /// Last attempted operating-system lookup, even if it failed.
     at: Option<Instant>,
@@ -31,6 +32,12 @@ impl LabelSampler {
             home,
             ..Self::default()
         }
+    }
+
+    /// The home that startup handed to this sampler.
+    #[cfg(all(test, feature = "host-login"))]
+    pub(crate) fn home(&self) -> &Path {
+        &self.home
     }
 
     /// Read the current short labels within the sampling budget.
@@ -210,6 +217,8 @@ mod tests {
     fn short_labels_use_home_executable_and_safe_utf8() {
         let home = Path::new("/home/account");
         assert_eq!(folder(home, home), "~");
+        // An unknown home costs only the short form.
+        assert_eq!(folder(home, Path::new("")), "account");
         assert_eq!(folder(Path::new("/"), home), "/");
         assert_eq!(folder(Path::new("/private/project"), home), "project");
         assert_eq!(program(Path::new("/private/bin/tool")), Some("tool".into()));

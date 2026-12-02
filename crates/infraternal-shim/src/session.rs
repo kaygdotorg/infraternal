@@ -1101,6 +1101,7 @@ pub fn run_with_prestarted_login(
         pid,
         pin,
         config.login_worker_parent,
+        std::env::var_os(crate::login_handoff::HOME_VARIABLE).map(PathBuf::from),
     )?;
     run_configured(config, retention, group, Some(pty))
 }

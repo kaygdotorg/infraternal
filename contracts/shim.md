@@ -436,7 +436,10 @@ when it needs room for a new one.
 
 The shim keeps one fixed capability reply for an OSC 7501 query in a separate
 slot. Queued and deferred typing go first. The shim checks the foreground
-process group again before sending the reply. Repaint and raw replay cannot
+process group again before sending the reply. It also reads the terminal mode
+and drops the reply unless canonical input and echo are both off, so a reply
+never joins a typed line or fills the kernel's line buffer. A program must
+enter raw mode before it asks. Repaint and raw replay cannot
 produce a reply or update retained state. RIS clears all records. OSC 133 A
 and owned process exit clear working and blocked records. A queued status
 response can drain before the shim retires, up to the existing exit deadline.
@@ -456,4 +459,5 @@ only changes. All peers share the same limit of one sample attempt per
 second. An update that falls inside that interval waits for another live
 output batch or request. No timer runs between events. The sample never
 reads arguments. Only the session owner receives the OS-derived label.
-Consumers prefer a chosen name, then the program, then the folder.
+A missing account home affects only the `~` form of the folder. Consumers
+prefer a chosen name, then the program, then the folder.
