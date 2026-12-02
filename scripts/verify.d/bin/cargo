@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Set the verification artifact path at Cargo's CLI boundary (#685).
+set -euo pipefail
+args=("$@")
+index=0
+# Static builds put their cross-target rustflags before the Cargo subcommand.
+while [[ ${args[index]:-} == --config ]]; do
+    index=$((index + 2))
+done
+subcommand="${args[index]:-}"
+case "$subcommand" in
+    build|check|clippy|test|run|rustc)
+        target="${CARGO_TARGET_DIR:-$VERIFY_TARGET_DIR}"
+        options=()
+        # An explicit target from a nested caller takes precedence over the gate default.
+        for ((i=index+1; i<${#args[@]}; i++)); do
+            case "${args[i]}" in
+                --) break ;;
+                --target-dir) target="${args[i+1]}"; break ;;
+                --target-dir=*) target="${args[i]#*=}"; break ;;
+                *) continue ;;
+            esac
+        done
+        if [[ ${args[i]:-} != --target-dir && ${args[i]:-} != --target-dir=* ]]; then
+            options+=(--target-dir "$target")
+        fi
+        [[ "$target" == /* ]] || target="$PWD/$target"
+        if [[ "$subcommand" == test || "$subcommand" == run ]]; then
+            # Existing native fixtures read CARGO_TARGET_DIR at runtime. The
+            # runner supplies it only to the executed binary, after compilation.
+            runner="$(python3 -c 'import json,sys; print(json.dumps(["env", "CARGO_TARGET_DIR=" + sys.argv[1]], ensure_ascii=False))' "$target")"
+            options+=(--config "target.$VERIFY_CARGO_HOST.runner=$runner")
+        fi
+        export INFRATERNAL_BUILD_TARGET_DIR="$target"
+        args=("${args[@]:0:index+1}" "${options[@]}" "${args[@]:index+1}")
+        ;;
+esac
+unset CARGO_TARGET_DIR
+exec "$VERIFY_CARGO_BIN" "${args[@]}"

@@ -2,14 +2,43 @@
 """Check static gate dispatch and native runtime probes on both build hosts (#296)."""
 
 from pathlib import Path
+import os
 import subprocess
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def cargo_target_dispatch():
+    """Cargo receives the CLI path. Only the native runner receives the legacy variable."""
+    cargo = ROOT / "scripts/verify.d/bin/cargo"
+    with tempfile.TemporaryDirectory() as scratch:
+        target = str(Path(scratch) / "path with spaces")
+        env = dict(os.environ, VERIFY_CARGO_BIN="/bin/bash", VERIFY_TARGET_DIR=target,
+                   VERIFY_CARGO_HOST="x86_64-unknown-linux-gnu", CARGO_TARGET_DIR=target)
+        result = subprocess.run(
+            [str(cargo), "test", "--locked", "--", "--exact"],
+            env={**env, "VERIFY_CARGO_BIN": "/bin/echo"}, capture_output=True, text=True, check=True,
+        )
+        assert f"test --target-dir {target} " in result.stdout, result.stdout
+        assert f'"CARGO_TARGET_DIR={target}"' in result.stdout, result.stdout
+        assert result.stdout.rstrip().endswith("--locked -- --exact"), result.stdout
+        # A replacement executable records the environment passed to real Cargo.
+        recorder = Path(scratch) / "recorder"
+        recorder.write_text('#!/bin/sh\n[ "${CARGO_TARGET_DIR+x}" != x ] && printf "%s\\n" "$INFRATERNAL_BUILD_TARGET_DIR"\n')
+        recorder.chmod(0o700)
+        result = subprocess.run(
+            [str(cargo), "--config", "build.jobs=1", "build", "--target-dir", target],
+            env={**env, "VERIFY_CARGO_BIN": str(recorder)}, capture_output=True, text=True, check=True,
+        )
+        assert result.stdout.strip() == target, result.stdout
+    print("Cargo target path and compiler environment PASS")
+
+
 def main():
     """Exercise dispatch without compiling or executing foreign artifacts."""
+    cargo_target_dispatch()
     for host in ("x86_64", "aarch64"):
         for mode in ("final", "iterate"):
             result = subprocess.run(
