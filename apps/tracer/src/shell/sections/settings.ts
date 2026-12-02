@@ -45,9 +45,13 @@ const owned = ({ comp, group }: Spot): boolean => comp.id !== "developer" && gro
 /** One definition per settings page, so the sidebar and the layout address the same live item. */
 const kindFor = ({ comp, group }: Spot): string => `${comp.id}-${group.id}`;
 
+/** The product's shortcuts are live. The canvas-specific Toolbar settings are outside this shell. */
+const titleFor = ({ group }: Spot): string => group.id === "typing" ? "Shortcuts" : group.title;
+
 /** Page slugs follow the mockup, with shared product groups under their existing component. */
 function pathFor({ comp, group }: Spot): readonly string[] {
-  if (comp.id === "appearance" || group.id === "typing") return [group.id];
+  if (comp.id === "appearance") return [group.id];
+  if (group.id === "typing") return ["shortcuts"];
   if (comp.id === "about" && group.id === "version") return ["about"];
   return [comp.id, group.id];
 }
@@ -135,8 +139,10 @@ function mountPhoneTabs(body: HTMLElement, bar: NonNullable<SettingsDependencies
 
 /** Mounts supported Settings targets and publishes the same targets to the command palette. */
 export function registerSettings(registry: WindowRegistry, deps: SettingsDependencies): () => void {
+  /** Layout is offered when this shell can apply its window-edge choice. */
+  const supported = (spot: Spot): boolean => owned(spot) && (spot.group.id !== "layout" || deps.windowEdges !== undefined);
   /** Reads live visibility from the product source, including account and server capability changes. */
-  const available = (): Spot[] => spots(deps.rows.map()).filter(owned);
+  const available = (): Spot[] => spots(deps.rows.map()).filter(supported);
   let stopMeter: (() => void) | undefined;
   const meterListeners = new Set<() => void>();
   const tabBarTarget = { section: "settings", kind: "tab-bar", ref: "" };
@@ -180,10 +186,10 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
       const groups: ListGroup[] = deps.rows.map().flatMap((comp) => {
         const items = comp.groups.flatMap((group) => {
           const spot = { comp, group };
-          if (!owned(spot)) return [];
+          if (!supported(spot)) return [];
           const id = kindFor(spot);
           definitions.set(id, targetFor(spot));
-          return [{ id, title: group.title, icon: ICON_OF[comp.icon] }];
+          return [{ id, title: titleFor(spot), icon: ICON_OF[comp.icon] }];
         });
         return items.length ? [{ id: comp.id, heading: comp.title, items }] : [];
       });
@@ -256,14 +262,15 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
     },
   });
 
-  for (const spot of spots(SETTINGS_MAP).filter(owned)) {
+  for (const spot of spots(SETTINGS_MAP).filter(supported)) {
     const { comp, group } = spot;
+    const title = titleFor(spot);
     const kind = kindFor(spot);
     const route = suffixRoute(pathFor(spot), "optional");
     /** Checks the current capability before allowing a route or its setting row. */
     const isAvailable = (): boolean => available().some((item) => kindFor(item) === kind);
     registry.register({
-      section: "settings", kind, title: group.title, icon: ICON_OF[comp.icon],
+      section: "settings", kind, title, icon: ICON_OF[comp.icon],
       navigation: () => isAvailable() ? "" : undefined,
       route: {
         format: route.format,
@@ -276,11 +283,14 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         },
       },
       async mount(context) {
-        heading(context.body, group.title);
-        context.setTitle(group.title, comp.title);
+        heading(context.body, title);
+        context.setTitle(title, comp.title);
         if (!isAvailable()) {
           status(context.body, "This setting is unavailable.");
           return { dispose() {} };
+        }
+        if (group.id === "layout" && deps.windowEdges) {
+          return { dispose: mountWindowEdges(context.body, deps.windowEdges) };
         }
         const loading = status(context.body, "Loading settings…");
         try {
@@ -290,8 +300,8 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
           ]);
           if (context.signal.aborted) return { dispose() {} };
           loading.remove();
-          const stop = body.renderGroup(deps, context.body, context.id, spot, () => context.body.isConnected, themes && ((pane) => themes.mountShellThemeEditor(pane, context.stage)));
-          const edges = group.id === "layout" && deps.windowEdges ? mountWindowEdges(context.body, deps.windowEdges) : undefined;
+          const livePage: Spot = group.id === "typing" ? { comp, group: { ...group, panel: "shortcuts" } } : spot;
+          const stop = body.renderGroup(deps, context.body, context.id, livePage, () => context.body.isConnected, themes && ((pane) => themes.mountShellThemeEditor(pane, context.stage)));
           followHeading(context);
           const frame = context.target.ref ? requestAnimationFrame(() => {
             if (context.signal.aborted) return;
@@ -301,7 +311,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
               anchor?.scrollIntoView({ block: "start", behavior: "instant" });
             } else body.revealSetting(context.id, ref);
           }) : 0;
-          return { dispose() { cancelAnimationFrame(frame); edges?.(); stop(); } };
+          return { dispose() { cancelAnimationFrame(frame); stop(); } };
         } catch {
           loading.textContent = "Couldn't load these settings. Reopen the page to try again.";
           return { dispose() {} };
@@ -321,7 +331,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
     return [
       ...live.flatMap((spot) => {
         const icon = ICON_OF[spot.comp.icon];
-        const page = entry(spot.group.title, icon, targetFor(spot), spot.comp.title);
+        const page = entry(titleFor(spot), icon, targetFor(spot), spot.comp.title);
         if (!spot.group.themes) return [page];
         return [page, ...Array.from(THEME_GROUPS, ([id, label]) => entry(label, icon, targetFor(spot, id), "Appearance"))];
       }),
