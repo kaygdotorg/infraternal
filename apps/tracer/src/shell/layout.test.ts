@@ -90,7 +90,7 @@ test("phone projection shows one focused slot while desktop drop keeps a stable 
   expect(slot?.window.id).toBe(active.focus!);
   const { x, y, width, height } = slot!.rect;
   expect(previewStrip(desktop, x + width / 2, y + height / 2, 0, () => 0)?.drop)
-    .toEqual({ type: "layout", destination: { type: "centre", anchor: active.focus } });
+    .toEqual({ type: "layout", destination: { type: "centre", anchor: active.focus! } });
   const phone = projectStrip(active, { ...viewport, compact: true });
   expect(phone.columns).toHaveLength(0);
   expect(phone.covering?.window.id).toBe(active.focus!);

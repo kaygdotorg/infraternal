@@ -82,7 +82,7 @@ export function mountShellStrip(host: StripHost): ShellStrip {
   const covering = document.createElement("div");
   root.className = "sh-window-strip";
   track.className = "sh-window-track";
-  covering.className = "sh-window-column";
+  covering.className = "sh-column";
   covering.hidden = true;
   track.append(covering);
   root.append(track);
@@ -148,7 +148,7 @@ export function mountShellStrip(host: StripHost): ShellStrip {
         end: finishResize,
         reset() {
           const next = resizeAt(read(), read().total / 2);
-          const from = flip.measure(track.querySelectorAll<HTMLElement>(".sh-window-column > .ui-window"));
+          const from = flip.measure(track.querySelectorAll<HTMLElement>(".sh-column > .ui-window"));
           apply({ type: "resize", ...next });
           update();
           flip.play(from, true);
@@ -182,27 +182,33 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     }
     const animate = !placeChanged && !sizing && !host.compact() && !reduced.matches
       && lastLayout && lastLayout !== layout && divides(lastLayout, layout)
-      ? flip.measure(track.querySelectorAll<HTMLElement>(".sh-window-column > .ui-window")) : undefined;
+      ? flip.measure(track.querySelectorAll<HTMLElement>(".sh-column > .ui-window")) : undefined;
     lastLayout = layout;
     const gap = host.gap();
+    const minHeight = host.minHeight();
+    const minimums = new Map<string, number>();
+    for (const column of layout.columns) for (const item of column.windows) minimums.set(item.id, host.minWidth(item));
+    const minWidth = (item: ShellWindow): number => minimums.get(item.id) ?? 0;
     frame = projectStrip(layout, {
       width: root.clientWidth, height: root.clientHeight, gap, inset: host.inset(),
-      minHeight: host.minHeight(), compact: host.compact(), minWidth: host.minWidth,
+      minHeight, compact: host.compact(), minWidth,
     }, sizing?.resize);
     const previousCover = !covering.hidden;
     covering.hidden = !frame.covering;
     track.style.width = `${frame.surface.width + frame.overflow}px`;
     const usedColumns = new Set<string>();
     const usedHandles = new Set<string>();
+    let nextElement = track.firstElementChild;
     for (const [index, column] of layout.columns.entries()) {
       usedColumns.add(column.id);
       let element = columns.get(column.id);
       if (!element) {
         element = document.createElement("div");
-        element.className = "sh-window-column";
+        element.className = "sh-column";
         columns.set(column.id, element);
-        track.append(element);
       }
+      if (element !== nextElement) track.insertBefore(element, nextElement);
+      nextElement = element.nextElementSibling;
       const box = frame.columns[index];
       element.hidden = !box;
       if (box) position(element, box.rect);
@@ -222,14 +228,14 @@ export function mountShellStrip(host: StripHost): ShellStrip {
       if (!box || column.windows.some(({ provisional }) => provisional)) continue;
       const next = frame.columns[index + 1];
       const pair = next && frame.overflow < 1;
-      const minimum = Math.max(...column.windows.map(host.minWidth));
+      const minimum = Math.max(...column.windows.map(minWidth));
       const nextColumn = layout.columns[index + 1];
       if (next || frame.overflow >= 1) divider(`col:${column.id}${pair ? `:${next.id}` : ""}`, {
         divider: pair ? { type: "columns", first: column.id, second: next.id } : { type: "column", first: column.id },
         axis: "x", parent: track, x: box.rect.x + box.rect.width + gap / 2, y: box.rect.y, length: box.rect.height,
         value: box.rect.width, total: pair ? box.rect.width + next.rect.width : frame.inner.width,
         weight: pair ? column.width + nextColumn!.width : 1, minimum,
-        nextMinimum: pair ? Math.max(...nextColumn!.windows.map(host.minWidth)) : 0,
+        nextMinimum: pair ? Math.max(...nextColumn!.windows.map(minWidth)) : 0,
       }, usedHandles);
       for (let row = 0; row + 1 < box.windows.length; row++) {
         const top = box.windows[row]!;
@@ -238,7 +244,7 @@ export function mountShellStrip(host: StripHost): ShellStrip {
           divider: { type: "stack", first: top.window.id, second: bottom.window.id },
           axis: "y", parent: element, x: 0, y: top.rect.y - box.rect.y + top.rect.height + gap / 2, length: box.rect.width,
           value: top.rect.height, total: top.rect.height + bottom.rect.height, weight: top.window.share + bottom.window.share,
-          minimum: host.minHeight(), nextMinimum: host.minHeight(),
+          minimum: minHeight, nextMinimum: minHeight,
         }, usedHandles);
       }
     }
@@ -270,7 +276,7 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     apply({ type: "scroll", id: column.id });
   }
   root.addEventListener("wheel", wheel, { signal, passive: false });
-  if ("onscrollend" in root) root.addEventListener("scrollend", settled, { signal });
+  if (Reflect.has(root, "onscrollend")) root.addEventListener("scrollend", settled, { signal });
   else root.addEventListener("scroll", () => {
     if (scrollTimer !== undefined) clearTimeout(scrollTimer);
     scrollTimer = setTimeout(settled, 100);
@@ -284,7 +290,7 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     if (!item) return;
     if (drop.type === "workspace") { host.addToWorkspace?.(item, drop.id); return; }
     if (drop.type === "maximise") { if (window) apply({ type: "maximise", id: window.id }, place); return; }
-    const rects = flip.measure(track.querySelectorAll<HTMLElement>(".sh-window-column > .ui-window"));
+    const rects = flip.measure(track.querySelectorAll<HTMLElement>(".sh-column > .ui-window"));
     const column = crypto.randomUUID();
     const changed = window ? apply({ type: "move", id: window.id, column, to: drop.destination }, place)
       : apply({ type: "insert", id: crypto.randomUUID(), target: item, column, to: drop.destination }, place);
@@ -293,7 +299,7 @@ export function mountShellStrip(host: StripHost): ShellStrip {
   }
 
   /** Start a pointer-owned drag. The guard keeps all unrelated controls quiet until release. */
-  function drag(first: PointerEvent, window?: ShellWindow, target?: ShellTarget, label?: string): void {
+  function drag(first: PointerEvent, moving?: ShellWindow, target?: ShellTarget, label?: string): void {
     if (cancelDrag || host.compact() || !root.isConnected || !frame) return;
     const place = host.layout.current().current;
     let bounds = root.getBoundingClientRect();
@@ -303,7 +309,7 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     guard.className = "sh-window-drag-guard";
     preview.className = "sh-window-preview";
     ghost.className = "ui-pill sh-window-ghost";
-    ghost.textContent = label?.trim() || window?.target.kind || target?.kind || "Window";
+    ghost.textContent = label?.trim() || moving?.target.kind || target?.kind || "Window";
     guard.setAttribute("aria-hidden", "true");
     preview.setAttribute("aria-hidden", "true");
     ghost.setAttribute("aria-hidden", "true");
@@ -320,7 +326,7 @@ export function mountShellStrip(host: StripHost): ShellStrip {
       const { clientX, clientY } = event;
       const workspace = host.workspaceAt?.(clientX, clientY);
       const at = workspace ? undefined : previewStrip(frame, clientX - bounds.left, clientY - bounds.top, root.scrollLeft,
-        (id) => columns.get(id)?.scrollTop ?? 0, window?.id);
+        (id) => columns.get(id)?.scrollTop ?? 0, moving?.id);
       drop = workspace ? { type: "workspace", id: workspace.id } : at?.drop;
       const rect = workspace?.rect ?? (at ? { ...at.rect, x: bounds.left + at.rect.x, y: bounds.top + at.rect.y } : undefined);
       preview.hidden = !rect;
@@ -361,17 +367,17 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     }
     cancelDrag = stop;
     const opts = { signal: dragEvents.signal, capture: true };
-    globalThis.addEventListener("pointermove", move, opts);
-    globalThis.addEventListener("pointerup", (event) => {
+    window.addEventListener("pointermove", move, opts);
+    window.addEventListener("pointerup", (event) => {
       if (event.pointerId !== first.pointerId) return;
       paintDrag(event);
       stop();
-      if (drop) commitDrop(drop, place, window, target);
+      if (drop) commitDrop(drop, place, moving, target);
     }, opts);
-    globalThis.addEventListener("pointercancel", stop, opts);
-    globalThis.addEventListener("blur", stop, opts);
-    globalThis.addEventListener("resize", () => { bounds = root.getBoundingClientRect(); }, opts);
-    globalThis.addEventListener("keydown", (event) => {
+    window.addEventListener("pointercancel", stop, opts);
+    window.addEventListener("blur", stop, opts);
+    window.addEventListener("resize", () => { bounds = root.getBoundingClientRect(); }, opts);
+    window.addEventListener("keydown", (event) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
@@ -392,7 +398,7 @@ export function mountShellStrip(host: StripHost): ShellStrip {
       press = active;
       /** The press owns listeners only until it becomes a drag or is released. */
       function release(): void { active.abort(); if (press === active) press = undefined; }
-      globalThis.addEventListener("pointermove", (event) => {
+      window.addEventListener("pointermove", (event) => {
         if (event.pointerId !== start.pointerId || Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) < 6) return;
         release();
         const window = host.layout.active().columns.flatMap((column) => column.windows).find((item) => item.id === id);
@@ -400,8 +406,8 @@ export function mountShellStrip(host: StripHost): ShellStrip {
         suppressClick = true;
         drag(event, window, undefined, element.textContent?.trim());
       }, { signal: active.signal });
-      globalThis.addEventListener("pointerup", release, { signal: active.signal });
-      globalThis.addEventListener("pointercancel", release, { signal: active.signal });
+      window.addEventListener("pointerup", release, { signal: active.signal });
+      window.addEventListener("pointercancel", release, { signal: active.signal });
     }, { signal: owned.signal });
     element.addEventListener("click", (event) => {
       if (!event.detail || !suppressClick) return;
