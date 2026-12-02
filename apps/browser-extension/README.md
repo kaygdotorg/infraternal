@@ -37,7 +37,9 @@ Use a stable update feed on the public site. Test install of version N
 and a browser-driven update to N+1 on each supported channel. Confirm
 that the profile identity, Pause, and site grant persist. Test a missing
 package and an invalid signature. Release fixes at a higher version so
-the automatic updater can deliver them. Browser update checks are
+the automatic updater can deliver them. The preview compiles one node
+address into each build. For a shared release, let the person choose
+their node at setup and approve that exact origin. Browser update checks are
 periodic. Verify the installed version before switching the test node.
 
 Later public listings can coexist with the website downloads. An
@@ -65,7 +67,7 @@ The product calls `src/tab.ts` from the account and terminal actions. A linked p
 
 The extension opens a peer on an approved terminal action. Closing or hiding the tab, removing host permission, pausing or signing out cancels admission and closes active sockets. MV3 background eviction also closes the path. The next approved action can wake a fresh context. The extension uses no idle timer. J1556's shared engine currently runs a 10-second WireGuard timer while a socket is open. If a stop happens during the shared relay handshake, the adapter closes a late socket when that handshake settles. An abort hook in the shared handshake is needed to cancel that interval immediately.
 
-Clipboard still requires the viewer intent handoff. Limit it to text, request read and write separately on the action that needs each permission, and bind the operation to the focused live viewer. Chromium needs a temporary offscreen clipboard document for background reads on the first supported versions. Firefox can use the background document. Close the offscreen document after the operation. Keep the keyboard clipboard path in the tab and use no polling. See the [J1567 clipboard measurements](https://git.kayg.org/kayg/infraternal/src/branch/j1567-clipboard-probe/research/clipboard-probe/REPORT.md).
+Clipboard still requires the viewer intent handoff. The proposed first scope is text in the focused live viewer, with separate read and write grants on the action that uses them. The owner has yet to choose the scope. Chromium needs a temporary offscreen clipboard document for background reads on the first supported versions. Firefox can use the background document. Close the offscreen document after the operation. Keep the keyboard clipboard path in the tab and use no polling. See the [J1567 clipboard measurements](https://git.kayg.org/kayg/infraternal/src/branch/j1567-clipboard-probe/research/clipboard-probe/REPORT.md).
 
 ## Ordinary mesh URLs
 
