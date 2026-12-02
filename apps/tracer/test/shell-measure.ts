@@ -62,7 +62,7 @@ export function measure(page: Page): Promise<Measures> {
       const content = first(".sh-content", win);
       put("content", content, "x y right bottom pad", box);
       put("group label", content && first(".ui-kv-group, .group-label", content), `x h ${text}`, box);
-      const card = content && first(".ui-row-card, .ui-kv-section, .ui-grouped-list", content);
+      const card = content && (first(".ui-row-card", content) ?? first(".ui-kv-section, .ui-grouped-list", content));
       put("card", card, "x right radius border", box);
       const row = content && first(".ui-grouped-row", content);
       put("list row", row, `x right h pad gap ${text}`, box);

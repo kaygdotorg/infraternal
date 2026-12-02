@@ -131,9 +131,9 @@
 .sh-root .sh-content > :is(.ui-kv, .ui-grouped-list):not(:is(.ui-kv, .ui-grouped-list) ~ *) > :first-child > .ui-kv-group:first-child,
 .sh-root .sh-content > :is(.sh-group, .ui-grouped-section):not(:is(.sh-group, .ui-grouped-section) ~ *) > :is(.ui-kv-group, .ui-ts-title):first-child { margin-top: 0; }
 .sh-root .ui-grouped-section + .ui-grouped-section { margin-top: 0; }
-.sh-approval-banner { margin: 0 0 var(--sh-space-12); padding: var(--sh-space-12) var(--sh-space-16); border-radius: var(--sh-radius, 0.75rem); background: color-mix(in oklab, var(--fg) 5%, transparent); color: var(--fg); font-size: var(--text-body); }
-.sh-approval-banner[data-state="approved"] { background: color-mix(in oklab, var(--ok) 14%, transparent); }
-.sh-approval-banner[data-state="refused"], .sh-approval-banner[data-state="unavailable"] { background: color-mix(in oklab, var(--danger) 12%, transparent); }
+.sh-root .sh-content > .sh-approval-banner { margin: 0 0 var(--sh-space-12); padding: var(--sh-space-12) var(--sh-space-16); border-radius: var(--sh-radius, 0.75rem); background: color-mix(in oklab, var(--fg) 5%, transparent); color: var(--fg); font-size: var(--text-body); line-height: 1.45; }
+.sh-root .sh-content > .sh-approval-banner[data-state="approved"] { background: color-mix(in oklab, var(--ok) 14%, transparent); }
+.sh-root .sh-content > .sh-approval-banner:is([data-state="refused"], [data-state="unavailable"]) { background: color-mix(in oklab, var(--danger) 12%, transparent); }
 .sh-approval-note { margin: var(--sh-space-8) 0 var(--sh-space-12); color: var(--fg-2); font-size: var(--text-secondary); }
 .sh-approval > .ui-impact { margin-block: var(--sh-space-16); }
 @media (pointer: coarse) { .sh-root .ui-row-card { --ui-row-separator-inset: var(--sh-row-pad); } }
@@ -236,7 +236,7 @@
 .sh-root[data-phone] .ui-window-head { display: none; }
 .sh-root[data-phone] .sh-body > .sh-live-body { margin-block: env(safe-area-inset-top) var(--sh-dock-height, 6rem); padding-block-start: 0; }
 /* A terminal fills a phone down to the dock, and its first line clears the status bar (or keeps the page inset without one). */
-.sh-root[data-phone] .sh-live-body .terminal-host { padding-block-start: max(0px, calc(var(--sh-inset) - env(safe-area-inset-top))); }
+.sh-root[data-phone] .sh-live-body .terminal-host { padding-block: max(0px, calc(var(--sh-inset) - env(safe-area-inset-top))) var(--sh-space-8); }
 .sh-root[data-phone] .sh-body { --sh-title-top: 0px; --sh-clear: calc(max(var(--sh-space-16), env(safe-area-inset-top)) + var(--sh-lh-h1) + var(--sh-content-gap)); }
 .sh-root[data-phone] .sh-body:has(> .sh-h1[hidden]) { --sh-clear: max(var(--sh-space-16), env(safe-area-inset-top)); }
 .sh-root[data-phone] .sh-h1 { padding-top: max(var(--sh-space-16), env(safe-area-inset-top)); }

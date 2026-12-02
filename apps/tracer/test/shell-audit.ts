@@ -208,6 +208,7 @@ async function openPort(page: Page, row: Row): Promise<void> {
   const key = { id: "key_8f12", device: "Build runner", scopes: ["mesh:read"], expires_at: 2_000_000_000, active: true };
   await page.route("**/auth/api-list", (route) => row.hash?.endsWith("?error") ? route.fulfill({ status: 500, json: {} }) : route.fulfill({ json: row.hash?.endsWith("?empty") ? [] : [key] }));
   await page.route("**/auth/action-approval-review", (route) => route.fulfill({ json: { user_id: "fixture-owner", requester: "owner", device: "Build runner", reported_surface: "CLI", observed_source: null, user_code: "AAAA-AAAA", expires: 2_000_000_000, action: { kind: "role", username: "operator", role: "admin", effect: "Can manage machines." } } }));
+  await page.route("**/auth/action-approve-start", (route) => route.fulfill({ json: { ceremony: "fixture", user_id: "fixture-owner", options: { publicKey: {} } } }));
   await page.route(/\/auth\/action-approval-refuse$/, (route) => route.fulfill({ json: { state: "refused" } }));
   if (row.hash === "approval") await page.route("**/auth/session", (route) => route.fulfill({ json: { user_id: "fixture-owner", hostname: "fixture", username: "owner" } }));
   await page.addInitScript(([size]) => {
