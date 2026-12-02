@@ -2240,11 +2240,12 @@ export class TerminalClient {
         this.wakeTerminal();
         this.terminal.resize(cols, rows);
       } else {
-        // The grid already has the fitted size, so no resize event follows. Report it here when the attach has not
-        // sent it yet (the first fit), or when the pixels of the same grid changed (a new font at a capped grid).
+        // The grid already has the fitted size, so no resize event follows. Measure it here on the first fit, even
+        // before the attach: the attach sends `lastSize`, and the constructor's default has no pixels (0x0). Also
+        // measure when the pixels of the same grid changed (a new font at a capped grid). Send only when attached.
         const size = this.terminalSize(cols, rows);
         const pixelsChanged = !first && (size.pxW !== this.lastSize.pxW || size.pxH !== this.lastSize.pxH);
-        if ((first && this.attached) || pixelsChanged) {
+        if (first || pixelsChanged) {
           this.lastSize = size;
           if (this.attached) this.sendFrame(this.streamId, { type: "Resize", ...this.lastSize });
         }
