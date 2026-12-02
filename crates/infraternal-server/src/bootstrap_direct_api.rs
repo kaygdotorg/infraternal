@@ -30,7 +30,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Permit several SSH idle windows for validation and key generation between receipts.
 const STAGING_IDLE: Duration = Duration::from_secs(90);
 /// The whole staging stage, however many receipts advance. Release files are tens of MiB.
-const STAGING_TOTAL: Duration = Duration::from_secs(1200);
+const STAGING_TOTAL: Duration = Duration::from_mins(20);
 /// After the invitation, the target must report service startup.
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 

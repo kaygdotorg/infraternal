@@ -75,7 +75,7 @@ fn rig(root: &Path, key: &str) -> TrustedOpenSsh {
              echo 'debug1: sshconnect.c:ssh_connect_direct():522 (bin=ssh, pid=1): Connecting to fixture [127.0.0.1] port 22.' >&2\n\
              echo 'debug1: sshconnect.c:verify_host_key():1514 (bin=ssh, pid=1): Server host key: ssh-ed25519 {key}' >&2\n\
              sleep 1\n\
-             INFRATERNAL_PROMPT_FIXTURE=\"$INFRATERNAL_SSH_ASKPASS_SOCKET\" \"$SSH_ASKPASS\" 'password: '\n\
+             INFRATERNAL_PROMPT_FIXTURE=\"$INFRATERNAL_SSH_ASKPASS_SOCKET\" \"$SSH_ASKPASS\" \"user@fixture's password: \"\n\
              echo $? > '{root}/delivered'\n\
              echo 'Permission denied (password).' >&2\n\
              exit 255\n",
@@ -110,14 +110,19 @@ fn password() -> Credentials {
 /// Control: the saved peer and key release the password. Without this the refusals below prove nothing.
 async fn the_saved_peer_and_key_receive_the_password() {
     let scratch = common::scratch();
-    let root = scratch.join(format!("g-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+    let root = scratch.join(format!(
+        "g-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
     let trust = rig(&root, &saved_key());
     let destination = Destination::parse("user@fixture.invalid").unwrap();
     let _ = trust
         .open_direct(destination, password(), Some(&saved("fixture.invalid")))
         .await;
     assert_eq!(
-        std::fs::read_to_string(root.join("delivered")).unwrap().trim(),
+        std::fs::read_to_string(root.join("delivered"))
+            .unwrap()
+            .trim(),
         "0",
         "the matching target must receive the password"
     );
@@ -128,7 +133,10 @@ async fn the_saved_peer_and_key_receive_the_password() {
 /// A trusted host with another key never receives the password, and the failure says the target changed.
 async fn a_changed_host_key_never_receives_the_password() {
     let scratch = common::scratch();
-    let root = scratch.join(format!("g-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+    let root = scratch.join(format!(
+        "g-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
     let trust = rig(&root, &other_key());
     let destination = Destination::parse("user@fixture.invalid").unwrap();
     let failure = trust
@@ -137,7 +145,10 @@ async fn a_changed_host_key_never_receives_the_password() {
         .err()
         .expect("a changed key must refuse");
     assert_eq!(failure.kind, FailureKind::HostKey, "{failure:?}");
-    assert!(failure.to_string().contains("differs from the saved setup"), "{failure}");
+    assert!(
+        failure.to_string().contains("differs from the saved setup"),
+        "{failure}"
+    );
     // The stand-in would have written the status after its one second pause.
     std::thread::sleep(Duration::from_millis(1500));
     assert!(
@@ -151,7 +162,10 @@ async fn a_changed_host_key_never_receives_the_password() {
 /// An alias that now selects another host refuses before any SSH process starts.
 async fn a_retargeted_alias_refuses_before_ssh_starts() {
     let scratch = common::scratch();
-    let root = scratch.join(format!("g-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+    let root = scratch.join(format!(
+        "g-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
     let trust = rig(&root, &saved_key());
     let destination = Destination::parse("user@fixture.invalid").unwrap();
     let failure = trust

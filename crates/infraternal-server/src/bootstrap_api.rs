@@ -501,7 +501,7 @@ async fn scoped_root_challenge(
 /// approval challenge is an answer; an admitted call is refused too, since no approval has been
 /// claimed here.
 #[cfg(feature = "remote")]
-pub(super) async fn root_challenge(
+async fn root_challenge(
     api: &Api,
     identity: &AuthorizedKey,
     surface: Surface,
