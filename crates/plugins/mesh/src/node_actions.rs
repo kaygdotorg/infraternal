@@ -567,7 +567,7 @@ impl AgentPlugin for MeshNodePlugin {
     fn control_actions(&self) -> &'static [ActionDef] {
         #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
         {
-            return &CREDENTIAL_PROXY_CONTROL_ACTIONS;
+            &CREDENTIAL_PROXY_CONTROL_ACTIONS
         }
         #[cfg(not(all(feature = "credential-proxy", target_os = "linux")))]
         CONTROL_ACTIONS

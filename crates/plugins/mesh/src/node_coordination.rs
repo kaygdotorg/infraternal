@@ -383,40 +383,36 @@ async fn push_credential_proxy(
     if channel.is_server() {
         return true;
     }
-    let target = match binding {
-        Some(node) => {
-            let Some(version) = installed.map(Snapshot::proxy_revision) else {
-                return true;
-            };
-            if !refresh
-                && sent
-                    .as_ref()
-                    .is_some_and(|(id, known, _)| *id == node && *known == version)
-            {
-                return true;
-            }
-            let Some(assignment) = store.credential_proxy_assignment(node).await else {
-                return false;
-            };
-            (node, version, assignment)
+    let (node, version, assignment) = if let Some(node) = binding {
+        let Some(version) = installed.map(Snapshot::proxy_revision) else {
+            return true;
+        };
+        if !refresh
+            && sent
+                .as_ref()
+                .is_some_and(|(id, known, _)| *id == node && *known == version)
+        {
+            return true;
         }
-        None => {
-            let Some((node, _, _)) = sent else {
-                return true;
-            };
-            (
-                *node,
-                0,
-                Assignment {
-                    node: node.0,
-                    generation: 0,
-                    assigned: false,
-                    grants: Vec::new(),
-                },
-            )
-        }
+        let Some(assignment) = store.credential_proxy_assignment(node).await else {
+            return false;
+        };
+        (node, version, assignment)
+    } else {
+        let Some((node, _, _)) = sent else {
+            return true;
+        };
+        (
+            *node,
+            0,
+            Assignment {
+                node: node.0,
+                generation: 0,
+                assigned: false,
+                grants: Vec::new(),
+            },
+        )
     };
-    let (node, version, assignment) = target;
     let Ok(mut input) = serde_json::to_vec(&assignment) else {
         return false;
     };

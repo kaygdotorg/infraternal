@@ -12,7 +12,12 @@ fn bearer_headers_use_only_the_reviewed_destination() {
     let request = request(&target, "POST", &key, Bytes::from_static(b"{}")).unwrap();
     let injected = request.headers().get(header::AUTHORIZATION).unwrap();
     assert!(injected.is_sensitive());
-    assert!(injected.as_bytes().strip_prefix(b"Bearer ") == Some(key.value.as_bytes()));
+    assert!(
+        injected
+            .as_bytes()
+            .strip_prefix(b"Bearer ")
+            .is_some_and(|received| received == key.value.as_bytes())
+    );
     assert_eq!(request.uri().to_string(), "/v1/status");
     assert_eq!(request.headers()[header::HOST], "api.example.com");
 }
@@ -28,7 +33,11 @@ fn basic_authentication_keeps_value_out_of_request_debug() {
     assert_eq!(name, header::AUTHORIZATION);
     let encoded = value.as_bytes().strip_prefix(b"Basic ").unwrap();
     let decoded = Zeroizing::new(STANDARD.decode(encoded).unwrap());
-    assert!(decoded.strip_prefix(b"release:") == Some(key.value.as_bytes()));
+    assert!(
+        decoded
+            .strip_prefix(b"release:")
+            .is_some_and(|received| received == key.value.as_bytes())
+    );
     assert!(value.is_sensitive());
     assert!(!format!("{value:?}").contains(std::str::from_utf8(encoded).unwrap()));
 }
@@ -46,7 +55,8 @@ fn custom_key_header_cannot_change_host_or_request_framing() {
     };
     let (name, value) = authorization_header(&key).unwrap();
     assert_eq!(name.as_str(), "x-api-key");
-    assert!(value.as_bytes() == key.value.as_bytes());
+    let has_key_value = value.as_bytes() == key.value.as_bytes();
+    assert!(has_key_value);
     assert!(value.is_sensitive());
 }
 

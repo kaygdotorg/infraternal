@@ -25,7 +25,8 @@ fn reopens_a_node_key_and_keeps_its_destination_binding() {
     let stored = vault
         .for_destination("release", &allowed, None, 101)
         .unwrap();
-    assert!(stored.value.as_str() == value.as_str());
+    let has_saved_value = stored.value.as_str() == value.as_str();
+    assert!(has_saved_value);
     assert_eq!(stored.injection, Injection::Bearer);
     let denied = endpoint("GET", "https://other.example.com/status");
     assert!(matches!(

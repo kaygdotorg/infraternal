@@ -197,7 +197,11 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
         .await
         .unwrap()
         .unwrap();
-    assert!(found.strip_prefix(b"Bearer ") == Some(value.as_bytes()));
+    assert!(
+        found
+            .strip_prefix(b"Bearer ")
+            .is_some_and(|received| received == value.as_bytes())
+    );
     let rows = proxy.recent_uses().unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].result, UseResult::Started);
