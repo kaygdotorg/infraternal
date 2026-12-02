@@ -432,7 +432,7 @@ fn extend_secrets_plugin(
     mut plugin: PluginDefinition,
     actions: impl IntoIterator<Item = ActionDefinition>,
 ) -> PluginDefinition {
-    plugin.description = "Manage encrypted vaults and credential proxy access.".to_owned();
+    "Manage encrypted vaults and credential proxy access.".clone_into(&mut plugin.description);
     plugin.actions.extend(actions);
     plugin
 }
