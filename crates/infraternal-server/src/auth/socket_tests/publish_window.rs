@@ -170,7 +170,7 @@ async fn exercise_publication_removal(expire_in_node_queue: bool) {
         .await
         .unwrap();
         server.abort();
-        assert!(pending_rows.is_empty());
+        assert_eq!(pending_rows, Vec::new());
         assert_eq!(
             refusal_rows,
             [
