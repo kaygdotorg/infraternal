@@ -105,7 +105,6 @@ pub(crate) async fn prune_audit(pool: &SqlitePool, now: i64) -> Result<(), sqlx:
         .bind(READ_AUDIT_MAX_ROWS)
         .execute(&mut *tx)
         .await?;
-    keys::prune_key_activity(&mut tx, now).await?;
     // A dead key's `expires_at` is its expiry or revocation time. Past the audit bound no
     // row names it any more, and a later call with it is simply an unknown bearer.
     sqlx::query("DELETE FROM api_keys WHERE dead=1 AND expires_at<?")

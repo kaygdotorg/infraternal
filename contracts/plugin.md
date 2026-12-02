@@ -109,9 +109,9 @@ Key metadata omits join history when the server has no recorded joins.
 review the key name and effect. Confirm the name once. Send the same ID with
 `dry_run:false` and the review token. The token is single use, lasts 120
 seconds, and is bound to the caller and exact key ID. A retry can review
-the same ID. A confirmed revoke makes the key permanently inactive, even if
-a shorter lifetime policy already makes it unusable. A foreign or unknown
-ID returns 404.
+the same ID for 90 days from the first revoke. A confirmed revoke makes the
+key permanently inactive, even if a shorter lifetime policy already makes it
+unusable. A foreign or unknown ID returns 404.
 
 A same-origin session can use `POST /auth/api-list` and
 `POST /auth/api-revoke` for the same account. Review and commit use the

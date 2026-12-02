@@ -207,6 +207,100 @@ async fn confirmed_revoke_tombstones_a_policy_inactive_key() {
     );
 }
 
+/// Keep a newly revoked key's retry receipt for 90 days, even when its old deadline lapsed earlier.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn recent_revocation_survives_pruning_of_the_original_expiry() {
+    let f = fixture().await;
+    let id = insert_key(
+        &f.auth.pool,
+        "old-key-fixture",
+        &f.user,
+        "runner",
+        &["status:read"],
+        NOW,
+        NOW + 3600,
+    )
+    .await;
+    sqlx::query("UPDATE api_keys SET expires_at=? WHERE token_hash=?")
+        .bind(NOW - 91 * 86_400)
+        .bind(&id)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    revoke_fixture_key(&f.auth, &f.session, &id, NOW).await;
+    crate::api_actions::prune_audit(&f.auth.pool, NOW + 1)
+        .await
+        .unwrap();
+    let review = f
+        .auth
+        .api_revoke(&f.session, &id, true, None, NOW + 1)
+        .await
+        .unwrap()
+        .expect("a newly revoked target must still be reviewable");
+    let retry = f
+        .auth
+        .api_revoke(
+            &f.session,
+            &id,
+            false,
+            review["review_token"].as_str(),
+            NOW + 1,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry["revoked"], false);
+    let (stamp, count): (i64, i64) = sqlx::query_as(
+        "SELECT expires_at,(SELECT count(*) FROM mesh_audit WHERE action='keys.revoke' AND resource=?) FROM api_keys WHERE token_hash=?",
+    ).bind(&id).bind(&id).fetch_one(&f.auth.pool).await.unwrap();
+    assert_eq!((stamp, count), (NOW, 1));
+}
+
+/// The persisted high-water mark applies to key activity and leaves the browser session live.
+#[tokio::test]
+async fn future_api_key_clock_does_not_expire_a_live_browser_session() {
+    let f = fixture().await;
+    let id = insert_key(
+        &f.auth.pool,
+        "clock-fixture",
+        &f.user,
+        "runner",
+        &["status:read"],
+        NOW,
+        NOW + 3600,
+    )
+    .await;
+    sqlx::query("UPDATE server_settings SET api_key_time_high_water=?")
+        .bind(NOW + SESSION + 3600)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    assert!(f.auth.session(&f.session, NOW).await.is_ok());
+    assert_eq!(f.auth.api_list(&f.session, NOW).await.unwrap(), json!([]));
+    let review = f
+        .auth
+        .api_revoke(&f.session, &id, true, None, NOW)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(review["active"], false);
+    assert_eq!(review["revocable"], true);
+    let outcome = f
+        .auth
+        .api_revoke(&f.session, &id, false, review["review_token"].as_str(), NOW)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome["revoked"], true);
+    let audit_time: i64 =
+        sqlx::query_scalar("SELECT occurred_at FROM mesh_audit WHERE action='keys.revoke'")
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert_eq!(audit_time, NOW);
+}
+
 /// List bounded pages after filtering retained and expired rows in SQLite.
 #[tokio::test]
 async fn key_inventory_pages_filter_retained_rows_and_prune_old_activity() {

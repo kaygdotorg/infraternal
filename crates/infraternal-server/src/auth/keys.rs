@@ -45,6 +45,12 @@ struct KeyTarget {
     dead: bool,
 }
 
+/// A key high-water mark can be ahead of the browser session and audit clock.
+struct KeyClock {
+    wall: i64,
+    deadline: i64,
+}
+
 /// Use the same effective deadline for inventory, target review and bearer liveness.
 /// Caller-supplied values are bound outside the statement.
 macro_rules! effective_deadline {
@@ -61,11 +67,11 @@ impl KeyActor {
         tx: &mut Transaction<'_, Sqlite>,
         person: &str,
         #[cfg_attr(not(feature = "remote"), allow(unused_variables))] scope: &str,
-        now: i64,
+        clock: &KeyClock,
     ) -> Result<()> {
         let live: bool = match self {
             Self::Session(id) => {
-                require_live_session_tx(tx, id, person, now).await?;
+                require_live_session_tx(tx, id, person, clock.wall).await?;
                 sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND removed_at IS NULL)",
                 )
@@ -85,7 +91,7 @@ impl KeyActor {
                 ))
                 .bind(id)
                 .bind(person)
-                .bind(now)
+                .bind(clock.deadline)
                 .bind(scope)
                 .fetch_one(&mut **tx)
                 .await?
@@ -113,15 +119,16 @@ impl KeyActor {
     }
 }
 
-/// Prevent a clock rollback from making a key appear live again. Take the time after opening
-/// the transaction so a request waiting for the writer cannot carry stale authority.
-async fn snapshot_time(tx: &mut Transaction<'_, Sqlite>, now: i64) -> Result<i64> {
-    Ok(sqlx::query_scalar(
-        "SELECT MAX(?,unixepoch(),api_key_time_high_water) FROM server_settings WHERE id=1",
+/// Sample both clocks once inside the transaction. Only key deadlines use the high-water mark.
+async fn snapshot_time(tx: &mut Transaction<'_, Sqlite>, now: i64) -> Result<KeyClock> {
+    let (wall, deadline) = sqlx::query_as(
+        "SELECT MAX(?1,unixepoch()),MAX(?1,unixepoch(),api_key_time_high_water)
+         FROM server_settings WHERE id=1",
     )
     .bind(now)
     .fetch_one(&mut **tx)
-    .await?)
+    .await?;
+    Ok(KeyClock { wall, deadline })
 }
 
 /// The key primary index finds at most one row. Resolve ownership before returning metadata
@@ -276,19 +283,23 @@ impl Auth {
             return Err(Error::Invalid);
         }
         let mut tx = self.pool.begin().await?;
-        let now = snapshot_time(&mut tx, now).await?;
+        let clock = snapshot_time(&mut tx, now).await?;
         actor
             .require_live(
                 &mut tx,
                 person,
                 KEYS_LIST.api_scope.unwrap_or_default(),
-                now,
+                &clock,
             )
             .await?;
-        let page = inventory_page(&mut tx, person, after, now).await?;
+        let page = inventory_page(&mut tx, person, after, clock.deadline).await?;
         tx.commit().await?;
         if matches!(actor, KeyActor::Session(_)) {
-            self.audit_browser_inventory(person, now).await?;
+            self.audit_browser_inventory(person, clock.wall).await?;
+        } else if self.key_audit_due(clock.wall) {
+            // Leave the full Activity scan off the common API action path.
+            let tx = begin_immediate(&self.pool).await?;
+            self.finish_key_audit(tx, clock.wall).await?;
         }
         Ok(page)
     }
@@ -305,16 +316,16 @@ impl Auth {
             return Err(Error::Invalid);
         }
         let mut tx = self.pool.begin().await?;
-        let now = snapshot_time(&mut tx, now).await?;
+        let clock = snapshot_time(&mut tx, now).await?;
         actor
             .require_live(
                 &mut tx,
                 person,
                 KEYS_REVOKE.api_scope.unwrap_or_default(),
-                now,
+                &clock,
             )
             .await?;
-        let key = lookup_target(&mut tx, person, id, now).await?;
+        let key = lookup_target(&mut tx, person, id, clock.deadline).await?;
         tx.commit().await?;
         Ok(key.map(|key| {
             json!({
@@ -343,26 +354,30 @@ impl Auth {
         let id = id.to_owned();
         crate::completion::DetachOnDrop::new(Box::pin(async move {
             let mut tx = begin_immediate(&auth.pool).await?;
-            let now = snapshot_time(&mut tx, now).await?;
-            actor.require_live(&mut tx, &person, KEYS_REVOKE.api_scope.unwrap_or_default(), now).await?;
-            let Some(key) = lookup_target(&mut tx, &person, &id, now).await? else {
+            let clock = snapshot_time(&mut tx, now).await?;
+            actor.require_live(&mut tx, &person, KEYS_REVOKE.api_scope.unwrap_or_default(), &clock).await?;
+            let Some(key) = lookup_target(&mut tx, &person, &id, clock.deadline).await? else {
                 return Ok(None);
             };
-            if !key.dead {
-                sqlx::query("UPDATE api_keys SET dead=1,expires_at=MIN(expires_at,?) WHERE token_hash=? AND user_id=?")
-                    .bind(now)
+            let occurred_at = if key.dead {
+                clock.wall
+            } else {
+                // The dead row keeps the retry receipt for 90 days from the first revoke.
+                let revoked_at: i64 = sqlx::query_scalar("UPDATE api_keys SET dead=1,expires_at=MAX(?,unixepoch()) WHERE token_hash=? AND user_id=? RETURNING expires_at")
+                    .bind(clock.wall)
                     .bind(&key.id)
                     .bind(&person)
-                    .execute(&mut *tx)
+                    .fetch_one(&mut *tx)
                     .await?;
-                audit_revocation(&mut tx, &actor, &person, &key.id, now).await?;
-            }
+                audit_revocation(&mut tx, &actor, &person, &key.id, revoked_at).await?;
+                revoked_at
+            };
             if let Some(audit_id) = audit_id {
                 let result = if key.dead { "already_inactive" } else { "revoked" };
                 let changed = sqlx::query("UPDATE api_action_audit SET state='complete',target_id=?,result=?,completed_at=? WHERE id=? AND key_id=? AND person_id=? AND action_id='keys.revoke' AND target_id IS NULL AND state='pending'")
                     .bind(&key.id)
                     .bind(result)
-                    .bind(now)
+                    .bind(occurred_at)
                     .bind(audit_id)
                     .bind(actor.key_id())
                     .bind(&person)
@@ -373,7 +388,7 @@ impl Auth {
                     return Err(Error::Denied);
                 }
             }
-            auth.finish_key_audit(tx, now).await?;
+            auth.finish_key_audit(tx, occurred_at).await?;
             if !key.dead {
                 auth.revocations.publish(&person, None);
             }
@@ -389,18 +404,27 @@ impl Auth {
         sqlx::query(
             "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
              SELECT ?,'keys.list','',0,?,'{\"source\":\"web\",\"outcome\":\"allowed\"}'
-             WHERE NOT EXISTS(SELECT 1 FROM mesh_audit WHERE user_id=? AND action='keys.list' AND occurred_at>=?)",
+             WHERE COALESCE((SELECT occurred_at FROM mesh_audit
+               WHERE user_id=? AND action='keys.list' ORDER BY id DESC LIMIT 1), -1)<?",
         )
-        .bind(person).bind(now).bind(person).bind(now - now.rem_euclid(60))
+        .bind(person)
+        .bind(now)
+        .bind(person)
+        .bind(now - now.rem_euclid(60))
         .execute(&mut *tx)
         .await?;
         self.finish_key_audit(tx, now).await
     }
 
-    /// Use the shared retention rule on session-only traffic as well as bearer traffic.
-    async fn finish_key_audit(&self, mut tx: Transaction<'_, Sqlite>, now: i64) -> Result<()> {
+    /// Key actions prune their Activity at most once an hour.
+    fn key_audit_due(&self, now: i64) -> bool {
         let last = self.key_audit_pruned_at.load(Ordering::Relaxed);
-        let due = now >= last.saturating_add(KEY_PRUNE_INTERVAL);
+        now >= last.saturating_add(KEY_PRUNE_INTERVAL)
+    }
+
+    /// Apply retention as part of key activity without a background worker.
+    async fn finish_key_audit(&self, mut tx: Transaction<'_, Sqlite>, now: i64) -> Result<()> {
+        let due = self.key_audit_due(now);
         if due {
             prune_key_activity(&mut tx, now).await?;
         }
@@ -413,10 +437,7 @@ impl Auth {
 }
 
 /// Delete only key Activity records beyond D430's limit. Other Activity has its own policy.
-pub(crate) async fn prune_key_activity(
-    tx: &mut Transaction<'_, Sqlite>,
-    now: i64,
-) -> std::result::Result<(), sqlx::Error> {
+async fn prune_key_activity(tx: &mut Transaction<'_, Sqlite>, now: i64) -> Result<()> {
     sqlx::query(
         "DELETE FROM mesh_audit WHERE action IN ('keys.list','keys.revoke') AND occurred_at<?",
     )
