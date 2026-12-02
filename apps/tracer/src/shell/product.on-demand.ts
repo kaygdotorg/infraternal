@@ -103,6 +103,11 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   registerMesh(registry, { core, mesh, actions: connection, peopleAdmin: services.peopleAdmin });
   registerAddHosts(registry, services.addHosts);
   registerDocs(registry, core.toast);
+  // Navigation leads the empty catalogue, before the Settings provider.
+  const offGo = core.addPaletteProvider(() => (shell?.sections() ?? []).map(({ id, label, icon }) => ({
+    group: "Go to", title: label, label, hint: "section", glyph: "",
+    ...(icon ? { icon } : {}), action: `shell:go:${id}`, open: () => shell?.go(id),
+  })));
   const stopSettings = registerSettings(registry, {
     core, toast: core.toast, adapters: services.settings, rows: services.rows, createSearchIndex,
     open: (target, where) => shell?.open(target, where),
@@ -200,10 +205,6 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const takeAnchor = (): void => { anchor = mounted.phone() ? undefined : paletteAnchor(core.stage); };
   const giveAnchor = (): MorphAnchor | undefined => { const taken = anchor; anchor = undefined; return taken; };
   const offPalette = core.addPaletteProvider((): PaletteEntry[] => [
-    ...mounted.sections().map(({ id, label, icon }) => ({
-      group: "Go to", label, hint: "section", glyph: "",
-      ...(icon ? { icon } : {}), action: `shell:go:${id}`, open: () => mounted.go(id),
-    })),
     ...consoleNavigation(services.console).map(({ label, target, icon }) => ({
       group: "Console", title: label, label, hint: "", glyph: "›",
       ...(icon ? { icon } : {}),
@@ -226,6 +227,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     ...mounted,
     dispose() {
       offPalette();
+      offGo();
       for (const off of offNavigation) off?.();
       stopPhone();
       tabListeners.clear();

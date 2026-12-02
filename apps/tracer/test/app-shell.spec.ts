@@ -95,6 +95,10 @@ test("opted-in Search opens and releases its catalogue with the palette", async 
   await expect(page.locator(".sh-root")).toBeVisible({ timeout: 15000 });
   await page.keyboard.press("Control+Shift+K");
   const search = page.getByRole("searchbox");
+  const goTo = page.locator("#palette-group-go-to");
+  await expect(goTo).toBeVisible();
+  await expect(page.locator("#palette-group-settings")).toBeVisible();
+  expect(await goTo.evaluate((item) => Boolean(item.compareDocumentPosition(document.getElementById("palette-group-settings")!) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
   await search.fill("Window materials");
   await expect(page.getByRole("option", { name: /Window materials/ }).first()).toBeVisible();
   await search.press("Escape");
