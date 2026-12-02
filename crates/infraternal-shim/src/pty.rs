@@ -748,9 +748,7 @@ impl Pty {
         // the person's attribution. Nothing after the spawn may fail.
         let master = File::from(terminal.master);
         set_master_nonblocking(&master)?;
-        let child = command.spawn()?;
-        #[cfg(test)]
-        SPAWNED.with(|spawned| spawned.set(true));
+        let child = spawn_program(&mut command)?;
         Ok(Self {
             master,
             child: crate::child::OwnedChild::Local(child),
@@ -1315,6 +1313,14 @@ pub(crate) fn prepare_proxy_child(
     Ok(())
 }
 
+/// Spawn the terminal's program. Every spawn of the builder goes through here, so a test can
+/// see that a builder that failed never reached it, whichever step failed.
+fn spawn_program(command: &mut Command) -> io::Result<std::process::Child> {
+    #[cfg(test)]
+    SPAWNED.with(|spawned| spawned.set(true));
+    command.spawn()
+}
+
 /// Make the PTY master non-blocking. A test can make this step fail, to prove that the builder
 /// has started no child when any step before the spawn fails.
 fn set_master_nonblocking(master: &File) -> io::Result<()> {
@@ -1330,7 +1336,7 @@ fn set_master_nonblocking(master: &File) -> io::Result<()> {
 thread_local! {
     /// Set by a test on its own thread so the next builder call fails before its spawn.
     static FAIL_NONBLOCKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Set by the builder on the calling thread when it has spawned a child.
+    /// Set on the calling thread whenever the builder tries to spawn a child.
     static SPAWNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
