@@ -9,11 +9,15 @@
  * - Keyboard: the arrows of the handle's axis step it (Shift steps further), Home restores the default. A key never
  *   animates and holding it steps once per repeat.
  * - Double click restores the default.
+ * - During a drag nothing is measured: the limits and snap points are read once, at the press, and the accessible
+ *   attributes are written at the end (reading them after each `change` forced a layout per frame).
  * - Soft snaps: while a pointer drags, a value close to one of `snaps()` lands on it. Keys do not snap.
  *
  * Two looks, chosen by the caller: `faded` is always drawn as a short quiet bar (the sidebar's edge), `hover` is only
  * drawn while the pointer is on it, it has focus or it is dragged (dividers between windows).
  */
+
+import { raiseDragShield } from "./drag-shield";
 
 /** Geometry the handle reads from its owner; every number is in the same unit (CSS pixels). */
 export interface SplitHandleOptions {
@@ -76,21 +80,23 @@ export function createSplitHandle(options: SplitHandleOptions): SplitHandle {
 
   const events = new AbortController();
   const { signal } = events;
-  let drag: { id: number; origin: number; start: number; next: number; frame: number } | undefined;
+  let drag: { id: number; origin: number; start: number; next: number; applied: number; frame: number; min: number; max: number; snaps: readonly number[]; radius: number; lower(): void } | undefined;
 
   const apply = (): void => {
     if (!drag) return;
     drag.frame = 0;
+    if (drag.next === drag.applied) return;
+    drag.applied = drag.next;
     options.change(drag.next, "pointer");
-    sync();
   };
   const finish = (event: PointerEvent): void => {
     if (!drag || event.pointerId !== drag.id) return;
     if (drag.frame) { cancelAnimationFrame(drag.frame); apply(); }
+    drag.lower();
     drag = undefined;
     root.removeAttribute("data-dragging");
-    document.documentElement.removeAttribute("data-split-drag");
     options.end?.();
+    sync();
   };
 
   root.addEventListener("pointerdown", (event) => {
@@ -99,17 +105,19 @@ export function createSplitHandle(options: SplitHandleOptions): SplitHandle {
     options.begin?.();
     const origin = options.axis === "x" ? event.clientX : event.clientY;
     const start = options.value();
-    drag = { id: event.pointerId, origin, start, next: start, frame: 0 };
+    drag = {
+      id: event.pointerId, origin, start, next: start, applied: start, frame: 0, min: options.min(), max: options.max(), snaps: options.snaps?.() ?? [], radius: options.snapRadius?.() ?? 0,
+      // The cursor stays the resize cursor wherever the pointer goes, and nothing under it hovers.
+      lower: raiseDragShield(options.axis === "x" ? "col-resize" : "row-resize"),
+    };
     root.setAttribute("data-dragging", "");
-    // The cursor stays the resize cursor wherever the pointer goes during the drag.
-    document.documentElement.dataset.splitDrag = options.axis;
     root.setPointerCapture(event.pointerId);
   }, { signal });
   root.addEventListener("pointermove", (event) => {
     if (!drag || event.pointerId !== drag.id) return;
-    let next = clamp(drag.start + (options.axis === "x" ? event.clientX : event.clientY) - drag.origin);
-    const radius = options.snapRadius?.() ?? 0;
-    for (const snap of options.snaps?.() ?? []) if (Math.abs(next - snap) <= radius) { next = clamp(snap); break; }
+    const within = (value: number): number => Math.min(drag!.max, Math.max(drag!.min, value));
+    let next = within(drag.start + (options.axis === "x" ? event.clientX : event.clientY) - drag.origin);
+    for (const snap of drag.snaps) if (Math.abs(next - snap) <= drag.radius) { next = within(snap); break; }
     drag.next = next;
     if (!drag.frame) drag.frame = requestAnimationFrame(apply);
   }, { signal });
@@ -133,5 +141,5 @@ export function createSplitHandle(options: SplitHandleOptions): SplitHandle {
   root.addEventListener("focus", sync, { signal });
   sync();
 
-  return { root, sync, dispose() { events.abort(); root.remove(); } };
+  return { root, sync, dispose() { if (drag) { cancelAnimationFrame(drag.frame); drag.lower(); drag = undefined; } events.abort(); root.remove(); } };
 }
