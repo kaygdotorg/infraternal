@@ -90,24 +90,11 @@ impl<T: Source> Registration<T> {
     /// # Errors
     /// Returns reactor registration errors, dropping the unregistered owner.
     pub fn new(source: T) -> io::Result<Self> {
-        Self::with_interest(source, T::interest())
-    }
-
-    /// Register an owned read source when its descriptor has no write filter.
-    /// # Errors
-    /// Returns reactor registration errors, dropping the unregistered owner.
-    #[cfg(target_os = "macos")]
-    pub fn read_only(source: T) -> io::Result<Self> {
-        Self::with_interest(source, tokio::io::Interest::READABLE)
-    }
-
-    /// Register a sealed owner for the supplied operating system filters.
-    fn with_interest(source: T, interest: tokio::io::Interest) -> io::Result<Self> {
         // SAFETY: the sealed Source implementations own their descriptor and
         // always return the same open descriptor. AsyncFd owns Descriptor<T>
         // until deregistration before drop. This wrapper exposes no mutable
         // owner access, so safe callers cannot close or replace it while live.
-        unsafe { AsyncFd::register_with_interest(Descriptor(source), interest) }
+        unsafe { AsyncFd::register_with_interest(Descriptor(source), T::interest()) }
             .map(Self)
             .map_err(|error| error.into_parts().1)
     }

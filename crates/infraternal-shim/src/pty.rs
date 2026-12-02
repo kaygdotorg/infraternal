@@ -104,7 +104,8 @@ pub(crate) fn hold_lifeline(descriptor: i32) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "host-login")]
+/// Duplicate a checked inherited descriptor and keep the original out of child execs.
+#[cfg(any(feature = "host-login", target_os = "macos"))]
 pub(crate) fn duplicate_inherited_descriptor(descriptor: i32) -> io::Result<File> {
     if descriptor < 8 {
         return Err(io::ErrorKind::InvalidInput.into());

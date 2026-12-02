@@ -94,6 +94,9 @@ pub struct Config {
     pub command: Vec<std::ffi::OsString>,
     /// Automation has no persistent viewer; keep output until the existing one-shot exit deadline.
     pub retain_output: bool,
+    /// Durable pre-PTY proof for a person-attributed Mac launch.
+    #[cfg(target_os = "macos")]
+    pub(crate) launch_proof: Option<std::sync::Arc<crate::launch_proof::LaunchProof>>,
     pub session: [u8; 16],
     pub uid: u32,
     /// Private host-login worker endpoint; None retains legacy local startup.
@@ -118,6 +121,8 @@ impl Config {
             readiness: false,
             command: Vec::new(),
             retain_output: false,
+            #[cfg(target_os = "macos")]
+            launch_proof: None,
             session,
             uid,
             login_socket: None,
@@ -993,6 +998,10 @@ fn run_configured(
             None
         };
 
+    #[cfg(target_os = "macos")]
+    if let Some(proof) = config.launch_proof.take() {
+        proof.begin_pty()?;
+    }
     let mut pty = if let Some(pty) = prestarted {
         pty
     } else if config.readiness {
