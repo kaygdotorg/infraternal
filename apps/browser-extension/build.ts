@@ -32,6 +32,7 @@ function manifest(browser: "chromium" | "firefox", origin: string) {
 
 const [input, output = "dist"] = Bun.argv.slice(2);
 if (!input) throw new Error("Usage: bun run build.ts https://your-deployment.example [output]");
+/** One configured deployment is compiled into each target. */
 const origin = deploymentOrigin(input);
 
 /** Build the same entry points for both browsers with the right module settings. */

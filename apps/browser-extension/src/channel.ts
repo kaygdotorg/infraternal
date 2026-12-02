@@ -16,9 +16,18 @@ export const isTicket = (value: unknown): value is string =>
 export const isProfileId = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9_-]{16,64}$/.test(value);
 
-/** Reject empty or oversized binary messages before they reach the mesh engine. */
-export const isMuxBuffer = (value: unknown): value is ArrayBuffer =>
-  value instanceof ArrayBuffer && value.byteLength > 0 && value.byteLength <= MAX_MUX_BYTES;
+/** Borrow the native getter to check a buffer from another browser realm without copying it. */
+const getBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")!.get!;
+
+/** Reject empty or oversized buffers and objects that only claim to have a byte length. */
+export function isMuxBuffer(value: unknown): value is ArrayBuffer {
+  try {
+    const length: number = getBufferLength.call(value);
+    return length > 0 && length <= MAX_MUX_BYTES;
+  } catch {
+    return false;
+  }
+}
 
 /** Turn untrusted port payloads into a record for individual field validation. */
 export const record = (value: unknown): Record<string, unknown> | undefined =>
