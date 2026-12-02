@@ -115,7 +115,7 @@ pub struct Admitted {
     resumable: Arc<crate::node_sign_ins::Resumable>,
     /// Closes the connection when a cut covers its generation; registered in the
     /// same step as the denial check, and taken by the dispatcher.
-    signed_out: Option<crate::node_sign_ins::Watch>,
+    pub(crate) signed_out: Option<crate::node_sign_ins::Watch>,
 }
 
 impl Admitted {
@@ -285,9 +285,9 @@ pub struct NodeService {
     refusals: AtomicU64,
     /// The permissions admitted, which a client may resume after they expire.
     resumable: Arc<crate::node_sign_ins::Resumable>,
-    /// How long an admitted connection may run without the coordinator's word, in
-    /// milliseconds ([`crate::node_sign_ins::STREAM_BOUND`]; tests shorten it).
-    stream_bound_ms: AtomicU64,
+    /// A further cap on how long an admitted connection may run, in seconds:
+    /// unlimited in production, so only the signed bound applies; tests shorten it.
+    stream_cap_s: AtomicU64,
 }
 
 /// One admitted connection counted against its subject until dropped.
@@ -338,11 +338,8 @@ fn unhex(text: &str, bound: usize) -> Option<Vec<u8>> {
 impl NodeService {
     /// Shorten the local bound of admitted connections (tests only).
     #[cfg(test)]
-    pub(crate) fn set_stream_bound(&self, bound: Duration) {
-        self.stream_bound_ms.store(
-            u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+    pub(crate) fn set_stream_cap(&self, seconds: u64) {
+        self.stream_cap_s.store(seconds, Ordering::Relaxed);
     }
 
     /// A service for `node` with `handlers`. Nothing listens until
@@ -357,9 +354,7 @@ impl NodeService {
             tls: Mutex::new(None),
             refusals: AtomicU64::new(0),
             resumable: Arc::default(),
-            stream_bound_ms: AtomicU64::new(
-                u64::try_from(crate::node_sign_ins::STREAM_BOUND.as_millis()).unwrap_or(u64::MAX),
-            ),
+            stream_cap_s: AtomicU64::new(u64::MAX),
         })
     }
 
@@ -555,12 +550,38 @@ impl NodeService {
         // The last check, and in one step with registering the watch: an end the
         // coordinator commits from here on finds this connection and closes it, and
         // one committed before is refused here, so none falls between.
+        // The connection's end is measured once, here, on the boot clock, from the
+        // signed bound and the end of the certificate the same bytes chained to.
+        let certificate_end =
+            node_permission::grant_key_end(&bytes).map_err(node_permission::Refused::reason)?;
+        let mut ends_at = crate::node_sign_ins::ends_at(
+            now(),
+            crate::node_sign_ins::boot_now(),
+            permission.stream_until,
+            certificate_end,
+        );
+        // A test may shorten it further; nothing can lengthen it.
+        ends_at = ends_at.min(
+            crate::node_sign_ins::boot_now()
+                .saturating_add(self.stream_cap_s.load(Ordering::Relaxed)),
+        );
         let signed_out = match permission.sign_in {
             Some(sign_in) => Some(
                 crate::node_sign_ins::admit(
                     sign_in,
                     Some(crate::node_sign_ins::session_of(&permission.grant)),
                     permission.generation,
+                    crate::node_sign_ins::Stream {
+                        person: match permission.subject {
+                            Subject::Person(person) => Some(person),
+                            Subject::Node(_) => None,
+                        },
+                        account: match &permission.grant {
+                            Grant::TerminalOpen { account, .. } => account.clone(),
+                            Grant::TerminalAttach { .. } => None,
+                        },
+                        ends_at,
+                    },
                 )
                 .ok_or("the sign-in this permission was issued under has ended")?,
             ),
@@ -579,7 +600,7 @@ impl NodeService {
     }
 
     /// Hand an admitted connection to its handler, within the subject's bound.
-    async fn dispatch(&self, mut admitted: Admitted) -> Result<(), &'static str> {
+    async fn dispatch(&self, admitted: Admitted) -> Result<(), &'static str> {
         let handler = self
             .handlers
             .iter()
@@ -600,27 +621,24 @@ impl NodeService {
             }
         };
         // A cut for this connection's generation closes it (the shell goes on
-        // running), and so does the local bound of D432: with no word from the
-        // coordinator, a connection ends when its pass does.
-        let mut signed_out = admitted.signed_out.take();
-        let bound = tokio::time::sleep(Duration::from_millis(
-            self.stream_bound_ms.load(Ordering::Relaxed),
-        ));
+        // running), and so does its bound (D432): with no word from the
+        // coordinator, a connection ends when its pass does. The handler gets the
+        // watcher too so it can tell the client why; this is the backstop for a
+        // handler that does not, after a short grace to finish its goodbye.
+        let mut signed_out = admitted.signed_out.clone();
         let serve = handler.serve(admitted);
-        tokio::pin!(bound);
+        tokio::pin!(serve);
         match signed_out.as_mut() {
             Some(signed_out) => {
                 tokio::select! {
-                    _ = serve => {}
-                    () = signed_out.ended() => {}
-                    () = &mut bound => {}
+                    _ = &mut serve => {}
+                    _ = signed_out.ended() => {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), &mut serve).await;
+                    }
                 }
             }
             None => {
-                tokio::select! {
-                    _ = serve => {}
-                    () = &mut bound => {}
-                }
+                let _ = serve.await;
             }
         }
         Ok(())

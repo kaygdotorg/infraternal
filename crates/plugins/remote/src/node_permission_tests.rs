@@ -489,20 +489,22 @@ fn the_stream_bound_is_mandatory_and_bounded() {
         .sign_oneshot_to_vec(&signed_message(&payload))
         .unwrap();
     let certificate = fixture.grant.certificate.to_der().unwrap();
-    let mut bare = u16::try_from(certificate.len()).unwrap().to_le_bytes().to_vec();
+    let mut bare = u16::try_from(certificate.len())
+        .unwrap()
+        .to_le_bytes()
+        .to_vec();
     bare.extend_from_slice(&certificate);
     bare.extend_from_slice(&signature);
     bare.extend_from_slice(&payload);
     assert_eq!(fixture.verify(&bare, host, now()), Err(Refused::Malformed));
-    for until in [
-        good.issued_at + MAX_STREAM + 1,
-        good.expires_at - 1,
-    ] {
+    for until in [good.issued_at + MAX_STREAM + 1, good.expires_at - 1] {
         let bytes = signed_by(&good.clone().with_stream_until(until), &fixture.grant);
         assert_eq!(fixture.verify(&bytes, host, now()), Err(Refused::Time));
     }
     let seven_days = good.clone().with_stream_until(good.issued_at + MAX_STREAM);
-    assert!(fixture
-        .verify(&signed_by(&seven_days, &fixture.grant), host, now())
-        .is_ok());
+    assert!(
+        fixture
+            .verify(&signed_by(&seven_days, &fixture.grant), host, now())
+            .is_ok()
+    );
 }

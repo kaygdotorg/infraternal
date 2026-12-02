@@ -1847,6 +1847,38 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                                 });
                             reply(&control, Message::Result(stream, call_id, ok, b"{}".to_vec()))?;
                         }
+                        // The trusted server control stream renews the end of open direct
+                        // connections of a sign-in while the person stays signed in: the
+                        // coordinator's signed word that their pass was extended, bound to
+                        // the same sign-in, terminal, generation, person and account. It
+                        // moves an end later, by at most seven days from now, and is
+                        // refused once a cut covers the generation.
+                        #[cfg(all(feature = "remote", target_os = "linux"))]
+                        Frame::Call {call_id, action_id: "node.sign_in.renew", input_json} if stream == 0 => {
+                            #[derive(Deserialize)]
+                            #[serde(deny_unknown_fields)]
+                            struct SignInRenew {
+                                sign_in: uuid::Uuid,
+                                session: uuid::Uuid,
+                                generation: u64,
+                                person: uuid::Uuid,
+                                #[serde(default)]
+                                account: Option<String>,
+                                until: u64,
+                            }
+                            let ok = input_json.len() <= infraternal_plugin_api::channel::MAX_CONTROL_JSON
+                                && serde_json::from_slice::<SignInRenew>(input_json).is_ok_and(|input| {
+                                    crate::node_sign_ins::renew(
+                                        input.sign_in,
+                                        input.session,
+                                        input.generation,
+                                        input.person,
+                                        input.account.as_deref(),
+                                        input.until,
+                                    )
+                                });
+                            reply(&control, Message::Result(stream, call_id, ok, b"{}".to_vec()))?;
+                        }
                         Frame::Call {call_id, action_id: action @ ("terminal.login.revoke" | "terminal.login.restore"), input_json} if stream == 0 => {
                             use infraternal_plugin_api::admission::OpenRefusal;
                             let input = if input_json.len() <= infraternal_plugin_api::channel::MAX_CONTROL_JSON {

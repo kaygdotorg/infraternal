@@ -261,6 +261,7 @@ impl Terminals {
             permission,
             mut connection,
             receive,
+            signed_out,
             ..
         } = admitted;
         let writer = writer_id(&permission.client_key, session);
@@ -273,7 +274,7 @@ impl Terminals {
                 viewer.observe(out_seq, bytes);
             }
         });
-        daemon::run_bound_terminal_mode(
+        let served = daemon::run_bound_terminal_mode(
             &connection,
             Some(self.state.clone()),
             false,
@@ -285,8 +286,31 @@ impl Terminals {
                 writer,
                 input: permission.allows(Scope::Write),
             },
-        )
-        .await
+        );
+        // When a cut or the connection's bound ends it, the person is told the
+        // truth (access ended, sign in again), not that the session ended: the shell
+        // keeps running on the machine.
+        let Some(mut signed_out) = signed_out else {
+            return served.await;
+        };
+        // The relay stays alive (pinned, not dropped) while the goodbye is written:
+        // dropping it closes the connection first.
+        tokio::pin!(served);
+        tokio::select! {
+            result = &mut served => result,
+            ended = signed_out.ended() => {
+                let mut bytes = Vec::new();
+                if infraternal_protocol::encode_frame_into(
+                    &Frame::Close { code: infraternal_protocol::CLOSE_ACCESS_ENDED, reason: ended.reason() },
+                    &mut bytes,
+                )
+                .is_ok()
+                {
+                    let _ = crate::channel::Channel::write(&connection, &bytes).await;
+                }
+                Ok(())
+            }
+        }
     }
 }
 

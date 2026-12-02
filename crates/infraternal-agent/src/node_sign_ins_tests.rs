@@ -22,14 +22,23 @@ fn permission(sign_in: Option<Uuid>) -> Permission {
     }
 }
 
+/// A connection that ends in an hour, for a person with no named account.
+fn open() -> Stream {
+    Stream {
+        person: None,
+        account: None,
+        ends_at: boot_now() + 3600,
+    }
+}
+
 /// Ending a sign-in wakes its watchers, is remembered and can be repeated; ending
 /// one terminal wakes only that terminal's watchers.
 #[tokio::test]
 async fn an_ended_sign_in_wakes_its_watchers_and_is_remembered() {
     let sign_in = Uuid::new_v4();
     let (kept, ended_session) = (Uuid::new_v4(), Uuid::new_v4());
-    let mut whole = admit(sign_in, Some(kept), 1).expect("a live sign-in");
-    let mut one = admit(sign_in, Some(ended_session), 1).expect("a live terminal");
+    let mut whole = admit(sign_in, Some(kept), 1, open()).expect("a live sign-in");
+    let mut one = admit(sign_in, Some(ended_session), 1, open()).expect("a live terminal");
     assert!(!ended(sign_in, None, 1));
     // One terminal of the sign-in ends: only its watcher wakes.
     end(sign_in, Some(ended_session), ALL).unwrap();
@@ -52,13 +61,13 @@ async fn an_ended_sign_in_wakes_its_watchers_and_is_remembered() {
     assert!(ended(sign_in, Some(kept), 1));
     end(sign_in, None, ALL).unwrap();
     assert!(
-        admit(sign_in, Some(kept), 1).is_none(),
+        admit(sign_in, Some(kept), 1, open()).is_none(),
         "nothing watches an ended sign-in"
     );
     // Another sign-in is unaffected.
     let other = Uuid::new_v4();
     assert!(!ended(other, None, 1));
-    assert!(admit(other, None, 1).is_some());
+    assert!(admit(other, None, 1, open()).is_some());
 }
 
 /// Only an admitted permission resumes, only with its own key, and not once its
@@ -169,19 +178,19 @@ async fn a_cut_through_a_generation_leaves_a_higher_generation_alone() {
     let denials = Denials::in_memory();
     let (sign_in, session) = (Uuid::new_v4(), Uuid::new_v4());
     let mut old = denials
-        .admit(sign_in, Some(session), 1)
+        .admit(sign_in, Some(session), 1, open())
         .expect("generation 1");
     denials.end(sign_in, Some(session), 1).unwrap();
     tokio::time::timeout(Duration::from_secs(5), old.ended())
         .await
         .expect("the cut closes generation 1");
     assert!(
-        denials.admit(sign_in, Some(session), 1).is_none(),
+        denials.admit(sign_in, Some(session), 1, open()).is_none(),
         "1 is refused"
     );
     // The restored rule issues generation 2 under the same sign-in.
     let mut restored = denials
-        .admit(sign_in, Some(session), 2)
+        .admit(sign_in, Some(session), 2, open())
         .expect("generation 2");
     // A delayed repeat of the old cut changes nothing for it.
     denials.end(sign_in, Some(session), 1).unwrap();
@@ -212,7 +221,7 @@ async fn an_end_never_falls_between_the_check_and_the_registration() {
             let denials = std::sync::Arc::clone(&denials);
             std::thread::spawn(move || denials.end(sign_in, Some(session), 1).unwrap())
         };
-        match denials.admit(sign_in, Some(session), 1) {
+        match denials.admit(sign_in, Some(session), 1, open()) {
             None => {}
             Some(mut watcher) => {
                 ender.join().unwrap();
@@ -274,4 +283,69 @@ fn a_newer_cut_is_retained_from_its_own_time() {
     assert!(learned() >= unix_now() - 5, "a higher cut renews");
     assert!(denials.ended(sign_in, Some(session), 5));
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// The end is the least of seven days from admission, the signed bound and the
+/// certificate's end, measured once from the clocks at admission.
+#[test]
+fn the_end_is_the_least_of_the_three_bounds() {
+    let (wall, boot) = (1_000_000, 500);
+    let day = 86_400;
+    assert_eq!(
+        ends_at(wall, boot, wall + 30 * day, wall + 30 * day),
+        boot + 7 * day
+    );
+    assert_eq!(
+        ends_at(wall, boot, wall + 3 * day, wall + 30 * day),
+        boot + 3 * day
+    );
+    assert_eq!(
+        ends_at(wall, boot, wall + 30 * day, wall + 2 * day),
+        boot + 2 * day
+    );
+    // Already over at admission: ends at once.
+    assert_eq!(ends_at(wall, boot, wall - 1, wall + day), boot);
+}
+
+/// A signed renewal moves the end of the open connection it names, and only that
+/// one: the person, account and generation must match, and a cut refuses it.
+#[tokio::test]
+async fn a_renewal_extends_only_the_connection_it_names_and_never_after_a_cut() {
+    let (sign_in, session, person) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let stream = |generation_person| Stream {
+        person: Some(generation_person),
+        account: Some("a".into()),
+        ends_at: boot_now() + 1,
+    };
+    let mut named = admit(sign_in, Some(session), 2, stream(person)).unwrap();
+    let mut other_person = admit(sign_in, Some(session), 2, stream(Uuid::new_v4())).unwrap();
+    let wall = unix_now();
+    // Wrong generation, wrong account: nothing moves.
+    assert!(renew(sign_in, session, 3, person, Some("a"), wall + 3600));
+    assert!(renew(sign_in, session, 2, person, Some("b"), wall + 3600));
+    assert!(renew(sign_in, session, 2, person, Some("a"), wall + 3600));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(4), other_person.ended()).await,
+        Ok(Ended::Bound),
+        "the other person's connection still ends at its own bound"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), named.ended())
+            .await
+            .is_err(),
+        "the renewed connection outlives its first bound"
+    );
+    // A renewal never goes past seven days from itself.
+    assert!(renew(
+        sign_in,
+        session,
+        2,
+        person,
+        Some("a"),
+        wall + 30 * 86_400
+    ));
+    // After a cut through its generation, a renewal is refused.
+    end(sign_in, Some(session), 2).unwrap();
+    assert_eq!(named.ended().await, Ended::Cut);
+    assert!(!renew(sign_in, session, 2, person, Some("a"), wall + 3600));
 }

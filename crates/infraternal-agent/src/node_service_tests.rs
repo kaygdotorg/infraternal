@@ -287,11 +287,20 @@ async fn output_until(client: &mut Client, marker: &[u8]) {
     }
 }
 
-/// Wait until the node closes the connection.
-async fn closed(client: &mut Client) {
-    tokio::time::timeout(BOUND, async { while client.receive().await.is_ok() {} })
-        .await
-        .expect("the node kept the connection");
+/// Wait until the node closes the connection; the close code of the last
+/// `Close` frame it sent first, if any.
+async fn closed(client: &mut Client) -> Option<u16> {
+    tokio::time::timeout(BOUND, async {
+        let mut code = None;
+        while let Ok(frame) = client.receive().await {
+            if let Frame::Close { code: sent, .. } = frame {
+                code = Some(sent);
+            }
+        }
+        code
+    })
+    .await
+    .expect("the node kept the connection")
 }
 
 /// A permitted client attaches, types and resumes with the same writer.
@@ -978,7 +987,7 @@ async fn an_expired_open_permission_never_creates_a_shell() {
 #[tokio::test]
 async fn an_admitted_connection_ends_at_its_local_bound_without_the_coordinator() {
     let fixture = Fixture::new().await;
-    fixture.service.set_stream_bound(Duration::from_millis(300));
+    fixture.service.set_stream_cap(1);
     let mut client = fixture
         .admit(
             &fixture.sign(&fixture.permit_between(now(), 60, Some(Uuid::new_v4()))),
@@ -987,5 +996,9 @@ async fn an_admitted_connection_ends_at_its_local_bound_without_the_coordinator(
         )
         .await
         .unwrap();
-    closed(&mut client).await;
+    assert_eq!(
+        closed(&mut client).await,
+        Some(infraternal_protocol::CLOSE_ACCESS_ENDED),
+        "the person is told access ended"
+    );
 }

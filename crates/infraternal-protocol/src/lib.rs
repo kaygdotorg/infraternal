@@ -24,6 +24,12 @@ pub const CLOSE_SESSION_GONE: u16 = 4404;
 /// The reason sent with [`CLOSE_SESSION_GONE`]; logs read it, people never do.
 pub const SESSION_GONE_REASON: &str = "session ended";
 
+/// `Close` code on a terminal stream meaning the person's access ended (a
+/// sign-out, a withdrawn rule or a pass that ran out) while the shell goes on
+/// running on its host. A viewer shows "access ended, sign in again" and must not
+/// retry without a new sign-in; it is not "session ended" ([`CLOSE_SESSION_GONE`]).
+pub const CLOSE_ACCESS_ENDED: u16 = 4403;
+
 const MAX_VARINT_BYTES: usize = 5;
 
 /// Leg B control close sent before Hello by the authenticated server for a retired installation.

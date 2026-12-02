@@ -22,7 +22,7 @@
 //! The list of resumable permissions stays in memory: after a restart a client
 //! needs a new permission.
 
-use infraternal_plugin_remote::node_permission::{Grant, Permission};
+use infraternal_plugin_remote::node_permission::{Grant, MAX_STREAM, Permission};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -34,13 +34,9 @@ use std::{
 use tokio::sync::watch;
 use uuid::Uuid;
 
-/// How long a denial stays: longer than any connection can run ([`STREAM_BOUND`]),
+/// How long a denial stays: longer than any connection can run ([`MAX_STREAM`]),
 /// so a permission issued before the end is never admitted after it.
 pub const ENDED_FOR: Duration = Duration::from_hours(24 * 8);
-/// How long an admitted connection may run without the coordinator's word: the
-/// pass of D432. When it passes the node closes the connection itself, so a cut
-/// the coordinator never delivered still holds. Shorter than [`ENDED_FOR`].
-pub const STREAM_BOUND: Duration = Duration::from_hours(24 * 7);
 /// How long an admitted permission may be resumed after it expired.
 pub const RESUME_FOR: Duration = Duration::from_hours(24);
 /// The most admitted permissions kept for resuming; the oldest go first.
@@ -60,6 +56,83 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// Seconds on `CLOCK_BOOTTIME`: it counts the time the machine is suspended and
+/// no one can set it, so a stream bound measured on it is not extended by a
+/// wall-clock change or a sleeping laptop.
+#[must_use]
+pub fn boot_now() -> u64 {
+    nix::time::clock_gettime(nix::time::ClockId::CLOCK_BOOTTIME)
+        .map_or(0, |at| u64::try_from(at.tv_sec()).unwrap_or(0))
+}
+
+/// Wait until [`boot_now`] reaches `at`. It uses a boot-time timer, which fires
+/// at once on resume if the moment passed while suspended; where one cannot be
+/// made it checks the boot clock at most once a minute.
+pub async fn boot_sleep_until(at: u64) {
+    use nix::sys::timerfd::{ClockId, Expiration, TimerFd, TimerFlags, TimerSetTimeFlags};
+    if boot_now() >= at {
+        return;
+    }
+    let armed = (|| {
+        let timer = TimerFd::new(
+            ClockId::CLOCK_BOOTTIME,
+            TimerFlags::TFD_NONBLOCK | TimerFlags::TFD_CLOEXEC,
+        )
+        .ok()?;
+        let target = nix::sys::time::TimeSpec::new(i64::try_from(at).ok()?, 0);
+        timer
+            .set(
+                Expiration::OneShot(target),
+                TimerSetTimeFlags::TFD_TIMER_ABSTIME,
+            )
+            .ok()?;
+        // The duplicate shares the armed timer and is what the reactor polls.
+        let owned = std::os::fd::AsFd::as_fd(&timer).try_clone_to_owned().ok()?;
+        // `with_interest` is deprecated for raw descriptors; ours is an owned one, which is
+        // what makes it sound, and the replacement is `unsafe`, which this crate forbids.
+        #[allow(deprecated)]
+        let registered =
+            tokio::io::unix::AsyncFd::with_interest(owned, tokio::io::Interest::READABLE).ok();
+        registered
+    })();
+    if let Some(timer) = armed
+        && let Ok(mut ready) = timer.readable().await
+    {
+        ready.clear_ready();
+        return;
+    }
+    while boot_now() < at {
+        tokio::time::sleep(Duration::from_secs(
+            at.saturating_sub(boot_now()).clamp(1, 60),
+        ))
+        .await;
+    }
+}
+
+/// What one admitted connection tells the registry, so a renewal can find it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stream {
+    /// The person the permission was issued to.
+    pub person: Option<Uuid>,
+    /// The account of the grant, when it names one.
+    pub account: Option<String>,
+    /// When it ends: seconds on [`boot_now`]'s clock, set at admission.
+    pub ends_at: u64,
+}
+
+/// The boot-clock second a connection admitted now must end at: the least of
+/// [`MAX_STREAM`] from now, the permission's `stream_until` and the grant key
+/// certificate's end, both read from the same verified bytes and measured once,
+/// at admission, from the wall clock, so no later wall-clock change moves it.
+#[must_use]
+pub fn ends_at(wall_now: u64, boot_now: u64, stream_until: u64, certificate_end: u64) -> u64 {
+    let left = stream_until
+        .min(certificate_end)
+        .saturating_sub(wall_now)
+        .min(MAX_STREAM);
+    boot_now.saturating_add(left)
 }
 
 /// The generation that stands for "every generation": a whole sign-in's end.
@@ -97,11 +170,23 @@ struct Inner {
     /// One signal for each watched key, carrying the highest generation cut so far
     /// (`None` before any cut).
     live: HashMap<Key, watch::Sender<Option<u64>>>,
+    /// The open connections, so a renewal can move the end of the right ones.
+    streams: Vec<Open>,
     /// Where the list is kept, when it is kept.
     file: Option<PathBuf>,
     /// Whether an end may be acknowledged without a file. Only a list built for
     /// tests may; the process's list never acknowledges before its file is attached.
     memory_only: bool,
+}
+
+/// One open connection as the registry knows it.
+struct Open {
+    sign_in: Uuid,
+    session: Uuid,
+    generation: u64,
+    stream: Stream,
+    /// The connection's end on the boot clock; its watcher reads it.
+    ends_at: watch::Sender<u64>,
 }
 
 impl Inner {
@@ -145,6 +230,7 @@ impl Denials {
         Self(Mutex::new(Inner {
             ended: HashMap::new(),
             live: HashMap::new(),
+            streams: Vec::new(),
             file: None,
             memory_only: false,
         }))
@@ -287,16 +373,25 @@ impl Denials {
     }
 
     /// Admit `generation` of `sign_in`'s `session`: `None` when it is denied,
-    /// otherwise a watcher that resolves when a later end covers it. The check and
-    /// the registration happen under one lock, so an end that is committed after the
-    /// check can never miss the new connection.
+    /// otherwise a watcher that resolves when a later end covers it or its own
+    /// bound passes. The check and the registration happen under one lock, so an
+    /// end that is committed after the check can never miss the new connection.
     #[must_use]
-    pub fn admit(&self, sign_in: Uuid, session: Option<Uuid>, generation: u64) -> Option<Watch> {
+    pub fn admit(
+        &self,
+        sign_in: Uuid,
+        session: Option<Uuid>,
+        generation: u64,
+        stream: Stream,
+    ) -> Option<Watch> {
         let mut inner = self.lock();
         if inner.denied(sign_in, session, generation) {
             return None;
         }
         inner.live.retain(|_, signal| signal.receiver_count() > 0);
+        inner
+            .streams
+            .retain(|open| open.ends_at.receiver_count() > 0);
         let mut subscribe = |wanted: Key| {
             inner
                 .live
@@ -306,42 +401,139 @@ impl Denials {
         };
         let whole = subscribe(key(sign_in, None));
         let one = session.map(|session| subscribe(key(sign_in, Some(session))));
+        let (ends_at, bound) = watch::channel(stream.ends_at);
+        inner.streams.push(Open {
+            sign_in,
+            session: session.unwrap_or_else(Uuid::nil),
+            generation,
+            stream,
+            ends_at,
+        });
         Some(Watch {
             whole,
             one,
+            bound,
             generation,
         })
     }
+
+    /// Move the end of the open connections of `sign_in`, `session` and
+    /// `generation` held for `person` and `account` to `until` (Unix seconds,
+    /// the coordinator's word), never later than [`MAX_STREAM`] from now and
+    /// never earlier than the end they already have. A generation a cut covers is
+    /// refused: a renewal after a cut changes nothing. Returns whether the
+    /// renewal was accepted (a connection that is not open is not an error).
+    pub fn renew(
+        &self,
+        sign_in: Uuid,
+        session: Uuid,
+        generation: u64,
+        person: Uuid,
+        account: Option<&str>,
+        until: u64,
+    ) -> bool {
+        let inner = self.lock();
+        if inner.denied(sign_in, Some(session), generation) {
+            return false;
+        }
+        let ends_at = ends_at(unix_now(), boot_now(), until, u64::MAX);
+        for open in &inner.streams {
+            if open.sign_in == sign_in
+                && open.session == session
+                && open.generation == generation
+                && open.stream.person == Some(person)
+                && open.stream.account.as_deref() == account
+            {
+                open.ends_at.send_if_modified(|current| {
+                    let later = ends_at > *current;
+                    if later {
+                        *current = ends_at;
+                    }
+                    later
+                });
+            }
+        }
+        true
+    }
 }
 
-/// A watcher of one admitted connection: the sign-in, one terminal of it, and the
-/// connection's generation.
+/// A watcher of one admitted connection: the sign-in, one terminal of it, the
+/// connection's generation and its own end.
+#[derive(Clone)]
 pub struct Watch {
     /// Carries the highest generation cut for the whole sign-in.
     whole: watch::Receiver<Option<u64>>,
     /// The same for one terminal of it.
     one: Option<watch::Receiver<Option<u64>>>,
+    /// The connection's end on the boot clock; a renewal moves it later.
+    bound: watch::Receiver<u64>,
     /// The connection's generation.
     generation: u64,
 }
 
+/// Why a connection ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// A cut covered its generation: access was withdrawn.
+    Cut,
+    /// Its bound passed without a renewal: the pass ran out.
+    Bound,
+}
+
+impl Ended {
+    /// What a person is told: the truth, not "session ended" (the shell keeps
+    /// running on the machine).
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Cut | Self::Bound => "access ended, sign in again",
+        }
+    }
+}
+
 impl Watch {
-    /// Resolve when a cut covers this connection's generation.
-    pub async fn ended(&mut self) {
+    /// Resolve when a cut covers this connection's generation or its bound passes,
+    /// and say which.
+    pub async fn ended(&mut self) -> Ended {
         let generation = self.generation;
-        let whole = self
-            .whole
-            .wait_for(|through| through.is_some_and(|through| through >= generation));
-        match &mut self.one {
-            Some(one) => {
-                tokio::select! {
-                    _ = whole => {}
-                    _ = one.wait_for(|through| through.is_some_and(|through| through >= generation)) => {}
+        let Self {
+            whole, one, bound, ..
+        } = self;
+        let cut = async {
+            let covered =
+                |through: &Option<u64>| through.is_some_and(|through| through >= generation);
+            match one {
+                Some(one) => tokio::select! {
+                    _ = whole.wait_for(covered) => {}
+                    _ = one.wait_for(covered) => {}
+                },
+                None => {
+                    let _ = whole.wait_for(covered).await;
                 }
             }
-            None => {
-                let _ = whole.await;
+        };
+        let passed = async {
+            loop {
+                let at = *bound.borrow_and_update();
+                tokio::select! {
+                    () = boot_sleep_until(at) => {
+                        if boot_now() >= *bound.borrow() {
+                            return;
+                        }
+                    }
+                    changed = bound.changed() => {
+                        if changed.is_err() {
+                            // The registry dropped the entry: nothing renews it any more.
+                            boot_sleep_until(at).await;
+                            return;
+                        }
+                    }
+                }
             }
+        };
+        tokio::select! {
+            () = cut => Ended::Cut,
+            () = passed => Ended::Bound,
         }
     }
 }
@@ -398,8 +590,26 @@ pub fn ended(sign_in: Uuid, session: Option<Uuid>, generation: u64) -> bool {
 
 /// Admit `generation` and watch it for a cut; `None` when it is denied. See [`Denials::admit`].
 #[must_use]
-pub fn admit(sign_in: Uuid, session: Option<Uuid>, generation: u64) -> Option<Watch> {
-    DENIALS.admit(sign_in, session, generation)
+pub fn admit(
+    sign_in: Uuid,
+    session: Option<Uuid>,
+    generation: u64,
+    stream: Stream,
+) -> Option<Watch> {
+    DENIALS.admit(sign_in, session, generation, stream)
+}
+
+/// Renew the end of open connections. See [`Denials::renew`].
+#[must_use]
+pub fn renew(
+    sign_in: Uuid,
+    session: Uuid,
+    generation: u64,
+    person: Uuid,
+    account: Option<&str>,
+    until: u64,
+) -> bool {
+    DENIALS.renew(sign_in, session, generation, person, account, until)
 }
 
 /// The terminal a grant names.
