@@ -1086,6 +1086,11 @@ mod stale_resume;
 #[path = "socket_tests/canvas.rs"]
 mod canvas;
 
+/// Encrypted workspace saves and restores over the real control link.
+#[cfg(all(feature = "mesh", feature = "secrets"))]
+#[path = "socket_tests/workspace.rs"]
+mod workspace;
+
 #[path = "socket_tests/review_authority_cap.rs"]
 mod review_authority_cap;
 

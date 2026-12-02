@@ -1,0 +1,282 @@
+//! Coordinator storage for the current end-to-end encrypted workspace (D418, D424).
+//! One transaction checks authority, compares the authenticated client's expected
+//! head and commits the new ciphertext. Publication follows successful commits.
+
+use crate::{
+    auth::{self, account_events::AccountEvents},
+    completion::DetachOnDrop,
+};
+use infraternal_db::{
+    Database,
+    rusqlite::{OptionalExtension, Transaction, params},
+};
+use infraternal_plugin_secrets::workspace::{
+    Checkpoint, Envelope, MAX_REVISION, MAX_WORKSPACE_FRAME, SaveResult,
+};
+use std::sync::Arc;
+
+/// Hosts the store on the existing authenticated control link.
+mod socket;
+pub(crate) use socket::WorkspacePlugin;
+
+/// New schema owned by this feature. Account retirement currently tombstones users;
+/// the trigger and foreign key erase the ciphertext in either type of deletion.
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS workspace_heads (
+    user_id TEXT PRIMARY KEY NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 9007199254740991),
+    digest BLOB NOT NULL CHECK(length(digest)=32),
+    envelope TEXT NOT NULL CHECK(length(CAST(envelope AS BLOB)) <= 73728)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS erase_workspace_on_account_removal
+    AFTER UPDATE OF removed_at ON users
+    WHEN NEW.removed_at IS NOT NULL
+BEGIN
+    DELETE FROM workspace_heads WHERE user_id=NEW.id;
+END;";
+
+/// Ciphertext-only database handles and live, account-scoped change hints.
+#[derive(Clone)]
+struct Store {
+    db: Database,
+    changes: Arc<AccountEvents>,
+}
+
+impl Store {
+    /// Initialize the empty workspace schema before admitting any control frames.
+    async fn open(db: Database) -> Result<Self, infraternal_db::Error> {
+        db.write(|tx| {
+            tx.execute_batch(SCHEMA)
+                .map_err(infraternal_db::Error::from)
+        })
+        .await?;
+        Ok(Self {
+            db,
+            changes: Arc::default(),
+        })
+    }
+
+    /// Authenticate and read the latest account envelope without sliding the session.
+    async fn load(
+        &self,
+        account: String,
+        token_hash: String,
+    ) -> Result<Option<Envelope>, auth::Error> {
+        let now = crate::runtime::unix_seconds().map_err(|_| auth::Error::Denied)?;
+        self.db
+            .read(move |tx| {
+                authorize(tx, &account, &token_hash, now)?;
+                let encoded: Option<String> = tx
+                    .prepare_cached("SELECT envelope FROM workspace_heads WHERE user_id=?")
+                    .and_then(|mut statement| {
+                        statement.query_row([account], |row| row.get(0)).optional()
+                    })
+                    .map_err(infraternal_db::Error::from)?;
+                encoded
+                    .map(|body| serde_json::from_str(&body).map_err(|_| auth::Error::Invalid))
+                    .transpose()
+            })
+            .await
+    }
+
+    /// Persist the ciphertext or return the head that defeated its compare-and-set.
+    /// Once an operation enters the writer queue it owns its post-commit notice.
+    async fn save(
+        &self,
+        account: String,
+        token_hash: String,
+        envelope: Envelope,
+    ) -> Result<SaveResult, auth::Error> {
+        let next = envelope.checkpoint().map_err(|_| auth::Error::Invalid)?;
+        let parent = envelope.parent();
+        let body = serde_json::to_string(&envelope).map_err(|_| auth::Error::Invalid)?;
+        if body.len() > MAX_WORKSPACE_FRAME {
+            return Err(auth::Error::Invalid);
+        }
+        let db = self.db.clone();
+        let changes = Arc::clone(&self.changes);
+        let now = crate::runtime::unix_seconds().map_err(|_| auth::Error::Denied)?;
+        DetachOnDrop::new(Box::pin(async move {
+            let user = account.clone();
+            let (result, changed) = db
+                .write(move |tx| {
+                    authorize(tx, &user, &token_hash, now)?;
+                    compare_and_set(tx, &user, next, parent, &body)
+                })
+                .await?;
+            if changed {
+                changes.publish(&account, None);
+            }
+            Ok(result)
+        }))
+        .on_runtime(tokio::runtime::Handle::current())
+        .await
+    }
+}
+
+/// Use the exact live session and exclude tombstoned accounts inside the transaction.
+fn authorize(tx: &Transaction<'_>, user: &str, hash: &str, now: i64) -> Result<(), auth::Error> {
+    auth::require_live_session_rusqlite(tx, hash, user, now)?;
+    let active: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND removed_at IS NULL)",
+            [user],
+            |row| row.get(0),
+        )
+        .map_err(infraternal_db::Error::from)?;
+    if !active {
+        return Err(auth::Error::Denied);
+    }
+    Ok(())
+}
+
+/// Read just the small head identity during a write. The D379 writer serializes
+/// concurrent compare-and-set requests, including a first insert.
+fn compare_and_set(
+    tx: &Transaction<'_>,
+    user: &str,
+    next: Checkpoint,
+    expected: Option<Checkpoint>,
+    body: &str,
+) -> Result<(SaveResult, bool), auth::Error> {
+    let head = tx
+        .prepare_cached("SELECT revision,digest FROM workspace_heads WHERE user_id=?")
+        .and_then(|mut statement| {
+            statement
+                .query_row([user], |row| {
+                    Ok(Checkpoint {
+                        revision: row.get(0)?,
+                        digest: row.get(1)?,
+                    })
+                })
+                .optional()
+        })
+        .map_err(infraternal_db::Error::from)?;
+    if head == Some(next) {
+        return Ok((SaveResult::Saved { checkpoint: next }, false));
+    }
+    if head != expected {
+        return Ok((SaveResult::Conflict { head }, false));
+    }
+
+    debug_assert!(next.revision <= MAX_REVISION);
+    tx.prepare_cached(
+        "INSERT INTO workspace_heads(user_id,revision,digest,envelope) VALUES(?,?,?,?)
+         ON CONFLICT(user_id) DO UPDATE SET revision=excluded.revision,digest=excluded.digest,envelope=excluded.envelope"
+    ).and_then(|mut statement| statement.execute(params![user, next.revision, next.digest.as_slice(), body]))
+        .map_err(infraternal_db::Error::from)?;
+    Ok((SaveResult::Saved { checkpoint: next }, true))
+}
+
+/// Exercise transaction ordering, post-commit wakes and both account deletions.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use infraternal_plugin_secrets::{unlock::AccountDek, workspace::WorkspaceKey};
+
+    /// Verify one account's concurrent writes cannot affect another account.
+    #[tokio::test]
+    async fn workspace_store_cas_replay_scope_and_removal() {
+        let path = std::env::temp_dir().join(format!("workspace-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::open(&path, infraternal_db::Options::default())
+            .await
+            .unwrap();
+        db.write(|tx| tx.execute_batch(
+            "CREATE TABLE users(id TEXT PRIMARY KEY, removed_at INTEGER);
+             CREATE TABLE sessions(token_hash TEXT PRIMARY KEY, user_id TEXT, unlocked INTEGER, expires INTEGER);
+             INSERT INTO users VALUES('a',NULL),('b',NULL);
+             INSERT INTO sessions VALUES('ta','a',1,unixepoch()+600),('tb','b',1,unixepoch()+600);"
+        ).map_err(infraternal_db::Error::from)).await.unwrap();
+        let store = Store::open(db.clone()).await.unwrap();
+        let mut a = store.changes.subscribe("a");
+        let b = store.changes.subscribe("b");
+        let dek = AccountDek::generate();
+        let key = WorkspaceKey::new("a", &dek).unwrap();
+        let one = key.seal(None, b"one").unwrap();
+        let two = key.seal(None, b"two").unwrap();
+        let (r1, r2) = tokio::join!(
+            store.save("a".into(), "ta".into(), one.clone()),
+            store.save("a".into(), "ta".into(), two.clone())
+        );
+        let (won, checkpoint, lost) = match (r1.unwrap(), r2.unwrap()) {
+            (SaveResult::Saved { checkpoint }, SaveResult::Conflict { head }) => {
+                (one, checkpoint, head)
+            }
+            (SaveResult::Conflict { head }, SaveResult::Saved { checkpoint }) => {
+                (two, checkpoint, head)
+            }
+            other => panic!("expected one commit: {other:?}"),
+        };
+        assert_eq!(lost, Some(checkpoint));
+        a.changed().await.unwrap();
+        assert!(!b.has_changed().unwrap());
+        assert!(
+            store
+                .load("a".into(), "ta".into())
+                .await
+                .unwrap()
+                .is_some_and(|loaded| loaded == won)
+        );
+        assert!(store.load("b".into(), "tb".into()).await.unwrap().is_none());
+        assert!(store.load("a".into(), "tb".into()).await.is_err());
+        assert!(
+            store
+                .save("a".into(), "tb".into(), won.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .save("a".into(), "ta".into(), won.clone())
+                .await
+                .unwrap(),
+            SaveResult::Saved { checkpoint }
+        );
+        assert!(!a.has_changed().unwrap());
+
+        let successor = key.seal(Some(checkpoint), b"successor").unwrap();
+        store
+            .save("a".into(), "ta".into(), successor.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.save("a".into(), "ta".into(), won).await.unwrap(),
+            SaveResult::Conflict {
+                head: Some(successor.checkpoint().unwrap())
+            }
+        );
+        let b_key = WorkspaceKey::new("b", &dek).unwrap();
+        store
+            .save(
+                "b".into(),
+                "tb".into(),
+                b_key.seal(None, b"independent").unwrap(),
+            )
+            .await
+            .unwrap();
+        db.write(|tx| {
+            tx.execute_batch(
+            "UPDATE users SET removed_at=unixepoch() WHERE id='a'; DELETE FROM users WHERE id='b';"
+        ).map_err(infraternal_db::Error::from)
+        })
+        .await
+        .unwrap();
+        let remaining: i64 = db
+            .read(|tx| {
+                tx.query_row("SELECT count(*) FROM workspace_heads", [], |row| row.get(0))
+                    .map_err(infraternal_db::Error::from)
+            })
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
+        assert!(store.load("a".into(), "ta".into()).await.is_err());
+        assert!(
+            store
+                .save("a".into(), "ta".into(), key.seal(None, b"no").unwrap())
+                .await
+                .is_err()
+        );
+        db.close().await;
+        std::fs::remove_file(path).unwrap();
+    }
+}
