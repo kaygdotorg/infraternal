@@ -510,24 +510,30 @@ fn proxy_local_commands() -> Vec<ActionDefinition> {
         .with_cli_positionals(["name", "mode"])
         .with_cli_handler(CliHandler::CredentialProxyLocal),
     );
-    actions.push(ActionDefinition::new(
-        ["secrets", "use"],
-        "Make one HTTPS request through the credential proxy.",
-        "Run on the program node named by a live grant.",
-        ["Pass only the proxy mesh address. Pipe a request body on standard input when needed."],
-        JsonSchema::object(
-            [
-                ("proxy", "Assigned proxy node's mesh address."),
-                ("grant", "Approved grant ID."),
-                ("proof_file", "Private program identity file."),
-                ("method", "HTTP method for the upstream request."),
-                ("url", "The HTTPS URL on an approved host."),
-            ].into_iter().map(|(name, description)| (name.to_owned(), JsonSchema::string(description))).collect(),
-            ["proxy", "grant", "proof_file", "method", "url"].into_iter().map(str::to_owned).collect(),
-        ),
-        JsonSchema::command_result(),
-        ActionContract::new(ActionTarget::Global, ActionEffect::Write, "secrets.proxy.program", DryRun::Unsupported),
-    ).with_cli_positionals(["proxy", "grant", "proof_file", "method", "url"]).with_cli_handler(CliHandler::CredentialProxyLocal));
+    let use_fields = [
+        ("proxy", "Assigned proxy node's mesh address."),
+        ("grant", "Approved grant ID."),
+        ("proof_file", "Private program identity file."),
+        ("method", "HTTP method for the upstream request."),
+        ("url", "The HTTPS URL on an approved host."),
+    ];
+    let use_positionals = use_fields.map(|(name, _)| name);
+    actions.push(
+        ActionDefinition::new(
+            ["secrets", "use"],
+            "Make one HTTPS request through the credential proxy.",
+            "Run on the program node named by a live grant.",
+            ["Pass only the proxy mesh address. Pipe a request body on standard input when needed."],
+            JsonSchema::object(
+                use_fields.map(|(name, description)| (name.to_owned(), JsonSchema::string(description))),
+                use_positionals.map(str::to_owned),
+            ),
+            JsonSchema::command_result(),
+            ActionContract::new(ActionTarget::Global, ActionEffect::Write, "secrets.proxy.program", DryRun::Unsupported),
+        )
+        .with_cli_positionals(use_positionals)
+        .with_cli_handler(CliHandler::CredentialProxyLocal),
+    );
     actions
 }
 
