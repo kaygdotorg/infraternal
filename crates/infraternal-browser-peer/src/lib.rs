@@ -1,14 +1,14 @@
-//! Browser mesh peer packet core built on the pinned `GotaTun` WireGuard engine (D163, #580).
+//! Browser mesh peer packet core built on the pinned `GotaTun` `WireGuard` engine (D163, #580).
 //!
 //! This crate drives `gotatun::noise::Tunn` with no native TUN device or socket runtime so the
 //! same packet core runs both in WebAssembly inside a browser tab and natively on the server
 //! bridge that terminates a browser peer's tunnel.
 //!
-//! ## Wire layout inside the WireGuard tunnel
+//! ## Wire layout inside the `WireGuard` tunnel
 //!
 //! Every decrypted tunnel payload is a valid IPv4/UDP packet addressed between the assigned mesh
 //! addresses (`local_ipv4` and `remote_ipv4`) on [`TUNNEL_PORT`]. Carrying a real IPv4 header lets
-//! `Packet::try_into_ipvx` trim WireGuard transport padding accurately and keeps the tunnel ready
+//! `Packet::try_into_ipvx` trim `WireGuard` transport padding accurately and keeps the tunnel ready
 //! for a future browser IP stack.
 //!
 //! Inside each UDP payload sits an 8-byte segment header so arbitrarily sized `infraternal-protocol`
@@ -45,7 +45,7 @@ use wasm_bindgen::prelude::*;
 /// UDP port carried inside the IPv4 tunnel packets for browser-peer leg-A framing.
 pub const TUNNEL_PORT: u16 = 51_821;
 
-/// Conservative inner MTU that fits WireGuard and relay framing inside `SEND_DATAGRAM_MAX` (1152 B).
+/// Conservative inner MTU that fits `WireGuard` and relay framing inside `SEND_DATAGRAM_MAX` (1152 B).
 pub const TUNNEL_MTU: u16 = 1_100;
 
 /// IPv4 header length with no options.
@@ -57,7 +57,7 @@ const UDP_HEADER_LEN: usize = 8;
 /// Segment framing header length inside the UDP payload.
 const SEGMENT_HEADER_LEN: usize = 8;
 
-/// Maximum application payload carried in a single WireGuard packet.
+/// Maximum application payload carried in a single `WireGuard` packet.
 pub const MAX_SEGMENT_PAYLOAD: usize = 1_024;
 
 /// Maximum reassembled leg-A message size accepted from a peer (256 KiB).
@@ -69,7 +69,7 @@ const FLAG_FIRST: u8 = 0x01;
 /// Segment flag marking the final chunk of a message.
 const FLAG_LAST: u8 = 0x02;
 
-/// Output tag in the flat WASM receive buffer for an outbound WireGuard datagram.
+/// Output tag in the flat WASM receive buffer for an outbound `WireGuard` datagram.
 pub const WASM_TAG_NETWORK: u8 = 0;
 
 /// Output tag in the flat WASM receive buffer for a complete decrypted application message.
@@ -87,10 +87,10 @@ pub enum PeerError {
     /// An outbound or inbound message exceeded [`MAX_MESSAGE_BYTES`].
     #[error("message exceeds maximum size of {MAX_MESSAGE_BYTES} bytes")]
     MessageTooLarge,
-    /// The WireGuard handshake has not established a session yet, or refused the packet.
+    /// The `WireGuard` handshake has not established a session yet, or refused the packet.
     #[error("WireGuard tunnel rejected packet: {0}")]
     Tunnel(String),
-    /// An inbound datagram was not a valid WireGuard packet.
+    /// An inbound datagram was not a valid `WireGuard` packet.
     #[error("malformed WireGuard datagram")]
     MalformedDatagram,
     /// A decrypted IPv4/UDP segment failed structural or address validation.
@@ -101,7 +101,7 @@ pub enum PeerError {
 /// Output produced by [`BrowserPeer::receive_datagram_events`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum PeerEvent {
-    /// An encrypted WireGuard control or data datagram that must be sent to the relay.
+    /// An encrypted `WireGuard` control or data datagram that must be sent to the relay.
     SendToRelay(Vec<u8>),
     /// A complete, reassembled application message decrypted from the peer.
     Message(Vec<u8>),
@@ -205,7 +205,7 @@ impl LocalKey {
     }
 }
 
-/// One encrypted WireGuard peer tunnel with bounded IPv4/UDP message framing.
+/// One encrypted `WireGuard` peer tunnel with bounded IPv4/UDP message framing.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct BrowserPeer {
     tunnel: Tunn,
@@ -217,7 +217,7 @@ pub struct BrowserPeer {
 }
 
 impl BrowserPeer {
-    /// Build a WireGuard handshake initiation datagram to start the Noise session.
+    /// Build a `WireGuard` handshake initiation datagram to start the Noise session.
     ///
     /// # Errors
     /// Returns [`PeerError::Tunnel`] if `GotaTun` refuses to format an initiation packet.
@@ -228,7 +228,7 @@ impl BrowserPeer {
             .ok_or_else(|| PeerError::Tunnel("handshake initiation unavailable".to_owned()))
     }
 
-    /// Advance WireGuard timers (keepalives, handshake retries, session expiry) and return any
+    /// Advance `WireGuard` timers (keepalives, handshake retries, session expiry) and return any
     /// datagram that must be sent to the relay.
     pub fn poll_timer_native(&mut self) -> Option<Vec<u8>> {
         match self.tunnel.update_timers() {
@@ -237,7 +237,7 @@ impl BrowserPeer {
         }
     }
 
-    /// Segment `payload` into IPv4/UDP packets and encrypt each into a WireGuard datagram.
+    /// Segment `payload` into IPv4/UDP packets and encrypt each into a `WireGuard` datagram.
     ///
     /// Empty payloads are encoded as a single empty segment so callers can send zero-length
     /// frames if needed. Messages larger than [`MAX_MESSAGE_BYTES`] are rejected before
@@ -281,13 +281,13 @@ impl BrowserPeer {
         Ok(out)
     }
 
-    /// Feed one WireGuard datagram received from the relay and collect all resulting events.
+    /// Feed one `WireGuard` datagram received from the relay and collect all resulting events.
     ///
-    /// When a handshake response completes, this method also drains any WireGuard packets that
+    /// When a handshake response completes, this method also drains any `WireGuard` packets that
     /// `GotaTun` queued while waiting for the session key.
     ///
     /// # Errors
-    /// Returns [`PeerError::MalformedDatagram`] if `frame` is not a valid WireGuard packet,
+    /// Returns [`PeerError::MalformedDatagram`] if `frame` is not a valid `WireGuard` packet,
     /// [`PeerError::Tunnel`] if decryption or handshake verification fails, or
     /// [`PeerError::MalformedSegment`] if a decrypted tunnel packet violates the IPv4/UDP framing.
     pub fn receive_datagram_events(&mut self, frame: &[u8]) -> Result<Vec<PeerEvent>, PeerError> {
@@ -328,7 +328,7 @@ impl BrowserPeer {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 impl BrowserPeer {
-    /// Create the initial WireGuard handshake initiation datagram.
+    /// Create the initial `WireGuard` handshake initiation datagram.
     ///
     /// # Errors
     /// Returns a JavaScript error string if the handshake packet cannot be created.
@@ -337,12 +337,12 @@ impl BrowserPeer {
             .map_err(|error| JsValue::from_str(&error.to_string()))
     }
 
-    /// Poll WireGuard timers and return a datagram to send to the relay, or an empty buffer.
+    /// Poll `WireGuard` timers and return a datagram to send to the relay, or an empty buffer.
     pub fn poll_timer(&mut self) -> Vec<u8> {
         self.poll_timer_native().unwrap_or_default()
     }
 
-    /// Encrypt one application message into length-prefixed WireGuard datagrams (`[u16 BE len][bytes]...`).
+    /// Encrypt one application message into length-prefixed `WireGuard` datagrams (`[u16 BE len][bytes]...`).
     ///
     /// # Errors
     /// Returns a JavaScript error string if the message exceeds the size limit or encryption fails.
@@ -361,7 +361,7 @@ impl BrowserPeer {
         Ok(out)
     }
 
-    /// Process one incoming WireGuard datagram and return tagged events:
+    /// Process one incoming `WireGuard` datagram and return tagged events:
     /// - `[0][u16 BE len][wg_datagram]` for outbound relay datagrams
     /// - `[1][u32 BE len][app_message]` for complete decrypted application messages
     ///
@@ -560,7 +560,7 @@ fn ipv4_header_checksum(header: &[u8]) -> u16 {
     u16::try_from(sum).map_or(0, |word| !word)
 }
 
-/// Copy one typed WireGuard datagram into a contiguous byte vector for relay framing.
+/// Copy one typed `WireGuard` datagram into a contiguous byte vector for relay framing.
 fn wire_bytes(packet: WgKind) -> Vec<u8> {
     match packet {
         WgKind::HandshakeInit(packet) => packet.into_bytes().as_ref().to_vec(),
@@ -570,7 +570,7 @@ fn wire_bytes(packet: WgKind) -> Vec<u8> {
     }
 }
 
-/// Unit tests covering WireGuard handshake, segmentation, and input validation.
+/// Unit tests covering `WireGuard` handshake, segmentation, and input validation.
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -612,7 +612,7 @@ mod tests {
         (browser, server)
     }
 
-    /// Verify small and multi-segment messages round-trip cleanly across a WireGuard tunnel.
+    /// Verify small and multi-segment messages round-trip cleanly across a `WireGuard` tunnel.
     #[test]
     fn small_and_multi_segment_messages_round_trip_over_wireguard() {
         let (mut browser, mut server) = handshake_pair();
@@ -643,7 +643,7 @@ mod tests {
         assert_eq!(delivered, vec![PeerEvent::Message(large)]);
     }
 
-    /// Verify oversized messages, malformed WireGuard datagrams, and spoofed IPs are rejected.
+    /// Verify oversized messages, malformed `WireGuard` datagrams, and spoofed IPs are rejected.
     #[test]
     fn oversized_and_malformed_inputs_are_rejected() {
         let (mut browser, mut server) = handshake_pair();

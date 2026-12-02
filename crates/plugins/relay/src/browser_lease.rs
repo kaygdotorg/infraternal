@@ -2,7 +2,7 @@
 //!
 //! Native hosts authenticate to the relay with a deployment-CA mutual TLS leaf. Browsers cannot
 //! present custom deployment-CA client certificates on WebSockets, so the coordinator issues a
-//! short-lived signed [`BrowserLeasePayload`] bound to the browser's WireGuard public key and an
+//! short-lived signed [`BrowserLeasePayload`] bound to the browser's `WireGuard` public key and an
 //! ephemeral Ed25519 challenge-signing key.
 //!
 //! On connect, the relay sends a fresh 32-byte random challenge. The browser replies with the
@@ -102,7 +102,7 @@ pub struct BrowserLeasePayload {
     pub relay_audience: String,
     /// Unique relay peer identifier allocated for this browser session.
     pub peer_id: HostId,
-    /// Browser's 32-byte WireGuard X25519 public key.
+    /// Browser's 32-byte `WireGuard` X25519 public key.
     pub wg_public_key: [u8; 32],
     /// Browser's 32-byte Ed25519 public key used to sign the connection challenge.
     pub sign_public_key: [u8; 32],

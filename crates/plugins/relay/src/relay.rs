@@ -1467,7 +1467,7 @@ impl LocalRelayPeer {
             .request(self.host, self.id, Request::Link(token))
     }
 
-    /// Forward one WireGuard ciphertext datagram over an established `link_id`.
+    /// Forward one `WireGuard` ciphertext datagram over an established `link_id`.
     pub fn send_datagram(&self, link_id: LinkId, ciphertext: &[u8]) {
         let mut frame = Vec::with_capacity(wire::HEADER + ciphertext.len());
         frame.extend_from_slice(&link_id.0.to_be_bytes());

@@ -1,15 +1,15 @@
-//! Browser mesh peer admission and single-terminal WireGuard bridge (D163, #580).
+//! Browser mesh peer admission and single-terminal `WireGuard` bridge (D163, #580).
 //!
 //! Exposes two same-origin routes for authenticated browser sessions:
 //! - `POST /v1/mesh/browser-lease`: verifies the browser's signed-in session cookie, issues a
-//!   short-lived Ed25519-signed relay admission lease bound to the browser's WireGuard and
-//!   challenge-signing public keys, and prepares a bounded server-side WireGuard peer on the
+//!   short-lived Ed25519-signed relay admission lease bound to the browser's `WireGuard` and
+//!   challenge-signing public keys, and prepares a bounded server-side `WireGuard` peer on the
 //!   relay for that user.
 //! - `GET /v1/mesh/browser-relay`: upgrades a same-origin WebSocket, runs the relay's signed-lease
 //!   and challenge-proof verification (closing with WebSocket code `1008` on unsigned, expired,
-//!   or replayed leases), and forwards WireGuard ciphertext frames through `infraternal_plugin_relay`.
+//!   or replayed leases), and forwards `WireGuard` ciphertext frames through `infraternal_plugin_relay`.
 //!
-//! Inside the encrypted WireGuard tunnel, slice 1 carries `infraternal-protocol` leg-A mux frames
+//! Inside the encrypted `WireGuard` tunnel, slice 1 carries `infraternal-protocol` leg-A mux frames
 //! for at most one terminal session per browser peer (`terminal.open`, `Attach`, `Input`,
 //! `Output`, `Snapshot`, `Ack`, `Credit`, `Resize`, `Ping`/`Pong`, `Close`), reusing the server's
 //! real `EmbeddedAgent` PTY path and D235 login-access grants.
@@ -83,7 +83,7 @@ const RELAY_WS_MAX_MESSAGE: usize = 64 * 1024;
 /// Fixed mesh IPv4 address for the server-side browser-peer bridge.
 const SERVER_BRIDGE_IPV4: [u8; 4] = [10, 254, 0, 1];
 
-/// WireGuard keepalive/timer tick interval on the server bridge.
+/// `WireGuard` keepalive/timer tick interval on the server bridge.
 const PEER_TIMER_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Leg-A control stream identifier.
@@ -162,7 +162,7 @@ pub(crate) fn router_with_state(state: Arc<BrowserMeshState>) -> Router {
 /// Request body for `POST /v1/mesh/browser-lease`.
 #[derive(Deserialize)]
 struct LeaseRequest {
-    /// Base64-encoded 32-byte X25519 WireGuard public key generated in the browser WASM core.
+    /// Base64-encoded 32-byte X25519 `WireGuard` public key generated in the browser WASM core.
     wg_public_key: String,
     /// Base64-encoded 32-byte Ed25519 public key used by the browser to sign relay challenges.
     sign_public_key: String,
@@ -177,11 +177,11 @@ struct LeaseResponse {
     lease_id: String,
     /// Base64-encoded 16-byte opaque relay pair token linking browser and server bridge.
     pair_token: String,
-    /// Base64-encoded 32-byte WireGuard public key of the server's browser-peer bridge.
+    /// Base64-encoded 32-byte `WireGuard` public key of the server's browser-peer bridge.
     server_wg_public_key: String,
-    /// Mesh IPv4 address assigned to this browser peer inside the WireGuard tunnel.
+    /// Mesh IPv4 address assigned to this browser peer inside the `WireGuard` tunnel.
     browser_ipv4: String,
-    /// Mesh IPv4 address of the server-side terminal bridge inside the WireGuard tunnel.
+    /// Mesh IPv4 address of the server-side terminal bridge inside the `WireGuard` tunnel.
     server_ipv4: String,
     /// Same-origin WebSocket path for the browser relay entrance.
     relay_path: String,
@@ -313,7 +313,7 @@ async fn upgrade_relay(
         })
 }
 
-/// Drive the server-side GotaTun peer over `local_peer` and bridge one terminal session.
+/// Drive the server-side `GotaTun` peer over `local_peer` and bridge one terminal session.
 async fn run_terminal_bridge(
     state: Arc<BrowserMeshState>,
     mut local_peer: LocalRelayPeer,
