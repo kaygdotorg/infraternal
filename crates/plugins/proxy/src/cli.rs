@@ -32,6 +32,7 @@ pub const PUBLISH_ACTION: infraternal_plugin_api::ActionDef = infraternal_plugin
 };
 
 /// Remove one publication by local port or exact DNS name.
+/// D432 classifies a hosted deletion as an ordinary admin-window write.
 pub const UNPUBLISH_ACTION: infraternal_plugin_api::ActionDef = infraternal_plugin_api::ActionDef {
     id: "proxy.unpublish",
     summary: "Stop publishing a local service.",
@@ -46,8 +47,7 @@ pub const UNPUBLISH_ACTION: infraternal_plugin_api::ActionDef = infraternal_plug
     target: Target::Node,
     dry_run: infraternal_plugin_api::DryRun::Unsupported,
     opens: None,
-    // A node-local CLI command: no API key can call it (D333), and publishing is not one of
-    // D333's per-action-tap changes.
+    // The current node-local command has no scoped API entry.
     api_scope: None,
     fresh_passkey: false,
 };

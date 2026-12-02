@@ -59,7 +59,7 @@ host-access confirmation are separate from passkey proof.
 | `host.facts.read`, `host.facts.configure`, `host.memory.configure` | Live host authority | Placeholder skill for enabled builds | Enrolled host dispatch | — | — | Local facts via separate bridge | No fresh passkey predicate on these descriptors. |
 | `desktop.windows`, `desktop.icon`, `desktop.session.parameters`, `desktop.session.start`, `desktop.session.stop`, `desktop.session.control`, `desktop.session.status`, `desktop.session.clock` | Live role/login rules; separate host consent where required | — | Enrolled desktop streams | — | — | Native Console work is separate | Keep the distinct host consent and login checks. |
 | `desktop.source.start`, `desktop.source.stop`, `desktop.source.windows`, `desktop.source.status`, `desktop.source.clock`, `desktop.source.icon`, `desktop.up`, `desktop.down`, `desktop.status`, `desktop.list`, `desktop.capture`, `desktop.capture.status` | Local or internal source and component controls | Node component metadata | Enrolled desktop control | — | — | OS prompt must stay local | No action tap on these descriptors. |
-| `proxy.publish`, `proxy.unpublish` | Node/CLI descriptors; Publish web work uses separate routes or mockup | `publish`, `unpublish` | Enrolled node path | No scope on the descriptors | — | — | D410 applies to node assignment. Decide service deletion separately. |
+| `proxy.publish`, `proxy.unpublish` | Node/CLI descriptors. D432 classifies hosted service deletion as Window. | `publish`, `unpublish` | Enrolled node path | No scope on the descriptors | — | — | The local unpublish command keeps its node authority. No exact-tap link is needed. |
 | `secrets.role.status`, `secrets.vault.head`, `secrets.vault.get_chunk`, `secrets.vault.put_chunk`, `secrets.vault.open_read_stream`, `secrets.vault.open_write_stream` | Live role on vault operations. Unlock and key change are separate. | Separate component status metadata | — | Scope metadata on vault descriptors; not registered in the shared action handlers | — | — | Do not conflate vault unlock or key rotation with vault reads and writes. |
 
 The local CLI registry also has command-only entries. `status`, `skill`
@@ -219,16 +219,8 @@ separate window action on this head. Its tap policy is an owner question.
   machines on the review. Confirm whether destructive admin actions
   against another person should ever allow a different approver's account.
   Recommend same-account approval first, with current admin checks.
-- **Publish deletion.** D410 makes node unmark an ordinary admin write.
-  Deleting a service could remove the only public URL for it. Keep node
-  unmark on the current policy. Decide service deletion when its shared
-  route is reviewed. Recommend an exact consequence preview first.
-- **Data wipe and rollback.** D410 makes release writes ordinary admin
-  actions. Rollback restores an older server database and can discard
-  updates since the copy. Keep the existing rollback plan and D400 local
-  recovery. Ask separately about a distinct remote wipe action, if one
-  becomes available. Recommend a named exact tap for irreversible data wipe
-  only after a decision.
+- **Data wipe.** The registry has no distinct hosted wipe action. When one
+  is exposed, bind the exact data, target and expected loss to its D427 tap.
 - **Remote root and login identity.** J1615 binds the exact target for
   a first remote root install under D339. J1576 owns the later promotion
   action under D430 and will use the same request store. Keep D319 as a
@@ -322,8 +314,9 @@ Use the real handlers for representative integration checks.
    receipt with its operation identity and cover a lost terminal event.
 
 The pinned action registry has no standalone hosted data-wipe action.
-D410 calls release rollback an ordinary admin action. Keep its existing
-data-loss review and ask whether D427 should cover that rollback.
+D432 keeps the admin window for published service deletion and the D410
+rule for release rollback. Keep the rollback plan that explains data loss.
+D430 keeps uninstall on the target machine available without a passkey.
 J1576 adds the promotion and admin-window duration actions after J1615.
 Both actions use the same typed challenge and approval store.
 
@@ -337,7 +330,7 @@ Both actions use the same typed challenge and approval store.
 | MCP and remote native host management | No independent product writer on the pinned base | Present the typed challenge from the event route. Poll or subscribe with the same actor. |
 | Mesh `mesh.node.delete` over the browser control socket | `MeshService::delete_node` previously removed the member, its rules and reconnect authority after the admin window check | The event route asks for the exact approval. The writer checks the current member identity, label, rule count and live Mesh grant inside its transaction. This action has no scoped key entry on the audit base. |
 | Private server control socket | No managed-host delete command found. D400 names update and recovery exceptions. | A future remotely managed host delete uses the same request. |
-| Local `uninstall` and This Mac | Local artifact cleanup plus signed `/remote/local-retirement` via `EnrollmentStore::retire_from_installation` | Provisional owner question. Keep no-tap local cleanup available during outage. A reachable server audits retirement of only the signing installation. |
+| Local `uninstall` and This Mac | Local artifact cleanup plus signed `/remote/local-retirement` via `EnrollmentStore::retire_from_installation` | D430 keeps no-tap local cleanup available during outage. A reachable server audits retirement of only the signing installation. |
 | Failed join rollback | The signed retirement writer with the bounded `unfinished` flag | Keep its existing narrow attempt checks. It cannot serve as a managed delete. |
 | Enrolled infraternal agent `remote.host.uninstall` | Executes a server-owned cleanup intent for the exact installation | The authorized outbox delivers the request. It cannot authorize server-side deletion. |
 | Forget after denial, durable cleanup receipts, and account retirement | Existing cleanup and account writers | Forget ends delivery for an already denied host. Receipts publish a previously authorized denial. Account retirement spends the exact People proof. |

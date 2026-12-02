@@ -172,7 +172,7 @@ pub const UPDATE_ROLLBACK: ActionDef = ActionDef {
     ),
     output: SchemaRef("UpdateStarted"),
     permission: Permission::One("server.configure"),
-    // Write, not Destructive: a destructive action must offer a required dry run, and an update has none.
+    // D410 and D432 keep rollback in the admin window. Its plan still shows data loss.
     effect: Effect::Write,
     target: Target::Global,
     dry_run: DryRun::Unsupported,

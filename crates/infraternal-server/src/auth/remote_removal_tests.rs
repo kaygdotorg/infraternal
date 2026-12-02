@@ -832,7 +832,7 @@ impl crate::ca::CaKeySource for RetirementLockedCa {
     }
 }
 
-/// A local uninstall signed by the approved Mac retires the row after its ordinary login receipt.
+/// D430 and D432: the approved Mac can retire itself without a browser session or a tap.
 #[tokio::test]
 async fn local_uninstall_retires_an_up_install_without_a_browser_remove() {
     use infraternal_plugin_remote::local_retirement::{self, Request, transcript};
@@ -854,7 +854,6 @@ async fn local_uninstall_retires_an_up_install_without_a_browser_remove() {
         .unwrap()
         .sign_oneshot_to_vec(&transcript(&request))
         .unwrap();
-    assert!(removal(&f).start(&f.session, host, true, now).await.is_ok());
     let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
     let app = crate::remote_http::router_with_store(
         f.auth.clone(),

@@ -15,6 +15,9 @@ A request binds the authenticated requester, action ID, canonical target, exact 
 | Delete a host | A dry run reads the consequences. The mutation needs an exact tap bound to the host and reviewed cleanup options. |
 | Remove a person | Bind the exact person and the reviewed consequences to the tap. The People writer checks both parties before changing access. |
 | Wipe data | Bind the exact data and target to the tap before any deletion. Add the case before the first adapter exposes the operation. |
+| Delete a published service | D432 requires a current admin window for a hosted deletion. The current node-local command keeps its local authority. |
+| Release rollback | D410 and D432 keep the admin window for browser rollback, with a plan that names the copy and expected data loss. |
+| Uninstall on the machine itself | D430 allows local cleanup without a tap and with the server down. Signed retirement can affect only that installation. |
 
 ## Suite
 
