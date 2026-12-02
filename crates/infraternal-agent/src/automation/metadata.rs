@@ -3,14 +3,50 @@ use infraternal_plugin_api::{
     ActionContract, ActionDefinition, ActionEffect, ActionTarget, CliDryRun, CliHandler, JsonSchema,
 };
 
+/// Register the local session verbs and examples for CLI help and generated skills.
 pub(super) fn actions() -> Vec<ActionDefinition> {
     [
-        ("", "List saved sessions on this machine.", vec!["machine"], vec![]),
-        ("new", "Create a saved session on this machine.", vec!["machine", "command"], vec!["machine", "name"]),
-        ("send", "Send text to a saved session.", vec!["target", "text"], vec!["target", "text"]),
-        ("read", "Read retained output from a saved session.", vec!["target"], vec!["target", "last"]),
-        ("close", "Request a saved session to stop.", vec!["target"], vec!["target"]),
-    ].into_iter().map(|(verb, description, positionals, required)| {
+        (
+            "",
+            "List saved sessions on this machine.",
+            vec!["machine"],
+            vec![],
+            "sessions local --json",
+            "List the session names and IDs.",
+        ),
+        (
+            "new",
+            "Create a saved session on this machine.",
+            vec!["machine", "command"],
+            vec!["machine", "name"],
+            "sessions new local --name scratch --json -- cat",
+            "Create a named saved session running cat. Put infraternal options before --.",
+        ),
+        (
+            "send",
+            "Send text to a saved session.",
+            vec!["target", "text"],
+            vec!["target", "text"],
+            r"sessions send local:scratch $'hello\n' --json",
+            "Send a complete line in Bash or Zsh. Include the newline for Enter.",
+        ),
+        (
+            "read",
+            "Read retained output from a saved session.",
+            vec!["target"],
+            vec!["target", "last"],
+            "sessions read local:scratch --last 10 --json",
+            "Read up to ten lines of retained output.",
+        ),
+        (
+            "close",
+            "Request a saved session to stop.",
+            vec!["target"],
+            vec!["target"],
+            "sessions close local:scratch --json",
+            "Request closure of the saved session.",
+        ),
+    ].into_iter().map(|(verb, description, positionals, required, invocation, example)| {
         let mut fields = vec![("state".to_owned(), JsonSchema::string("Private state folder of the local infraternal agent."))];
         for field in positionals.iter().chain(required.iter()) {
             if fields.iter().any(|(name, _)| name == field) { continue; }
@@ -41,6 +77,7 @@ pub(super) fn actions() -> Vec<ActionDefinition> {
             .with_cli_handler(CliHandler::Sessions)
             .with_cli_positionals(positionals)
             .with_cli_hidden_inputs(if verb.is_empty() { vec!["after"] } else { vec![] })
+            .with_example(invocation, example)
     }).collect()
 }
 
