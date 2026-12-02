@@ -618,7 +618,7 @@ fn mesh_destructive_metadata_matches_frozen_confirmation_requirements() {
 }
 
 /// Keep the Mesh-local writes with no passkey policy on a closed list (#733).
-/// Governed Publish writes use their own policy and have separate adapter tests.
+/// Governed Publish writes use their own proof policy, which the adapter tests cover (D410).
 #[test]
 fn mesh_writes_without_passkey_policy_are_a_closed_list() {
     use infraternal_plugin_mesh::descriptor::{ACTIONS, PUBLISH_ACTIONS, needs_admin_window};
