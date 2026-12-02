@@ -186,6 +186,10 @@ pub(crate) struct NodeEnds {
     wake: Notify,
     /// Passes the engine has run (tests read it).
     passes: AtomicU64,
+    /// The rule revision the engine last applied completely. Browser sockets
+    /// watch it and re-check their own terminal attachments when it moves, so
+    /// a rule that removes access also cuts a stream through the server.
+    applied: tokio::sync::watch::Sender<i64>,
 }
 
 /// SQL: the rows (alias `a`) whose sign-in session no longer lives; `?1` is now.
@@ -209,6 +213,29 @@ impl NodeEnds {
         let ends = Self::default();
         ends.bind(pool);
         Arc::new(ends)
+    }
+
+    /// Whether the person's rules, read now, allow the account the shell
+    /// `session` on `host` runs as; `None` when that could not be read. A shell
+    /// with no record, or on the node's default account, is allowed only by the
+    /// any-account rule (fail closed until the node confirms an account).
+    pub(crate) async fn account_verdict(
+        &self,
+        person: &str,
+        host: Uuid,
+        session: [u8; 16],
+    ) -> Option<bool> {
+        let recorded = self.shell_account(Uuid::from_bytes(session)).await.ok()?;
+        let grant = crate::login_access::grant(self.pool().ok()?, person, Some(host))
+            .await
+            .ok()?;
+        Some(allows_account(&grant, recorded.flatten().as_deref()))
+    }
+
+    /// A receiver that changes each time a new rule revision has been applied
+    /// completely (every grant read, every narrowed row cut).
+    pub(crate) fn subscribe_applied(&self) -> tokio::sync::watch::Receiver<i64> {
+        self.applied.subscribe()
     }
 
     /// The pool, or the refusal when none is bound.
@@ -728,7 +755,16 @@ impl NodeEnds {
             let now = unix_now();
             // An incomplete pass (a grant that could not be read, a database error)
             // is tried again soon; a complete one waits for an event or a timer.
-            let mut failed = !self.reconcile(now, &grants).await.unwrap_or(false);
+            let revision = self.revision().await.ok();
+            let complete = self.reconcile(now, &grants).await.unwrap_or(false);
+            let mut failed = !complete;
+            if let (true, Some(revision)) = (complete, revision) {
+                self.applied.send_if_modified(|seen| {
+                    let moved = *seen != revision;
+                    *seen = revision;
+                    moved
+                });
+            }
             match self.claim_due(now, BATCH).await {
                 Ok(batch) => {
                     for end in batch {

@@ -804,6 +804,12 @@ async fn run_socket(
         viewer.clone(),
     );
     let mut attachments = HashMap::<u32, ClientAttachment>::new();
+    // Each applied rule revision re-checks this socket's attachments.
+    #[cfg(feature = "remote")]
+    let mut rules_applied = state.remote_hosts.grant_keys().ends().subscribe_applied();
+    // Without remote hosts nothing is ever applied: a closed channel disables the arm.
+    #[cfg(not(feature = "remote"))]
+    let mut rules_applied = tokio::sync::watch::channel(0_i64).1;
     let mut ended = EndedStreams::default();
     let mut loop_result = Ok(());
     let mut teardown_reason = crate::stream_close::SERVER_PROCESSING_FAILED;
@@ -1058,6 +1064,13 @@ async fn run_socket(
                             }
                         }
                     }
+                }
+                Ok(()) = rules_applied.changed() => {
+                    if while_authorized(&state, &user_id, &session_token, true,
+                        cut_streams_the_rules_no_longer_allow(
+                            &state, &user_id, &mut attachments, &mut ended, &mut sink, &mut encode,
+                        )
+                    ).await.is_err() { break; }
                 }
                 output = output_rx.recv(), if output_open => {
                     let Some((stream_id, output)) = output else {
@@ -3475,21 +3488,87 @@ async fn shell_account_allowed(
     host: uuid::Uuid,
     session: [u8; 16],
 ) -> bool {
-    let Ok(recorded) = state
+    shell_account_verdict(state, user_id, host, session)
+        .await
+        .unwrap_or(false)
+}
+
+/// The same check, but `None` when it could not be made (a record or a grant
+/// that could not be read). An attach treats `None` as a refusal; a cut of an
+/// existing stream treats it as no change, as every rule cut does.
+#[cfg(feature = "remote")]
+async fn shell_account_verdict(
+    state: &WebSocketState,
+    user_id: &str,
+    host: uuid::Uuid,
+    session: [u8; 16],
+) -> Option<bool> {
+    state
         .remote_hosts
         .grant_keys()
         .ends()
-        .shell_account(uuid::Uuid::from_bytes(session))
+        .account_verdict(user_id, host, session)
         .await
-    else {
-        return false;
-    };
-    // No record, or the host's default account, is an account that is not known
-    // to be allowed: only any-account reaches it.
-    let recorded = recorded.flatten();
-    crate::login_access::grant(&state.pool, user_id, Some(host))
-        .await
-        .is_ok_and(|grant| crate::node_sign_in::allows_account(&grant, recorded.as_deref()))
+}
+
+/// Without remote hosts no rule revision is ever applied.
+#[cfg(not(feature = "remote"))]
+async fn cut_streams_the_rules_no_longer_allow<K>(
+    _state: &WebSocketState,
+    _user_id: &str,
+    _attachments: &mut HashMap<u32, ClientAttachment>,
+    _ended: &mut EndedStreams,
+    _sink: &mut K,
+    _encode: &mut Vec<u8>,
+) -> Result<(), ()> {
+    Ok(())
+}
+
+/// A rule revision was applied: close each of this socket's terminal streams
+/// whose shell now runs as an account the person's rules no longer allow. The
+/// stream gets the final session-gone Close an attach-time refusal gets; the
+/// shell keeps running. A verdict that cannot be read closes nothing, and a
+/// widening rule closes nothing. Only this socket's own streams are examined.
+#[cfg(feature = "remote")]
+async fn cut_streams_the_rules_no_longer_allow<K>(
+    state: &WebSocketState,
+    user_id: &str,
+    attachments: &mut HashMap<u32, ClientAttachment>,
+    ended: &mut EndedStreams,
+    sink: &mut K,
+    encode: &mut Vec<u8>,
+) -> Result<(), ()>
+where
+    K: futures_util::Sink<Message, Error = axum::Error> + Unpin,
+{
+    let candidates: Vec<(u32, uuid::Uuid, [u8; 16])> = attachments
+        .iter()
+        .filter_map(|(stream, attachment)| {
+            Some((*stream, attachment.host_id?, attachment.session_id))
+        })
+        .collect();
+    for (stream, host, session) in candidates {
+        if shell_account_verdict(state, user_id, host, session).await != Some(false) {
+            continue;
+        }
+        let Some(attachment) = attachments.get(&stream) else {
+            continue;
+        };
+        let record = attachment.close_record(stream, CloseWho::Server, AGENT_STREAM_ENDED);
+        close_terminal_stream(
+            state,
+            TerminalClose {
+                record,
+                code: CLOSE_SESSION_GONE,
+            },
+            attachments,
+            ended,
+            sink,
+            encode,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// The browser identifies the session. Only the account's persisted row selects its host.

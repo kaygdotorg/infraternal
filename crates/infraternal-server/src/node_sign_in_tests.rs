@@ -786,3 +786,98 @@ async fn a_restart_applies_a_rule_committed_while_the_engine_was_down() {
     assert_eq!(cut, Some((Some(session), 1)));
     task.abort();
 }
+
+/// The verdict a server-route stream is cut by: the recorded account must still
+/// be allowed by the person's rules read now; an unknown account is allowed only
+/// by the any-account rule; a missing rule table read gives no verdict.
+#[tokio::test]
+async fn the_verdict_for_a_shell_follows_the_rules_read_now() {
+    let world = World::new().await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES (?,?,'rootful',0,unixepoch())")
+        .bind(host.as_bytes().as_slice())
+        .bind(&world.person)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let rule = |account: &'static str| {
+        let (pool, person) = (world.pool.clone(), world.person.clone());
+        async move {
+            sqlx::query("DELETE FROM login_rules WHERE subject=?")
+                .bind(&person)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO login_rules (subject, account_kind, account, host_id, created_at) VALUES (?, 'named', ?, NULL, unixepoch())")
+                .bind(&person)
+                .bind(account)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    world
+        .ends
+        .note_shell(session, host, &world.person, Some("a"), 1)
+        .await;
+    let verdict = || {
+        world
+            .ends
+            .account_verdict(&world.person, host, *session.as_bytes())
+    };
+    rule("a").await;
+    assert_eq!(verdict().await, Some(true));
+    // The rule is narrowed to another account: the shell's own is refused.
+    rule("b").await;
+    assert_eq!(verdict().await, Some(false));
+    // Restored: allowed again (a later attach or the next revision keeps the stream).
+    rule("a").await;
+    assert_eq!(verdict().await, Some(true));
+    // An unknown account is refused for a limited person.
+    sqlx::query("UPDATE node_shells SET account=NULL WHERE session=?")
+        .bind(session.as_bytes().as_slice())
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    assert_eq!(verdict().await, Some(false));
+    // An unreadable record gives no verdict, and so cuts nothing.
+    sqlx::query("DROP TABLE node_shells")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    assert_eq!(verdict().await, None);
+}
+
+/// The engine publishes a rule revision only once it has been applied
+/// completely: an unreadable grant publishes nothing and retries.
+#[tokio::test]
+async fn the_applied_revision_is_published_only_after_a_complete_pass() {
+    let world = World::new().await;
+    world.sign_in("h", 4_000_000_000).await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world
+        .permit("h", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    world.rules_changed().await;
+    let mut applied = world.ends.subscribe_applied();
+    let send: Sender = Arc::new(|_, _, _, _| Box::pin(async { true }));
+    // A grant that cannot be read: not complete, nothing published.
+    let task = tokio::spawn(world.ends.clone().run(send.clone(), reading(None)));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!applied.has_changed().unwrap());
+    task.abort();
+    // A readable one completes and publishes the revision.
+    let task = tokio::spawn(
+        world
+            .ends
+            .clone()
+            .run(send, reading(Some(accounts(&["a"])))),
+    );
+    tokio::time::timeout(Duration::from_secs(5), applied.changed())
+        .await
+        .expect("published")
+        .unwrap();
+    assert_eq!(*applied.borrow(), world.ends.revision().await.unwrap());
+    task.abort();
+}
