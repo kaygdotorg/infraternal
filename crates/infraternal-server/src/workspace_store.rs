@@ -11,7 +11,7 @@ use infraternal_db::{
     rusqlite::{OptionalExtension, Transaction, params},
 };
 use infraternal_plugin_secrets::workspace::{
-    Checkpoint, Envelope, MAX_REVISION, MAX_WORKSPACE_FRAME, SaveResult,
+    Checkpoint, Envelope, MAX_WORKSPACE_FRAME, SaveResult,
 };
 use std::sync::{
     Arc,
@@ -196,8 +196,12 @@ fn compare_and_set(
         .and_then(|mut statement| {
             statement
                 .query_row([user], |row| {
+                    let revision: i64 = row.get(0)?;
+                    let revision = u64::try_from(revision).map_err(|_| {
+                        infraternal_db::rusqlite::Error::IntegralValueOutOfRange(0, revision)
+                    })?;
                     Ok(Checkpoint {
-                        revision: row.get(0)?,
+                        revision,
                         digest: row.get(1)?,
                     })
                 })
@@ -211,11 +215,11 @@ fn compare_and_set(
         return Ok((SaveResult::Conflict { head }, false));
     }
 
-    debug_assert!(next.revision <= MAX_REVISION);
+    let revision = i64::try_from(next.revision).map_err(|_| auth::Error::Invalid)?;
     tx.prepare_cached(
         "INSERT INTO workspace_heads(user_id,revision,digest,envelope) VALUES(?,?,?,?)
          ON CONFLICT(user_id) DO UPDATE SET revision=excluded.revision,digest=excluded.digest,envelope=excluded.envelope"
-    ).and_then(|mut statement| statement.execute(params![user, next.revision, next.digest.as_slice(), body]))
+    ).and_then(|mut statement| statement.execute(params![user, revision, next.digest.as_slice(), body]))
         .map_err(infraternal_db::Error::from)?;
     Ok((SaveResult::Saved { checkpoint: next }, true))
 }

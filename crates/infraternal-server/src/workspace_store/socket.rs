@@ -291,15 +291,17 @@ async fn publish(
         return Ok(());
     };
     let delivery = head.map_or(Delivered::Empty, Delivered::Head);
-    let mut recipients = subscriptions
-        .iter_mut()
-        .filter(|sub| sub.sent != delivery && sub.current(registry))
-        .peekable();
-    if recipients.peek().is_none() {
+    if !subscriptions
+        .iter()
+        .any(|sub| sub.sent != delivery && sub.current(registry))
+    {
         return Ok(());
     }
     let json = serde_json::to_vec(&event).map_err(|_| ())?;
-    for sub in recipients {
+    for sub in subscriptions {
+        if sub.sent == delivery || !sub.current(registry) {
+            continue;
+        }
         send(
             replies,
             sub.generation << 1,
