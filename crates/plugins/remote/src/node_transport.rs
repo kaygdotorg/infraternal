@@ -142,7 +142,7 @@ pub async fn accept(
 ) -> io::Result<(Native, [u8; 32])> {
     socket.set_nodelay(true)?;
     #[cfg(feature = "agent")]
-    crate::remote_tls::bound_silence(&socket)?;
+    crate::remote_tls::bound_silence(&socket);
     let ssl = openssl::ssl::Ssl::new(config.context()).map_err(|_| denied())?;
     let mut stream =
         tokio_openssl::SslStream::new(ssl, Carrier::Tcp(socket)).map_err(|_| denied())?;
@@ -199,7 +199,7 @@ pub async fn connect(
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
     socket.set_nodelay(true)?;
     #[cfg(feature = "agent")]
-    crate::remote_tls::bound_silence(&socket)?;
+    crate::remote_tls::bound_silence(&socket);
     let mut ssl = connector(roots)?
         .configure()
         .map_err(|_| denied())?
