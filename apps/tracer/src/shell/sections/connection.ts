@@ -24,7 +24,8 @@ export function registerConnection(registry: WindowRegistry, source: ConnectionS
     section: "settings", kind: "connection", title: "Connection", icon: ICON.node, order: 85,
     navigation: () => "",
     route: suffixRoute(["connection"]),
-    mount({ body }) {
+    mount({ body, setTitle }) {
+      setTitle("Connection", "Settings");
       const list = createKeyValueList("Connection");
       body.append(list.root);
       /** One update per delivered link event. */

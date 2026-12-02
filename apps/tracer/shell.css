@@ -376,6 +376,10 @@
 }
 .sh-rule-verb { color: var(--ui-text-secondary); font-weight: 450; }
 .sh-rule-qual { color: var(--fg); font-weight: 500; }
+.sh-subnav { margin-bottom: var(--sh-space-8); }
+.sh-back { padding-left: var(--sh-space-4); }
+.sh-back svg { width: var(--sh-icon); height: var(--sh-icon); }
+.sh-access-toolbar > a { text-decoration: none; }
 .sh-access-toolbar > [hidden] { display: none; }
 /* Under the tools the first group is a group like the others: it keeps the gap above its heading. */
 .sh-root .sh-content > .sh-access-toolbar ~ .ui-grouped-list > :first-child > .ui-kv-group:first-child { margin-top: var(--sh-h2-above); }

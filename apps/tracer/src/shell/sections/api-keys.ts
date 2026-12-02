@@ -85,6 +85,7 @@ function expiry(key: ApiKey): string {
 /** Fetch only when the inventory window opens. */
 function mountKeys(context: ViewContext): MountedView {
   const { body, signal } = context;
+  context.setTitle("API keys", "Access");
   sectionHeading(context, "API keys");
   const status = loading(body, "Loading API keys…");
   const open = (id: string): void => context.open(keyTarget("api-key", id));

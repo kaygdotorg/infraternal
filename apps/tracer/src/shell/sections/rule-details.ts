@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Saved access rules, their notes, and the server's review before removing a rule. */
+import { ICONS } from "../../../../../packages/ui/src/icons";
 import { createImpactReview, type ImpactReview } from "../../../../../packages/ui/src/impact-review";
 import { createNoteEditor, renderSafeMarkdown, type NoteEditor } from "../../../../../packages/ui/src/markdown-note";
 import { el } from "../../canvas/dom";
+import { lineIcon } from "../../canvas/views/icons";
 import { grantLabel, type MeshSource } from "../../canvas/mesh/source";
 import type { MountedView, ViewContext } from "../registry";
 import { deleteRule, explainRule, previewRule, ruleRefusal, saveRuleNote, type AccessActions, type RuleCursor, type RuleExplanation } from "./access-api";
@@ -22,15 +24,19 @@ export function mountRuleDetails(context: ViewContext, mesh: MeshSource, actions
   const status = el("p");
   status.setAttribute("role", "status");
   const content = el("div");
-  const back = el("button", "ui-btn ui-btn-quiet", state === "rule" ? "Access rules" : "Back to rule");
+  const back = el("button", "ui-btn ui-btn-quiet sh-back");
   back.type = "button";
+  back.innerHTML = lineIcon(ICONS.previous);
+  back.append(state === "rule" ? "Access" : "Rule");
   /** Switch to a related state without adding another window to the arrangement. */
   const open = (next: "rule" | "notes" | "remove" | "list"): void => {
     const kind = next === "list" ? route.kind : `${route.kind}-${next}`;
     context.replaceTarget({ section: route.section, kind, ref: next === "list" ? "" : target.ref });
   };
   back.addEventListener("click", () => open(state === "rule" ? "list" : "rule"), { signal });
-  body.append(back, status, content);
+  const subnav = el("div", "sh-subnav");
+  subnav.append(back);
+  body.append(subnav, status, content);
   let activeName: string | undefined;
   let canEdit = false;
   let review: ImpactReview | undefined;
@@ -175,7 +181,7 @@ export function mountRuleDetails(context: ViewContext, mesh: MeshSource, actions
     canEdit = editAllowed;
     const version = ++generation;
     clear();
-    context.setTitle(state === "rule" ? name ?? "Access rule" : state === "notes" ? "Edit notes" : "Remove rule", "Access");
+    context.setTitle(state === "rule" ? name ?? "Access rule" : state === "notes" ? "Edit notes" : "Remove rule", state === "rule" ? "Access" : "Rule");
     heading(name && state === "remove" ? `Remove ${name}?` : state === "notes" ? "Edit notes" : name ?? "Access rule");
     if (!name) status.textContent = mesh.status() === "loading" ? "Loading this rule…" : "This rule is unavailable.";
     else if (state !== "rule" && !editAllowed) status.textContent = "Your account cannot change this rule.";

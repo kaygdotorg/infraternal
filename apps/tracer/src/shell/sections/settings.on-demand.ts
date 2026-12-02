@@ -206,6 +206,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
       section: tabBarTarget.section, kind: tabBarTarget.kind, title: "Tab bar", icon: ICONS.gear, order: 95, phoneOnly: true,
       route: suffixRoute(["tab-bar"]), navigation: () => "",
       mount(context) {
+        context.setTitle("Tab bar", "Settings");
         return { dispose: mountPhoneTabs(context.body, bar) };
       },
     });
@@ -214,6 +215,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
     section: "settings", kind: "developer", title: "Developer", icon: ICONS.code, order: 80,
     route: suffixRoute(["developer"]), navigation: () => "",
     mount(context) {
+      context.setTitle("Developer", "Settings");
       const group = createInsetGroup("Meters");
       const shell = createInsetGroup();
       const shellSwitch = createSettingRow({
