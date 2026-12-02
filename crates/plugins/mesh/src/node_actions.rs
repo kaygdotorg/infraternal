@@ -335,7 +335,13 @@ impl MeshNodePlugin {
             });
         let accepted =
             NodeProxy::apply(&mut self.credential_proxy, &path, mesh.as_ref(), assignment).is_ok();
-        serde_json::to_vec(&json!({"accepted": accepted})).map_err(|_| PluginError::Rejected)
+        let proxy_identity = self
+            .credential_proxy
+            .as_ref()
+            .filter(|_| accepted)
+            .map(NodeProxy::identity);
+        serde_json::to_vec(&json!({"accepted": accepted, "proxy_identity": proxy_identity}))
+            .map_err(|_| PluginError::Rejected)
     }
 
     /// Attach the shared host [`infraternal_plugin_api::network_change::NetworkChanges`]

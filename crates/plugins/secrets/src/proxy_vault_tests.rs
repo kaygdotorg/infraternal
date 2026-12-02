@@ -35,6 +35,65 @@ fn reopens_a_node_key_and_keeps_its_destination_binding() {
     ));
 }
 
+/// A different HTTPS port needs its own approval before the vault releases a key.
+#[test]
+fn approval_binds_https_origin() {
+    let scratch = tempfile::tempdir().unwrap();
+    let vault = ProxyVault::new(
+        scratch.path().join("vaults"),
+        VaultId::generate(),
+        VaultKey::generate(),
+    )
+    .unwrap();
+    vault
+        .add(
+            "release",
+            &key_policy(Some("api.example.com")),
+            "synthetic",
+            100,
+        )
+        .unwrap();
+    let expected = endpoint("GET", "https://api.example.com/status");
+    assert!(
+        vault
+            .for_destination("release", &expected, None, 101)
+            .is_ok()
+    );
+    let other_port = endpoint("GET", "https://api.example.com:8443/status");
+    assert!(matches!(
+        vault.for_destination("release", &other_port, None, 101),
+        Err(VaultFailure::HostApprovalRequired)
+    ));
+}
+
+/// A caller can ask again after the earlier approval window closes.
+#[test]
+fn host_review_can_be_retried_after_expiry() {
+    let scratch = tempfile::tempdir().unwrap();
+    let vault = ProxyVault::new(
+        scratch.path().join("vaults"),
+        VaultId::generate(),
+        VaultKey::generate(),
+    )
+    .unwrap();
+    vault
+        .add("release", &key_policy(None), "synthetic", 100)
+        .unwrap();
+    let destination = endpoint("GET", "https://api.example.com/status");
+    assert!(matches!(
+        vault.for_destination("release", &destination, None, 101),
+        Err(VaultFailure::HostApprovalRequired)
+    ));
+    assert!(matches!(
+        vault.for_destination("release", &destination, None, 102),
+        Err(VaultFailure::HostApprovalPending)
+    ));
+    assert!(matches!(
+        vault.for_destination("release", &destination, None, 701),
+        Err(VaultFailure::HostApprovalRequired)
+    ));
+}
+
 /// A key name is write-once so a standing grant cannot pick up a replacement value.
 #[test]
 fn an_existing_name_cannot_be_reassigned() {
@@ -62,7 +121,10 @@ fn an_existing_name_cannot_be_reassigned() {
 fn key_policy(host: Option<&str>) -> KeyPolicy {
     let mut host_policy = HostPolicy::default();
     if let Some(host) = host {
-        host_policy.hosts.insert(host.to_owned(), true);
+        host_policy.hosts.insert(
+            host.to_owned(),
+            crate::proxy_vault::HostDecision::Initial(true),
+        );
     }
     KeyPolicy {
         injection: Injection::Bearer,
@@ -103,7 +165,7 @@ fn once_is_durable_without_trusting_the_hosts_replies() {
         vault.for_destination("release", &fresh, None, 101),
         Err(VaultFailure::HostApprovalPending)
     ));
-    let once = Some(([9; 16], HostChoice::Once));
+    let once = Some(([9; 16], 600));
     assert!(
         !vault
             .for_destination("release", &fresh, once, 102)
@@ -115,18 +177,10 @@ fn once_is_durable_without_trusting_the_hosts_replies() {
         vault.for_destination("release", &fresh, once, 103),
         Err(VaultFailure::HostApprovalRequired)
     ));
-    assert!(
-        vault
-            .for_destination("release", &fresh, Some(([10; 16], HostChoice::Always)), 104)
-            .unwrap()
-            .pass_response
-    );
-    assert!(
-        vault
-            .for_destination("release", &fresh, None, 105)
-            .unwrap()
-            .pass_response
-    );
+    assert!(matches!(
+        vault.for_destination("release", &fresh, Some(([10; 16], 103)), 104),
+        Err(VaultFailure::HostApprovalPending)
+    ));
 }
 
 /// The key rejects an unrestricted mode and can deny every approved host.
@@ -149,10 +203,8 @@ fn deny_all_overrides_stored_hosts_and_any_fails_closed() {
     vault
         .add("release", &key_policy(Some("api.example.com")), &value, 100)
         .unwrap();
-    assert_eq!(
-        vault.set_mode("release", HostMode::Any, 101),
-        Err(VaultFailure::HostDenied)
-    );
+    let legacy: HostMode = serde_json::from_str(r#""any""#).unwrap();
+    assert_eq!(legacy, HostMode::Listed);
     assert!(matches!(
         vault.for_destination("release", &other, None, 102),
         Err(VaultFailure::HostApprovalRequired)
@@ -166,12 +218,7 @@ fn deny_all_overrides_stored_hosts_and_any_fails_closed() {
     vault.set_mode("release", HostMode::DenyAll, 103).unwrap();
     for endpoint in [&stored, &other] {
         assert!(matches!(
-            vault.for_destination(
-                "release",
-                endpoint,
-                Some(([1; 16], HostChoice::Always)),
-                104
-            ),
+            vault.for_destination("release", endpoint, Some(([1; 16], 600)), 104),
             Err(VaultFailure::HostDenied)
         ));
     }
@@ -207,9 +254,10 @@ fn applying_a_denial_closes_the_pending_host_without_a_retry() {
         .apply_host_approval(
             "release",
             &HostApproval {
-                host: "new.example.com".into(),
+                origin: "https://new.example.com:443".into(),
                 choice: HostChoice::Deny,
             },
+            2,
             102,
         )
         .unwrap();
@@ -217,9 +265,10 @@ fn applying_a_denial_closes_the_pending_host_without_a_retry() {
         .apply_host_approval(
             "release",
             &HostApproval {
-                host: "new.example.com".into(),
+                origin: "https://new.example.com:443".into(),
                 choice: HostChoice::Always,
             },
+            1,
             103,
         )
         .unwrap();
@@ -227,4 +276,43 @@ fn applying_a_denial_closes_the_pending_host_without_a_retry() {
         vault.for_destination("release", &fresh, None, 105),
         Err(VaultFailure::HostDenied)
     ));
+    vault
+        .apply_host_approval(
+            "release",
+            &HostApproval {
+                origin: "https://new.example.com:443".into(),
+                choice: HostChoice::Always,
+            },
+            3,
+            106,
+        )
+        .unwrap();
+    assert!(vault.for_destination("release", &fresh, None, 107).is_ok());
+}
+
+/// Spent approvals have a hard limit and an expired approval cannot be spent again.
+#[test]
+fn spent_review_capacity_recovers_without_replaying_an_expired_choice() {
+    let origin = "https://new.example.com:443";
+    let mut policy = key_policy(None);
+    for index in 0..MAX_SPENT_APPROVALS {
+        let mut id = [0; 16];
+        id[..8].copy_from_slice(&(index as u64).to_be_bytes());
+        assert_eq!(
+            policy.use_host(origin, Some((id, 300)), 100),
+            Ok((false, Some(HostChoice::Once)))
+        );
+    }
+    assert_eq!(
+        policy.use_host(origin, Some(([4; 16], 600)), 100),
+        Err(VaultFailure::HostApprovalRequired)
+    );
+    assert_eq!(
+        policy.use_host(origin, Some(([0; 16], 300)), 301),
+        Err(VaultFailure::HostApprovalRequired)
+    );
+    assert_eq!(
+        policy.use_host(origin, Some(([4; 16], 600)), 301),
+        Ok((false, Some(HostChoice::Once)))
+    );
 }

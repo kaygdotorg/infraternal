@@ -14,7 +14,7 @@ use http_body_util::Full;
 use hyper::{Request, header};
 use hyper_util::rt::TokioIo;
 use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
-use std::{pin::Pin, time::Duration};
+use std::{net::IpAddr, pin::Pin, time::Duration};
 use tokio::net::TcpStream;
 use tokio_openssl::SslStream;
 use url::{Position, Url};
@@ -39,6 +39,11 @@ impl HttpsEndpoint {
         Some(Self { destination, url })
     }
 
+    /// The approved origin includes the port even when the URL omits it.
+    pub(crate) fn origin(&self) -> Option<String> {
+        super::proxy_policy::https_origin(&self.url)
+    }
+
     /// The parsed hostname compared with the vault's policy.
     pub(crate) fn host(&self) -> &str {
         &self.url[Position::BeforeHost..Position::AfterHost]
@@ -55,10 +60,13 @@ pub enum Outcome {
 }
 
 /// HTTPS client using the same protected operating system root store as release downloads.
-pub(crate) struct Client(
+pub(crate) struct Client {
     /// TLS policy shared for requests to approved HTTPS hosts.
-    pub(crate) SslConnector,
-);
+    pub(crate) tls: SslConnector,
+    /// The in-process TLS fixture needs an isolated loopback listener.
+    #[cfg(test)]
+    pub(crate) fixture_loopback: bool,
+}
 
 impl Client {
     /// Load public trust roots once per proxy process.
@@ -72,7 +80,11 @@ impl Client {
             infraternal_plugin_api::tls_roots::public_root_store()
                 .map_err(|_| Outcome::UpstreamFailure)?,
         );
-        Ok(Self(tls.build()))
+        Ok(Self {
+            tls: tls.build(),
+            #[cfg(test)]
+            fixture_loopback: false,
+        })
     }
 
     /// Open one verified connection and send one request. A redirect ends this operation.
@@ -98,8 +110,20 @@ impl Client {
     ) -> Option<Reply> {
         let host = endpoint.host();
         let port = endpoint.url.port_or_known_default()?;
-        let connector = self.0.configure().ok()?.into_ssl(host).ok()?;
-        let socket = TcpStream::connect((host, port)).await.ok()?;
+        let connector = self.tls.configure().ok()?.into_ssl(host).ok()?;
+        let addresses = tokio::net::lookup_host((host, port)).await.ok()?;
+        let mut checked = Vec::new();
+        for address in addresses {
+            #[cfg(test)]
+            let fixture = self.fixture_loopback && address.ip().is_loopback();
+            #[cfg(not(test))]
+            let fixture = false;
+            if !(fixture || public_endpoint(address.ip())) || checked.len() == 32 {
+                return None;
+            }
+            checked.push(address);
+        }
+        let socket = TcpStream::connect(checked.as_slice()).await.ok()?;
         let mut stream = SslStream::new(connector, socket).ok()?;
         Pin::new(&mut stream).connect().await.ok()?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
@@ -111,6 +135,36 @@ impl Client {
         let request = request(&endpoint.url, &endpoint.destination.method, &key, body)?;
         let response = sender.send_request(request).await.ok()?;
         Some(Reply::from_upstream(response, &key).await)
+    }
+}
+
+/// Refuse private, special-use and translated destinations before opening a socket.
+fn public_endpoint(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !matches!(
+                (a, b, c),
+                (0 | 10 | 127 | 224..=255, _, _)
+                    | (100, 64..=127, _)
+                    | (169, 254, _)
+                    | (172, 16..=31, _)
+                    | (192, 0, 0 | 2)
+                    | (192, 88, 99)
+                    | (192, 168, _)
+                    | (198, 18 | 19, _)
+                    | (198, 51, 100)
+                    | (203, 0, 113)
+            )
+        }
+        IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return public_endpoint(mapped.into());
+            }
+            let [a, b, ..] = ip.segments();
+            matches!(a, 0x2000..=0x3fff)
+                && !matches!((a, b), (0x2001, 0..=0x1ff | 0xdb8) | (0x2002 | 0x3fff, _))
+        }
     }
 }
 
@@ -147,29 +201,50 @@ pub(crate) fn authorization_header(
     if !key.injection.valid() {
         return None;
     }
-    let mut text = Zeroizing::new(String::new());
-    let name = match &key.injection {
-        Injection::Header { name } => {
-            text.push_str(&key.value);
-            header::HeaderName::from_bytes(name.as_bytes()).ok()?
-        }
-        Injection::Bearer => {
-            text.push_str("Bearer ");
-            text.push_str(&key.value);
-            header::AUTHORIZATION
-        }
+    let (name, text) = match &key.injection {
+        Injection::Header { name } => (
+            header::HeaderName::from_bytes(name.as_bytes()).ok()?,
+            Zeroizing::new(key.value.as_bytes().to_vec()),
+        ),
+        Injection::Bearer => (
+            header::AUTHORIZATION,
+            header_bytes(b"Bearer ", key.value.as_bytes()),
+        ),
         Injection::Basic { username } => {
-            let mut cleartext = Zeroizing::new(String::from(username));
-            cleartext.push(':');
-            cleartext.push_str(&key.value);
-            text.push_str("Basic ");
-            STANDARD.encode_string(cleartext.as_bytes(), &mut text);
-            header::AUTHORIZATION
+            let mut cleartext =
+                Zeroizing::new(Vec::with_capacity(username.len() + 1 + key.value.len()));
+            cleartext.extend_from_slice(username.as_bytes());
+            cleartext.push(b':');
+            cleartext.extend_from_slice(key.value.as_bytes());
+            let encoded_len = base64::encoded_len(cleartext.len(), true)?;
+            let mut text = Zeroizing::new(vec![0; 6 + encoded_len]);
+            text[..6].copy_from_slice(b"Basic ");
+            STANDARD.encode_slice(&*cleartext, &mut text[6..]).ok()?;
+            (header::AUTHORIZATION, text)
         }
     };
-    let mut value = header::HeaderValue::from_bytes(text.as_bytes()).ok()?;
-    value.set_sensitive(true);
+    let value = wiping_header(text).ok()?;
     Some((name, value))
+}
+
+/// Assemble a credential header without growing an allocation holding secret bytes.
+fn header_bytes(prefix: &[u8], value: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut text = Zeroizing::new(Vec::with_capacity(prefix.len() + value.len()));
+    text.extend_from_slice(prefix);
+    text.extend_from_slice(value);
+    text
+}
+
+/// Give the HTTP header a wiping owner and hide it from debug output.
+///
+/// # Errors
+/// Refuses bytes that the HTTP header format cannot carry.
+pub fn wiping_header(
+    text: Zeroizing<Vec<u8>>,
+) -> Result<header::HeaderValue, header::InvalidHeaderValue> {
+    let mut value = header::HeaderValue::from_maybe_shared(Bytes::from_owner(text))?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 /// Checks request header assembly and credential echo filtering.

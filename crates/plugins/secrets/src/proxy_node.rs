@@ -8,6 +8,7 @@ use crate::{
     VaultId, VaultKey,
     proxy_policy::{Assignment, Credential, Destination, Grant, GrantScope, MeshPeer, RenewalKey},
     proxy_service::{AuditRow, CredentialProxy, Use},
+    proxy_tls,
     proxy_vault::{HostMode, KeyPolicy, ProxyVault, VaultFailure},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -28,10 +29,20 @@ use std::{
     net::{IpAddr, SocketAddr},
     os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    pin::Pin,
+    sync::{
+        Arc, Mutex, OnceLock, RwLock,
+        atomic::{AtomicI64, Ordering},
+    },
+    task::{Context, Poll},
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpListener, TcpStream},
+    sync::{Semaphore, watch},
+    task::JoinSet,
+};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -49,6 +60,8 @@ const DIRECTORY: &str = "credential-proxy";
 const ROLE_MARKER: &str = "assigned";
 /// Private file holding a random ID and the KDBX key.
 const VAULT_IDENTITY: &str = "vault.identity";
+/// Stable TLS private key published before any approved program can connect.
+const TLS_IDENTITY: &str = "tls.identity";
 /// Use metadata kept on the proxy node.
 const AUDIT: &str = "audit.jsonl";
 
@@ -89,18 +102,28 @@ impl State {
         let _guard = self.guard()?;
         let marker = self.directory.join(ROLE_MARKER);
         if assigned {
-            let mut file = private_options()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(marker)?;
-            checked_file(&file)?;
-            file.set_len(0)?;
-            file.write_all(&node.to_be_bytes())?;
-            file.sync_all()?;
+            return self.publish_private(ROLE_MARKER, &node.to_be_bytes());
         } else if let Err(error) = fs::remove_file(marker)
             && error.kind() != io::ErrorKind::NotFound
         {
+            return Err(error);
+        }
+        File::open(&self.directory)?.sync_all()
+    }
+
+    /// Publish complete state under the state lock, recovering an interrupted staging file.
+    fn publish_private(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let staged = self.directory.join(format!(".{name}.staged"));
+        if let Err(error) = fs::remove_file(&staged)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+        let mut file = crate::store::create_private_file(&staged)?;
+        let result = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = result.and_then(|()| fs::rename(&staged, self.directory.join(name))) {
+            let _ = fs::remove_file(&staged);
             return Err(error);
         }
         File::open(&self.directory)?.sync_all()
@@ -133,6 +156,31 @@ impl State {
         Ok(node)
     }
 
+    /// Load or initialize the TLS private key under the proxy state lock.
+    fn tls(&self) -> io::Result<(openssl::ssl::SslAcceptor, String)> {
+        let path = self.directory.join(TLS_IDENTITY);
+        let mut bytes = Zeroizing::new(Vec::with_capacity(513));
+        let tls_error = |_| io::Error::from(io::ErrorKind::InvalidData);
+        let key = match private_options().read(true).open(&path) {
+            Ok(file) => {
+                checked_file(&file)?;
+                file.take(513).read_to_end(&mut bytes)?;
+                if bytes.len() > 512 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                openssl::pkey::PKey::private_key_from_der(&bytes).map_err(tls_error)?
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let key = proxy_tls::new_key().map_err(tls_error)?;
+                let der = Zeroizing::new(key.private_key_to_der().map_err(tls_error)?);
+                self.publish_private(TLS_IDENTITY, &der)?;
+                key
+            }
+            Err(error) => return Err(error),
+        };
+        proxy_tls::acceptor(&key).map_err(tls_error)
+    }
+
     /// Load or initialize the one private vault. The caller holds the state lock.
     fn vault(&self) -> io::Result<ProxyVault> {
         let path = self.directory.join(VAULT_IDENTITY);
@@ -150,10 +198,7 @@ impl State {
                 let key = VaultKey::generate();
                 data[..38].copy_from_slice(id.as_str().as_bytes());
                 data[38..].copy_from_slice(key.as_bytes());
-                let mut file = crate::store::create_private_file(&path)?;
-                file.write_all(data.as_ref())?;
-                file.sync_all()?;
-                File::open(&self.directory)?.sync_all()?;
+                self.publish_private(VAULT_IDENTITY, data.as_ref())?;
             }
             Err(error) => return Err(error),
         }
@@ -201,9 +246,6 @@ pub fn add_local_key(node: &Path, name: &str, policy: &KeyPolicy, secret: &str) 
 pub fn set_local_mode(node: &Path, name: &str, mode: HostMode) -> io::Result<()> {
     if !crate::auth::is_safe_identifier(name) {
         return Err(io::ErrorKind::InvalidInput.into());
-    }
-    if mode == HostMode::Any {
-        return Err(io::ErrorKind::PermissionDenied.into());
     }
     let state = State::open(node)?;
     let _guard = state.guard()?;
@@ -269,12 +311,18 @@ fn checked_file(file: &File) -> io::Result<()> {
 pub struct NodeProxy {
     /// Stable local mesh address.
     address: SocketAddr,
+    /// Fingerprint reported to the coordinator over its authenticated node channel.
+    pin: String,
     /// Current state shared by both network entry points.
     active: Arc<RwLock<Active>>,
     /// Current local vault and checked HTTPS configuration.
     proxy: Arc<CredentialProxy>,
+    /// The role owns the one listener, so removal can close it before acknowledging.
+    listener: Arc<Mutex<Option<TcpListener>>>,
     /// Accept and client workers stop together when the assignment is removed.
     worker: tokio::task::JoinHandle<()>,
+    /// Ends writes even for sockets that have not named a grant yet.
+    closed: watch::Sender<bool>,
 }
 
 impl NodeProxy {
@@ -304,7 +352,7 @@ impl NodeProxy {
             .find(|address| address.is_ipv4())
             .map(|address| SocketAddr::new(*address, PORT))
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
-        let active = match Active::from_mesh(mesh, assignment.grants) {
+        let mut active = match Active::from_mesh(mesh, assignment.grants) {
             Ok(active) => active,
             Err(error) => {
                 *current = None;
@@ -316,6 +364,7 @@ impl NodeProxy {
             .as_mut()
             .filter(|proxy| proxy.address == address && !proxy.worker.is_finished())
         {
+            active.keep_pinned(&existing.pin);
             let applied = apply_host_policies(&existing.proxy, &active).and_then(|()| {
                 existing
                     .active
@@ -329,26 +378,44 @@ impl NodeProxy {
             return applied;
         }
         *current = None;
-        state.set_assigned(assignment.node, true)?;
         let guard = state.guard()?;
         let vault = state.vault()?;
+        let (tls, pin) = state.tls()?;
+        active.keep_pinned(&pin);
         let proxy = Arc::new(CredentialProxy::new(
             mesh.node,
             vault,
             state.directory.join(AUDIT),
         )?);
         drop(guard);
-        let listener = bind(address, &mesh.interface)?;
+        let listener = Arc::new(Mutex::new(Some(bind(address, &mesh.interface)?)));
         apply_host_policies(&proxy, &active)?;
+        state.set_assigned(assignment.node, true)?;
         let active = Arc::new(RwLock::new(active));
-        let worker = tokio::spawn(serve(listener, Arc::clone(&active), Arc::clone(&proxy)));
+        let (closed, role) = watch::channel(false);
+        let worker = tokio::spawn(serve(
+            Arc::clone(&listener),
+            Arc::clone(&active),
+            Arc::clone(&proxy),
+            role,
+            Arc::new(tls),
+        ));
         *current = Some(Self {
             address,
+            pin,
             active,
             proxy,
+            listener,
             worker,
+            closed,
         });
         Ok(())
+    }
+
+    /// Return the public TLS identity for this accepted role, never its private key.
+    #[must_use]
+    pub fn identity(&self) -> &str {
+        &self.pin
     }
 }
 
@@ -363,6 +430,10 @@ fn apply_host_policies(proxy: &CredentialProxy, active: &Active) -> io::Result<(
 impl Drop for NodeProxy {
     /// Close sockets and cancel all live use when the mesh or coordinator withdraws the role.
     fn drop(&mut self) {
+        self.closed.send_replace(true);
+        if let Ok(mut listener) = self.listener.lock() {
+            *listener = None;
+        }
         if let Ok(state) = self.active.write() {
             for grant in state.grants.values() {
                 grant.revoke();
@@ -400,6 +471,11 @@ impl Active {
             .flat_map(|(node, peer)| peer.addresses.iter().map(move |address| (*address, *node)))
             .collect();
         Ok(Self { grants, peers })
+    }
+
+    /// Old grants and grants pinned to a different listener cannot deliver credentials.
+    fn keep_pinned(&mut self, pin: &str) {
+        self.grants.retain(|_, grant| grant.pins_listener(pin));
     }
 
     /// Preserve live credentials only for unchanged, still-approved grant IDs.
@@ -449,36 +525,178 @@ fn bind(address: SocketAddr, interface: &str) -> io::Result<TcpListener> {
     TcpListener::from_std(socket.into())
 }
 
+/// Poll the role's listener without keeping a socket reference across a wait.
+async fn accept(listener: &Mutex<Option<TcpListener>>) -> io::Result<(TcpStream, SocketAddr)> {
+    std::future::poll_fn(|cx| {
+        let Ok(listener) = listener.lock() else {
+            return Poll::Ready(Err(io::ErrorKind::Other.into()));
+        };
+        listener.as_ref().map_or_else(
+            || Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
+            |socket| socket.poll_accept(cx),
+        )
+    })
+    .await
+}
+
 /// Track all connection workers under the role so role removal closes them too.
-async fn serve(listener: TcpListener, active: Arc<RwLock<Active>>, proxy: Arc<CredentialProxy>) {
+async fn serve(
+    listener: Arc<Mutex<Option<TcpListener>>>,
+    active: Arc<RwLock<Active>>,
+    proxy: Arc<CredentialProxy>,
+    role: watch::Receiver<bool>,
+    tls: Arc<openssl::ssl::SslAcceptor>,
+) {
     let slots = Arc::new(Semaphore::new(CONNECTION_LIMIT));
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             _ = connections.join_next(), if !connections.is_empty() => {}
-            accepted = listener.accept() => {
+            accepted = accept(&listener) => {
                 let Ok((socket, source)) = accepted else { return };
                 let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else { continue };
                 let active = Arc::clone(&active);
                 let proxy = Arc::clone(&proxy);
+                let role = role.clone();
+                let tls = Arc::clone(&tls);
                 connections.spawn(async move {
                     let _slot = slot;
+                    let delivery = Arc::new(Delivery::new());
+                    let (notify, registered) = tokio::sync::oneshot::channel();
+                    let notify = std::sync::Mutex::new(Some(notify));
                     let handler = hyper::service::service_fn(|request| {
                         let active = Arc::clone(&active);
                         let proxy = Arc::clone(&proxy);
+                        let delivery = Arc::clone(&delivery);
+                        let notify = notify.lock().ok().and_then(|mut sender| sender.take());
                         async move {
-                            let reply = dispatch(&active, &proxy, source.ip(), request).await;
+                            let reply = dispatch(&active, &proxy, source.ip(), request, &delivery, notify).await;
                             Ok::<_, std::convert::Infallible>(reply.unwrap_or_else(|| {
                                 response(StatusCode::FORBIDDEN, Bytes::new())
                             }))
                         }
                     });
-                    let connection = hyper::server::conn::http1::Builder::new()
-                        .keep_alive(false).serve_connection(TokioIo::new(socket), handler);
-                    let _ = tokio::time::timeout(CONNECTION_TTL, connection).await;
+                    let connection = async {
+                        let Ok(ssl) = openssl::ssl::Ssl::new(tls.context()) else { return };
+                        let socket = DeliverySocket {
+                            socket, role: role.clone(), delivery: Arc::clone(&delivery),
+                        };
+                        let Ok(mut stream) = tokio_openssl::SslStream::new(ssl, socket) else { return };
+                        if Pin::new(&mut stream).accept().await.is_err() {
+                            return;
+                        }
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .keep_alive(false).serve_connection(TokioIo::new(stream), handler).await;
+                    };
+                    let mut close_role = role.clone();
+                    tokio::select! {
+                        biased;
+                        _ = close_role.wait_for(|closed| *closed) => {}
+                        () = wait_for_grant_end(registered) => {}
+                        _ = tokio::time::timeout(CONNECTION_TTL, connection) => {}
+                    }
                 });
             }
         }
+    }
+}
+
+/// Drop the whole HTTP connection when its selected grant closes.
+async fn wait_for_grant_end(registered: tokio::sync::oneshot::Receiver<watch::Receiver<bool>>) {
+    if let Ok(mut grant) = registered.await {
+        let _ = grant.wait_for(|closed| *closed).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Grant and bearer deadlines for one HTTP reply.
+struct Delivery {
+    /// Set once before processing a request that refers to a known grant.
+    grant: OnceLock<Arc<Grant>>,
+    /// Set only for a reply to an authenticated use or successful renewal.
+    expires_at: AtomicI64,
+}
+
+impl Delivery {
+    /// Keep the TLS handshake and local refusal path open before authentication.
+    fn new() -> Self {
+        Self {
+            grant: OnceLock::new(),
+            expires_at: AtomicI64::new(i64::MAX),
+        }
+    }
+
+    /// Restrict all subsequent reply bytes to the authenticated deadline.
+    fn limit(&self, expires_at: i64) {
+        self.expires_at.store(expires_at, Ordering::Relaxed);
+    }
+}
+
+/// Serialize final socket writes with grant and role revocation acknowledgments.
+struct DeliverySocket<S> {
+    /// The transport being driven by HTTP.
+    socket: S,
+    /// Role withdrawal closes all reply paths, including requests with no grant.
+    role: watch::Receiver<bool>,
+    /// Checked by every write, including pending TLS record flushes.
+    delivery: Arc<Delivery>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for DeliverySocket<S> {
+    /// Read from the transport directly. The connection worker watches revocation.
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> DeliverySocket<S> {
+    /// Hold the read side of the close flag until the nonblocking transport poll returns.
+    fn poll_open<T>(
+        &mut self,
+        write: impl FnOnce(Pin<&mut S>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        let role = self.role.borrow();
+        if *role {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if let Some(grant) = self.delivery.grant.get() {
+            let Ok(now) = crate::proxy_service::now() else {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            };
+            if now >= self.delivery.expires_at.load(Ordering::Relaxed) {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            return grant
+                .while_open(now, || write(Pin::new(&mut self.socket)))
+                .unwrap_or_else(|| Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())));
+        }
+        write(Pin::new(&mut self.socket))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for DeliverySocket<S> {
+    /// Stop new bytes once role or grant revocation is acknowledged.
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_open(|socket| socket.poll_write(cx, buf))
+    }
+
+    /// Flush protocol buffers only while delivery is still allowed.
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_open(|socket| socket.poll_flush(cx))
+    }
+
+    /// Avoid protocol shutdown writes after the grant or role closes.
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_open(|socket| socket.poll_shutdown(cx))
     }
 }
 
@@ -488,28 +706,35 @@ async fn dispatch(
     proxy: &CredentialProxy,
     source: IpAddr,
     request: Request<Incoming>,
+    delivery: &Delivery,
+    notify: Option<tokio::sync::oneshot::Sender<watch::Receiver<bool>>>,
 ) -> Option<Response<Full<Bytes>>> {
     if request.uri().query().is_some() {
         return None;
     }
     let id = Uuid::parse_str(one_header(request.headers(), "x-infraternal-grant")?).ok()?;
     let (peer, grant) = active.read().ok()?.get(source, id)?;
+    delivery.grant.set(Arc::clone(&grant)).ok()?;
+    if let Some(notify) = notify {
+        let _ = notify.send(grant.revocations());
+    }
     let auth = one_header(request.headers(), "authorization")?;
     if request.method() == Method::POST && request.uri().path() == "/renew" {
         let encoded = auth
             .strip_prefix("Renewal ")
             .filter(|value| value.len() == 43)?;
         let bytes = Zeroizing::new(URL_SAFE_NO_PAD.decode(encoded).ok()?);
-        let mut key = [0; 32];
+        let mut key = Zeroizing::new([0; 32]);
         if bytes.len() != key.len() {
             return None;
         }
         key.copy_from_slice(&bytes);
-        let proof = RenewalKey::from_bytes(key);
+        let proof = RenewalKey::from_bytes(*key);
         let credential = proxy.renew(&grant, peer, &proof).ok()?;
+        delivery.limit(credential.expires_at());
         return Some(response(
             StatusCode::OK,
-            Bytes::copy_from_slice(credential.encode().as_bytes()),
+            Bytes::from_owner(Zeroizing::new(credential.encode().as_bytes().to_vec())),
         ));
     }
     if request.uri().path() != "/use" {
@@ -526,7 +751,7 @@ async fn dispatch(
         .ok()?
         .to_bytes();
     let reply = proxy
-        .execute(
+        .execute_with_delivery(
             &grant,
             Use {
                 caller: peer,
@@ -534,6 +759,7 @@ async fn dispatch(
                 destination: &destination,
                 body,
             },
+            |deadline| delivery.limit(deadline),
         )
         .await;
     Some(reply)
@@ -595,6 +821,8 @@ mod tests {
             expires_at: None,
             renewal_verifier: RenewalKey::generate().verifier(),
             host_approval: None,
+            host_decision: None,
+            proxy_identity: None,
         };
         let mut state = Active::from_mesh(&mesh, vec![scope]).unwrap();
         let id = Uuid::from_bytes([5; 16]);
@@ -604,5 +832,100 @@ mod tests {
         state.replace(Active::from_mesh(&mesh, vec![]).unwrap());
         assert!(*revocations.borrow());
         assert!(state.get(source, id).is_none());
+    }
+
+    /// A ready reply cannot write after its bearer expires or its selected grant closes.
+    #[tokio::test]
+    async fn socket_writer_stops_after_revocation() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let grant = Grant::from_approval(GrantScope {
+            id: [1; 16],
+            proxy_node: 2,
+            program: crate::proxy_policy::Program {
+                node: 1,
+                uid: [2; 16],
+                name: "ci-bot".into(),
+                node_name: "program".into(),
+            },
+            key_name: "test".into(),
+            expires_at: None,
+            renewal_verifier: [0; 32],
+            host_approval: None,
+            host_decision: None,
+            proxy_identity: None,
+        })
+        .unwrap();
+        let grant = Arc::new(grant);
+        let delivery = Arc::new(Delivery::new());
+        assert!(delivery.grant.set(Arc::clone(&grant)).is_ok());
+        let (_role, open) = watch::channel(false);
+        let (socket, mut peer) = tokio::io::duplex(64);
+        let mut transport = DeliverySocket {
+            socket,
+            role: open,
+            delivery,
+        };
+        transport.write_all(b"first").await.unwrap();
+        transport
+            .delivery
+            .limit(crate::proxy_service::now().unwrap());
+        assert!(transport.write_all(b"expired").await.is_err());
+        transport.delivery.limit(i64::MAX);
+        grant.revoke();
+        assert!(transport.write_all(b"second").await.is_err());
+        assert!(transport.flush().await.is_err());
+        drop(transport);
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"first");
+    }
+
+    /// A crash before publishing a private file leaves a staging file that can be retried.
+    #[test]
+    fn private_state_recovers_from_interrupted_publish() {
+        let root = tempfile::tempdir().unwrap();
+        let state = State {
+            directory: root.path().to_owned(),
+        };
+        std::fs::write(root.path().join(".assigned.staged"), [0]).unwrap();
+        state
+            .publish_private(ROLE_MARKER, &2u64.to_be_bytes())
+            .unwrap();
+        assert_eq!(
+            std::fs::read(root.path().join(ROLE_MARKER)).unwrap(),
+            2u64.to_be_bytes()
+        );
+        assert!(!root.path().join(".assigned.staged").exists());
+    }
+
+    /// Role withdrawal closes the port even before the cancelled worker is polled.
+    #[tokio::test]
+    async fn role_removal_closes_the_listener_synchronously() {
+        let socket = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let vault = ProxyVault::new(
+            scratch.path().join("vaults"),
+            VaultId::generate(),
+            VaultKey::generate(),
+        )
+        .unwrap();
+        let (closed, mut observer) = watch::channel(false);
+        let proxy = NodeProxy {
+            address,
+            pin: String::new(),
+            active: Arc::new(RwLock::new(Active {
+                grants: HashMap::new(),
+                peers: BTreeMap::new(),
+            })),
+            proxy: Arc::new(CredentialProxy::new(2, vault, scratch.path().join(AUDIT)).unwrap()),
+            listener: Arc::new(Mutex::new(Some(socket))),
+            worker: tokio::spawn(std::future::pending()),
+            closed,
+        };
+        drop(proxy);
+        assert!(*observer.borrow_and_update());
+        assert!(TcpListener::bind(address).await.is_ok());
     }
 }

@@ -302,6 +302,32 @@ With no default features the CLI keeps the action contracts and registry, while
 Tokio and SQLx in the plugin API are enabled only by `socket-host`. Node-side
 plugin descriptors and bounded action routing do not need those dependencies.
 
+## Credential proxy program grants
+
+`secrets program init` creates a proof file readable only by its Unix account.
+Use its public verifier to request a named grant. The proxy checks that the
+request comes from the enrolled machine and that the caller holds the proof.
+
+The name identifies the grant in receipts and audit records. The grant does not
+verify the running executable, its hash, or its process ID. Any process on the
+same machine that can read the proof can use the grant, including another
+process under the same Unix account.
+
+Use the grant ID and proxy TLS fingerprint from the approved receipt:
+
+```sh
+infraternal secrets use <proxy-mesh-ip> <grant-id> <proxy-fingerprint> <proof-file> <method> <https-url>
+```
+
+The CLI checks the fingerprint before sending any proof. It saves the short
+credential beside the proof file with owner-only access and renews it when
+needed. The proof file and its cache need the same access controls.
+
+Each key approves explicit HTTPS origins. An origin includes the effective
+port. For example, `https://api.example.com:443` and
+`https://api.example.com:8443` need separate decisions. The proxy currently
+connects only to public IP addresses returned for an approved origin.
+
 ## Saved-session automation (D314, #251)
 
 On Linux builds with `plugin-agent`, run these commands from a saved shell in

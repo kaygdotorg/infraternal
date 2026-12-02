@@ -778,7 +778,12 @@ impl Store {
         let mut tx = self.pool.begin().await.ok()?;
         let id = i64::try_from(node.0).ok()?;
         let (assigned, generation) = sqlx::query_as::<_, (bool, i64)>(
-            "SELECT active,generation FROM credential_proxy_nodes WHERE node_id=?",
+            "SELECT r.active AND EXISTS (
+                SELECT 1 FROM mesh_nodes n JOIN remote_hosts h
+                  ON lower(hex(h.id))=replace(n.dataplane_host,'-','')
+                WHERE n.id=r.node_id AND h.device_approved=1 AND h.revoked_at IS NULL
+                  AND h.mode IN ('rootful','rootless')
+             ),r.generation FROM credential_proxy_nodes r WHERE r.node_id=?",
         )
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -791,6 +796,11 @@ impl Store {
                  WHERE g.proxy_node=? AND g.approved_at IS NOT NULL AND g.revoked_at IS NULL
                    AND (g.expires_at IS NULL OR g.expires_at>unixepoch())
                    AND NOT EXISTS (SELECT 1 FROM credential_proxy_nodes r WHERE r.node_id=g.program_node)
+                   AND 2=(SELECT COUNT(*) FROM mesh_nodes n JOIN remote_hosts h
+                     ON lower(hex(h.id))=replace(n.dataplane_host,'-','')
+                     WHERE n.id IN (g.proxy_node,g.program_node) AND h.owner_id=g.requester
+                       AND h.device_approved=1 AND h.revoked_at IS NULL
+                       AND h.mode IN ('rootful','rootless'))
                  ORDER BY g.id",
             ).bind(id).fetch_all(&mut *tx).await.ok()?
         } else {
@@ -807,6 +817,27 @@ impl Store {
             assigned,
             grants,
         })
+    }
+
+    /// Record a proxy key only for the role generation accepted on its bound node link.
+    #[cfg(feature = "credential-proxy")]
+    pub(crate) async fn record_proxy_identity(
+        &self,
+        node: NodeId,
+        generation: i64,
+        pin: &str,
+    ) -> bool {
+        if infraternal_plugin_secrets::proxy_tls::parse_pin(pin).is_none() {
+            return false;
+        }
+        let Ok(id) = i64::try_from(node.0) else {
+            return false;
+        };
+        sqlx::query(
+            "UPDATE credential_proxy_nodes SET tls_identity=?
+             WHERE node_id=? AND active=1 AND generation=? AND (tls_identity IS NULL OR tls_identity=?)",
+        ).bind(pin).bind(id).bind(generation).bind(pin).execute(&self.pool)
+            .await.is_ok_and(|result| result.rows_affected() == 1)
     }
 
     #[must_use]

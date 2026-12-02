@@ -23,9 +23,14 @@ async fn the_app_tap_is_required_and_a_standing_program_cannot_become_a_proxy() 
     .execute(&f.auth.pool)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO mesh_nodes(id,name,public_key) VALUES(101,'program',zeroblob(32)),(102,'proxy',randomblob(32))")
-        .execute(&f.auth.pool).await.unwrap();
+    enroll_proxy_test_nodes(&f.auth.pool, &f.user).await;
     f.auth.proxy_set_role(&key, 102, true, NOW).await.unwrap();
+    let proxy_identity = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    sqlx::query("UPDATE credential_proxy_nodes SET tls_identity=? WHERE node_id=102")
+        .bind(proxy_identity)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
     let request = f
         .auth
         .proxy_grant_start(
@@ -43,6 +48,8 @@ async fn the_app_tap_is_required_and_a_standing_program_cannot_become_a_proxy() 
                 expires_at: None,
                 renewal_verifier: RenewalKey::generate().verifier(),
                 host_approval: None,
+                host_decision: None,
+                proxy_identity: None,
             },
             NOW,
         )
@@ -68,7 +75,7 @@ async fn the_app_tap_is_required_and_a_standing_program_cannot_become_a_proxy() 
     assert_eq!(pending["program_name"], "ci-bot");
     assert_eq!(pending["node_name"], "program");
     let host_approval = HostApproval {
-        host: "api.example.com".into(),
+        origin: "https://api.example.com:443".into(),
         choice: HostChoice::Once,
     };
     let action = TapAction::ProxyGrant {
@@ -111,4 +118,98 @@ async fn the_app_tap_is_required_and_a_standing_program_cannot_become_a_proxy() 
         f.auth.proxy_set_role(&key, 101, true, NOW).await,
         Err(Error::Denied)
     ));
+}
+
+/// An administrator's proxy key can only manage their own machines and grants.
+#[tokio::test]
+async fn cross_account_proxy_changes_are_refused() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let key = zeroize::Zeroizing::new(random());
+    sqlx::query(
+        "INSERT INTO users(id,name,owner,admin,recovery_hash,username,display_name)
+         VALUES('other-account','Other',0,1,'fixture','other-account','Other')",
+    )
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at)
+         VALUES(?,'other-account','proxy-test','[\"secrets:proxy\"]',?,?,?)",
+    )
+    .bind(hash(&key))
+    .bind(NOW)
+    .bind(NOW + 60)
+    .bind(NOW + 60)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    enroll_proxy_test_nodes(&f.auth.pool, &f.user).await;
+    sqlx::query("INSERT INTO credential_proxy_nodes(node_id) VALUES(102)")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let grant_id = Uuid::new_v4();
+    let grant = grant_id.to_string();
+    let scope = GrantScope {
+        id: *grant_id.as_bytes(),
+        proxy_node: 102,
+        program: Program {
+            node: 101,
+            uid: [4; 16],
+            name: "fixture".into(),
+            node_name: "program".into(),
+        },
+        key_name: "fixture-key".into(),
+        expires_at: None,
+        renewal_verifier: RenewalKey::generate().verifier(),
+        host_approval: None,
+        host_decision: None,
+        proxy_identity: None,
+    };
+    sqlx::query(
+        "INSERT INTO credential_proxy_grants
+         (id,request_hash,requester,requester_key_hash,request_deadline,proxy_node,program_node,scope_json,approved_at)
+         VALUES(?,'fixture-request',?,'fixture-key',?,102,101,?,?)",
+    )
+    .bind(&grant)
+    .bind(&f.user)
+    .bind(NOW + 60)
+    .bind(serde_json::to_string(&scope).unwrap())
+    .bind(NOW)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    let mark = f.auth.proxy_set_role(&key, 102, true, NOW).await;
+    let revoke = f.auth.proxy_grant_revoke(&key, &grant, NOW).await;
+    let unmark = f.auth.proxy_set_role(&key, 102, false, NOW).await;
+    assert!(matches!(mark, Err(Error::Denied)));
+    assert!(matches!(revoke, Err(Error::Denied)));
+    assert!(matches!(unmark, Err(Error::Denied)));
+}
+
+/// Create a caller and a proxy tied to the same person’s approved machines.
+async fn enroll_proxy_test_nodes(pool: &sqlx::SqlitePool, owner: &str) {
+    for (node, name) in [(101, "program"), (102, "proxy")] {
+        let host = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved)
+             VALUES(?,?,'rootful',0,?,1)",
+        )
+        .bind(host.as_bytes().as_slice())
+        .bind(owner)
+        .bind(NOW)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO mesh_nodes(id,name,public_key,dataplane_host) VALUES(?,?,randomblob(32),?)",
+        )
+        .bind(node)
+        .bind(name)
+        .bind(host.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
 }

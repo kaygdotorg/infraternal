@@ -507,7 +507,11 @@ fn proxy_local_commands() -> Vec<ActionDefinition> {
             ["secrets", "program", "init"],
             "Create a private renewal identity for an AI program.",
             "Run as the account that will make proxy requests.",
-            ["Keep the proof file private. Use the public verifier in a grant request."],
+            [
+                "Keep the proof file private. Use the public verifier in a grant request.",
+                "Any process on this machine that can read the proof can use the grant.",
+                "The grant does not verify which executable is running.",
+            ],
             JsonSchema::object(
                 vec![(
                     "proof_file".to_owned(),
@@ -557,6 +561,10 @@ fn proxy_local_commands() -> Vec<ActionDefinition> {
     let use_fields = [
         ("proxy", "Assigned proxy node's mesh address."),
         ("grant", "Approved grant ID."),
+        (
+            "proxy_identity",
+            "Proxy TLS fingerprint from the approved grant receipt.",
+        ),
         ("proof_file", "Private program identity file."),
         ("method", "HTTP method for the upstream request."),
         ("url", "The HTTPS URL on an approved host."),
@@ -567,7 +575,7 @@ fn proxy_local_commands() -> Vec<ActionDefinition> {
             ["secrets", "use"],
             "Make one HTTPS request through the credential proxy.",
             "Run on the program node named by a live grant.",
-            ["Pass only the proxy mesh address. Pipe a request body on standard input when needed."],
+            ["Use the approved receipt’s proxy fingerprint. Pipe a request body on standard input when needed."],
             JsonSchema::object(
                 use_fields.map(|(name, description)| (name.to_owned(), JsonSchema::string(description))),
                 use_positionals.map(str::to_owned),
@@ -639,7 +647,7 @@ fn proxy_commands() -> impl Iterator<Item = ActionDefinition> {
         if id == "secrets.proxy.grant.request" {
             fields.push((
                 "program_name".to_owned(),
-                JsonSchema::string("A name for the AI program, such as claude or ci-bot."),
+                JsonSchema::string("A label for the AI program, such as ci-bot."),
             ));
             required.push("program_name".to_owned());
         }

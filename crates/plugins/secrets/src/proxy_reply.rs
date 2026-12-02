@@ -10,7 +10,7 @@ use crate::{
 };
 use base64::{
     Engine as _,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full, Limited};
@@ -19,6 +19,8 @@ use zeroize::Zeroizing;
 
 /// Largest trusted upstream response the proxy buffers before checking it.
 pub const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
+/// RFC names, values and trailers together must fit in this upstream metadata budget.
+const MAX_METADATA_BYTES: usize = 32 * 1024;
 
 /// Locally checked response and credential-use result.
 pub(crate) struct Reply {
@@ -41,28 +43,30 @@ impl Reply {
         } else {
             Outcome::UpstreamFailure
         };
-        if !key.pass_response {
+        if !key.pass_response || !parts.status.is_success() {
             return Self::fixed(outcome);
         }
-        if parts.status.is_informational()
-            || parts
-                .headers
-                .get_all(header::CONTENT_ENCODING)
-                .iter()
-                .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+        if parts
+            .headers
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
         {
             return Self::fixed(Outcome::UpstreamFailure);
         }
         let markers = protected_markers(key);
-        if parts.headers.iter().any(|(name, value)| {
-            contains_marker(name.as_str().as_bytes(), &markers)
-                || contains_marker(value.as_bytes(), &markers)
-        }) {
+        if !safe_headers(&parts.headers, &markers) {
             return Self::fixed(Outcome::UpstreamFailure);
         }
         let Ok(collected) = Limited::new(body, MAX_REPLY_BYTES).collect().await else {
             return Self::fixed(Outcome::UpstreamFailure);
         };
+        if collected
+            .trailers()
+            .is_some_and(|headers| !safe_headers(headers, &markers))
+        {
+            return Self::fixed(Outcome::UpstreamFailure);
+        }
         let bytes = collected.to_bytes();
         if contains_marker(&bytes, &markers) {
             return Self::fixed(Outcome::UpstreamFailure);
@@ -96,6 +100,8 @@ fn protected_markers(key: &StoredKey) -> Vec<Zeroizing<Vec<u8>>> {
     let mut markers = vec![
         Zeroizing::new(value.to_vec()),
         Zeroizing::new(STANDARD.encode(value).into_bytes()),
+        Zeroizing::new(STANDARD_NO_PAD.encode(value).into_bytes()),
+        Zeroizing::new(URL_SAFE.encode(value).into_bytes()),
         Zeroizing::new(URL_SAFE_NO_PAD.encode(value).into_bytes()),
         Zeroizing::new(
             url::form_urlencoded::byte_serialize(value)
@@ -119,6 +125,17 @@ fn protected_markers(key: &StoredKey) -> Vec<Zeroizing<Vec<u8>>> {
         }
     }
     markers
+}
+
+/// Check a fixed amount of upstream metadata before forwarding any of it.
+fn safe_headers(headers: &HeaderMap, markers: &[Zeroizing<Vec<u8>>]) -> bool {
+    let mut size = 0usize;
+    headers.iter().all(|(name, value)| {
+        size = size.saturating_add(name.as_str().len() + value.as_bytes().len() + 4);
+        size <= MAX_METADATA_BYTES
+            && !contains_marker(name.as_str().as_bytes(), markers)
+            && !contains_marker(value.as_bytes(), markers)
+    })
 }
 
 /// Search across the complete response, independent of HTTP chunk boundaries.

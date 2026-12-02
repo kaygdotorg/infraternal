@@ -408,7 +408,14 @@ async fn dispatch(
         }
         #[cfg(feature = "plugin-secrets")]
         "secrets.proxy.mark" | "secrets.proxy.unmark" => {
-            post_json(server, api_key, "/auth/proxy-set-role", &input).await
+            let receipt = post_json(server, api_key, "/auth/proxy-set-role", &input).await?;
+            if action.id == "secrets.proxy.unmark" && receipt["applied"] != true {
+                return Err(ActionFailure::new(
+                    Exit::Unreachable,
+                    "Role removal is saved. The proxy has not acknowledged it.",
+                ));
+            }
+            Ok(receipt)
         }
         _ => post_action(server, api_key, action.id, &input).await,
     }

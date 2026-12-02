@@ -820,8 +820,7 @@ fn save_reopenable_kdbx_bytes(db: &Database, vault_key: &VaultKey) -> Result<Vec
 fn database_key_from_vault_key(vault_key: &VaultKey) -> DatabaseKey {
     let mut hex_buf = Zeroizing::new([0u8; 64]);
     let hex_str = base16ct::lower::encode_str(vault_key.as_bytes(), &mut *hex_buf).unwrap_or("");
-    let password = Zeroizing::new(hex_str.to_owned());
-    DatabaseKey::new().with_password(&password)
+    DatabaseKey::new().with_password(hex_str)
 }
 
 /// Adds `entry`'s current state to its KDBX `<History>`, dropping nothing: the

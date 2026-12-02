@@ -10,11 +10,44 @@ use crate::{
 /// Configure the sole host list for the synthetic key.
 fn key_policy(host: &str) -> KeyPolicy {
     let mut host_policy = HostPolicy::default();
-    host_policy.hosts.insert(host.to_owned(), true);
+    host_policy.hosts.insert(
+        host.to_owned(),
+        crate::proxy_vault::HostDecision::Initial(true),
+    );
     KeyPolicy {
         injection: Injection::Bearer,
         host_policy,
     }
+}
+
+/// The recent page reads the newest rows without parsing older entries.
+#[test]
+fn recent_audit_ignores_records_outside_the_recent_page() {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("audit.jsonl");
+    let audit = Audit::open(path.clone()).unwrap();
+    let mut file = OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(file, "obsolete synthetic record").unwrap();
+    for time in 0..100 {
+        let row = AuditRow {
+            request: [1; 16],
+            program: [2; 16],
+            program_name: "fixture".into(),
+            node_name: "fixture-node".into(),
+            node: 1,
+            key_name: "fixture-key".into(),
+            host: Some("api.example.com".into()),
+            time,
+            result: UseResult::Acknowledged,
+        };
+        serde_json::to_writer(&mut file, &row).unwrap();
+        writeln!(file).unwrap();
+    }
+    drop(file);
+    let rows = audit.recent().unwrap();
+    assert_eq!(rows.len(), 100);
+    assert_eq!(rows.first().map(|row| row.time), Some(0));
+    assert_eq!(rows.last().map(|row| row.time), Some(99));
 }
 
 /// A new host waits for approval, and revocation blocks the same program.
@@ -38,6 +71,8 @@ async fn admission_audits_refusals_with_only_configured_metadata() {
         expires_at: None,
         renewal_verifier: RenewalKey::from_bytes([3; 32]).verifier(),
         host_approval: None,
+        host_decision: None,
+        proxy_identity: None,
     })
     .unwrap();
     let vault = ProxyVault::new(
@@ -90,12 +125,11 @@ async fn admission_audits_refusals_with_only_configured_metadata() {
     assert_eq!(rows[2].result, UseResult::Refused);
     assert_eq!(rows[0].node, 1);
     assert_eq!(rows[0].key_name, "release");
-    assert!(
-        rows.iter()
-            .all(|row| row.host.as_deref() == Some("api.example.com")
-                && row.program_name == "ci-bot"
-                && row.node_name == "build-01")
-    );
+    assert!(rows.iter().all(
+        |row| row.host.as_deref() == Some("https://api.example.com:443")
+            && row.program_name == "ci-bot"
+            && row.node_name == "build-01"
+    ));
 }
 
 /// The HTTPS service receives the key, while the caller receives an empty proxy response.
@@ -154,7 +188,12 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
     )
     .unwrap();
     vault
-        .add("release", &key_policy("localhost"), &value, now().unwrap())
+        .add(
+            "release",
+            &key_policy(&format!("https://localhost:{}", address.port())),
+            &value,
+            now().unwrap(),
+        )
         .unwrap();
     let program_key = RenewalKey::generate();
     let grant = Grant::from_approval(GrantScope {
@@ -170,6 +209,8 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
         expires_at: None,
         renewal_verifier: program_key.verifier(),
         host_approval: None,
+        host_decision: None,
+        proxy_identity: None,
     })
     .unwrap();
     let mut proxy = CredentialProxy::new(7, vault, scratch.path().join("audit.jsonl")).unwrap();
@@ -207,7 +248,10 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
     assert_eq!(rows[0].result, UseResult::Started);
     assert_eq!(rows[1].result, UseResult::Failed);
     assert_eq!(rows[0].request, rows[1].request);
-    assert_eq!(rows[0].host.as_deref(), Some("localhost"));
+    assert_eq!(
+        rows[0].host,
+        Some(format!("https://localhost:{}", address.port()))
+    );
     let data = std::fs::read_to_string(scratch.path().join("audit.jsonl")).unwrap();
     assert!(!data.contains(value.as_str()));
     tokio::time::timeout(Duration::from_secs(1), server)
@@ -262,7 +306,13 @@ fn tls_fixture() -> (openssl::ssl::SslAcceptor, Client) {
     let mut client = SslConnector::builder(SslMethod::tls_client()).unwrap();
     client.set_verify(SslVerifyMode::PEER);
     client.cert_store_mut().add_cert(certificate).unwrap();
-    (server.build(), Client(client.build()))
+    (
+        server.build(),
+        Client {
+            tls: client.build(),
+            fixture_loopback: true,
+        },
+    )
 }
 
 /// Measure paired direct and proxied HTTPS calls against one loopback TLS origin.
@@ -303,14 +353,17 @@ async fn request_latency_fixture() {
     });
     let key = VaultKey::generate();
     let value = Zeroizing::new(URL_SAFE_NO_PAD.encode(key.as_bytes()));
-    let vault = ProxyVault::new(
-        scratch.path().join("vaults"),
-        VaultId::generate(),
-        VaultKey::generate(),
-    )
-    .unwrap();
+    let root = scratch.path().join("vaults");
+    let vault_id = VaultId::generate();
+    let vault_key = VaultKey::generate();
+    let vault = ProxyVault::new(root.clone(), vault_id.clone(), vault_key.clone()).unwrap();
     vault
-        .add("latency", &key_policy("localhost"), &value, now().unwrap())
+        .add(
+            "latency",
+            &key_policy(&format!("https://localhost:{}", address.port())),
+            &value,
+            now().unwrap(),
+        )
         .unwrap();
     let enrollment = RenewalKey::generate();
     let grant = Grant::from_approval(GrantScope {
@@ -326,6 +379,8 @@ async fn request_latency_fixture() {
         expires_at: None,
         renewal_verifier: enrollment.verifier(),
         host_approval: None,
+        host_decision: None,
+        proxy_identity: None,
     })
     .unwrap();
     let mut proxy = CredentialProxy::new(7, vault, scratch.path().join("audit.jsonl")).unwrap();
@@ -339,6 +394,14 @@ async fn request_latency_fixture() {
     let mut direct = Vec::new();
     let mut proxied = Vec::new();
     let mut added = Vec::new();
+    let mut stages = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
     for sample in 0..45 {
         let start = Instant::now();
         let key = StoredKey {
@@ -364,7 +427,61 @@ async fn request_latency_fixture() {
             .await;
         let with_proxy = start.elapsed().as_micros();
         assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+        // Measure separate operations. The percentiles need not add up to total overhead.
+        let start = Instant::now();
+        let cold = ProxyVault::new(root.clone(), vault_id.clone(), vault_key.clone()).unwrap();
+        let unsealed = cold
+            .for_destination("latency", &destination, None, now().unwrap())
+            .unwrap();
+        let reopen = start.elapsed().as_micros();
+        let start = Instant::now();
+        let _ = proxy
+            .vault
+            .for_destination("latency", &destination, None, now().unwrap())
+            .unwrap();
+        let warm = start.elapsed().as_micros();
+        let row = AuditRow {
+            request: rand::random(),
+            program: [4; 16],
+            program_name: "ci-bot".into(),
+            node_name: "build-01".into(),
+            node: 1,
+            key_name: "latency".into(),
+            host: endpoint.origin(),
+            time: now().unwrap(),
+            result: UseResult::Started,
+        };
+        let start = Instant::now();
+        proxy.append(&row).await.unwrap();
+        let audit = start.elapsed().as_micros();
+        let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        let ssl = proxy
+            .client
+            .tls
+            .configure()
+            .unwrap()
+            .into_ssl("localhost")
+            .unwrap();
+        let mut stream = tokio_openssl::SslStream::new(ssl, socket).unwrap();
+        let start = Instant::now();
+        Pin::new(&mut stream).connect().await.unwrap();
+        let tls = start.elapsed().as_micros();
+        drop(stream);
+        let sample_body = Response::new(Full::new(Bytes::from(vec![b'.'; 4096])));
+        let start = Instant::now();
+        let filtered = Reply::from_upstream(sample_body, &unsealed).await;
+        let filter = start.elapsed().as_micros();
+        assert_eq!(filtered.outcome, Outcome::Acknowledged);
+        let start = Instant::now();
+        let _ = proxy.renew(&grant, peer, &enrollment).unwrap();
+        let renewal = start.elapsed().as_micros();
         if sample >= 5 {
+            for (stage, value) in stages
+                .iter_mut()
+                .zip([reopen, warm, audit, tls, filter, renewal])
+            {
+                stage.push(value);
+            }
             direct.push(i128::try_from(base).unwrap());
             proxied.push(i128::try_from(with_proxy).unwrap());
             added.push(i128::try_from(with_proxy).unwrap() - i128::try_from(base).unwrap());
@@ -372,6 +489,23 @@ async fn request_latency_fixture() {
     }
     server.abort();
     let _ = server.await;
+    for (name, mut samples) in [
+        "vault_reopen",
+        "vault_cached",
+        "audit_write",
+        "tls",
+        "filter_4k",
+        "renew_local",
+    ]
+    .into_iter()
+    .zip(stages)
+    {
+        samples.sort_unstable();
+        println!(
+            "J1531_STAGE {name} samples=40 p50_us={} p95_us={}",
+            samples[19], samples[37]
+        );
+    }
     for (name, mut samples) in [("direct", direct), ("proxy", proxied), ("added", added)] {
         samples.sort_unstable();
         println!(
@@ -379,4 +513,40 @@ async fn request_latency_fixture() {
             samples[19], samples[37]
         );
     }
+}
+
+/// A cancelled request still leaves a terminal row after its admission row.
+#[tokio::test]
+async fn cancelled_use_records_a_terminal_result() {
+    let scratch = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::open(scratch.path().join("audit.jsonl")).unwrap());
+    let started = AuditRow {
+        request: [7; 16],
+        program: [8; 16],
+        program_name: "ci-bot".into(),
+        node_name: "fixture".into(),
+        node: 1,
+        key_name: "fixture".into(),
+        host: Some("https://fixture.example:443".into()),
+        time: now().unwrap(),
+        result: UseResult::Started,
+    };
+    let use_guard = PendingUse::begin(Arc::clone(&audit), started)
+        .await
+        .unwrap();
+    drop(use_guard);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let rows = audit.recent().unwrap();
+            if rows.len() == 2 {
+                assert_eq!(rows[0].result, UseResult::Started);
+                assert_eq!(rows[1].result, UseResult::Failed);
+                assert_eq!(rows[0].request, rows[1].request);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
 }

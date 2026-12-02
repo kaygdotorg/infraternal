@@ -83,6 +83,27 @@ async fn ignores_echoes_in_success_errors_and_redirects() {
     }
 }
 
+/// Error and redirect replies expose only a fixed result, even without a recognizable echo.
+#[tokio::test]
+async fn proxy_error_and_redirect_replies_are_fixed() {
+    let key = test_key();
+    for status in [
+        StatusCode::FOUND,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+        let upstream = Response::builder()
+            .status(status)
+            .header(header::LOCATION, "https://other.example.com/synthetic")
+            .body(Full::new(Bytes::from_static(b"synthetic upstream detail")))
+            .unwrap();
+        let result = Reply::from_upstream(upstream, &key).await.into_response();
+        assert_eq!(result.status(), StatusCode::BAD_GATEWAY);
+        assert!(result.headers().is_empty());
+        assert!(hyper::body::Body::is_end_stream(result.body()));
+    }
+}
+
 /// Reject unsafe or ambiguous URLs before doing any DNS or TLS work.
 #[test]
 fn review_requires_a_canonical_https_target() {
@@ -196,4 +217,50 @@ async fn an_unstored_host_still_receives_only_an_acknowledgment() {
             .to_bytes()
             .is_empty()
     );
+}
+
+/// Only public resolved endpoints are eligible while private destinations await a decision.
+#[test]
+fn resolver_enforces_address_policy_before_connect() {
+    for address in [
+        "127.0.0.1",
+        "10.1.2.3",
+        "100.64.0.1",
+        "192.0.2.1",
+        "169.254.169.254",
+        "::1",
+        "::ffff:10.0.0.1",
+        "fd00::1",
+        "fe80::1",
+        "2001:db8::1",
+        "64:ff9b::a00:1",
+    ] {
+        assert!(!public_endpoint(address.parse().unwrap()));
+    }
+    assert!(public_endpoint("8.8.8.8".parse().unwrap()));
+    assert!(public_endpoint("2606:4700:4700::1111".parse().unwrap()));
+}
+
+/// A success response with large upstream metadata fails before forwarding.
+#[tokio::test]
+async fn upstream_metadata_budget_is_enforced() {
+    let reply = Response::builder()
+        .header("x-fixture", "a".repeat(33 * 1024))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = Reply::from_upstream(reply, &test_key())
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(response.headers().is_empty());
+}
+
+/// The request header borrows its wiping allocation without making a second owned buffer.
+#[test]
+fn credential_header_keeps_one_wiping_owner() {
+    let input = Zeroizing::new(b"synthetic-fixture".to_vec());
+    let original = input.as_ptr();
+    let header = wiping_header(input).unwrap();
+    assert_eq!(original, header.as_bytes().as_ptr());
+    assert!(header.is_sensitive());
 }

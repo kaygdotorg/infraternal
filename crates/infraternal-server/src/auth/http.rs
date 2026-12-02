@@ -752,13 +752,28 @@ async fn execute(
         #[cfg(feature = "credential-proxy")]
         "proxy-set-role" => {
             let request: ProxyRole = body(value)?;
-            auth.proxy_set_role(
-                command_bearer(headers)?,
-                request.node,
-                request.assigned,
-                now,
-            )
-            .await?
+            let mut receipt = auth
+                .proxy_set_role(
+                    command_bearer(headers)?,
+                    request.node,
+                    request.assigned,
+                    now,
+                )
+                .await?;
+            if !request.assigned {
+                let applied = if let Some(generation) = receipt["generation"].as_i64() {
+                    infraternal_plugin_secrets::proxy_policy::await_applied(
+                        request.node,
+                        generation,
+                    )
+                    .await
+                } else {
+                    true
+                };
+                receipt["applied"] = json!(applied);
+            }
+            receipt
+        }
         #[cfg(feature = "secrets")]
         "secrets-unlock-start" => {
             let b: infraternal_plugin_secrets::unlock::qr::QrStart = body(value)?;

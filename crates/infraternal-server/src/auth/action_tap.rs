@@ -159,7 +159,7 @@ pub(crate) fn digest(action: &TapAction) -> String {
             |approval| {
                 format!(
                     "infraternal/tap/v1|secrets.proxy.grant|{request}|{}|{}",
-                    approval.host,
+                    approval.origin,
                     approval.choice.name(),
                 )
             },

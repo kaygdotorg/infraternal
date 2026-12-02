@@ -31,6 +31,9 @@ pub mod proxy_policy;
 pub mod proxy_reply;
 /// Runs approved credential proxy requests and records their use.
 pub mod proxy_service;
+/// Authenticates the proxy TLS key pinned by the approved grant.
+#[cfg(feature = "credential-proxy")]
+pub mod proxy_tls;
 /// Private, local KDBX vault for keys used by the credential proxy.
 pub mod proxy_vault;
 /// Ciphertext-only persistent storage for explicit Secrets nodes, with conditional writes and backup/restore.

@@ -5,7 +5,9 @@
 //! the credential that the proxy will use upstream.
 
 use super::{Auth, Error, Result, TapAction, crypto, hash, random, require_tap_tx};
-use infraternal_plugin_secrets::proxy_policy::{Grant, GrantScope, HostApproval};
+use infraternal_plugin_secrets::proxy_policy::{
+    Grant, GrantScope, HostApproval, HostDecisionStamp,
+};
 use serde_json::{Value, json};
 use sqlx::{Row as _, Sqlite, Transaction};
 use uuid::Uuid;
@@ -28,7 +30,7 @@ impl Auth {
         now: i64,
     ) -> Result<Value> {
         let key = hash(bearer);
-        if scope.host_approval.is_some() {
+        if scope.host_approval.is_some() || scope.host_decision.is_some() {
             return Err(Error::Denied);
         }
         let id = Uuid::new_v4();
@@ -42,7 +44,10 @@ impl Auth {
         let code = zeroize::Zeroizing::new(random());
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
         let person = self.proxy_operator(&mut tx, &key).await?;
+        require_own_node(&mut tx, &person, proxy_node).await?;
+        require_own_node(&mut tx, &person, program_node).await?;
         require_separate_nodes(&mut tx, proxy_node, program_node).await?;
+        scope.proxy_identity = Some(registered_proxy_identity(&mut tx, proxy_node).await?);
         // The node label comes from enrolled inventory. Only its numeric ID authorizes a request.
         scope.program.node_name = sqlx::query_scalar("SELECT name FROM mesh_nodes WHERE id=?")
             .bind(program_node)
@@ -144,9 +149,23 @@ impl Auth {
         {
             return Err(Error::Denied);
         }
+        require_own_node(&mut tx, &session.user_id, row.get("proxy_node")).await?;
+        require_own_node(&mut tx, &session.user_id, row.get("program_node")).await?;
         require_separate_nodes(&mut tx, row.get("proxy_node"), row.get("program_node")).await?;
         let mut scope: GrantScope = serde_json::from_str(row.get("scope_json"))?;
+        let identity = registered_proxy_identity(&mut tx, row.get("proxy_node")).await?;
+        if scope.proxy_identity.as_deref() != Some(identity.as_str()) {
+            return Err(Error::Denied);
+        }
+        let generation = bump_generation(&mut tx, row.get("proxy_node")).await?;
         scope.host_approval = host_approval.clone();
+        scope.host_decision = host_approval.as_ref().map(|_| HostDecisionStamp {
+            generation,
+            once_until: scope
+                .expires_at
+                .unwrap_or(i64::MAX)
+                .min(now.saturating_add(DRAFT_SECS)),
+        });
         let detail = program_detail(&scope);
         let serialized_scope = serde_json::to_string(&scope)?;
         Grant::from_approval(scope).map_err(|_| Error::Invalid)?;
@@ -183,7 +202,6 @@ impl Auth {
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        bump_generation(&mut tx, row.get("proxy_node")).await?;
         write_audit(
             &mut tx,
             &session.user_id,
@@ -242,6 +260,8 @@ impl Auth {
         if row.get::<Option<i64>, _>("approved_at").is_some() {
             receipt["state"] = json!("done");
             receipt["grant"] = json!(row.get::<&str, _>("id"));
+            receipt["proxy_identity"] = json!(scope.proxy_identity);
+            receipt["proxy_node"] = json!(scope.proxy_node);
         } else {
             receipt["state"] = json!("pending");
         }
@@ -258,6 +278,18 @@ impl Auth {
         let id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?.to_string();
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
         let actor = self.proxy_operator(&mut tx, &hash(bearer)).await?;
+        let (requester, proxy, program): (String, i64, i64) = sqlx::query_as(
+            "SELECT requester,proxy_node,program_node FROM credential_proxy_grants WHERE id=?",
+        )
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Denied)?;
+        if requester != actor {
+            return Err(Error::Denied);
+        }
+        require_own_node(&mut tx, &actor, proxy).await?;
+        require_own_node(&mut tx, &actor, program).await?;
         let revoked: Option<(i64, String)> = sqlx::query_as(
             "UPDATE credential_proxy_grants SET revoked_at=MAX(?,unixepoch())
              WHERE id=? AND approved_at IS NOT NULL AND revoked_at IS NULL RETURNING proxy_node,scope_json",
@@ -312,6 +344,7 @@ impl Auth {
         let node = checked_node(node)?;
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
         let actor = self.proxy_operator(&mut tx, &hash(bearer)).await?;
+        require_own_node(&mut tx, &actor, node).await?;
         let changed = if assigned {
             let eligible: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM mesh_nodes n
@@ -333,7 +366,7 @@ impl Auth {
             .await?
             .rows_affected()
         } else {
-            sqlx::query("UPDATE credential_proxy_nodes SET active=0,generation=generation+1 WHERE node_id=? AND active=1")
+            sqlx::query("UPDATE credential_proxy_nodes SET active=0,generation=generation+1,tls_identity=NULL WHERE node_id=? AND active=1")
                 .bind(node)
                 .execute(&mut *tx)
                 .await?
@@ -360,11 +393,16 @@ impl Auth {
             };
             write_audit(&mut tx, &actor, action, &node.to_string(), now, &json!({})).await?;
         }
+        let generation: Option<i64> =
+            sqlx::query_scalar("SELECT generation FROM credential_proxy_nodes WHERE node_id=?")
+                .bind(node)
+                .fetch_optional(&mut *tx)
+                .await?;
         tx.commit().await?;
         if changed != 0 {
             infraternal_plugin_secrets::proxy_policy::coordinator_changed();
         }
-        Ok(json!({"assigned":assigned,"changed":changed != 0}))
+        Ok(json!({"assigned":assigned,"changed":changed != 0,"generation":generation}))
     }
 
     /// Check the initiating scoped key and the operator's role in the same transaction.
@@ -393,6 +431,43 @@ fn checked_node(node: u64) -> Result<i64> {
         .ok()
         .filter(|node| *node > 0)
         .ok_or(Error::Invalid)
+}
+
+/// Community operators can manage only their own enrolled machines (D433).
+async fn require_own_node(tx: &mut Transaction<'_, Sqlite>, actor: &str, node: i64) -> Result<()> {
+    let host: Option<String> =
+        sqlx::query_scalar::<_, Option<String>>("SELECT dataplane_host FROM mesh_nodes WHERE id=?")
+            .bind(node)
+            .fetch_optional(&mut **tx)
+            .await?
+            .flatten();
+    let host = host
+        .and_then(|value| Uuid::parse_str(&value).ok())
+        .ok_or(Error::Denied)?;
+    let owned: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND owner_id=?
+         AND device_approved=1 AND revoked_at IS NULL AND mode IN ('rootful','rootless'))",
+    )
+    .bind(host.as_bytes().as_slice())
+    .bind(actor)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !owned {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}
+
+/// Bind the draft to the public identity registered by its authenticated proxy node.
+async fn registered_proxy_identity(tx: &mut Transaction<'_, Sqlite>, proxy: i64) -> Result<String> {
+    sqlx::query_scalar(
+        "SELECT tls_identity FROM credential_proxy_nodes
+         WHERE node_id=? AND active=1 AND tls_identity IS NOT NULL",
+    )
+    .bind(proxy)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(Error::Conflict)
 }
 
 /// Require an assigned target, and an existing caller that holds no proxy role.

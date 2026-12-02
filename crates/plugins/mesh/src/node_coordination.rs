@@ -434,10 +434,24 @@ async fn push_credential_proxy(
         return true;
     }
     match channel.call(ASSIGNMENT_ACTION, input.clone()).await {
-        Ok(reply)
-            if parse_coordination_reply::<serde_json::Value>(&reply)
-                .is_some_and(|reply| reply["accepted"] == true) =>
-        {
+        Ok(reply) => {
+            let Some(result) = parse_coordination_reply::<serde_json::Value>(&reply) else {
+                return false;
+            };
+            if result["accepted"] != true {
+                return false;
+            }
+            if assignment.assigned {
+                let Some(pin) = result["proxy_identity"].as_str() else {
+                    return false;
+                };
+                if !store
+                    .record_proxy_identity(node, assignment.generation, pin)
+                    .await
+                {
+                    return false;
+                }
+            }
             infraternal_plugin_secrets::proxy_policy::applied(node.0, assignment.generation);
             *sent = Some((node, version, input));
             true

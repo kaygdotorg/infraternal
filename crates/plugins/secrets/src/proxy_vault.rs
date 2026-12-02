@@ -13,10 +13,11 @@ use keepass::{Database, db::fields};
 use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs::{File, OpenOptions},
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
     path::PathBuf,
+    sync::{Arc, Mutex},
 };
 use zeroize::Zeroizing;
 
@@ -26,6 +27,12 @@ const MAX_KEYS: usize = 128;
 const MAX_KEY_BYTES: usize = 4096;
 /// Bound the initial host policy for one small key entry.
 const MAX_HOSTS: usize = 128;
+/// Pending reviews expire like coordinator drafts and share one bounded budget per key.
+const PENDING_SECS: i64 = 600;
+/// Reserve space for decisions even if callers ask for many new origins.
+const MAX_PENDING_ORIGINS: usize = 16;
+/// Retain completed Once decisions across a restart. A full key refuses a new Once decision.
+const MAX_SPENT_APPROVALS: usize = 128;
 
 /// How a vault key is added to the approved request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,15 +58,14 @@ pub enum Injection {
 pub enum HostMode {
     /// Unknown hosts ask for an app approval.
     #[default]
+    #[serde(alias = "any")]
     Listed,
-    /// A legacy value which still requires proof for each unknown host.
-    Any,
     /// Refuse every use of this key.
     DenyAll,
 }
 
 /// Host decisions and spent once choices stored inside the encrypted key entry.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostPolicy {
     /// Optional global policy for this key.
@@ -67,17 +73,82 @@ pub struct HostPolicy {
     pub mode: HostMode,
     /// True allows and trusts normal replies. False retains a denial.
     #[serde(default)]
-    pub hosts: BTreeMap<String, bool>,
+    pub hosts: BTreeMap<String, HostDecision>,
     /// Existing review requests, one per key and host while a decision is pending.
-    #[serde(default)]
-    pending: BTreeSet<String>,
+    #[serde(default, deserialize_with = "pending_reviews")]
+    pending: BTreeMap<String, i64>,
     /// A once approval is bound to its immutable grant ID.
-    #[serde(default)]
-    spent: BTreeSet<[u8; 16]>,
+    #[serde(default, with = "spent_choices")]
+    spent: BTreeMap<[u8; 16], i64>,
+}
+
+/// One entry in a key's only origin list, including the most recent app decision.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HostDecision {
+    /// Operator-configured or legacy decision without an app generation.
+    Initial(bool),
+    /// Latest app decision and its coordinator order.
+    Approved {
+        /// Permit this exact HTTPS origin.
+        allowed: bool,
+        /// Monotonic configuration generation of the choice.
+        generation: i64,
+    },
+}
+
+/// Encode spent approvals as bounded rows rather than non-string JSON map keys.
+mod spent_choices {
+    use super::*;
+    /// Store the ID and original deadline together.
+    pub(super) fn serialize<S: serde::Serializer>(
+        choices: &BTreeMap<[u8; 16], i64>,
+        out: S,
+    ) -> Result<S::Ok, S::Error> {
+        choices.iter().collect::<Vec<_>>().serialize(out)
+    }
+
+    /// Legacy spent rows never authorize use under new stamped grants.
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        input: D,
+    ) -> Result<BTreeMap<[u8; 16], i64>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Rows {
+            Stamped(Vec<([u8; 16], i64)>),
+            Legacy(Vec<[u8; 16]>),
+        }
+        Ok(match Rows::deserialize(input)? {
+            Rows::Stamped(rows) => rows.into_iter().collect(),
+            Rows::Legacy(ids) => {
+                drop(ids);
+                BTreeMap::new()
+            }
+        })
+    }
+}
+
+/// Legacy reviews had no deadline. Let their callers ask again.
+fn pending_reviews<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<String, i64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ReviewTimes {
+        Deadlines(BTreeMap<String, i64>),
+        Legacy(Vec<serde::de::IgnoredAny>),
+    }
+    match ReviewTimes::deserialize(input)? {
+        ReviewTimes::Deadlines(times) => Ok(times),
+        ReviewTimes::Legacy(old) => {
+            drop(old);
+            Ok(BTreeMap::new())
+        }
+    }
 }
 
 /// Policy stored next to the credential inside the encrypted file.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeyPolicy {
     /// The approved authentication header.
@@ -130,6 +201,16 @@ pub struct ProxyVault {
     key: VaultKey,
     /// Shared path for the advisory lock on writes by the daemon or the CLI.
     directory: PathBuf,
+    /// Keeps one opened generation for read-only requests; edits re-check the store.
+    opened: Mutex<Option<OpenedVault>>,
+}
+
+/// The last authenticated envelope and its parsed bounded database.
+struct OpenedVault {
+    /// Matches the complete disk envelope, including its authenticated metadata.
+    envelope: crate::VaultEnvelope,
+    /// Keep protected fields in the KDBX database's own storage.
+    db: Arc<Database>,
 }
 
 impl ProxyVault {
@@ -149,6 +230,7 @@ impl ProxyVault {
             id,
             key,
             directory,
+            opened: Mutex::new(None),
         };
         let guard = vault.edit_guard()?;
         vault.store.set_role_enabled(true);
@@ -171,19 +253,13 @@ impl ProxyVault {
             || value.is_empty()
             || value.len() > MAX_KEY_BYTES
             || !value.bytes().all(|byte| byte.is_ascii_graphic())
-            || policy.host_policy.mode == HostMode::Any
             || policy.host_policy.hosts.len() > MAX_HOSTS
-            || policy.host_policy.hosts.keys().any(|host| {
-                !crate::proxy_policy::HostApproval {
-                    host: host.clone(),
-                    choice: HostChoice::Always,
-                }
-                .valid()
-            })
             || !policy.injection.valid()
         {
             return Err(VaultFailure::Invalid);
         }
+        let mut policy = policy.clone();
+        policy.normalize_origins()?;
         let _guard = self.edit_guard()?;
         let (mut db, generation) = self.load(now)?;
         if db
@@ -197,7 +273,7 @@ impl ProxyVault {
         }
         let entry = kdbx::add_login_entry(&mut db, name, "", "", value)
             .map_err(|_| VaultFailure::Invalid)?;
-        let metadata = serde_json::to_string(policy).map_err(|_| VaultFailure::Invalid)?;
+        let metadata = serde_json::to_string(&policy).map_err(|_| VaultFailure::Invalid)?;
         db.entry_mut(entry)
             .ok_or(VaultFailure::Write)?
             .set_unprotected(fields::NOTES, &metadata);
@@ -212,9 +288,6 @@ impl ProxyVault {
         mode: HostMode,
         now: i64,
     ) -> Result<(), VaultFailure> {
-        if mode == HostMode::Any {
-            return Err(VaultFailure::HostDenied);
-        }
         let _guard = self.edit_guard()?;
         let (mut db, generation) = self.load(now)?;
         let (entry, mut policy) = Self::entry_policy(&db, name)?;
@@ -231,32 +304,41 @@ impl ProxyVault {
         &self,
         name: &str,
         approval: &crate::proxy_policy::HostApproval,
+        version: i64,
         now: i64,
     ) -> Result<(), VaultFailure> {
         if approval.choice == HostChoice::Once {
             return Ok(());
         }
-        let (db, _) = self.load(now)?;
+        let (db, _) = self.open_for_read(now)?;
         let (_, policy) = match Self::entry_policy(&db, name) {
             Ok(entry) => entry,
             Err(VaultFailure::Unavailable) => return Ok(()),
             Err(error) => return Err(error),
         };
-        if policy.has_host_decision(&approval.host, approval.choice) {
+        if policy.decision_is_current(&approval.origin, version) {
             return Ok(());
         }
         drop(db);
         let _guard = self.edit_guard()?;
         let (mut db, generation) = self.load(now)?;
         let (entry, mut policy) = Self::entry_policy(&db, name)?;
-        if policy.has_host_decision(&approval.host, approval.choice) {
+        if policy.decision_is_current(&approval.origin, version) {
             return Ok(());
         }
-        policy
-            .host_policy
-            .hosts
-            .insert(approval.host.clone(), approval.choice == HostChoice::Always);
-        policy.host_policy.pending.remove(&approval.host);
+        if !policy.host_policy.hosts.contains_key(&approval.origin)
+            && policy.host_policy.hosts.len() >= MAX_HOSTS
+        {
+            return Err(VaultFailure::Write);
+        }
+        policy.host_policy.hosts.insert(
+            approval.origin.clone(),
+            HostDecision::Approved {
+                allowed: approval.choice == HostChoice::Always,
+                generation: version,
+            },
+        );
+        policy.host_policy.pending.remove(&approval.origin);
         self.save_policy(&mut db, generation, entry, &policy, now)
     }
 
@@ -265,18 +347,19 @@ impl ProxyVault {
         &self,
         name: &str,
         destination: &Destination,
-        approval: Option<([u8; 16], HostChoice)>,
+        approval: Option<([u8; 16], i64)>,
         now: i64,
     ) -> Result<StoredKey, VaultFailure> {
-        let host = destination
+        let began = std::time::Instant::now();
+        let origin = destination
             .https_url()
-            .and_then(|url| url.domain().map(str::to_owned))
+            .and_then(|url| crate::proxy_policy::https_origin(&url))
             .ok_or(VaultFailure::Invalid)?;
         // Stored hosts need only a read. Unknown hosts and app choices retry
         // under the file lock before they change persistent key policy.
-        let (db, _) = self.load(now)?;
+        let (db, _) = self.open_for_read(now)?;
         let (entry, mut policy) = Self::entry_policy(&db, name)?;
-        let current = policy.use_host(&host, None);
+        let current = policy.use_host(&origin, None, now);
         let needs_update = matches!(current, Err(VaultFailure::HostApprovalRequired))
             || approval.is_some()
                 && matches!(
@@ -291,19 +374,28 @@ impl ProxyVault {
         let _guard = self.edit_guard()?;
         let (mut db, generation) = self.load(now)?;
         let (entry, mut policy) = Self::entry_policy(&db, name)?;
-        let decision = policy.use_host(&host, approval);
+        let elapsed = i64::try_from(began.elapsed().as_secs()).unwrap_or(i64::MAX);
+        let now = now.saturating_add(elapsed);
+        let decision = policy.use_host(&origin, approval, now);
         if matches!(decision, Err(VaultFailure::HostApprovalRequired)) {
-            policy.host_policy.pending.insert(host);
+            policy
+                .host_policy
+                .pending
+                .retain(|_, deadline| *deadline > now);
+            if policy.host_policy.pending.len() >= MAX_PENDING_ORIGINS {
+                return Err(VaultFailure::HostApprovalPending);
+            }
+            policy
+                .host_policy
+                .pending
+                .insert(origin, now.saturating_add(PENDING_SECS));
             self.save_policy(&mut db, generation, entry, &policy, now)?;
             return Err(VaultFailure::HostApprovalRequired);
         }
         let (pass_response, applied) = decision?;
         if applied.is_some() {
-            policy.host_policy.pending.remove(&host);
+            policy.host_policy.pending.remove(&origin);
             self.save_policy(&mut db, generation, entry, &policy, now)?;
-        }
-        if applied == Some(HostChoice::Deny) {
-            return Err(VaultFailure::HostDenied);
         }
         Self::stored(&db, entry, policy, pass_response, applied)
     }
@@ -360,10 +452,10 @@ impl ProxyVault {
             return Err(VaultFailure::Unavailable);
         }
         let metadata = entry.get(fields::NOTES).ok_or(VaultFailure::Unavailable)?;
-        Ok((
-            entry.id(),
-            serde_json::from_str(metadata).map_err(|_| VaultFailure::Unavailable)?,
-        ))
+        let mut policy: KeyPolicy =
+            serde_json::from_str(metadata).map_err(|_| VaultFailure::Unavailable)?;
+        policy.normalize_origins()?;
+        Ok((entry.id(), policy))
     }
 
     /// Hold one cross-process lock for conditional changes to this vault.
@@ -425,6 +517,34 @@ impl ProxyVault {
 
     /// Load the last committed generation. A missing file is an empty new vault.
     fn load(&self, now: i64) -> Result<(Database, u64), VaultFailure> {
+        let Some(envelope) = self.read_envelope(now)? else {
+            return Ok((kdbx::new_kdbx_database(), 0));
+        };
+        Ok((self.open_envelope(&envelope)?, envelope.generation))
+    }
+
+    /// Reuse the parsed vault only if the authenticated committed envelope is unchanged.
+    fn open_for_read(&self, now: i64) -> Result<(Arc<Database>, u64), VaultFailure> {
+        let mut cached = self.opened.lock().map_err(|_| VaultFailure::Unavailable)?;
+        let Some(envelope) = self.read_envelope(now)? else {
+            *cached = None;
+            return Ok((Arc::new(kdbx::new_kdbx_database()), 0));
+        };
+        if let Some(opened) = cached.as_ref().filter(|opened| opened.envelope == envelope) {
+            return Ok((Arc::clone(&opened.db), envelope.generation));
+        }
+        *cached = None;
+        let db = Arc::new(self.open_envelope(&envelope)?);
+        let generation = envelope.generation;
+        *cached = Some(OpenedVault {
+            envelope,
+            db: Arc::clone(&db),
+        });
+        Ok((db, generation))
+    }
+
+    /// Read the current encrypted envelope through the Secrets store.
+    fn read_envelope(&self, now: i64) -> Result<Option<crate::VaultEnvelope>, VaultFailure> {
         let grant = self
             .authority
             .issue(
@@ -437,40 +557,68 @@ impl ProxyVault {
                 now,
             )
             .map_err(|_| VaultFailure::Unavailable)?;
-        let encrypted = match self.store.get(&grant, &self.id, now) {
-            Ok(encrypted) => encrypted,
-            Err(StorageError::NotFound) => return Ok((kdbx::new_kdbx_database(), 0)),
-            Err(_) => return Err(VaultFailure::Unavailable),
-        };
-        let contents = verify_and_open_vault_envelope(&encrypted, &self.id, 1, &self.key)
+        match self.store.get(&grant, &self.id, now) {
+            Ok(encrypted) => Ok(Some(encrypted)),
+            Err(StorageError::NotFound) => Ok(None),
+            Err(_) => Err(VaultFailure::Unavailable),
+        }
+    }
+
+    /// Keep the decrypted KDBX reader bytes in the envelope's wiping allocation.
+    fn open_envelope(&self, encrypted: &crate::VaultEnvelope) -> Result<Database, VaultFailure> {
+        let contents = verify_and_open_vault_envelope(encrypted, &self.id, 1, &self.key)
             .map_err(|_| VaultFailure::Unavailable)?;
-        let db =
-            kdbx::open_kdbx_bytes(&contents, &self.key).map_err(|_| VaultFailure::Unavailable)?;
-        Ok((db, encrypted.generation))
+        kdbx::open_kdbx_bytes(&contents, &self.key).map_err(|_| VaultFailure::Unavailable)
     }
 }
 
 impl KeyPolicy {
-    /// Denials remain in force if an older Always approval is delivered again.
-    #[cfg(target_os = "linux")]
-    fn has_host_decision(&self, host: &str, choice: HostChoice) -> bool {
-        match self.stored_host(host) {
-            Some(false) => true,
-            Some(true) => choice == HostChoice::Always,
-            None => false,
+    /// Store one explicit origin list. Old bare DNS names mean the default HTTPS port.
+    fn normalize_origins(&mut self) -> Result<(), VaultFailure> {
+        let mut origins = BTreeMap::new();
+        for (origin, allowed) in std::mem::take(&mut self.host_policy.hosts) {
+            let origin = if origin
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            {
+                format!("https://{origin}:443")
+            } else {
+                origin
+            };
+            if !crate::proxy_policy::explicit_https_origin(&origin)
+                || origins.insert(origin, allowed).is_some()
+            {
+                return Err(VaultFailure::Invalid);
+            }
         }
+        self.host_policy.hosts = origins;
+        Ok(())
     }
 
-    /// Read the key's sole persistent list of allowed and denied hosts.
-    fn stored_host(&self, host: &str) -> Option<bool> {
-        self.host_policy.hosts.get(host).copied()
+    /// Ignore old snapshots when a more recent app choice has already been committed.
+    #[cfg(target_os = "linux")]
+    fn decision_is_current(&self, origin: &str, version: i64) -> bool {
+        version <= 0
+            || matches!(self.host_policy.hosts.get(origin),
+            Some(HostDecision::Approved { generation, .. }) if *generation >= version)
+    }
+
+    /// Read the key's sole persistent list of allowed and denied origins.
+    fn stored_host(&self, origin: &str) -> Option<bool> {
+        self.host_policy
+            .hosts
+            .get(origin)
+            .map(|decision| match *decision {
+                HostDecision::Initial(allowed) | HostDecision::Approved { allowed, .. } => allowed,
+            })
     }
 
     /// Resolve the same key host for all grants while keeping once choices independent.
     fn use_host(
         &mut self,
         host: &str,
-        approval: Option<([u8; 16], HostChoice)>,
+        approval: Option<([u8; 16], i64)>,
+        now: i64,
     ) -> Result<(bool, Option<HostChoice>), VaultFailure> {
         if self.host_policy.mode == HostMode::DenyAll {
             return Err(VaultFailure::HostDenied);
@@ -482,19 +630,24 @@ impl KeyPolicy {
                 Err(VaultFailure::HostDenied)
             };
         }
+        self.host_policy.spent.retain(|_, expires| *expires > now);
         match approval {
-            Some((_, HostChoice::Always)) => {
-                self.host_policy.hosts.insert(host.to_owned(), true);
-                Ok((true, Some(HostChoice::Always)))
-            }
-            Some((_, HostChoice::Deny)) => {
-                self.host_policy.hosts.insert(host.to_owned(), false);
-                Ok((false, Some(HostChoice::Deny)))
-            }
-            Some((id, HostChoice::Once)) if self.host_policy.spent.insert(id) => {
+            Some((id, expires))
+                if expires > now
+                    && self.host_policy.spent.len() < MAX_SPENT_APPROVALS
+                    && !self.host_policy.spent.contains_key(&id) =>
+            {
+                self.host_policy.spent.insert(id, expires);
                 Ok((false, Some(HostChoice::Once)))
             }
-            _ if self.host_policy.pending.contains(host) => Err(VaultFailure::HostApprovalPending),
+            _ if self
+                .host_policy
+                .pending
+                .get(host)
+                .is_some_and(|deadline| *deadline > now) =>
+            {
+                Err(VaultFailure::HostApprovalPending)
+            }
             _ => Err(VaultFailure::HostApprovalRequired),
         }
     }

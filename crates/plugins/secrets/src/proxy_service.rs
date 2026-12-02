@@ -14,9 +14,8 @@ use hyper::{Response, StatusCode};
 use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
     fs::{File, OpenOptions},
-    io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _},
+    io::{self, Read as _, Seek as _, SeekFrom, Write as _},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -24,6 +23,8 @@ use std::{
 
 /// Limit the size of one body accepted by this HTTP slice.
 const MAX_BODY: usize = 1024 * 1024;
+/// Limit a recent page's disk read, including a possible incomplete first row.
+const MAX_RECENT_AUDIT_BYTES: u64 = 256 * 1024;
 /// Default list size for the local audit command.
 const RECENT_USES: usize = 100;
 
@@ -94,7 +95,7 @@ pub struct AuditRow {
     pub node: u64,
     /// The key name approved in the app.
     pub key_name: String,
-    /// Parsed HTTPS hostname, with no path, query or request body.
+    /// Approved HTTPS origin, with its effective port and no path or request data.
     pub host: Option<String>,
     /// Recording time in UTC seconds.
     pub time: i64,
@@ -182,27 +183,96 @@ impl Audit {
 
     /// Read a bounded page of recent audit records.
     fn recent(&self) -> io::Result<Vec<AuditRow>> {
-        let _file = self
-            .file
-            .lock()
-            .map_err(|_| io::Error::other("proxy audit unavailable"))?;
-        let file = File::open(&self.path)?;
-        let _disk_guard = Flock::lock(file.try_clone()?, FlockArg::LockShared)
-            .map_err(|(_, error)| io::Error::from(error))?;
-        let mut rows = VecDeque::with_capacity(RECENT_USES);
-        let mut reader = BufReader::new(file);
-        let mut line = Vec::new();
-        while reader.read_until(b'\n', &mut line)? > 0 {
-            if !line.ends_with(b"\n") {
-                break;
-            }
-            if rows.len() == RECENT_USES {
-                rows.pop_front();
-            }
-            rows.push_back(serde_json::from_slice(&line)?);
-            line.clear();
+        let mut tail = Vec::new();
+        let start = {
+            let mut file = File::open(&self.path)?;
+            let _disk_guard = Flock::lock(file.try_clone()?, FlockArg::LockShared)
+                .map_err(|(_, error)| io::Error::from(error))?;
+            let length = file.metadata()?.len();
+            let start = length.saturating_sub(MAX_RECENT_AUDIT_BYTES);
+            file.seek(SeekFrom::Start(start))?;
+            file.take(MAX_RECENT_AUDIT_BYTES).read_to_end(&mut tail)?;
+            start
+        };
+        let Some(last) = tail.iter().rposition(|byte| *byte == b'\n') else {
+            return Ok(Vec::new());
+        };
+        let first = if start == 0 {
+            0
+        } else {
+            tail.iter().position(|byte| *byte == b'\n').unwrap_or(last) + 1
+        };
+        if first >= last {
+            return Ok(Vec::new());
         }
-        Ok(rows.into())
+        let mut rows = tail[first..last]
+            .rsplit(|byte| *byte == b'\n')
+            .take(RECENT_USES)
+            .map(serde_json::from_slice)
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+}
+
+/// Schedule one terminal audit row even if the connection drops during an admitted use.
+struct PendingUse {
+    /// Shared writer, retained until the final row is durable.
+    audit: Arc<Audit>,
+    /// Admission facts copied before any external work.
+    row: Option<AuditRow>,
+}
+
+impl PendingUse {
+    /// Commit admission and return responsibility for its terminal result.
+    async fn begin(audit: Arc<Audit>, row: AuditRow) -> io::Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            audit.record(&row)?;
+            Ok(Self {
+                audit,
+                row: Some(row),
+            })
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    /// Transfer responsibility to a durable write that survives cancellation of its waiter.
+    async fn finish(mut self, result: UseResult) -> io::Result<()> {
+        let mut row = self
+            .row
+            .take()
+            .ok_or_else(|| io::Error::other("missing proxy admission"))?;
+        row.result = result;
+        row.time = now().unwrap_or(row.time);
+        let audit = Arc::clone(&self.audit);
+        tokio::task::spawn_blocking(move || audit.record(&row))
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    /// Return a fixed local status after recording a completed attempt.
+    async fn refuse(self, result: UseResult, status: StatusCode) -> Response<Full<Bytes>> {
+        if self.finish(result).await.is_err() {
+            return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        fixed_reply(status)
+    }
+}
+
+impl Drop for PendingUse {
+    /// A disconnect, timeout or revoked grant can drop the whole HTTP future.
+    fn drop(&mut self) {
+        if let Some(mut row) = self.row.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let audit = Arc::clone(&self.audit);
+            row.result = UseResult::Failed;
+            row.time = now().unwrap_or(row.time);
+            runtime.spawn_blocking(move || {
+                let _ = audit.record(&row);
+            });
+        }
     }
 }
 
@@ -238,10 +308,10 @@ impl CredentialProxy {
     /// Apply a lasting host decision from a newly effective app grant.
     #[cfg(target_os = "linux")]
     pub(crate) fn apply_host_policy(&self, grant: &Grant) -> Result<(), VaultFailure> {
-        if let Some(approval) = grant.persistent_host_approval() {
+        if let Some((approval, version)) = grant.persistent_host_approval() {
             let time = now().map_err(|_| VaultFailure::Unavailable)?;
             self.vault
-                .apply_host_approval(grant.key_name(), approval, time)?;
+                .apply_host_approval(grant.key_name(), approval, version, time)?;
         }
         Ok(())
     }
@@ -266,10 +336,21 @@ impl CredentialProxy {
 
     /// Deliver one authorized request and filter the upstream reply.
     pub async fn execute(&self, grant: &Grant, request: Use<'_>) -> Response<Full<Bytes>> {
+        self.execute_with_delivery(grant, request, |_| ()).await
+    }
+
+    /// Pass the authenticated deadline to the actual HTTP transport upon admission.
+    pub(crate) async fn execute_with_delivery(
+        &self,
+        grant: &Grant,
+        request: Use<'_>,
+        admitted: impl FnOnce(i64),
+    ) -> Response<Full<Bytes>> {
         let Ok(time) = now() else {
             return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
         };
         let endpoint = HttpsEndpoint::new(request.destination.clone());
+        let origin = endpoint.as_ref().and_then(HttpsEndpoint::origin);
         let mut audit = AuditRow {
             request: rand::random(),
             program: grant.program().uid,
@@ -277,7 +358,7 @@ impl CredentialProxy {
             node_name: grant.program().node_name.clone(),
             node: request.caller.node,
             key_name: grant.key_name().to_owned(),
-            host: endpoint.as_ref().map(|entry| entry.host().to_owned()),
+            host: origin.clone(),
             time,
             result: UseResult::Refused,
         };
@@ -286,41 +367,69 @@ impl CredentialProxy {
             self.authority
                 .authorize(grant, request.caller, request.credential, time)
         });
-        let (Some(endpoint), Ok(key_name)) = (endpoint, key_name) else {
+        let (Some(endpoint), Some(origin)) = (endpoint, origin) else {
             return self.record(&audit, StatusCode::FORBIDDEN).await;
+        };
+        let key_name = match key_name {
+            Ok(key_name) => key_name,
+            // This reply is local and precedes outreach. A client may renew and retry it.
+            Err(Refusal::Credential | Refusal::Expired) => {
+                return self.record(&audit, StatusCode::UNAUTHORIZED).await;
+            }
+            Err(_) => return self.record(&audit, StatusCode::FORBIDDEN).await,
         };
         if request.body.len() > MAX_BODY {
             return self.record(&audit, StatusCode::PAYLOAD_TOO_LARGE).await;
         }
+        let expiry = request.credential.expires_at();
+        admitted(expiry);
+        let remaining = expiry.saturating_sub(time).unsigned_abs();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(remaining);
         audit.result = UseResult::Started;
-        if self.append(&audit).await.is_err() {
+        let Ok(pending) = PendingUse::begin(Arc::clone(&self.audit), audit.clone()).await else {
             return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
-        }
+        };
         let vault = Arc::clone(&self.vault);
         let key_name = key_name.to_owned();
         let destination = request.destination.clone();
-        let approval = grant.host_approval(endpoint.host());
+        let approval = grant
+            .once_approval(&origin)
+            .map(|(id, until)| (id, until.min(expiry)));
         let key = tokio::task::spawn_blocking(move || {
-            vault.for_destination(&key_name, &destination, approval, time)
+            let current = now().map_err(|_| VaultFailure::Unavailable)?;
+            if current >= expiry {
+                return Err(VaultFailure::Unavailable);
+            }
+            vault.for_destination(&key_name, &destination, approval, current)
         })
         .await;
         let key = match key {
             Ok(Ok(key)) => key,
             Ok(Err(VaultFailure::HostApprovalRequired)) => {
-                audit.result = UseResult::HostReviewRequired;
-                return self.record(&audit, StatusCode::PRECONDITION_REQUIRED).await;
+                return pending
+                    .refuse(
+                        UseResult::HostReviewRequired,
+                        StatusCode::PRECONDITION_REQUIRED,
+                    )
+                    .await;
             }
             Ok(Err(VaultFailure::HostApprovalPending)) => {
-                audit.result = UseResult::HostReviewPending;
-                return self.record(&audit, StatusCode::PRECONDITION_REQUIRED).await;
+                return pending
+                    .refuse(
+                        UseResult::HostReviewPending,
+                        StatusCode::PRECONDITION_REQUIRED,
+                    )
+                    .await;
             }
             Ok(Err(VaultFailure::HostDenied)) => {
-                audit.result = UseResult::HostDenied;
-                return self.record(&audit, StatusCode::FORBIDDEN).await;
+                return pending
+                    .refuse(UseResult::HostDenied, StatusCode::FORBIDDEN)
+                    .await;
             }
             _ => {
-                audit.result = UseResult::Failed;
-                return self.record(&audit, StatusCode::BAD_GATEWAY).await;
+                return pending
+                    .refuse(UseResult::Failed, StatusCode::BAD_GATEWAY)
+                    .await;
             }
         };
         if let Some(choice) = key.applied {
@@ -333,26 +442,23 @@ impl CredentialProxy {
                 return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
             }
         }
-        let current = now();
-        let reply = match current {
-            Ok(current) if current < request.credential.expires_at() => {
-                let remaining = request.credential.expires_at().saturating_sub(current);
-                let timeout = Duration::from_secs(remaining.unsigned_abs());
-                tokio::select! {
-                    biased;
-                    _ = revoked.wait_for(|closed| *closed) => Reply::fixed(Outcome::UpstreamFailure),
-                    () = tokio::time::sleep(timeout) => Reply::fixed(Outcome::UpstreamFailure),
-                    outcome = self.client.send(&endpoint, key, request.body) => outcome,
-                }
-            }
-            _ => Reply::fixed(Outcome::UpstreamFailure),
+        let reply = tokio::select! {
+            biased;
+            _ = revoked.wait_for(|closed| *closed) => Reply::fixed(Outcome::UpstreamFailure),
+            () = tokio::time::sleep_until(deadline) => Reply::fixed(Outcome::UpstreamFailure),
+            outcome = self.client.send(&endpoint, key, request.body) => outcome,
         };
-        audit.result = reply.outcome.into();
-        audit.time = now().unwrap_or(time);
-        if self.append(&audit).await.is_err() {
-            return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
+        tokio::select! {
+            biased;
+            _ = revoked.wait_for(|closed| *closed) => fixed_reply(StatusCode::FORBIDDEN),
+            () = tokio::time::sleep_until(deadline) => fixed_reply(StatusCode::FORBIDDEN),
+            written = pending.finish(reply.outcome.into()) => {
+                if written.is_err() {
+                    return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
+                }
+                reply.into_response()
+            }
         }
-        reply.into_response()
     }
 
     /// Read the latest use rows for the local operator.

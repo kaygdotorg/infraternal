@@ -2,6 +2,8 @@
 
 use crate::cli::output::{CommandResult, CommandState, Exit, emit};
 use clap::ArgMatches;
+#[cfg(feature = "remote")]
+use infraternal_plugin_secrets::proxy_policy::Credential;
 use infraternal_plugin_secrets::proxy_policy::RenewalKey;
 use serde_json::{Value, json};
 use std::{
@@ -150,7 +152,9 @@ fn request(matches: &ArgMatches) -> io::Result<Value> {
         .map_err(|_| io::ErrorKind::InvalidInput)?;
     let address = SocketAddr::new(address, infraternal_plugin_secrets::proxy_node::PORT);
     let grant = Uuid::parse_str(input("grant")?).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let proof = read_proof(Path::new(input("proof_file")?))?;
+    let pin = infraternal_plugin_secrets::proxy_tls::parse_pin(input("proxy_identity")?)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let proof_file = Path::new(input("proof_file")?);
     let method = input("method")?;
     let url = input("url")?;
     if HttpsEndpoint::new(Destination {
@@ -176,35 +180,53 @@ fn request(matches: &ArgMatches) -> io::Result<Value> {
         .build()?;
     crate::block_on(&runtime, async move {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        let proof = Zeroizing::new(URL_SAFE_NO_PAD.encode(proof.as_bytes()));
-        let renewed = send(
+        let target = ProxyTarget {
             address,
             grant,
-            "/renew",
-            "POST",
-            None,
-            "Renewal ",
-            &proof,
-            bytes::Bytes::new(),
-        )
-        .await?;
-        if renewed.0 != hyper::StatusCode::OK {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let credential = std::str::from_utf8(&renewed.1).map_err(|_| io::ErrorKind::InvalidData)?;
-        infraternal_plugin_secrets::proxy_policy::Credential::decode(credential)
-            .map_err(|_| io::ErrorKind::InvalidData)?;
-        let (status, body) = send(
-            address,
-            grant,
-            "/use",
-            method,
-            Some(url),
-            "Bearer ",
-            credential,
-            body.into(),
-        )
-        .await?;
+            pin,
+        };
+        let use_request = |credential: Credential, body| async move {
+            target
+                .send(
+                    "/use",
+                    method,
+                    Some(url),
+                    "Bearer ",
+                    &credential.encode(),
+                    body,
+                )
+                .await
+        };
+        let body: bytes::Bytes = body.into();
+        let cached = target.read_cached(proof_file);
+        let response = if let Some(credential) = cached {
+            let reply = use_request(credential, body.clone()).await?;
+            (reply.0 != hyper::StatusCode::UNAUTHORIZED).then_some(reply)
+        } else {
+            None
+        };
+        let (status, body) = if let Some(reply) = response {
+            reply
+        } else {
+            let proof = read_proof(proof_file)?;
+            let proof = Zeroizing::new(URL_SAFE_NO_PAD.encode(proof.as_bytes()));
+            let renewed = target
+                .send(
+                    "/renew",
+                    "POST",
+                    None,
+                    "Renewal ",
+                    &proof,
+                    bytes::Bytes::new(),
+                )
+                .await?;
+            if renewed.0 != hyper::StatusCode::OK {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let credential = parse_credential(&renewed.1).ok_or(io::ErrorKind::InvalidData)?;
+            target.cache(proof_file, &renewed.1);
+            use_request(credential, body).await?
+        };
         let status = status.as_u16();
         Ok(match std::str::from_utf8(&body) {
             Ok(text) => json!({"status":status,"body":text}),
@@ -215,69 +237,152 @@ fn request(matches: &ArgMatches) -> io::Result<Value> {
     })
 }
 
-/// Exchange one small control or use request without forwarding server diagnostics.
+/// One approved grant used through a pinned proxy endpoint.
 #[cfg(feature = "remote")]
-async fn send(
+#[derive(Clone, Copy)]
+struct ProxyTarget {
+    /// Mesh address supplied by the operator.
     address: std::net::SocketAddr,
+    /// App-approved scope.
     grant: Uuid,
-    path: &str,
-    method: &str,
-    endpoint: Option<&str>,
-    scheme: &str,
-    proof: &str,
-    body: bytes::Bytes,
-) -> io::Result<(hyper::StatusCode, Zeroizing<Vec<u8>>)> {
-    use http_body_util::{BodyExt as _, Full, Limited};
-    use hyper::{Request, header};
-    use hyper_util::rt::TokioIo;
-    tokio::time::timeout(std::time::Duration::from_secs(20), async move {
-        let socket = tokio::net::TcpStream::connect(address).await?;
-        let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
-            .await
-            .map_err(|_| io::ErrorKind::Other)?;
-        let driver = tokio::spawn(async move {
-            let _ = driver.await;
-        });
-        let max_body = if path == "/renew" {
-            128
-        } else {
-            infraternal_plugin_secrets::proxy_reply::MAX_REPLY_BYTES
+    /// TLS subject public key fingerprint in the same approval receipt.
+    pin: [u8; 32],
+}
+
+/// Decode the short bearer without including it in any error.
+#[cfg(feature = "remote")]
+fn parse_credential(encoded: &[u8]) -> Option<Credential> {
+    Credential::decode(std::str::from_utf8(encoded).ok()?).ok()
+}
+
+/// Reuse one short credential per private program identity.
+#[cfg(feature = "remote")]
+impl ProxyTarget {
+    /// Use one sibling cache file, with the grant and proxy pin bound in its first 48 bytes.
+    fn cache_path(file: &Path) -> std::path::PathBuf {
+        let mut path = file.as_os_str().to_owned();
+        path.push(".credential");
+        path.into()
+    }
+
+    /// Load a current cached credential only from an owner-only ordinary file.
+    fn read_cached(self, proof: &Path) -> Option<Credential> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(Self::cache_path(proof))
+            .ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file()
+            || metadata.len() != 102
+            || metadata.nlink() != 1
+            || metadata.uid() != nix::unistd::Uid::effective().as_raw()
+            || metadata.mode() & 0o077 != 0
+        {
+            return None;
+        }
+        let mut bytes = Zeroizing::new([0; 102]);
+        file.read_exact(bytes.as_mut()).ok()?;
+        if bytes[..16] != *self.grant.as_bytes() || bytes[16..48] != self.pin {
+            return None;
+        }
+        let credential = parse_credential(&bytes[48..])?;
+        let elapsed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        let time = i64::try_from(elapsed.as_secs()).ok()?;
+        (credential.expires_at() > time.saturating_add(2)).then_some(credential)
+    }
+
+    /// Publish a complete private cache file. A failed cache write does not fail a request.
+    fn cache(self, proof: &Path, credential: &[u8]) {
+        let path = Self::cache_path(proof);
+        let mut temp = path.as_os_str().to_owned();
+        temp.push(format!(".{}", Uuid::new_v4()));
+        let temp = std::path::PathBuf::from(temp);
+        let Ok(mut file) = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&temp)
+        else {
+            return;
         };
-        let result = async {
-            let mut authorization = Zeroizing::new(String::from(scheme));
-            authorization.push_str(proof);
-            let mut value = header::HeaderValue::from_bytes(authorization.as_bytes())
-                .map_err(|_| io::ErrorKind::InvalidInput)?;
-            value.set_sensitive(true);
-            let mut request = Request::builder()
-                .method(method)
-                .uri(path)
-                .header(header::HOST, address.to_string())
-                .header("x-infraternal-grant", grant.to_string())
-                .header(header::AUTHORIZATION, value)
-                .header(header::CONNECTION, "close");
-            if let Some(endpoint) = endpoint {
-                request = request.header("x-infraternal-target", endpoint);
-            }
-            let request = request
-                .body(Full::new(body))
-                .map_err(|_| io::ErrorKind::InvalidInput)?;
-            let reply = sender
-                .send_request(request)
+        let result = file
+            .write_all(self.grant.as_bytes())
+            .and_then(|()| file.write_all(&self.pin))
+            .and_then(|()| file.write_all(credential));
+        drop(file);
+        if result.and_then(|()| std::fs::rename(&temp, path)).is_err() {
+            let _ = std::fs::remove_file(temp);
+        }
+    }
+
+    /// Exchange one small control or use request without forwarding server diagnostics.
+    async fn send(
+        self,
+        path: &str,
+        method: &str,
+        endpoint: Option<&str>,
+        scheme: &str,
+        proof: &str,
+        body: bytes::Bytes,
+    ) -> io::Result<(hyper::StatusCode, Zeroizing<Vec<u8>>)> {
+        use http_body_util::{BodyExt as _, Full, Limited};
+        use hyper::{Request, header};
+        use hyper_util::rt::TokioIo;
+        tokio::time::timeout(std::time::Duration::from_secs(20), async move {
+            let socket =
+                infraternal_plugin_secrets::proxy_tls::connect(self.address, self.pin).await?;
+            let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
                 .await
                 .map_err(|_| io::ErrorKind::Other)?;
-            let status = reply.status();
-            let body = Limited::new(reply.into_body(), max_body)
-                .collect()
-                .await
-                .map_err(|_| io::ErrorKind::InvalidData)?
-                .to_bytes();
-            Ok((status, Zeroizing::new(body.to_vec())))
-        }
-        .await;
-        driver.abort();
-        result
-    })
-    .await
-    .map_err(|_| io::ErrorKind::TimedOut)?
+            let driver = tokio::spawn(async move {
+                let _ = driver.await;
+            });
+            let max_body = if path == "/renew" {
+                128
+            } else {
+                infraternal_plugin_secrets::proxy_reply::MAX_REPLY_BYTES
+            };
+            let result = async {
+                let mut authorization =
+                    Zeroizing::new(Vec::with_capacity(scheme.len() + proof.len()));
+                authorization.extend_from_slice(scheme.as_bytes());
+                authorization.extend_from_slice(proof.as_bytes());
+                let value = infraternal_plugin_secrets::proxy_http::wiping_header(authorization)
+                    .map_err(|_| io::ErrorKind::InvalidInput)?;
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::HOST, self.address.to_string())
+                    .header("x-infraternal-grant", self.grant.to_string())
+                    .header(header::AUTHORIZATION, value)
+                    .header(header::CONNECTION, "close");
+                if let Some(endpoint) = endpoint {
+                    request = request.header("x-infraternal-target", endpoint);
+                }
+                let request = request
+                    .body(Full::new(body))
+                    .map_err(|_| io::ErrorKind::InvalidInput)?;
+                let reply = sender
+                    .send_request(request)
+                    .await
+                    .map_err(|_| io::ErrorKind::Other)?;
+                let status = reply.status();
+                let body = Limited::new(reply.into_body(), max_body)
+                    .collect()
+                    .await
+                    .map_err(|_| io::ErrorKind::InvalidData)?
+                    .to_bytes();
+                Ok((status, Zeroizing::new(body.to_vec())))
+            }
+            .await;
+            driver.abort();
+            result
+        })
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
+    }
 }

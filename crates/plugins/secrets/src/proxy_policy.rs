@@ -156,7 +156,7 @@ const RENEWAL_DOMAIN: &[u8] = b"infraternal/credential-proxy/renewal-verifier/v1
 pub struct Destination {
     /// Case-sensitive HTTP method.
     pub method: String,
-    /// The HTTPS URL whose host the vault must authorize.
+    /// The HTTPS URL whose effective origin the vault must authorize.
     pub url: String,
 }
 
@@ -168,7 +168,9 @@ impl Destination {
         }
         let url = url::Url::parse(&self.url).ok()?;
         (url.scheme() == "https"
-            && url.as_str() == self.url
+            && (url.as_str() == self.url
+                || url.port().is_none()
+                    && self.url == format!("https://{}:443{}", url.domain()?, url.path()))
             && url.domain().is_some()
             && url.username().is_empty()
             && url.password().is_none()
@@ -180,6 +182,29 @@ impl Destination {
             ))
         .then_some(url)
     }
+}
+
+/// Represent a DNS HTTPS origin with its effective port, including the default.
+pub(crate) fn https_origin(url: &url::Url) -> Option<String> {
+    let host = url.domain()?;
+    let port = url.port_or_known_default()?;
+    (url.scheme() == "https"
+        && port != 0
+        && !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.')))
+    .then(|| format!("https://{host}:{port}"))
+}
+
+/// Validate that the approval displays a canonical origin, without a path or credentials.
+pub(crate) fn explicit_https_origin(origin: &str) -> bool {
+    origin.len() <= 267
+        && url::Url::parse(origin)
+            .ok()
+            .and_then(|url| https_origin(&url))
+            .is_some_and(|canonical| canonical == origin)
 }
 
 /// Host decision displayed in the app and bound to its passkey tap.
@@ -210,23 +235,27 @@ impl HostChoice {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostApproval {
-    /// Canonical host name from the scope the app is showing.
-    pub host: String,
+    /// Canonical HTTPS origin with an explicit effective port.
+    pub origin: String,
     /// What this decision allows the proxy to apply to the key.
     pub choice: HostChoice,
 }
 
 impl HostApproval {
-    /// Refuse ambiguous domains before using the host in an approval digest.
+    /// Refuse ambiguous origins before using one in an approval digest.
     #[must_use]
     pub fn valid(&self) -> bool {
-        self.host.len() <= 253
-            && matches!(url::Host::parse(&self.host), Ok(url::Host::Domain(host)) if host == self.host)
-            && self
-                .host
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+        explicit_https_origin(&self.origin)
     }
+}
+
+/// Coordinator order and deadline assigned only after a fresh app approval.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct HostDecisionStamp {
+    /// Proxy configuration generation that ordered this choice.
+    pub generation: i64,
+    /// Exclusive deadline for spending an Allow Once choice.
+    pub once_until: i64,
 }
 
 /// Immutable request fields covered by the app approval.
@@ -249,6 +278,12 @@ pub struct GrantScope {
     /// One key-host decision made by the app, independent of the program's draft.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_approval: Option<HostApproval>,
+    /// Coordinator metadata for replay ordering, never supplied by the requesting CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_decision: Option<HostDecisionStamp>,
+    /// Public TLS key fingerprint of the proxy named in this approved scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_identity: Option<String>,
 }
 
 /// Immutable scope and current revocation state of an app-approved grant.
@@ -282,25 +317,32 @@ impl Grant {
         Ok(Self { scope, revoked })
     }
 
+    /// Compare this grant's approved identity to the listener that will serve it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pins_listener(&self, pin: &str) -> bool {
+        self.scope.proxy_identity.as_deref() == Some(pin)
+    }
+
     /// A repeated coordinator snapshot must keep the grant's entire scope fixed.
     #[cfg(target_os = "linux")]
     pub(crate) fn same_scope(&self, other: &Self) -> bool {
         self.scope == other.scope
     }
 
-    /// Return the app choice if it covers this exact host.
-    pub(crate) fn host_approval(&self, host: &str) -> Option<([u8; 16], HostChoice)> {
+    /// Return an Allow Once choice for this exact origin and its original deadline.
+    pub(crate) fn once_approval(&self, origin: &str) -> Option<([u8; 16], i64)> {
         let approved = self.scope.host_approval.as_ref()?;
-        (approved.host == host).then_some((self.scope.id, approved.choice))
+        let stamped = self.scope.host_decision?;
+        (approved.origin == origin && approved.choice == HostChoice::Once)
+            .then_some((self.scope.id, stamped.once_until))
     }
 
-    /// A lasting app decision is applied when the listener installs its grant.
+    /// A lasting app decision is applied in its original coordinator order.
     #[cfg(target_os = "linux")]
-    pub(crate) fn persistent_host_approval(&self) -> Option<&HostApproval> {
-        self.scope
-            .host_approval
-            .as_ref()
-            .filter(|approval| approval.choice != HostChoice::Once)
+    pub(crate) fn persistent_host_approval(&self) -> Option<(&HostApproval, i64)> {
+        let approval = self.scope.host_approval.as_ref()?;
+        let stamped = self.scope.host_decision?;
+        (approval.choice != HostChoice::Once).then_some((approval, stamped.generation))
     }
 
     /// The assigned node that may use this scope with its own vault.
@@ -328,6 +370,16 @@ impl Grant {
     /// Watch for revocation so a request can close its outbound connection.
     pub(crate) fn revocations(&self) -> watch::Receiver<bool> {
         self.revoked.subscribe()
+    }
+
+    /// Hold revocation until a nonblocking socket write has finished its poll.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn while_open<T>(&self, now: i64, poll_write: impl FnOnce() -> T) -> Option<T> {
+        let closed = self.revoked.borrow();
+        if *closed || self.scope.expires_at.is_some_and(|end| now >= end) {
+            return None;
+        }
+        Some(poll_write())
     }
 
     /// Check source identity and current node separation before considering program proof.
@@ -434,7 +486,8 @@ impl Credential {
     }
 
     /// The exclusive deadline for both admitting and completing an outbound request.
-    pub(crate) fn expires_at(&self) -> i64 {
+    #[must_use]
+    pub fn expires_at(&self) -> i64 {
         self.expires_at
     }
 }

@@ -90,7 +90,8 @@ fn key_add(state: &Path, matches: &ArgMatches) -> io::Result<()> {
     }
     let policy: KeyPolicy =
         serde_json::from_slice(&policy_bytes).map_err(|_| io::ErrorKind::InvalidData)?;
-    let mut bytes = Zeroizing::new(Vec::new());
+    let capacity = usize::try_from(MAX_INPUT + 1).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
     io::stdin()
         .lock()
         .take(MAX_INPUT + 1)
