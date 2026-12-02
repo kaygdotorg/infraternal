@@ -8,10 +8,12 @@ From this directory, run `bun test` and then `bun run build.ts https://your-depl
 
 Each build selects one HTTPS deployment provisionally. The toolbar action asks the browser for that host only. It registers a top-frame content script and opens the product. The worker and content script check the full origin including the port. They refuse private windows. The user can set the optional shortcut in their browser. Chromium 148 or later supplies structured clone for binary frames. Firefox already uses structured clone. Both browsers copy the frame at the extension process boundary.
 
-## Website releases and updates (D426)
+## Website releases and updates (D426, D427)
 
-The public website can host versioned packages, release notes, and update
-feeds. A linked profile connects to the person's own infraternal node.
+D427 selects website installs for Firefox and a private Store listing
+for Chrome. The public website hosts Firefox release files and links to
+the Chrome listing. A linked profile connects to the person's own
+infraternal node.
 Keep the extension JavaScript and WASM inside each signed package. The
 website and node can supply data and ordinary web pages. Extension
 signing requires the package to contain the code it executes.
@@ -21,9 +23,10 @@ signing requires the package to contain the code it executes.
 | Browser | Website install and automatic update |
 | --- | --- |
 | Firefox desktop | Get each XPI signed by Mozilla on the unlisted distribution channel. Serve it from the website with `Content-Type: application/x-xpinstall`. Set `browser_specific_settings.gecko.update_url` to a stable HTTPS `updates.json`. Use one add-on ID and publish higher versions by putting the new signed XPI at a versioned HTTPS URL before updating the feed. |
-| Google Chrome on Linux | Serve a CRX with `Content-Type: application/x-chrome-extension`. Keep the signing key and extension ID stable. The manifest's HTTPS `update_url` points at an XML feed with the ID, version and CRX URL. Linux supports off-store packed installs. Its external extension configuration can also point at the feed. |
+| Chrome private listing | Upload the ZIP with a root manifest, description and icon. Set the listing to Private and add the approved testers. The Store signs the extension and delivers updates to those testers. |
+| Google Chrome on Linux, self-host evidence | Serve a CRX with `Content-Type: application/x-chrome-extension`. Keep the signing key and extension ID stable. The manifest's HTTPS `update_url` points at an XML feed with the ID, version and CRX URL. Linux supports off-store packed installs. Its external extension configuration can also point at the feed. |
 | Managed Google Chrome on macOS or Windows | An administrator can install the self-hosted CRX through enterprise policy on an eligible enrolled device. macOS requires MDM, MCX domain management or Chrome Enterprise Core. Windows requires AD, Entra ID (Azure AD), or Chrome Enterprise Core. With `ExtensionInstallForcelist`, the policy URL sets the first install and the package URL normally sets later updates. Use `ExtensionSettings.override_update_url` when policy must control the feed after install. |
-| Unmanaged Google Chrome on macOS or Windows | Chrome blocks off-store CRX installs. Use the unpacked ZIP for manual dogfood. If automatic updates are required before a public listing, the website can link to an unlisted Chrome Web Store entry once the owner approves submission. Chrome installs and updates through the Store. |
+| Unmanaged Google Chrome on macOS or Windows | Chrome blocks off-store CRX installs. The unpacked ZIP is for manual dogfood. The private Store listing supplies normal installs and automatic updates for approved testers. |
 
 [Firefox self-distribution](https://extensionworkshop.com/documentation/publish/self-distribution/) ·
 [Firefox HTTPS update feeds](https://extensionworkshop.com/documentation/manage/updating-your-extension/) ·
@@ -50,9 +53,14 @@ Check the next update from AMO before retiring the old feed.
 [Firefox feed retention](https://extensionworkshop.com/documentation/manage/updating-your-extension/) ·
 [Firefox channel transition](https://extensionworkshop.com/documentation/publish/distribute-manifest-versions/)
 
-The preview packages in this branch are unsigned. This note records the
-distribution path. A signed install and automatic update still need a
-release test. Clipboard scope is open under D426.
+The two channel inputs use the same JavaScript and WASM as the previews.
+They add the existing product icon and release metadata. The Firefox
+input uses the proposed stable feed at
+`https://infraternal.com/releases/browser-extension/firefox/updates.json`.
+Confirm the feed and Firefox's data transmission declaration before
+signing. The Chrome ZIP is an input for the private listing. Each input
+still targets the test deployment. A signed install and automatic
+update still need a release test.
 
 ## Connections and terminal integration
 
@@ -67,10 +75,10 @@ The product calls `src/tab.ts` from the account and terminal actions. A linked p
 
 The extension opens a peer on an approved terminal action. Closing or hiding the tab, removing host permission, pausing or signing out cancels admission and closes active sockets. MV3 background eviction also closes the path. The next approved action can wake a fresh context. The extension uses no idle timer. J1556's shared engine currently runs a 10-second WireGuard timer while a socket is open. If a stop happens during the shared relay handshake, the adapter closes a late socket when that handshake settles. An abort hook in the shared handshake is needed to cancel that interval immediately.
 
-Clipboard still requires the viewer intent handoff. The proposed first scope is text in the focused live viewer, with separate read and write grants on the action that uses them. The owner has yet to choose the scope. Chromium needs a temporary offscreen clipboard document for background reads on the first supported versions. Firefox can use the background document. Close the offscreen document after the operation. Keep the keyboard clipboard path in the tab and use no polling. See the [J1567 clipboard measurements](https://git.kayg.org/kayg/infraternal/src/branch/j1567-clipboard-probe/research/clipboard-probe/REPORT.md).
+D427 turns extension clipboard on for the focused live viewer when the person copies or pastes. The product must pass a user copy or paste intent from that viewer. Recheck viewer focus before applying an asynchronous result and drop it if the viewer closed or lost focus. Reuse the browser's trusted paste event and gesture-backed copy path from J1567. The packaged extension still needs the product's viewer intent handoff. See the [J1567 clipboard measurements](https://git.kayg.org/kayg/infraternal/src/branch/j1567-clipboard-probe/research/clipboard-probe/REPORT.md).
 
 ## Ordinary mesh URLs
 
-Opening a private host in the browser address bar needs a network proxy endpoint. A scoped publish node would accept HTTPS forward-proxy requests, authenticate the installation with a grant limited to that deployment, resolve only approved mesh names, and check each exact destination and port against account rules. It would deny redirects or CONNECT targets outside that scope, avoid public DNS fallback, and expire or revoke grants. Chromium PAC and Firefox request routing would select the endpoint only for the approved destinations. The node sees HTTP contents and HTTPS tunnel destinations. HTTPS origin certificates still need browser trust.
+D426 uses published HTTPS links or native mesh routes for ordinary tabs. A future browser-only path to private hostnames would need a network proxy endpoint. A scoped publish node would accept HTTPS forward-proxy requests, authenticate the installation with a grant limited to that deployment, resolve only approved mesh names, and check each exact destination and port against account rules. It would deny redirects or CONNECT targets outside that scope, avoid public DNS fallback, and expire or revoke grants. Chromium PAC and Firefox request routing would select the endpoint only for the approved destinations. The node sees HTTP contents and HTTPS tunnel destinations. HTTPS origin certificates still need browser trust.
 
 A local infraternal agent could provide OS mesh routes or an authenticated loopback forward proxy. The OS route uses normal mesh DNS. A loopback proxy would bind only on loopback, admit only the approved browser profile, apply the same destination and account rules, and fail closed when the native mesh path goes away. A separate browser permission and an owner decision on the endpoint are needed before either proxy can be used. See the [extension grill](https://git.kayg.org/kayg/infraternal/src/branch/j1577-extension-grill/docs/design/browser-extension-grill.md).
