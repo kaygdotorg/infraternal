@@ -104,6 +104,25 @@ mod tests {
         status_with(value, width, engine_health)
     }
 
+    /// A rootless node says why it leaves the system firewall policy alone, and a root node adds no row (#658).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn status_explains_a_skipped_host_firewall_only_when_the_node_reports_it() {
+        let rootless = serde_json::json!({"state":"On","peer_count":1,
+            "host_firewall_skipped":true});
+        let shown = status(rootless, 100).expect("rootless");
+        assert!(
+            shown
+                .body
+                .contains("only a root install can update system policy"),
+            "{}",
+            shown.body
+        );
+        let root = serde_json::json!({"state":"On","peer_count":1});
+        let shown = status(root, 100).expect("root");
+        assert!(!shown.body.contains("Host firewall"), "{}", shown.body);
+    }
+
     /// Render engine restarts and queue warnings without adding rows for a healthy engine.
     #[test]
     #[cfg(target_os = "linux")]
