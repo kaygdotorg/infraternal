@@ -6,6 +6,7 @@ use super::*;
 use infraternal_plugin_secrets::unlock::{
     AccountDek,
     qr::{QrAnswer, QrApproval, QrApprover, QrNewDevice, QrRequest, QrScan},
+    relay::RelayError,
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -381,16 +382,54 @@ async fn a_held_wait_returns_when_the_answer_comes() {
     assert_eq!(service.waiting(), 0);
 }
 
-/// One request has one wait; a dropped call frees it for the next.
+/// One request has one wait; a dropped call frees it for the next, which then
+/// holds the request's one wait and receives the outcome.
 #[tokio::test]
 async fn a_request_has_one_wait() {
     let _guard = SERIAL.lock().await;
     let b = browsers().await;
     let (service, record, waiting) = open_wait(&b).await;
-    let second = service.wait(&b.f.auth, &b.laptop, &record.request_id).await;
-    assert!(matches!(second, Err(Error::SecretsUnlock(_))), "{second:?}");
+    // Bounded, so that a second wait that is let in fails the test at once
+    // instead of holding it until the request ends.
+    let second = tokio::time::timeout(
+        Duration::from_secs(10),
+        service.wait(&b.f.auth, &b.laptop, &record.request_id),
+    )
+    .await
+    .expect("a second wait is refused at once");
+    assert!(
+        matches!(
+            second,
+            Err(Error::SecretsUnlock(RelayError::AlreadyWaiting))
+        ),
+        "{second:?}"
+    );
     waiting.abort();
     assert!(waiting.await.unwrap_err().is_cancelled());
+    assert_eq!(service.waiting(), 0);
+
+    let next = {
+        let (service, auth) = (service.clone(), b.f.auth.clone());
+        let (token, id) = (b.laptop.clone(), record.request_id.clone());
+        tokio::spawn(async move { service.wait(&auth, &token, &id).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while service.waiting() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the next wait takes the freed slot");
+    service
+        .refuse(&b.f.auth, &b.phone, &record.request_id, NOW)
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(10), next)
+        .await
+        .expect("the answer wakes the next wait")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply, json!({"state":"refused"}));
     assert_eq!(service.waiting(), 0);
 }
 
