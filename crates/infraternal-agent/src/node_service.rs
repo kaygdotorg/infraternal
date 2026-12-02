@@ -235,6 +235,18 @@ pub(crate) fn start(
     executable: PathBuf,
     plugins: crate::plugin_control::Registry,
 ) -> Running {
+    // The stored denials are loaded before the first admission. A list that cannot
+    // be read fails closed: the node listens for nobody rather than forget a denial.
+    if let Err(error) = crate::node_sign_ins::attach(&node.state) {
+        eprintln!(
+            "Direct connections are off: the stored sign-out list cannot be read ({:?})",
+            error.kind()
+        );
+        return Running {
+            plugins,
+            _task: Owned(tokio::spawn(std::future::ready(()))),
+        };
+    }
     let terminals = crate::node_terminals::Terminals::new(node.state.clone(), executable)
         .with_plugins(plugins.clone());
     let service = NodeService::new(node, vec![Arc::new(terminals)]);
@@ -518,7 +530,12 @@ impl NodeService {
             };
         node_permission::verify_proof(&permission.client_key, &exporter, &bytes, &proof)
             .map_err(node_permission::Refused::reason)?;
-        if permission.sign_in.is_some_and(crate::node_sign_ins::ended) {
+        if permission.sign_in.is_some_and(|sign_in| {
+            crate::node_sign_ins::ended(
+                sign_in,
+                Some(crate::node_sign_ins::session_of(&permission.grant)),
+            )
+        }) {
             return Err("the sign-in this permission was issued under has ended");
         }
         if let Subject::Person(person) = permission.subject {
@@ -561,8 +578,11 @@ impl NodeService {
         // one: its end closes the connection, and the shell goes on running.
         let signed_out = match admitted.permission.sign_in {
             Some(sign_in) => Some(
-                crate::node_sign_ins::watch(sign_in)
-                    .ok_or("the sign-in this permission was issued under has ended")?,
+                crate::node_sign_ins::watch(
+                    sign_in,
+                    Some(crate::node_sign_ins::session_of(&admitted.permission.grant)),
+                )
+                .ok_or("the sign-in this permission was issued under has ended")?,
             ),
             None => None,
         };
@@ -572,7 +592,7 @@ impl NodeService {
         if let Some(mut signed_out) = signed_out {
             tokio::select! {
                 _ = serve => {}
-                _ = signed_out.wait_for(|ended| *ended) => {}
+                _ = signed_out.ended() => {}
             }
         } else {
             let _ = serve.await;

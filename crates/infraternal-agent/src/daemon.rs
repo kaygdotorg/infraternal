@@ -1821,11 +1821,15 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                         Frame::Call {call_id, action_id: "node.sign_in.end", input_json} if stream == 0 => {
                             #[derive(Deserialize)]
                             #[serde(deny_unknown_fields)]
-                            struct SignInEnd { sign_in: uuid::Uuid }
+                            struct SignInEnd {
+                                sign_in: uuid::Uuid,
+                                #[serde(default)]
+                                session: Option<uuid::Uuid>,
+                            }
+                            // Acknowledged only once the denial is durable (node_sign_ins).
                             let ok = input_json.len() <= infraternal_plugin_api::channel::MAX_CONTROL_JSON
                                 && serde_json::from_slice::<SignInEnd>(input_json).is_ok_and(|input| {
-                                    crate::node_sign_ins::end(input.sign_in);
-                                    true
+                                    crate::node_sign_ins::end(input.sign_in, input.session).is_ok()
                                 });
                             reply(&control, Message::Result(stream, call_id, ok, b"{}".to_vec()))?;
                         }

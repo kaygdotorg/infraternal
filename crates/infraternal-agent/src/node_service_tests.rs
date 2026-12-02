@@ -809,7 +809,7 @@ async fn a_sign_out_closes_its_connections_and_refuses_its_permissions() {
         )
         .await
         .unwrap();
-    crate::node_sign_ins::end(signed_out);
+    crate::node_sign_ins::end(signed_out, None).unwrap();
     closed(&mut leaving).await;
     // The same permission is refused afterwards, and the other sign-in still works.
     assert!(
@@ -853,7 +853,7 @@ async fn an_admitted_permission_resumes_after_it_expired_and_no_other_does() {
     let sign_in = Uuid::new_v4();
     let under = fixture.permit_between(long_ago, 600, Some(sign_in));
     fixture.service.resumable.admitted(&under);
-    crate::node_sign_ins::end(sign_in);
+    crate::node_sign_ins::end(sign_in, None).unwrap();
     assert!(
         fixture
             .admit(&fixture.sign(&under), &fixture.client, fixture.session)
