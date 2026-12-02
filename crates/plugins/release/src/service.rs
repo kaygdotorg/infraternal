@@ -497,14 +497,17 @@ impl ReleaseService {
 
     /// A roll back discards data, and an API key (the remote command, the HTTP API and MCP)
     /// acts without a tap (D333), so such a caller must name the version it goes back to as its
-    /// confirmation. The web app, which asks the person first, and the server machine may name it.
-    /// A named version must be the one that would be restored.
+    /// confirmation. The browser also supplies the copy it reviewed. The local recovery command
+    /// can ask the server to use the current plan.
     fn confirm_rollback(
         &self,
         review: &RollbackReview,
         surface: authority::Surface,
     ) -> Result<(), &'static str> {
         use authority::Surface;
+        if surface == Surface::Web && (review.version.is_none() || review.copy_id.is_none()) {
+            return Err("review the version and database copy before rolling back");
+        }
         if review.version.is_none() && matches!(surface, Surface::Api | Surface::Cli | Surface::Mcp)
         {
             return Err(NAME_THE_VERSION);

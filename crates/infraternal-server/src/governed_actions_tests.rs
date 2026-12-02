@@ -992,8 +992,8 @@ async fn a_failed_settings_change_keeps_both_values() {
 }
 
 /// A key's roll back is confirmed by the version it goes back to: without it, or with another one,
-/// nothing is handed to the applier and the attempt is on record. The web app needs none, and a
-/// version it names must still match (J1494 S5, D333).
+/// nothing is handed to the applier and the attempt is on record. The web app must also name
+/// the reviewed database copy (J1494 S5, D333).
 #[tokio::test]
 async fn a_key_roll_back_names_the_version_it_restores() {
     let server = server().await;
@@ -1030,14 +1030,35 @@ async fn a_key_roll_back_names_the_version_it_restores() {
                 "web",
                 &held,
                 "release.update.rollback",
-                json!({"version": NEWER})
+                json!({"version": NEWER, "copy_id": "fixture-copy"})
             )
             .await
             .unwrap_err(),
         "a roll back would restore a different version"
     );
+    for (input, expected) in [
+        (
+            json!({}),
+            "review the version and database copy before rolling back",
+        ),
+        (
+            json!({"version": OLDER, "copy_id": "old-copy"}),
+            "the database copy changed; review the roll back again",
+        ),
+    ] {
+        assert_eq!(
+            server
+                .run("web", &held, "release.update.rollback", input)
+                .await
+                .unwrap_err(),
+            expected
+        );
+    }
     assert_eq!(server.channel.applied.seen(), Vec::<String>::new());
-    for (surface, input) in [("web", json!({})), ("mcp", json!({"version": OLDER}))] {
+    for (surface, input) in [
+        ("web", json!({"version": OLDER, "copy_id": "fixture-copy"})),
+        ("mcp", json!({"version": OLDER})),
+    ] {
         server
             .run(surface, &held, "release.update.rollback", input)
             .await
@@ -1133,7 +1154,12 @@ async fn every_update_change_records_its_target() {
     go("release.update.cancel", json!({})).await.unwrap();
     server.channel.applied.1.store(true, Ordering::Relaxed);
     assert_eq!(
-        go("release.update.rollback", json!({})).await.unwrap_err(),
+        go(
+            "release.update.rollback",
+            json!({"version": OLDER, "copy_id": "fixture-copy"})
+        )
+        .await
+        .unwrap_err(),
         ROLLBACK_FAULT
     );
     go("release.update.settings", json!({"quiet_minutes": 9}))
@@ -1232,9 +1258,12 @@ async fn update_parity(person: &str) {
         let applied = go("release.update.apply", json!({"version": OLDER}))
             .await
             .unwrap();
-        let back = go("release.update.rollback", json!({"version": OLDER}))
-            .await
-            .unwrap();
+        let back = go(
+            "release.update.rollback",
+            json!({"version": OLDER, "copy_id": "fixture-copy"}),
+        )
+        .await
+        .unwrap();
         let cancelled = go("release.update.cancel", json!({})).await.unwrap();
         let history = go("release.update.history", json!({})).await.unwrap();
         let restored = go(
