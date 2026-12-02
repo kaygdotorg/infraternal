@@ -685,6 +685,36 @@ fn extended_offer(expanded: &[u8]) -> Vec<u8> {
     packet
 }
 
+/// Requests only supported framebuffer encodings and rejects oversized text from either framing.
+#[test]
+fn clipboard_limits_hold_without_advertising_the_extension() {
+    let mut text = vec![b'x'; MAX_TEXT_BYTES + 1];
+    let length = u32::try_from(text.len()).unwrap().to_be_bytes();
+    let mut standard = vec![3, 0, 0, 0];
+    standard.extend(length);
+    standard.extend_from_slice(&text);
+    text.splice(..0, length);
+    let extended = extended_offer(&text);
+
+    for message in [standard, extended] {
+        let mut stream = peer(&message);
+        stream.read_chunk = 8192;
+        let mut client = open_allowed(stream).unwrap();
+        let expected = [
+            2, 0, 0, 3, // SetEncodings with three entries.
+            255, 255, 255, 33, // DesktopSize.
+            0, 0, 0, 6, // Zlib.
+            0, 0, 0, 0, // Raw.
+            3, 0, 0, 0, 0, 0, 0, 2, 0, 1, // First full refresh.
+        ];
+        assert!(client.io.output.ends_with(&expected));
+        assert_eq!(
+            client.receive().unwrap_err().kind(),
+            io::ErrorKind::InvalidData,
+        );
+    }
+}
+
 /// Clipboard decoding checks the grant before expansion and bounds allowed output.
 #[test]
 fn extended_clipboard_checks_permission_before_bounded_expansion() {

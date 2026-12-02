@@ -63,19 +63,14 @@ const MAX_RECTANGLES: u16 = 4096;
 const MAX_TEXT_BYTES: usize = 1 << 20;
 /// The server's legacy framebuffer resize notification.
 const DESKTOP_SIZE: Encoding = Encoding(-223);
-/// Announce only the encodings this client can read.
+/// Advertise framebuffer encodings. Extended Clipboard needs Caps that match the decoder limits.
 #[cfg(any(
     test,
     feature = "test-support",
     target_os = "linux",
     target_os = "macos"
 ))]
-const SET_ENCODINGS: [Encoding; 4] = [
-    DESKTOP_SIZE,
-    Encoding::ZLIB,
-    Encoding::RAW,
-    Encoding::EXTENDED_CLIPBOARD,
-];
+const SET_ENCODINGS: [Encoding; 3] = [DESKTOP_SIZE, Encoding::ZLIB, Encoding::RAW];
 
 /// Make room for a whole clipboard message plus queued control and release packets.
 const MAX_OUTPUT_BYTES: usize = MAX_TEXT_BYTES + 4096;
