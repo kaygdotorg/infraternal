@@ -18,8 +18,8 @@ interface ApiKey {
   active: boolean;
 }
 
-/** Reviewed effect and exact device label returned by the server for the chosen key. */
-interface KeyReview { id: string; device: string; active: boolean; effect: string }
+/** The write route always carries the exact key ID and the label shown for confirmation. */
+type KeyRequest = [action: "api-list"] | [action: "api-revoke", confirmation: { id: string; confirm_name: string }];
 
 /** Stable resource target. The revoke confirmation has its own URL. */
 function keyTarget(kind: "api-keys" | "api-key" | "api-key-revoke", ref = ""): WindowTarget {
@@ -37,18 +37,18 @@ export function registerApiKeys(registry: WindowRegistry): void {
     route: suffixRoute(["access", "api-keys"], "required"), mount: mountKey,
   });
   registry.register({
-    section: "settings", kind: "api-key-revoke", title: "Revoke key", icon: ICON_KEY,
+    section: "settings", kind: "api-key-revoke", title: "Revoke key", icon: ICON_KEY, persist: false,
     route: suffixRoute(["access", "api-keys", "revoke"], "required"), mount: mountRevoke,
   });
 }
 
 /** Keys use the browser's live same-origin session and the existing keys HTTP routes. */
-async function keyRequest<T>(action: "api-list" | "api-revoke", input: Record<string, unknown>, signal: AbortSignal): Promise<T> {
+async function keyRequest<T>(signal: AbortSignal, ...[action, input]: KeyRequest): Promise<T> {
   let response: Response;
   try {
     response = await fetch(`/auth/${action}`, {
       method: "POST", credentials: "same-origin", cache: "no-store", signal,
-      headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify(input ?? {}),
     });
   } catch {
     throw new Error("Couldn’t reach the server. Check your connection and try again.");
@@ -62,7 +62,7 @@ async function keyRequest<T>(action: "api-list" | "api-revoke", input: Record<st
 
 /** Return validated active metadata only. Legacy or malformed replies never expose a revoke control. */
 async function readKeys(signal: AbortSignal): Promise<ApiKey[]> {
-  const keys = await keyRequest<ApiKey[]>("api-list", {}, signal);
+  const keys = await keyRequest<ApiKey[]>(signal, "api-list");
   if (!Array.isArray(keys) || keys.some((key) => !key || typeof key.id !== "string" || typeof key.device !== "string"
     || !Array.isArray(key.scopes) || !key.scopes.every((scope: unknown) => typeof scope === "string")
     || !Number.isSafeInteger(key.expires_at) || typeof key.active !== "boolean")) throw new Error("Couldn’t read your API keys.");
@@ -138,22 +138,24 @@ function mountRevoke(context: ViewContext): MountedView {
   const heading = sectionHeading(context, "Revoke key");
   const status = loading(body, "Checking this key…");
   let review: ImpactReview | undefined;
-  void keyRequest<KeyReview>("api-revoke", { id: target.ref }, signal).then((key) => {
+  // Older servers treat every api-revoke request as a write. Review uses only the active inventory.
+  void readKeys(signal).then((keys) => {
     if (signal.aborted) return;
-    if (key?.id !== target.ref || typeof key.device !== "string" || typeof key.effect !== "string" || key.active !== true) {
+    const key = keys.find(({ id }) => id === target.ref);
+    if (!key) {
       status.textContent = "This key is no longer active.";
       return;
     }
     status.textContent = "";
     heading(`Revoke ${key.device}?`);
     review = createImpactReview({
-      sections: [{ title: "What changes", points: [{ text: key.effect }] }],
+      sections: [{ title: "What changes", points: [{ text: "Apps using this key lose access." }] }],
       actions: [
         { label: "Keep key", tone: "secondary", run: () => context.open(keyTarget("api-key", target.ref)) },
         { label: "Revoke key", tone: "danger", run() {
           review?.dispose();
           status.textContent = "Revoking this key…";
-          void keyRequest("api-revoke", { id: target.ref, confirm_name: key.device }, signal).then(() => {
+          void keyRequest(signal, "api-revoke", { id: key.id, confirm_name: key.device }).then(() => {
             if (!signal.aborted) context.replaceTarget(keyTarget("api-keys"));
           }, (error: Error) => {
             if (signal.aborted) return;
