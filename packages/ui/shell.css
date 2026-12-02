@@ -126,6 +126,12 @@
   [data-switch="compact"] .ui-switch:checked::after { transform: translate(1rem, -50%); }
 }
 
+/* The lengths an edge writes on its scroller are read by the scroller's own mask and by nothing inside it: they do not
+   inherit, so that writing one never restyles what the scroller holds. */
+@property --ui-edge-top { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --ui-edge-top-run { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --ui-edge-bottom { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --ui-edge-bottom-run { syntax: "<length>"; inherits: false; initial-value: 0px; }
 /* ---- Edge (edge.ts): content under something fixed blurs more the nearer it is; no band, no line ----------------- */
 .ui-edge { --ui-edge-blur: 14px; --ui-edge-wash: 78%; position: absolute; z-index: var(--z-content); visibility: hidden; pointer-events: none; }
 .ui-edge[data-on] { visibility: visible; }
