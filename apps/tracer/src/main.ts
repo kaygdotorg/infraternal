@@ -25,6 +25,7 @@ import type { HumanTrace, PerformanceProbe, ProbeTraceSample } from "./perf-prob
 import { onDemand } from "./on-demand";
 import { deferredStylesReady } from "./deferred-styles";
 import { appShellEnabled } from "./shell/preferences";
+import type { ProductCanvas } from "./canvas/product";
 import { loadPhoneContext } from "./canvas/toolbar/phone-context-loader";
 // Ghostty and its WASM are fetched only once an authenticated user reaches the terminal.
 import type { TerminalClient } from "./terminal";
@@ -680,7 +681,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   if (useCanvas) {
     screen.setRecoveryPending(identity?.recovery_pending?.ready_at);
     try {
-      const [{ mountProductCanvas }, phoneContext] = await Promise.all([productCanvasPromise!, phoneContextPromise]);
+      const [{ mountProductCanvas, exposeProductTerminal }, phoneContext] = await Promise.all([productCanvasPromise!, phoneContextPromise]);
       const layoutReview = reviewLayout
         ? await import("./canvas/model/layout-review-double").then(({ createLayoutReviewDouble }) => createLayoutReviewDouble(
           activeUserId ?? "account", hostName, query.get("reviewSession") ?? "review-session", query.get("reviewWide") === "1",
@@ -710,15 +711,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
         // Reload/reconnect regressions can select the real server store while retaining preview-only probes.
         ...(__CLUSTERS_PREVIEW__ && productTestMode && query.get("layout") !== "server" ? { previewStore: layoutReview?.store ?? new (await import("./canvas/model/store")).LocalCanvasStore(activeUserId ?? "account") } : {}),
         ...(productTestMode ? { onFirstClient: (client: TerminalClient) => {
-          window.__tracerProductTestDouble = {
-            isConnected: () => client.isConnected,
-            dropConnection: () => client.forceDrop(),
-            screenText: () => client.readScreenText(),
-            terminalLinks: () => client.linksOnScreen(),
-            rendererMetrics: () => client.rendererMetrics,
-            currentView: () => (productCanvas as unknown as { canvas?: { cx?: { state?: { currentView?: string } } } } | undefined)
-              ?.canvas?.cx?.state?.currentView ?? "",
-          };
+          if (generation === sessionGeneration) exposeProductTerminal(client, () => productCanvas?.canvas);
         } } : {}),
         onRecoveryPending: (readyAt) => { recoveryNoticeGeneration++; screen.setRecoveryPending(readyAt); },
         onRecoveryCompleted: (message) => { if (generation === sessionGeneration) endSession(message); },
@@ -866,7 +859,7 @@ function testScrollbackLimit(value: string | null): number | undefined {
 let recoveryNoticeGeneration = 0;
 let canvasPrototype: { dispose(): void } | undefined;
 /** The product canvas: Console on real sessions (a lazy chunk, loaded after sign-in). */
-let productCanvas: { dispose(): void } | undefined;
+let productCanvas: ProductCanvas | undefined;
 /** The account owns the route from the start of shell loading, even before the mount is available. */
 let shellAccount: string | undefined;
 
