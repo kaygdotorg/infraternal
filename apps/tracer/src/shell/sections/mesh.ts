@@ -6,14 +6,19 @@ import { ICONS } from "../../../../../packages/ui/src/icons";
 import { createKeyValueList, type KeyValueRow } from "../../../../../packages/ui/src/kv-list";
 import { el } from "../../canvas/dom";
 import type { MeshSource } from "../../canvas/mesh/source";
+import { ICON_OF } from "../../canvas/settings-rows/model";
 import { ICON } from "../../canvas/views/icons";
 import type { CoreScreen } from "../../core-screen";
+import type { NavigationTarget } from "../index";
 import type { MountedView, ViewContext, WindowRegistry, WindowTarget } from "../registry";
 import { registerAccess } from "./access";
 import type { AccessActions } from "./access-api";
 import { suffixRoute } from "../route";
 import { mountShellPeople } from "./shell-people";
 import { sectionHeading } from "./section-heading";
+
+/** One node of the permission-filtered source. */
+type MeshNodeRow = ReturnType<MeshSource["data"]>["nodes"] extends ReadonlyMap<string, infer Row> ? Row : never;
 
 /** The signed-in services shared with the existing Mesh and People surfaces. */
 export interface MeshSectionServices {
@@ -33,11 +38,11 @@ export function registerMesh(registry: WindowRegistry, services: MeshSectionServ
     mount: (context) => mountNodes(context, mesh),
   });
   registry.register({
-    section: "mesh", kind: "node", title: "Mesh node", icon: ICON.node, route: suffixRoute(["nodes"], "required"),
+    section: "mesh", kind: "node", list: "nodes", title: "Mesh node", icon: ICON.host, route: suffixRoute(["nodes"], "required"),
     mount: (context) => mountNode(context, mesh),
   });
   registry.register({
-    section: "settings", kind: "people", title: "People", icon: ICONS.gear, route: suffixRoute(["people"]),
+    section: "settings", kind: "people", title: "People", icon: ICON_OF.people, order: 30, route: suffixRoute(["people"]),
     navigation: () => peopleAdmin ? "" : undefined,
     mount: (context) => mountShellPeople(context, core),
   });
@@ -49,6 +54,15 @@ export function registerMesh(registry: WindowRegistry, services: MeshSectionServ
   registerAccess(registry, mesh, actions, peopleAdmin);
 }
 
+/** How a node is reached, in one word: the path while it is online, else that it is not. */
+const pathWord = (node: MeshNodeRow): string => node.state === "offline" ? "Offline" : node.path === "direct" ? "Direct" : node.path === "relay" ? "Relayed" : "Online";
+
+/** The nodes as rows of the sidebar, under Mesh. */
+export function meshNavigation(mesh: MeshSource): NavigationTarget[] {
+  if (mesh.status() !== "ready" || !mesh.canView()) return [];
+  return [...mesh.data().nodes.values()].map((node) => ({ target: { section: "mesh", kind: "node", ref: String(node.id) }, label: node.name, icon: ICON.host }));
+}
+
 /** Render one live node list. Pushes update it and the list keeps its own selection and focus. */
 function mountNodes(context: ViewContext, mesh: MeshSource): MountedView {
   const { body, signal } = context;
@@ -58,27 +72,27 @@ function mountNodes(context: ViewContext, mesh: MeshSource): MountedView {
   const retry = el("button", "ui-btn ui-btn-quiet", "Try again");
   retry.type = "button";
   retry.addEventListener("click", () => { status.textContent = "Loading the mesh…"; retry.hidden = true; mesh.retry(); }, { signal });
-  const access = el("a", "ui-btn ui-btn-quiet", "Access rules");
-  const rules: WindowTarget = { section: "mesh", kind: "rules", ref: "" };
-  access.href = context.link(rules) ?? "";
-  const open = (ref: string): void => context.open({ section: "mesh", kind: "node", ref });
+  /** Shows the chosen node beside the list. A finger's tap opens it, and a mouse's press or an arrow only moves what is beside. */
+  const open = (ref: string): void => context.open({ section: "mesh", kind: "node", ref }, "follow");
   const list = createGroupedList({
-    label: "Mesh nodes", stage: context.stage, onSelect: (id, source) => { if (source === "pointer" && matchMedia("(pointer: coarse)").matches) open(id); },
+    label: "Mesh nodes", stage: context.stage,
+    // On a phone the choice takes the whole page, so there only a tap makes it.
+    onSelect: (id, source) => { if (source === "pointer" || !matchMedia("(max-width: 639px)").matches) open(id); },
     onOpen: open, onExit: (direction) => { if (direction === "right" && list.selected) open(list.selected); },
     actions: (id) => [{ id: "details", label: "Show details", icon: ICONS.next, run: () => open(id) }],
   });
-  body.append(access, status, retry, list.root);
+  context.setActions([{ id: "access", label: "Access rules", icon: ICONS.shield, run: () => context.open({ section: "mesh", kind: "rules", ref: "" }, "beside") }]);
+  body.append(status, retry, list.root);
   /** Read only the permission-filtered source. When access is withdrawn, clear cached rows at once. */
   const update = (): void => {
     const state = mesh.status();
     retry.hidden = state !== "error";
-    access.hidden = state !== "ready" || !mesh.canView();
-    const nodes = access.hidden ? [] : [...mesh.data().nodes.values()];
+    const nodes = state !== "ready" || !mesh.canView() ? [] : [...mesh.data().nodes.values()];
     void ensureHostMarks(nodes.map((node) => node.os));
     const items: ListItem[] = nodes.map((node) => ({
       id: String(node.id), title: node.name,
       ...(node.address ? { detail: node.address } : {}),
-      trailing: node.state === "offline" ? "Offline" : "Online",
+      trailing: pathWord(node),
       mark: hostIconMarkup(node.os ?? "unknown", "ui-host-mark"),
       tone: node.state === "offline" ? "off" : "ok",
     }));
@@ -113,15 +127,14 @@ function mountNode(context: ViewContext, mesh: MeshSource): MountedView {
     status.hidden = status.textContent === "";
     const rows: KeyValueRow[] = [];
     if (node) {
-      rows.push({ key: "Status", value: node.state === "offline" ? "Offline" : "Online", mark: node.state === "offline" ? "off" : "ok" });
-      if (node.address) rows.push({ key: "Mesh address", value: node.address });
-      if (node.os && node.os !== "unknown") rows.push({ key: "Operating system", value: hostPlatformName(node.os) });
-      if (node.tags.length) rows.push({ key: "Tags", value: node.tags.join(", ") });
+      const group = "Connection";
+      rows.push({ group, key: "Path", value: pathWord(node), mark: node.state === "offline" ? "off" : "ok" });
+      if (node.address) rows.push({ group, key: "Mesh address", value: node.address });
+      if (node.os && node.os !== "unknown") rows.push({ group: "Machine", key: "Operating system", value: hostPlatformName(node.os) });
+      if (node.tags.length) rows.push({ group: "Machine", key: "Tags", value: node.tags.join(", ") });
+      context.setIcon(hostIconMarkup(node.os ?? "unknown", "ui-host-mark"));
     }
-    if (node) rows.push({ key: "", value: "Access rules", wide: true, press: {
-      tip: `Access rules for ${node.name}`,
-      run: () => context.open({ section: "mesh", kind: "rules-for-node", ref: target.ref }),
-    } });
+    context.setActions(node ? [{ id: "access", label: "Access rules", icon: ICONS.shield, run: () => context.open({ section: "mesh", kind: "rules-for-node", ref: target.ref }, "beside") }] : []);
     facts.set(rows);
     facts.root.hidden = !node;
   };

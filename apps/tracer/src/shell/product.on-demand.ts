@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Composes the signed-in shell from the same live services used by the product canvas. */
+import { ICONS } from "../../../../packages/ui/src/icons";
+import type { MorphAnchor } from "../../../../packages/ui/src/follow-terminal";
 import { readLocal, writeLocal } from "../../../../packages/ui/src/local-pref";
 import type { CoreScreen, PaletteEntry } from "../core-screen";
 import type { ScopedApproval } from "../action-approval.on-demand";
@@ -16,7 +18,7 @@ import { registerDocs } from "./sections/docs";
 import { registerConnection, type ConnectionSource } from "./sections/connection";
 import type { ConsoleServices } from "./sections/console";
 import type { QuickTerminalController } from "./sections/quick-terminal";
-import { bindWorkspaceTransport, type EncryptedWorkspaceBinding } from "./workspaces";
+import { bindWorkspaceTransport, createWorkspaceCommands, createWorkspaceMenus, type EncryptedWorkspaceBinding } from "./workspaces";
 
 /** Account-owned product dependencies. Both surfaces use one socket and session inventory. */
 export interface ProductShellServices {
@@ -68,7 +70,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const [
     { mountShellAppearance }, { mountShellBackdrop },
     { addHostTarget, registerAddHosts }, { consoleNavigation, registerConsole },
-    { registerMesh }, { mountQuickTerminal }, { registerSettings }, { mountShellPhone }, { mountShellStrip },
+    { meshNavigation, registerMesh }, { mountQuickTerminal, paletteAnchor }, { registerSettings }, { mountShellPhone }, { mountShellStrip },
   ] = await Promise.all([
     import("./appearance"), import("./backdrop.on-demand"),
     import("./sections/add-host"), import("./sections/console"),
@@ -89,9 +91,11 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const tabListeners = new Set<() => void>();
   let windowEdges: "lines" | "cards" = readLocal("tracer.shell.edges") === "cards" ? "cards" : "lines";
   let settleWorkspace: (() => void) | undefined;
+  let canSave = false;
   const restored = services.workspace ? new Promise<void>((resolve) => { settleWorkspace = resolve; }) : undefined;
   const stopWorkspace = services.workspace ? bindWorkspaceTransport(layout, connection, services.workspace, (status, message) => {
     if (status !== "loading") settleWorkspace?.();
+    canSave = status === "ready";
     if (message) core.toast.show({ message, tone: "error" });
   }) : undefined;
   registerConsole(registry, services.console);
@@ -116,19 +120,38 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   });
   registerConnection(registry, services.connectionSource);
 
+  const commands = createWorkspaceCommands({
+    layout, canSave: () => canSave,
+    canPersist: (target) => { const definition = registry.get(target); return Boolean(definition?.route) && definition?.persist !== false; },
+    refuse: (message) => { core.toast.show({ message, tone: "error" }); },
+  });
   const mounted = mountShell({
     core, registry, layout, ...(services.person ? { person: services.person } : {}),
     ...(initialTarget ? { initialTarget } : {}),
     ...(restored ? { restored } : {}),
     windowEdges: () => windowEdges,
+    float(target, box, radius) {
+      if (!quick?.sessions().some(({ ref }) => target.kind === "terminal" && ref === target.ref)) return undefined;
+      return () => quick?.show(target.ref, { box, radius });
+    },
     refreshInbox: services.refreshInbox,
-    navigation: () => consoleNavigation(services.console),
+    workspaces: createWorkspaceMenus({
+      commands, layout, stage: core.stage, canSave: () => canSave,
+      say: (message) => { core.toast.show({ message, tone: "ok" }); },
+    }),
+    navigation: () => [...consoleNavigation(services.console), ...meshNavigation(mesh)],
     createStrip: (host) => mountShellStrip({
-      ...host, layout,
+      ...host, layout, stage: core.stage,
+      listWidth: () => cssPixels(core.stage, "--sh-min-list", 260),
       gap: () => windowEdges === "cards" ? cssPixels(core.stage, "--sh-window-gap", 12) : 0,
       inset: () => windowEdges === "cards" ? cssPixels(core.stage, "--sh-window-gap", 12) : 0,
-      minWidth: (item) => registry.get(item.target)?.interactive
-        ? cssPixels(core.stage, "--sh-min-terminal", 400) : cssPixels(core.stage, "--sh-min-details", 320),
+      minWidth: (item) => {
+        const definition = registry.get(item.target);
+        if (definition?.interactive) return cssPixels(core.stage, "--sh-min-terminal", 400);
+        // A list that another window's choice comes from is the narrowest; a page of settings needs room for its controls.
+        if (registry.inSection(item.target.section).some(({ list }) => list === item.target.kind)) return cssPixels(core.stage, "--sh-min-list", 260);
+        return item.target.section === "settings" ? cssPixels(core.stage, "--sh-min-form", 360) : cssPixels(core.stage, "--sh-min-details", 320);
+      },
       minHeight: () => cssPixels(core.stage, "--sh-min-window-height", 140),
       refuse: (message) => { core.toast.show({ message, tone: "error" }); },
     }),
@@ -142,10 +165,19 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     search: () => core.showPalette(),
     sections: () => mounted.sections().filter((section) => section.id === "settings" || tabs.includes(section.id)),
     get quickTerminal() { return quick?.available() ? () => quick?.toggle("pointer") : undefined; },
-    resized: (px) => mounted.root.style.setProperty("--sh-dock-height", `${px}px`),
+    quickPeek: (progress) => quick?.peek(progress),
+    quickSettle: (open, velocity) => quick?.settle(open, velocity),
+    resized(px) {
+      mounted.root.style.setProperty("--sh-dock-height", `${px}px`);
+      // What stands over the content changed, so the windows' edges place themselves again.
+      core.stage.dispatchEvent(new Event("sh:edges"));
+    },
   });
   mounted.root.append(phone.root);
-  const drawPhone = (): void => phone.update();
+  const drawPhone = (): void => {
+    phone.update();
+    phone.root.inert = mounted.phone() && mounted.sidebarOpen();
+  };
   tabListeners.add(drawPhone);
   const stopPhone = mounted.onChange(drawPhone);
   /** The phone and palette read the latest navigation model only after a data event. */
@@ -154,6 +186,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     stage: mounted.root, phone: mounted.phone, open: mounted.open, link: mounted.link,
     report: (message, error) => { core.toast.show({ message, ...(error ? { tone: "error" } : {}) }); },
     setOverlayActive: mounted.setOverlayActive, refreshNavigation,
+    insert: mounted.insert, focused: mounted.focused, tile: mounted.tile, dragCard: mounted.dragCard,
   }, services.console);
   const offNavigation = [
     services.console.sessions.onChange(refreshNavigation),
@@ -161,6 +194,10 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     mesh.onChange(refreshNavigation),
     services.console.appWindows?.onChange(refreshNavigation),
   ];
+  /** The palette's box is read while it is open, for the card that grows out of it once it has closed. */
+  let anchor: MorphAnchor | undefined;
+  const takeAnchor = (): void => { anchor = mounted.phone() ? undefined : paletteAnchor(core.stage); };
+  const giveAnchor = (): MorphAnchor | undefined => { const taken = anchor; anchor = undefined; return taken; };
   const offPalette = core.addPaletteProvider((): PaletteEntry[] => [
     ...consoleNavigation(services.console).map(({ label, target, icon }) => ({
       group: "Console", title: label, label, hint: "", glyph: "›",
@@ -168,7 +205,15 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       open: (where: import("./registry").WindowPlacement) => mounted.open(target, where),
     })),
     { group: "Machines", title: "Add hosts", label: "Add hosts", hint: "", glyph: "+", open: (where) => mounted.open(addHostTarget, where) },
-    ...(quick?.available() ? [{ group: "Console", title: "Quick Terminal", label: "Quick Terminal", hint: "", glyph: "›", open: () => quick?.toggle("keyboard") }] : []),
+    ...(mounted.phone() ? [] : mounted.commands().map(({ label, icon, run }) => ({ group: "Window", title: label, label, hint: "this window", glyph: "", icon, open: run }))),
+    ...(quick?.available() ? [
+      { group: "Window", title: "Toggle quick terminal", label: "Toggle quick terminal", hint: "Ctrl+`", glyph: "", icon: ICONS.terminal, before: takeAnchor, open: () => quick?.toggle("pointer", giveAnchor()) },
+      ...(quick.isOpen() && !mounted.phone() ? [{ group: "Window", title: "Dock quick terminal as a window", label: "Dock quick terminal as a window", hint: "Ctrl+Shift+`", glyph: "", icon: ICONS.splitRight, open: () => quick?.dock() }] : []),
+      ...quick.sessions().map(({ ref, host, name }) => ({
+        group: "Quick terminal", title: `${name} on ${host}`, label: `${name} on ${host}`, hint: "card", glyph: "", icon: ICONS.terminal,
+        before: takeAnchor, open: () => quick?.show(ref, giveAnchor()),
+      })),
+    ] : []),
   ]);
   phone.update();
 

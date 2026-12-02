@@ -1336,7 +1336,8 @@
   letter-spacing: 0; transition: none; animation: none;
 }
 .ui-entity-name { min-width: 0; align-self: baseline; overflow: clip; text-overflow: ellipsis; }
-.ui-entity-glyph { flex: none; width: 0.9em; height: 0.9em; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+/* Named under its chip: a host's mark fills its box everywhere else (canvas.css), and here it must not fill the chip. */
+.ui-entity > .ui-entity-glyph { flex: none; width: 0.9em; height: 0.9em; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .ui-entity-glyph.ui-entity-fill { fill: currentColor; stroke: none; }
 .ui-entity-initial { flex: none; min-width: 0.9em; text-align: center; font-size: 0.9em; font-weight: 600; line-height: 1; }
 .ui-entity-unit { white-space: nowrap; }

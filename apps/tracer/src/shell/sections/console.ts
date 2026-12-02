@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Registers live Console and desktop streams. Container and log views need a live Tracer source before registration. */
+import type { SessionRecord } from "../../canvas/sessions/inventory";
 import { createGroupedList, type ListGroup, type ListItem } from "../../../../../packages/ui/src/grouped-list";
 import { hostIconMarkup } from "../../../../../packages/ui/src/host-icons";
 import { ICONS } from "../../../../../packages/ui/src/icons";
@@ -30,20 +31,21 @@ export function registerConsole(registry: WindowRegistry, services: ConsoleServi
   registry.register({
     ...consoleTarget,
     title: "Console",
-    icon: lineIcon(ICON.console),
+    icon: ICON.terminal,
     navigation: () => "",
     route: suffixRoute([]),
     mount: (context) => mountInventory(context, services),
   });
   registry.register({
     section: "console", kind: "terminal",
-    title: "Terminal", icon: lineIcon(ICON.terminal), route: terminalRoute,
+    title: "Terminal", icon: ICON.terminal, route: terminalRoute,
     interactive: true,
+    splitTarget: (ref) => { const at = terminalIdentity(ref); return at ? newTerminalTarget(at.hostId) : consoleTarget; },
     mount: (context) => mountTerminalWindow(context, services),
   });
   registry.register({
     section: "console", kind: "new-terminal",
-    title: "Terminal", icon: lineIcon(ICON.terminal),
+    title: "Terminal", icon: ICON.terminal,
     interactive: true,
     persist: false,
     mount: (context) => mountTerminalWindow(context, services),
@@ -57,7 +59,21 @@ export function consoleNavigation(services: TerminalServices): NavigationTarget[
     target: terminalTarget(host.id, record.id),
     label: `${label} → ${record.name}`,
     icon: ICON.terminal,
+    name: record.name,
+    group: { id: host.id, label },
+    state: record.state,
+    ...(record.activity ? { mark: record.activity } : {}),
+    actions: () => sessionActions(services.inventory, host.name, record),
   })));
+}
+
+/** What every row of a session offers, in the Console list and in the sidebar. */
+function sessionActions(inventory: TerminalServices["inventory"], host: string, session: SessionRecord): RowAction[] {
+  return inventory.can?.end && session.state !== "exited" ? [{
+    id: "end", label: "End session…", swipeLabel: "End", swipe: "left", icon: SESSION_ICON.end, danger: true,
+    confirm: { title: `End ${session.name}?`, question: "End session?", shortQuestion: "End?", effect: "This closes the shell and stops the program running in it.", confirmLabel: "End" },
+    run: () => { void inventory.end(host, session.id); },
+  }] : [];
 }
 
 /** Maps a live inventory action to the row that owns it. */
@@ -107,14 +123,7 @@ function mountInventory(context: ViewContext, { sessions, inventory, authority }
           item: { id: target.ref, title: session.name, mark: hostIconMarkup(host.os ?? "unknown", "ui-host-mark"), trailing: session.state === "open" ? "Open" : "Detached" },
           run: () => context.open(target, "beside"),
           actions: () => [
-            ...(inventory.can?.end ? [{
-              id: "end",
-              label: "End session…",
-              icon: SESSION_ICON.end,
-              danger: true,
-              confirm: { title: `End ${session.name}?`, question: "End session?", effect: "This closes the shell and stops the program running in it.", confirmLabel: "End" },
-              run: () => { void inventory.end(host.name, session.id); },
-            }] : []),
+            ...sessionActions(inventory, host.name, session),
           ],
         });
       }
@@ -157,7 +166,7 @@ function mountTerminalWindow(context: ViewContext, services: ConsoleServices): M
       body: context.body,
       hostId,
       ...(target ? { sessionId: target.sessionId } : {}),
-      setTitle: (name, host) => context.setTitle(name, host),
+      setTitle: (name, host) => context.setTitle(host, undefined, name),
       setStatus: (status) => context.setStatus(status),
       setupPending: setup.pending,
       adopt: (sessionId) => context.replaceTarget(terminalTarget(hostId, sessionId)),
@@ -166,10 +175,6 @@ function mountTerminalWindow(context: ViewContext, services: ConsoleServices): M
     });
     attachment?.binding.setActive(active);
     attachment?.binding.setVisible(visible);
-    context.setActions([{
-      id: "new-terminal", label: "Open a new terminal beside this one", icon: ICONS.newRight,
-      run: () => context.open(newTerminalTarget(hostId), "beside"),
-    }]);
   };
   const off = services.sessions.onChange(connect);
   connect();

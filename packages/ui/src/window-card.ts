@@ -236,7 +236,8 @@ export function createWindowCard(options: WindowCardOptions): WindowCard {
     title = next;
     user.textContent = next.user ? `${next.user}@` : next.parent ? `${next.parent} → ` : "";
     user.toggleAttribute("data-parent", !next.user && Boolean(next.parent));
-    host.textContent = next.host;
+    // A caller that morphs the words itself (data-morph) owns the machine or page name; the card keeps the rest.
+    if (!host.hasAttribute("data-morph")) host.textContent = next.host;
     // A caller that morphs the words itself (data-morph) owns the text; the card only shows or hides the part.
     if (!session.hasAttribute("data-morph")) session.textContent = next.session ?? "";
     session.hidden = !next.session;

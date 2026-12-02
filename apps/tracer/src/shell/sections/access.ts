@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** The live Access list and stable links to rules, notes and removal review. */
+import { entityChip } from "../../../../../packages/ui/src/entity-chip";
+import { meshEntity } from "../../canvas/mesh/entities";
+import type { Grant } from "../../canvas/model/types";
 import { createGroupedList, type ListItem } from "../../../../../packages/ui/src/grouped-list";
 import { ICONS } from "../../../../../packages/ui/src/icons";
 import { el } from "../../canvas/dom";
-import { endName, grantLabel, type MeshSource } from "../../canvas/mesh/source";
+import { endName, type MeshSource } from "../../canvas/mesh/source";
 import { createSearchIndex } from "../../search";
 import { createListSearch } from "../list-search";
 import type { MountedView, ViewContext, WindowRegistry, WindowTarget } from "../registry";
@@ -30,19 +33,19 @@ export function registerAccess(registry: WindowRegistry, mesh: MeshSource, actio
   for (const route of RULE_ROUTES) {
     const { section, kind, prefix, title } = route;
     registry.register({
-      section, kind, title, icon: ICONS.lock, route: suffixRoute([prefix]),
+      section, kind, title, icon: ICONS.shield, order: 20, route: suffixRoute([prefix]),
       navigation: () => section === "settings" || mesh.canView() ? "" : undefined,
       mount: (context) => mountRules(context, mesh, route, canEdit),
     });
     registry.register({
-      section, kind: `${kind}-for-node`, title: "Access rules", icon: ICONS.lock, route: suffixRoute([prefix, "for"], "required"),
+      section, kind: `${kind}-for-node`, title: "Access rules", icon: ICONS.shield, route: suffixRoute([prefix, "for"], "required"),
       mount: (context) => mountRules(context, mesh, route, canEdit),
     });
     for (const state of ["rule", "notes", "remove"] as const) {
       const path = suffixRoute(state === "rule" ? [prefix] : [prefix, state], "required");
       registry.register({
         section, kind: `${kind}-${state}`, title: state === "rule" ? "Access rule" : state === "notes" ? "Edit notes" : "Remove rule",
-        icon: ICONS.lock, route: {
+        icon: ICONS.shield, route: {
           format: path.format,
           parse(parts) { const ref = path.parse(parts); return ref && /^g\d+$/.test(ref) ? ref : undefined; },
         },
@@ -65,15 +68,23 @@ function addRuleTarget(routes: { section: RuleRoutes["section"]; kind: string })
   return { section: routes.section, kind: `${routes.kind}-add-rule`, ref: "who" };
 }
 
+/** A rule as a sentence: the two ends are the same chips as everywhere else, and the words between them are quiet. */
+function sentence(mesh: MeshSource, grant: Grant): HTMLElement {
+  const wrap = el("span", "sh-rule-sentence");
+  wrap.append(entityChip(meshEntity(mesh, grant.from)), el("span", "sh-rule-verb", "can reach"), entityChip(meshEntity(mesh, grant.to)));
+  if (grant.both) wrap.append(el("span", "sh-rule-qual", "in both directions"));
+  return wrap;
+}
+
 /** Render real network grants with the same instant matcher as the palette. */
 function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, canEdit: () => boolean): MountedView {
   const { body, signal, target } = context;
   sectionHeading(context, route.title);
-  const filter = el("input", "ui-setting-input");
+  const filter = el("input", "sh-access-search");
   filter.type = "search";
   filter.placeholder = "Filter rules";
   filter.setAttribute("aria-label", "Filter access rules");
-  const add = el("button", "ui-btn ui-btn-primary", "Add rule");
+  const add = el("button", "ui-btn ui-btn-primary sh-access-add-btn", "Add rule");
   add.type = "button";
   add.addEventListener("click", () => context.open(addRuleTarget(route), matchMedia("(pointer: coarse)").matches ? "current" : "beside"), { signal });
   const keys = el("a", "ui-btn ui-btn-quiet", "API keys");
@@ -82,11 +93,11 @@ function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, c
   status.setAttribute("role", "status");
   const open = (ref: string, state?: string): void => {
     if (ref === "starter") context.open({ section: route.section, kind: `${route.kind}-starter`, ref: "" });
-    else context.open(ruleTarget(route, ref, state));
+    else context.open(ruleTarget(route, ref, state), state ? "current" : "follow");
   };
   const list = createGroupedList({
     label: "Access rules", stage: context.stage,
-    onSelect: (id, source) => { if (source === "pointer" && matchMedia("(pointer: coarse)").matches) open(id); },
+    onSelect: (id, source) => { if (source === "pointer" || !matchMedia("(max-width: 639px)").matches) open(id); },
     onOpen: open, onExit: (direction) => { if (direction === "right" && list.selected) open(list.selected); },
     onType: (key) => {
       if (!search.type(key)) return false;
@@ -98,7 +109,7 @@ function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, c
       ...(id !== "starter" && canEdit() ? [{ id: "remove", label: "Remove rule…", icon: ICONS.close, danger: true, run: () => open(id, "remove") }] : []),
     ],
   });
-  const tools = el("div", "ui-button-pair");
+  const tools = el("div", "sh-access-toolbar");
   tools.append(filter, add);
   if (route.section === "settings") tools.append(keys);
   body.append(tools);
@@ -139,15 +150,15 @@ function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, c
     const items: ListItem[] = mesh.grants()
       .filter((grant) => !node || endpointMatches(grant.from) || endpointMatches(grant.to))
       .map((grant) => ({
-        id: grant.id, title: grantLabel(grant), icon: ICONS.lock,
-        detail: `${endName(grant.from)} can reach ${endName(grant.to)}${grant.both ? " in both directions" : ""}`,
+        id: grant.id, title: `${endName(grant.from)} can reach ${endName(grant.to)}${grant.both ? " in both directions" : ""}`,
+        content: () => sentence(mesh, grant), icon: ICONS.next,
       }));
     if (data.starterOpen !== undefined) items.unshift({
-      id: "starter", title: "Starter rule", detail: data.starterOpen ? "Mesh members can reach one another" : "Explicit rules grant access", icon: ICONS.lock,
+      id: "starter", title: "Starter rule", detail: data.starterOpen ? "Mesh members can reach one another" : "Explicit rules grant access", icon: ICONS.next,
     });
     baseMessage = items.length ? "" : "No access rules yet.";
     if (!filter.value) showStatus(baseMessage);
-    search.set(items.length ? [{ id: "rules", items }] : []);
+    search.set(items.length ? [{ id: "rules", heading: "Rules", items }] : []);
   };
   filter.addEventListener("input", () => search.setQuery(filter.value), { signal });
   body.addEventListener("scroll", () => {

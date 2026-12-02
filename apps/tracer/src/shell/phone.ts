@@ -5,13 +5,15 @@ import { ICONS } from "../../../../packages/ui/src/icons";
 import { EASE_OUT } from "../../../../packages/ui/src/motion";
 import { createToolbarCapsule, type CapsuleAction } from "../../../../packages/ui/src/toolbar-capsule";
 import type { WindowMenuItem } from "../../../../packages/ui/src/window-menu.on-demand";
+import { lineIcon } from "../canvas/views/icons";
 import { bindPhoneSwipes } from "./phone-swipes";
+import { shellButton } from "./sidebar";
 
 /** The input source controls whether a frequent action needs an animation. */
 type Source = "pointer" | "keyboard";
 
 /** One reachable window in the current arrangement, in phone step order. */
-export interface PhoneWindow { readonly id: string; readonly name: string; readonly detail?: string; readonly icon: string }
+export interface PhoneWindow { readonly id: string; readonly name: string; readonly detail?: string; readonly passed?: string; readonly icon: string }
 
 /** Live inputs and commands owned by the composition root. */
 export interface PhoneHost {
@@ -32,6 +34,9 @@ export interface PhoneHost {
   back?(): boolean;
   canGoBack?(): boolean;
   quickTerminal?: (() => void) | undefined;
+  /** The Quick Terminal's sheet follows a swipe from the right edge. */
+  quickPeek?(progress: number): void;
+  quickSettle?(open: boolean, velocity: number): void;
   actions?(): readonly CapsuleAction[];
   resized?(px: number): void;
 }
@@ -42,6 +47,13 @@ export interface PhoneChrome { readonly root: HTMLElement; update(source?: Sourc
 /** The shared menu marks the currently visible window with this check. */
 const CHECK = '<path d="m5 12.5 4.5 4.5L19 7.5"/>';
 
+/** One 44 px button of the dock, wired to its command. */
+function dockButton(label: string, icon: string, run: () => void): HTMLButtonElement {
+  const button = shellButton(label, icon);
+  button.addEventListener("click", run);
+  return button;
+}
+
 /** Mount the phone bar, with a separate action for Search and a picker for all window names. */
 export function mountShellPhone(host: PhoneHost): PhoneChrome {
   const root = document.createElement("div");
@@ -50,22 +62,33 @@ export function mountShellPhone(host: PhoneHost): PhoneChrome {
   accessory.className = "sh-float sh-accessory";
   const pill = document.createElement("button");
   pill.type = "button";
-  pill.className = "ui-window-pill sh-dock-pill";
+  pill.className = "sh-dock-pill";
   pill.setAttribute("aria-haspopup", "menu");
   pill.setAttribute("aria-expanded", "false");
+  const mark = document.createElement("span");
+  mark.className = "sh-dock-mark";
+  mark.setAttribute("aria-hidden", "true");
   const name = document.createElement("span");
   name.className = "sh-dock-name";
-  pill.append(name);
-  const sidebar = createToolbarCapsule("Sidebar", [{ id: "sidebar", label: "Show sidebar", icon: ICONS.sidebar, run: () => host.toggleSidebar() }]);
-  const actions = createToolbarCapsule("Window actions");
-  accessory.append(sidebar.root, pill, actions.root);
+  pill.append(mark, name);
+  const capsule = createToolbarCapsule("Item actions");
+  const more = shellButton("Item actions", ICONS.more);
+  more.setAttribute("aria-haspopup", "menu");
+  more.setAttribute("aria-expanded", "false");
+  const previous = dockButton("Previous window", ICONS.previous, () => { host.step(false); });
+  const next = dockButton("Next window", ICONS.next, () => { host.step(true); });
+  const close = dockButton("Close window", ICONS.close, () => host.close());
+  accessory.append(dockButton("Show sidebar", ICONS.sidebar, () => host.toggleSidebar()), pill, capsule.root, more, previous, next, close);
   const row = document.createElement("div");
   row.className = "sh-bar-row";
   const bar = document.createElement("div");
   bar.className = "sh-float sh-tabbar";
-  const search = createToolbarCapsule("Search", [{ id: "search", label: "Search", icon: ICONS.search, run: () => host.search() }]);
-  search.root.classList.add("sh-float", "sh-tab-search");
-  row.append(bar, search.root);
+  const search = document.createElement("button");
+  search.type = "button";
+  search.className = "sh-float sh-tab-search";
+  search.setAttribute("aria-label", "Search");
+  search.innerHTML = lineIcon(ICONS.search);
+  row.append(bar, search);
   root.append(accessory, row);
 
   const events = new AbortController();
@@ -80,7 +103,7 @@ export function mountShellPhone(host: PhoneHost): PhoneChrome {
   let shown: { section: string | undefined; id: string; index: number } | undefined;
 
   /** Open one shared anchored menu after the pointer or keyboard asks for it. */
-  async function menu(anchor: HTMLElement, items: WindowMenuItem[], source: Source, label: string): Promise<void> {
+  async function menu(anchor: HTMLElement, items: WindowMenuItem[], source: Source, label: string, align: "start" | "end" = "start"): Promise<void> {
     if (opening || !items.length) return;
     if (openMenu) { openMenu.close(source); return; }
     opening = true;
@@ -91,7 +114,7 @@ export function mountShellPhone(host: PhoneHost): PhoneChrome {
       openMenu = openWindowMenu(host.root, anchor, items, source, () => {
         anchor.setAttribute("aria-expanded", "false");
         openMenu = undefined;
-      }, { label, side: "above", align: "start", maxWidth: Math.min(360, host.root.clientWidth - 24), className: "sh-phone-window-menu" });
+      }, { label, side: "above", align, hug: true, maxWidth: Math.min(360, host.root.clientWidth - 24), className: "sh-phone-window-menu" });
     } finally { opening = false; }
   }
 
@@ -104,29 +127,38 @@ export function mountShellPhone(host: PhoneHost): PhoneChrome {
     })), event.detail ? "pointer" : "keyboard", "Windows");
   }
   pill.addEventListener("click", windowMenu, { signal });
+  search.addEventListener("click", () => host.search(), { signal });
+  more.addEventListener("click", (event) => {
+    const source = event.detail ? "pointer" : "keyboard";
+    const items: WindowMenuItem[] = (host.actions?.() ?? []).map((action) => ({
+      id: action.id, label: action.label, icon: action.icon,
+      ...(action.danger ? { danger: true } : {}), run: () => action.run(more, source),
+    }));
+    if (host.quickTerminal) items.push({ id: "quick-terminal", label: "Quick terminal", icon: ICONS.terminal, run: host.quickTerminal });
+    void menu(more, items, source, "Item actions", "end");
+  }, { signal });
+  /** The tab that was open when the press began: a tap on it shows what is under it. */
+  let pressed: string | undefined;
+  bar.addEventListener("pointerdown", () => { pressed = tabs?.selected; }, { signal, capture: true });
+  bar.addEventListener("click", (event) => {
+    const tab = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-tab]") : null;
+    if (!tab || !event.detail || tab.dataset.tab !== pressed) return;
+    if (tab.dataset.tab === "settings") host.go("settings", "pointer");
+    else host.toggleSidebar();
+  }, { signal });
 
-  /** At narrow widths the toolbar leaves the window name room and keeps every action in the menu. */
+  /** One item action stands alone; several fold into one button, so the window's name keeps its room. */
   function syncControls(item: PhoneWindow, index: number, count: number): void {
-    const itemActions = host.actions?.() ?? [];
-    const next = JSON.stringify([item.id, index, count, itemActions.map(({ id, label, pressed }) => [id, label, pressed]), Boolean(host.quickTerminal)]);
-    if (next === controlSignature) return;
-    controlSignature = next;
-    const controls: CapsuleAction[] = [];
-    if (index > 0) controls.push({ id: "previous", label: "Previous window", icon: ICONS.previous, run: () => host.step(false) });
-    if (index + 1 < count) controls.push({ id: "next", label: "Next window", icon: ICONS.next, run: () => host.step(true) });
-    controls.push({ id: "close", label: "Close window", icon: ICONS.close, run: () => host.close() });
-    if (itemActions.length || host.quickTerminal) controls.unshift({
-      id: "more", label: "Item actions", icon: ICONS.more, run: (anchor, source) => {
-        const items: WindowMenuItem[] = (host.actions?.() ?? []).map((action) => ({
-          id: action.id, label: action.label, icon: action.icon,
-          ...(action.danger ? { danger: true } : {}), run: () => action.run(anchor, source),
-        }));
-        if (host.quickTerminal) items.push({ id: "quick-terminal", label: "Quick terminal", icon: ICONS.terminal, run: host.quickTerminal });
-        void menu(anchor, items, source, "Item actions");
-      },
-    });
-    actions.set(controls);
-    actions.root.querySelector('[data-action="more"]')?.setAttribute("aria-haspopup", "menu");
+    // With one window there is nowhere to step to: the buttons leave rather than sit greyed.
+    previous.hidden = next.hidden = count < 2;
+    previous.disabled = index <= 0;
+    next.disabled = index + 1 >= count;
+    const actions = host.actions?.() ?? [];
+    more.hidden = actions.length + (host.quickTerminal ? 1 : 0) < 2;
+    const key = JSON.stringify([item.id, actions.map(({ id, label, pressed: on }) => [id, label, on])]);
+    if (key === controlSignature) return;
+    controlSignature = key;
+    capsule.set(actions.length > 1 ? [] : [...actions]);
   }
 
   /** Only top-level places are in the bar, with Settings always last when available. */
@@ -170,7 +202,10 @@ export function mountShellPhone(host: PhoneHost): PhoneChrome {
     const item = windows[index];
     accessory.hidden = !item;
     if (!item) { animation?.cancel(); shown = undefined; return; }
-    if (name.textContent !== item.name) name.textContent = item.name;
+    // The phone has no header pill, so this one takes the heading that has scrolled past.
+    const shownName = item.passed ?? item.name;
+    if (name.textContent !== shownName) name.textContent = shownName;
+    if (mark.dataset.icon !== item.icon) { mark.dataset.icon = item.icon; mark.innerHTML = item.icon.startsWith("<svg") ? item.icon : lineIcon(item.icon); }
     pill.setAttribute("aria-label", `${item.name}, window ${index + 1} of ${windows.length}`);
     syncControls(item, index, windows.length);
     movePage({ section, id: item.id, index }, source);

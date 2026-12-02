@@ -1,47 +1,55 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * Shared follow-around ("quake") terminal overlay (J1575, #691, D418, D423).
+ * The Quick Terminal (J1575, J1635, #691, D418, D423, D428): ONE floating card that follows you across sections and
+ * workspaces, above the columns (`--z-overlay`, `ui-overlay-surface`), so the columns behind it never move or squeeze.
  *
- * Floats above the workspace columns (`--z-overlay`, `ui-overlay-surface`) so the same live terminal follows you
- * across sections and workspaces without moving or squeezing the columns behind it (TASTE §4).
+ * What it does (owner decision D428, replacing the drawer, the visor and the earlier PiP):
+ * - It drags by its header and resizes from all eight edges and corners, between a smallest and a largest size, and it
+ *   never leaves the screen (`floating-rect.ts`). It remembers its place and size for each device class and arrangement.
+ * - Only one terminal shows at a time; the title pill switches between sessions (no tabs).
+ * - It docks three ways: the Dock button, a key (`dock()`), or dragging its header to a column edge, where the window row
+ *   draws the same drop preview a window drag draws. In each case the card morphs into the tile it becomes.
+ * - It morphs OUT of the search palette: the card's own frame starts as the palette's frame (same box, radius and fill)
+ *   and grows into the card while the palette's rows, a counter-scaled copy, fade out and the terminal fades in.
+ * - On a phone the card does not fit, so it is a near-full-height sheet that comes in from the right edge and follows the
+ *   finger (`peek` and `settle`), and goes away the same way.
  *
- * Supports all three grill shapes behind one shared component:
- * - `"drawer"` (recommended default, Q1 Option B): full-height right slide-over panel (42% width desktop, 90% iPhone).
- * - `"visor"` (`?follow=b`, Q1 Option A): top drop-down sheet (42% height desktop, max 1120 px centred).
- * - `"pip"` (`?follow=c`, Q1 Option C): draggable, resizable floating corner card (tucked mini-card on iPhone).
- *
- * Motion & battery rules (TASTE §3, D422, #427):
- * - Keyboard open/close is instant (0 ms).
- * - Pointer/touch open/close uses `Spring` (`visualDuration: 0.24`, ease-out, zero overshoot), animating `transform`
- *   and `opacity` only (120 fps compositor path, zero layout thrash).
- * - Swipe-to-dismiss inherits pointer velocity via `Spring.fling` (critically damped, zero bounce).
- * - `prefers-reduced-motion: reduce` falls back to a quiet opacity-only fade (120 ms, no spatial slide).
- * - Zero `requestAnimationFrame` loops or timers at rest; hidden stream sleeps after 10 s (Q5).
+ * Motion and battery (TASTE §3, D422):
+ * - One `Spring` (an ease-out curve of at most 240 ms) drives everything; it only runs while something moves. A drag
+ *   writes `transform` only; a resize writes the size once per pointer event. Nothing runs at rest.
+ * - A keyboard toggle is instant; a pointer, touch or morph move animates. Reduced motion is a crossfade, never a slide.
+ * - A hidden card's stream sleeps after 10 seconds: ONE timer, set when the card hides and cleared when it shows.
  */
 import { ICONS } from "./icons";
 import { Spring } from "./spring";
 import { openWindowMenu } from "./window-menu.on-demand";
+import { clampRect, limitsFor, moveRect, readRect, rectKey, rectOfShare, resizeRect, shareOf, writeRect, type Bounds, type Edge8, type Rect, type RectLimits } from "./floating-rect";
 
-/** The three follow-around terminal shapes from `docs/design/follow-terminal-grill.md`. */
-export type FollowVariant = "drawer" | "visor" | "pip";
-
-/** One terminal session that can be shown in the follow-around overlay's title-pill switcher (Q2: no tabs). */
+/** One terminal session that can be shown in the card's title-pill switcher (no tabs). */
 export interface FollowSession {
   ref: string;
   host: string;
   name: string;
   /** The machine's operating system mark (SVG markup), shown in the title instead of the generic terminal mark. */
   iconMarkup?: string;
-  /** Short one-line summary shown in the iPhone tucked PiP mini-card. */
-  preview?: string;
 }
 
-/** Mounted terminal body returned by the host so the overlay stays agnostic to mock vs live PTY. */
+/** Mounted terminal body returned by the host so the card stays agnostic to mock vs live PTY. */
 export interface FollowBodyHandle {
   readonly root: HTMLElement;
   focus(): void;
   setCapturing(capturing: boolean): void;
   dispose(): void;
+}
+
+/** Where a card grows out of (the search palette) or shrinks into (a tile): its box on screen and a copy of what it showed. */
+export interface MorphAnchor {
+  /** The box in viewport pixels. */
+  box: { left: number; top: number; width: number; height: number };
+  /** Corner radius of the anchor in pixels, so the frame's corners meet it. */
+  radius: number;
+  /** A copy of the anchor's content (the palette's rows) that fades out as the card grows; placed at the anchor's size. */
+  ghost?: HTMLElement;
 }
 
 /** Host callbacks required by {@link createFollowTerminal}. */
@@ -50,59 +58,74 @@ export interface FollowTerminalHost {
   phone(): boolean;
   sessions(): readonly FollowSession[];
   mountBody(ref: string, capturing: boolean): FollowBodyHandle;
-  /** Primary Dock button (Q7 Option C): closes overlay and inserts the terminal beside the focused window. */
-  onDock(ref: string): void;
-  /** Overflow menu action (Q7 Option C): closes overlay and opens the terminal in Console. */
-  onOpenInConsole(ref: string): void;
+  /**
+   * Docks the terminal as a window: beside the focused one, or at `landing` (what a window drag drops on). Returns the
+   * new window's id so the card can fly into its tile, or undefined when no tile can be shown.
+   */
+  onDock(ref: string, landing?: object): string | undefined;
+  /** The box of a window's tile on screen once the dock has been laid out, or undefined. */
+  tileBox(windowId: string): { left: number; top: number; width: number; height: number; radius: number } | undefined;
+  /** Starts the window row's drop preview for a header drag, so a column edge shows where the card would dock. */
+  beginDockDrag(ref: string, label: string, event: PointerEvent): void;
   onCopyLink(ref: string): void;
+  /** The bottom edge of what a phone sheet must keep clear (the floating bar), in pixels from the stage's bottom. */
+  phoneBottom?(): number;
   onStateChange?(state: FollowTerminalState): void;
 }
 
-/** Observable state of the follow-around terminal for deep links and checks. */
+/** Observable state of the Quick Terminal for deep links and checks. */
 export interface FollowTerminalState {
   open: boolean;
-  variant: FollowVariant;
   ref: string;
-  pinned: boolean;
   capturing: boolean;
-  tucked: boolean;
   stream: "live" | "sleeping";
+  /** The card's box in stage pixels (a phone sheet reports the box it has now). */
+  rect: Rect;
 }
 
 /** Handle returned by {@link createFollowTerminal}. */
 export interface FollowTerminal {
   readonly root: HTMLElement;
   readonly panel: HTMLElement;
-  open(ref?: string, source?: "pointer" | "keyboard"): void;
+  /** Shows the card, on `ref` or on the last session. A `from` anchor makes it grow out of that box. */
+  open(ref?: string, source?: "pointer" | "keyboard", from?: MorphAnchor): void;
   close(source?: "pointer" | "keyboard"): void;
   toggle(source?: "pointer" | "keyboard"): void;
-  setVariant(variant: FollowVariant): void;
-  setTucked(tucked: boolean, source?: "pointer" | "keyboard"): void;
+  /** Docks the open card as a window (at `landing` when a drag chose a place) and morphs it into the tile. */
+  dock(landing?: object): void;
+  /** Phone: follows a finger dragging in from the right edge; `progress` is 0 (closed) to 1 (fully open). */
+  peek(progress: number): void;
+  /** Phone: ends a `peek` or a drag-out by opening or closing from where it is, carrying the finger's speed (px per ms). */
+  settle(open: boolean, velocity?: number): void;
   state(): FollowTerminalState;
   dispose(): void;
 }
 
-/** SVG paths on the shared 24 px grid for follow-terminal actions. */
+/** SVG paths on the shared 24 px grid for the card's actions. */
 const FOLLOW_GLYPH = {
   terminal: '<path d="M5 8l4.5 4L5 16M12 16h7"/>',
   chevronDown: '<path d="m7 10 5 5 5-5"/>',
   keys: '<rect x="3" y="6" width="18" height="12" rx="3"/><path d="M7 10h.01M11 10h.01M15 10h.01M8 14h8"/>',
-  pin: '<path d="M9 4h6l-1 5 3 3v1.5H7V12l3-3-1-5zM12 13.5V20"/>',
   dock: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M13 4.5v15"/>',
-  tuck: '<path d="M7 14l5 5 5-5M7 9h10"/>',
   link: '<path d="M10 14a4 4 0 0 0 5.7 0l2.8-2.8a4 4 0 0 0-5.7-5.7L11.5 6.8"/><path d="M14 10a4 4 0 0 0-5.7 0l-2.8 2.8a4 4 0 0 0 5.7 5.7l1.3-1.3"/>',
   check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
 } as const;
 
-/** Delay in milliseconds before a hidden follow-around terminal puts its stream to sleep (Q5). */
+/** Delay in milliseconds before a hidden card puts its stream to sleep. */
 const SLEEP_DELAY_MS = 10_000;
+/** The smallest and the default size of the card, the room it keeps from the screen's border, and how far a header press travels before it is a drag. */
+const MIN_W = 340, MIN_H = 220, DEFAULT_W = 720, DEFAULT_H = 440, MARGIN = 8, DRAG_SLOP = 4;
+/** The eight handles on the card's border; the shared `.ui-window-resize` styles give each its cursor and hit strip. */
+const EDGES: readonly Edge8[] = ["n", "e", "s", "w", "ne", "nw", "se", "sw"];
+/** The share of a morph at which the content starts to appear and is fully there (the frame leads, the content follows). */
+const CONTENT_FROM = 0.3, CONTENT_TO = 0.75;
 
 /** Creates an SVG icon element on the shared 24 px grid. */
 function makeIcon(path: string): string {
   return `<svg viewBox="0 0 24 24" aria-hidden="true">${path}</svg>`;
 }
 
-/** Creates a compact icon button with a warm tooltip and accessible label (TASTE §2). */
+/** Creates a compact icon button with a warm tooltip and accessible label. */
 function actionButton(label: string, path: string, onClick: (event: MouseEvent) => void): HTMLButtonElement {
   const button = document.createElement("button");
   button.type = "button";
@@ -114,40 +137,40 @@ function actionButton(label: string, path: string, onClick: (event: MouseEvent) 
   return button;
 }
 
+/** A value held between 0 and 1. */
+const unit = (value: number): number => Math.max(0, Math.min(1, value));
+/** Linear blend of two numbers. */
+const mix = (from: number, to: number, p: number): number => from + (to - from) * p;
+
 /**
- * Builds the shared follow-around terminal overlay.
+ * Builds the Quick Terminal.
  * Append `root` inside the app shell root (sibling of `.sh-main`) so it floats in `--z-overlay` across section switches.
  */
-export function createFollowTerminal(host: FollowTerminalHost, initialVariant: FollowVariant = "drawer"): FollowTerminal {
+export function createFollowTerminal(host: FollowTerminalHost): FollowTerminal {
   const root = document.createElement("div");
   root.className = "ui-follow-root";
-  root.dataset.variant = initialVariant;
   root.dataset.open = "false";
   root.dataset.stream = "sleeping";
   root.hidden = true;
   root.inert = true;
-
-  // Dimmed sliver behind the overlay on iPhone (and optional outside-click catcher when unpinned).
-  const scrim = document.createElement("div");
-  scrim.className = "ui-follow-scrim";
-  scrim.setAttribute("aria-hidden", "true");
 
   const panel = document.createElement("section");
   panel.className = "ui-follow-panel ui-overlay-surface";
   panel.setAttribute("role", "dialog");
   panel.setAttribute("aria-label", "Quick terminal");
 
-  // Header bar: session switcher pill (no tabs, D418) + compact icon actions with warm tooltips.
+  // The content sits in one layer that is counter-scaled while the frame morphs, so the text never stretches.
+  const inner = document.createElement("div");
+  inner.className = "ui-follow-inner";
+
   const head = document.createElement("header");
   head.className = "ui-follow-head";
-
   const pill = document.createElement("button");
   pill.type = "button";
   pill.className = "ui-window-pill ui-follow-pill";
   pill.setAttribute("aria-haspopup", "menu");
   pill.setAttribute("aria-expanded", "false");
   pill.dataset.tip = "Switch terminal session";
-
   const pillMark = document.createElement("span");
   pillMark.className = "ui-window-mark ui-follow-mark";
   pillMark.innerHTML = makeIcon(FOLLOW_GLYPH.terminal);
@@ -157,52 +180,53 @@ export function createFollowTerminal(host: FollowTerminalHost, initialVariant: F
   pillChevron.className = "ui-follow-chevron";
   pillChevron.innerHTML = makeIcon(FOLLOW_GLYPH.chevronDown);
   pill.append(pillMark, pillLabel, pillChevron);
-
   const actions = document.createElement("div");
   actions.className = "ui-window-actions ui-follow-actions";
 
-  let variant: FollowVariant = initialVariant;
   let isOpen = false;
-  let pinned = false;
   let capturing = false;
-  let tucked = false;
   let stream: "live" | "sleeping" = "sleeping";
   let currentRef = host.sessions()[0]?.ref ?? "";
   let body: FollowBodyHandle | undefined;
   let sleepTimer = 0;
   let previousFocus: HTMLElement | null = null;
-  let dragOffset = 0;
-
-  // Desktop custom dimensions remembered across open/close.
-  let drawerWidthPx = 0;
-  let visorHeightPx = 0;
-  let pipRect = { x: 0, y: 0, w: 560, h: 340, placed: false };
+  /** The card's box in the root's pixels (the phone sheet takes its box from the style sheet instead). */
+  let rect: Rect = { x: 0, y: 0, w: DEFAULT_W, h: DEFAULT_H };
+  /** What the card grows out of or flies into, while a morph runs; its box is in root pixels. */
+  let anchor: { box: Rect; radius: number; ghost?: HTMLElement } | undefined;
+  /** The phone sheet's finger offset in pixels (0 = at rest); a drag out of the screen adds to it. */
+  let sheetOffset = 0;
+  /** True while a finger drags the sheet in or out: the position follows the finger, not the spring. */
+  let fingerDown = false;
 
   const reducedMotion = (): boolean => matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const isSheet = (): boolean => host.phone();
+  const bounds = (): Bounds => { const b = root.getBoundingClientRect(); return { w: b.width || window.innerWidth, h: b.height || window.innerHeight }; };
+  const limits = (): RectLimits => limitsFor(bounds(), MIN_W, MIN_H, MARGIN);
+  /** The arrangement the remembered box belongs to: a narrow window and a wide one remember their own. */
+  const storeKey = (): string => rectKey(isSheet() ? "phone" : "desktop", bounds().w < 1000 ? "compact" : "wide");
 
   const emit = (): void => {
-    root.dataset.variant = variant;
     root.dataset.open = String(isOpen);
-    root.dataset.pinned = String(pinned);
-    root.dataset.tucked = String(tucked);
     root.dataset.stream = stream;
-    host.onStateChange?.({ open: isOpen, variant, ref: currentRef, pinned, capturing, tucked, stream });
+    host.onStateChange?.(state());
   };
+  const state = (): FollowTerminalState => ({ open: isOpen, ref: currentRef, capturing, stream, rect: isSheet() ? boxOfPanel() : { ...rect } });
+  const boxOfPanel = (): Rect => { const r = panel.getBoundingClientRect(), o = root.getBoundingClientRect(); return { x: r.left - o.left, y: r.top - o.top, w: r.width, h: r.height }; };
 
   const sessionFor = (ref: string): FollowSession =>
     host.sessions().find((s) => s.ref === ref) ?? { ref, host: ref.split("/")[0] ?? "host", name: ref.split("/")[1] ?? "shell" };
 
   const updateTitle = (): void => {
     const s = sessionFor(currentRef);
-    // D423: one title pill format (arrow, zero middle dots).
-    // The machine, then the session after an arrow; a narrow phone panel shows the machine alone (the session part is a span a style can hide).
+    // One title pill format: the machine, then the session after an arrow (a narrow phone shows the machine alone).
     pillLabel.replaceChildren(document.createTextNode(s.host), Object.assign(document.createElement("span"), { className: "ui-follow-session", textContent: ` → ${s.name}` }));
     pillMark.innerHTML = s.iconMarkup ?? makeIcon(FOLLOW_GLYPH.terminal);
-    tuckMark.innerHTML = s.iconMarkup ?? makeIcon(FOLLOW_GLYPH.terminal);
     pill.setAttribute("aria-label", `Switch session, current ${s.host} ${s.name}`);
-    tuckLabel.textContent = `${s.host} → ${s.name}`;
-    tuckPreview.textContent = s.preview ?? "";
   };
+
+  const bodySlot = document.createElement("div");
+  bodySlot.className = "ui-follow-body";
 
   const mountSession = (ref: string): void => {
     if (body && currentRef === ref) return;
@@ -222,338 +246,192 @@ export function createFollowTerminal(host: FollowTerminalHost, initialVariant: F
     emit();
   });
   keysBtn.setAttribute("aria-pressed", "false");
-
-  const pinBtn = actionButton("Keep open when clicking outside", FOLLOW_GLYPH.pin, () => {
-    pinned = !pinned;
-    pinBtn.setAttribute("aria-pressed", String(pinned));
-    pinBtn.dataset.active = pinned ? "true" : "false";
-    pinBtn.dataset.tip = pinned ? "Auto-hide when clicking outside" : "Keep open when clicking outside";
-    emit();
-  });
-  pinBtn.setAttribute("aria-pressed", "false");
-
-  const dockBtn = actionButton("Dock here", FOLLOW_GLYPH.dock, () => {
-    const ref = currentRef;
-    close("pointer");
-    host.onDock(ref);
-  });
-
-  const tuckBtn = actionButton("Tuck mini-card", FOLLOW_GLYPH.tuck, () => {
-    setTucked(!tucked, "pointer");
-  });
-
+  const dockBtn = actionButton("Dock here", FOLLOW_GLYPH.dock, () => dock());
   const moreBtn = actionButton("More actions", ICONS.more, (event) => {
     moreBtn.setAttribute("aria-expanded", "true");
     openWindowMenu(host.stage, moreBtn, [
       ...(host.phone() ? [{ id: "keys", label: capturing ? "Stop sending all keys" : "Send all keys", icon: FOLLOW_GLYPH.keys, run: () => keysBtn.click() }] : []),
-      { id: "console", label: "Open in Console", icon: FOLLOW_GLYPH.terminal, run: () => { const ref = currentRef; close("pointer"); host.onOpenInConsole(ref); } },
       { id: "link", label: "Copy link", icon: FOLLOW_GLYPH.link, run: () => host.onCopyLink(currentRef) },
     ], event.detail ? "pointer" : "keyboard", () => moreBtn.setAttribute("aria-expanded", "false"), { label: "Quick terminal", align: "end", hug: true });
   });
   moreBtn.setAttribute("aria-haspopup", "menu");
   moreBtn.setAttribute("aria-expanded", "false");
-
-  const closeBtn = actionButton("Close quick terminal", ICONS.close, (event) => {
-    close(event.detail ? "pointer" : "keyboard");
-  });
-
-  actions.append(keysBtn, pinBtn, dockBtn, tuckBtn, moreBtn, closeBtn);
+  const closeBtn = actionButton("Close quick terminal", ICONS.close, (event) => close(event.detail ? "pointer" : "keyboard"));
+  actions.append(keysBtn, dockBtn, moreBtn, closeBtn);
   head.append(pill, actions);
 
-  // Session switcher menu (Q2 Option A: one follow-around terminal, title-pill switcher).
+  // The session switcher: one card, one terminal at a time.
   pill.addEventListener("click", (event) => {
     pill.setAttribute("aria-expanded", "true");
     const items = host.sessions().map((s) => ({
       id: s.ref,
       label: `${s.host} → ${s.name}`,
       icon: s.ref === currentRef ? FOLLOW_GLYPH.check : FOLLOW_GLYPH.terminal,
-      run: () => {
-        mountSession(s.ref);
-        body?.focus();
-        emit();
-      },
+      run: () => { mountSession(s.ref); body?.focus(); emit(); },
     }));
     openWindowMenu(host.stage, pill, items, event.detail ? "pointer" : "keyboard", () => pill.setAttribute("aria-expanded", "false"), { label: "Sessions", align: "start", hug: true });
   });
 
-  const bodySlot = document.createElement("div");
-  bodySlot.className = "ui-follow-body";
+  inner.append(head, bodySlot);
+  panel.append(inner);
+  // The eight resize handles: invisible hit strips with the platform cursors (shared `.ui-window-resize` styles).
+  const handles = EDGES.map((edge) => {
+    const handle = document.createElement("div");
+    handle.className = "ui-window-resize ui-follow-resize";
+    handle.dataset.edge = edge;
+    handle.setAttribute("aria-hidden", "true");
+    return handle;
+  });
+  panel.append(...handles);
+  root.append(panel);
 
-  // Resize handle (left edge for drawer, bottom grabber for visor, corner for PiP).
-  const resizeHandle = document.createElement("div");
-  resizeHandle.className = "ui-follow-resize";
-  resizeHandle.setAttribute("aria-hidden", "true");
+  /**
+   * One transparent layer under the card while it is dragged or resized, so nothing under the pointer reacts (no hover, no
+   * click, no cursor change). The pointer is captured by the header or the handle anyway; this layer only stops the page
+   * behind from being restyled. It replaces a root attribute whose selector restyled every element of the page.
+   */
+  const shield = document.createElement("div");
+  shield.className = "ui-follow-shield";
+  shield.setAttribute("aria-hidden", "true");
+  shield.hidden = true;
+  root.prepend(shield);
 
-  // Compact tucked mini-card for iPhone PiP (Q1 Option C).
-  const tuckBar = document.createElement("div");
-  tuckBar.className = "ui-follow-tucked ui-overlay-surface";
-  tuckBar.hidden = true;
-  const tuckExpand = document.createElement("button");
-  tuckExpand.type = "button";
-  tuckExpand.className = "ui-follow-tuck-open";
-  tuckExpand.setAttribute("aria-label", "Expand quick terminal");
-  const tuckMark = document.createElement("span");
-  tuckMark.className = "ui-follow-mark";
-  tuckMark.innerHTML = makeIcon(FOLLOW_GLYPH.terminal);
-  const tuckText = document.createElement("span");
-  tuckText.className = "ui-follow-tuck-text";
-  const tuckLabel = document.createElement("span");
-  tuckLabel.className = "ui-follow-tuck-label";
-  const tuckPreview = document.createElement("span");
-  tuckPreview.className = "ui-follow-tuck-preview";
-  tuckText.append(tuckLabel, tuckPreview);
-  tuckExpand.append(tuckMark, tuckText);
-  tuckExpand.addEventListener("click", () => setTucked(false, "pointer"));
-  const tuckClose = actionButton("Close quick terminal", ICONS.close, () => close("pointer"));
-  tuckBar.append(tuckExpand, tuckClose);
-
-  panel.append(head, bodySlot, resizeHandle);
-  root.append(scrim, panel, tuckBar);
-
-  // ---- Geometry helpers -------------------------------------------------------------------------------------------
-  const applyGeometry = (): void => {
-    const stageRect = host.stage.getBoundingClientRect();
-    const w = Math.max(320, stageRect.width || window.innerWidth);
-    const h = Math.max(320, stageRect.height || window.innerHeight);
-    const isPhone = host.phone();
-    panel.style.removeProperty("width");
-    panel.style.removeProperty("height");
-    panel.style.removeProperty("left");
-    panel.style.removeProperty("top");
-    // On phone, keep the header uncluttered so the title pill ("build-01 -> build") never clips mid-character;
-    // keyboard capture moves into the overflow menu and Pin is desktop-only.
-    keysBtn.hidden = isPhone;
-    pinBtn.hidden = isPhone;
-    tuckBtn.hidden = !(variant === "pip" && isPhone);
-
-    if (variant === "drawer" && !isPhone) {
-      const targetW = drawerWidthPx || Math.round(Math.min(w * 0.75, Math.max(360, w * 0.42)));
-      panel.style.width = `${Math.round(Math.min(w * 0.75, Math.max(360, targetW)))}px`;
-    } else if (variant === "visor") {
-      const minH = isPhone ? 200 : 180;
-      const maxH = Math.round(h * (isPhone ? 0.8 : 0.82));
-      const defaultH = Math.round(h * (isPhone ? 0.48 : 0.42));
-      const targetH = visorHeightPx || defaultH;
-      panel.style.height = `${Math.round(Math.min(maxH, Math.max(minH, targetH)))}px`;
-    } else if (variant === "pip" && !isPhone) {
-      const pw = Math.min(w - 32, Math.max(320, pipRect.w));
-      const ph = Math.min(h - 32, Math.max(200, pipRect.h));
-      if (!pipRect.placed) {
-        pipRect.x = Math.max(16, w - pw - 16);
-        pipRect.y = Math.max(16, h - ph - 16);
-        pipRect.placed = true;
-      } else {
-        pipRect.x = Math.max(12, Math.min(w - pw - 12, pipRect.x));
-        pipRect.y = Math.max(12, Math.min(h - ph - 12, pipRect.y));
-      }
-      panel.style.width = `${Math.round(pw)}px`;
-      panel.style.height = `${Math.round(ph)}px`;
-      panel.style.left = `${Math.round(pipRect.x)}px`;
-      panel.style.top = `${Math.round(pipRect.y)}px`;
-    }
+  // ---- Placing the card ---------------------------------------------------------------------------------------------
+  /** Where the card stands: the remembered box (held to the limits), or the default at the stage's lower right. */
+  const placeFromStore = (): void => {
+    const b = bounds(), l = limits();
+    const share = readRect(storeKey());
+    rect = share ? rectOfShare(share, b, l) : clampRect({ x: b.w - DEFAULT_W - 24, y: b.h - DEFAULT_H - 24, w: DEFAULT_W, h: DEFAULT_H }, b, l);
   };
+  const remember = (): void => { if (!isSheet()) writeRect(storeKey(), shareOf(rect, bounds())); };
 
-  // ---- Compositor-only Spring motion (0 = hidden, 1 = open, 120 fps, zero overshoot) ------------------------------
-  const applyProgress = (p: number): void => {
-    const clamped = Math.max(0, Math.min(1, p));
+  /**
+   * Draws the card for a progress `p` (0 hidden, 1 shown). Without an anchor it fades and rises a little; with one, the
+   * frame is the anchor's box blended to the card's box, with its corners meeting the anchor's, and the content follows it.
+   */
+  const draw = (p: number): void => {
+    const clamped = unit(p);
     const reduce = reducedMotion();
-    if (reduce) {
-      panel.style.transform = "none";
-      panel.style.opacity = String(clamped);
-    } else if (variant === "drawer") {
-      const tx = (1 - clamped) * 100;
-      panel.style.transform = `translate3d(calc(${tx.toFixed(3)}% + ${dragOffset}px), 0, 0)`;
-      panel.style.opacity = String(0.35 + 0.65 * clamped);
-    } else if (variant === "visor") {
-      const ty = -(1 - clamped) * 100;
-      panel.style.transform = `translate3d(0, calc(${ty.toFixed(3)}% + ${dragOffset}px), 0)`;
-      panel.style.opacity = String(0.35 + 0.65 * clamped);
+    // At rest the card is its plain self: the anchor (the palette's box and its copy) has done its work.
+    if (anchor && isOpen && clamped >= 1) clearAnchor();
+    let opacity = clamped, innerOpacity = 1, ghostOpacity = 0;
+    if (isSheet()) {
+      // The sheet comes in from the right edge; a finger moves it directly (sheetOffset), the spring moves it otherwise.
+      const travel = (1 - clamped) * 100;
+      panel.style.transform = reduce ? "none" : `translate3d(calc(${travel.toFixed(3)}% + ${sheetOffset}px), 0, 0)`;
+      opacity = reduce ? clamped : 0.35 + 0.65 * clamped;
+      panel.style.borderRadius = "";
+      inner.style.transform = "";
+    } else if (anchor && !reduce) {
+      const a = anchor.box, w = mix(a.w, rect.w, clamped), h = mix(a.h, rect.h, clamped);
+      const x = mix(a.x, rect.x, clamped), y = mix(a.y, rect.y, clamped);
+      const sx = w / rect.w, sy = h / rect.h;
+      const radius = mix(anchor.radius, radiusPx, clamped);
+      panel.style.transform = `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
+      // A scaled frame stretches its corners: the radius is divided by the scale so on screen they stay round.
+      panel.style.borderRadius = `${(radius / sx).toFixed(2)}px / ${(radius / sy).toFixed(2)}px`;
+      inner.style.transform = `scale(${(1 / sx).toFixed(4)}, ${(1 / sy).toFixed(4)})`;
+      if (anchor.ghost) anchor.ghost.style.transform = inner.style.transform;
+      opacity = 1;
+      innerOpacity = unit((clamped - CONTENT_FROM) / (CONTENT_TO - CONTENT_FROM));
+      ghostOpacity = 1 - unit(clamped / CONTENT_TO);
+    } else if (anchor) {
+      // Reduced motion: the card stays at its own box and the anchor's content crossfades into the terminal.
+      panel.style.transform = `translate(${Math.round(rect.x)}px, ${Math.round(rect.y)}px)`;
+      panel.style.borderRadius = "";
+      inner.style.transform = "";
+      opacity = 1;
+      innerOpacity = clamped;
+      ghostOpacity = 1 - clamped;
     } else {
-      // Emil Kowalski rule: subtle scale (0.95 -> 1) + translateY (12 px -> 0), never scale from 0.
-      const scale = 0.95 + 0.05 * clamped;
-      const ty = (1 - clamped) * 12;
-      panel.style.transform = `translate3d(0, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(4)})`;
-      panel.style.opacity = String(clamped);
+      // A card with nothing to grow from: a small rise and scale (never from nothing), or only a fade for reduced motion.
+      // At rest it is on whole pixels with no scale, so its text is as sharp as a window's.
+      panel.style.transform = reduce || clamped >= 1 ? `translate(${Math.round(rect.x)}px, ${Math.round(rect.y)}px)` : `translate3d(${rect.x}px, ${(rect.y + (1 - clamped) * 8).toFixed(2)}px, 0) scale(${(0.97 + 0.03 * clamped).toFixed(4)})`;
+      panel.style.borderRadius = "";
+      inner.style.transform = "";
     }
-    scrim.style.opacity = String(clamped);
-    if (!isOpen && clamped <= 0.001) {
-      root.hidden = true;
-      root.inert = true;
-      panel.style.willChange = "auto";
-    }
+    panel.style.opacity = String(anchor && !reduce ? Math.min(1, clamped * 4) : opacity);
+    inner.style.opacity = String(innerOpacity);
+    if (anchor?.ghost) anchor.ghost.style.opacity = String(ghostOpacity);
+    if (!isOpen && clamped <= 0.001) hide();
   };
+  /** The card's own corner radius in pixels, read from the style sheet each time the card opens (the UI size changes it). */
+  let radiusPx = 18;
 
-  const spring = new Spring(0, applyProgress, { visualDuration: 0.24 });
-
-  // ---- Outside click auto-hide (when unpinned) --------------------------------------------------------------------
-  scrim.addEventListener("click", () => {
-    if (!pinned && isOpen) close("pointer");
-  });
-
-  // ---- Resize handle (left edge for drawer, bottom for visor, corner for PiP) -------------------------------------
-  resizeHandle.addEventListener("pointerdown", (event) => {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    resizeHandle.setPointerCapture(event.pointerId);
-    document.documentElement.dataset.shellDragging = "resize";
-    const startX = event.clientX;
-    const startY = event.clientY;
-    const startBox = panel.getBoundingClientRect();
-    const stageRect = host.stage.getBoundingClientRect();
-
-    const onMove = (moveEvent: PointerEvent): void => {
-      if (variant === "drawer") {
-        const nextW = startBox.width + (startX - moveEvent.clientX);
-        drawerWidthPx = Math.round(Math.min(stageRect.width * 0.75, Math.max(360, nextW)));
-        panel.style.width = `${drawerWidthPx}px`;
-      } else if (variant === "visor") {
-        const nextH = startBox.height + (moveEvent.clientY - startY);
-        const maxH = stageRect.height * (host.phone() ? 0.8 : 0.82);
-        visorHeightPx = Math.round(Math.min(maxH, Math.max(180, nextH)));
-        panel.style.height = `${visorHeightPx}px`;
-      } else if (variant === "pip" && !host.phone()) {
-        pipRect.w = Math.round(Math.min(stageRect.width - 32, Math.max(320, startBox.width + (moveEvent.clientX - startX))));
-        pipRect.h = Math.round(Math.min(stageRect.height - 32, Math.max(200, startBox.height + (moveEvent.clientY - startY))));
-        panel.style.width = `${pipRect.w}px`;
-        panel.style.height = `${pipRect.h}px`;
-      }
-    };
-    const onEnd = (): void => {
-      delete document.documentElement.dataset.shellDragging;
-      resizeHandle.removeEventListener("pointermove", onMove);
-      resizeHandle.removeEventListener("pointerup", onEnd);
-      resizeHandle.removeEventListener("pointercancel", onEnd);
-    };
-    resizeHandle.addEventListener("pointermove", onMove);
-    resizeHandle.addEventListener("pointerup", onEnd);
-    resizeHandle.addEventListener("pointercancel", onEnd);
-  });
-
-  // ---- PiP drag by header (desktop) with soft edge snap on release ------------------------------------------------
-  head.addEventListener("pointerdown", (event) => {
-    if (variant !== "pip" || host.phone() || event.button !== 0) return;
-    if ((event.target as Element).closest("button")) return;
-    event.preventDefault();
-    head.setPointerCapture(event.pointerId);
-    document.documentElement.dataset.shellDragging = "window";
-    const startX = event.clientX;
-    const startY = event.clientY;
-    const origX = pipRect.x;
-    const origY = pipRect.y;
-    const stageRect = host.stage.getBoundingClientRect();
-
-    const onMove = (moveEvent: PointerEvent): void => {
-      pipRect.x = Math.max(12, Math.min(stageRect.width - pipRect.w - 12, origX + (moveEvent.clientX - startX)));
-      pipRect.y = Math.max(12, Math.min(stageRect.height - pipRect.h - 12, origY + (moveEvent.clientY - startY)));
-      panel.style.left = `${Math.round(pipRect.x)}px`;
-      panel.style.top = `${Math.round(pipRect.y)}px`;
-    };
-    const onEnd = (): void => {
-      delete document.documentElement.dataset.shellDragging;
-      // Soft snap to nearest corner margin if within 28 px of an edge.
-      if (pipRect.x < 40) pipRect.x = 16;
-      else if (stageRect.width - (pipRect.x + pipRect.w) < 40) pipRect.x = stageRect.width - pipRect.w - 16;
-      if (pipRect.y < 40) pipRect.y = 16;
-      else if (stageRect.height - (pipRect.y + pipRect.h) < 40) pipRect.y = stageRect.height - pipRect.h - 16;
-      panel.style.left = `${Math.round(pipRect.x)}px`;
-      panel.style.top = `${Math.round(pipRect.y)}px`;
-      head.removeEventListener("pointermove", onMove);
-      head.removeEventListener("pointerup", onEnd);
-      head.removeEventListener("pointercancel", onEnd);
-    };
-    head.addEventListener("pointermove", onMove);
-    head.addEventListener("pointerup", onEnd);
-    head.addEventListener("pointercancel", onEnd);
-  });
-
-  // ---- Touch swipe-to-dismiss on iPhone (inherits finger velocity via Spring.fling) -------------------------------
-  let touchDrag: { x: number; y: number; t: number; lastX: number; lastY: number; lastT: number; active: boolean } | undefined;
-  panel.addEventListener("touchstart", (event) => {
-    if (!host.phone() || !isOpen || event.touches.length !== 1) return;
-    if (variant !== "drawer" && variant !== "visor") return;
-    const t = event.touches[0]!;
-    const now = performance.now();
-    touchDrag = { x: t.clientX, y: t.clientY, t: now, lastX: t.clientX, lastY: t.clientY, lastT: now, active: false };
-  }, { passive: true });
-  panel.addEventListener("touchmove", (event) => {
-    if (!touchDrag || event.touches.length !== 1) return;
-    const t = event.touches[0]!;
-    const dx = t.clientX - touchDrag.x;
-    const dy = t.clientY - touchDrag.y;
-    if (!touchDrag.active) {
-      if (variant === "drawer" && dx > 14 && dx > Math.abs(dy) * 1.4) touchDrag.active = true;
-      else if (variant === "visor" && dy < -14 && -dy > Math.abs(dx) * 1.4) touchDrag.active = true;
-      else return;
-    }
-    const now = performance.now();
-    touchDrag.lastX = t.clientX;
-    touchDrag.lastY = t.clientY;
-    touchDrag.lastT = now;
-    dragOffset = variant === "drawer" ? Math.max(0, dx) : Math.min(0, dy);
-    applyProgress(1);
-  }, { passive: true });
-  panel.addEventListener("touchend", () => {
-    if (!touchDrag) return;
-    const wasActive = touchDrag.active;
-    const dist = Math.abs(dragOffset);
-    const size = variant === "drawer" ? Math.max(1, panel.offsetWidth) : Math.max(1, panel.offsetHeight);
-    const dt = Math.max(16, performance.now() - touchDrag.t) / 1000;
-    const velocity = -(dist / size) / dt;
-    touchDrag = undefined;
-    if (!wasActive) return;
-    const ratio = Math.min(1, dist / size);
-    dragOffset = 0;
-    if (ratio > 0.28 || Math.abs(velocity) > 1.2) {
-      isOpen = false;
-      spring.value = Math.max(0, 1 - ratio);
-      spring.fling(0, velocity);
-      scheduleSleep();
-      emit();
-    } else {
-      spring.value = Math.max(0, 1 - ratio);
-      spring.fling(1, 0);
-    }
-  }, { passive: true });
-
-  // ---- Lifecycle --------------------------------------------------------------------------------------------------
-  /** Drops the attachment after one grace period, or resumes it when reopened. */
+  /** Starts the one timer that drops a hidden card's terminal, so a card that is not used holds no stream. */
   const scheduleSleep = (): void => {
     body?.setCapturing(false);
     clearTimeout(sleepTimer);
     sleepTimer = window.setTimeout(() => {
       sleepTimer = 0;
-      if (!isOpen) {
-        body?.dispose();
-        body = undefined;
-        bodySlot.replaceChildren();
-        stream = "sleeping";
-        emit();
-      }
+      if (isOpen || fingerDown) return;
+      body?.dispose();
+      body = undefined;
+      bodySlot.replaceChildren();
+      stream = "sleeping";
+      emit();
     }, SLEEP_DELAY_MS);
   };
-
-  const open = (ref?: string, source: "pointer" | "keyboard" = "pointer"): void => {
+  /** The session to show: the one asked for, else the last one, else the first. Nothing when it no longer exists. */
+  const choose = (ref?: string): string | undefined => {
     const sessions = host.sessions();
     const next = ref ?? (sessions.some((session) => session.ref === currentRef) ? currentRef : sessions[0]?.ref);
-    if (!next || !sessions.some((session) => session.ref === next)) return;
+    return next !== undefined && sessions.some((session) => session.ref === next) ? next : undefined;
+  };
+
+  /** Hides the card for good: nothing in it is reachable or running, and an anchor's copy is gone. */
+  const hide = (): void => {
+    root.hidden = true;
+    root.inert = true;
+    panel.style.willChange = "auto";
+    clearAnchor();
+    // Only a card that was running starts the sleep timer; the card built at page load has nothing to put to sleep.
+    if (stream === "live") scheduleSleep();
+  };
+  const clearAnchor = (): void => { anchor?.ghost?.remove(); anchor = undefined; };
+  const setAnchor = (from: MorphAnchor | undefined): void => {
+    clearAnchor();
+    if (!from) return;
+    const o = root.getBoundingClientRect();
+    anchor = { box: { x: from.box.left - o.left, y: from.box.top - o.top, w: Math.max(1, from.box.width), h: Math.max(1, from.box.height) }, radius: from.radius, ...(from.ghost ? { ghost: from.ghost } : {}) };
+    if (from.ghost) {
+      // The copy keeps the anchor's own size at the frame's top left; draw() counter-scales it like the content layer.
+      from.ghost.classList.add("ui-follow-ghost");
+      from.ghost.style.width = `${from.box.width}px`;
+      from.ghost.style.height = `${from.box.height}px`;
+      panel.append(from.ghost);
+    }
+  };
+
+  const spring = new Spring(0, draw, { visualDuration: 0.24 });
+
+  // ---- Opening, closing, sleeping -----------------------------------------------------------------------------------
+  const open = (ref?: string, source: "pointer" | "keyboard" = "pointer", from?: MorphAnchor): void => {
+    const next = choose(ref);
+    if (next === undefined) return;
     clearTimeout(sleepTimer);
     sleepTimer = 0;
     stream = "live";
-    if (!isOpen && document.activeElement instanceof HTMLElement && !root.contains(document.activeElement)) {
-      previousFocus = document.activeElement;
-    }
+    if (!isOpen && document.activeElement instanceof HTMLElement && !root.contains(document.activeElement)) previousFocus = document.activeElement;
     mountSession(next);
     body?.setCapturing(capturing);
     isOpen = true;
-    tucked = false;
-    tuckBar.hidden = true;
-    panel.hidden = false;
     root.hidden = false;
     root.inert = false;
-    applyGeometry();
+    root.dataset.sheet = String(isSheet());
+    panel.style.borderRadius = "";
+    radiusPx = parseFloat(getComputedStyle(panel).borderTopLeftRadius) || 18;
+    if (!isSheet()) placeFromStore();
+    setAnchor(isSheet() ? undefined : from);
+    sheetOffset = 0;
     panel.style.willChange = "transform, opacity";
-    const instant = source === "keyboard";
+    applySize();
+    // A morph out of the palette plays for every open (D428 names it); other keyboard opens are instant.
+    const instant = source === "keyboard" && !from;
     spring.configure({ visualDuration: reducedMotion() ? 0.12 : 0.24 });
+    if (spring.value >= 1) spring.value = 0;
+    // The first painted frame is already the start of the motion (the anchor's box, or a small rise), never the unstyled card.
+    if (!instant) draw(spring.value);
     spring.set(1, instant);
     emit();
     body?.focus();
@@ -562,51 +440,196 @@ export function createFollowTerminal(host: FollowTerminalHost, initialVariant: F
   const close = (source: "pointer" | "keyboard" = "pointer"): void => {
     if (!isOpen) return;
     isOpen = false;
-    tucked = false;
-    tuckBar.hidden = true;
-    const instant = source === "keyboard";
-    spring.configure({ visualDuration: reducedMotion() ? 0.12 : 0.2 });
-    spring.set(0, instant);
-    if (instant) {
-      root.hidden = true;
-      root.inert = true;
-      panel.style.willChange = "auto";
-    }
-    scheduleSleep();
+    // Leaving is shorter than arriving, and a keyboard close is instant.
+    spring.configure({ visualDuration: reducedMotion() ? 0.12 : 0.18 });
+    spring.set(0, source === "keyboard");
     emit();
-    if (previousFocus && previousFocus.isConnected) previousFocus.focus({ preventScroll: true });
+    if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
     previousFocus = null;
   };
 
-  const toggle = (source: "pointer" | "keyboard" = "pointer"): void => {
-    if (isOpen && !tucked) close(source);
-    else open(undefined, source);
+  const toggle = (source: "pointer" | "keyboard" = "pointer"): void => { if (isOpen) close(source); else open(undefined, source); };
+
+  /** Writes the box's size and place (desktop) after it was placed, resized or the window changed. */
+  const applySize = (): void => {
+    if (isSheet()) { panel.style.width = ""; panel.style.height = ""; return; }
+    panel.style.width = `${Math.round(rect.w)}px`;
+    panel.style.height = `${Math.round(rect.h)}px`;
+    if (!anchor && spring.value >= 1) draw(1);
   };
 
-  const setVariant = (next: FollowVariant): void => {
-    variant = next;
-    if (isOpen) {
-      applyGeometry();
-      applyProgress(spring.value);
+  // ---- Dragging by the header, with the window row's drop preview at a column edge ---------------------------------
+  head.addEventListener("pointerdown", (event) => {
+    if (isSheet() || event.button !== 0 || !isOpen || (event.target as Element).closest("button")) return;
+    event.preventDefault();
+    head.setPointerCapture(event.pointerId);
+    const startX = event.clientX, startY = event.clientY, from = { ...rect }, b = bounds(), l = limits();
+    let moved = false;
+    const onMove = (move: PointerEvent): void => {
+      const dx = move.clientX - startX, dy = move.clientY - startY;
+      if (!moved) {
+        if (Math.hypot(dx, dy) < DRAG_SLOP) return;
+        moved = true;
+        shield.style.cursor = "grabbing";
+        shield.hidden = false;
+        panel.dataset.dragging = "";
+        // The row shows where the card would dock when the pointer is at a column edge; the same drop preview a window gets.
+        host.beginDockDrag(currentRef, sessionFor(currentRef).name, move);
+      }
+      rect = moveRect(from, dx, dy, b, l);
+      // Only a transform moves the card: no layout, no repaint of its content.
+      panel.style.transform = `translate3d(${Math.round(rect.x)}px, ${Math.round(rect.y)}px, 0)`;
+    };
+    const onEnd = (): void => {
+      head.removeEventListener("pointermove", onMove);
+      head.removeEventListener("pointerup", onEnd);
+      head.removeEventListener("pointercancel", onEnd);
+      shield.hidden = true;
+      delete panel.dataset.dragging;
+      if (!moved) return;
+      // At rest the card is a whole-pixel 2D translate, so its text is sharp (a 3D layer rasterises it soft).
+      panel.style.transform = `translate(${Math.round(rect.x)}px, ${Math.round(rect.y)}px)`;
+      remember();
+    };
+    head.addEventListener("pointermove", onMove);
+    head.addEventListener("pointerup", onEnd);
+    head.addEventListener("pointercancel", onEnd);
+  });
+
+  // ---- Resizing from the eight edges and corners ---------------------------------------------------------------------
+  for (const handle of handles) {
+    const edge = handle.dataset.edge as Edge8;
+    handle.addEventListener("pointerdown", (event) => {
+      if (isSheet() || event.button !== 0 || !isOpen) return;
+      event.preventDefault();
+      event.stopPropagation();
+      handle.setPointerCapture(event.pointerId);
+      shield.style.cursor = getComputedStyle(handle).cursor;
+      shield.hidden = false;
+      const startX = event.clientX, startY = event.clientY, from = { ...rect }, b = bounds(), l = limits();
+      // One size per animation frame, whatever the pointer's rate: each size lays the terminal out once (#691, D427).
+      let frame = 0, last: PointerEvent | undefined;
+      const apply = (): void => {
+        cancelAnimationFrame(frame);
+        frame = 0;
+        if (!last) return;
+        rect = resizeRect(edge, from, last.clientX - startX, last.clientY - startY, b, l);
+        last = undefined;
+        panel.style.width = `${Math.round(rect.w)}px`;
+        panel.style.height = `${Math.round(rect.h)}px`;
+        panel.style.transform = `translate(${Math.round(rect.x)}px, ${Math.round(rect.y)}px)`;
+      };
+      const onMove = (move: PointerEvent): void => {
+        last = move;
+        frame ||= requestAnimationFrame(apply);
+      };
+      const onEnd = (): void => {
+        handle.removeEventListener("pointermove", onMove);
+        handle.removeEventListener("pointerup", onEnd);
+        handle.removeEventListener("pointercancel", onEnd);
+        apply();
+        shield.hidden = true;
+        remember();
+        emit();
+      };
+      handle.addEventListener("pointermove", onMove);
+      handle.addEventListener("pointerup", onEnd);
+      handle.addEventListener("pointercancel", onEnd);
+    });
+  }
+
+  // ---- Docking: the card flies into the tile it becomes ---------------------------------------------------------------
+  const dock = (landing?: object): void => {
+    if (!isOpen) return;
+    const ref = currentRef;
+    isOpen = false;
+    const id = host.onDock(ref, landing);
+    previousFocus = null;
+    const finish = (): void => { spring.configure({ visualDuration: reducedMotion() ? 0.12 : 0.24 }); spring.set(0, false); emit(); };
+    if (isSheet() || !id) { finish(); return; }
+    // The tile exists once the host has laid it out; the card shrinks into its box (frame, radius and place), and the
+    // terminal inside fades out as the real window's own content takes over.
+    requestAnimationFrame(() => {
+      const tile = host.tileBox(id);
+      if (tile && !reducedMotion()) {
+        const o = root.getBoundingClientRect();
+        clearAnchor();
+        anchor = { box: { x: tile.left - o.left, y: tile.top - o.top, w: Math.max(1, tile.width), h: Math.max(1, tile.height) }, radius: tile.radius };
+      }
+      finish();
+    });
+  };
+
+  // ---- A phone's sheet follows the finger ---------------------------------------------------------------------------
+  const peek = (progress: number): void => {
+    if (!isSheet()) return;
+    const next = choose();
+    if (next === undefined) return;
+    if (!fingerDown) {
+      fingerDown = true;
+      if (!isOpen) {
+        clearTimeout(sleepTimer);
+        stream = "live";
+        mountSession(next);
+        root.hidden = false;
+        root.inert = false;
+        root.dataset.sheet = "true";
+        panel.style.willChange = "transform, opacity";
+        applySize();
+      }
     }
+    spring.value = unit(progress);
+    draw(spring.value);
+  };
+  const settle = (shouldOpen: boolean, velocity = 0): void => {
+    if (!fingerDown) return;
+    fingerDown = false;
+    const wasOpen = isOpen;
+    isOpen = shouldOpen;
+    sheetOffset = 0;
+    spring.configure({ visualDuration: reducedMotion() ? 0.12 : 0.2 });
+    // A fling carries the finger's speed (Spring.fling is critically damped: it never passes its end).
+    if (reducedMotion() || !velocity) spring.set(shouldOpen ? 1 : 0, false);
+    else spring.fling(shouldOpen ? 1 : 0, velocity / Math.max(1, panel.offsetWidth) * 1000);
+    if (shouldOpen && !wasOpen) body?.focus();
     emit();
   };
-
-  const setTucked = (next: boolean, source: "pointer" | "keyboard" = "pointer"): void => {
-    if (variant !== "pip" || !host.phone()) return;
-    if (!isOpen && next) {
-      open(undefined, source);
-      if (!isOpen) return;
+  // Dragging the open sheet to the right takes it away; it follows the finger 1:1 and leaves from there.
+  let touchDrag: { x: number; y: number; t: number; active: boolean } | undefined;
+  panel.addEventListener("touchstart", (event) => {
+    if (!isSheet() || !isOpen || event.touches.length !== 1) return;
+    const t = event.touches[0]!;
+    touchDrag = { x: t.clientX, y: t.clientY, t: performance.now(), active: false };
+  }, { passive: true });
+  panel.addEventListener("touchmove", (event) => {
+    if (!touchDrag || event.touches.length !== 1) return;
+    const t = event.touches[0]!, dx = t.clientX - touchDrag.x, dy = t.clientY - touchDrag.y;
+    if (!touchDrag.active) {
+      if (dx > 14 && dx > Math.abs(dy) * 1.4) touchDrag.active = true; else return;
     }
-    tucked = next;
-    panel.hidden = tucked;
-    scrim.hidden = tucked;
-    tuckBar.hidden = !tucked;
-    if (!tucked) body?.focus();
-    emit();
-  };
+    fingerDown = true;
+    sheetOffset = Math.max(0, dx);
+    draw(1);
+  }, { passive: true });
+  panel.addEventListener("touchend", () => {
+    if (!touchDrag) return;
+    const was = touchDrag;
+    touchDrag = undefined;
+    if (!was.active) return;
+    const dist = sheetOffset, size = Math.max(1, panel.offsetWidth), elapsed = Math.max(16, performance.now() - was.t);
+    const away = dist / size > 0.28 || dist / elapsed > 0.9;
+    // The offset becomes progress so the spring carries on from where the finger let go.
+    spring.value = 1 - dist / size;
+    sheetOffset = 0;
+    settle(!away, away ? -(dist / elapsed) : 0);
+  }, { passive: true });
 
-  const onResize = (): void => { if (isOpen) applyGeometry(); };
+  const onResize = (): void => {
+    if (!isOpen || isSheet()) return;
+    rect = clampRect(rect, bounds(), limits());
+    applySize();
+    draw(spring.value);
+  };
   window.addEventListener("resize", onResize);
 
   return {
@@ -615,9 +638,10 @@ export function createFollowTerminal(host: FollowTerminalHost, initialVariant: F
     open,
     close,
     toggle,
-    setVariant,
-    setTucked,
-    state: () => ({ open: isOpen, variant, ref: currentRef, pinned, capturing, tucked, stream }),
+    dock,
+    peek,
+    settle,
+    state,
     dispose() {
       clearTimeout(sleepTimer);
       window.removeEventListener("resize", onResize);

@@ -14,8 +14,8 @@ export interface WindowTarget {
   readonly ref: string;
 }
 
-/** Where to place a target opened from a view or palette. */
-export type WindowPlacement = "current" | "beside";
+/** Where to place a target opened from a view or palette. `follow` shows a list's choice in the one window beside the list. */
+export type WindowPlacement = "current" | "beside" | "below" | "split-right" | "split-down" | "follow";
 
 /** Maps a reference to the unescaped route suffix in its section. */
 export interface WindowRoute {
@@ -31,8 +31,10 @@ export interface ViewContext {
   readonly stage: HTMLElement;
   readonly pill: HTMLButtonElement;
   readonly signal: AbortSignal;
-  setTitle(title: string, parent?: string): void;
-  setHeading(heading?: string): void;
+  /** Names the window. `parent` is a dimmed breadcrumb before the name and `session` a dimmed part after it. */
+  setTitle(title: string, parent?: string, session?: string): void;
+  /** Gives the page its own H1. Without this, the H1 is the window's name. */
+  setPageHeading(heading: string): void;
   setIcon(icon: string): void;
   setStatus(status: WindowStatus): void;
   setActions(actions: readonly CapsuleAction[]): void;
@@ -62,9 +64,21 @@ export interface WindowDefinition {
   readonly route?: WindowRoute;
   /** A route whose authority stays in this mount must never be offered as a shareable link. */
   readonly shareable?: false;
+  /** Places this page among the others of its section in the sidebar: lower first, 50 when left out. */
+  readonly order?: number;
+  /** The list whose choice this shows: its row opens the list as well, with this beside it. */
+  readonly list?: string;
+  /** The page a wide screen opens for the section's own name. Without one, the section's root page opens. */
+  readonly landing?: boolean;
+  /** A page that only a phone offers (its tab bar's own choices). */
+  readonly phoneOnly?: boolean;
   readonly persist?: boolean;
   /** A terminal or remote desktop fills the body and owns its own scroll surface. */
   readonly interactive?: boolean;
+  /** The view draws its own H1 (a document), so the frame shows none. */
+  readonly ownHeading?: boolean;
+  /** What a split of this window opens. Without this, the split shows the same target again. */
+  readonly splitTarget?: (ref: string) => WindowTarget;
   /** Supplies a navigation entry for a supported live target. */
   readonly navigation?: () => string | undefined;
   mount(context: ViewContext): MountedView | Promise<MountedView>;

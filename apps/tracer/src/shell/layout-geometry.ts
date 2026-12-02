@@ -45,8 +45,8 @@ export type StripDrop =
   | { readonly type: "workspace"; readonly id: string }
   | { readonly type: "layout"; readonly destination: ShellDestination };
 
-/** A drag destination and its visible preview rectangle. */
-export interface StripPreview { readonly drop: StripDrop; readonly rect: StripRect }
+/** A drag destination, its visible preview rectangle and the first column that steps aside for a new one. */
+export interface StripPreview { readonly drop: StripDrop; readonly rect: StripRect; readonly part?: number }
 
 /** Limit external logical sizes before multiplying. */
 function pixels(value: number): number {
@@ -134,47 +134,42 @@ export function nearestColumn(frame: StripFrame, offset: number): ColumnBox | un
     !nearest || Math.abs(column.snap - offset) < Math.abs(nearest.snap - offset) ? column : nearest, undefined);
 }
 
-/** Find the next distinct stop in the requested direction. */
-export function stepColumn(frame: StripFrame, offset: number, forward: boolean): ColumnBox | undefined {
-  if (forward) return frame.columns.find(({ snap }) => snap > offset + 1) ?? nearestColumn(frame, offset);
-  for (let index = frame.columns.length - 1; index >= 0; index--) {
-    const column = frame.columns[index]!;
-    if (column.snap < offset - 1) return column;
-  }
-  return nearestColumn(frame, offset);
-}
-
 /** Check a half-open rectangle so the next adjacent box owns its shared edge. */
 function hit(rect: StripRect, x: number, y: number): boolean {
   return x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height;
 }
 
 /** Highlight where a whole column would land and refuse an unchanged single-window move. */
-function columnPreview(frame: StripFrame, index: number, scroll: number, moving?: string): StripPreview | undefined {
+function columnPreview(frame: StripFrame, index: number, scroll: number, width: number, moving?: string): StripPreview | undefined {
   const before = frame.columns[index];
   const after = frame.columns[index - 1];
   if ([before, after].some((item) => item?.windows.length === 1 && item.windows[0]?.window.id === moving)) return undefined;
   const { inner } = frame;
   const next = before?.rect.x ?? (after ? after.rect.x + after.rect.width : inner.x);
-  const width = inner.width / 4;
   return {
     drop: { type: "layout", destination: before ? { type: "before", anchor: before.id } : { type: "end" } },
+    part: index,
     rect: { ...inner, width, x: Math.max(inner.x, Math.min(next - scroll, inner.x + inner.width - width)) },
   };
 }
 
-/** Query the committed frame without changing any saved sizes or window identities. */
-export function previewStrip(frame: StripFrame, x: number, y: number, scroll: number, scrollTop: (id: string) => number, moving?: string): StripPreview | undefined {
+/**
+ * Query the committed frame without changing any saved sizes or window identities. With `edge`, in pixels, only that much
+ * of a column's sides takes a drop: a floating card docks there and is only moved anywhere else.
+ */
+export function previewStrip(frame: StripFrame, x: number, y: number, scroll: number, scrollTop: (id: string) => number, moving?: string, width = frame.inner.width / 4, edge?: number): StripPreview | undefined {
   if (!hit(frame.surface, x, y)) return undefined;
   if (moving && y < 24) return { drop: { type: "maximise" }, rect: frame.surface };
   if (frame.covering) return undefined;
   const trackX = x + scroll;
   for (const [index, column] of frame.columns.entries()) {
     const rect = column.rect;
-    if (trackX < rect.x) return columnPreview(frame, index, scroll, moving);
+    if (trackX < rect.x) return columnPreview(frame, index, scroll, width, moving);
     if (trackX >= rect.x + rect.width) continue;
     const across = (trackX - rect.x) / rect.width;
-    if (across < 0.22 || across > 0.78) return columnPreview(frame, index + Number(across > 0.5), scroll, moving);
+    const zone = Math.min(0.22, (edge ?? Infinity) / rect.width);
+    if (edge !== undefined && across >= zone && across <= 1 - zone) return undefined;
+    if (across < zone || across > 1 - zone) return columnPreview(frame, index + Number(across > 0.5), scroll, width, moving);
     const top = scrollTop(column.id);
     const window = column.windows.find((item) => hit(item.rect, trackX, y + top));
     if (!window || window.window.id === moving) return undefined;
@@ -186,5 +181,6 @@ export function previewStrip(frame: StripFrame, x: number, y: number, scroll: nu
       rect: type === "centre" ? box : { ...box, y: box.y + (type === "below" ? box.height / 2 : 0), height: box.height / 2 },
     };
   }
-  return columnPreview(frame, frame.columns.length, scroll, moving);
+  // Past the last column a floating card is only put down.
+  return edge !== undefined ? undefined : columnPreview(frame, frame.columns.length, scroll, width, moving);
 }

@@ -31,14 +31,14 @@ function targetOf(machine: HostEntry, entry: Entry): WindowTarget {
 /** Registers the capability-gated desktop inventory and the app and screen routes. */
 export function registerDesktopWindows(registry: WindowRegistry, sessions: SessionService, adapter: AppWindowsAdapter): void {
   registry.register({
-    section: "app-windows", kind: "inventory", title: "App windows", icon: lineIcon(SECTION_ICON.windows!),
+    section: "app-windows", kind: "inventory", title: "Screen sharing", icon: SECTION_ICON.windows!,
     navigation: () => adapter.available() ? "" : undefined,
     route: suffixRoute([]),
     mount: (context) => mountDesktop(context, sessions, adapter),
   });
   for (const kind of ["app", "screen"]) {
     registry.register({
-      section: "app-windows", kind, title: kind === "app" ? "App window" : "Screen", icon: lineIcon(SECTION_ICON.windows!),
+      section: "app-windows", kind, title: kind === "app" ? "App" : "Screen", icon: SECTION_ICON.windows!,
       interactive: true,
       persist: false,
       route: {
@@ -56,8 +56,8 @@ async function mountDesktop(context: ViewContext, sessions: SessionService, adap
   if (context.signal.aborted) return { dispose() {} };
   if (!adapter.available()) {
     context.body.textContent = adapter.serverCan()
-      ? "App windows are off. Turn them on in Settings, then open this window again."
-      : "This server does not offer app windows.";
+      ? "Screen sharing is off. Turn it on in Settings, then open this window again."
+      : "This server does not offer screen sharing.";
     return { dispose() {} };
   }
   const machines = new Machines(adapter.connection, () => sessions.hosts().filter((host) => !host.state));
@@ -71,7 +71,7 @@ async function mountDesktop(context: ViewContext, sessions: SessionService, adap
 /** Shows one real snapshot per user request. The desktop protocol has no change subscription for this list. */
 function mountInventory(context: ViewContext, machines: Machines, sessions: SessionService): MountedView {
   const heading = document.createElement("h1");
-  heading.textContent = "App windows";
+  heading.textContent = "Screen sharing";
   const refresh = document.createElement("button");
   refresh.className = "ui-button";
   refresh.type = "button";
@@ -99,11 +99,11 @@ function mountInventory(context: ViewContext, machines: Machines, sessions: Sess
     const groups: ListGroup[] = hosts.map((machine) => {
       const state = machines.state(machine.id);
       const entries = state?.inventory ? [...state.inventory.windows, ...state.inventory.screens] : [];
-      const detail = machine.direct === false ? "Add this host again to open app windows."
-        : state?.status === "error" ? "Could not get app windows. Check the host and refresh."
+      const detail = machine.direct === false ? "Add this host again to use screen sharing."
+        : state?.status === "error" ? "Could not get screens and apps. Check the host and refresh."
         : state?.inventory?.permissions.screenRecording === false ? "Allow Screen Recording on this Mac."
-        : state?.status === "ready" ? "No app windows or screens."
-        : "Looking for app windows and screens.";
+        : state?.status === "ready" ? "No screens or apps."
+        : "Looking for screens and apps.";
       const items = entries.map((entry) => {
         const target = targetOf(machine, entry);
         next.set(target.ref, target);
@@ -114,7 +114,7 @@ function mountInventory(context: ViewContext, machines: Machines, sessions: Sess
     });
     targets = next;
     notice.hidden = hosts.length > 0;
-    notice.textContent = hosts.length ? "" : "No Macs are available for app windows.";
+    notice.textContent = hosts.length ? "" : "No Macs are available for screen sharing.";
     list.set(groups, list.selected);
   };
   const offMachines = machines.onChange(paint);
@@ -148,7 +148,7 @@ async function mountSource(context: ViewContext, machines: Machines, sessions: S
     if (!source || binding || connecting || context.signal.aborted) return;
     const machine = machines.streamable().find((host) => host.id === source.hostId);
     if (!machine || machine.direct === false) {
-      notice.textContent = machine?.direct === false ? "Add this host again to open app windows." : "This Mac is unavailable. Check its connection and try again.";
+      notice.textContent = machine?.direct === false ? "Add this host again to use screen sharing." : "This Mac is unavailable. Check its connection and try again.";
       retry.hidden = machine?.direct === false;
       return;
     }

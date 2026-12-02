@@ -16,7 +16,7 @@ function pageTarget(page: string, heading = ""): WindowTarget {
 /** Registers the documentation index, its pages and heading links. */
 export function registerDocs(registry: WindowRegistry, toast: ToastController): void {
   registry.register({
-    section: "docs", kind: "page", title: "Docs", icon: lineIcon(viewIcon("docs")), navigation: () => "",
+    section: "docs", kind: "page", title: "Docs", ownHeading: true, icon: lineIcon(viewIcon("docs")), navigation: () => "",
     route: {
       format(ref) {
         const [page, heading] = ref.split("#");
@@ -38,7 +38,10 @@ export function registerDocs(registry: WindowRegistry, toast: ToastController): 
       const slug = page || "index";
       const { mountDocsReader } = await onDemand(() => import("../../canvas/docs/docs-body.on-demand"));
       if (context.signal.aborted) return { dispose() {} };
+      // The page scrolls in the window's own content, so the header's blur, the bars' blur and the title pill work as on any page.
+      context.body.classList.add("sh-docs");
       const stop = mountDocsReader({
+        scroller: context.body,
         open(next, id) {
           if (!PAGE.test(next)) return false;
           context.open(pageTarget(next, id));

@@ -15,7 +15,7 @@ const sizes = [
 /** Machine Settings pages whose rows this spec measures. */
 const pages = [
   { id: "new-machines", title: "New Machines", count: 5 },
-  { id: "app-windows", title: "App Windows", count: 1 },
+  { id: "app-windows", title: "Screen Sharing", count: 1 },
 ] as const;
 
 /** Opens and centers one Machines Settings window before measuring or taking its screenshot. */

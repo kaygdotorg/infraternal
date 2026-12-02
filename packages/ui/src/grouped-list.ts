@@ -20,6 +20,8 @@ import { attachRowMenu, type RowAction, type RowMenu } from "./row-menu";
 export interface ListItem {
   id: string;
   title: string;
+  /** The title drawn with more than words (chips in a sentence). `title` stays its words, for search and speech. */
+  content?: () => Node;
   detail?: string;
   trailing?: string;
   icon?: string;
@@ -132,7 +134,8 @@ export function createGroupedList(options: GroupedListOptions): GroupedList {
     text.className = "ui-grouped-text";
     const title = document.createElement("span");
     title.className = "ui-grouped-title";
-    title.textContent = item.title;
+    if (item.content) { title.append(item.content()); title.setAttribute("aria-label", item.title); title.setAttribute("role", "img"); }
+    else title.textContent = item.title;
     text.append(title);
     if (item.detail) { const detail = document.createElement("span"); detail.className = "ui-grouped-detail"; detail.textContent = item.detail; text.append(detail); }
     leaf.append(text);

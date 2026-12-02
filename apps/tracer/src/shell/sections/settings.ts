@@ -8,6 +8,7 @@ import { heading as settingsHeading } from "../../../../../packages/ui/src/setti
 import { onRoutesSource } from "../../canvas/mesh/networks";
 import { SETTINGS_MAP } from "../../canvas/settings-rows/catalog";
 import { ICON_OF, spots, type Spot } from "../../canvas/settings-rows/model";
+import { ICON, SECTION_ICON } from "../../canvas/views/icons";
 import type { RowsSource } from "../../canvas/settings-rows/source";
 import { onUpdatesSource } from "../../canvas/updates/source";
 import type { SettingsPanelContext } from "../../canvas/views/settings-body.on-demand";
@@ -20,7 +21,7 @@ import { appShellEnabled } from "../preferences";
 import { setAppShellEnabled } from "../preferences.on-demand";
 import type { MountedView, ViewContext, WindowPlacement, WindowRegistry, WindowTarget } from "../registry";
 import { suffixRoute } from "../route";
-import { quickTerminalEnabled, quickTerminalShape, setQuickTerminalEnabled, setQuickTerminalShape } from "./quick-terminal";
+import { quickTerminalEnabled, setQuickTerminalEnabled } from "./quick-terminal";
 import { mountFrameMeter } from "../settings-meter";
 
 /** The existing signed-in Settings services and the shell's opener. */
@@ -59,17 +60,16 @@ function pathFor({ comp, group }: Spot): readonly string[] {
   return [comp.id, group.id];
 }
 
+/** A page's own mark where its component's mark would repeat its neighbour's. */
+const iconFor = ({ comp, group }: Spot): string =>
+  group.id === "layout" ? ICON.views : group.id === "typing" ? SECTION_ICON.shortcuts! : group.id === "hosts" ? ICON.host : ICON_OF[comp.icon];
+
+/** Appearance first, then the pages in their catalog order, and what the app is at the end. */
+const orderFor = ({ comp }: Spot): number => comp.id === "appearance" ? 10 : comp.id === "about" ? 90 : 60;
+
 /** Opens a setting row at the end of its page address. */
 function targetFor(spot: Spot, row = ""): WindowTarget {
   return { section: "settings", kind: kindFor(spot), ref: row };
-}
-
-/** Starts a page body, including its own information heading. */
-function heading(body: HTMLElement, title: string): void {
-  const node = document.createElement("h1");
-  node.className = "sh-h1";
-  node.textContent = title;
-  body.append(node);
 }
 
 /** Stable group links within the live Themes page. */
@@ -77,25 +77,6 @@ const THEME_GROUPS = new Map([
   ["ui-size", "UI size"], ["colour", "Colour"], ["backgrounds", "Backgrounds"],
   ["windows", "Window materials"], ["accent", "Accent colour"], ["fonts", "Fonts"],
 ]);
-
-/** Updates the existing frame pill on scroll when a new section passes under the title. */
-function followHeading(context: ViewContext): void {
-  let current: string | undefined;
-  context.body.addEventListener("scroll", () => {
-    const { body } = context;
-    const top = body.getBoundingClientRect().top;
-    const edge = Math.max(top, body.querySelector("h1")?.getBoundingClientRect().bottom ?? top) + 8;
-    const atEnd = body.scrollTop + body.clientHeight >= body.scrollHeight - 2;
-    let next: string | undefined;
-    if (body.scrollTop > 8) for (const node of body.querySelectorAll<HTMLElement>(".ui-ts-title, .ui-kv-group")) {
-      if (!node.getClientRects().length) continue;
-      if (atEnd || node.getBoundingClientRect().top <= edge) next = node.textContent ?? undefined;
-    }
-    if (current === next) return;
-    current = next;
-    context.setHeading(next);
-  }, { passive: true, signal: context.signal });
-}
 
 /** Lets the shell choose window edges through a shared setting row. */
 function mountWindowEdges(body: HTMLElement, edges: NonNullable<SettingsDependencies["windowEdges"]>): () => void {
@@ -162,7 +143,6 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
 
   /** Builds the pages index with the shared grouped list and its D425 filter. */
   const overview = (context: ViewContext): MountedView => {
-    heading(context.body, "Settings");
     const definitions = new Map<string, WindowTarget>();
     const developer = { section: "settings", kind: "developer", ref: "" };
     /** Opens the selected item in the shell. */
@@ -192,12 +172,12 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
           if (!supported(spot)) return [];
           const id = kindFor(spot);
           definitions.set(id, targetFor(spot));
-          return [{ id, title: titleFor(spot), icon: ICON_OF[comp.icon] }];
+          return [{ id, title: titleFor(spot), icon: iconFor(spot) }];
         });
         return items.length ? [{ id: comp.id, heading: comp.title, items }] : [];
       });
       definitions.set("developer", developer);
-      groups.push({ id: "developer", items: [{ id: "developer", title: "Developer", icon: ICONS.gear }] });
+      groups.push({ id: "developer", items: [{ id: "developer", title: "Developer", icon: ICONS.code }] });
       if (deps.phoneBar) {
         definitions.set("tab-bar", tabBarTarget);
         groups.push({ id: "tab-bar", items: [{ id: "tab-bar", title: "Tab bar", icon: ICONS.gear }] });
@@ -218,24 +198,22 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
 
   registry.register({
     section: "settings", kind: "overview", title: "Settings", icon: ICONS.gear,
-    route: suffixRoute([]), navigation: () => "", mount: overview,
+    route: suffixRoute([]), navigation: () => "", order: 0, mount: overview,
   });
   if (deps.phoneBar) {
     const bar = deps.phoneBar;
     registry.register({
-      section: tabBarTarget.section, kind: tabBarTarget.kind, title: "Tab bar", icon: ICONS.gear,
+      section: tabBarTarget.section, kind: tabBarTarget.kind, title: "Tab bar", icon: ICONS.gear, order: 95, phoneOnly: true,
       route: suffixRoute(["tab-bar"]), navigation: () => "",
       mount(context) {
-        heading(context.body, "Tab bar");
         return { dispose: mountPhoneTabs(context.body, bar) };
       },
     });
   }
   registry.register({
-    section: "settings", kind: "developer", title: "Developer", icon: ICONS.gear,
+    section: "settings", kind: "developer", title: "Developer", icon: ICONS.code, order: 80,
     route: suffixRoute(["developer"]), navigation: () => "",
     mount(context) {
-      heading(context.body, "Developer");
       const group = createInsetGroup("Meters");
       const shell = createInsetGroup();
       const shellSwitch = createSettingRow({
@@ -257,25 +235,17 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         spec: { kind: "switch", default: false },
         onSave: (on) => setQuickTerminalEnabled(on === true),
       });
-      const shape = createSettingRow({
-        id: "quick-terminal-shape", title: "Quick Terminal shape", explain: "", layout: "inline", value: quickTerminalShape(),
-        spec: { kind: "choice", default: "drawer", options: [
-          { id: "drawer", label: "Drawer" }, { id: "visor", label: "Visor" }, { id: "pip", label: "Floating" },
-        ] },
-        onSave: (choice) => setQuickTerminalShape(String(choice)),
-      });
-      shape.root.classList.add("ui-list-tint");
       drawer.root.classList.add("ui-list-tint");
       row.root.classList.add("ui-list-tint");
       shellSwitch.root.classList.add("ui-list-tint");
       group.card.append(row.root);
-      shell.card.append(shellSwitch.root, drawer.root, shape.root);
+      shell.card.append(shellSwitch.root, drawer.root);
       if (shellSwitch.note) shell.root.append(shellSwitch.note);
       context.body.append(shell.root, group.root);
       /** Matches the meter state when another Developer window changes it. */
       const sync = (): void => { row.set(Boolean(stopMeter)); };
       meterListeners.add(sync);
-      return { dispose() { meterListeners.delete(sync); shellSwitch.dispose(); drawer.dispose(); shape.dispose(); row.dispose(); } };
+      return { dispose() { meterListeners.delete(sync); shellSwitch.dispose(); drawer.dispose(); row.dispose(); } };
     },
   });
 
@@ -287,7 +257,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
     /** Checks the current capability before allowing a route or its setting row. */
     const isAvailable = (): boolean => available().some((item) => kindFor(item) === kind);
     registry.register({
-      section: "settings", kind, title, icon: ICON_OF[comp.icon],
+      section: "settings", kind, title, icon: iconFor(spot), order: orderFor(spot), landing: group.themes === true,
       navigation: () => isAvailable() ? "" : undefined,
       route: {
         format: route.format,
@@ -300,7 +270,6 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         },
       },
       async mount(context) {
-        heading(context.body, title);
         context.setTitle(title, comp.title);
         if (!isAvailable()) {
           status(context.body, "This setting is unavailable.");
@@ -319,7 +288,6 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
           loading.remove();
           const livePage: Spot = group.id === "typing" ? { comp, group: { ...group, panel: "shortcuts" } } : spot;
           const stop = body.renderGroup(deps, context.body, context.id, livePage, () => context.body.isConnected, themes && ((pane) => themes.mountShellThemeEditor(pane, context.stage)));
-          followHeading(context);
           const frame = context.target.ref ? requestAnimationFrame(() => {
             if (context.signal.aborted) return;
             const ref = context.target.ref;
@@ -347,7 +315,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
     const rows = deps.rows.outline?.entries() ?? [];
     return [
       ...live.flatMap((spot) => {
-        const icon = ICON_OF[spot.comp.icon];
+        const icon = iconFor(spot);
         const page = entry(titleFor(spot), icon, targetFor(spot), spot.comp.title);
         if (!spot.group.themes) return [page];
         return [page, ...Array.from(THEME_GROUPS, ([id, label]) => entry(label, icon, targetFor(spot, id), "Appearance"))];
@@ -358,7 +326,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         const spot = live.find((item) => item.comp.id === page && item.group.id === group);
         return spot ? [entry(row.label, row.icon, targetFor(spot, id), row.hint)] : [];
       }),
-      entry("Developer", ICONS.gear, { section: "settings", kind: "developer", ref: "" }, "Frame rate meter"),
+      entry("Developer", ICONS.code, { section: "settings", kind: "developer", ref: "" }, "Frame rate meter"),
       ...(deps.phoneBar ? [entry("Tab bar", ICONS.gear, tabBarTarget, "Phone navigation")] : []),
     ];
   });
