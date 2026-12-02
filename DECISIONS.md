@@ -6005,3 +6005,25 @@ access (#341 B19).
        about the test server and why are you even asking? just do it".
      - **The shell mockup** may be ported now, in parallel: "it is mostly really
        good btw so you can already start parallely porting it".
+
+426. **Direct terminals, the extension, backgrounds, phone removal (owner,
+     2026-12-02, #580, #691):**
+     - **Sign-out** closes direct terminals at once: "agreed, ofc the program
+       keeps running, everything runs in our multiplexer remember?"
+     - **Permit length.** "if the server is out the last rules should still
+       apply so 15 mins is fine". How a machine applies its last rules to new
+       terminals in an outage is still open.
+     - **Reconnect** to your own terminal without a fresh permit: "agreed".
+     - **Browser client.** A public domain and your own node serve the same
+       signed files ("agreed"). Mesh names in ordinary tabs use published HTTPS
+       links or the native app ("agreed").
+     - **Extension.** It connects when needed and sleeps after: "yes, very
+       resource efficient". Pause stops it, sign-out revokes it ("agreed").
+       Installing: "relaeses on our website now with reliable auto-update and
+       public store listings once stable".
+     - **Background movement:** "slow movement while on charge, still while on
+       battery".
+     - **Removing a phone from the mesh:** "I should be able to remove it from
+       any device where i am admin and is a "ui" node".
+     - **iPhone left edge** stays iOS Back until the owner has tried it
+       ("sure").
