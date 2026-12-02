@@ -39,8 +39,9 @@ use super::{
     machine_key_short, machine_start_body, map_remote_failure, needs_terminal, print_approval,
     server_url, start_approval, trusted_tool, wait_for_approval,
 };
-use crate::cli::output::{CommandResult, CommandState, Exit, emit};
+use crate::cli::output::{CommandResult, CommandState, Exit, Progress, emit};
 use crate::install_check;
+use crate::shell_path::LoginShell;
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use infraternal_plugin_api::elevation_prompt::ElevationPrompt;
 use infraternal_plugin_mesh::{
@@ -150,7 +151,7 @@ impl Paths {
     }
 }
 
-/// Add the installed command to future interactive zsh sessions if the user agrees.
+/// Add the installed command to future interactive shell sessions if the user agrees.
 async fn offer_path(paths: &Paths, cancelled: &Cancellation) {
     if cancelled.check().is_err() {
         return;
@@ -163,34 +164,29 @@ async fn offer_path(paths: &Paths, cancelled: &Cancellation) {
     {
         return;
     }
-    let Some(shell) = env::var_os("SHELL") else {
-        return;
-    };
-    // Do not claim to configure another shell or guess which startup file it reads.
-    if Path::new(&shell)
-        .file_name()
-        .is_none_or(|name| name != "zsh")
-    {
-        return;
-    }
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return;
     }
-    let config_dir = env::var_os("ZDOTDIR")
-        .filter(|value| !value.is_empty())
-        .map_or_else(
-            || Some(paths.home.clone()),
-            |value| {
-                let path = PathBuf::from(value);
-                path.is_absolute().then_some(path)
-            },
-        );
-    let Some(config_dir) = config_dir else {
+    let shell = login_shell(nix::unistd::Uid::current().as_raw());
+    let zdotdir = env::var_os("ZDOTDIR");
+    let xdg_config_home = env::var_os("XDG_CONFIG_HOME");
+    let Some(config) =
+        shell.startup_file(&paths.home, zdotdir.as_deref(), xdg_config_home.as_deref())
+    else {
+        if let Ok(line) = shell.path_line(directory) {
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(
+                stderr,
+                "\nAdd this line to your shell configuration: {line}"
+            );
+        }
         return;
     };
-    let config = config_dir.join(".zshrc");
+    let Some(shell_name) = shell.prompt_name() else {
+        return;
+    };
     let mut stderr = io::stderr().lock();
-    let prompt = "Add infraternal to PATH for new zsh sessions? [y/N] ";
+    let prompt = format!("Add infraternal to PATH for new {shell_name} sessions? [y/N] ");
     if write!(stderr, "\n{prompt}")
         .and_then(|()| stderr.flush())
         .is_err()
@@ -200,25 +196,34 @@ async fn offer_path(paths: &Paths, cancelled: &Cancellation) {
     drop(stderr);
     if cancelled.confirm_on_terminal().await {
         let mut stderr = io::stderr().lock();
-        match add_to_zsh_path(&config, directory) {
+        match add_to_shell_path(&config, directory, shell) {
             Ok(()) => {
                 let _ = writeln!(stderr, "Open a new terminal to run infraternal.");
             }
             Err(_) => {
                 let _ = writeln!(
                     stderr,
-                    "Couldn't update .zshrc. Run infraternal using the full path shown above."
+                    "Could not update the shell configuration file. Run infraternal with the full path shown above."
                 );
             }
         }
     }
 }
 
+/// Find the login shell from the environment, then the account record.
+fn login_shell(uid: u32) -> LoginShell {
+    let account_shell = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+        .ok()
+        .flatten()
+        .map(|account| account.shell.into_os_string());
+    LoginShell::detect(env::var_os("SHELL").as_deref(), account_shell.as_deref())
+}
+
 /// Append one shell-safe PATH line. Refuse special files, links and other users' files.
-fn add_to_zsh_path(config: &Path, directory: &Path) -> io::Result<()> {
+fn add_to_shell_path(config: &Path, directory: &Path, shell: LoginShell) -> io::Result<()> {
     /// Bound the read before scanning for the existing entry.
     const LIMIT: usize = 1024 * 1024;
-    let line = zsh_path_line(directory)?;
+    let line = shell.path_line(directory)?;
     let file = fs::OpenOptions::new()
         .read(true)
         .append(true)
@@ -242,18 +247,6 @@ fn add_to_zsh_path(config: &Path, directory: &Path) -> io::Result<()> {
         writeln!(&file, "\n{line}")?;
     }
     Ok(())
-}
-
-/// Render the entry used by the installer and the uninstall preview.
-fn zsh_path_line(directory: &Path) -> io::Result<String> {
-    let directory = directory
-        .to_str()
-        .filter(|path| !path.contains(['\n', '\r', ':']))
-        .ok_or(ErrorKind::InvalidInput)?;
-    Ok(format!(
-        "export PATH='{}':\"$PATH\"",
-        directory.replace('\'', "'\\''")
-    ))
 }
 
 /// Whether a path exists, without following a final link.
@@ -405,12 +398,18 @@ pub(crate) async fn run(
     .await?;
     cancelled.check().map_err(|_| Failure::Failed)?;
     let hostname = local_hostname();
+    let progress_style = infraternal_plugin_api::present::OutputStyle::for_progress(
+        io::stdout().is_terminal(),
+        io::stderr().is_terminal(),
+        json_output,
+    );
     let (fingerprint, short_key) = enroll_and_start(
         &mut install,
         &server,
         &origin,
         &hostname,
         &executable,
+        Some(progress_style),
         |approval| {
             print_approval(
                 json_output,
@@ -427,7 +426,7 @@ pub(crate) async fn run(
     // Until commit, rollback only owns the resources created by this attempt.
     install.committed = true;
     let paths = &install.paths;
-    let local_network = local_network_outcome(&paths.state, cancelled).await?;
+    let local_network = local_network_outcome(&paths.state, json_output, cancelled).await?;
     let result = emit(
         CommandResult::new(
             "up",
@@ -516,12 +515,16 @@ fn installer_already_joined(
 /// The optional Local Network prompt follows commit, so cancellation keeps the install.
 async fn local_network_outcome(
     state: &Path,
+    json_output: bool,
     cancelled: &Cancellation,
 ) -> Result<Option<LocalNetwork>, Failure> {
-    cancelled.during(wait_for_local_network(state)).await.map_err(|_| {
-        eprintln!("The infraternal agent and mesh helper remain installed. Use Remove host on the server to uninstall this Mac.");
-        Failure::Failed
-    })
+    cancelled
+        .during(wait_for_local_network(state, json_output))
+        .await
+        .map_err(|_| {
+            eprintln!("The infraternal agent and mesh helper remain installed. Use Remove host on the server to uninstall this Mac.");
+            Failure::Failed
+        })
 }
 
 /// How long `up` waits for the person to answer the Local Network alert.
@@ -536,7 +539,7 @@ const LOCAL_NETWORK_WAIT: Duration = Duration::from_secs(90);
 /// [`LOCAL_NETWORK_WAIT`] for it. It never fails the join: peers across the internet work
 /// either way, and the agent keeps checking, so a later Allow works without a restart. Returns
 /// the last state seen, if any.
-async fn wait_for_local_network(state: &Path) -> Option<LocalNetwork> {
+async fn wait_for_local_network(state: &Path, json_output: bool) -> Option<LocalNetwork> {
     let file = state.join(macos_local_network::STATE_FILE);
     let first = poll_local_network(&file, Duration::from_secs(5), |_| true).await;
     if matches!(
@@ -545,19 +548,36 @@ async fn wait_for_local_network(state: &Path) -> Option<LocalNetwork> {
     ) {
         return first;
     }
-    eprintln!(
-        "Click Allow in the macOS Local Network prompt to connect directly to nearby mesh machines. Waiting up to {} seconds.",
-        LOCAL_NETWORK_WAIT.as_secs()
+    let style = infraternal_plugin_api::present::OutputStyle::for_progress(
+        io::stdout().is_terminal(),
+        io::stderr().is_terminal(),
+        json_output,
+    );
+    let steps = vec![
+        "Click Allow in the macOS Local Network prompt to connect directly to nearby mesh machines."
+            .to_owned(),
+    ];
+    eprint!(
+        "\n{}",
+        infraternal_plugin_api::present::next_steps(&steps, 0, 80, style.unicode)
+    );
+    let progress = Progress::start(
+        format!("Waiting up to {} seconds", LOCAL_NETWORK_WAIT.as_secs()),
+        style,
+        infraternal_plugin_api::present::Tone::Attention,
     );
     let last = poll_local_network(&file, LOCAL_NETWORK_WAIT, |state| {
         state == LocalNetwork::Allowed
     })
     .await;
+    drop(progress);
     if last == Some(LocalNetwork::Allowed) {
-        eprintln!("Local Network access allowed.");
+        eprintln!("\nLocal Network access allowed.\n");
     } else {
+        let message = "Local Network access is off. To connect directly to nearby mesh machines, turn on infraternal in System Settings > Privacy & Security > Local Network.";
         eprintln!(
-            "Local Network access is off. To connect directly to nearby mesh machines, turn on infraternal in System Settings > Privacy & Security > Local Network."
+            "\n{}\n",
+            infraternal_plugin_api::present::wrap(message, 80).join("\n")
         );
     }
     last
@@ -722,7 +742,7 @@ async fn refresh_existing(
         return Some(Err(Failure::Failed));
     }
     let local_network = if moving && refreshed.is_ok() {
-        match local_network_outcome(&paths.state, cancelled).await {
+        match local_network_outcome(&paths.state, json_output, cancelled).await {
             Ok(state) => state,
             Err(failure) => {
                 if cancelled.received().is_some() {
@@ -1260,6 +1280,7 @@ async fn enroll_and_start(
     origin: &str,
     hostname: &str,
     executable: &Path,
+    progress_style: Option<infraternal_plugin_api::present::OutputStyle>,
     present: impl FnOnce(&ApprovalView<'_>) -> Result<(), Failure>,
     approved: impl FnOnce(),
     cancelled: &Cancellation,
@@ -1281,7 +1302,15 @@ async fn enroll_and_start(
             link: &link,
             lifetime: approval.lifetime,
         })?;
+        let progress = progress_style.map(|style| {
+            Progress::start(
+                "Waiting for approval",
+                style,
+                infraternal_plugin_api::present::Tone::Attention,
+            )
+        });
         let invitation = wait_for_approval(server, &approval, host_id, origin, join, None).await?;
+        drop(progress);
         Ok::<_, Failure>((invitation, key_pkcs8, fingerprint, short_key))
     };
     let (mut invitation, key_pkcs8, fingerprint, short_key) = cancelled
@@ -1968,8 +1997,7 @@ fn launchctl_checked(arguments: &[OsString]) -> io::Result<()> {
             "launchctl {} failed: {}",
             arguments
                 .first()
-                .map(|argument| argument.to_string_lossy())
-                .unwrap_or_default(),
+                .map_or_default(|argument| argument.to_string_lossy()),
             String::from_utf8_lossy(&output.stderr).trim()
         )))
     }
@@ -2108,7 +2136,7 @@ pub(crate) fn review_uninstall(uid: u32) -> io::Result<UninstallReview> {
     let path_line = paths
         .binary
         .parent()
-        .and_then(|directory| zsh_path_line(directory).ok());
+        .and_then(|directory| login_shell(uid).path_line(directory).ok());
     let host = match read_uninstall_receipt(&paths, uid) {
         Ok(host) => host,
         Err(error) if error.kind() == ErrorKind::NotFound && !exists(&paths.base)? => {

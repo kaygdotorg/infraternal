@@ -188,6 +188,12 @@ use peer_routes::{
     update_live_peer_endpoints, write_snapshot_routes,
 };
 
+/// The node's direct move for the relay paths, in its own file
+/// (`node_direct_move.rs`).
+#[cfg(feature = "relay")]
+#[path = "node_direct_move.rs"]
+mod direct_move;
+
 /// The route-repair worker and its inventory check, in their own file (`node_route_repair.rs`).
 #[path = "node_route_repair.rs"]
 mod route_repair;
@@ -719,7 +725,7 @@ impl EngineSource {
 
 /// The component owns its route repair listener while active and closes it on explicit down.
 pub struct Node {
-    engine_kind: EngineKind,
+    pub(crate) engine_kind: EngineKind,
     engine_source: EngineSource,
     identity: Option<Identity>,
     enabled: bool,
@@ -752,7 +758,7 @@ pub struct Node {
     /// this process. It decides when to log the change and when to retry the IPv6 address.
     mesh_ipv6: Option<bool>,
     client: Option<Client>,
-    gotatun: Option<Engine>,
+    pub(crate) gotatun: Option<Engine>,
     #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
     // Only a newly accepted full snapshot replaces DNS names; coordinator loss keeps D166 state.
     dns_resolver: Option<crate::dns::Resolver>,
@@ -976,7 +982,10 @@ impl Node {
         requested_engine: Option<EngineKind>,
         engine_source: EngineSource,
     ) -> io::Result<Self> {
-        let (store, state) = crate::node_state::Store::open(path)?;
+        let (store, mut state) = crate::node_state::Store::open(path)?;
+        if let Some(config) = state.config.as_mut() {
+            crate::subnet_routes::keep_advertised_served(config, Some(&store));
+        }
         let engine_kind = requested_engine.unwrap_or_default();
         // A rootless installation without mesh ownership has nothing to restore.
         // Reading peers/status must not probe the host firewall or implicitly start
@@ -1436,69 +1445,6 @@ impl Node {
     #[must_use]
     pub fn engine_health(&self) -> Option<crate::gotatun_node::EngineHealth> {
         self.gotatun.as_ref().map(Engine::health)
-    }
-
-    /// Return a relay callback that starts a handshake through this node's selected engine.
-    #[cfg(feature = "relay")]
-    pub(crate) fn relay_handshake_starter(
-        &self,
-        peer: &crate::dataplane::Peer,
-    ) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
-        match self.engine_kind {
-            EngineKind::Kernel => {
-                let peer = peer.clone();
-                Ok(Arc::new(move || {
-                    let _ = crate::relay_path::start_kernel_handshake(&peer);
-                }))
-            }
-            EngineKind::GotaTun => Ok(self
-                .gotatun
-                .as_ref()
-                .ok_or(io::ErrorKind::NotConnected)?
-                .handshake_starter(peer.key, peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?)),
-        }
-    }
-
-    /// Return a callback that preserves a completed session or clears an incomplete relay handshake.
-    #[cfg(feature = "relay")]
-    pub(crate) fn relay_handshake_preparer(
-        &self,
-        peer: &crate::dataplane::Peer,
-    ) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
-        match self.engine_kind {
-            EngineKind::Kernel => {
-                let peer = peer.clone();
-                Ok(Arc::new(move || {
-                    crate::relay_path::prepare_kernel_handshake(&peer)
-                }))
-            }
-            EngineKind::GotaTun => Ok(self
-                .gotatun
-                .as_ref()
-                .ok_or(io::ErrorKind::NotConnected)?
-                .handshake_preparer(peer.key, peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?)),
-        }
-    }
-
-    /// Return a relay callback that restores this peer from its accepted Mesh configuration.
-    /// # Errors
-    /// Reports a stopped or unavailable data plane.
-    #[cfg(feature = "relay")]
-    pub(crate) fn relay_endpoint_restorer(
-        &self,
-        peer: &crate::dataplane::Peer,
-    ) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
-        match self.engine_kind {
-            EngineKind::Kernel => {
-                let peer = peer.clone();
-                Ok(Arc::new(move || restore_kernel_peer(&peer)))
-            }
-            EngineKind::GotaTun => Ok(self
-                .gotatun
-                .as_ref()
-                .ok_or(io::ErrorKind::NotConnected)?
-                .endpoint_restorer(peer.key)),
-        }
     }
 
     /// Restore a peer from the latest accepted snapshot after its relay shim stops.
@@ -3380,7 +3326,9 @@ impl Node {
         }
         let pending = self.pending.take().ok_or(io::ErrorKind::InvalidData)?;
         let full_snapshot = pending.from_version.is_none();
-        let config = pending.config;
+        let mut config = pending.config;
+        // Only advertised networks are served (#724).
+        crate::subnet_routes::keep_advertised_served(&mut config, self.store.as_ref());
         let authority_changed = self
             .config
             .as_ref()
@@ -3469,6 +3417,10 @@ impl Node {
             {
                 self.save(Some(&config), true)?;
                 self.config = Some(config);
+                return Ok(true);
+            }
+            // A repeat that now filters differently (#724).
+            if crate::subnet_routes::replays_filtered(self.config.as_ref(), &config) {
                 return Ok(true);
             }
             return self.upgrade_legacy_binding(config);
@@ -4282,7 +4234,7 @@ impl Node {
 
 /// Restore one kernel peer after its loopback relay shim closes.
 #[cfg(all(feature = "relay", target_os = "linux"))]
-fn restore_kernel_peer(peer: &crate::dataplane::Peer) -> io::Result<()> {
+pub(crate) fn restore_kernel_peer(peer: &crate::dataplane::Peer) -> io::Result<()> {
     if peer.endpoint.is_some() {
         return crate::relay_path::prepare_kernel_handshake(peer);
     }

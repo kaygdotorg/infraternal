@@ -199,6 +199,9 @@ impl Registry {
         mode: crate::plugins::ExecutionMode,
         installation: Option<crate::plugins::Installation>,
         mesh_state: Option<PathBuf>,
+        #[cfg(feature = "remote")] network_changes: Option<
+            infraternal_plugin_api::network_change::NetworkChanges,
+        >,
     ) -> Self {
         #[cfg(test)]
         if let Ok(factory) = TEST_FACTORY.try_with(std::sync::Arc::clone) {
@@ -215,6 +218,8 @@ impl Registry {
                     Some(&state),
                     mesh_state.as_deref(),
                     installation.as_ref(),
+                    #[cfg(feature = "remote")]
+                    network_changes.as_ref(),
                 )
             }))
         });
@@ -551,6 +556,31 @@ impl Service {
             None,
             #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
             None,
+            #[cfg(feature = "remote")]
+            None,
+            #[cfg(any(test, feature = "native-streams"))]
+            None,
+        )
+        .await
+    }
+    /// Start a remote plugin service with the shared host network-change bus
+    /// so plugins (Mesh / Slice R / macOS wake helper) share one event stream
+    /// (J1552 P2-5, #580).
+    /// # Errors
+    /// Returns an error if the state directory or its local control socket cannot be opened.
+    #[cfg(all(feature = "remote", not(target_os = "linux")))]
+    pub(crate) async fn start_with_network_changes(
+        state: &Path,
+        mode: crate::plugins::ExecutionMode,
+        installation: Option<&crate::plugins::Installation>,
+        network_changes: infraternal_plugin_api::network_change::NetworkChanges,
+    ) -> io::Result<Self> {
+        Self::start_inner(
+            state,
+            mode,
+            installation,
+            None,
+            Some(network_changes),
             #[cfg(any(test, feature = "native-streams"))]
             None,
         )
@@ -569,6 +599,8 @@ impl Service {
             None,
             #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
             None,
+            #[cfg(feature = "remote")]
+            None,
             #[cfg(any(test, feature = "native-streams"))]
             None,
         )
@@ -583,6 +615,7 @@ impl Service {
         installation: Option<&crate::plugins::Installation>,
         lifetime: &mut Option<std::sync::Arc<std::fs::File>>,
         #[cfg(feature = "mesh")] enrolment: infraternal_plugin_mesh::node::Enrolment,
+        network_changes: infraternal_plugin_api::network_change::NetworkChanges,
     ) -> io::Result<Self> {
         let service = Self::start_inner(
             state,
@@ -592,6 +625,7 @@ impl Service {
             lifetime.clone(),
             #[cfg(feature = "mesh")]
             Some(enrolment),
+            Some(network_changes),
             #[cfg(any(test, feature = "native-streams"))]
             None,
         )
@@ -618,6 +652,9 @@ impl Service {
         >,
         #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))] enrolment: Option<
             infraternal_plugin_mesh::node::Enrolment,
+        >,
+        #[cfg(feature = "remote")] network_changes: Option<
+            infraternal_plugin_api::network_change::NetworkChanges,
         >,
         #[cfg(any(test, feature = "native-streams"))] supplied: Option<Registry>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Self>> + Send + 'a>> {
@@ -688,10 +725,24 @@ impl Service {
             let installation = installation.copied();
             #[cfg(any(test, feature = "native-streams"))]
             let registry = supplied.unwrap_or_else(|| {
-                Registry::for_mode(state.to_owned(), mode, installation, mesh_state)
+                Registry::for_mode(
+                    state.to_owned(),
+                    mode,
+                    installation,
+                    mesh_state,
+                    #[cfg(feature = "remote")]
+                    network_changes,
+                )
             });
             #[cfg(not(any(test, feature = "native-streams")))]
-            let registry = Registry::for_mode(state.to_owned(), mode, installation, mesh_state);
+            let registry = Registry::for_mode(
+                state.to_owned(),
+                mode,
+                installation,
+                mesh_state,
+                #[cfg(feature = "remote")]
+                network_changes,
+            );
             // Listener tasks and synchronous workers retain the same ownership even
             // when cancellation has been requested but their work has not stopped.
             #[cfg(all(feature = "remote", target_os = "linux"))]
@@ -728,6 +779,8 @@ impl Service {
             #[cfg(all(feature = "remote", target_os = "linux"))]
             None,
             #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
+            None,
+            #[cfg(feature = "remote")]
             None,
             Some(registry),
         )
@@ -1188,6 +1241,7 @@ mod tests {
                         #[cfg(feature = "mesh")]
                         None,
                         None,
+                        None,
                     )
                     .await;
                 }
@@ -1591,6 +1645,8 @@ mod tests {
             crate::plugins::ExecutionMode::Remote,
             None,
             None,
+            #[cfg(feature = "remote")]
+            None,
         );
         let mut events = registry.subscribe();
         assert_eq!(
@@ -1644,34 +1700,12 @@ mod tests {
         );
     }
 
-    struct Directory(PathBuf);
-    impl Directory {
-        fn new() -> Self {
-            use std::os::unix::fs::DirBuilderExt;
-            let parent = PathBuf::from(
-                std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into()),
-            )
-            .join("ipc");
-            std::fs::create_dir_all(&parent).unwrap();
-            // UUID hex is ASCII; a short suffix leaves room for the kernel Unix-socket path bound.
-            let id = uuid::Uuid::new_v4().simple().to_string();
-            let path = parent.join(&id[..12]);
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&path)
-                .unwrap();
-            Self(path)
-        }
-    }
-    impl Drop for Directory {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
+    /// Verifies that macOS remote service startup builds its mesh plugin
+    /// registry eagerly before returning to the caller.
     #[cfg(all(feature = "remote", feature = "mesh", target_os = "macos"))]
     #[tokio::test]
     async fn macos_remote_service_constructs_mesh_registry_before_returning() {
-        let directory = Directory::new();
+        let directory = crate::socket_test_dir("plugins.sock");
         let constructed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let observed = std::sync::Arc::clone(&constructed);
         let factory: std::sync::Arc<dyn Fn() -> Result<PluginRegistry, PluginError> + Send + Sync> =
@@ -1682,10 +1716,13 @@ mod tests {
 
         TEST_FACTORY
             .scope(factory, async {
-                let service =
-                    Service::start(&directory.0, crate::plugins::ExecutionMode::Remote, None)
-                        .await
-                        .expect("start the macOS remote service");
+                let service = Service::start(
+                    directory.path(),
+                    crate::plugins::ExecutionMode::Remote,
+                    None,
+                )
+                .await
+                .expect("start the macOS remote service");
                 assert!(
                     constructed.load(std::sync::atomic::Ordering::SeqCst),
                     "the mesh registry must restore the local node before remote dialing"
@@ -1703,6 +1740,8 @@ mod tests {
                 .any(|descriptor| descriptor.id == "mesh")
         );
     }
+    /// Verifies that retaining a runtime registry keeps its lifetime ownership
+    /// alive even after the plugin control listener task is aborted.
     #[cfg(all(feature = "remote", target_os = "linux"))]
     #[tokio::test]
     #[allow(
@@ -1710,18 +1749,19 @@ mod tests {
         reason = "Await the endpoint owner's actual cancellation in this lifecycle test."
     )]
     async fn retained_runtime_registry_keeps_lifetime_ownership_after_listener_abort() {
-        let directory = Directory::new();
-        let service = Service::start(&directory.0, crate::plugins::ExecutionMode::Remote, None)
-            .await
-            .unwrap();
+        let directory = crate::socket_test_dir("plugins.sock");
+        let service = Service::start(
+            directory.path(),
+            crate::plugins::ExecutionMode::Remote,
+            None,
+        )
+        .await
+        .unwrap();
         let retained = service.registry.clone();
         let stopped = service._local.task.abort_handle();
-        let probe = std::fs::File::open(
-            directory
-                .0
-                .join(infraternal_plugin_remote::runtime_lock::LOCK),
-        )
-        .unwrap();
+        let probe =
+            std::fs::File::open(directory.join(infraternal_plugin_remote::runtime_lock::LOCK))
+                .unwrap();
         drop(service);
         tokio::task::yield_now().await;
         assert!(
@@ -1763,12 +1803,14 @@ mod tests {
         release.send(()).unwrap();
         assert!(call.await.unwrap().is_ok());
     }
+    /// Verifies that an already-accepted public plugin transaction completes
+    /// even when its execution outlives the initial framing deadline.
     #[tokio::test]
     async fn accepted_public_transaction_outlives_the_framing_deadline() {
-        let directory = Directory::new();
+        let directory = crate::socket_test_dir("plugins.sock");
         let (registry, started, release) = registry();
-        let _local = Local::bind(&directory.0, registry).await.unwrap();
-        let path = directory.0.clone();
+        let _local = Local::bind(directory.path(), registry).await.unwrap();
+        let path = directory.path().to_owned();
         let pending =
             tokio::spawn(async move { call(&path, "fixture.read", b"{\"hold\":true}").await });
         tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
@@ -1786,18 +1828,22 @@ mod tests {
         );
         assert_eq!(result.unwrap(), b"{\"hold\":true}");
     }
+    /// Verifies that local public actions refuse control-plane calls and
+    /// refuse replacing an already-bound active plugin socket.
     #[tokio::test]
     async fn local_public_actions_refuse_controls_and_active_socket_replacement() {
-        let directory = Directory::new();
+        let directory = crate::socket_test_dir("plugins.sock");
         let (registry, _, _) = registry();
-        let local = Local::bind(&directory.0, registry.clone()).await.unwrap();
-        assert!(Local::bind(&directory.0, registry).await.is_err());
+        let local = Local::bind(directory.path(), registry.clone())
+            .await
+            .unwrap();
+        assert!(Local::bind(directory.path(), registry).await.is_err());
         assert_eq!(
-            call(&directory.0, "fixture.read", b"{}").await.unwrap(),
+            call(directory.path(), "fixture.read", b"{}").await.unwrap(),
             b"{}"
         );
         assert_eq!(
-            call(&directory.0, "fixture.control", b"{}")
+            call(directory.path(), "fixture.control", b"{}")
                 .await
                 .unwrap_err()
                 .kind(),
@@ -1805,7 +1851,7 @@ mod tests {
         );
         assert_eq!(
             call(
-                &directory.0,
+                directory.path(),
                 "fixture.read",
                 &vec![b' '; MAX_ACTION_BYTES + 1]
             )
@@ -1815,7 +1861,7 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         drop(local);
-        assert!(!directory.0.join("plugins.sock").exists());
+        assert!(!directory.join("plugins.sock").exists());
     }
     #[tokio::test]
     async fn local_frame_reader_retains_fragmentation_and_refuses_trailing_frames() {
@@ -1855,12 +1901,14 @@ mod tests {
         send.write_all(&two).await.unwrap();
         assert!(read_one(&mut receive).await.is_err());
     }
+    /// Verifies that dropping a plugin listener only unlinks its own socket
+    /// inode and leaves an unrelated replacement file untouched.
     #[tokio::test]
     async fn dropping_a_listener_does_not_unlink_a_replacement_file() {
-        let directory = Directory::new();
+        let directory = crate::socket_test_dir("plugins.sock");
         let (registry, _, _) = registry();
-        let local = Local::bind(&directory.0, registry).await.unwrap();
-        let path = directory.0.join("plugins.sock");
+        let local = Local::bind(directory.path(), registry).await.unwrap();
+        let path = directory.join("plugins.sock");
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, b"unrelated").unwrap();
         drop(local);

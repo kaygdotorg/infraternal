@@ -131,11 +131,11 @@ while True:
     path
 }
 
-/// Returns the shipping runtime guard, building its example for focused test runs.
-/// Cargo builds examples for the workspace suite, but `--test install` alone
-/// does not. Prepare the missing example once before any synthetic host uses it,
-/// so an absent local fixture cannot masquerade as a remote upload failure.
-/// An explicit helper override remains entirely the caller's responsibility.
+/// Returns the shipping runtime guard used by the SSH fixtures.
+/// Build the example with the test profile and ask Cargo for its executable path.
+/// Cargo can run integration tests from its internal build directory, whose
+/// layout does not identify the example or the active profile.
+/// A caller that needs a specific prebuilt helper can supply an explicit override.
 #[allow(dead_code, clippy::unwrap_used)]
 pub fn runtime_helper() -> PathBuf {
     static HELPER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -144,41 +144,42 @@ pub fn runtime_helper() -> PathBuf {
             if let Some(path) = std::env::var_os("INFRATERNAL_TEST_RUNTIME_HELPER") {
                 return PathBuf::from(path);
             }
-            let executable = std::env::current_exe().unwrap();
-            let profile_dir = executable.parent().unwrap().parent().unwrap();
-            let helper = profile_dir.join("examples/recovery-helper");
-            if !helper.is_file() {
-                // Match the invoking test's profile; Cargo calls both dev and
-                // test output directories `debug`. Its artifact lock also
-                // protects simultaneous integration-test processes building it.
-                let profile = profile_dir.file_name().unwrap().to_str().unwrap();
-                let profile = if profile == "debug" { "test" } else { profile };
-                let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .ancestors()
-                    .nth(3)
-                    .unwrap();
-                let output = std::process::Command::new(env!("CARGO"))
-                    .current_dir(workspace)
-                    .args([
-                        "build",
-                        "--locked",
-                        "--offline",
-                        "--profile",
-                        profile,
-                        "-p",
-                        "infraternal-plugin-ssh",
-                        "--example",
-                        "recovery-helper",
-                    ])
-                    .output()
-                    .expect("build the SSH runtime test helper");
-                assert!(
-                    output.status.success() && helper.is_file(),
-                    "SSH runtime test helper build failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            helper
+            let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(3)
+                .unwrap();
+            let output = std::process::Command::new(env!("CARGO"))
+                .current_dir(workspace)
+                .args([
+                    "build",
+                    "--locked",
+                    "--offline",
+                    "--profile",
+                    "test",
+                    "--message-format=json",
+                    "-p",
+                    "infraternal-plugin-ssh",
+                    "--example",
+                    "recovery-helper",
+                ])
+                .output()
+                .expect("build the SSH runtime test helper");
+            assert!(
+                output.status.success(),
+                "SSH runtime test helper build failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .find(|message| {
+                    message["reason"] == "compiler-artifact"
+                        && message["target"]["name"] == "recovery-helper"
+                        && message["target"]["kind"][0] == "example"
+                })
+                .and_then(|message| message["executable"].as_str().map(PathBuf::from))
+                .filter(|path| path.is_file())
+                .expect("Cargo reported the SSH runtime test helper executable")
         })
         .clone()
 }

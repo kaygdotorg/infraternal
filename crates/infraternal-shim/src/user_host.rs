@@ -4,12 +4,13 @@
 //! person's login. A UID shared by people is never sufficient to select a host.
 use super::{
     CHUNK, Config, InputReply, Inputs, MAX_PEERS, Peer, ReplaySizeCheck, Request, SessionTerminal,
-    SocketPath, consume_peer, release_size_of_departed_typist, shim_peer_uid_allowed, socket,
+    SocketPath, can_write_capability, consume_peer, flush_program_status_reply,
+    release_size_of_departed_typist, scan_program_status, shim_peer_uid_allowed, socket,
 };
 use crate::{
     frame::{
-        APPROXIMATE_SNAPSHOT, Decoder, Frame, MULTI_WRITER, SEQUENCED_INPUT, SESSION_OWNER,
-        SHARED_WRITER,
+        APPROXIMATE_SNAPSHOT, Decoder, Frame, MULTI_WRITER, PROGRAM_STATUS, SEQUENCED_INPUT,
+        SESSION_LABEL, SESSION_OWNER, SHARED_WRITER,
     },
     pty::Pty,
     ring::Ring,
@@ -394,6 +395,7 @@ impl Session {
             + self.ring.allocated_bytes()
             + self.input.capacity()
             + self.cursors.allocated_bytes()
+            + self.metadata_bytes()
             + self.peer_bytes()
             + self.peers.capacity() * std::mem::size_of::<Peer>()
             + self
@@ -403,6 +405,10 @@ impl Session {
                 .map_or(0, std::path::PathBuf::capacity)
             + self.path.0.capacity()
             + std::mem::size_of::<Self>()
+    }
+    /// Retained metadata owned by this session. Per-viewer copies are peer bytes.
+    fn metadata_bytes(&self) -> usize {
+        self.pty.program_status.allocated_bytes() + self.pty.session_label.allocated_bytes()
     }
     /// Writes one JSON line describing the session's memory by component (for
     /// diagnostics). `index` identifies the session and `reactor`, if given, is
@@ -424,7 +430,7 @@ impl Session {
             .map_or(Ok(0), |t| t.retained_history_rows())?;
         write!(
             writer,
-            "{{\"kind\":\"ownership\",\"session\":{index},\"total_bytes\":{},\"pool_bytes\":{},\"pool_limit_bytes\":{},\"native_ordinary_bytes\":{ordinary},\"native_page_bytes\":{pages},\"native_resident_bytes\":{resident},\"native_encoded_bytes\":{encoded},\"native_history_rows\":{history_rows},\"carry_bytes\":{carry},\"struct_bytes\":{},\"path_bytes\":{},\"config_path_bytes\":{},\"prefix_bytes\":{},\"geometry_bytes\":{},\"ring_bytes\":{},\"input_bytes\":{},\"writer_bytes\":{},\"peer_bytes\":{},\"peer_slots_bytes\":{}",
+            "{{\"kind\":\"ownership\",\"session\":{index},\"total_bytes\":{},\"pool_bytes\":{},\"pool_limit_bytes\":{},\"native_ordinary_bytes\":{ordinary},\"native_page_bytes\":{pages},\"native_resident_bytes\":{resident},\"native_encoded_bytes\":{encoded},\"native_history_rows\":{history_rows},\"carry_bytes\":{carry},\"struct_bytes\":{},\"path_bytes\":{},\"config_path_bytes\":{},\"prefix_bytes\":{},\"geometry_bytes\":{},\"ring_bytes\":{},\"input_bytes\":{},\"writer_bytes\":{},\"peer_bytes\":{},\"peer_slots_bytes\":{},\"metadata_bytes\":{}",
             self.allocated_bytes(),
             self.terminal.pool_bytes() + self.ring.allocated_bytes(),
             self.terminal.pool_limit_bytes(),
@@ -440,7 +446,8 @@ impl Session {
             self.input.capacity(),
             self.cursors.allocated_bytes(),
             self.peer_bytes(),
-            self.peers.capacity() * std::mem::size_of::<Peer>()
+            self.peers.capacity() * std::mem::size_of::<Peer>(),
+            self.metadata_bytes(),
         )?;
         if let Some(reactor) = reactor {
             write!(writer, ",\"reactor\":{reactor}")?;
@@ -456,6 +463,10 @@ impl Session {
                 || self.peers.iter().any(|p| {
                     p.pending.is_empty() && p.cursor.is_some_and(|s| s == self.ring.head())
                 }))
+    }
+    /// Subscribe to writable readiness only while a pending reply can proceed.
+    fn can_write_capability(&self) -> bool {
+        can_write_capability(&self.pty, &self.peers, self.exit)
     }
     /// True when `peer` has something to send: queued bytes, a reply, a request,
     /// unseen ring output, or an exit notification that is due.
@@ -484,6 +495,9 @@ impl Session {
                     .code()
                     .unwrap_or_else(|| -status.signal().unwrap_or(1)),
             );
+            if self.drained {
+                self.pty.program_status.records.prompt_or_exit();
+            }
             self.deadline = Some(Instant::now() + crate::ended::MAX_RETENTION);
         }
         Ok(())
@@ -556,6 +570,12 @@ impl Session {
             {
                 p.input_reply = Some(InputReply::Ack);
             }
+            p.report_label(
+                &mut self.pty,
+                &self.config,
+                self.ring.head(),
+                self.exit.is_some() && self.drained,
+            )?;
             let current = p.buffer_bytes();
             wire_bytes = wire_bytes - before + current;
             before = current;
@@ -730,11 +750,7 @@ impl Session {
                         .peers
                         .iter()
                         .any(|p| p.attached && p.caps == SESSION_OWNER)
-                    && self
-                        .peers
-                        .iter()
-                        .filter(|p| p.cursor.is_some())
-                        .all(|p| p.exited_sent && p.pending.is_empty())))
+                    && !self.peers.iter().any(Peer::blocks_exit)))
         {
             crate::ended::record(&self.path.0, status, self.ring.head())?;
             return Ok(true);
@@ -799,6 +815,7 @@ impl Session {
                     request: None,
                     replay_awaits_size: ReplaySizeCheck::default(),
                     echo_hidden_told: false,
+                    label_watch: None,
                 };
                 peer.queue(&Frame::Hello {
                     version: 1,
@@ -807,7 +824,9 @@ impl Session {
                         | APPROXIMATE_SNAPSHOT
                         | SESSION_OWNER
                         | SHARED_WRITER
-                        | crate::frame::QUERY_REPLIES,
+                        | crate::frame::QUERY_REPLIES
+                        | PROGRAM_STATUS
+                        | SESSION_LABEL,
                     session: self.config.session,
                     pid: std::process::id(),
                     cols: self.config.cols,
@@ -819,7 +838,7 @@ impl Session {
                 self.peers.push(peer);
             }
         }
-        if master.contains(PollFlags::POLLOUT) {
+        if master.contains(PollFlags::POLLOUT) && !self.input.is_empty() {
             let (first, second) = self.input.as_slices();
             trace_host!(
                 PtyWriteStart,
@@ -842,6 +861,7 @@ impl Session {
                 Err(e) => return Err(e),
             }
         }
+        let oldest = self.peers.iter().filter_map(|p| p.deferred).min();
         if read_budget > 0
             && self.can_read()
             && (master.intersects(PollFlags::POLLIN | PollFlags::POLLHUP) || self.exit.is_some())
@@ -887,6 +907,7 @@ impl Session {
                     self.ring.head(),
                     used
                 );
+                scan_program_status(&mut self.pty, &bytes[..used], self.exit.is_none());
                 self.terminal.process(&bytes[..used])?;
                 trace_host!(
                     ParseDone,
@@ -897,12 +918,15 @@ impl Session {
                 );
                 self.ring.append(&bytes[..used])?;
             }
+            if self.drained && self.exit.is_some() {
+                self.pty.program_status.records.prompt_or_exit();
+            }
         }
-        let oldest = self.peers.iter().filter_map(|p| p.deferred).min();
         let mut disconnects = [false; MAX_PEERS];
         for (i, flags) in peers.iter().copied().enumerate() {
             let retained = self.peer_bytes();
             let p = &mut self.peers[i];
+            let before = p.buffer_bytes();
             let mut disconnect = flags.intersects(PollFlags::POLLERR | PollFlags::POLLNVAL);
             // Settle already spends the bounded write budget before and after
             // this step; writable readiness only schedules that continuation.
@@ -931,7 +955,16 @@ impl Session {
                             oldest.is_some(),
                             &mut self.next_deferred,
                         ) {
-                            Ok((false, used)) => p.trailing.extend_from_slice(&bytes[used..n]),
+                            Ok((false, used)) => {
+                                p.trailing.extend_from_slice(&bytes[used..n]);
+                                // A program-status snapshot can exceed the 2 * CHUNK read
+                                // headroom; disconnect rather than retain above PEER_BYTES.
+                                if p.caps == PROGRAM_STATUS
+                                    && retained - before + p.buffer_bytes() > PEER_BYTES
+                                {
+                                    disconnect = true;
+                                }
+                            }
                             _ => disconnect = true,
                         }
                     }
@@ -966,6 +999,12 @@ impl Session {
                 }
             }
             release_size_of_departed_typist(&self.peers, &mut self.cursors);
+        }
+        if master.contains(PollFlags::POLLOUT)
+            && self.input.is_empty()
+            && self.can_write_capability()
+        {
+            flush_program_status_reply(&mut self.pty)?;
         }
         if self.peers.is_empty() {
             self.peers = Vec::new();
@@ -1260,6 +1299,7 @@ mod tests {
             request: None,
             replay_awaits_size: ReplaySizeCheck::default(),
             echo_hidden_told: false,
+            label_watch: None,
             pending: Vec::new(),
             written: 0,
             exited_sent: false,
@@ -1894,6 +1934,114 @@ mod tests {
         (session, client, state)
     }
 
+    /// Retire only after a stalled metadata peer can receive its final report.
+    #[test]
+    fn j1692_exit_drains_final_status_reply() {
+        let (mut session, mut client, _state) = ack_fixture(97);
+        session.pty.child.kill().unwrap();
+        session.pty.child.wait().unwrap();
+        session.exit = Some(0);
+        session.drained = true;
+        let peer = &mut session.peers[0];
+        peer.cursor = None;
+        peer.caps = PROGRAM_STATUS;
+        peer.input_reply = None;
+        let mut filled = 0;
+        loop {
+            match peer.stream.write(&[0; 4096]) {
+                Ok(n) if n > 0 => filled += n,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                other => panic!("unexpected socket write {other:?}"),
+            }
+        }
+        let body = b"state=done";
+        let report = crate::program_status::parse(body, body.len() + 8).unwrap();
+        session.pty.program_status.records.apply(report);
+        peer.queue(&Frame::ProgramStatus(
+            session.pty.program_status.records.snapshot(),
+        ))
+        .unwrap();
+        assert!(
+            !session.housekeeping().unwrap(),
+            "final status was still queued"
+        );
+        assert!(!session.peers[0].pending.is_empty());
+        client.read_exact(&mut vec![0; filled]).unwrap();
+        assert!(session.housekeeping().unwrap());
+        let expected = Frame::ProgramStatus(session.pty.program_status.records.snapshot())
+            .encode()
+            .unwrap();
+        let mut actual = vec![0; expected.len()];
+        client.read_exact(&mut actual).unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    /// Shared-host PTY exit and drain clear transient working status while
+    /// preserving sticky done status.
+    #[test]
+    fn j1710_user_host_exit_drain_clears_transient_status() {
+        let state = crate::fixture_state::fixture_state();
+        let mut config = Config::new([99; 16], Uid::effective().as_raw());
+        config.state = Some(state.clone());
+        let mut session = Session::new(config, 65536).unwrap();
+        (&session.pty.master)
+            .write_all(
+                b"printf '\\033]7501;state=working:id=w\\007\\033]7501;state=done:id=d\\007'; exit 0\n",
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(session.exit.is_some() && session.drained) {
+            assert!(Instant::now() < deadline, "shared-host PTY did not drain");
+            session
+                .step_budget(
+                    PollFlags::empty(),
+                    PollFlags::POLLIN | PollFlags::POLLHUP,
+                    &[],
+                    BULK_READ_BYTES,
+                )
+                .unwrap();
+            session.observe_exit().unwrap();
+            if !(session.exit.is_some() && session.drained) {
+                // sleep: wait for the real child process to exit and flush the PTY
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let records = session.pty.program_status.records.records();
+        assert_eq!(records.len(), 1, "transient working status survived exit");
+        assert_eq!(records[0].id, "d");
+        assert_eq!(records[0].state, crate::program_status::State::Done);
+        drop(session);
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    /// Capability queries do not spend the bytes reserved for human input.
+    #[test]
+    fn j1692_capability_flood_does_not_fill_typing_queue() {
+        let (mut session, _client, _state) = ack_fixture(98);
+        let queries = b"\x1b]7501;?\x07".repeat(32768);
+        scan_program_status(&mut session.pty, &queries, true);
+        assert!(
+            session.input.is_empty(),
+            "capabilities used {} typing bytes",
+            session.input.len()
+        );
+    }
+
+    /// Include the actual heap added by scanner capture and retained status rows.
+    #[test]
+    fn j1692_session_ledger_counts_retained_status() {
+        let (mut session, _client, _state) = ack_fixture(99);
+        let before = session.allocated_bytes();
+        let (_, added) = crate::heap_accounting::measure(|| {
+            scan_program_status(&mut session.pty, b"\x1b]7501;state=done:id=build\x07", true);
+        });
+        assert!(added.bytes > 0);
+        assert_eq!(
+            session.allocated_bytes() - before,
+            usize::try_from(added.bytes).unwrap(),
+        );
+    }
+
     #[test]
     fn data_ack_can_wait_for_a_writable_visit_without_requiring_output() {
         let (mut session, mut client, state) = ack_fixture(29);
@@ -2045,8 +2193,10 @@ mod tests {
             "state/output need a single bounded write batch"
         );
     }
+    /// Session construction accounts for only the rendezvous socket path and
+    /// startup metadata (including account home), with no hidden heap growth.
     #[test]
-    fn session_constructor_retains_only_the_bound_socket_path() {
+    fn session_constructor_retains_the_socket_and_account_home_paths() {
         let state = crate::fixture_state::fixture_state();
         // Global locale initialization is fixed process ownership, not this
         // session's constructor allocation.
@@ -2061,7 +2211,7 @@ mod tests {
         assert!(session.path.0.starts_with(&state));
         assert_eq!(
             owned.bytes,
-            i64::try_from(session.path.0.capacity()).unwrap()
+            i64::try_from(session.path.0.capacity() + session.metadata_bytes()).unwrap()
         );
         assert!(std::os::unix::net::UnixStream::connect(&session.path.0).is_ok());
         drop(session);

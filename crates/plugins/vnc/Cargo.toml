@@ -1,0 +1,22 @@
+# The common RFB wire format for the VNC client and server (#580, D282).
+[package]
+name = "infraternal-plugin-vnc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+test-support = []
+apple-login = ["dep:openssl", "dep:zeroize"]
+
+[dependencies]
+flate2 = "1"
+openssl = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+
+[lints]
+workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+nix.workspace = true

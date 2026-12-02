@@ -78,6 +78,9 @@ pub(crate) enum TapAction {
         #[serde(default)]
         host_approval: Option<infraternal_plugin_secrets::proxy_policy::HostApproval>,
     },
+    /// Hand the result of this passkey sign-in to the app that holds the verifier.
+    #[serde(rename = "native.sign-in")]
+    NativeSignIn { challenge: String },
 }
 
 impl TapAction {
@@ -105,6 +108,7 @@ impl TapAction {
                 }
                 Ok(())
             }
+            Self::NativeSignIn { challenge } => super::crypto::valid_secret(challenge),
             Self::RotatePeopleInvite { id }
             | Self::CancelPeopleInvite { id }
             | Self::SetPersonRole { id, .. }
@@ -160,6 +164,9 @@ pub(crate) fn digest(action: &TapAction) -> String {
                 )
             },
         ),
+        TapAction::NativeSignIn { challenge } => {
+            format!("infraternal/tap/v1|native.sign-in|{challenge}")
+        }
     })
 }
 

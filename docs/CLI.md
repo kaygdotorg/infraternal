@@ -10,11 +10,13 @@ safety notes.
 ## Human and JSON output
 
 Commands lead with the answer and show details in short aligned blocks.
-Follow-up actions appear as bullets. UTF-8 terminals can draw table borders
-and frame related details. Redirected output uses plain separators.
-Colour is off when `NO_COLOR` is set to a nonempty value. Width comes from
-the terminal, then `$COLUMNS`, then 80, with a maximum of 100 columns. Long
-URLs and other unbroken values stay copyable. Failures go to standard error.
+Follow-up actions start with `→` on capable terminals and `->` in plain output.
+UTF-8 terminals can draw table borders and frame related details. Piped output
+uses plain ASCII and keeps the same words and values. `NO_COLOR` disables color
+and Unicode marks. Width comes from the terminal, then `$COLUMNS`, then 80,
+with a maximum of 100 columns. Long URLs and other unbroken values stay
+copyable. Failures go to standard error. See
+[`docs/design/CLI-STYLE.md`](design/CLI-STYLE.md) for the full terminal rules.
 
 Every command, including hidden internal ones, accepts `--json`. JSON is one
 compact line per result on standard output, also for failures and usage
@@ -213,7 +215,9 @@ default. Run it as the person who uses the Mac, without `sudo`:
   `~/Library/LaunchAgents/kayg.infraternal.agent.plist`, with its files in
   `~/Library/Application Support/infraternal` and its log in
   `~/Library/Logs/infraternal/agent.log` (D395). `up` shows the full path to
-  the installed command and offers to add it to `PATH` for new zsh sessions.
+  the installed command. It reads the login shell from `$SHELL`, then from the
+  account record. For zsh, bash and fish, it offers to update the right startup
+  file. For other shells, it prints a `PATH` line to add by hand.
 - Only one account per Mac can use user mode, and not beside root mode.
 - A Mac that joined with an older build has the same pieces under `org.infraternal.*`
   names. Run `infraternal up` again: it asks for the administrator password once,
@@ -264,8 +268,20 @@ passkey tap. The stored credential powers hosted actions through
 credential when more than one is present.
 
 The hosted key actions are `status`, `hosts list`, `hosts add`, `hosts remove`,
-`hosts forget` and `sessions list`. `hosts add` streams each setup step and the captured
-remote setup failure detail. `hosts remove <id> --dry-run` shows what would be
+`hosts forget` and `sessions list`. Run `infraternal hosts add user@host[:port]`
+from a device that can reach the Linux target over SSH. Load your key into your
+local SSH agent, or enter the target's SSH password when prompted in a terminal.
+Verify the fingerprint with the host operator before accepting a new key.
+The target needs HTTPS access to `infraternal.com` and OpenSSH 8.1 or later to
+download and verify the server's signed release. The device that runs the command
+needs OpenSSH 8.5 or later: setup reads the numeric peer and host key from its
+diagnostic log, and an older client waits 30 seconds and then fails. Direct setup refuses configured
+SSH proxies. Use `--root` to consent to installing as root. Use a known host key
+and a loaded local SSH key when running with `--json`.
+If setup stops, run the same command from the same device. The CLI saves the
+attempt so it can finish a confirmed setup or remove the files from a failed one.
+
+`hosts remove <id> --dry-run` shows what would be
 removed and changes nothing. `hosts remove <id>` first shows that same dry run, asks
 `Type yes to confirm`, and only then removes the host and uninstalls its
 infraternal agent (D28). `--yes` skips the question for scripts; `--json` and

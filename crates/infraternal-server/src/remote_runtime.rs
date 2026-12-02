@@ -99,9 +99,11 @@ impl CleanupSlots {
 /// to uninstall itself (#409). In order: the login revocation and its durable
 /// receipt (D352); then, if the removal asked for it and the host has not
 /// accepted yet, the uninstall request; then one transaction records the
-/// host's answer and confirms the receipt, which retires the entry. The
+/// host's acceptance and confirms the receipt, which retires the entry. The
 /// receipt is in before the uninstall can stop the agent, and a lost answer
-/// confirms nothing, so the next reconnect asks again.
+/// confirms nothing, so the next reconnect asks again. A refusal confirms
+/// nothing either (#715, D134): the entry stays listed as removal pending,
+/// recorded as `unreachable`, until the host accepts or a person forgets it.
 async fn deliver_login_cleanup(
     authority: AuthorityGuard,
     link: RemoteLink,
@@ -147,9 +149,15 @@ async fn deliver_login_cleanup(
                         // Its report of the kernel objects it leaves is kept
                         // with the answer, for the removal result (#235, #409).
                         crate::remote_removal::UninstallReply::Accepted(left) => Some((revoked, Some(("requested", left)))),
-                        // The host answered no: the install stays, and the
-                        // removal toast already handed over the manual command.
-                        crate::remote_removal::UninstallReply::Refused => Some((revoked, Some(("unreachable", Vec::new())))),
+                        // The host answered no: the install stays, so the entry
+                        // does too. The removal toast already handed over the
+                        // manual command, and Forget stays available (D369).
+                        crate::remote_removal::UninstallReply::Refused => {
+                            if let Err(error) = store.record_uninstall_refused(host, person).await {
+                                tracing::warn!(%error, "a refused uninstall could not be recorded");
+                            }
+                            None
+                        }
                         crate::remote_removal::UninstallReply::Lost => None,
                     }
                 } => delivered,
@@ -217,6 +225,8 @@ struct TerminalAdmission {
     state: AtomicUsize,
     /// Wakes the single promotion that is waiting for admitted opens to finish.
     opens_drained: Notify,
+    /// Serializes the new enrollment's one-time restore across simultaneous shell opens.
+    login_restore: Mutex<()>,
 }
 
 /// Why a host's terminal admission turned an open away.
@@ -237,6 +247,50 @@ pub(crate) enum AdmissionRefused {
 pub(crate) struct TerminalOpenGuard {
     /// Its count keeps a promotion from passing the final session census.
     admission: Arc<TerminalAdmission>,
+}
+
+impl TerminalOpenGuard {
+    /// A new, passkey-approved system enrollment can carry one durable restore.
+    /// The host must have consumed the matching join receipt and acknowledged the
+    /// restore before we spend it. An ordinary reconnect never creates a grant.
+    pub(crate) async fn restore_approved_login(
+        &self,
+        pool: &sqlx::SqlitePool,
+        host: Uuid,
+        person: Uuid,
+        actor: &EmbeddedAgent,
+    ) -> Result<(), crate::embedded::AgentError> {
+        use crate::embedded::AgentError;
+        let _restore = self.admission.login_restore.lock().await;
+        let owner = person.to_string();
+        let pending: Option<bool> = sqlx::query_scalar(
+            "SELECT login_restore_pending FROM remote_hosts h
+             JOIN users u ON u.id=h.owner_id
+             WHERE h.id=? AND h.owner_id=? AND h.revoked_at IS NULL AND u.removed_at IS NULL
+               AND h.mode='rootful' AND h.device_approved=1
+               AND NOT EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0)
+               AND NOT EXISTS(SELECT 1 FROM remote_host_removals r WHERE r.host_id=h.id)
+               AND EXISTS(SELECT 1 FROM remote_join_tokens j WHERE j.host_id=h.id AND j.consumed_at IS NOT NULL)",
+        )
+        .bind(host.as_bytes().as_slice())
+        .bind(&owner)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| AgentError::Unavailable)?;
+        match pending {
+            Some(false) => return Ok(()),
+            Some(true) => {}
+            None => return Err(AgentError::Unavailable),
+        }
+        actor.restore_login(person).await?;
+        sqlx::query("UPDATE remote_hosts SET login_restore_pending=0 WHERE id=? AND owner_id=?")
+            .bind(host.as_bytes().as_slice())
+            .bind(owner)
+            .execute(pool)
+            .await
+            .map_err(|_| AgentError::Unavailable)?;
+        Ok(())
+    }
 }
 
 /// Keeps a host's terminal-open admission closed for one complete promotion.
@@ -579,6 +633,7 @@ impl RemoteHosts {
         let admission = Arc::new(TerminalAdmission {
             state: AtomicUsize::new(0),
             opens_drained: Notify::new(),
+            login_restore: Mutex::new(()),
         });
         admissions.insert(id, Arc::downgrade(&admission));
         Ok(admission)

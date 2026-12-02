@@ -81,17 +81,11 @@ class SnapshotMarkerTests(unittest.TestCase):
             for column, character in enumerate(visible, 1)
         )
         client = SnapshotFrame(repaint)
-        state = {
-            "out": 0,
-            "output_bytes": 0,
-            "echoes": 0,
-            "repaints": 0,
-            "echo_by_token": False,
-            "token": 0,
-            "token_tail": b"stale raw tail",
-            "recent_output": bytearray(b"stale raw tail"),
-            "pending_echo": None,
-        }
+        state = verify_latency.new_stream_state(None)
+        state.update(
+            token_tail=b"stale raw tail",
+            recent_output=bytearray(b"stale raw tail"),
+        )
 
         streams = {7: state}
         verify_latency.frame(client, streams)
@@ -111,17 +105,8 @@ class PaintCreditTests(unittest.TestCase):
         """Parsing visible output does not send credit or finish a key before paint."""
         payload = b"<K000001>"
         client = OutputFrame(payload)
-        state = {
-            "out": 0,
-            "output_bytes": 0,
-            "echoes": 0,
-            "token": 0,
-            "token_tail": b"",
-            "recent_output": bytearray(),
-            "echo_by_token": True,
-            "pending_echo": [1, 0.0, None],
-            "paint_credit_pending": 0,
-        }
+        state = verify_latency.new_stream_state(None)
+        state.update(echo_by_token=True, pending_echo=[1, 0.0, None])
         streams = {7: state}
 
         verify_latency.frame(client, streams)
@@ -138,17 +123,8 @@ class PaintCreditTests(unittest.TestCase):
         """A completed simulated paint returns control without reading a new frame."""
         payload = b"<K000001>"
         client = OneOutputFrame(payload)
-        state = {
-            "out": 0,
-            "output_bytes": 0,
-            "echoes": 0,
-            "token": 0,
-            "token_tail": b"",
-            "recent_output": bytearray(),
-            "echo_by_token": True,
-            "pending_echo": [1, 0.0, None],
-            "paint_credit_pending": 0,
-        }
+        state = verify_latency.new_stream_state(None)
+        state.update(echo_by_token=True, pending_echo=[1, 0.0, None])
         streams = {7: state}
 
         with patch.object(verify_latency.time, "monotonic", return_value=10.0), patch.object(

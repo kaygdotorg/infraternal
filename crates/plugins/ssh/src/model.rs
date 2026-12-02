@@ -1070,6 +1070,13 @@ impl Failure {
             }
             (Some(76), _) => self.message = SOCKET_PROBE_UNAVAILABLE,
             (Some(77), _) => self.message = SOCKET_PROBE_UNCERTAIN,
+            (Some(crate::release_check::REJECTED), _) => self.message = RELEASE_REJECTED,
+            (Some(crate::release_check::DOWNLOAD_FAILED), _) => {
+                self.message = "The target could not download the signed release. Check that it has curl and can reach infraternal.com over HTTPS.";
+            }
+            (Some(crate::release_check::CANNOT_CHECK), _) => {
+                self.message = RELEASE_UNCHECKABLE;
+            }
             _ => {}
         }
         if self.exit_status.is_some() {
@@ -1105,6 +1112,11 @@ pub const UNPROVEN_CACHE: &str = "The infraternal agent's download cache on this
 pub const UNPROVEN_PREPARED: &str = "A copy of the infraternal agent left by an earlier setup is in the way, so setup changed nothing.";
 /// [`Refusal::Foreign`]'s sentence.
 pub const UNPROVEN_FOREIGN: &str = "The setup folder on this machine holds files that no infraternal setup made, so setup changed nothing.";
+
+/// The host's release check refused the program (#721).
+pub const RELEASE_REJECTED: &str = "The infraternal program does not match a signed release, so setup did not run it. Update the server, then try again.";
+/// The host has no `ssh-keygen` that verifies signatures, or no temporary folder for it (#721).
+pub const RELEASE_UNCHECKABLE: &str = "This host cannot check the release signature. It needs OpenSSH 8.1 or later and a writable temporary folder. Fix that on the host, then try again.";
 
 /// The Details line naming where setup looked, by install mode (#394).
 #[must_use]

@@ -119,8 +119,9 @@ async fn mesh_plugin_discovery_disable_and_restart_preserve_control_socket() {
         .find(|plugin| plugin["descriptor"]["id"] == "mesh")
         .expect("compiled mesh feature is missing")["descriptor"];
     assert_eq!(descriptor["id"], "mesh");
-    // 21 before subnet routes added list, approve and revoke (D197 M3), and decline (#580).
-    assert_eq!(descriptor["actions"].as_array().unwrap().len(), 25);
+    // 21 before subnet routes added list, approve and revoke (D197 M3), and decline (#580);
+    // 25 before the publish node list, mark and unmark joined the registry (D410, #686).
+    assert_eq!(descriptor["actions"].as_array().unwrap().len(), 28);
     assert_eq!(descriptor["roles"][0]["requires"], json!(["server"]));
     for action in descriptor["actions"].as_array().unwrap() {
         assert_ne!(action["summary"].as_str().unwrap(), "");
@@ -611,6 +612,37 @@ fn mesh_destructive_metadata_matches_frozen_confirmation_requirements() {
             "mesh.manage_tags",
             "mesh.manage_grants",
             "mesh.manage_roles"
+        ]
+    );
+}
+
+/// Keep the Mesh-local writes outside the admin window on a closed list (#733).
+/// Governed Publish writes use their own proof policy, which the adapter tests cover (D410).
+#[test]
+fn mesh_writes_without_the_admin_window_are_a_closed_list() {
+    use infraternal_plugin_mesh::descriptor::{ACTIONS, PUBLISH_ACTIONS, needs_admin_window};
+
+    let mut open: Vec<_> = ACTIONS
+        .iter()
+        .filter(|action| {
+            action.effect != infraternal_plugin_api::Effect::Read
+                && !needs_admin_window(action)
+                && !PUBLISH_ACTIONS
+                    .iter()
+                    .any(|publish| publish.id == action.id)
+        })
+        .map(|action| action.id)
+        .collect();
+    open.sort_unstable();
+    assert_eq!(
+        open,
+        vec![
+            "mesh.node.enroll",
+            "mesh.node.observe",
+            "mesh.node.rename",
+            "mesh.route.decline",
+            "mesh.tag.create",
+            "mesh.tag.rename",
         ]
     );
 }

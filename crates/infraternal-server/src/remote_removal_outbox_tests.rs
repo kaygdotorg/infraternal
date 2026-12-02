@@ -325,7 +325,11 @@ async fn outbox_asks_for_the_uninstall_after_the_receipt_then_retires() {
     );
     assert_eq!(
         waiting.await.unwrap(),
-        Some(("requested".to_owned(), vec!["infraternal0".to_owned()]))
+        Some(crate::enrollment::RemovalAnswer {
+            confirmed: true,
+            cleanup: "requested".to_owned(),
+            retained: vec!["infraternal0".to_owned()],
+        })
     );
     drop(removed);
 }
@@ -374,10 +378,11 @@ async fn lost_uninstall_answer_is_asked_again_on_the_next_reconnect() {
     drop(removed);
 }
 
-/// A host that answers no still gives its receipt: the entry retires, and the
-/// removal records that the install stayed (`unreachable`).
+/// #715, D134: a host that answers no is not retired. The removal records that the
+/// install stayed (`unreachable`), asks again on the next reconnect, and the entry
+/// goes only when the host accepts.
 #[tokio::test]
-async fn refused_uninstall_retires_with_the_install_recorded_as_left() {
+async fn refused_uninstall_stays_pending_until_the_host_accepts() {
     let removed = removed().await;
     let mut socket = removed.reconnect().await;
     receipt(&mut socket).await;
@@ -392,8 +397,110 @@ async fn refused_uninstall_retires_with_the_install_recorded_as_left() {
         },
     )
     .await;
-    removed.settles((true, true, "unreachable")).await;
+    removed.settles((false, false, "unreachable")).await;
+    drop(socket);
+    let mut socket = removed.reconnect_until_receipt().await;
+    let (call_id, action, _) = next_call(&mut socket).await;
+    assert_eq!(action, infraternal_plugin_remote::UNINSTALL.id);
+    send(
+        &mut socket,
+        &Frame::Result {
+            call_id,
+            ok: true,
+            json: br#"{"state":"accepted","cleanup":"pending","left":[]}"#,
+        },
+    )
+    .await;
+    removed.settles((true, true, "requested")).await;
     drop(removed);
+}
+
+/// A connected hand-joined host that refuses ends the wait with an explicit refusal (#412, #715).
+#[tokio::test]
+async fn a_refusal_ends_the_waiting_removal_and_says_so() {
+    let removed = removed().await;
+    for statement in [
+        "DELETE FROM remote_login_cleanup WHERE host_id=?",
+        "DELETE FROM remote_host_removals WHERE host_id=?",
+    ] {
+        sqlx::query(statement)
+            .bind(removed.host.as_bytes().as_slice())
+            .execute(&removed.pool)
+            .await
+            .unwrap();
+    }
+    let (service, token, now, _) = owner_removal(&removed).await;
+    let original = removed.reconnect().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while removed.hosts.actor(removed.host).await.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let review = service.start(token, removed.host, true, now).await.unwrap();
+    let review = review["review"].as_str().unwrap().to_owned();
+    let host = removed.host;
+    let publishing =
+        tokio::spawn(async move { service.finish_host(token, host, &review, now).await });
+    drop(original);
+    let mut socket = removed.reconnect_until_receipt().await;
+    let (call_id, action, _) = next_call(&mut socket).await;
+    assert_eq!(action, infraternal_plugin_remote::UNINSTALL.id);
+    let refusal = Frame::Result {
+        call_id,
+        ok: false,
+        json: b"{}",
+    };
+    let refused = tokio::time::Instant::now();
+    send(&mut socket, &refusal).await;
+    let result = publishing.await.unwrap().unwrap();
+    // Well inside the five seconds an unanswered removal waits.
+    assert!(
+        refused.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        refused.elapsed()
+    );
+    assert_eq!(
+        (result["state"].as_str(), result["host_cleanup"].as_str()),
+        (Some("pending"), Some("refused"))
+    );
+    let message = result["message"].as_str().unwrap();
+    assert!(message.contains("host replied"), "{message}");
+    assert!(!message.contains("as soon as it connects"), "{message}");
+}
+
+/// #715: Remove again answers with the waiting request, both while it is pending and
+/// after the host refused it. A second request is never inserted.
+#[tokio::test]
+async fn remove_again_answers_while_pending_and_after_a_refusal() {
+    let removed = removed().await;
+    let (service, token, now, _) = owner_removal(&removed).await;
+    for state in ["pending", "refused"] {
+        if state == "refused" {
+            let mut socket = removed.reconnect_until_receipt().await;
+            let (call_id, action, _) = next_call(&mut socket).await;
+            assert_eq!(action, infraternal_plugin_remote::UNINSTALL.id);
+            let refusal = Frame::Result {
+                call_id,
+                ok: false,
+                json: b"{}",
+            };
+            send(&mut socket, &refusal).await;
+            removed.settles((false, false, "unreachable")).await;
+            drop(socket);
+        }
+        let review = service.start(token, removed.host, true, now).await.unwrap();
+        let review = review["review"].as_str().unwrap().to_owned();
+        let again = service
+            .finish_host(token, removed.host, &review, now)
+            .await
+            .unwrap_or_else(|error| panic!("Remove again while {state}: {error:?}"));
+        assert_eq!(
+            (again["state"].as_str(), again["host_cleanup"].as_str()),
+            (Some("pending"), Some(state))
+        );
+    }
 }
 
 /// Give the fixture's host owner a live admin window for the removal service.

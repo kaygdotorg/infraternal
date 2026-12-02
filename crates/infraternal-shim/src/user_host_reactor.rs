@@ -121,7 +121,7 @@ impl Registry {
         if session.can_read() {
             master |= EpollFlags::EPOLLIN;
         }
-        if !session.input.is_empty() {
+        if !session.input.is_empty() || session.can_write_capability() {
             master |= EpollFlags::EPOLLOUT;
         }
         if !master.is_empty() {
@@ -1070,6 +1070,8 @@ mod tests {
         std::fs::remove_dir_all(state).unwrap();
     }
 
+    /// Ownership receipts break down per-session components and shared slot
+    /// capacities separately so memory regressions pinpoint their source.
     #[test]
     fn ownership_receipt_separates_session_components_and_shared_capacities() {
         let state = crate::fixture_state::fixture_state();
@@ -1122,6 +1124,7 @@ mod tests {
                     "writer_bytes",
                     "peer_bytes",
                     "peer_slots_bytes",
+                    "metadata_bytes",
                 ]
                 .map(number)
                 .iter()

@@ -3279,10 +3279,10 @@ async fn open_terminal(
     // - Admission is the upgrade check itself (one atomic word, no separate pre-check that could
     //   race), and its guard then holds the open inside the window until the row is persisted.
     #[cfg(feature = "remote")]
-    let (agent, _terminal_admission) = match host {
-        None => (state.agent.clone(), None),
+    let (agent, terminal_admission, restore_pending) = match host {
+        None => (state.agent.clone(), None, false),
         Some(host) => {
-            owns_remote_host(state, user_id, host)
+            let restore_pending = owns_remote_host(state, user_id, host)
                 .await
                 .map_err(|()| crate::embedded::AgentError::Unavailable)?;
             let admission = state
@@ -3303,7 +3303,7 @@ async fn open_terminal(
                 .actor(host)
                 .await
                 .ok_or(crate::embedded::AgentError::Unavailable)?;
-            (agent, Some(admission))
+            (agent, Some(admission), restore_pending)
         }
     };
     #[cfg(not(feature = "remote"))]
@@ -3331,6 +3331,12 @@ async fn open_terminal(
     let grant = crate::login_access::grant(&state.pool, user_id, host)
         .await
         .map_err(|_| crate::embedded::AgentError::Unavailable)?;
+    #[cfg(feature = "remote")]
+    if restore_pending && let (Some(host), Some(admission)) = (host, &terminal_admission) {
+        admission
+            .restore_approved_login(&state.pool, host, person, &agent)
+            .await?;
+    }
     let opened = match tokio::time::timeout(
         connect_timeout,
         agent.open_for_with_metadata(
@@ -3385,6 +3391,8 @@ async fn open_terminal(
         return Err(crate::embedded::AgentError::Unavailable);
     }
     state.sessions_changed();
+    #[cfg(feature = "remote")]
+    drop(terminal_admission);
     Ok(opened)
 }
 
@@ -3471,16 +3479,19 @@ async fn terminal_agent(
     state.remote_hosts.actor(host).await.ok_or(())
 }
 
-/// `Ok` only when `user` owns remote host `host`, it is not revoked and it runs the infraternal agent.
+/// Read the owner's pending login restore for a live host that can run the infraternal agent.
 /// A `device` (#580) is never a place for terminals, so it answers like a host that does not exist.
 ///
 /// Run this before telling a person anything about a host the browser named: a host ID from the
 /// browser is untrusted, and a non-owner must learn nothing about it, not even that it exists.
 #[cfg(feature = "remote")]
-async fn owns_remote_host(state: &WebSocketState, user: &str, host: uuid::Uuid) -> Result<(), ()> {
-    let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND owner_id=? AND revoked_at IS NULL AND mode IN ('rootless','rootful'))")
-        .bind(host.as_bytes().as_slice()).bind(user).fetch_one(&state.pool).await.map_err(|_|())?;
-    allowed.then_some(()).ok_or(())
+async fn owns_remote_host(
+    state: &WebSocketState,
+    user: &str,
+    host: uuid::Uuid,
+) -> Result<bool, ()> {
+    sqlx::query_scalar("SELECT login_restore_pending FROM remote_hosts WHERE id=? AND owner_id=? AND revoked_at IS NULL AND mode IN ('rootless','rootful')")
+        .bind(host.as_bytes().as_slice()).bind(user).fetch_optional(&state.pool).await.map_err(|_|())?.ok_or(())
 }
 
 /// The session's host for this account: `None` when the account has no such session,
@@ -4008,6 +4019,31 @@ impl SocketHost for PluginHost {
     }
     fn live(&self) -> Operation<'_, bool> {
         Box::pin(session_is_live(&self.state, &self.user, &self.token))
+    }
+    fn admit<'a>(
+        &'a self,
+        call: &'a infraternal_plugin_api::authority::ActionCall<'_>,
+    ) -> Operation<
+        'a,
+        Result<
+            Arc<dyn infraternal_plugin_api::authority::Admission>,
+            infraternal_plugin_api::authority::Refusal,
+        >,
+    > {
+        Box::pin(async move {
+            // The check reads this socket's own session again, never the person's other logins.
+            crate::action_authority::Gate {
+                pool: self.state.pool.clone(),
+                surface: infraternal_plugin_api::authority::Surface::Web,
+                caller: crate::action_authority::Caller::Session {
+                    person: self.user.clone(),
+                    token_hash: self.hash.clone(),
+                },
+                refusal: Arc::default(),
+            }
+            .admit(call)
+            .await
+        })
     }
     fn may_configure(&self) -> Operation<'_, bool> {
         Box::pin(async move {

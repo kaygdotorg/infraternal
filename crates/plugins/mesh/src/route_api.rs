@@ -179,6 +179,13 @@ pub(crate) struct Auditor {
     local: bool,
 }
 
+impl Auditor {
+    /// The account a call the authority check already admitted is recorded for.
+    pub(crate) fn admitted(user: String, local: bool) -> Self {
+        Self { user, local }
+    }
+}
+
 /// Check owner authority (and freshness, when the adapter demanded it) inside `tx`.
 pub(crate) async fn authorize(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,

@@ -35,12 +35,18 @@ pub mod candidate_walks;
 /// Send and receive direct-path probes on the mesh UDP socket.
 #[cfg(all(unix, feature = "engine"))]
 pub mod direct_probe;
+/// Prove that a move to a direct address reached the peer there.
+#[cfg(all(unix, feature = "engine"))]
+pub mod direct_proof;
 /// Limit handshake work and admit installed identities.
 #[cfg(all(unix, feature = "engine"))]
 pub mod handshake_admission;
 /// Enforce grants at a node’s packet boundaries.
 #[cfg(feature = "engine")]
 pub mod packet_filter;
+/// Wake and network-change recovery rounds and episode measurements (#580).
+#[cfg(feature = "engine")]
+pub mod recovery;
 /// Recognize and answer resolver packets inside the tunnel.
 #[cfg(feature = "mesh-dns")]
 pub mod tunnel_dns;
@@ -48,6 +54,9 @@ pub mod tunnel_dns;
 #[cfg(feature = "engine")]
 pub mod underlay_announce;
 
+/// Single owner of a peer pair's direct-path state, proof epochs, and expiring back-offs.
+#[cfg(all(unix, feature = "relay"))]
+pub mod pair_path;
 /// Relay wire messages and their validation.
 pub mod relay_list;
 /// Select relay paths and carry encrypted mesh traffic through local shims.

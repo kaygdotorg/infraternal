@@ -124,8 +124,7 @@ pub trait CaKeySource: Send + Sync {
     /// keeping the signing key locked.
     fn public_roots(&self) -> Vec<(u64, X509)> {
         self.public_issuer()
-            .map(|issuer| vec![(1, issuer)])
-            .unwrap_or_default()
+            .map_or_default(|issuer| vec![(1, issuer)])
     }
     /// Optional enrollment HTTPS pin when its trust differs from machine trust.
     fn https_certificate(&self) -> Option<X509> {

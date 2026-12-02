@@ -2434,13 +2434,16 @@ impl Store {
         .await
         .map_err(|error| storage_sql_error(error))?
         .flatten();
+        // A member is a machine: a row that no host owns stays in the inventory, where it can
+        // be seen and removed, but it gets no address and enters no peer list (#722). Rules
+        // that name it stay dormant, like rules that name a deleted node.
         #[cfg(feature = "mesh-dns")]
         let nodes_query = sqlx::query(
-            "SELECT id,name,name_source,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history,publish_assigned FROM mesh_nodes ORDER BY id",
+            "SELECT id,name,name_source,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history,publish_assigned FROM mesh_nodes WHERE dataplane_host IS NOT NULL ORDER BY id",
         );
         #[cfg(not(feature = "mesh-dns"))]
         let nodes_query = sqlx::query(
-            "SELECT id,name,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history,publish_assigned FROM mesh_nodes ORDER BY id",
+            "SELECT id,name,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history,publish_assigned FROM mesh_nodes WHERE dataplane_host IS NOT NULL ORDER BY id",
         );
         let rows = nodes_query
             .fetch_all(&mut *tx)
@@ -2871,8 +2874,8 @@ impl Store {
             None => DefaultPolicy::default(),
             _ => return Err(storage_error("Mesh default invalid.")),
         };
-        // Freeze the edition fallback on first use. A later edition build must
-        // not silently change an already-running mesh without the Access preview.
+        // Save the initial policy on first use. Later allocation updates keep
+        // the policy written in Access settings.
         sqlx::query("INSERT INTO mesh_dataplane(singleton,allocation_json,default_policy) VALUES(1,?,?) ON CONFLICT(singleton) DO UPDATE SET allocation_json=excluded.allocation_json,default_policy=COALESCE(mesh_dataplane.default_policy,excluded.default_policy)").bind(serde_json::to_string(&state).map_err(|_| storage_error("Mesh allocation invalid."))?).bind(if default==DefaultPolicy::Allow {"allow"} else {"deny"}).execute(&mut *tx).await.map_err(|error| storage_sql_error(error))?;
         let revision: i64 = if origin_dns_suffix_changed {
             sqlx::query_scalar("UPDATE mesh_state SET revision=revision+1 WHERE singleton=1 AND revision<9223372036854775807 RETURNING revision")
@@ -3184,7 +3187,7 @@ mod candidate_tests {
             .await
             .unwrap();
         store.record_candidates(b, Some(&[])).await.unwrap();
-        // Deny by default (the enterprise edition's default); nobody grants a and b to each other.
+        // With Deny selected, nobody grants a and b access to each other.
         sqlx::query("UPDATE mesh_dataplane SET default_policy='deny' WHERE singleton=1")
             .execute(&store.pool)
             .await

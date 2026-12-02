@@ -47,6 +47,7 @@ import type { DetailsSourceLoader } from "./windows/details-source";
 import { buildSettingsMapView } from "./settings-rows/model";
 import { rebuildSettingsView } from "./settings-rows/rebuild";
 import { onRoutesSource } from "./mesh/networks";
+import { onUpdatesSource } from "./updates/source";
 import { createRowsDocs } from "./settings-rows/docs-adapter";
 import { createProductRows } from "./settings-rows/product-source";
 
@@ -213,6 +214,8 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     // the layout is waiting and already says to keep the tab open. A second transient toast said the same and stacked on it (#377).
   }, options.onSessionRevoked, (look) => {
     if (!disposed) lookBridge()?.lookRefused(look);
+  }, () => {
+    if (!disposed) core.toast.show({ message: "A layout change may not have saved. The saved layout is shown.", tone: "error", duration: 5000 });
   });
   const pendingNotice = mountToast(core.stage, { aboveNotifications: true });
   // Shown only when an edit is still unsaved after about a second, so a normal move never flashes it (D358).
@@ -312,7 +315,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   let accountLoading: Promise<import("./account/session.on-demand").AccountSession> | undefined;
   const shellListeners = new Set<() => void>();
   const loadAccount = (): Promise<import("./account/session.on-demand").AccountSession> => accountLoading ??= onDemand(() => import("./account/session.on-demand")).then((module) => {
-    const session = module.createAccountSession({ person: person!, accountId: options.accountId, sessionIncarnation: options.sessionIncarnation, toast: core.toast });
+    const session = module.createAccountSession({ person: person!, accountId: options.accountId, lifetime: () => store.lifetime ?? options.sessionIncarnation, toast: core.toast });
     accountLoaded = session;
     // One subscription covers both rows: the model drives the text, and the passkey row's own busy state reports through it.
     session.statuses[0]?.onChange(() => { for (const listener of shellListeners) listener(); });
@@ -395,6 +398,8 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   const offMeshView = offerMeshView(canvas.cx, mesh, { keep: Boolean(savedMesh) });
   // Settings › Mesh › Networks appears once the server lists subnet routes to this person (its owner), and goes with them (D197 M3).
   const offRoutes = onRoutesSource(() => rebuildSettingsView(canvas.cx, productRows.map()));
+  // Settings › Machines › Updates likewise appears once the server answers this person (the owner or an administrator) with its update state (#211).
+  const offUpdates = onUpdatesSource(() => rebuildSettingsView(canvas.cx, productRows.map()));
   if (savedMesh) {
     const view = canvas.cx.views.get("mesh");
     if (view) { if (savedMesh.layout.type === "graph") view.view.graphPins = savedMesh.layout.pinned; view.view.x = savedMesh.cell.x * CELL; view.view.y = savedMesh.cell.y * CELL; view.sx.set(view.view.x, true); view.sy.set(view.view.y, true); }
@@ -529,7 +534,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
       disposeWaiting();
       startupHints.dispose();
       offMeshView();
-      offRoutes();
+      offRoutes(); offUpdates();
       addHost.dispose(); docs.dispose();
       canvas.dispose();
       appWindows.dispose();

@@ -275,7 +275,11 @@ async fn fixture_with_bootstrap(auth: Auth, token: String) -> Fixture {
     fixture_with_auth(auth, token).await
 }
 
+/// Register the owner on `auth` through the real flow and return the signed-in fixture.
 async fn fixture_with_auth(auth: Auth, token: String) -> Fixture {
+    // Tests run on the synthetic clock `NOW`, so the key prune is anchored there, as a server
+    // that had stored Activity at `NOW` before it started would be.
+    *auth.key_prune.anchor.lock().unwrap() = (NOW, Instant::now());
     let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
     let user = str_field(&start, "user_id").to_owned();
     let words = str_field(&start, "recovery_words").to_owned();
@@ -303,6 +307,21 @@ async fn fixture_with_auth(auth: Auth, token: String) -> Fixture {
         dek,
     }
 }
+/// Revoke a known fixture key through the same review and receipt as a browser session.
+async fn revoke_fixture_key(auth: &Auth, session: &str, id: &str, now: i64) {
+    let review = auth
+        .api_revoke(session, id, true, None, now)
+        .await
+        .unwrap()
+        .unwrap();
+    let result = auth
+        .api_revoke(session, id, false, review["review_token"].as_str(), now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["revoked"], true);
+}
+
 /// Fixture shortcut: give `token`'s session an unspent tap made at `now` for `action` (D336).
 /// `action_tap_tests` runs the real ceremony that binds a tap; tests about something else use
 /// this, as they set `fresh` directly elsewhere.
@@ -820,8 +839,8 @@ async fn recovery_session_delay_latency_at_capacity() {
     }
 }
 
+/// A sliding session keeps its original tap time and its key gets only approved scopes.
 #[tokio::test]
-// One flow: sliding, tap freshness and key scoping.
 async fn sessions_slide_but_fresh_tap_does_not_and_device_keys_are_scoped() {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
@@ -896,10 +915,7 @@ async fn sessions_slide_but_fresh_tap_does_not_and_device_keys_are_scoped() {
             .await
             .is_err()
     );
-    f.auth
-        .api_revoke(&f.session, &hash(&key), NOW + 1)
-        .await
-        .unwrap();
+    revoke_fixture_key(&f.auth, &f.session, &hash(&key), NOW + 1).await;
     assert!(f.auth.api_authorize(&key, "hosts:read").await.is_err());
     assert!(
         f.auth
@@ -928,6 +944,7 @@ async fn sessions_slide_but_fresh_tap_does_not_and_device_keys_are_scoped() {
     assert!(f.auth.session(&f.session, NOW).await.is_err());
 }
 
+/// Every scope a client can request is accepted and shown for review exactly; nothing broader is.
 #[tokio::test]
 async fn device_keys_accept_declared_action_scopes_without_broadening_to_unknown_scopes() {
     let _guard = SERIAL.lock().await;
@@ -939,6 +956,14 @@ async fn device_keys_accept_declared_action_scopes_without_broadening_to_unknown
         "status:read",
         "terminal:connect",
         "actions:dry-run",
+        "keys:read",
+        "keys:write",
+        "people:read",
+        "people:write",
+        "settings:read",
+        "settings:write",
+        "mesh:read",
+        "mesh:write",
     ];
     let approval = f
         .auth
@@ -960,7 +985,14 @@ async fn device_keys_accept_declared_action_scopes_without_broadening_to_unknown
         json!(scopes),
         "the browser must review the exact requested grants"
     );
-    for scope in ["admin", "hosts:*", "*", "session:write"] {
+    for scope in [
+        "admin",
+        "hosts:*",
+        "settings:*",
+        "mesh",
+        "*",
+        "session:write",
+    ] {
         assert!(
             f.auth
                 .device_start("cli", vec![scope.to_owned()], TEST_SOURCE, NOW)
@@ -3209,6 +3241,307 @@ async fn pending_unlock_expires_without_terminal_authority() {
         .unwrap();
     assert_eq!(count, 0, "server did not revoke expired incomplete unlock");
 }
+
+/// A real passkey tap must produce a one-use code bound to this app's verifier.
+#[tokio::test]
+async fn native_passkey_code_cannot_act_as_a_cookie_or_cross_verifiers() {
+    use super::native_sign_in::{Authorize, Redeem};
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    let verifier = random();
+    let challenge = hash(&verifier);
+    let action = TapAction::NativeSignIn {
+        challenge: challenge.clone(),
+    };
+    let start = f
+        .auth
+        .discoverable_login_start_from(NOW, None, Some(&action))
+        .await
+        .unwrap();
+    let mut proof = f.software.login(&start, ORIGIN, true);
+    proof["response"]["userHandle"] =
+        json!(B64.encode(Uuid::parse_str(&f.user).unwrap().as_bytes()));
+    let browser = f
+        .auth
+        .pending_login_finish(str_field(&start, "ceremony"), proof, "Native app", NOW)
+        .await
+        .unwrap();
+    let authorize = |challenge: String| Authorize {
+        pending_transaction: super::sessions::pending_transaction(&browser),
+        challenge,
+    };
+    assert!(
+        f.auth
+            .native_authorize(&browser, authorize(hash(&random())), NOW)
+            .await
+            .is_err()
+    );
+    let code = f
+        .auth
+        .native_authorize(&browser, authorize(challenge.clone()), NOW)
+        .await
+        .unwrap();
+    assert!(
+        f.auth
+            .native_authorize(&browser, authorize(challenge), NOW)
+            .await
+            .is_err()
+    );
+    assert!(f.auth.unlock_session(&browser, NOW).await.is_err());
+    assert!(f.auth.unlock_session(&code, NOW).await.is_err());
+    let redeem = |verifier| Redeem {
+        code: code.to_string(),
+        verifier,
+        host_id: None,
+    };
+    assert!(f.auth.native_redeem(redeem(random()), NOW).await.is_err());
+    assert!(
+        f.auth
+            .native_redeem(redeem(verifier.clone()), NOW + 61)
+            .await
+            .is_err()
+    );
+    let (first, second) = tokio::join!(
+        f.auth.native_redeem(redeem(verifier.clone()), NOW),
+        f.auth.native_redeem(redeem(verifier), NOW),
+    );
+    let ((Ok(token), Err(Error::Denied)) | (Err(Error::Denied), Ok(token))) = (first, second)
+    else {
+        panic!("the grant should be spent exactly once");
+    };
+    assert_eq!(f.auth.session(&token, NOW).await.unwrap().user_id, f.user);
+    assert!(f.auth.fresh_session(&token, NOW).await.is_err());
+    assert_native_console_revocation(&f, &token).await;
+}
+
+/// The sign-in audit is unique, and another account cannot list or revoke this Console.
+async fn assert_native_console_revocation(f: &Fixture, token: &str) {
+    // Keep the browser refresh on the same clock as the direct passkey ceremony.
+    f.auth.set_test_http_time(NOW);
+    let app = router(f.auth.clone());
+    let cookie = format!("__Host-infraternal={}", f.session);
+    let (status, _, sessions) =
+        http_post_json_with_cookie(&app, "native-sessions", json!({}), &cookie).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let sessions = sessions.as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["name"], "Native app");
+    let id = sessions[0]["id"].as_str().unwrap();
+    let audit: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT user_id,resource,detail_json FROM mesh_audit WHERE action='auth.native.sign-in'",
+    )
+    .fetch_all(&f.auth.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit, [(f.user.clone(), id.to_owned(), "{}".into())]);
+    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('other','other',0,'unused','other','Other')")
+        .execute(&f.auth.pool).await.unwrap();
+    let intruder = random();
+    sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,'other','Browser',?,0,1)")
+        .bind(hash(&intruder)).bind(NOW + 60).execute(&f.auth.pool).await.unwrap();
+    let other_cookie = format!("__Host-infraternal={intruder}");
+    let (status, _, others) =
+        http_post_json_with_cookie(&app, "native-sessions", json!({}), &other_cookie).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(others, json!([]));
+    let (status, _, _) =
+        http_post_json_with_cookie(&app, "native-revoke", json!({"id":id}), &other_cookie).await;
+    assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+    let mut revocations = f.auth.revocation_events(&f.user);
+    let (status, _, _) =
+        http_post_json_with_cookie(&app, "native-revoke", json!({"id":id}), &cookie).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(*revocations.borrow_and_update(), Some(hash(token)));
+    assert!(f.auth.session(token, NOW).await.is_err());
+    assert!(f.auth.session(&f.session, NOW).await.is_ok());
+}
+
+/// Security test gaps from J1709: deleted passkey before redeem, browser-session refusal in
+/// `native-revoke`, and `native-sessions` `before` cursor plus expired-row exclusion.
+#[tokio::test]
+async fn native_sign_in_security_invariants() {
+    use super::native_sign_in::{Authorize, Redeem};
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    f.auth.set_test_http_time(NOW);
+    let app = router(f.auth.clone());
+    let cookie = format!("__Host-infraternal={}", f.session);
+
+    // 1. native-revoke must refuse an ordinary browser session (native_console=0).
+    let browser_seq: i64 =
+        sqlx::query_scalar("SELECT login_sequence FROM sessions WHERE token_hash=?")
+            .bind(hash(&f.session))
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    let (status, _, _) = http_post_json_with_cookie(
+        &app,
+        "native-revoke",
+        json!({"id": browser_seq.to_string()}),
+        &cookie,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+    assert!(f.auth.session(&f.session, NOW).await.is_ok());
+
+    // 2. native-sessions honors `before` cursor and excludes expired rows.
+    let first_tok = random();
+    let second_tok = random();
+    let expired_tok = random();
+    sqlx::query(
+        "INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked,native_console,login_sequence) \
+         VALUES (?1,?4,'First',?5,0,1,1,10),(?2,?4,'Second',?5,0,1,1,20),(?3,?4,'Expired',?6,0,1,1,30)",
+    )
+    .bind(hash(&first_tok))
+    .bind(hash(&second_tok))
+    .bind(hash(&expired_tok))
+    .bind(&f.user)
+    .bind(NOW + 300)
+    .bind(NOW - 1)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    let (status, _, all) =
+        http_post_json_with_cookie(&app, "native-sessions", json!({}), &cookie).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let all = all.as_array().unwrap();
+    assert_eq!(all.len(), 2, "expired Console row must be excluded");
+    assert_eq!(all[0]["name"], "Second");
+    assert_eq!(all[1]["name"], "First");
+    let before_id = all[0]["id"].as_str().unwrap();
+    let (status, _, older) = http_post_json_with_cookie(
+        &app,
+        "native-sessions",
+        json!({"before": before_id}),
+        &cookie,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let older = older.as_array().unwrap();
+    assert_eq!(older.len(), 1);
+    assert_eq!(older[0]["name"], "First");
+
+    // 3. Deleting the passkey between native_authorize and native_redeem refuses redemption.
+    let verifier = random();
+    let challenge = hash(&verifier);
+    let action = TapAction::NativeSignIn {
+        challenge: challenge.clone(),
+    };
+    let start = f
+        .auth
+        .discoverable_login_start_from(NOW, None, Some(&action))
+        .await
+        .unwrap();
+    let mut proof = f.software.login(&start, ORIGIN, true);
+    proof["response"]["userHandle"] =
+        json!(B64.encode(Uuid::parse_str(&f.user).unwrap().as_bytes()));
+    let browser = f
+        .auth
+        .pending_login_finish(str_field(&start, "ceremony"), proof, "Native app", NOW)
+        .await
+        .unwrap();
+    let code = f
+        .auth
+        .native_authorize(
+            &browser,
+            Authorize {
+                pending_transaction: super::sessions::pending_transaction(&browser),
+                challenge,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM passkeys WHERE user_id=?")
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    assert!(
+        f.auth
+            .native_redeem(
+                Redeem {
+                    code: code.to_string(),
+                    verifier,
+                    host_id: None,
+                },
+                NOW,
+            )
+            .await
+            .is_err(),
+        "deleting the passkey before redeem must refuse activation"
+    );
+}
+
+/// `native-authorize` mints a one-use app code and sets no browser cookie, so it must
+/// return early in `refresh_session_cookie` without retiring an observed browser cookie.
+#[tokio::test]
+async fn native_authorize_preserves_observed_browser_cookie() {
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    f.auth.set_test_http_time(NOW);
+    let app = router(f.auth.clone());
+
+    let verifier = random();
+    let challenge = hash(&verifier);
+    let action = TapAction::NativeSignIn {
+        challenge: challenge.clone(),
+    };
+    let start = f
+        .auth
+        .discoverable_login_start_from(NOW, None, Some(&action))
+        .await
+        .unwrap();
+    let mut proof = f.software.login(&start, ORIGIN, true);
+    proof["response"]["userHandle"] =
+        json!(B64.encode(Uuid::parse_str(&f.user).unwrap().as_bytes()));
+    let pending = f
+        .auth
+        .pending_login_finish(str_field(&start, "ceremony"), proof, "Native app", NOW)
+        .await
+        .unwrap();
+    let existing_seq: i64 =
+        sqlx::query_scalar("SELECT login_sequence FROM sessions WHERE token_hash=?")
+            .bind(hash(&f.session))
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    let pending_seq: i64 =
+        sqlx::query_scalar("SELECT login_sequence FROM sessions WHERE token_hash=?")
+            .bind(hash(&pending))
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    let cookies = format!(
+        "__Host-infraternal-session-{existing_seq}-{}={}; __Host-infraternal-session-{pending_seq}-{}={}",
+        NOW + 300,
+        f.session,
+        NOW + 300,
+        pending.as_str(),
+    );
+    let (status, headers, body) = http_post_json_with_cookie(
+        &app,
+        "native-authorize",
+        json!({
+            "pending_transaction": super::sessions::pending_transaction(&pending),
+            "challenge": challenge,
+        }),
+        &cookies,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert!(body["code"].as_str().is_some_and(|c| c.len() == 43));
+    assert_eq!(
+        headers
+            .get_all(axum::http::header::SET_COOKIE)
+            .iter()
+            .count(),
+        0,
+        "native-authorize must not retire observed browser cookies"
+    );
+    assert!(f.auth.session(&f.session, NOW).await.is_ok());
+}
 /// Independent audit: browser-bound ceremonies cannot be redeemed in another cookie context.
 #[tokio::test]
 async fn audit_ceremony_browser_binding() {
@@ -3923,12 +4256,20 @@ mod credential_proxy_tests;
 mod device_approval_tests;
 #[path = "key_lifetime_tests.rs"]
 mod key_lifetime_tests;
+/// Same-account inventory, confirmation and revocation on real SQLite and HTTP.
+#[path = "keys_tests.rs"]
+mod keys_tests;
 /// Community account and invitation regression tests.
 #[path = "people_tests.rs"]
 mod people_tests;
 
 #[path = "device_pending_tests.rs"]
 mod device_pending;
+
+/// QR unlock of a signed-in device over HTTP (#609).
+#[cfg(feature = "secrets")]
+#[path = "secrets_unlock_tests.rs"]
+mod secrets_unlock;
 
 /// The device-start and sign-in redeem replies keep their exact bytes (#580).
 #[path = "device_reply_golden_tests.rs"]
@@ -4023,7 +4364,9 @@ async fn sessions_on_the_pool_keep_the_slide_rules() {
             .is_none()
     );
 
-    // An expired pending login is deleted by the refused unlock read.
+    // An expired pending login is deleted by the refused unlock read. The clock steps back
+    // here as a restart would: the process-wide floor from the reads above is forgotten.
+    f.auth.reset_clock_floors();
     let pending = random();
     let mut tx = pool.begin().await.unwrap();
     insert_session(&mut tx, &pending, &f.user, "pending", NOW, None)

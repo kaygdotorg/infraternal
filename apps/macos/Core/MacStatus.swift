@@ -26,6 +26,34 @@ struct MacStatus: Decodable, Equatable {
         let answering: Int
         /// Peers reached through a relay.
         let relayed: Int
+        /// How long the first peer took to answer; absent until the agent measured it.
+        let recovery: Recovery?
+    }
+
+    /// The agent's own recovery measurements.
+    struct Recovery: Decodable, Equatable {
+        /// One measurement.
+        struct Measured: Decodable, Equatable {
+            /// Milliseconds to the first answering peer; `nil` while none has answered.
+            let firstPeerMs: Int?
+            /// Milliseconds since the last network change before that answer.
+            let afterChangeMs: Int?
+        }
+
+        /// The start of the agent.
+        let start: Measured?
+        /// The latest wake from sleep.
+        let wake: Measured?
+
+        /// The row a person reads: the latest wake, else the start.
+        var row: (label: String, value: String)? {
+            guard let (label, measured) = wake.map({ ("Last wake", $0) }) ?? start.map({ ("Last start", $0) })
+            else { return nil }
+            guard let first = measured.firstPeerMs else { return (label, "No peer has answered yet") }
+            let after = measured.afterChangeMs.flatMap { $0 < first ? $0 : nil }
+            let network = after.map { " (\($0) ms after the network)" } ?? ""
+            return (label, "First peer in \(first) ms\(network)")
+        }
     }
 
     /// The bundled command's version.
@@ -50,6 +78,13 @@ struct MacStatus: Decodable, Equatable {
     let command: String?
     /// Mesh facts from the running agent.
     let mesh: Mesh?
+
+    /// Translate the latest status read into the shared Console enrollment state (D427, J1722 P2-D).
+    /// A `nil` status means the first read has not completed (or failed) and blocks sign-in as `.unknown`.
+    static func consoleEnrollment(_ status: MacStatus?) -> ConsoleEnrollment {
+        guard let status else { return .unknown }
+        return status.install == "none" ? .notEnrolled : .enrolled(hostId: status.host)
+    }
     /// The Local Network answer: `allowed`, `denied`, `none` or `unknown`.
     let localNetwork: String?
     /// A local fact that explains an unreadable state.

@@ -19,6 +19,10 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [dependencies]
+base64.workspace = true
+memchr = "2"
+serde.workspace = true
+serde_json.workspace = true
 clap = { workspace = true, optional = true }
 alacritty_terminal = { workspace = true, optional = true }
 # Reuse the server's pinned OpenSSL at the audited secure-allocation FFI boundary.
@@ -48,6 +52,8 @@ ca-handoff = ["dep:openssl"]
 # The root agent's per-user desktop helper entry and its peer code-signing
 # check (D203 C2, #146); compiled only with app windows.
 desktop-user = ["dep:infraternal-code-identity"]
+# System refresh verifies release signatures even when app windows are absent.
+macos-refresh = ["dep:infraternal-code-identity"]
 # Enables input encoding only for the native mouse ABI probe, not shipping builds.
 vt-test-input = []
 # Exposes `vt_checks` for the workspace fuzz harness crate only; never in shipping builds.

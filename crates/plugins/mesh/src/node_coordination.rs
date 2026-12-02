@@ -1701,10 +1701,13 @@ mod tests {
             .await
             .unwrap();
         next_role().await;
-        assert_eq!(
-            *channel.publish_actions.lock().unwrap(),
-            [false, true, false]
-        );
+        {
+            let actions = channel.publish_actions.lock().unwrap();
+            // Removal can wake the unbound worker again. Each identity refresh
+            // can resend the idempotent clear on this same channel.
+            assert_eq!(&actions[..3], [false, true, false]);
+            assert!(actions[3..].iter().all(|assigned| !assigned));
+        }
         worker.abort();
         let _ = worker.await;
 

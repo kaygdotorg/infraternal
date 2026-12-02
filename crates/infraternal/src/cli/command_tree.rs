@@ -64,7 +64,8 @@ pub fn build(registry: &ActionRegistry) -> Command {
 pub fn build_for_terminal(registry: &ActionRegistry) -> Command {
     use std::io::{self, IsTerminal as _};
 
-    let color = super::output::RenderOptions::detect(io::stdout().is_terminal()).color;
+    let color = super::output::RenderOptions::detect(io::stdout().is_terminal()).color
+        != infraternal_plugin_api::present::ColorDepth::None;
     let mut command = build(registry)
         .color(if color {
             clap::ColorChoice::Auto
@@ -639,6 +640,7 @@ mod tests {
         assert!(missing.is_empty(), "commands without --json: {missing:?}");
     }
 
+    /// Keeps internal implementation terms out of command help and examples.
     #[test]
     fn public_help_is_plain_words() {
         // D299: no "plugin actions", no empty group, no internal vocabulary, one style.
@@ -667,10 +669,7 @@ mod tests {
             if command.is_hide_set() {
                 return;
             }
-            let about = command
-                .get_about()
-                .map(ToString::to_string)
-                .unwrap_or_default();
+            let about = command.get_about().map_or_default(ToString::to_string);
             if about.is_empty() {
                 problems.push(format!("{path}: no description"));
             } else {
@@ -683,10 +682,7 @@ mod tests {
                 {
                     continue;
                 }
-                let help = argument
-                    .get_help()
-                    .map(ToString::to_string)
-                    .unwrap_or_default();
+                let help = argument.get_help().map_or_default(ToString::to_string);
                 words(&help, &format!("{path} --{}", argument.get_id()), problems);
             }
             for child in command.get_subcommands() {
@@ -1088,6 +1084,7 @@ mod backmerge_tests {
         );
     }
 
+    /// The removal route keeps its production bindings, and D334 rejects retain on both steps.
     #[test]
     fn removal_and_retention_inputs_keep_the_production_runtime_bindings() {
         let registry = registry().unwrap();
@@ -1099,7 +1096,6 @@ mod backmerge_tests {
                 "--server",
                 "https://localhost",
                 "--finish",
-                "--retain",
                 "--json",
             ])
             .unwrap();
@@ -1126,6 +1122,20 @@ mod backmerge_tests {
             missing_server.kind(),
             clap::error::ErrorKind::MissingRequiredArgument
         );
+        for step in [None, Some("--finish")] {
+            let args = [
+                "infraternal",
+                "remove-host",
+                "00000000-0000-0000-0000-000000000001",
+                "--server",
+                "https://localhost",
+                "--retain",
+            ];
+            let retain = build(&registry)
+                .try_get_matches_from(args.into_iter().chain(step))
+                .expect_err("removal does not offer to retain the installation");
+            assert_eq!(retain.kind(), clap::error::ErrorKind::UnknownArgument);
+        }
         let matches = build(&registry)
             .try_get_matches_from([
                 "infraternal",

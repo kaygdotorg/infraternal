@@ -469,8 +469,7 @@ fn agent_utuns(uid: u32) -> Vec<String> {
         return Vec::new();
     };
     crate::macos_utun_holder::utuns_held_by(uid, &binary)
-        .map(|held| held.into_iter().collect())
-        .unwrap_or_default()
+        .map_or_default(|held| held.into_iter().collect())
 }
 
 /// Turn a rule refusal into an I/O error carrying its sentence.

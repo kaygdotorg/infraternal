@@ -30,6 +30,52 @@ pub struct DeviceAuthority {
     pub not_after: i64,
 }
 
+/// How a host answered a removal while the request waited.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RemovalAnswer {
+    /// The cleanup receipt arrived, so the host is retired. False after a refusal.
+    pub(crate) confirmed: bool,
+    /// The removal's `host_cleanup` state.
+    pub(crate) cleanup: String,
+    /// The kernel objects the host said it leaves.
+    pub(crate) retained: Vec<String>,
+}
+
+/// One certificate's ledger row: host id, reported name, reported OS, host removed,
+/// certificate revoked, end of validity.
+type CertificateRow = (Vec<u8>, Option<String>, Option<String>, bool, bool, i64);
+
+/// The ledger's facts about one certificate, as a refusal line states them.
+#[derive(Debug)]
+pub(crate) struct CertificateOnRecord {
+    /// The host the certificate was issued to.
+    pub(crate) host: Uuid,
+    /// That host's display name.
+    pub(crate) name: String,
+    /// The host was removed.
+    pub(crate) host_revoked: bool,
+    /// This certificate was revoked on its own.
+    pub(crate) revoked: bool,
+    /// The end of its validity, in Unix seconds.
+    pub(crate) not_after: i64,
+}
+
+/// How far a host's own retirement is when its request is answered (#717).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Retirement {
+    /// The host is retired and no longer listed.
+    Complete,
+    /// Recorded. The host was linked, so its cleanup receipt is on its way.
+    Waiting,
+    /// Recorded. The host was not linked: the record stays until it returns or a person
+    /// forgets it (D369).
+    Unlinked,
+}
+
+/// How long after a join's approval the host may still call it unfinished (#713). An
+/// approval lives ten minutes, and an install that fails does so within seconds of joining.
+pub(crate) const UNFINISHED_JOIN_SECONDS: i64 = 900;
+
 impl EnrollmentStore {
     /// Admit an exact certificate fingerprint against a live `device` row (#580).
     ///
@@ -118,6 +164,37 @@ impl EnrollmentStore {
             execution_uid,
             not_after,
         })
+    }
+
+    /// What the ledger holds for a certificate a refused peer presented, for the server's
+    /// log (#719). It grants nothing.
+    pub(crate) async fn certificate_record(
+        &self,
+        fingerprint: &[u8; 32],
+    ) -> Result<Option<CertificateOnRecord>, EnrollmentError> {
+        let row: Option<CertificateRow> = sqlx::query_as(
+            "SELECT h.id,h.hostname,COALESCE(h.reported_os,h.device_os),h.revoked_at IS NOT NULL,c.revoked_at IS NOT NULL,c.not_after \
+             FROM remote_certificates c JOIN remote_hosts h ON h.id=c.host_id WHERE c.fingerprint=?",
+        )
+        .bind(fingerprint.as_slice())
+        .fetch_optional(&self.0)
+        .await?;
+        row.map(|(host, hostname, os, host_revoked, revoked, not_after)| {
+            let host = Uuid::from_slice(&host).map_err(|_| EnrollmentError::Denied)?;
+            Ok(CertificateOnRecord {
+                host,
+                name: crate::remote_inventory::host_display_name(
+                    host,
+                    "",
+                    hostname.as_deref(),
+                    os.as_deref(),
+                ),
+                host_revoked,
+                revoked,
+                not_after,
+            })
+        })
+        .transpose()
     }
 
     /// Confirm that this exact certificate belongs to a permanently retired install.
@@ -254,10 +331,11 @@ impl EnrollmentStore {
             .await
     }
 
-    /// Wait up to `wait` for this host's removal to be confirmed by its
-    /// cleanup receipt, then return how the host answered its uninstall
-    /// (`host_cleanup`) and the kernel objects it said it leaves (#409).
-    /// `None` when the receipt has not arrived in time; nothing changes then.
+    /// Wait up to `wait` for this host to answer its removal, then return the answer: its
+    /// cleanup receipt (`confirmed`), with how it answered the uninstall (`host_cleanup`)
+    /// and the kernel objects it said it leaves (#409), or a refusal, which confirms
+    /// nothing and records `unreachable` (#715). `None` when neither has arrived in time;
+    /// nothing changes then.
     ///
     /// Subscribes before reading, as [`Self::wait_login_cleanup`] does, so a
     /// receipt that commits in between is not missed.
@@ -265,7 +343,7 @@ impl EnrollmentStore {
         &self,
         host: Uuid,
         wait: std::time::Duration,
-    ) -> Result<Option<(String, Vec<String>)>, EnrollmentError> {
+    ) -> Result<Option<RemovalAnswer>, EnrollmentError> {
         let mut changed = self.2.subscribe();
         let deadline = tokio::time::Instant::now() + wait;
         loop {
@@ -274,12 +352,16 @@ impl EnrollmentStore {
                 .fetch_optional(&self.0)
                 .await?;
             match row {
-                Some((true, cleanup, retained)) => {
+                Some((confirmed, cleanup, retained)) if confirmed || cleanup == "unreachable" => {
                     // A malformed column reads as "nothing reported", never as text.
                     let retained = retained
                         .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
                         .unwrap_or_default();
-                    return Ok(Some((cleanup, retained)));
+                    return Ok(Some(RemovalAnswer {
+                        confirmed,
+                        cleanup,
+                        retained,
+                    }));
                 }
                 None => return Ok(None),
                 Some(_) => {}
@@ -312,6 +394,23 @@ impl EnrollmentStore {
             .bind(host.as_bytes().as_slice())
             .fetch_one(&self.0)
             .await?)
+    }
+
+    /// Record that the host refused to uninstall, leaving its cleanup receipt outstanding
+    /// (#715): the entry stays listed and the next reconnect asks again.
+    pub(crate) async fn record_uninstall_refused(
+        &self,
+        host: Uuid,
+        person: Uuid,
+    ) -> Result<(), EnrollmentError> {
+        sqlx::query("UPDATE remote_host_removals SET host_cleanup='unreachable' WHERE host_id=? AND uninstall=1 AND host_cleanup='pending' AND EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=remote_host_removals.host_id AND q.person_id=? AND q.confirmed=0)")
+            .bind(host.as_bytes().as_slice())
+            .bind(person.to_string())
+            .execute(&self.0)
+            .await?;
+        // A removal waiting at the click answers with the refusal at once.
+        self.2.publish();
+        Ok(())
     }
 
     /// [`Self::confirm_login_cleanup`], also recording how the host answered
@@ -508,11 +607,20 @@ impl EnrollmentStore {
 
     /// Retire only the installation that signed this request with its enrolled host key.
     /// Recheck authority under the writer lock so a replaced certificate cannot retire its successor.
+    ///
+    /// An `unfinished` join (#713) is accepted only within [`UNFINISHED_JOIN_SECONDS`] of the
+    /// host's approval, and its removal completes at once: its service never ran, so no
+    /// cleanup receipt will ever arrive. The signing key is the one that would send that
+    /// receipt, so trusting its statement grants nothing new.
+    ///
+    /// Nothing here waits for the host (#717). A linked host reconnects to give its receipt,
+    /// which can take longer than one request may, so the caller asks again until the answer
+    /// is [`Retirement::Complete`]. A repeat while the receipt is outstanding changes nothing.
     pub(crate) async fn retire_from_installation(
         &self,
         request: &infraternal_plugin_remote::local_retirement::Request,
         now: i64,
-    ) -> Result<(), EnrollmentError> {
+    ) -> Result<Retirement, EnrollmentError> {
         if now < 0 || now.abs_diff(request.signed_at) > 120 || request.signature.len() != 64 {
             return Err(EnrollmentError::Denied);
         }
@@ -533,15 +641,21 @@ impl EnrollmentStore {
         ) {
             return Err(EnrollmentError::Denied);
         }
+        // The earliest approval an unfinished join may name; any age for an ordinary one.
+        let oldest = if request.unfinished {
+            now.saturating_sub(UNFINISHED_JOIN_SECONDS)
+        } else {
+            0
+        };
         let mut transaction = self.0.begin().await?;
         let changed = sqlx::query(
-            "UPDATE remote_hosts SET id=id WHERE id=? AND created_at<=? \
+            "UPDATE remote_hosts SET id=id WHERE id=? AND created_at<=? AND created_at>=? \
              AND mode IN ('rootless','rootful') AND EXISTS(SELECT 1 FROM remote_certificates c \
              WHERE c.fingerprint=? AND c.host_id=remote_hosts.id AND c.role='active' \
              AND c.execution_uid=remote_hosts.execution_uid AND c.key_algorithm='ed25519' AND c.public_key=? \
              AND c.not_before<=? AND c.not_after>? AND c.revoked_at IS NULL)",
         )
-        .bind(host.as_bytes().as_slice()).bind(now).bind(request.fingerprint.as_slice())
+        .bind(host.as_bytes().as_slice()).bind(now).bind(oldest).bind(request.fingerprint.as_slice())
         .bind(key.as_bytes()).bind(now).bind(now)
         .execute(&mut *transaction).await?.rows_affected();
         if changed != 1 {
@@ -553,8 +667,17 @@ impl EnrollmentStore {
                 .fetch_one(&mut *transaction)
                 .await?;
         if retired {
-            return Ok(());
+            return Ok(Retirement::Complete);
         }
+        // Whether an earlier request or another revocation already waits for the receipt.
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM remote_login_cleanup WHERE host_id=? AND confirmed=0)",
+        )
+        .bind(host.as_bytes().as_slice())
+        .fetch_one(&mut *transaction)
+        .await?;
+        // Read before the commit cuts the link: only a linked host can answer soon.
+        let linked = self.1.linked(host);
         sqlx::query(
             "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json) \
              SELECT u.id,'remote.host.uninstall',?,0,?,'{}' FROM remote_hosts h \
@@ -572,7 +695,32 @@ impl EnrollmentStore {
         sqlx::query("INSERT INTO remote_host_removals(host_id,owner_id,requested_at,uninstall,host_cleanup) \
             SELECT id,owner_id,?,0,'pending' FROM remote_hosts WHERE id=? ON CONFLICT(host_id) DO NOTHING")
             .bind(now).bind(host.as_bytes().as_slice()).execute(&mut *transaction).await?;
-        self.commit_revocation(transaction, host, now).await
+        // Publishing the denial again would only disturb a delivery already under way.
+        if waiting && !request.unfinished {
+            transaction.commit().await?;
+            return Ok(Retirement::Waiting);
+        }
+        let owner: String = sqlx::query_scalar("SELECT owner_id FROM remote_hosts WHERE id=?")
+            .bind(host.as_bytes().as_slice())
+            .fetch_one(&mut *transaction)
+            .await?;
+        if !self
+            .commit_revocation_intent(transaction, host, now)
+            .await?
+        {
+            return Ok(Retirement::Complete);
+        }
+        if request.unfinished {
+            let person = Uuid::parse_str(&owner).map_err(|_| EnrollmentError::Denied)?;
+            self.confirm_removal_cleanup(host, person, None, None)
+                .await?;
+            return Ok(Retirement::Complete);
+        }
+        Ok(if linked {
+            Retirement::Waiting
+        } else {
+            Retirement::Unlinked
+        })
     }
 
     /// Preserve the synchronous revocation contract for callers that require a
@@ -635,6 +783,15 @@ impl EnrollmentStore {
                 .execute(&mut *transaction)
                 .await?;
         }
+        // D427: end every Console sign-in linked to this host in the same transaction.
+        let revoked_consoles =
+            crate::auth::Auth::revoke_host_console_sessions_tx(&mut transaction, host, now)
+                .await
+                .map_err(|_| {
+                    EnrollmentError::Storage(sqlx::Error::Protocol(
+                        "console session revocation failed".into(),
+                    ))
+                })?;
         let store = self.clone();
         // Ownership is detached only through COMMIT/publication, never through
         // an offline host wait. Request cancellation releases its watch promptly.
@@ -645,6 +802,7 @@ impl EnrollmentStore {
                 ))
             })?;
             transaction.commit().await?;
+            store.publish_console_revocations(revoked_consoles);
             if person.is_none() {
                 store.1.tombstoned(host);
             }
@@ -661,15 +819,24 @@ impl EnrollmentStore {
         Ok(person.is_some())
     }
 
-    /// Commit a `device`'s removal and publish its denial (#580). A device has no
-    /// agent link to cut and no cleanup receipt to wait for, so this only holds
-    /// the revocation fence across the commit, as [`Self::commit_revocation_intent`]
-    /// does, and then tombstones the host in memory and tells subscribers.
+    /// Commit a `device`'s removal and publish its denial (#580, D427). A device has no
+    /// agent link to cut and no cleanup receipt to wait for, so this ends any linked
+    /// Console sign-ins in the same transaction, holds the revocation fence across the
+    /// commit, tombstones the host in memory, and wakes Console and mesh subscribers.
     pub(crate) async fn commit_device_retirement(
         &self,
-        transaction: sqlx::Transaction<'static, sqlx::Sqlite>,
+        mut transaction: sqlx::Transaction<'static, sqlx::Sqlite>,
         host: Uuid,
+        now: i64,
     ) -> Result<(), EnrollmentError> {
+        let revoked_consoles =
+            crate::auth::Auth::revoke_host_console_sessions_tx(&mut transaction, host, now)
+                .await
+                .map_err(|_| {
+                    EnrollmentError::Storage(sqlx::Error::Protocol(
+                        "console session revocation failed".into(),
+                    ))
+                })?;
         let store = self.clone();
         tokio::spawn(async move {
             let _fence = store.1.quiesce(host).await.map_err(|_| {
@@ -678,6 +845,7 @@ impl EnrollmentStore {
                 ))
             })?;
             transaction.commit().await?;
+            store.publish_console_revocations(revoked_consoles);
             store.1.tombstoned(host);
             store.2.publish();
             store.publish_revoked_authority().await;
@@ -689,9 +857,36 @@ impl EnrollmentStore {
         })?
     }
 
+    /// Attach the server's auth authority so every host-revocation sink can wake live
+    /// Console links after committing session deletions (D427).
+    pub(crate) fn set_auth(&self, auth: crate::auth::Auth) {
+        *self
+            .1
+            .auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(auth);
+    }
+
+    /// Publish Console session revocations committed inside a host-revocation sink.
+    pub(crate) fn publish_console_revocations(&self, revoked: Vec<(String, String)>) {
+        if revoked.is_empty() {
+            return;
+        }
+        let auth = self
+            .1
+            .auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(auth) = auth {
+            auth.publish_console_revocations(revoked);
+        }
+    }
+
     /// Subscribe before reading so a concurrent durable receipt cannot be lost.
     /// No background waiter, polling timer or database connection is held idle.
-    async fn wait_login_cleanup(&self, host: Uuid) -> Result<(), EnrollmentError> {
+    /// The caller bounds the wait; dropping it changes nothing.
+    pub(crate) async fn wait_login_cleanup(&self, host: Uuid) -> Result<(), EnrollmentError> {
         let mut changed = self.2.subscribe();
         loop {
             let confirmed: bool =
@@ -898,6 +1093,7 @@ pub(crate) mod tests {
             fingerprint: [1; 32],
             signed_at: 150,
             signature: vec![0; 64],
+            unfinished: false,
         };
         assert!(matches!(
             store.retire_from_installation(&request, 150).await,
@@ -929,6 +1125,143 @@ pub(crate) mod tests {
             .unwrap(),
             1
         );
+    }
+
+    /// #713: a join whose service never ran is removed at once, because no cleanup receipt
+    /// will ever come. The claim is signed, and only a just-approved join may make it.
+    #[tokio::test]
+    async fn an_unfinished_join_is_removed_without_a_cleanup_receipt() {
+        use infraternal_plugin_remote::local_retirement::{Request, transcript};
+        use openssl::{pkey::PKey, sign::Signer};
+
+        let key = PKey::generate_ed25519().unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let (store, pool, host) =
+            enrolled_with_key(pool, key.raw_public_key().unwrap().try_into().unwrap()).await;
+        let person = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO users (id, name, owner, recovery_hash, username, display_name) VALUES (?, 'p', 0, 'test', 'p', 'P')").bind(&person).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE remote_hosts SET owner_id=?")
+            .bind(&person)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let signed = |signed_at, unfinished| {
+            let mut request = Request {
+                host_id: host,
+                fingerprint: [1; 32],
+                signed_at,
+                signature: Vec::new(),
+                unfinished,
+            };
+            request.signature = Signer::new_without_digest(&key)
+                .unwrap()
+                .sign_oneshot_to_vec(&transcript(&request))
+                .unwrap();
+            request
+        };
+        // An ordinary statement cannot be turned into an unfinished one.
+        let mut forged = signed(150, false);
+        forged.unfinished = true;
+        assert!(matches!(
+            store.retire_from_installation(&forged, 150).await,
+            Err(EnrollmentError::Denied)
+        ));
+        // A join older than the window cannot claim that it never ran.
+        assert!(matches!(
+            store
+                .retire_from_installation(&signed(1001, true), 1001)
+                .await,
+            Err(EnrollmentError::Denied)
+        ));
+        assert!(store.admit(&[1; 32], 150).await.is_ok());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            store.retire_from_installation(&signed(150, true), 150),
+        )
+        .await
+        .expect("an unfinished join waits for no receipt")
+        .unwrap();
+        let row: (bool, bool, String) = sqlx::query_as(
+            "SELECT h.revoked_at IS NOT NULL, q.confirmed, r.host_cleanup FROM remote_hosts h \
+             JOIN remote_login_cleanup q ON q.host_id=h.id \
+             JOIN remote_host_removals r ON r.host_id=h.id WHERE h.id=?",
+        )
+        .bind(host.as_bytes().as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (true, true, "retained".to_owned()));
+    }
+
+    /// #717: retirement never holds the request until the host answers. A linked host is
+    /// waited for by asking again, a repeat changes nothing, and the record completes with
+    /// the host's receipt; an unlinked host says at once that waiting will not help.
+    #[tokio::test]
+    async fn retirement_answers_at_once_and_completes_with_the_hosts_receipt() {
+        use infraternal_plugin_remote::local_retirement::{Request, transcript};
+        use openssl::{pkey::PKey, sign::Signer};
+
+        for linked in [true, false] {
+            let key = PKey::generate_ed25519().unwrap();
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .unwrap();
+            let (store, pool, host) =
+                enrolled_with_key(pool, key.raw_public_key().unwrap().try_into().unwrap()).await;
+            let person = Uuid::new_v4();
+            sqlx::query("INSERT INTO users (id, name, owner, recovery_hash, username, display_name) VALUES (?, 'p', 0, 'test', 'p', 'P')").bind(person.to_string()).execute(&pool).await.unwrap();
+            sqlx::query("UPDATE remote_hosts SET owner_id=?")
+                .bind(person.to_string())
+                .execute(&pool)
+                .await
+                .unwrap();
+            let link = linked.then(|| store.1.register(host, 1002).unwrap());
+            let mut request = Request {
+                host_id: host,
+                fingerprint: [1; 32],
+                signed_at: 150,
+                signature: Vec::new(),
+                unfinished: false,
+            };
+            request.signature = Signer::new_without_digest(&key)
+                .unwrap()
+                .sign_oneshot_to_vec(&transcript(&request))
+                .unwrap();
+            let ask = || async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    store.retire_from_installation(&request, 150),
+                )
+                .await
+                .expect("a retirement request never waits for the host")
+                .unwrap()
+            };
+            let first = if linked {
+                Retirement::Waiting
+            } else {
+                Retirement::Unlinked
+            };
+            assert_eq!(ask().await, first, "linked: {linked}");
+            assert_eq!(ask().await, Retirement::Waiting, "a repeat");
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM mesh_audit WHERE action='remote.host.uninstall'"
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+                1
+            );
+            store.confirm_login_cleanup(host, person).await.unwrap();
+            assert_eq!(ask().await, Retirement::Complete);
+            drop(link);
+        }
     }
 
     #[tokio::test]

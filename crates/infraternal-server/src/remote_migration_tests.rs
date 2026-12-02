@@ -449,10 +449,7 @@ async fn hostname_migration_upgrades_release6_copy_without_changing_canvas_or_ch
     println!(
         "RELEASE7_MIGRATION before=28 applied={} last_version={} preserved_checksums=28 canvas_revision=7 receipt_count=0 placeholder=host-000000 integrity=ok",
         after.len(),
-        after
-            .last()
-            .map(|(version, _)| *version)
-            .unwrap_or_default()
+        after.last().map_or_default(|(version, _)| *version)
     );
 }
 
@@ -1067,7 +1064,9 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
             .await
             .unwrap();
     let columns = "SELECT name FROM pragma_table_info('remote_hosts') ORDER BY cid";
-    let columns_before: Vec<String> = sqlx::query_scalar(columns).fetch_all(&pool).await.unwrap();
+    let mut expected_columns: Vec<String> =
+        sqlx::query_scalar(columns).fetch_all(&pool).await.unwrap();
+    expected_columns.push("login_restore_pending".into());
     // The D295 database copy the update takes before the new release migrates.
     sqlx::query("VACUUM INTO ?")
         .bind(copy.to_str().unwrap())
@@ -1093,8 +1092,18 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
             .fetch_all(&pool)
             .await
             .unwrap(),
-        columns_before,
-        "the same columns in the same order"
+        expected_columns,
+        "the same columns in order, followed by the enrollment restore flag"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM remote_hosts WHERE login_restore_pending"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        0,
+        "migrating an existing host cannot create a login restore grant"
     );
     let mut expected = objects;
     // Later migrations add these alongside the host-key trigger.
@@ -1109,6 +1118,17 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
     expected.push(("table".into(), "people_login_cleanup".into()));
     expected.push(("table".into(), "ca_copy_retirements".into()));
     expected.push(("index".into(), "terminal_sessions_remote_host_seen".into()));
+    expected.push(("index".into(), "sessions_native_console".into()));
+    expected.push(("index".into(), "sessions_native_host".into()));
+    // The action audit table with its lookup and retention indexes (#686).
+    expected.push(("table".into(), "action_audit".into()));
+    for index in [
+        "action_audit_counted",
+        "action_audit_reads",
+        "action_audit_time",
+    ] {
+        expected.push(("index".into(), index.into()));
+    }
     expected.sort();
     assert_eq!(
         schema_objects(&pool).await,

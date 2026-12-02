@@ -823,8 +823,7 @@ impl ReplaceCursors {
     fn take_held(&mut self, stream: u32) -> Vec<(u64, Vec<u8>)> {
         self.streams
             .get_mut(&stream)
-            .map(|entry| std::mem::take(&mut entry.held))
-            .unwrap_or_default()
+            .map_or_default(|entry| std::mem::take(&mut entry.held))
     }
 
     /// Decide what happens to one raw Output frame of `stream`: the part to write now, or

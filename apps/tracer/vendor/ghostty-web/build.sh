@@ -13,7 +13,7 @@ readonly minisign_public_key="RWQlAjJC23149WL2sEpT/l0QKy7hMIFhYdQOFy0Z7z7PbneUgv
 # The libghostty-vt features the page needs: key encoding only. Everything else is
 # compiled out (about 250 KB of WebAssembly); the page never calls it.
 readonly vt_features="-all,+input_encode"
-readonly required_bun="1.4.4"
+readonly required_bun="1.4.5"
 readonly required_zig="0.17.1"
 readonly vendor_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly repo_root="$(cd -- "${vendor_dir}/../../../.." && pwd)"

@@ -5,20 +5,23 @@
 //! | `routes` | `mesh.route.list` |
 //! | `routes approve <NODE> <NETWORK> [--keep-source]` | `mesh.route.approve` |
 //! | `routes revoke <ROUTE>` | `mesh.route.revoke` |
-//! | `publish node list` | `publish.node.list` |
-//! | `publish node mark <NODE>` | `publish.node.mark` |
-//! | `publish node unmark <NODE>` | `publish.node.unmark` |
+//! | `publish node list` | `mesh.publish.assignment.list` |
+//! | `publish node mark <NODE>` | `mesh.publish.assignment.mark` |
+//! | `publish node unmark <NODE>` | `mesh.publish.assignment.unmark` |
 //!
 //! Like `server update`, these are a thin client over the running server's own actions, reached
-//! through its private control socket ([`infraternal_server::release_control`]): they work only on
-//! the server machine, as root or the account the server runs as, with no passkey (D400).
-//! Subnet approvals from the web app and other devices use the owner's fresh passkey.
+//! through its private control socket ([`infraternal_server::release_control`]) on the server
+//! machine, as root or the account the server runs as, with no passkey (D400). The publish node
+//! commands also run from another machine with `--server` and a signed-in key (`mesh:read`,
+//! `mesh:write`; D410), through the same check ([`crate::governed_channel`]). Subnet approvals
+//! from the web app and other devices use the owner's fresh passkey.
 //!
 //! `NODE` is a mesh name or node number. A name is resolved from the route list itself, so only a
 //! machine that advertises something can be named, and an unknown or ambiguous name is refused
 //! before anything is sent. A refused approval (an overlap, an unroutable network) prints the
 //! server's sentence and exits with a usage error.
 use crate::cli::output::{CommandResult, CommandState, Exit, emit};
+use crate::governed_channel::ServerChannel;
 use infraternal_plugin_api::ActionPermission;
 use infraternal_plugin_mesh::publish_node_api::{
     LIST as PUBLISH_LIST, MARK, UNMARK, valid_selector,
@@ -54,22 +57,36 @@ pub(crate) fn run(
         ActionPermission::One(action) => action.as_str(),
         ActionPermission::Any { .. } => "",
     };
+    // The publish node commands choose their server; the route commands are local only.
+    let publish = definition
+        .hosted
+        .filter(|hosted| matches!(hosted.id, PUBLISH_LIST | MARK | UNMARK))
+        .map(|hosted| {
+            ServerChannel::open(matches)
+                .and_then(|channel| channel.require(hosted).map(|()| channel))
+        });
     let result = crate::block_on(&runtime, async {
+        if let Some(channel) = publish {
+            let channel = channel?;
+            let node = matches
+                .try_get_one::<String>("node")
+                .ok()
+                .flatten()
+                .map_or("", String::as_str);
+            return if action == PUBLISH_LIST {
+                publish_nodes(&channel).await
+            } else {
+                change_publish_node(&channel, action, node).await
+            };
+        }
         match action {
-            PUBLISH_LIST => publish_nodes(&data).await,
-            MARK | UNMARK => {
-                let node = matches.get_one::<String>("node").map_or("", String::as_str);
-                change_publish_node(&data, action, node).await
-            }
             "mesh.route.approve" => {
                 let node = matches
                     .get_one::<String>("node")
-                    .map(String::as_str)
-                    .unwrap_or_default();
+                    .map_or_default(String::as_str);
                 let network = matches
                     .get_one::<String>("network")
-                    .map(String::as_str)
-                    .unwrap_or_default();
+                    .map_or_default(String::as_str);
                 approve(
                     &data,
                     node,
@@ -153,6 +170,11 @@ fn from_call(error: CallError) -> (String, &'static str, Exit) {
             format!("The server refused: {reason}."),
             "List the routes with infraternal server mesh routes.",
             Exit::Failed,
+        ),
+        CallError::Challenge(_) => (
+            "The server requires approval.".into(),
+            "Complete the requested approval, then run the command again.",
+            Exit::NotAllowed,
         ),
         CallError::Broken => (
             "The server's answer could not be read.".into(),
@@ -298,22 +320,24 @@ async fn revoke(data: &Path, route: i64) -> Answer {
 }
 
 /// List assigned nodes, including assignments that the target has yet to receive.
-async fn publish_nodes(data: &Path) -> Answer {
+async fn publish_nodes(channel: &ServerChannel) -> Answer {
+    let failed = |error| from_publish_node_call(channel, error);
     let mut publish_nodes = Vec::new();
     let mut after = 0;
     loop {
-        let mut page = call(data, PUBLISH_LIST, &json!({"after": after}))
+        let mut page = channel
+            .call(PUBLISH_LIST, &json!({"after": after}))
             .await
-            .map_err(from_publish_node_call)?;
+            .map_err(failed)?;
         let Value::Array(mut page_nodes) = page["publish_nodes"].take() else {
-            return Err(from_publish_node_call(CallError::Broken));
+            return Err(failed(CallError::Broken));
         };
         publish_nodes.append(&mut page_nodes);
         let Some(next) = page["next_after"].as_i64() else {
             break;
         };
         if next <= after {
-            return Err(from_publish_node_call(CallError::Broken));
+            return Err(failed(CallError::Broken));
         }
         after = next;
     }
@@ -348,15 +372,17 @@ async fn publish_nodes(data: &Path) -> Answer {
 }
 
 /// Change one assignment using the same resolved node identity for reads and writes.
-async fn change_publish_node(data: &Path, action: &str, node: &str) -> Answer {
+async fn change_publish_node(channel: &ServerChannel, action: &str, node: &str) -> Answer {
     if !valid_selector(node) {
-        return Err(from_publish_node_call(CallError::Refused(
-            "invalid input".into(),
-        )));
+        return Err(from_publish_node_call(
+            channel,
+            CallError::Refused("invalid input".into()),
+        ));
     }
-    let value = call(data, action, &json!({"node":node}))
+    let value = channel
+        .call(action, &json!({"node":node}))
         .await
-        .map_err(from_publish_node_call)?;
+        .map_err(|error| from_publish_node_call(channel, error))?;
     let name = value["publish_node"]["name"].as_str().unwrap_or(node);
     let message = if value["assigned"] == true {
         format!("{name} is a publish node.")
@@ -371,14 +397,25 @@ async fn change_publish_node(data: &Path, action: &str, node: &str) -> Answer {
     Ok((message, body, value))
 }
 
-/// Explain a role-management failure with the shared D303 exit codes.
-fn from_publish_node_call(error: CallError) -> (String, &'static str, Exit) {
+/// Explain a role-management failure with the shared D303 exit codes. The node's own refusals
+/// read the same on both channels; authority and transport failures use the channel's words.
+fn from_publish_node_call(
+    channel: &ServerChannel,
+    error: CallError,
+) -> (String, &'static str, Exit) {
     const HELP: &str = "See infraternal publish node --help.";
+    let about_the_node = matches!(
+        &error,
+        CallError::Refused(reason)
+            if matches!(reason.as_str(), "invalid input" | "not found" | "publish node ineligible" | "mesh unavailable")
+    );
+    if !about_the_node && let Some(explained) = channel.explain(&error) {
+        return explained;
+    }
     match error {
         CallError::NotAllowed => (
-            "Only root or the account the server runs as may manage publish node assignments here."
-                .into(),
-            "Run it on the server machine as root or as the server account.",
+            "The server refused: not permitted.".into(),
+            "Only root or the account the server runs as may manage publish node assignments. Run it on the server machine as one of them.",
             Exit::NotAllowed,
         ),
         CallError::Closed => (
@@ -402,9 +439,11 @@ fn from_publish_node_call(error: CallError) -> (String, &'static str, Exit) {
                 HELP,
                 Exit::NotFound,
             ),
-            "forbidden" => (
-                "Finish setting up the server owner first.".into(),
-                HELP,
+            // The local operator needs no grant (D400); only a server without an owner, whom
+            // a change is recorded for, refuses it.
+            "not permitted" => (
+                "The server refused: not permitted.".into(),
+                "Finish setting up the server owner first, then run the command again.",
                 Exit::NotAllowed,
             ),
             "publish node ineligible" => (
@@ -429,18 +468,25 @@ mod publish_tests {
 
     use super::*;
 
+    /// The local channel with no server behind it.
+    fn no_server() -> ServerChannel {
+        ServerChannel::Local("/".into())
+    }
+
     /// A selector larger than the server frame fails as usage even with the server off.
     #[tokio::test]
     async fn publish_node_rejects_oversized_selector_before_contacting_the_server() {
-        let result = change_publish_node(Path::new("/"), MARK, &"x".repeat(4096)).await;
+        let result = change_publish_node(&no_server(), MARK, &"x".repeat(4096)).await;
         assert!(matches!(result, Err((_, _, Exit::Usage))));
     }
 
     /// A running server that predates Publish explains why the command is unavailable.
     #[test]
     fn publish_node_explains_older_server_refusal() {
-        let (message, _, exit) =
-            from_publish_node_call(CallError::Refused("not an update action".into()));
+        let (message, _, exit) = from_publish_node_call(
+            &no_server(),
+            CallError::Refused("not an update action".into()),
+        );
         assert!(message.contains("does not support publish node assignments"));
         assert_eq!(exit, Exit::Unreachable);
     }

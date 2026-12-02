@@ -254,11 +254,13 @@ async fn call(state: &std::path::Path, action: &str, input: &Value) -> io::Resul
     infraternal_agent::plugin_control::call(state, action, &input).await
 }
 
+/// Map a plugin's presentation tone to the stable state used by CLI results.
 fn state_of(presented: &Presented) -> CommandState {
     match presented.tone {
         Tone::Good => CommandState::Ready,
         Tone::Idle => CommandState::Stopped,
         Tone::Attention => CommandState::Pending,
+        Tone::Failure => CommandState::Failed,
     }
 }
 
@@ -366,7 +368,7 @@ async fn execute(
 
     let value = pages.ok_or(io::ErrorKind::InvalidData)?;
     if let Some((result, exit)) = component_error_result(command, &value) {
-        emit(result, json_output, exit);
+        let _ = emit(result, json_output, exit);
         return Ok(exit);
     }
     // Present and write only after every page succeeds, so the envelope describes the whole list.

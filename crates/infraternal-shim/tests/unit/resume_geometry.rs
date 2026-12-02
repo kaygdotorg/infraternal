@@ -213,6 +213,7 @@ fn peer() -> Peer {
         request: None,
         replay_awaits_size: ReplaySizeCheck::default(),
         echo_hidden_told: false,
+        label_watch: None,
     }
 }
 

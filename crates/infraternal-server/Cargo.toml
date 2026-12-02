@@ -18,7 +18,9 @@ native-streams = ["global-work", "remote", "infraternal-agent/native-streams", "
 # App-window routing reuses the enrolled-host transport [D198,D232].
 desktop = ["native-streams", "remote", "dep:infraternal-plugin-desktop", "infraternal-plugin-desktop/server"]
 staging-trust = []
-default = ["mesh", "proxy", "cli-plugin", "ssh", "release", "canvas"]
+default = ["mesh", "proxy", "cli-plugin", "ssh", "release", "canvas", "secrets"]
+# The relay of QR unlock between signed-in browsers (#609).
+secrets = ["dep:infraternal-plugin-secrets"]
 canvas = ["dep:infraternal-plugin-canvas"]
 cli-plugin = []
 credential-proxy = ["remote", "mesh", "infraternal-plugin-mesh/credential-proxy", "dep:infraternal-plugin-secrets"]
@@ -26,7 +28,6 @@ mesh = ["dep:infraternal-plugin-mesh", "infraternal-plugin-mesh/mesh-dns"]
 proxy = ["infraternal-agent/proxy"]
 # Opt-in namespace proof compiles the existing node engine in this test process.
 mesh-transport-proof = ["mesh", "remote", "infraternal-agent/mesh", "infraternal-plugin-mesh/test-support", "infraternal-plugin-remote/test-support"]
-ee = ["infraternal-plugin-mesh?/ee", "infraternal-agent/ee"]
 remote = ["infraternal-shim/ca-handoff", "dep:infraternal-plugin-remote", "infraternal-plugin-remote/server", "infraternal-agent/remote", "dep:quinn", "dep:hyper", "dep:hyper-util", "dep:tokio-tungstenite", "dep:infraternal-link", "infraternal-link/quic"]
 
 ssh = ["dep:infraternal-plugin-ssh", "dep:hyper", "dep:hyper-util", "dep:tokio-openssl", "dep:http-body-util"]
@@ -37,6 +38,7 @@ release = ["dep:infraternal-plugin-release", "dep:hyper", "dep:hyper-util", "dep
 base16ct.workspace = true
 infraternal-plugin-desktop = { path = "../plugins/desktop", version = "0.1.0", default-features = false, optional = true }
 infraternal-plugin-canvas = { path = "../plugins/canvas", version = "0.1.0", optional = true }
+infraternal-plugin-secrets = { path = "../plugins/secrets", version = "0.1.0", optional = true, default-features = false }
 infraternal-shim = { path = "../infraternal-shim", version = "0.1.0", default-features = false }
 infraternal-plugin-release = { path = "../plugins/release", version = "0.1.0", optional = true, default-features = false, features = ["server"] }
 # The release downloader reuses the HTTP/TLS engines already used by server tests.

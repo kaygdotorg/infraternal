@@ -99,7 +99,7 @@ export type MeshActionId =
   | "mesh.default.preview"
   | "mesh.default.set";
 
-/** Edition default or persisted owner choice for new Mesh connections [216]. */
+/** Stored Mesh policy for new connections. A new mesh starts with Allow [216,429]. */
 export type MeshDefaultPolicy = "Allow" | "Deny";
 
 /** One bounded page of directed pairs that would lose new-connection reach. */
@@ -239,11 +239,11 @@ export class MeshClient {
     throw new Error("mesh unavailable");
   }
 
-  /** Enroll public inventory; host_id explicitly binds an authenticated remote host. */
+  /** Enroll a mesh key for the authenticated remote host `host_id`. A key without a host is refused (#722). */
   enrollNode(input: {
     name: string;
     public_key: readonly number[];
-    host_id?: string;
+    host_id: string;
   }): Promise<MeshNodeEnrollResult> {
     return this.transport.call("mesh.node.enroll", input);
   }

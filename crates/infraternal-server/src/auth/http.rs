@@ -1,6 +1,8 @@
 //! Same-origin HTTP adapter. Cookies are capabilities; mutation requests require the pinned Origin.
 #[cfg(feature = "remote")]
 use super::people_command::PeopleCommands;
+#[cfg(feature = "secrets")]
+use super::secrets_unlock::{self, SecretsUnlock};
 use super::{Auth, Error, Wrap, device_approval::ApprovalTarget};
 use axum::{
     Json, Router,
@@ -43,6 +45,8 @@ pub(crate) fn router_with_invitation_issuer(
         invitation_issuer,
         people_removal: None,
         people_commands: PeopleCommands::default(),
+        #[cfg(feature = "secrets")]
+        unlock: SecretsUnlock::default(),
     })
 }
 
@@ -62,6 +66,8 @@ pub(crate) fn runtime_router(
             store, agent, hosts,
         )),
         people_commands: PeopleCommands::default(),
+        #[cfg(feature = "secrets")]
+        unlock: SecretsUnlock::default(),
     })
 }
 
@@ -75,6 +81,9 @@ struct HttpState {
     people_removal: Option<super::people_removal::PeopleRemoval>,
     #[cfg(feature = "remote")]
     people_commands: PeopleCommands,
+    /// Open QR unlock requests (#609).
+    #[cfg(feature = "secrets")]
+    unlock: SecretsUnlock,
 }
 
 impl HttpState {
@@ -88,6 +97,8 @@ impl HttpState {
             people_removal: None,
             #[cfg(feature = "remote")]
             people_commands: PeopleCommands::default(),
+            #[cfg(feature = "secrets")]
+            unlock: SecretsUnlock::default(),
         }
     }
 }
@@ -152,11 +163,36 @@ struct Recovery {
     username: Option<String>,
     verifier: String,
 }
+/// A new recovery wrap and its verifier, replacing the old recovery key.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecoveryRotation {
     recovery_wrap: Wrap,
     recovery_verifier: String,
+}
+/// Names one open QR unlock request.
+#[cfg(feature = "secrets")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnlockRequest {
+    request_id: String,
+}
+/// The request and the approval digest a phone asks to tap for.
+#[cfg(feature = "secrets")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnlockCeremony {
+    request_id: String,
+    approval_digest: String,
+}
+/// The phone's approval with the passkey proof of its ceremony.
+#[cfg(feature = "secrets")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnlockApproval {
+    ceremony: String,
+    proof: Value,
+    approval: infraternal_plugin_secrets::unlock::qr::QrApproval,
 }
 /// A request bearing one opaque capability.
 #[derive(Deserialize)]
@@ -269,10 +305,20 @@ fn approval_target<'a>(
         _ => Err(Error::Invalid),
     }
 }
+/// Cursor for one page of the signed-in person's API keys.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyList {
+    after: Option<i64>,
+}
+
+/// Review a key or spend a receipt tied to the current session and exact key ID.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Revoke {
     id: String,
+    dry_run: bool,
+    review_token: Option<String>,
 }
 
 /// The selected session bearer, or `Denied` when there is none.
@@ -311,10 +357,16 @@ fn session_cookie(token: &str, login_sequence: i64, expires: i64) -> super::Resu
         ))
         .ok_or(Error::Invalid)?;
     let expires_text = httpdate::fmt_http_date(expires_at);
+    let pair = session_cookie_pair(token, login_sequence, expires);
     HeaderValue::from_str(&format!(
-        "__Host-infraternal-session-{login_sequence}-{expires}={token}; Expires={expires_text}; Secure; HttpOnly; SameSite=Strict; Path=/"
+        "{pair}; Expires={expires_text}; Secure; HttpOnly; SameSite=Strict; Path=/"
     ))
     .map_err(|_| Error::Invalid)
+}
+
+/// The versioned name and bearer both transports present to the server.
+fn session_cookie_pair(token: &str, login_sequence: i64, expires: i64) -> String {
+    format!("__Host-infraternal-session-{login_sequence}-{expires}={token}")
 }
 /// A `Set-Cookie` value that deletes the named session cookie in the browser.
 fn expired_session_cookie(name: &str) -> super::Result<HeaderValue> {
@@ -345,9 +397,14 @@ async fn refresh_session_cookie(
     if !response.status().is_success() {
         return response;
     }
-    let observed = super::cookies::observed_session_names(headers);
-    if matches!(action, "registration-finish" | "login-finish" | "logout") {
-        retire_observed(&mut response, observed);
+    if matches!(action, "login-finish" | "logout" | "native-authorize") {
+        return response;
+    }
+    if action == "registration-finish" {
+        retire_observed(
+            &mut response,
+            super::cookies::observed_session_names(headers),
+        );
         return response;
     }
     let Some(cookie) = super::cookies::session(headers) else {
@@ -357,17 +414,24 @@ async fn refresh_session_cookie(
         return response;
     };
     match auth.cookie_state(cookie.token, now).await {
-        Ok(Some(state)) => {
+        Ok(Some(state)) if state.unlocked => {
             let name = format!(
                 "__Host-infraternal-session-{}-{}",
                 state.login_sequence, state.expires
             );
             if let Ok(value) = session_cookie(cookie.token, state.login_sequence, state.expires) {
                 response.headers_mut().append(header::SET_COOKIE, value);
-                retire_observed_cookies(&mut response, observed, &name);
+                retire_observed_cookies(
+                    &mut response,
+                    super::cookies::observed_session_names(headers),
+                    &name,
+                );
             }
         }
-        Ok(None) => retire_observed(&mut response, observed),
+        // While unwrap is pending, keep the previous cookie. A failed confirmation
+        // or an expired pending cookie clears only the cookie that was selected.
+        Ok(Some(_)) => {}
+        Ok(None) => retire_observed(&mut response, vec![cookie.name]),
         Err(error) => {
             tracing::warn!(error = %error, "session cookie deadline refresh failed");
         }
@@ -448,6 +512,8 @@ async fn dispatch(
                 | "people-command-review"
                 | "people-command-approve"
                 | "registration-finish"
+                | "secrets-unlock-approve-start"
+                | "secrets-unlock-approve-finish"
         )
     {
         // Only these fixed action names are logged. Request data stays private.
@@ -459,6 +525,8 @@ async fn dispatch(
     }
     let response = match result {
         Ok(response) => response,
+        #[cfg(feature = "secrets")]
+        Err(Error::SecretsUnlock(error)) => secrets_unlock::refusal(&error),
         Err(Error::Throttled) => (
             StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, "60")],
@@ -691,6 +759,66 @@ async fn execute(
                 now,
             )
             .await?
+        #[cfg(feature = "secrets")]
+        "secrets-unlock-start" => {
+            let b: infraternal_plugin_secrets::unlock::qr::QrStart = body(value)?;
+            state
+                .unlock
+                .start(auth, cookie(headers)?, &b, source, now)
+                .await?
+        }
+        #[cfg(feature = "secrets")]
+        "secrets-unlock-read" => {
+            let b: UnlockRequest = body(value)?;
+            state
+                .unlock
+                .read(auth, cookie(headers)?, &b.request_id, now)
+                .await?
+        }
+        #[cfg(feature = "secrets")]
+        "secrets-unlock-refuse" => {
+            let b: UnlockRequest = body(value)?;
+            state
+                .unlock
+                .refuse(auth, cookie(headers)?, &b.request_id, now)
+                .await?
+        }
+        #[cfg(feature = "secrets")]
+        "secrets-unlock-approve-start" => {
+            let b: UnlockCeremony = body(value)?;
+            state
+                .unlock
+                .approve_start(
+                    auth,
+                    cookie(headers)?,
+                    &b.request_id,
+                    &b.approval_digest,
+                    now,
+                )
+                .await?
+        }
+        #[cfg(feature = "secrets")]
+        "secrets-unlock-approve-finish" => {
+            let b: UnlockApproval = body(value)?;
+            state
+                .unlock
+                .approve_finish(
+                    auth,
+                    cookie(headers)?,
+                    &b.ceremony,
+                    b.proof,
+                    b.approval,
+                    now,
+                )
+                .await?
+        }
+        #[cfg(feature = "secrets")]
+        "secrets-unlock-wait" => {
+            let b: UnlockRequest = body(value)?;
+            state
+                .unlock
+                .wait(auth, cookie(headers)?, &b.request_id)
+                .await?
         }
         "people-invite" => {
             let b: PeopleInvite = body(value)?;
@@ -767,9 +895,11 @@ async fn execute(
         }
         "wraps" => auth.wraps(cookie(headers)?, now).await?,
         "unlock-session" => {
-            let _: Empty = body(value)?;
+            let request: Unlock = body(value)?;
+            let token = cookie(headers)?;
+            super::sessions::require_pending_transaction(token, &request.pending_transaction)?;
             return Ok(Json(authenticated_session(
-                auth.unlock_session(cookie(headers)?, now).await?,
+                auth.unlock_session(token, now).await?,
             ))
             .into_response());
         }
@@ -777,9 +907,31 @@ async fn execute(
             let b: Unlock = body(value)?;
             auth.unlock_finish(cookie(headers)?, &b.pending_transaction, now)
                 .await?;
-            // The browser can hold another tab's login by the time this reply arrives.
-            // Activation changes only the matched database row, never the cookie jar.
+            // Cookie refresh only retires names observed in this request. A later
+            // login uses a distinct name, so a delayed finish cannot clear it.
             return Ok(Json(json!({"ok":true})).into_response());
+        }
+        "native-authorize" => {
+            let code = auth
+                .native_authorize(cookie(headers)?, body(value)?, now)
+                .await?;
+            json!({"code": code.as_str()})
+        }
+        "native-redeem" => {
+            let token = auth.native_redeem(body(value)?, now).await?;
+            let state = auth.cookie_state(&token, now).await?.ok_or(Error::Denied)?;
+            json!({"cookie": session_cookie_pair(&token, state.login_sequence, state.expires)})
+        }
+        "native-sessions" => {
+            json!(
+                auth.native_sessions(cookie(headers)?, body(value)?, now)
+                    .await?
+            )
+        }
+        "native-revoke" => {
+            auth.native_revoke(cookie(headers)?, body(value)?, now)
+                .await?;
+            json!({"ok": true})
         }
         "session" => {
             return Ok(Json(authenticated_session(
@@ -917,18 +1069,37 @@ async fn execute(
             auth.update_security_settings(cookie(headers)?, b, now)
                 .await?
         }
-        "api-list" => auth.api_list(cookie(headers)?, now).await?,
+        "api-list" => {
+            let request: KeyList = body(value)?;
+            auth.api_list_page(cookie(headers)?, request.after, now)
+                .await?
+        }
         "api-revoke" => {
             let b: Revoke = body(value)?;
-            auth.api_revoke(cookie(headers)?, &b.id, now).await?;
-            json!({"ok":true})
+            let result = auth
+                .api_revoke(
+                    cookie(headers)?,
+                    &b.id,
+                    b.dry_run,
+                    b.review_token.as_deref(),
+                    now,
+                )
+                .await?;
+            let Some(result) = result else {
+                return Ok(StatusCode::NOT_FOUND.into_response());
+            };
+            result
         }
         "logout" => {
             let b: Logout = body(value)?;
             if let Some(transaction) = b.pending_transaction {
-                auth.logout_pending(cookie(headers)?, &transaction).await?;
-                // A delayed cleanup reply must not clear a later login's cookie.
-                return Ok(Json(json!({"ok":true})).into_response());
+                let pending = super::cookies::session(headers).ok_or(Error::Denied)?;
+                auth.logout_pending(pending.token, &transaction).await?;
+                let mut response = Json(json!({"ok":true})).into_response();
+                response
+                    .headers_mut()
+                    .append(header::SET_COOKIE, expired_session_cookie(pending.name)?);
+                return Ok(response);
             }
             // The browser may hold several login generations while old requests
             // are still in flight. Revoke every valid presented capability of the
@@ -942,7 +1113,12 @@ async fn execute(
             }
             let selected = super::cookies::session(headers).map(|cookie| cookie.token);
             auth.logout_presented(selected, &tokens).await?;
-            return Ok(Json(json!({"ok":true})).into_response());
+            let mut response = Json(json!({"ok":true})).into_response();
+            retire_observed(
+                &mut response,
+                super::cookies::observed_session_names(headers),
+            );
+            return Ok(response);
         }
         _ => return Err(Error::Invalid),
     };

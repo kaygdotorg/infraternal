@@ -1,7 +1,10 @@
 //! Additive owner-authenticated bootstrap WebSocket; #78 runtime injects the trusted backend [63][138][139].
 
 #[cfg(feature = "remote")]
-use crate::api_actions::{ActionGuard, AuthorizedKey};
+use crate::{
+    action_authority::{Caller, Gate},
+    api_actions::{ActionGuard, AuthorizedKey},
+};
 use crate::{
     auth::Auth,
     ssh_key::{SshKeySource, UnavailableSshKey},
@@ -16,6 +19,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+#[cfg(feature = "remote")]
+use infraternal_plugin_api::authority::{
+    ActionCall, Challenge, ChallengeEvent, Grant, Refusal, SURFACE_HEADER, Surface,
+};
+#[cfg(feature = "remote")]
+use infraternal_plugin_ssh::model::{InstallMode, TargetAddress};
 use infraternal_plugin_ssh::{
     auth_once::{OneUseAuth, TargetAuth},
     bootstrap::{Batch, Bootstrap},
@@ -29,6 +38,10 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+/// Enrollment exchange for the CLI's direct SSH install.
+#[cfg(feature = "remote")]
+#[path = "bootstrap_direct_api.rs"]
+mod direct_api;
 #[cfg(feature = "remote")]
 #[path = "bootstrap_setup_api.rs"]
 mod setup_api;
@@ -45,10 +58,13 @@ struct Api {
     ssh_key: Arc<dyn SshKeySource>,
 }
 
+/// Verified bearer identity and the surface used by the bootstrap adapter.
 #[cfg(feature = "remote")]
 #[derive(Clone)]
 struct ApiKeyCaller {
     identity: AuthorizedKey,
+    /// The surface the scoped client reported for audit.
+    surface: Surface,
 }
 
 /// Mount an additive router with a trusted runtime backend; unavailable enrollment fails before mutation.
@@ -88,6 +104,7 @@ pub(crate) fn router_with_ssh_key_and_action_guard(
     build_router_state(auth, runner, ssh_key, action_guard)
 }
 
+/// Mount both SSH setup paths under the same activity and action guard.
 #[cfg(feature = "remote")]
 fn build_router_state(
     auth: Auth,
@@ -100,7 +117,12 @@ fn build_router_state(
         get(public_ssh_key).post(public_ssh_key),
     );
     #[cfg(feature = "remote")]
-    let router = router.route("/v1/bootstrap/setup/ws", get(setup_api::upgrade));
+    let router = router
+        .route("/v1/bootstrap/setup/ws", get(setup_api::upgrade))
+        .route(
+            infraternal_plugin_ssh::direct_setup::PATH,
+            get(direct_api::upgrade),
+        );
     router.with_state(Arc::new(Api {
         auth,
         runner,
@@ -190,6 +212,7 @@ impl ConfirmationAuthority for LiveConfirmation {
     }
 }
 
+/// Authenticate the caller before opening the bounded bootstrap socket.
 async fn upgrade(
     State(api): State<Arc<Api>>,
     headers: HeaderMap,
@@ -215,18 +238,20 @@ async fn upgrade(
         // `hosts:write` could otherwise park all of them and block the owner's add-host.
         // Rejected: a per-account share of the sockets, which still lets several non-owner
         // accounts together exhaust the pool for a call that can never succeed.
-        let owner: Option<bool> = sqlx::query_scalar("SELECT owner=1 FROM users WHERE id=?")
-            .bind(&identity.person_id)
-            .fetch_optional(api.auth.pool())
-            .await
-            .unwrap_or(None);
-        if owner != Some(true) {
+        if !key_owner(&api, &identity).await {
             return StatusCode::FORBIDDEN.into_response();
         }
         (
             identity.person_id.clone(),
             Secret::new(Vec::new()),
-            Some(ApiKeyCaller { identity }),
+            Some(ApiKeyCaller {
+                identity,
+                surface: Surface::reported(
+                    headers
+                        .get(SURFACE_HEADER)
+                        .and_then(|value| value.to_str().ok()),
+                ),
+            }),
         )
     } else {
         match authenticate_headers(&api, &headers).await {
@@ -258,6 +283,16 @@ async fn upgrade(
             api_key,
         },
     )
+}
+
+/// Only an active owner's key can occupy either setup socket pool.
+#[cfg(feature = "remote")]
+async fn key_owner(api: &Api, identity: &AuthorizedKey) -> bool {
+    sqlx::query_scalar::<_, bool>("SELECT owner=1 FROM users WHERE id=? AND removed_at IS NULL")
+        .bind(&identity.person_id)
+        .fetch_optional(api.auth.pool())
+        .await
+        .is_ok_and(|owner| owner == Some(true))
 }
 
 /// Both socket kinds share one upgrade task type; limits and authority remain
@@ -412,6 +447,92 @@ async fn authorized_api_key(api: &Api, identity: &AuthorizedKey, owner: &str) ->
             .action_guard
             .identity_is_live(identity, "hosts:write")
             .await
+}
+
+/// Only the current owner may approve scoped root provisioning.
+#[cfg(feature = "remote")]
+struct RootInstallOwner;
+
+#[cfg(feature = "remote")]
+impl Grant for RootInstallOwner {
+    fn held<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'static, sqlx::Sqlite>,
+        person: &'a str,
+    ) -> infraternal_plugin_api::Operation<'a, Result<bool, Refusal>> {
+        Box::pin(async move {
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1 AND removed_at IS NULL)",
+            )
+            .bind(person)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|_| Refusal::Unavailable)
+        })
+    }
+}
+
+/// A validated scoped root intent uses the governed route before any runner work.
+/// J1615 attaches delivery to this event and later claims the same approved request.
+#[cfg(feature = "remote")]
+async fn scoped_root_challenge(
+    api: &Api,
+    caller: &ApiKeyCaller,
+    targets: &[Target],
+    carries_secret: bool,
+) -> Result<ChallengeEvent<'static>, &'static str> {
+    let [target] = targets else {
+        return Err("Choose one host for root setup.");
+    };
+    if carries_secret
+        || target.credential.is_some()
+        || !matches!(&target.address, TargetAddress::Manual(_))
+    {
+        return Err("Root setup with an access key needs one SSH address and no sign-in details.");
+    }
+    target
+        .validate()
+        .map_err(|_| "invalid host setup request")?;
+    root_challenge(api, &caller.identity, caller.surface, &target.id).await
+}
+
+/// Admit a root host request from a scoped key through the governed gate. Every route that can
+/// register a root host (hosted and direct) uses this one decision (D339, D427). Only a typed
+/// approval challenge is an answer; an admitted call is refused too, since no approval has been
+/// claimed here.
+#[cfg(feature = "remote")]
+async fn root_challenge(
+    api: &Api,
+    identity: &AuthorizedKey,
+    surface: Surface,
+    target_id: &str,
+) -> Result<ChallengeEvent<'static>, &'static str> {
+    let action = infraternal_plugin_ssh::manifest::START
+        .with_api_access(infraternal_plugin_ssh::manifest::START.api_scope, true);
+    let gate = Gate {
+        pool: api.auth.pool().clone(),
+        surface,
+        caller: Caller::Key {
+            auth: Box::new(api.auth.clone()),
+            person: identity.person_id.clone(),
+            key_hash: identity.key_id.clone(),
+        },
+        refusal: Arc::default(),
+    };
+    let result = gate
+        .admit(&ActionCall {
+            action,
+            target: Some(target_id.to_owned()),
+            grant: &RootInstallOwner,
+        })
+        .await;
+    match result {
+        Err(Refusal::Challenge(challenge @ Challenge::APPROVE_ACTION)) => {
+            Ok(ChallengeEvent::new(action.id, challenge))
+        }
+        Err(refusal) => Err(refusal.message()),
+        Ok(_) => Err(Refusal::Unavailable.message()),
+    }
 }
 
 /// Keep the shared socket writer available in default builds without key support.
@@ -576,7 +697,8 @@ async fn run(
                 // JSON is retained by batch state, helper tasks or replay history.
                 drop(text);
                 #[cfg(feature = "remote")]
-                let mut api_key_audit = if let Some(identity) = key_identity {
+                let mut api_key_audit = if let Some(caller) = &api_key {
+                    let identity = &caller.identity;
                     let action = &infraternal_plugin_ssh::manifest::START;
                     // One row per add-host target, each naming the target only by a valid
                     // host identifier. The batch admits at most 100 targets, the 32 KiB
@@ -611,6 +733,16 @@ async fn run(
                             break 'connection;
                         }
                     };
+                    if let Ok(Request::Start { targets, credential, auth_once }) = decoded.as_ref()
+                        && targets.iter().any(|target| target.mode == InstallMode::Root)
+                    {
+                        let event = match scoped_root_challenge(&api, caller, targets, credential.is_some() || !auth_once.is_empty()).await {
+                            Ok(challenge) => serde_json::to_string(&challenge).ok(),
+                            Err(error) => serde_json::to_string(&serde_json::json!({"error":error})).ok(),
+                        };
+                        send_live(socket, &api, &owner, token, &mut revocation, event, key_identity).await?;
+                        continue 'connection;
+                    }
                     let mut audit_ids = Vec::with_capacity(target_ids.len());
                     for target_id in target_ids {
                         let Ok(audit_id) = api

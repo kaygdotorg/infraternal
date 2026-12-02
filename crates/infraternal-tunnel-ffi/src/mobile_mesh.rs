@@ -138,7 +138,7 @@ pub(crate) struct MobileNode {
     /// When the most recently accepted policy started to apply.
     pub(crate) installed: SystemTime,
     /// Same private state directory protected by the node's store lease.
-    directory: PathBuf,
+    pub(crate) directory: PathBuf,
 }
 
 impl DeviceMeshSession {
@@ -447,6 +447,8 @@ fn ends_enrollment(code: u16) -> bool {
 pub struct DevicePeerPath {
     /// The peer's mesh IPv4 address.
     pub address: String,
+    /// The name the coordinator granted this device in its mesh snapshot.
+    pub name: Option<String>,
     /// The direct address or active relay, if the node has a path.
     pub endpoint: Option<String>,
     /// Seconds since the last handshake; absent before the first one.
@@ -465,14 +467,16 @@ impl DeviceMeshSession {
     pub fn peer_paths(&self) -> Option<Vec<DevicePeerPath>> {
         let node = self.node.try_lock().ok()?;
         let node = &node.as_ref()?.node;
+        let config = node.config()?;
         let counters = node.counters().ok()?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         let relays = self.relay_report.lock().ok()?;
         Some(
-            peer_paths(node.config()?, &counters, now)
+            peer_paths(config, &counters, now)
                 .into_iter()
                 .map(|path| DevicePeerPath {
                     address: path.address.to_string(),
+                    name: config.peer_names.get(&path.node).cloned(),
                     endpoint: relays
                         .as_ref()
                         .filter(|relay| relay.paths.active(label(path.node)).is_some())
@@ -574,22 +578,26 @@ impl MobileNode {
         let (reply, applied) = match parse_action(action.name(), input).ok()? {
             Request::Identity {
                 routes: false,
+                dns_names,
                 compact_access,
                 key_rotation,
                 authority_epoch,
                 rotation_continuity,
                 ..
-            } => (
-                json!({
+            } => {
+                let mut identity = json!({
                     "public_key": self.node.interface_key()?,
                     "port": self.node.listen_port()?,
                     "compact_access": compact_access,
                     "key_rotation": key_rotation,
                     "authority_epoch": authority_epoch,
                     "rotation_continuity": rotation_continuity,
-                }),
-                false,
-            ),
+                });
+                if dns_names {
+                    identity["dns_names"] = true.into();
+                }
+                (identity, false)
+            }
             Request::Configure(chunk) => {
                 let started = SystemTime::now();
                 let applied = self.node.chunk(*chunk).ok()?;

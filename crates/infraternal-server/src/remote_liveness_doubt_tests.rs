@@ -93,29 +93,21 @@ async fn one_missed_primary_reply_shows_reconnecting_and_only_a_second_retires_t
 
     // First miss: the window is told the host link is doubtful; it stays open.
     answer.store(false, Ordering::SeqCst);
-    let silent = std::time::Instant::now();
     let notice = tokio::time::timeout(Duration::from_secs(2), output.recv())
         .await
         .expect("a missed reply must surface reconnecting");
-    let doubted_after = silent.elapsed();
     assert!(
         matches!(notice, Some(TerminalOutput::LinkDoubt)),
         "unexpected first notice {notice:?}"
     );
     assert!(
         connection.close_reason().is_none(),
-        "one missed reply retired the link after {doubted_after:?}: {:?}",
+        "one missed reply retired the link: {:?}",
         connection.close_reason()
     );
-    assert!(
-        doubted_after >= Duration::from_millis(200),
-        "doubt preceded the reply allowance: {doubted_after:?}"
-    );
-
-    // A reply inside the second allowance clears doubt on the same host link and
-    // confirms the window again without a reattach.
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    assert!(connection.close_reason().is_none());
+    // Answer as soon as doubt reaches the window. The paused-clock lease
+    // tests check the exact deadline from probe issuance; this test checks
+    // that QUIC and the attached terminal surface the transitions in order.
     answer.store(true, Ordering::SeqCst);
     let recovered = tokio::time::timeout(Duration::from_secs(1), output.recv())
         .await
@@ -133,7 +125,6 @@ async fn one_missed_primary_reply_shows_reconnecting_and_only_a_second_retires_t
 
     // Two consecutive misses retire the link.
     answer.store(false, Ordering::SeqCst);
-    let silent = std::time::Instant::now();
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(2), output.recv())
             .await
@@ -149,16 +140,6 @@ async fn one_missed_primary_reply_shows_reconnecting_and_only_a_second_retires_t
     tokio::time::timeout(Duration::from_secs(3), connection.closed())
         .await
         .expect("a second consecutive miss must retire the link");
-    let retired_after = silent.elapsed();
-    eprintln!(
-        "LIVENESS_DOUBT doubt_ms={} retire_ms={}",
-        doubted_after.as_millis(),
-        retired_after.as_millis()
-    );
-    assert!(
-        retired_after >= Duration::from_millis(450),
-        "the link retired on its first miss: {retired_after:?}"
-    );
     responder.abort();
 }
 

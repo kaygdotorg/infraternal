@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Build the lazy D425 web binding with the workspace's approved binding version.
+set -euo pipefail
+
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+out="${1:?usage: scripts/build-search-wasm <out-dir>}"
+mkdir -p -- "$out"
+out="$(cd -- "$out" && pwd -P)"
+cd "$root"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
+mkdir -p -- "$CARGO_TARGET_DIR"
+CARGO_TARGET_DIR="$(cd -- "$CARGO_TARGET_DIR" && pwd -P)"
+
+wanted="$(awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)"
+have="$(wasm-bindgen --version | awk '{ print $2 }')"
+if [[ "$have" != "$wanted" ]]; then
+    printf 'wasm-bindgen %s is installed. Cargo.lock needs %s.\n' "$have" "$wanted" >&2
+    exit 1
+fi
+
+CARGO_PROFILE_RELEASE_STRIP=false cargo build --locked --release --target wasm32-unknown-unknown \
+    -p infraternal-search --features wasm
+wasm-bindgen --target web --no-typescript --out-dir "$out" \
+    "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/infraternal_search.wasm"
+wasm="$out/infraternal_search_bg.wasm"
+wasm-opt -O2 --strip-debug --strip-producers \
+    --enable-bulk-memory --enable-bulk-memory-opt --enable-sign-ext \
+    --enable-mutable-globals --enable-nontrapping-float-to-int \
+    --enable-multivalue --enable-reference-types "$wasm" -o "$wasm.opt"
+mv -- "$wasm.opt" "$wasm"

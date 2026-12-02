@@ -3,7 +3,7 @@
 use crate::{
     auth::{ApprovedMachineJoin, Auth},
     ca::CaKeySource,
-    enrollment::{EnrollmentStore, IssueConstraints, Mode},
+    enrollment::{EnrollmentStore, IssueConstraints, Mode, Retirement},
     remote_enrollment::RemoteEnrollment,
 };
 use axum::{
@@ -454,20 +454,46 @@ async fn revoke(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Accept the exact installed host's signature and wait for the existing login cleanup receipt.
+/// Accept the exact installed host's signature and say how far its removal is.
+///
+/// `204`: retired. For a command that sends `Prefer: respond-async`, `202` means recorded,
+/// and the linked host's cleanup receipt is on its way, so ask again; `200` means recorded,
+/// but the host is not linked, so waiting will not help.
+///
+/// A command from before #717 asks once, removes the agent after any answer but `204` and
+/// so would end the receipt it waits for. Without the header the request therefore waits
+/// for the receipt, until the admission deadline answers `408`.
 async fn retire_local(
     State(api): State<Api>,
+    headers: HeaderMap,
     Json(request): Json<local_retirement::Request>,
 ) -> Result<StatusCode, StatusCode> {
     let now = now()?;
-    api.store
+    let refused = |error| match error {
+        crate::enrollment::EnrollmentError::Denied => StatusCode::FORBIDDEN,
+        crate::enrollment::EnrollmentError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    let retirement = api
+        .store
         .retire_from_installation(&request, now)
         .await
-        .map_err(|error| match error {
-            crate::enrollment::EnrollmentError::Denied => StatusCode::FORBIDDEN,
-            crate::enrollment::EnrollmentError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
-        })?;
-    Ok(StatusCode::NO_CONTENT)
+        .map_err(refused)?;
+    let asks_again = headers
+        .get_all("prefer")
+        .iter()
+        .any(|value| value == local_retirement::ASKS_AGAIN);
+    Ok(match retirement {
+        Retirement::Complete => StatusCode::NO_CONTENT,
+        Retirement::Waiting if asks_again => StatusCode::ACCEPTED,
+        Retirement::Unlinked if asks_again => StatusCode::OK,
+        Retirement::Waiting | Retirement::Unlinked => {
+            api.store
+                .wait_login_cleanup(request.host_id)
+                .await
+                .map_err(refused)?;
+            StatusCode::NO_CONTENT
+        }
+    })
 }
 
 /// Bound the total time a remote enrollment HTTP request may occupy a slot.
@@ -783,6 +809,14 @@ async fn issue_invitation(
     Ok(invitation)
 }
 
+/// The host name to store for an approved join, from the name the machine asked with.
+fn approved_name(mode: Mode, asked: &str) -> Option<String> {
+    if mode == Mode::Device {
+        return (asked.len() <= 63).then(|| asked.to_owned());
+    }
+    infraternal_plugin_api::host_name::machine_name(asked)
+}
+
 /// Publish the host and exact-key receipt together for a live owner approval.
 async fn issue_approved_machine_join(
     api: Api,
@@ -835,8 +869,8 @@ async fn issue_approved_machine_join(
     // A device approval can create only its requested owner-bound host row;
     // the SELECT below refuses a row that existed before this approval.
     sqlx::query(
-        "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved,hostname) \
-         SELECT ?,?,?,?,?,1,? WHERE EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
+        "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved,hostname,login_restore_pending) \
+         SELECT ?,?,?,?,?,1,?,? WHERE EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
              WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.removed_at IS NULL AND (? OR u.owner=1 OR u.admin=1)) \
          ON CONFLICT(id) DO NOTHING",
     )
@@ -845,9 +879,15 @@ async fn issue_approved_machine_join(
     .bind(mode.as_str())
     .bind(execution_uid.map(i64::from))
     .bind(approval.issued_at)
-    // A device has no link to report its name later, so the name it asked to
-    // join with (ASCII, checked at approval) is the one the owner reads.
-    .bind((mode == Mode::Device && request.hostname.len() <= 63).then_some(request.hostname.as_str()))
+    // The name the machine asked to join with (ASCII, checked at approval) is
+    // its name from the first moment (#716, D339). A device has no link to report
+    // one later, so it keeps exactly what it asked. A machine's name is reduced to
+    // its label, as its own facts will report it later; `localhost` and addresses
+    // give no name, and the D339 fallback applies until facts arrive.
+    .bind(approved_name(mode, &request.hostname))
+    // A fresh system approval can restore the owner's login on this enrollment.
+    // Existing rows keep their original state on retries and reconnects.
+    .bind(mode == Mode::Rootful)
     .bind(&approval.session_hash)
     .bind(&approval.user_id)
     .bind(now)

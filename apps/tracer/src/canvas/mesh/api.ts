@@ -27,6 +27,7 @@
  * - Positions are the canvas's: the server holds none. Pins arrive from the saved canvas document and leave
  *   through the canvas document (`pin` marks the node; the canvas saves it, D180).
  */
+import { CONFIRM_AGAIN } from "../../connection";
 import type { Grant } from "../model/types";
 import { MeshClient, type MeshSubscriptionEvent } from "../../../../../packages/protocol/src/mesh";
 import { ACTION, ActionRefused, endpointJson, parseAnswer, parseRouteAnswer, parseRoutes, parseSnapshot, type MeshTransport, type Snapshot, type WireAccess, type WireGrant, type WireNode, type WireRoute } from "./protocol";
@@ -219,6 +220,7 @@ export function createMeshApi(options: MeshApiOptions): MeshSource {
   const routeFailure = (what: string, error: unknown): string => {
     if (!(error instanceof ActionRefused)) return `Could not ${what}. Check your connection and try again.`;
     switch (error.reason) {
+      case CONFIRM_AGAIN:
       case "forbidden": return `Could not ${what}. Only the server's owner can, with a fresh passkey check. Sign in again and try once more.`;
       case "not found": return `Could not ${what}: the machine no longer offers it, or it changed. The list is up to date again.`;
       case "invalid input": return `Could not ${what}: the server did not accept those details.`;
@@ -359,8 +361,8 @@ export function createMeshApi(options: MeshApiOptions): MeshSource {
       if (disposed) return;
       undo(); notify(true);
       fail(!(error instanceof ActionRefused) ? `Could not ${what}. Check your connection and try again.`
-        // Changing or ending access also needs a recent passkey check; the server answers both "no" and "check first" alike.
-        : error.reason === "forbidden" ? `Could not ${what}. Your account may not allow it, or it needs a fresh passkey check first. Sign in again and try once more.`
+        // Changing access also needs a recent passkey tap: the server says `CONFIRM_AGAIN` for that, and "forbidden" for "no".
+        : error.reason === "forbidden" || error.reason === CONFIRM_AGAIN ? `Could not ${what}. Your account may not allow it, or it needs a fresh passkey check first. Sign in again and try once more.`
         : error.reason === "conflict" ? `Could not ${what}: that already exists.`
         : error.reason === "reserved for the server" ? `Could not ${what}: that name belongs to the server.`
         : error.reason === "not found" ? `Could not ${what}: it is no longer there.`

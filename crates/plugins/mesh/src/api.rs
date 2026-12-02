@@ -175,8 +175,10 @@ pub struct NodeEnroll {
     pub name: String,
     /// Public `WireGuard` key only.
     pub public_key: [u8; 32],
-    /// Optional authenticated remote host explicitly authorized by node management.
-    pub host_id: Option<String>,
+    /// The remote host this key belongs to, explicitly authorized by node management. Required:
+    /// a key that belongs to no host would be a peer nobody can name or remove with its
+    /// machine (#722).
+    pub host_id: String,
 }
 
 /// Node liveness observation supplied by the control-plane integration.
@@ -314,8 +316,12 @@ pub enum MeshApiError {
     InvalidInput,
     /// The caller lacks the required role action or scope.
     Denied,
+    /// A governed action was refused: the one sentence every surface says for that (#686).
+    NotPermitted,
     /// Destructive browser authority expired before commit [28].
     FreshRequired,
+    /// A governed call needs a sign-in step from the action route.
+    Challenge(infraternal_plugin_api::authority::Challenge),
     /// A referenced object is absent or hidden from this caller.
     NotFound,
     /// A unique name, key, or nonempty-tag invariant would be violated.
@@ -328,14 +334,48 @@ pub enum MeshApiError {
     Storage,
 }
 
+impl From<infraternal_plugin_api::authority::Refusal> for MeshApiError {
+    /// Translate the governed refusal to the Mesh action reply.
+    fn from(refusal: infraternal_plugin_api::authority::Refusal) -> Self {
+        use infraternal_plugin_api::authority::Refusal;
+        match refusal {
+            Refusal::Challenge(challenge) => Self::Challenge(challenge),
+            Refusal::NotPermitted => Self::NotPermitted,
+            Refusal::Unavailable => Self::Storage,
+        }
+    }
+}
+
+impl infraternal_plugin_api::authority::AuditReason for MeshApiError {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::InvalidInput => "invalid input",
+            Self::Denied => "forbidden",
+            Self::NotPermitted => "not permitted",
+            Self::FreshRequired => infraternal_plugin_api::CONFIRM_AGAIN,
+            Self::Challenge(challenge) => challenge.message(),
+            Self::NotFound => "not found",
+            Self::Conflict => "conflict",
+            Self::Reserved => "reserved for the server",
+            Self::PublishIneligible => "publish node ineligible",
+            Self::Storage => "mesh unavailable",
+        }
+    }
+}
+
 impl MeshApiError {
     /// Return a stable generic wire error without including inputs, SQL, or secret state.
     #[must_use]
     pub const fn wire_error(self) -> &'static [u8] {
         match self {
             Self::InvalidInput => br#"{"error":"invalid input"}"#,
-            Self::FreshRequired => br#"{"error":"confirm with your passkey again"}"#,
+            Self::FreshRequired
+            | Self::Challenge(infraternal_plugin_api::authority::Challenge::RENEW_ADMIN_WINDOW) => {
+                br#"{"error":"confirm with your passkey again"}"#
+            }
+            Self::Challenge(_) => br#"{"error":"approval needed"}"#,
             Self::Denied => br#"{"error":"forbidden"}"#,
+            Self::NotPermitted => br#"{"error":"not permitted"}"#,
             Self::NotFound => br#"{"error":"not found"}"#,
             Self::Conflict => br#"{"error":"conflict"}"#,
             Self::Reserved => br#"{"error":"reserved for the server"}"#,
@@ -400,11 +440,10 @@ pub fn parse_action(action: &str, input: &[u8]) -> Result<MeshRequest, MeshApiEr
             if input.public_key == [0; 32] {
                 return Err(MeshApiError::InvalidInput);
             }
-            if let Some(host) = &input.host_id {
-                let id = uuid::Uuid::parse_str(host).map_err(|_| MeshApiError::InvalidInput)?;
-                if id.to_string() != *host {
-                    return Err(MeshApiError::InvalidInput);
-                }
+            let host = &input.host_id;
+            let id = uuid::Uuid::parse_str(host).map_err(|_| MeshApiError::InvalidInput)?;
+            if id.to_string() != *host {
+                return Err(MeshApiError::InvalidInput);
             }
         }
         MeshRequest::ObserveNode(input) => {
@@ -637,17 +676,20 @@ impl MeshService {
         Ok(value)
     }
 
-    /// Run a Publish role command from the private server control socket and notify readers after commit.
+    /// Run a publish node assignment action for the caller `host` admits, from any surface
+    /// (D318, D410), and notify readers after commit.
     ///
     /// # Errors
-    /// Refuses invalid inputs, unknown nodes, missing owner authority or failed storage.
-    pub async fn execute_local_publish_node(
+    /// Refuses a caller the check does not admit or who does not cover the node, invalid inputs,
+    /// unknown or ineligible nodes, and failed storage.
+    pub async fn publish_assignment(
         &self,
+        host: &dyn infraternal_plugin_api::SocketHost,
         action: &str,
         input: &[u8],
         now: i64,
     ) -> Result<Value, MeshApiError> {
-        let value = crate::publish_node_api::execute_local(&self.pool, action, input, now).await?;
+        let value = crate::publish_node_api::run(&self.pool, host, action, input, now).await?;
         if value.get("revision").is_some() {
             self.invalidate_dataplane().await;
         }
@@ -678,7 +720,7 @@ impl MeshService {
         true
     }
 
-    /// Bind destructive browser authority to the transaction that commits the edit.
+    /// Bind the browser's admin-window authority to the transaction that commits the edit.
     /// Direct service callers remain responsible for authenticating their adapter.
     #[must_use]
     pub fn with_fresh_authority(&self, token_hash: String) -> Self {
@@ -1137,7 +1179,7 @@ impl MeshService {
     }
 
     /// `mesh.node.enroll`: an owner (with `MANAGE_NODES`) adds a remote machine's node with the public key it
-    /// was given, optionally bound to a host record. The node gets a fresh id from the allocation high-water
+    /// was given, bound to that machine's live host record (#722). The node gets a fresh id from the allocation high-water
     /// mark, never a reused one. A key that any other node already holds, as its current key or as a key it is
     /// rotating to or away from, is refused with `Conflict` (#572, D166). Returns the new node id and the
     /// state revision.
@@ -1149,18 +1191,17 @@ impl MeshService {
     ) -> Result<(u64, u64), MeshApiError> {
         let mut tx = self.begin_change().await?;
         authorize(&mut tx, actor, MANAGE_NODES, &[]).await?;
-        if let Some(host) = &request.host_id {
-            let id = uuid::Uuid::parse_str(host).map_err(|_| MeshApiError::InvalidInput)?;
-            let exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND revoked_at IS NULL)",
-            )
-            .bind(id.as_bytes().as_slice())
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|error| map_sql_error(error))?;
-            if !exists {
-                return Err(MeshApiError::NotFound);
-            }
+        let host =
+            uuid::Uuid::parse_str(&request.host_id).map_err(|_| MeshApiError::InvalidInput)?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND revoked_at IS NULL)",
+        )
+        .bind(host.as_bytes().as_slice())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| map_sql_error(error))?;
+        if !exists {
+            return Err(MeshApiError::NotFound);
         }
         // Enrolment only ever adds a remote machine; the server's node comes from its own channel.
         crate::store::make_room(&mut tx, actor, None, &request.name).await?;
@@ -1189,15 +1230,13 @@ impl MeshService {
             .execute(&mut *tx)
             .await
             .map_err(|error| map_sql_error(error))?;
-        if let Some(host) = &request.host_id {
-            // Only explicit management authority clears removal, atomically with
-            // binding. A later channel quoting a public key has no such authority [166].
-            sqlx::query("DELETE FROM mesh_dataplane_removed WHERE host=?")
-                .bind(host)
-                .execute(&mut *tx)
-                .await
-                .map_err(|error| map_sql_error(error))?;
-        }
+        // Only explicit management authority clears removal, atomically with
+        // binding. A later channel quoting a public key has no such authority [166].
+        sqlx::query("DELETE FROM mesh_dataplane_removed WHERE host=?")
+            .bind(&request.host_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| map_sql_error(error))?;
         let revision = self
             .finish_change(
                 tx,
@@ -1877,11 +1916,27 @@ struct ViewAccess {
     tags: BTreeSet<String>,
 }
 
+/// Whether `person` is an account that has not been removed. A removed account holds no role,
+/// whatever rows it left behind (#643, #686).
+async fn account_active(
+    tx: &mut Transaction<'_, Sqlite>,
+    person: &str,
+) -> Result<bool, MeshApiError> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND removed_at IS NULL)")
+        .bind(person)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|error| map_sql_error(error))
+}
+
 /// Derive view visibility from the current server or mesh role.
 async fn view_access(
     tx: &mut Transaction<'_, Sqlite>,
     actor: &str,
 ) -> Result<ViewAccess, MeshApiError> {
+    if !account_active(tx, actor).await? {
+        return Err(MeshApiError::Denied);
+    }
     let owner: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
     )
@@ -1925,6 +1980,9 @@ async fn authorize(
     action: &str,
     required_scopes: &[Vec<String>],
 ) -> Result<(), MeshApiError> {
+    if !account_active(tx, actor).await? {
+        return Err(MeshApiError::Denied);
+    }
     let owner: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
     )
@@ -1960,6 +2018,53 @@ async fn authorize(
     } else {
         Err(MeshApiError::Denied)
     }
+}
+
+/// Whether `person` may manage some node: the owner, an administrator (D410, #643), or any role
+/// holding `mesh.manage_nodes`.
+pub(crate) async fn manages_any_node(
+    tx: &mut Transaction<'_, Sqlite>,
+    person: &str,
+) -> Result<bool, MeshApiError> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1 AND removed_at IS NULL AND (owner=1 OR admin=1 OR EXISTS(SELECT 1 FROM mesh_user_roles AS ur JOIN mesh_role_actions AS ra ON ra.role_name=ur.role_name WHERE ur.user_id=?1 AND ra.action=?2)))")
+        .bind(person)
+        .bind(MANAGE_NODES)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|error| map_sql_error(error))
+}
+
+/// Whether `person` may manage every node, tagged or not.
+pub(crate) async fn manages_every_node(
+    tx: &mut Transaction<'_, Sqlite>,
+    person: &str,
+) -> Result<bool, MeshApiError> {
+    match authorize(tx, person, MANAGE_NODES, &[]).await {
+        Ok(()) => Ok(true),
+        Err(MeshApiError::Denied) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The rule of a node edit on the node `node` as it is now: the owner or an administrator, a role with
+/// `mesh.manage_nodes` over every one of its tags, or an unscoped one (the only kind that covers an
+/// untagged node).
+///
+/// # Errors
+/// `Denied` when `person` does not cover the node, and sanitized storage errors.
+pub(crate) async fn authorize_node_manager(
+    tx: &mut Transaction<'_, Sqlite>,
+    person: &str,
+    node: i64,
+) -> Result<(), MeshApiError> {
+    let tags: Vec<String> = sqlx::query_scalar(
+        "SELECT tag_name FROM mesh_tag_members WHERE node_id=? ORDER BY tag_name",
+    )
+    .bind(node)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|error| map_sql_error(error))?;
+    authorize(tx, person, MANAGE_NODES, &require_each_scope(&tags)).await
 }
 
 /// Require a scoped node editor to hold access to every tag the edit can affect.

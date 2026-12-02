@@ -342,15 +342,12 @@ fn render_relays(relay: &Value, rows: &mut Vec<(&str, String)>) {
             ),
         ));
     }
-    let names: Vec<&str> = relay["relays"]
-        .as_array()
-        .map(|relays| {
-            relays
-                .iter()
-                .filter_map(|relay| relay["name"].as_str())
-                .collect()
-        })
-        .unwrap_or_default();
+    let names: Vec<&str> = relay["relays"].as_array().map_or_default(|relays| {
+        relays
+            .iter()
+            .filter_map(|relay| relay["name"].as_str())
+            .collect()
+    });
     if !names.is_empty() {
         rows.push(("Relays", names.join(", ")));
     }
@@ -426,14 +423,14 @@ fn peers(value: &Value, width: usize) -> Result<Presented, PluginError> {
     peers_at(value, width, now_secs())
 }
 
-/// One peer as a table row, a JSON record, and, when it has no direct path yet, what to tell the person.
+/// One peer as a table row, a JSON record, and, when its path is unproven, a hint.
 struct PeerView {
     cells: Vec<String>,
     record: Value,
     waiting: Option<Waiting>,
 }
 
-/// A peer without a direct path: its label, its mesh address, and whether traffic already went unanswered.
+/// A peer with an unproven path: its label, mesh address, and whether traffic went unanswered.
 struct Waiting {
     label: String,
     address: String,
@@ -442,8 +439,8 @@ struct Waiting {
     unanswered: bool,
 }
 
-/// Turn one `mesh.peers` row into its table cells, its JSON record and, for a peer without a
-/// direct path, the hint data. `now` is the wall clock in seconds, so ages are testable.
+/// Turn one `mesh.peers` row into its table cells, JSON record and optional hint.
+/// `now` is the wall clock in seconds, so ages are testable.
 /// # Errors
 /// Refuses a row missing a node id, mesh address, key, counters or a known path value.
 fn peer_view(row: &Value, now: u64) -> Result<PeerView, PluginError> {
@@ -453,16 +450,28 @@ fn peer_view(row: &Value, now: u64) -> Result<PeerView, PluginError> {
         .ok_or(PluginError::Rejected)?
         .parse()
         .map_err(|_| PluginError::Rejected)?;
-    let endpoint = row["peer"]["endpoint"]
-        .as_str()
+    let (path, path_label) = match row["path"].as_str() {
+        Some("Direct") => ("direct", "direct".to_owned()),
+        Some("Unproven") => ("unproven", "none yet".to_owned()),
+        Some("Relayed") => {
+            let relay = &row["relay"];
+            let name = relay["name"].as_str().ok_or(PluginError::Rejected)?;
+            let transport = match relay["transport"].as_str() {
+                Some("quic") => "QUIC",
+                Some("websocket") => "WebSocket",
+                _ => return Err(PluginError::Rejected),
+            };
+            ("relayed", format!("via {name} ({transport})"))
+        }
+        _ => return Err(PluginError::Rejected),
+    };
+    // The snapshot's direct candidate is not the endpoint of a relayed path.
+    let endpoint = (path != "relayed")
+        .then(|| row["peer"]["endpoint"].as_str())
+        .flatten()
         .map(str::parse::<std::net::SocketAddr>)
         .transpose()
         .map_err(|_| PluginError::Rejected)?;
-    let direct = match row["path"].as_str() {
-        Some("Direct") => true,
-        Some("Unproven") => false,
-        _ => return Err(PluginError::Rejected),
-    };
     let received = row["counters"]["received_bytes"]
         .as_u64()
         .ok_or(PluginError::Rejected)?;
@@ -490,11 +499,14 @@ fn peer_view(row: &Value, now: u64) -> Result<PeerView, PluginError> {
     let mut record = serde_json::json!({
         "node": node,
         "address": address.to_string(),
-        "path": if direct { "direct" } else { "unproven" },
+        "path": path,
         "key": base64(&key),
         "received_bytes": received,
         "sent_bytes": sent,
     });
+    if path == "relayed" {
+        record["relay"] = row["relay"].clone();
+    }
     if ipv4_only {
         record["ipv6"] = "off".into();
     }
@@ -514,14 +526,14 @@ fn peer_view(row: &Value, now: u64) -> Result<PeerView, PluginError> {
             } else {
                 label.clone()
             },
-            if direct { "direct" } else { "none yet" }.to_owned(),
+            path_label,
             bytes(received),
             bytes(sent),
             ago.map_or_else(|| "never".to_owned(), age),
             endpoint.map_or_else(String::new, |endpoint| endpoint.to_string()),
         ],
         record,
-        waiting: (!direct).then(|| Waiting {
+        waiting: (path == "unproven").then(|| Waiting {
             label,
             address: address.to_string(),
             unanswered: sent > 0 && received == 0,
@@ -542,19 +554,24 @@ fn peers_at(value: &Value, width: usize, now: u64) -> Result<Presented, PluginEr
     }
     let more = !value["next_cursor"].is_null();
     let count = records.len() as u64;
+    let relayed = records
+        .iter()
+        .filter(|row| row["path"] == "relayed")
+        .count();
+    let peers = plural(count, "peer on the mesh", "peers on the mesh");
     let message = if count == 0 {
         "No other machines are on the mesh.".to_owned()
-    } else if waiting.is_empty() {
+    } else if relayed != 0 && !waiting.is_empty() {
         format!(
-            "{}, all direct.",
-            plural(count, "peer on the mesh", "peers on the mesh")
-        )
-    } else {
-        format!(
-            "{}, {} without a direct path yet.",
-            plural(count, "peer on the mesh", "peers on the mesh"),
+            "{peers}, {relayed} relayed, {} without a path yet.",
             waiting.len()
         )
+    } else if relayed != 0 {
+        format!("{peers}, {relayed} relayed.")
+    } else if waiting.is_empty() {
+        format!("{peers}, all direct.")
+    } else {
+        format!("{peers}, {} without a direct path yet.", waiting.len())
     };
     // Only offer to set up a path when one is missing, and name the machine. If traffic already
     // went unanswered, say so instead of asking for more.
@@ -826,6 +843,24 @@ mod tests {
         assert_eq!(record["last_handshake_secs_ago"], 12);
         assert_eq!(record["received_bytes"], 18_056_740_u64);
         assert!(record.get("counters").is_none());
+    }
+
+    /// A relay handshake shows the relay and its carrier, and needs no direct-path hint.
+    #[test]
+    fn peers_show_the_selected_relay_carrier() {
+        let mut row = peer(3, "10.254.0.3", 988);
+        row["path"] = "Relayed".into();
+        row["relay"] = serde_json::json!({"name": "relay.example", "transport": "websocket"});
+        let page = serde_json::json!({"peers": [row, peer(4, "10.254.0.4", 990)]});
+        let shown = peers_at(&page, 120, 1000).expect("present peers");
+        assert_eq!(shown.message, "2 peers on the mesh, 1 relayed.");
+        assert!(shown.body.contains("via relay.example (WebSocket)"));
+        assert!(shown.next.is_empty(), "{:?}", shown.next);
+        let record = &shown.data["peers"][0];
+        assert_eq!(record["path"], "relayed");
+        assert_eq!(record["relay"]["transport"], "websocket");
+        assert!(record.get("endpoint").is_none());
+        assert_eq!(shown.data["peers"][1]["path"], "direct");
     }
 
     /// A peer that runs IPv4-only is marked in the table and in the JSON record (#578, J1142).

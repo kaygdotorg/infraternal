@@ -65,8 +65,9 @@ are not wrapped.
 
 ### 3.1 Embedded agent over a local socketpair (S1, issue #19)
 
-The server starts its own infraternal agent as `<self> agent --fd 3` and passes
-one endpoint of a Unix socketpair as descriptor 3. This is a local process
+The server starts its own infraternal agent as `<self> agent --fd <descriptor>`
+and passes one endpoint of a Unix socketpair at that reserved descriptor.
+The child marks the endpoint close-on-exec before starting helpers. This is a local process
 channel, not a network leg: the inherited socketpair is its trust boundary,
 so it does not use mTLS. Both processes still exchange the v1 `Hello` frame
 and use the shared codec. Because a Unix socketpair is a byte stream, frames
@@ -136,6 +137,12 @@ leg B only, contracts/bootstrap.md §4).
 | 0x31 | `Result` | u32 call_id, u8 ok, JSON output or error | |
 | 0x32 | `Subscribe` | u32 sub_id, JSON filter | events (contracts/plugin.md §5) |
 | 0x33 | `Event` | u32 sub_id, JSON event | |
+
+The browser terminal server accepts `Resize` with 1–500 columns, 1–300 rows,
+and 0–16,384 pixels per axis. The viewer fits its grid within these bounds
+before sending or resending its size. `px_w` and `px_h` are the pixels of that
+grid (columns x cell width, rows x cell height), so pixels divided by cells is the
+cell size even when the grid is capped.
 
 The core Mesh inventory uses `Subscribe` and `Event` on control stream 0 with
 the additive JSON contract in contracts/mesh-api.md. It does not allocate new
@@ -670,20 +677,30 @@ Neither delivery mode has a default: opening selects it explicitly for measureme
 
 | type | name | body (little endian) |
 | ---: | --- | --- |
-| 0x40 | AttachDesktop | 16-byte session UUID, u8 delivery (0 reliable, 1 datagram) |
+| 0x40 | AttachDesktop | 16-byte session UUID, u8 delivery (0 reliable, 1 datagram). Leg B appends a 16-byte attachment ID. |
 | 0x41 | Video | u64 sequence, u64 capture_ns, u8 keyframe (0/1), Annex-B access unit or tile update (desktop-helper.md) |
 | 0x42 | VideoSize | u16 width, u16 height, u16 density_milli |
 | 0x43 | VideoInput | u8 input kind, binary fields below |
 | 0x44 | VideoRepair | u64 last_sequence |
 | 0x45 | VideoFragment | 16-byte session UUID, u64 sequence, u64 capture_ns, u8 keyframe, u32 total, u32 offset, fragment bytes |
 | 0x46 | VideoPressure | u16 waited_ms, u32 kbit_s (leg B only, server to host; a 2-byte body from an older server decodes with kbit_s 0) |
+| 0x47 | AttachAccepted | 16-byte attachment ID (leg B, source to relay on the reliable lane) |
+| 0x48 | NativeVideoFragment | 16-byte session UUID, 16-byte attachment ID, remaining fields as in VideoFragment (leg B datagrams) |
+
+The relay chooses a fresh opaque ID for each leg B Attach. The node echoes it
+only after the matching private Start or Resume has made capture ready. The
+relay binds the ID when it validates that echo on the authenticated lane. It
+requests an IDR after binding because a datagram can arrive before the echo.
+Drop fragments from any other UUID or attachment before reassembly. The first
+complete keyframe for the binding opens media delivery. Leg A keeps its
+17-byte opening.
 
 Video sequence starts at 1 and never decreases within a session. `capture_ns`
 is the Mac host's monotonic capture-request clock, converted to nanoseconds;
 it is not the server clock. Cross-machine latency measurements must record
 clock-offset estimation and uncertainty; subtracting unrelated clocks is invalid.
 Keyframes include SPS/PPS and IDR. Access units are nonempty and at most
-4 MiB minus 42 bytes, reserving room for the fragment header inside §2.
+4 MiB minus 42 bytes. Per-datagram fragment payloads are at most 1024 bytes.
 Size is even, 2–4096 per side, at most 4 megapixels, density 1000–4000.
 
 Input coordinates are unsigned millionths of the current output frame (including letterbox bands),
@@ -959,3 +976,18 @@ This refusal does not reveal another account or session. On Welcome, a tab drops
 old queue without sending if the incarnation changed; it reports lost edits with the
 existing not-saved notice. Account-only binding is insufficient because signing out
 and signing back into the same account revokes the original lifetime too.
+
+One change is expected (#706). A Settings change that needs a fresh passkey tap makes
+the page sign in again, which creates a new session. When a sign-in started by the same
+page signs in the same account, the tab accepts exactly the label its own
+`unlock-session` response named and keeps its screen. Every passkey unlock the page makes
+counts, whatever asked for it, and the tab accepts the new label even when the session it
+replaces was already removed on the server.
+
+Edits that never left the tab are sent under the new label. An edit already sent without
+a receipt is never sent again under it: the server's receipt hash covers the label, so a
+copy would be refused as `operation_conflict` even when the first was saved. The tab drops
+such edits, loads the snapshot and says that a change may not have saved.
+
+Any other label, a sign-in from another tab, another account, or a tab that had no label
+still ends the screen as above.

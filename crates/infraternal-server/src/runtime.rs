@@ -546,6 +546,7 @@ async fn remote_router(
     );
     let mut enrollment_store = crate::enrollment::EnrollmentStore::new(pool.clone());
     enrollment_store.2 = hosts.5.clone();
+    enrollment_store.set_auth(auth.clone());
     // No provisioning batch survives a process restart. Consume its durable
     // retirement intent before any listener can admit the abandoned identity.
     enrollment_store
@@ -1538,9 +1539,11 @@ fn browser_admission_token<'a>(
         return None;
     }
     let lane = match request.uri().path() {
-        "/auth/device-inspect" | "/auth/device-approve-start" | "/auth/device-approve-finish" => {
-            BrowserSessionLane::Approval
-        }
+        "/auth/device-inspect"
+        | "/auth/device-approve-start"
+        | "/auth/device-approve-finish"
+        | "/auth/secrets-unlock-approve-start"
+        | "/auth/secrets-unlock-approve-finish" => BrowserSessionLane::Approval,
         "/auth/status"
         | "/auth/session"
         | "/auth/account-summary"
@@ -1548,6 +1551,10 @@ fn browser_admission_token<'a>(
         | "/auth/wraps"
         | "/auth/recovery-rotate"
         | "/auth/recovery-cancel"
+        | "/auth/secrets-unlock-start"
+        | "/auth/secrets-unlock-read"
+        | "/auth/secrets-unlock-refuse"
+        | "/auth/secrets-unlock-wait"
         | "/auth/security-settings"
         | "/auth/security-settings-update"
         | "/auth/api-list"
@@ -1713,6 +1720,17 @@ fn set_private_file(path: &std::path::Path) -> std::io::Result<()> {
 fn set_private_file(_path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
+
+/// Governed actions through the whole server: one authority check and one audit entry (#686).
+#[cfg(all(
+    test,
+    feature = "remote",
+    feature = "release",
+    feature = "mesh",
+    feature = "ssh"
+))]
+#[path = "governed_actions_tests.rs"]
+mod governed_actions_tests;
 
 /// D379 slice 1: the rusqlite runner must accept what this module's sqlx path built.
 #[cfg(test)]
@@ -2473,6 +2491,82 @@ mod tests {
             status(token, "server.status").await,
             axum::http::StatusCode::OK
         );
+        pool.close().await;
+        std::fs::remove_dir_all(data_dir).expect("remove temporary data directory");
+    }
+
+    /// Creating or widening access happens only in the signed-in browser [D333, D375 A4] (#733).
+    /// A key holding every scope a person can approve is refused over the real route, which is also
+    /// the only way the CLI reaches an action, and nothing is written.
+    #[cfg(all(feature = "remote", feature = "ssh", feature = "mesh"))]
+    #[tokio::test]
+    async fn an_api_key_with_every_scope_cannot_widen_access() {
+        let data_dir = temp_dir();
+        let (agent_socket, _agent_peer) = tokio::net::UnixStream::pair().expect("socketpair");
+        let (app, _) = router_with_agent(
+            config(data_dir.clone()),
+            EmbeddedAgent::from_test_socket(agent_socket),
+        )
+        .await
+        .expect("server router startup");
+        let pool = super::open_database(&data_dir)
+            .await
+            .expect("reopen real SQLite");
+        let token = "fixture-all-scope-key-never-print";
+        let now = super::unix_seconds().expect("current time");
+        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash) VALUES('owner','owner',1,'x')")
+            .execute(&pool)
+            .await
+            .expect("owner");
+        sqlx::query(r#"INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,'owner','fixture-cli','["hosts:read","hosts:write","sessions:read","status:read","terminal:connect","actions:dry-run","people:read","people:write"]',?,?,0)"#)
+            .bind(crate::auth::hash(token))
+            .bind(now)
+            .bind(now + 3600)
+            .execute(&pool)
+            .await
+            .expect("key");
+        // Every row that decides access, and every audit row these actions would write. A new
+        // database already holds the starter login rule, so the count is compared, not zero.
+        let stored = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT (SELECT count(*) FROM mesh_grants)+(SELECT count(*) FROM mesh_tag_members)\
+                 +(SELECT count(*) FROM login_rules)+(SELECT count(*) FROM login_names_match)\
+                 +(SELECT count(*) FROM mesh_ssh_hosts)\
+                 +(SELECT count(*) FROM mesh_audit WHERE action GLOB 'mesh.grant.*' OR action GLOB 'mesh.tag.*' OR action GLOB 'mesh-ssh.*')",
+            )
+            .fetch_one(&pool)
+        };
+        let before = stored().await.expect("access tables");
+        for (action, body) in [
+            (
+                "mesh.grant.create",
+                serde_json::json!({"name":"all","from":{"Node":1},"to":{"Node":2},"both_ways":true}),
+            ),
+            (
+                "mesh.grant.rename",
+                serde_json::json!({"name":"web","new_name":"wider"}),
+            ),
+            (
+                "mesh.tag.member.add",
+                serde_json::json!({"tag":"prod","node_id":1}),
+            ),
+            (
+                "mesh-ssh.login-rule-add",
+                serde_json::json!({"subject":null,"account_kind":"named","account":"root","host":null}),
+            ),
+            (
+                "mesh-ssh.names-match",
+                serde_json::json!({"host":"server","enabled":true}),
+            ),
+            (
+                "mesh-ssh.set",
+                serde_json::json!({"host":"server","enabled":true}),
+            ),
+        ] {
+            let (status, _) = post_key_action(&app, token, action, body).await;
+            assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{action}");
+        }
+        assert_eq!(stored().await.expect("access tables"), before);
         pool.close().await;
         std::fs::remove_dir_all(data_dir).expect("remove temporary data directory");
     }

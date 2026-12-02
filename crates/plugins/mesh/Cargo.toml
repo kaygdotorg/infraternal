@@ -8,7 +8,6 @@ license.workspace = true
 [features]
 default = ["server", "mesh-dns"]
 server = ["dep:uuid", "dep:tracing", "dep:url", "dep:nix", "dep:libc"]
-ee = ["infraternal-mesh-node/ee"]
 credential-proxy = ["dep:infraternal-plugin-secrets"]
 # Diagnostic stage logging is removable and never enabled by a shipping role.
 cutoff-measure = ["nix?/time"]
@@ -33,7 +32,7 @@ mesh-dns = ["dep:hickory-proto", "dep:url", "infraternal-mesh-node/mesh-dns"]
 
 [dependencies]
 infraternal-mesh-node = { version = "0.1.0", path = "../../infraternal-mesh-node" }
-infraternal-plugin-api = { workspace = true, features = ["socket-host"] }
+infraternal-plugin-api = { workspace = true, features = ["socket-host", "native-wire"] }
 infraternal-protocol.workspace = true
 infraternal-mesh = { version = "0.1.0", path = "../../infraternal-mesh" }
 infraternal-linux-tun = { version = "0.1.0", path = "../../infraternal-linux-tun", optional = true }

@@ -156,7 +156,10 @@ fn cli_plugin() -> PluginDefinition {
     {
         plugin.actions.extend(hosted_server_actions());
         plugin.actions.extend(people_commands());
+        plugin.actions.extend(key_commands());
     }
+    #[cfg(all(feature = "remote", feature = "release"))]
+    plugin.actions.push(mcp_action());
     #[cfg(machine_up)]
     {
         plugin.actions.push(up_action());
@@ -184,6 +187,7 @@ fn cli_plugin() -> PluginDefinition {
     plugin
 }
 
+/// `infraternal sign-in`: approve a key for this device with a passkey.
 fn sign_in_action() -> ActionDefinition {
     let data = JsonSchema::object(
         [
@@ -253,6 +257,35 @@ fn sign_in_action() -> ActionDefinition {
     .with_example(
         "sign-in https://infra.example.org",
         "Authorize this CLI device.",
+    )
+}
+
+/// `infraternal mcp`: the MCP server over the action registry (D318, #686).
+#[cfg(all(feature = "remote", feature = "release"))]
+fn mcp_action() -> ActionDefinition {
+    ActionDefinition::new(
+        ["mcp"],
+        "Offer infraternal's actions to an AI tool as an MCP server.",
+        "Use this as the command an AI tool starts to manage a signed-in server.",
+        [
+            "Sign in first: infraternal sign-in <server> --scope settings:write --scope mesh:write; leave out the scopes the tool should not have.",
+            "Set the AI tool to start infraternal mcp as its MCP server over standard input and output. Add --server when this machine is signed in to more than one.",
+            "Each tool is one action: the server's updates and the publish node assignment. The server checks the key and records every call.",
+            "Inside its approved scopes a key needs no passkey tap; a missing scope is named in the tool's answer.",
+        ],
+        JsonSchema::empty_object(),
+        JsonSchema::command_result(),
+        ActionContract::new(
+            ActionTarget::Global,
+            ActionEffect::Write,
+            "cli.mcp",
+            DryRun::Unsupported,
+        ),
+    )
+    .with_cli_handler(CliHandler::Mcp)
+    .with_example(
+        "mcp --server https://infra.example.org",
+        "Serve one signed-in server's actions to an AI tool.",
     )
 }
 
@@ -613,6 +646,46 @@ fn proxy_commands() -> impl Iterator<Item = ActionDefinition> {
         hosted_action(definition, command, JsonSchema::object(fields, required))
             .with_cli_positionals([argument])
     })
+}
+
+/// Expose the shared key actions in the signed-in server CLI.
+#[cfg(all(feature = "remote", feature = "plugin-server"))]
+fn key_commands() -> [ActionDefinition; 2] {
+    [
+        hosted_action(
+            infraternal_plugin_api::KEYS_LIST,
+            &["keys", "list"],
+            JsonSchema::object(
+                [(
+                    "after".to_owned(),
+                    JsonSchema::integer("Cursor from the previous page."),
+                )],
+                [],
+            ),
+        ),
+        hosted_action(
+            infraternal_plugin_api::KEYS_REVOKE,
+            &["keys", "revoke"],
+            JsonSchema::object(
+                [
+                    (
+                        "id".to_owned(),
+                        JsonSchema::string("ID from infraternal keys list."),
+                    ),
+                    (
+                        "yes".to_owned(),
+                        JsonSchema::boolean("Confirm the named revocation for scripts."),
+                    ),
+                    (
+                        "dry_run".to_owned(),
+                        JsonSchema::boolean("Review the key name and effect without revoking it."),
+                    ),
+                ],
+                ["id".to_owned()],
+            ),
+        )
+        .with_cli_positionals(["id"]),
+    ]
 }
 
 /// Describe commands that ask the browser to approve a People change.
@@ -1478,6 +1551,35 @@ mod hosted_tests {
                 .contract
                 .target,
             ActionTarget::Host
+        );
+    }
+    /// Creating or widening access belongs to the signed-in browser [D333, D375 A4] (#733). The
+    /// CLI lists the Mesh actions but has no key scope to run these with, and does not offer the
+    /// login access actions at all.
+    #[test]
+    fn cli_cannot_widen_access() {
+        let registry = registry().expect("valid combined registry");
+        for id in [
+            "mesh.grant.create",
+            "mesh.grant.rename",
+            "mesh.tag.member.add",
+        ] {
+            let path = id.split('.').collect::<Vec<_>>();
+            let hosted = registry
+                .find(&path)
+                .expect("hosted action is registered")
+                .action
+                .hosted
+                .expect("hosted descriptor");
+            assert_eq!(hosted.api_scope, None, "{id}");
+            assert!(!hosted.key_callable(), "{id}");
+        }
+        assert!(
+            registry.actions().all(|registered| registered
+                .action
+                .hosted
+                .is_none_or(|hosted| !hosted.id.starts_with("mesh-ssh."))),
+            "no command changes login access"
         );
     }
 }

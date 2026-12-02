@@ -97,6 +97,30 @@ async function fixture(version: string) {
  for (const name of licenseNotices) store.set("releases/" + version + "/" + name,enc.encode("license fixture: " + name));
  return {env,store};
 }
+test("serves the changing Firefox update feed and a versioned XPI", async () => {
+  const feed = "releases/browser-extension/firefox/updates.json";
+  const xpi = "releases/0.1.0/browser-extension/infraternal-firefox.xpi";
+  const body = enc.encode("fixture");
+  const bucket = { head: async () => object(body), get: async () => object(body) };
+  for (const [path, mediaType, cache] of [
+    [feed, "application/json", "no-store"],
+    [xpi, "application/x-xpinstall", "public, max-age=31536000, immutable"],
+  ]) {
+    const response = await serveRelease({
+      request: new Request(`https://infraternal.com/${path}`, { method: "HEAD" }),
+      env: { RELEASES: bucket },
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe(mediaType);
+    expect(response.headers.get("Cache-Control")).toBe(cache);
+  }
+  const sibling = await serveRelease({
+    request: new Request("https://infraternal.com/releases/browser-extension/firefox/other.json"),
+    env: { RELEASES: bucket },
+  });
+  expect(sibling.status).toBe(404);
+});
+
 for(const [version,channel] of [["0.1.0","stable"],["edge-20261011T071500Z","edge"]]) {
  test(`signs ${channel} and writes its channel pointer`,async()=>{
   const {env,store}=await fixture(version);

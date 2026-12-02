@@ -8,28 +8,28 @@
 //! | `status` | `release.update.status` |
 //! | `check [VERSION]` | `release.update.check` (with a version: stage exactly that release) |
 //! | `apply [VERSION] [--no-wait]` | `release.update.apply`, then wait for the outcome |
-//! | `rollback [--no-wait]` | `release.update.rollback`, then wait for the outcome |
+//! | `rollback [VERSION] [--no-wait]` | `release.update.rollback`, then wait for the outcome; with `--server`, VERSION confirms it |
 //! | `cancel` | `release.update.cancel` |
 //! | `history` | `release.update.history` |
 //! | `settings [--quiet-minutes N] [--automatic on\|off]` | `release.update.settings` |
 //!
-//! They reach the running server through its private control socket
-//! ([`infraternal_server::release_control`]), so they work only on the server machine, as root or
-//! the account the server runs as, and need no passkey there (D400). Every command prints the
-//! stable result envelope with `--json`, and a short readable report otherwise.
+//! On the server machine they reach the running server through its private control socket
+//! ([`infraternal_server::release_control`]), as root or the account the server runs as, with no
+//! passkey (D400). With `--server` they reach a signed-in server with this machine's saved key
+//! (`settings:read`, `settings:write`; D333, D410). Both run the same actions through the same
+//! check ([`crate::governed_channel`]). Every command prints the stable result envelope with
+//! `--json`, and a short readable report otherwise.
 //!
 //! `apply` and `rollback` wait, by default, until the server has switched and the new version has
 //! passed its health check (or the server went back by itself), reading the outcome from the
 //! status the server records. The warm restart closes the connection that asked, so a missing
 //! answer to those two requests is expected and is not an error.
-use crate::cli::output::{CommandResult, CommandState, Exit, emit};
-use infraternal_plugin_release::descriptor::UPDATE_WAIT_MINUTES;
-use infraternal_server::release_control::{CallError, call};
+use crate::cli::output::{CommandResult, CommandState, Exit, Progress, emit};
+use crate::governed_channel::{Explained, ServerChannel};
+use infraternal_plugin_release::descriptor::{UPDATE_STATUS, UPDATE_WAIT_MINUTES};
+use infraternal_server::release_control::CallError;
 use serde_json::{Value, json};
-use std::{path::Path, process::ExitCode, time::Duration};
-
-/// How often `apply` and `rollback` read the status while they wait.
-const POLL: Duration = Duration::from_secs(1);
+use std::{io::IsTerminal, process::ExitCode, time::Duration};
 
 /// Run one `infraternal server update <name>` command selected by `definition`.
 ///
@@ -60,26 +60,63 @@ pub(crate) fn run(
         Ok(input) => input,
         Err(refused) => return failure(&command, json_output, &refused),
     };
-    let data = crate::server_data_directory(
-        matches.get_one::<String>("data").map(String::as_str),
-        infraternal_status::Roots::detect,
-    );
+    let channel = match ServerChannel::open(matches)
+        .and_then(|channel| channel.require(source).map(|()| channel))
+    {
+        Ok(channel) => channel,
+        Err(explained) => return failure(&command, json_output, &Failure::explained(explained)),
+    };
+    // Waiting for a switch reads the status, which a key needs its own scope for.
+    if !no_wait
+        && matches!(name.as_str(), "apply" | "rollback")
+        && let Err(explained) = channel.require(UPDATE_STATUS)
+    {
+        return failure(&command, json_output, &Failure::explained(explained));
+    }
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     else {
         return failure(&command, json_output, &Failure::runtime());
     };
+    let style = infraternal_plugin_api::present::OutputStyle::for_progress(
+        std::io::stdout().is_terminal(),
+        std::io::stderr().is_terminal(),
+        json_output,
+    );
+    let progress = match name.as_str() {
+        "apply" => Some(Progress::start(
+            "Applying server update",
+            style,
+            infraternal_plugin_api::present::Tone::Good,
+        )),
+        "rollback" => Some(Progress::start(
+            "Rolling back server update",
+            style,
+            infraternal_plugin_api::present::Tone::Attention,
+        )),
+        _ => None,
+    };
     let report = crate::block_on(&runtime, async {
         if matches!(name.as_str(), "apply" | "rollback") {
-            switch(&data, name, source.id, &input, version.as_deref(), no_wait).await
+            switch(
+                &channel,
+                name,
+                source.id,
+                &input,
+                version.as_deref(),
+                no_wait,
+            )
+            .await
         } else {
-            call(&data, source.id, &input)
+            channel
+                .call(source.id, &input)
                 .await
                 .map(|value| present(name, value))
-                .map_err(|error| Failure::from_call(&error))
+                .map_err(|error| Failure::of(&channel, &error))
         }
     });
+    drop(progress);
     match report {
         Ok(report) => {
             let mut result = CommandResult::new(
@@ -157,18 +194,31 @@ impl Failure {
             exit: Exit::Failed,
         }
     }
+    /// A refusal the channel already worded.
+    fn explained((message, next, exit): Explained) -> Self {
+        Self {
+            message,
+            next,
+            exit,
+        }
+    }
+    /// A failed call, in the words of the channel it went through.
+    fn of(channel: &ServerChannel, error: &CallError) -> Self {
+        channel
+            .explain(error)
+            .map_or_else(|| Self::from_call(error), Self::explained)
+    }
     /// Map a control-socket failure to its sentence, next step and exit code.
     fn from_call(error: &CallError) -> Self {
         match error {
             CallError::NotRunning => Self {
                 message: "No running server answered in that data directory.".into(),
-                next: "Start the server, or pass --data with the data directory of the running server.",
+                next: "Start the server, pass --data with its data directory, or add --server to use your signed-in key.",
                 exit: Exit::Unreachable,
             },
             CallError::NotAllowed => Self {
-                message: "Only root or the account the server runs as may update the server."
-                    .into(),
-                next: "Run it as root on the server machine, for example with sudo.",
+                message: "The server refused: not permitted.".into(),
+                next: "Only root or the account the server runs as may update the server. Run it as root on the server machine, for example with sudo.",
                 exit: Exit::NotAllowed,
             },
             CallError::Closed => Self {
@@ -185,6 +235,11 @@ impl Failure {
                 message: format!("The server refused: {reason}."),
                 next: "Read the update state with infraternal server update status.",
                 exit: Exit::Failed,
+            },
+            CallError::Challenge(_) => Self {
+                message: "The server requires approval.".into(),
+                next: "Complete the requested approval, then run the command again.",
+                exit: Exit::NotAllowed,
             },
             CallError::Broken => Self {
                 message: "The server's answer could not be read.".into(),
@@ -209,7 +264,7 @@ fn failure(command: &str, json_output: bool, failure: &Failure) -> ExitCode {
 
 /// The action's JSON input for command `name`, from its parsed arguments.
 ///
-/// `check` and `apply` send their optional `version`; `settings` needs `--quiet-minutes`
+/// `check`, `apply` and `rollback` send their optional `version`; `settings` needs `--quiet-minutes`
 /// between 1 and 1440, `--automatic on|off`, or both (checked here so a typo is a usage
 /// error, not a server refusal); the other commands send `{}`.
 fn input(
@@ -219,7 +274,9 @@ fn input(
     automatic: Option<&str>,
 ) -> Result<Value, Failure> {
     match name {
-        "check" | "apply" => Ok(version.map_or_else(|| json!({}), |v| json!({"version": v}))),
+        "check" | "apply" | "rollback" => {
+            Ok(version.map_or_else(|| json!({}), |v| json!({"version": v})))
+        }
         "settings" => {
             let usage = |message: &str| Failure {
                 message: message.into(),
@@ -255,7 +312,7 @@ fn input(
             }
             Ok(Value::Object(body))
         }
-        "status" | "rollback" | "cancel" | "history" => Ok(json!({})),
+        "status" | "cancel" | "history" => Ok(json!({})),
         _ => Err(Failure::not_update()),
     }
 }
@@ -333,27 +390,64 @@ fn present(name: &str, value: Value) -> Report {
     }
 }
 
+/// What `--no-wait` says once the request is sent. `started` is the server's answer, if one came.
+///
+/// On the server machine a connection closed without an answer is the warm restart taking over.
+/// From another machine no answer, or a gateway's empty error, proves nothing: the request may
+/// never have run, so the outcome is reported as unknown with the partial exit code.
+fn left_running(remote: bool, started: Option<Value>, target: &str) -> Report {
+    let unanswered = remote && started.is_none();
+    let message = if unanswered {
+        format!(
+            "The server did not answer, so it is unknown whether the switch to {target} started."
+        )
+    } else {
+        format!("Switching to {target}; the server restarts warm.")
+    };
+    let started = started.unwrap_or(Value::Null);
+    let mut report = Report::done(message, json!({"started": started}));
+    if unanswered {
+        report.state = CommandState::Unknown;
+        report.exit = Exit::Partial;
+        report.next.push(
+            "Read the state with infraternal server update status --server before you try again."
+                .into(),
+        );
+    } else {
+        report
+            .next
+            .push("Follow it with infraternal server update status.".into());
+    }
+    report
+}
+
 /// `apply` or `rollback`: start the switch, then (unless `no_wait`) wait for its outcome.
 ///
 /// The status is read first, so the outcome can be told apart from the previous switch's, and so
 /// the target is known even when the warm restart closes the connection before the answer.
 async fn switch(
-    data: &Path,
+    channel: &ServerChannel,
     name: &str,
     action: &str,
     input: &Value,
     version: Option<&str>,
     no_wait: bool,
 ) -> Result<Report, Failure> {
-    let status = infraternal_plugin_release::descriptor::UPDATE_STATUS.id;
-    let before = call(data, status, &json!({}))
-        .await
-        .map_err(|error| Failure::from_call(&error))?;
-    let started = match call(data, action, input).await {
+    let status = UPDATE_STATUS.id;
+    // A key without the read scope may still start a switch it does not wait for.
+    let before = if no_wait && !channel.permits(UPDATE_STATUS) {
+        Value::Null
+    } else {
+        channel
+            .call(status, &json!({}))
+            .await
+            .map_err(|error| Failure::of(channel, &error))?
+    };
+    let started = match channel.call(action, input).await {
         Ok(started) => Some(started),
         // The warm restart closes this connection; the switch has started.
         Err(CallError::Closed) => None,
-        Err(error) => return Err(Failure::from_call(&error)),
+        Err(error) => return Err(Failure::of(channel, &error)),
     };
     let target = started
         .as_ref()
@@ -368,22 +462,15 @@ async fn switch(
             planned.as_str().map(str::to_owned)
         })
         .unwrap_or_default();
-    let started = started.unwrap_or(Value::Null);
     if no_wait {
-        let mut report = Report::done(
-            format!("Switching to {target}; the server restarts warm."),
-            json!({"started": started}),
-        );
-        report
-            .next
-            .push("Follow it with infraternal server update status.".into());
-        return Ok(report);
+        return Ok(left_running(channel.is_remote(), started, &target));
     }
+    let started = started.unwrap_or(Value::Null);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(UPDATE_WAIT_MINUTES * 60);
     loop {
         // Polling, not a fixed wait: the server answers again as soon as its successor listens.
-        tokio::time::sleep(POLL).await;
-        if let Ok(now) = call(data, status, &json!({})).await
+        tokio::time::sleep(channel.poll_interval()).await;
+        if let Ok(now) = channel.call(status, &json!({})).await
             && let Some(report) = finished(name, &before, &now, &target, &started)
         {
             return Ok(report);

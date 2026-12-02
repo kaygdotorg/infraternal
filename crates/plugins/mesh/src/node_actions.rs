@@ -132,6 +132,9 @@ pub struct MeshNodePlugin {
     /// The assigned credential proxy, withdrawn when mesh or control authority ends.
     #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
     credential_proxy: Option<infraternal_plugin_secrets::proxy_node::NodeProxy>,
+    /// Shared host network-change bus handed in by the infraternal agent for
+    /// relay recovery and macOS power-event publication (J1552 P2-5, #580).
+    network_changes: Option<infraternal_plugin_api::network_change::NetworkChanges>,
     // The kernel dump behind the first `mesh.peers` page, reused by the pages that follow it (see `peer_page`).
     dump: Option<(std::time::Instant, Counters)>,
 }
@@ -215,6 +218,7 @@ impl MeshNodePlugin {
             proxy_containment: None,
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
             credential_proxy: None,
+            network_changes: None,
             dump: None,
         }
     }
@@ -238,14 +242,20 @@ impl MeshNodePlugin {
             relays: None,
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
             credential_proxy: None,
+            network_changes: None,
             dump: None,
         }
     }
 
     /// Bind an already restored node with its state directory so it persists and loads the
     /// pushed relay list and runs the relay manager across restarts (D285, D402 Q2).
+    /// Attach the host bus before scheduling work for the restored peers.
     #[must_use]
-    pub fn from_node_at(node: Node, path: &std::path::Path) -> Self {
+    pub fn from_node_at(
+        node: Node,
+        path: &std::path::Path,
+        network_changes: Option<&infraternal_plugin_api::network_change::NetworkChanges>,
+    ) -> Self {
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         let restored = node
             .active()
@@ -258,6 +268,9 @@ impl MeshNodePlugin {
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         let relays = {
             let manager = relays::RelayManager::new(owner.clone(), &crate::relay_list::load(path));
+            if let Some(changes) = network_changes {
+                manager.set_network_changes(changes.clone());
+            }
             if let Some((config, counters)) = restored
                 && manager.has_relays()
             {
@@ -281,6 +294,7 @@ impl MeshNodePlugin {
             relays,
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
             credential_proxy: None,
+            network_changes: network_changes.cloned(),
             dump: None,
         }
     }
@@ -322,6 +336,33 @@ impl MeshNodePlugin {
         let accepted =
             NodeProxy::apply(&mut self.credential_proxy, &path, mesh.as_ref(), assignment).is_ok();
         serde_json::to_vec(&json!({"accepted": accepted})).map_err(|_| PluginError::Rejected)
+    }
+
+    /// Attach the shared host [`infraternal_plugin_api::network_change::NetworkChanges`]
+    /// bus to this plugin, its relay manager, and the macOS power-event underlay
+    /// so relay recovery, direct recovery and the server link share one event stream (#580).
+    #[must_use]
+    pub fn with_network_changes(
+        mut self,
+        changes: &infraternal_plugin_api::network_change::NetworkChanges,
+    ) -> Self {
+        #[cfg(target_os = "macos")]
+        crate::macos_node::underlay::set_network_changes(changes.clone());
+        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+        if let Some(relays) = &self.relays {
+            relays.set_network_changes(changes.clone());
+        }
+        self.network_changes = Some(changes.clone());
+        self
+    }
+
+    /// Return the attached host network-change bus, if one was provided
+    /// (J1552 P2-5, #580).
+    #[must_use]
+    pub fn network_changes(
+        &self,
+    ) -> Option<&infraternal_plugin_api::network_change::NetworkChanges> {
+        self.network_changes.as_ref()
     }
 
     /// Notify a sibling component only after Mesh has accepted a complete configuration.
@@ -375,9 +416,18 @@ impl Default for MeshNodePlugin {
             relays: None,
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
             credential_proxy: None,
+            network_changes: None,
             dump: None,
         }
     }
+}
+
+/// Install the shared [`infraternal_plugin_api::network_change::NetworkChanges`]
+/// bus for macOS power-event publication before restoring the Mac mesh node
+/// (J1552 P2-5, #580).
+#[cfg(target_os = "macos")]
+pub fn set_macos_network_changes(changes: infraternal_plugin_api::network_change::NetworkChanges) {
+    crate::macos_node::underlay::set_network_changes(changes);
 }
 /// A refusal reply the local CLI shows as a failed command with `message` (D303 error codes).
 fn refusal(code: &str, message: &str) -> serde_json::Value {
@@ -633,12 +683,10 @@ impl AgentPlugin for MeshNodePlugin {
                     let lan = match (&identity, candidates) {
                         (Some(identity), true) => {
                             // The node's own mesh addresses are never LAN candidates.
-                            let own: Vec<std::net::IpAddr> = node
-                                .config()
-                                .map(|config| {
+                            let own: Vec<std::net::IpAddr> =
+                                node.config().map_or_default(|config| {
                                     vec![config.addresses.ipv4.into(), config.addresses.ipv6.into()]
-                                })
-                                .unwrap_or_default();
+                                });
                             crate::candidates::lan_addresses(identity.port, &own)
                         }
                         _ => Vec::new(),
@@ -745,6 +793,10 @@ impl AgentPlugin for MeshNodePlugin {
                         "enforcement": access_enforcement(node),
                         "kernel_guard": kernel_guard_status(node),
                     });
+                    #[cfg(target_os = "linux")]
+                    if !crate::host_firewall::owns_system_listener_policy() {
+                        status["host_firewall_skipped"] = json!(true);
+                    }
                     #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
                     if let Some(relays) = &self.relays {
                         let mut relay = relays.status();
@@ -766,6 +818,16 @@ impl AgentPlugin for MeshNodePlugin {
                             }));
                         }
                         status["relay"] = relay;
+                    }
+                    // How long the first peer took to answer after a start, wake or change (#580).
+                    #[cfg(target_os = "macos")]
+                    if let Some(report) = node.recovery_report() {
+                        status["recovery"] = json!(report);
+                    }
+                    // Where this process's start spent its time (#580).
+                    #[cfg(target_os = "macos")]
+                    if let Some(report) = infraternal_plugin_api::startup::report() {
+                        status["startup"] = report;
                     }
                     // Public identity is useful for continuity checks; private key material never leaves the node.
                     if let Some(public_key) = node.interface_key() {
@@ -863,7 +925,29 @@ impl AgentPlugin for MeshNodePlugin {
                         self.dump = Some((std::time::Instant::now(), counters));
                     }
                     let (_, counters) = self.dump.as_ref().ok_or(PluginError::Rejected)?;
-                    peer_page(node.config(), counters, page.cursor.as_ref(), page.presence)?
+                    peer_page(
+                        node.config(),
+                        counters,
+                        page.cursor.as_ref(),
+                        page.presence,
+                        |node| {
+                            #[cfg(all(
+                                feature = "relay",
+                                any(target_os = "linux", target_os = "macos")
+                            ))]
+                            {
+                                self.relays.as_ref()?.active_relay(node)
+                            }
+                            #[cfg(not(all(
+                                feature = "relay",
+                                any(target_os = "linux", target_os = "macos")
+                            )))]
+                            {
+                                let _ = node;
+                                None
+                            }
+                        },
+                    )?
                 }
             };
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
@@ -941,8 +1025,7 @@ const fn understands_routes(_node: &Node) -> bool {
 #[cfg(target_os = "linux")]
 fn advertised_routes(node: &Node) -> Vec<crate::policy::networks::Network> {
     node.advertised_routes()
-        .map(|networks| networks.into_iter().collect())
-        .unwrap_or_default()
+        .map_or_default(|networks| networks.into_iter().collect())
 }
 
 /// A Mac is a client of subnet routes only; it advertises none.
@@ -2178,6 +2261,8 @@ mod identity_upgrade_tests {
 mod peer_page_tests {
     #![allow(clippy::expect_used)]
     use super::{Counters, Cursor, peer_page};
+    use infraternal_mesh_node::peer_stats::Counters as PeerCounters;
+    use serde_json::json;
     /// A configuration with `peers` peers, for paging tests.
     fn peer_config(peers: u64) -> crate::dataplane::Config {
         use crate::{
@@ -2239,6 +2324,7 @@ mod peer_page_tests {
             peer_names: std::collections::BTreeMap::new(),
         }
     }
+    /// Read every page and check each encoded reply against the action frame budget.
     fn page_through(
         config: &crate::dataplane::Config,
         counters: &Counters,
@@ -2247,7 +2333,8 @@ mod peer_page_tests {
         let mut pages = Vec::new();
         let mut cursor: Option<Cursor> = None;
         loop {
-            let page = peer_page(Some(config), counters, cursor.as_ref(), presence).expect("page");
+            let page = peer_page(Some(config), counters, cursor.as_ref(), presence, |_| None)
+                .expect("page");
             assert!(
                 serde_json::to_vec(&page).expect("encode").len()
                     <= infraternal_plugin_api::MAX_ACTION_BYTES
@@ -2298,6 +2385,35 @@ mod peer_page_tests {
             "page has {first} bytes and next row has {next} bytes for {budget}-byte budget"
         );
     }
+
+    /// The selected carrier takes precedence over the peer's handshake in a full page.
+    #[test]
+    fn peer_page_reports_the_selected_relay_and_keeps_presence_compact() {
+        let config = peer_config(1);
+        let (&id, policy) = config.peers.first_key_value().expect("fixture peer");
+        let counters = Counters::from([(
+            policy.peer.key,
+            PeerCounters {
+                handshake_secs: 42,
+                ..PeerCounters::default()
+            },
+        )]);
+        let carrier = |node| (node == id).then(|| ("relay.example".to_owned(), "websocket"));
+        let full = peer_page(Some(&config), &counters, None, false, carrier).expect("full page");
+        assert_eq!(full["peers"][0]["path"], "Relayed");
+        assert_eq!(
+            full["peers"][0]["relay"],
+            json!({
+                "name": "relay.example",
+                "transport": "websocket",
+            })
+        );
+        let presence = peer_page(Some(&config), &counters, None, true, |_| {
+            panic!("presence does not read relay state")
+        })
+        .expect("presence page");
+        assert_eq!(presence["peers"][0], json!([id, 42, 0, 0]));
+    }
     /// Poll cost at scale, userspace only: every `mesh.peers` page the server's node builds for one poll, its
     /// encoding and decoding across the action frame, and the server's `presence::read_peers` (#236). The kernel
     /// dump is one per poll and measured separately. Run with
@@ -2335,8 +2451,8 @@ mod peer_page_tests {
                 pages = 0;
                 loop {
                     pages += 1;
-                    let page =
-                        peer_page(Some(&config), &counters, cursor.as_ref(), true).expect("page");
+                    let page = peer_page(Some(&config), &counters, cursor.as_ref(), true, |_| None)
+                        .expect("page");
                     let wire = serde_json::to_vec(&page).expect("encode");
                     match crate::presence::read_peers(&wire, &mut rows).expect("decode") {
                         Some(next) => cursor = Some(serde_json::from_value(next).expect("cursor")),

@@ -890,7 +890,8 @@ class SeparateAccount(unittest.TestCase):
             merged = b'{"status":"partial","not_run":[{"file":"slow.spec.ts"}]}\n'
             (staging / service.MERGED_REPORT).write_bytes(merged)
             publish_home = Path(temp) / 'public'
-            publish_home.mkdir(mode=0o755)
+            publish_home.mkdir()
+            publish_home.chmod(0o755)
             stale = publish_home / '.publish-interrupted'
             stale.mkdir(mode=0o700)
             (stale / 'merged-report.json').write_text('half report')
@@ -1323,7 +1324,8 @@ class SeparateAccount(unittest.TestCase):
         """Round-3 PoC: a symlink where the staging folder goes is never chowned; the old tree is removed by descriptor."""
         with tempfile.TemporaryDirectory() as temp:
             victim = Path(temp) / 'victim'
-            victim.mkdir(mode=0o755)
+            victim.mkdir()
+            victim.chmod(0o755)
             home = Path(temp) / 'home'
             home.mkdir()
             (home / 'browser-staging').symlink_to(victim)
@@ -1541,7 +1543,8 @@ class Installer(unittest.TestCase):
         """Round-3 PoC: `runs` replaced by a link to a root directory is not chowned or chmodded by the installer."""
         with tempfile.TemporaryDirectory() as temp:
             victim = Path(temp) / 'libexec'
-            victim.mkdir(mode=0o755)
+            victim.mkdir()
+            victim.chmod(0o755)
             home = Path(temp) / 'home'
             (home / 'checkout' / '.git').mkdir(parents=True)
             (home / 'runs').symlink_to(victim)
@@ -1559,7 +1562,8 @@ class Installer(unittest.TestCase):
         """Round-3: the browser home is opened without following links before it is chowned and chmodded."""
         with tempfile.TemporaryDirectory() as temp:
             victim = Path(temp) / 'victim'
-            victim.mkdir(mode=0o755)
+            victim.mkdir()
+            victim.chmod(0o755)
             link = Path(temp) / 'home'
             link.symlink_to(victim)
             entry = mock.MagicMock(pw_uid=os.getuid(), pw_gid=os.getgid())
@@ -1567,7 +1571,8 @@ class Installer(unittest.TestCase):
                 installer.secure_home(entry)
             self.assertEqual(victim.stat().st_mode & 0o777, 0o755)
             real = Path(temp) / 'real'
-            real.mkdir(mode=0o755)
+            real.mkdir()
+            real.chmod(0o755)
             with mock.patch.object(installer, 'HOME', real):
                 installer.secure_home(entry)
             self.assertEqual(real.stat().st_mode & 0o777, 0o700)

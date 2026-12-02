@@ -23,7 +23,7 @@ for (const width of [393, 375]) for (const scheme of ["light", "dark"] as const)
     mkdirSync(OUT, { recursive: true });
     const tree = mkdtempSync(join(tmpdir(), "docs-audience-"));
     try {
-      execFileSync("bun", ["run", "site-build.ts", tree], { cwd: join(import.meta.dirname, ".."), stdio: "pipe" });
+      execFileSync("bun", ["run", "site-build.ts", tree, "--without-mac-install"], { cwd: join(import.meta.dirname, ".."), stdio: "pipe" });
       const context = await browser.newContext({ viewport: { width, height: 852 }, deviceScaleFactor: 3, hasTouch: true, isMobile: true, colorScheme: scheme });
       const page = await context.newPage();
       await page.route("**/docs/user/**", async (route) => {

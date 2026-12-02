@@ -6,5 +6,6 @@ use libfuzzer_sys::fuzz_target;
 fuzz_target!(|data: &[u8]| {
     if data.len() <= 65_536 {
         infraternal_shim::vt_checks::verify_vt_stream_sample(data);
+        infraternal_shim::vt_checks::verify_program_status_sample(data);
     }
 });

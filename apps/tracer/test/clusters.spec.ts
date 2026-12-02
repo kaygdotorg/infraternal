@@ -948,9 +948,15 @@ test("devices: the name edits in place, a sign-out asks first, and a device swit
   await expect(page.locator(".cl-continue")).toHaveCount(0, { timeout: 12_000 }); // it fades on its own
 });
 
-async function sharedPair(browser: Browser, publish: boolean): Promise<{ kayg: Page; asha: Page; close(): Promise<void> }> {
+/**
+ * Opens paired `kayg` and `asha` browser pages against a reset mock server and
+ * starts the layout-share dialog from `kayg` so tests can verify delivery.
+ */
+async function sharedPair(browser: Browser): Promise<{ kayg: Page; asha: Page; close(): Promise<void> }> {
   const context = await browser.newContext({ baseURL: `http://localhost:${process.env.TRACER_TEST_PORT ?? "4621"}`, viewport: { width: 1440, height: 900 } });
   await context.request.post("/__mock/reset").catch(() => undefined);
+  const asha = await context.newPage();
+  await open(asha, 5, "&role=asha");
   const kayg = await context.newPage();
   await open(kayg, 7);
   // Share the Incident view with asha from the palette.
@@ -960,19 +966,21 @@ async function sharedPair(browser: Browser, publish: boolean): Promise<{ kayg: P
   await expect(kayg.locator(".cl-share")).toBeVisible();
   await expect(kayg.locator('.cl-share-chip[data-view="incident"]')).toHaveAttribute("aria-pressed", "true");
   await expect(kayg.locator(".cl-share-send")).toBeDisabled();
+  await expect(kayg.getByRole("checkbox", { name: "Publish to team" })).toHaveCount(0);
+  const recipients = kayg.getByRole("textbox", { name: "Recipients" });
+  await recipients.pressSequentially("ops");
+  await expect(kayg.locator(".cl-share-send")).toBeDisabled();
+  await recipients.clear();
   await kayg.locator(".cl-share .ui-chip-text").pressSequentially("asha"); // a name that matches becomes a chip as soon as it is unambiguous
   await expect(kayg.locator(".cl-share .ui-chip", { hasText: "asha" })).toHaveCount(1);
   await expect(kayg.locator(".cl-share-note")).toHaveText("They get their own copy. Windows connect with their access.");
-  if (publish) await kayg.locator(".cl-share-publish").click();
   await kayg.locator(".cl-share-send").click();
   await expect(kayg.locator(".ui-toast", { hasText: "Shared Incident with asha" })).toHaveCount(1);
-  const asha = await context.newPage();
-  await open(asha, 5, "&role=asha");
   return { kayg, asha, close: () => context.close() };
 }
 
 test("sharing: the dialog sends a view; the recipient gets their own copy named after the sender, with no-access windows, and nothing is replaced", async ({ browser }) => {
-  const pair = await sharedPair(browser, false);
+  const pair = await sharedPair(browser);
   try {
     const { asha } = pair;
     await expect.poll(async () => (await probe(asha, (p) => p.views())).map((v) => v.id), { timeout: 6000 }).toContain("incident-from-kayg-sh1");
@@ -995,37 +1003,6 @@ test("sharing: the dialog sends a view; the recipient gets their own copy named 
     await expect(blocked).toContainText("You do not have access to edge-arm");
     await expect(asha.locator('.ui-window[data-window-id$=":i-build-01"] .terminal-host, .ui-window[data-window-id$=":i-build-01"] .canvas-preview')).toHaveCount(1);
     // It is her copy: editable (close is there).
-    await expect(asha.locator('.ui-window[data-window-id$=":i-build-01"] [data-action="close"]')).toHaveCount(1);
-  } finally { await pair.close(); }
-});
-
-test("team layouts: followers see a marker and a read-only copy that follows the publisher live, until they unlink it", async ({ browser }) => {
-  const pair = await sharedPair(browser, true);
-  try {
-    const { kayg, asha } = pair;
-    const id = "incident-from-kayg-sh1";
-    await expect.poll(async () => (await probe(asha, (p) => p.views())).map((v) => v.id), { timeout: 6000 }).toContain(id);
-    await expect.poll(async () => (await probe(asha, (p) => p.canvasLock())).view, { timeout: 4000 }).toBe(id);
-    await expect(asha.locator(".cl-unlink")).toBeVisible();
-    await expect(asha.locator("#capsule")).toContainText("team");
-    await expect(asha.locator(`.cl[data-view="${id}"] .cl-team`)).toHaveCount(1);
-    await expect(asha.locator(`.cl[data-view="${id}"] [data-action="close"], .cl[data-view="${id}"] [data-action^="split"]`)).toHaveCount(0); // read-only
-    const colOf = (page: Page, suffix: string): Promise<string | null> => page.locator(`.ui-window[data-window-id$="${suffix}"]`).evaluate((n) => n.parentElement?.dataset.id ?? null);
-    expect(await colOf(asha, ":i-logs")).toBe("i2");
-    // The publisher moves the log window into the first column; the follower's copy follows, on its own.
-    await kayg.locator('.ui-window[data-window-id="i-logs"] .ui-window-pill').scrollIntoViewIfNeeded();
-    const pill = (await kayg.locator('.ui-window[data-window-id="i-logs"] .ui-window-pill').boundingBox())!;
-    const target = (await kayg.locator('.ui-window[data-window-id="i-build-01"]').boundingBox())!;
-    await kayg.mouse.move(pill.x + 30, pill.y + 10);
-    await kayg.mouse.down();
-    await kayg.mouse.move(pill.x - 60, pill.y - 40, { steps: 6 });
-    await kayg.mouse.move(target.x + 150, target.y + target.height - 40, { steps: 8 });
-    await kayg.mouse.up();
-    await expect.poll(() => colOf(asha, ":i-logs"), { timeout: 8000 }).toBe("i1");
-    // She cannot edit it until she unlinks; then it is hers.
-    await asha.locator(".cl-unlink").click();
-    await expect(asha.locator(".cl-unlink")).toBeHidden();
-    await expect(asha.locator(`.cl[data-view="${id}"] .cl-team`)).toHaveCount(0);
     await expect(asha.locator('.ui-window[data-window-id$=":i-build-01"] [data-action="close"]')).toHaveCount(1);
   } finally { await pair.close(); }
 });

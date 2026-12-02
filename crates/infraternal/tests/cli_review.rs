@@ -36,6 +36,7 @@ fn cli(home: &std::path::Path, args: &[&str]) -> Output {
         .expect("run the real CLI")
 }
 
+/// Decode each non-empty line of the CLI's JSON output.
 fn stdout_lines(output: &Output) -> Vec<Value> {
     String::from_utf8(output.stdout.clone())
         .unwrap()
@@ -43,6 +44,57 @@ fn stdout_lines(output: &Output) -> Vec<Value> {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap_or_else(|_| panic!("not JSON: {l}")))
         .collect()
+}
+
+/// Release channel commands use the existing private database and preserve neighbouring settings.
+#[cfg(all(unix, feature = "release"))]
+#[test]
+fn release_channel_reads_and_updates_existing_sqlite_settings() {
+    let home = home("release-channel");
+    let data = home.path().to_str().unwrap();
+    let path = home.join("infraternal.sqlite");
+    let run = |extra: &[&str]| {
+        let args = ["--json", "server", "channel", "--data", data];
+        cli(home.path(), &[args.as_slice(), extra].concat())
+    };
+
+    assert!(!run(&[]).status.success());
+    assert!(!path.exists());
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    db.execute_batch(concat!(
+        include_str!("../../infraternal-server/migrations/0014_plugin_settings.sql"),
+        include_str!("../../infraternal-server/migrations/0021_release_channel.sql"),
+    ))
+    .unwrap();
+    let channel = |extra: &[&str]| {
+        let output = run(extra);
+        assert!(output.status.success(), "{output:?}");
+        stdout_lines(&output)[0]["data"]["release"]["channel"].clone()
+    };
+    assert_eq!(channel(&[]), "stable");
+    assert!(!run(&["edge"]).status.success());
+    assert_eq!(channel(&[]), "stable");
+    db.execute(
+        "INSERT INTO plugin_settings VALUES ('server', 'release', 1, json_object('quiet_minutes', 20))",
+        [],
+    )
+    .unwrap();
+    assert_eq!(channel(&["edge", "--yes"]), "edge");
+    assert_eq!(channel(&[]), "edge");
+    let quiet_minutes: i64 = db
+        .query_one(
+            "SELECT json_extract(settings,'$.quiet_minutes') FROM plugin_settings",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(quiet_minutes, 20);
+    db.execute("UPDATE plugin_settings SET enabled=0", [])
+        .unwrap();
+    assert!(!run(&[]).status.success());
+    assert!(!run(&["stable"]).status.success());
 }
 
 /// Run `args` on a pseudo-terminal (through `script`), so the CLI believes it has a terminal.
@@ -64,6 +116,7 @@ fn on_terminal(home: &std::path::Path, env: &[(&str, &str)], args: &[&str]) -> O
 
 // ---- colour and terminal ---------------------------------------------------------------
 
+/// A dumb terminal gets plain text without ANSI color or Unicode marks.
 #[test]
 fn a_dumb_terminal_gets_neither_colour_nor_marks() {
     let home = home("dumb");
@@ -75,8 +128,35 @@ fn a_dumb_terminal_gets_neither_colour_nor_marks() {
         "TERM=dumb got ANSI escapes: {text:?}"
     );
     assert!(
-        !text.contains(['●', '○', '✕']),
+        !text.contains(['✓', '✗', '●', '…']),
         "TERM=dumb got marks: {text:?}"
+    );
+}
+
+/// A non-empty `NO_COLOR` uses plain ASCII on a real UTF-8 terminal.
+#[test]
+fn no_color_disables_state_marks_and_unicode_frames() {
+    let home = home("no-color-style");
+    let Some(text) = on_terminal(
+        &home,
+        &[
+            ("TERM", "xterm-256color"),
+            ("LC_ALL", "C.UTF-8"),
+            ("NO_COLOR", "1"),
+            ("COLUMNS", "80"),
+        ],
+        &["status"],
+    ) else {
+        return;
+    };
+    assert!(!text.contains('\u{1b}'), "NO_COLOR got ANSI: {text:?}");
+    assert!(
+        !text.contains(['✓', '✗', '●', '…', '→']),
+        "NO_COLOR got glyphs: {text:?}"
+    );
+    assert!(
+        !text.contains(['┌', '│', '└', '─']),
+        "NO_COLOR got a frame: {text:?}"
     );
 }
 

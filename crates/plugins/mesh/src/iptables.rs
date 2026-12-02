@@ -666,9 +666,8 @@ fn render_with_aliases(
                 }
             })
             .collect();
-    let selected_ports: Vec<u16> = crate::proxy_access::selected_ports(proxy_ingress)
-        .map(Vec::from)
-        .unwrap_or_default();
+    let selected_ports: Vec<u16> =
+        crate::proxy_access::selected_ports(proxy_ingress).map_or_default(Vec::from);
     render_connection_checks(&mut script, connections, ipv6, &groups);
     render_proxy_connection_checks(
         &mut script,

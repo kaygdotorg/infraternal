@@ -52,7 +52,7 @@ pub async fn execute(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    infraternal_shim::prepare_child_without_control(command.as_std_mut());
+    infraternal_shim::prepare_child(command.as_std_mut());
     let mut child = command.spawn()?;
     let mut body: serde_json::Value = serde_json::from_slice(input).map_err(|_| refused())?;
     body["pid"] = session.pid.into();

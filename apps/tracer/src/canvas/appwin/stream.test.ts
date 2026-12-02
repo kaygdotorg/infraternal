@@ -1,11 +1,11 @@
 /** Exercises viewer/control ownership through public stream operations without a decoder or DOM renderer [D208,D232]. */
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import type { StreamHandler } from "../../connection";
-import { MAX_VIDEO_BYTES, type VideoInput } from "../../../../../packages/protocol/src/desktop";
+import { MAX_VIDEO_BYTES, SCREEN_SESSION_LOST, type VideoInput } from "../../../../../packages/protocol/src/desktop";
 import type { WireFrame } from "../../../../../packages/protocol/src/codec";
 import { AppStream, MAX_HANDOFF_UNITS, parseStatus, type StreamOptions } from "./stream";
 import type { FromWorker, ToWorker } from "./worker-protocol";
-import type { ControlState } from "./status";
+import { describe, type ControlState } from "./status";
 
 const originals = new Map<string, PropertyDescriptor | undefined>();
 let bindingPrototype: object;
@@ -129,7 +129,7 @@ test("authoritative window retirement after reconnect clears the viewer and work
   } finally { f.stream.dispose(); }
 });
 
-/** The machine's end reason rides in the Close code: 4411 names the console user, any other code keeps today's meaning (#146). */
+/** The console-user Close code has its own state. Unknown codes follow diagnosis (#146). */
 test("a Close with the console-user code says why; an unknown code is only a failure to diagnose", async () => {
   const f = await fixture();
   try {
@@ -139,9 +139,22 @@ test("a Close with the console-user code says why; an unknown code is only a fai
   } finally { f.stream.dispose(); }
   const g = await fixture();
   try {
-    g.handlers.get(1)!.onFrame({ type: "Close", code: 4412, reason: "something new" }, new Uint8Array(), 0);
+    g.handlers.get(1)!.onFrame({ type: "Close", code: 4413, reason: "something new" }, new Uint8Array(), 0);
     expect(g.stream.current.kind).not.toBe("closed");
   } finally { g.stream.dispose(); }
+});
+
+test("a lost screen session offers one reconnect that opens a new session", async () => {
+  const f = await fixture();
+  try {
+    f.handlers.get(1)!.onFrame({ type: "Close", code: SCREEN_SESSION_LOST, reason: "screen session lost" }, new Uint8Array(), 0);
+    expect(f.stream.current).toEqual({ kind: "closed", why: "session-lost" });
+    expect(describe(f.stream.current, { app: "Figma", machine: "studio-mac", screen: true }).card?.action).toEqual({ label: "Reconnect", id: "retry" });
+    expect(f.actions.filter(action => action === "desktop.session.start")).toHaveLength(1);
+    f.stream.retry({ width: 800, height: 600, density: 1 });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(f.actions.filter(action => action === "desktop.session.start")).toHaveLength(2);
+  } finally { f.stream.dispose(); }
 });
 
 /** A worker that never runs cannot accumulate access units, even across a socket reconnect. */

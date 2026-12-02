@@ -101,8 +101,7 @@ pub fn load(directory: &std::path::Path) -> RelayList {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<RelayList>(&bytes).ok())
         .filter(RelayList::valid)
-        .map(|list| list.public())
-        .unwrap_or_default()
+        .map_or_default(|list| list.public())
 }
 
 /// Read one owned regular file without following links, and stop at the action-frame limit.

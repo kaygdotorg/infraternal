@@ -5,6 +5,7 @@ use super::udp::DirectProbeHandle;
 use super::udp::{BoundUdpFactory, bind_udp};
 #[cfg(feature = "relay")]
 use crate::policy::model::PublicKey;
+use crate::recovery;
 use crate::{
     dataplane::Config,
     handshake_admission::{ConfirmedEndpointFeed, PeerAdmission},
@@ -111,6 +112,13 @@ pub trait HostNet: Send + Sync + Sized + 'static {
 
     /// Reconcile observed routes after this worker changed its own routes.
     fn resync_underlay(listener: &mut Self::Underlay);
+
+    /// Whether the worker itself tries every peer again after a wake or an underlay change
+    /// ([`crate::recovery`]). A host whose owner already does that leaves this off.
+    #[must_use]
+    fn recovers_peers() -> bool {
+        false
+    }
 
     /// Reconcile routes across a newly accepted snapshot or confirmed endpoints.
     fn reconcile_networks<'a>(
@@ -283,6 +291,14 @@ pub fn installed_peers(config: &Config) -> impl Iterator<Item = &crate::dataplan
         .filter(|policy| policy.has_network_access())
 }
 
+/// The other listed addresses of the installed peers, which may probe this node (#580).
+fn probe_sources(config: Option<&Config>) -> impl Iterator<Item = std::net::SocketAddr> + '_ {
+    config
+        .into_iter()
+        .flat_map(installed_peers)
+        .flat_map(|policy| policy.peer.candidates.iter().copied())
+}
+
 /// Convert every installed identity into `GotaTun` peers, keeping both rotation keys installed.
 ///
 /// Only the active overlap key gets routes and an endpoint, so the inactive key can accept an
@@ -433,6 +449,27 @@ pub enum WorkerCommand {
         /// Result of updating the endpoint and spawning the handshake.
         reply: sync::SyncSender<io::Result<()>>,
     },
+    /// Move `key` off any relay onto the direct address `endpoint` and start a handshake
+    /// there, even over a live session (#580).
+    #[cfg(feature = "relay")]
+    MoveDirect {
+        /// The peer to move.
+        key: PublicKey,
+        /// The direct address that answered its probes.
+        endpoint: SocketAddr,
+        /// Result of the move itself.
+        moved: sync::SyncSender<io::Result<()>>,
+        /// Whether the new handshake completed within [`crate::pair_path::DIRECT_PROOF_WAIT`].
+        answered: tokio::sync::oneshot::Sender<bool>,
+    },
+    /// Send a fresh handshake over the expected relay, even over a live session.
+    #[cfg(feature = "relay")]
+    Rehandshake {
+        /// Peer to ask.
+        key: PublicKey,
+        /// The shim this request was built for.
+        endpoint: SocketAddr,
+    },
     /// Check the current direct endpoints after the physical network changes.
     #[cfg(feature = "relay")]
     RecheckDirect {
@@ -440,6 +477,14 @@ pub enum WorkerCommand {
         key: PublicKey,
         /// Whether a new authenticated handshake completed in time.
         answered: tokio::sync::oneshot::Sender<bool>,
+    },
+    /// Report how long the first peer took to answer after the start, a wake and a change.
+    RecoveryReport(sync::SyncSender<recovery::Report>),
+    /// Report the count of recovery rounds, so the relay paths can start theirs.
+    #[cfg(feature = "relay")]
+    Recoveries {
+        /// A receiver that changes after each round the worker runs.
+        reply: sync::SyncSender<tokio::sync::watch::Receiver<recovery::Round>>,
     },
     /// Remove any relay endpoint override and restore `key` from the accepted configuration.
     #[cfg(feature = "relay")]
@@ -586,7 +631,11 @@ impl<H: HostNet> PendingWorker<H> {
                         .unwrap_or_default();
                     // The guard knows the first peers before the device receives anything.
                     let keys = installed_keys(&peers);
-                    admission.write().await.install(keys, &peers);
+                    {
+                        let mut admission = admission.write().await;
+                        admission.install(keys, &peers);
+                        admission.set_probe_sources(probe_sources(config.as_ref()));
+                    }
                     let (tx, rx) = H::packet_pair(&utun)?;
                     let device = DeviceBuilder::new()
                         .with_udp(factory)
@@ -644,6 +693,10 @@ impl<H: HostNet> PendingWorker<H> {
                     #[cfg(feature = "relay")]
                     relayed: BTreeMap::new(),
                     #[cfg(feature = "relay")]
+                    left_shims: BTreeMap::new(),
+                    #[cfg(feature = "relay")]
+                    proofs: BTreeMap::new(),
+                    #[cfg(feature = "relay")]
                     relay_mtus: BTreeMap::new(),
                     #[cfg(feature = "relay")]
                     base_budgets: PathBudgets {
@@ -676,6 +729,8 @@ impl<H: HostNet> PendingWorker<H> {
                 return Err(error);
             }
         };
+        #[cfg(feature = "relay")]
+        infraternal_plugin_api::startup::mark(infraternal_plugin_api::startup::Step::EngineStarted);
         #[cfg(not(feature = "relay"))]
         let info = match info_rx.recv().map_err(|_| io::ErrorKind::BrokenPipe)? {
             Ok(info) => info,
@@ -839,6 +894,30 @@ impl Worker {
         Some((probes.clone(), taken))
     }
 
+    /// How long the first peer took to answer after the start, a wake and a network change
+    /// (#580). Empty on a host that runs no recovery rounds.
+    /// # Errors
+    /// Reports a stopped worker.
+    pub fn recovery_report(&self) -> io::Result<recovery::Report> {
+        let (reply, result) = sync::sync_channel(1);
+        self.commands
+            .send(WorkerCommand::RecoveryReport(reply))
+            .map_err(|_| io::ErrorKind::NotConnected)?;
+        Ok(result.recv().map_err(|_| io::ErrorKind::NotConnected)?)
+    }
+
+    /// Watch the rounds this worker runs after a wake or a network change (#580).
+    /// # Errors
+    /// Reports a stopped worker.
+    #[cfg(feature = "relay")]
+    pub fn recoveries(&self) -> io::Result<tokio::sync::watch::Receiver<recovery::Round>> {
+        let (reply, result) = sync::sync_channel(1);
+        self.commands
+            .send(WorkerCommand::Recoveries { reply })
+            .map_err(|_| io::ErrorKind::NotConnected)?;
+        Ok(result.recv().map_err(|_| io::ErrorKind::NotConnected)?)
+    }
+
     /// Ask the worker to send a fresh handshake to the peer's current direct endpoint.
     /// # Errors
     /// Reports a stopped worker.
@@ -875,6 +954,47 @@ impl Worker {
             {
                 let _ = result.recv();
             }
+        })
+    }
+
+    /// Return a relay callback that moves `key` to the direct address `endpoint`, not
+    /// relayed, and starts a handshake there; its proof says whether that completed.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    pub fn direct_move(
+        &self,
+        key: PublicKey,
+        endpoint: SocketAddr,
+    ) -> crate::relay_path::DirectMove {
+        let commands = self.commands.clone();
+        Arc::new(move || {
+            let (moved, result) = sync::sync_channel(1);
+            let (answered, proof) = tokio::sync::oneshot::channel();
+            commands
+                .send(WorkerCommand::MoveDirect {
+                    key,
+                    endpoint,
+                    moved,
+                    answered,
+                })
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            result.recv().map_err(|_| io::ErrorKind::BrokenPipe)??;
+            let proof: crate::relay_path::DirectProof = Box::pin(async move { proof.await.ok() });
+            Ok(proof)
+        })
+    }
+
+    /// Return a callback that sends `key` a fresh handshake while it still uses this shim.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    pub fn rehandshaker(
+        &self,
+        key: PublicKey,
+        endpoint: SocketAddr,
+    ) -> Arc<dyn Fn() + Send + Sync> {
+        let commands = self.commands.clone();
+        Arc::new(move || {
+            let _ = commands.send(WorkerCommand::Rehandshake { key, endpoint });
         })
     }
 
@@ -969,6 +1089,13 @@ pub struct RuntimeState<H: HostNet> {
     /// Relayed peers and their active loopback shim endpoints, preserved across snapshot updates.
     #[cfg(feature = "relay")]
     pub relayed: BTreeMap<PublicKey, SocketAddr>,
+    /// The shim each direct peer last left. Its old address can still be where the engine sends,
+    /// so [`Self::recheck_direct`] must not take an answer through it for a direct one.
+    #[cfg(feature = "relay")]
+    pub left_shims: BTreeMap<PublicKey, SocketAddr>,
+    /// The running proof of each peer's latest direct move. Ended before any newer endpoint write.
+    #[cfg(feature = "relay")]
+    pub proofs: BTreeMap<PublicKey, crate::direct_proof::RunningProof>,
     /// Active per-peer relay MTU overrides, layered over `base_budgets`.
     #[cfg(feature = "relay")]
     pub relay_mtus: BTreeMap<PublicKey, u16>,
@@ -1091,7 +1218,9 @@ impl<H: HostNet> RuntimeState<H> {
         self.walks.clear();
         #[cfg(feature = "relay")]
         {
+            self.proofs.clear();
             self.relayed.clear();
+            self.left_shims.clear();
             self.relay_mtus.clear();
         }
         let before = BTreeMap::new();
@@ -1226,8 +1355,7 @@ impl<H: HostNet> RuntimeState<H> {
         let previous_admitted = old_config
             .as_ref()
             .and_then(|old| peers_for_config(old, H::side_socket()).ok())
-            .map(|old_peers| installed_keys(&old_peers))
-            .unwrap_or_default();
+            .map_or_default(|old_peers| installed_keys(&old_peers));
         let mut pre_admitted = false;
         if !admitted.is_subset(&previous_admitted) {
             let mut admission = self.admission.write().await;
@@ -1252,18 +1380,23 @@ impl<H: HostNet> RuntimeState<H> {
             )
             .await
         } else {
-            replace_peers::<H>(device, peers).await
+            replace_peers::<H>(device, peers)
+                .await
+                .map(|()| BTreeSet::new())
         };
-        if let Err(error) = peers_applied {
-            if rollback_on_failure {
-                if pre_admitted {
-                    let mut admission = self.admission.write().await;
-                    admission.set_peers(previous_admitted);
+        let overwritten = match peers_applied {
+            Ok(overwritten) => overwritten,
+            Err(error) => {
+                if rollback_on_failure {
+                    if pre_admitted {
+                        let mut admission = self.admission.write().await;
+                        admission.set_peers(previous_admitted);
+                    }
+                    rollback_device::<H>(device, old_config.as_ref(), old_mtu, utun).await;
                 }
-                rollback_device::<H>(device, old_config.as_ref(), old_mtu, utun).await;
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         let mut added = BTreeSet::new();
         let mut changed = BTreeSet::new();
         let mut removed = BTreeSet::new();
@@ -1328,9 +1461,17 @@ impl<H: HostNet> RuntimeState<H> {
         #[cfg(feature = "relay")]
         {
             self.base_budgets = base_budgets;
+            // Drop running direct proofs only after the transaction succeeds, using the same
+            // rule as Linux `apply`: retired peers and changed peers whose address was not kept
+            // (#580, J1716).
+            self.proofs
+                .retain(|key, _| admitted.contains(key) && !overwritten.contains(key));
             self.relayed.retain(|key, _| admitted.contains(key));
+            self.left_shims.retain(|key, _| admitted.contains(key));
             self.relay_mtus.retain(|key, _| admitted.contains(key));
         }
+        #[cfg(not(feature = "relay"))]
+        let _ = overwritten;
         #[cfg(feature = "mesh-dns")]
         {
             let resolver = self
@@ -1356,6 +1497,7 @@ impl<H: HostNet> RuntimeState<H> {
         let mut admission = self.admission.write().await;
         admission.set_peers(admitted);
         admission.set_configured_endpoints(admitted_endpoints);
+        admission.set_probe_sources(probe_sources(Some(&config)));
         drop(admission);
         H::filter(utun).publish_policy(policy);
         #[cfg(feature = "relay")]
@@ -1405,7 +1547,9 @@ impl<H: HostNet> RuntimeState<H> {
         self.route_mtus.clear();
         #[cfg(feature = "relay")]
         {
+            self.proofs.clear();
             self.relayed.clear();
+            self.left_shims.clear();
             self.relay_mtus.clear();
         }
         self.config = None;
@@ -1460,6 +1604,8 @@ impl<H: HostNet> RuntimeState<H> {
     /// Reports a stopped device, unknown peer, or rejected device update.
     #[cfg(feature = "relay")]
     async fn prepare_handshake(&mut self, key: PublicKey, endpoint: SocketAddr) -> io::Result<()> {
+        // This write decides the peer's path now; an earlier proof must not move it again.
+        self.proofs.remove(&key);
         let device = self.device.as_ref().ok_or(io::ErrorKind::NotConnected)?;
         let policy = self
             .config
@@ -1505,10 +1651,61 @@ impl<H: HostNet> RuntimeState<H> {
     /// Reports a stopped device, unknown peer, or rejected endpoint update.
     #[cfg(feature = "relay")]
     async fn force_handshake(&mut self, key: PublicKey, endpoint: SocketAddr) -> io::Result<()> {
+        // This write decides the peer's path now; an earlier proof must not move it again.
+        self.proofs.remove(&key);
         self.set_endpoint(key, endpoint, true).await?;
         self.walks.abandon(key);
         self.relayed.insert(key, endpoint);
         self.initiate(key)
+    }
+
+    /// Take `key` off any relay and point it at the direct address `endpoint`. The next
+    /// configuration puts the peer's configured address back, as for any direct peer.
+    /// Returns the relay shim the peer left, for [`Self::prove_direct`].
+    /// # Errors
+    /// Reports a stopped device, unknown peer, or rejected endpoint update.
+    #[cfg(feature = "relay")]
+    async fn move_direct(
+        &mut self,
+        key: PublicKey,
+        endpoint: SocketAddr,
+    ) -> io::Result<Option<SocketAddr>> {
+        // A second move can start before the first proof ends; both left the same shim.
+        let relay = self.relayed.get(&key).copied().or_else(|| {
+            self.proofs
+                .get(&key)
+                .and_then(crate::direct_proof::RunningProof::relay)
+        });
+        self.restore_peer(key).await?;
+        self.set_endpoint(key, endpoint, false).await?;
+        Ok(relay)
+    }
+
+    /// Prove that `key` answers at `endpoint`, where the engine already points it,
+    /// without blocking the worker. `relay` is the shim it left. See
+    /// [`crate::direct_proof`] for what counts as an answer.
+    #[cfg(feature = "relay")]
+    async fn prove_direct(
+        &mut self,
+        key: PublicKey,
+        endpoint: SocketAddr,
+        relay: Option<SocketAddr>,
+        answered: tokio::sync::oneshot::Sender<bool>,
+    ) {
+        let Some(device) = self.device.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let held = self.admission.read().await.held_replies();
+        self.proofs.retain(|_, proof| !proof.ended());
+        let proof = crate::direct_proof::start(
+            &mut self.handshakes,
+            device,
+            &held,
+            (key, endpoint),
+            relay,
+            answered,
+        );
+        self.proofs.insert(key, proof);
     }
 
     /// Send a handshake initiation to `key`'s current address without blocking the worker loop.
@@ -1528,22 +1725,44 @@ impl<H: HostNet> RuntimeState<H> {
 
     /// Prove the current direct endpoint, even when a young session would suppress a
     /// regular handshake. The old session can still carry packets while this runs.
+    ///
+    /// The answer must come from the endpoint the engine uses now; see [`crate::direct_proof`].
+    /// Dropping `answered` without a result means that there is no direct endpoint to prove: the
+    /// peer is relayed, has no endpoint, sends to the shim it left, or still has an unproven move.
+    /// A newer recheck replaces a running one.
     #[cfg(feature = "relay")]
-    fn recheck_direct(&mut self, key: PublicKey, answered: tokio::sync::oneshot::Sender<bool>) {
+    async fn recheck_direct(
+        &mut self,
+        key: PublicKey,
+        answered: tokio::sync::oneshot::Sender<bool>,
+    ) {
         let Some(device) = &self.device else { return };
-        if self.relayed.contains_key(&key) {
+        if self.relayed.contains_key(&key)
+            || self
+                .proofs
+                .get(&key)
+                .is_some_and(|proof| !proof.ended() && !proof.is_recheck())
+        {
             return;
         }
-        let device = Arc::clone(device);
-        let key = X25519PublicKey::from(key.0);
-        self.handshakes.spawn(async move {
-            let result = tokio::time::timeout(
-                crate::candidate_walks::HANDSHAKE_WAIT,
-                device.rehandshake(&key),
-            )
-            .await;
-            let _ = answered.send(matches!(result, Ok(Ok(()))));
-        });
+        let public_key = X25519PublicKey::from(key.0);
+        let endpoint = device
+            .read(async |device| device.peers().await)
+            .await
+            .into_iter()
+            .find(|peer| peer.peer.public_key == public_key)
+            .and_then(|peer| peer.peer.endpoint);
+        let Some(endpoint) = endpoint else { return };
+        let shim = self.left_shims.get(&key).copied();
+        if shim.map(crate::direct_probe::canonical)
+            == Some(crate::direct_probe::canonical(endpoint))
+        {
+            return;
+        }
+        self.prove_direct(key, endpoint, shim, answered).await;
+        if let Some(proof) = self.proofs.get_mut(&key) {
+            proof.set_recheck();
+        }
     }
 
     /// Remove the relay endpoint override and restore `key` from the accepted configuration.
@@ -1552,8 +1771,12 @@ impl<H: HostNet> RuntimeState<H> {
     /// Reports a stopped device or rejected device update.
     #[cfg(feature = "relay")]
     async fn restore_peer(&mut self, key: PublicKey) -> io::Result<()> {
+        // This write decides the peer's path now; an earlier proof must not move it again.
+        self.proofs.remove(&key);
         self.walks.abandon(key);
-        self.relayed.remove(&key);
+        if let Some(shim) = self.relayed.remove(&key) {
+            self.left_shims.insert(key, shim);
+        }
         let cleared_mtu = self.relay_mtus.contains_key(&key);
         let peers = self
             .config
@@ -1707,6 +1930,17 @@ pub async fn run_worker<H: HostNet>(
     let mut announcer = H::start_underlay(state.utun.as_ref().map(H::tunnel_name));
     let mut confirmed_scan = CoalescedSchedule::default();
     confirmed_scan.arm(Instant::now());
+    let mut sleep = recovery::SleepWatch::start();
+    let mut rounds = recovery::Rounds::new(Instant::now());
+    let mut episodes = recovery::Episodes::default();
+    let mut memory = recovery::RoundMemory::default();
+    if H::recovers_peers() {
+        episodes.start(std::time::SystemTime::now(), Instant::now());
+    }
+    #[cfg(feature = "relay")]
+    let (recovered, _) = tokio::sync::watch::channel(recovery::Round::NONE);
+    // Opening the underlay listener sends one initial notice; the first real change comes after.
+    let mut opened = false;
     // A restored configuration may carry subnet routes and candidates; no session predates it.
     H::reconcile_networks(&mut state, None).await;
     state.refresh_walks(&BTreeMap::new()).await;
@@ -1799,7 +2033,42 @@ pub async fn run_worker<H: HostNet>(
                         let _ = reply.send(result);
                     }
                     #[cfg(feature = "relay")]
-                    WorkerCommand::RecheckDirect { key, answered } => state.recheck_direct(key, answered),
+                    WorkerCommand::MoveDirect {
+                        key,
+                        endpoint,
+                        moved,
+                        answered,
+                    } => {
+                        let result = match state.move_direct(key, endpoint).await {
+                            Ok(relay) => {
+                                state.prove_direct(key, endpoint, relay, answered).await;
+                                Ok(())
+                            }
+                            Err(error) => Err(error),
+                        };
+                        let _ = moved.send(result);
+                    }
+                    #[cfg(feature = "relay")]
+                    WorkerCommand::Rehandshake { key, endpoint } => {
+                        // Preparation can leave a fresh peer without an endpoint. Restore
+                        // its shim before sending, unless a newer move took the peer off it.
+                        if state.relayed.get(&key) == Some(&endpoint)
+                            && state.set_endpoint(key, endpoint, true).await.is_ok()
+                        {
+                            state.rehandshake_all(vec![key]);
+                        }
+                    }
+                    #[cfg(feature = "relay")]
+                    WorkerCommand::RecheckDirect { key, answered } => {
+                        state.recheck_direct(key, answered).await;
+                    }
+                    WorkerCommand::RecoveryReport(reply) => {
+                        let _ = reply.send(episodes.report());
+                    }
+                    #[cfg(feature = "relay")]
+                    WorkerCommand::Recoveries { reply } => {
+                        let _ = reply.send(recovered.subscribe());
+                    }
                     #[cfg(feature = "relay")]
                     WorkerCommand::RestorePeer { key, reply } => {
                         let result = state.restore_peer(key).await;
@@ -1827,6 +2096,7 @@ pub async fn run_worker<H: HostNet>(
             () = confirmed_scan.wait() => {
                 confirmed_scan.start();
                 let endpoints = state.admit_confirmed_endpoints().await;
+                memory.heard_from(endpoints.iter().map(|(key, _)| *key));
                 if H::reconcile_networks(&mut state, Some(&endpoints)).await
                     && let Some(announcer) = announcer.as_mut()
                 {
@@ -1844,6 +2114,41 @@ pub async fn run_worker<H: HostNet>(
                 {
                     tracing::debug!(sessions, "underlay changed; live sessions announce our endpoint");
                 }
+                let woke = sleep.check();
+                if H::recovers_peers() && (std::mem::replace(&mut opened, true) || woke.is_some()) {
+                    if let Some(slept) = woke {
+                        tracing::info!(slept_secs = slept.as_secs(), "mesh: the host woke");
+                    }
+                    let now = Instant::now();
+                    if woke.is_some() {
+                        rounds.request(now, true);
+                    } else if memory.peek_moved(recovery::default_source()) {
+                        rounds.request_new_source(now);
+                    } else {
+                        rounds.request(now, false);
+                    }
+                    episodes.changed(woke.is_some(), std::time::SystemTime::now(), now);
+                }
+            }
+            () = episodes.due() => {
+                let counters = state.counters().await.unwrap_or_default();
+                let handshakes = counters
+                    .values()
+                    .filter_map(crate::peer_stats::Counters::handshake_at);
+                episodes.look(handshakes, Instant::now());
+            }
+            () = rounds.due() => {
+                let mut round = rounds.begin(Instant::now(), std::time::SystemTime::now());
+                let asked_count = state
+                    .rehandshake_configured(round.number, round.silent_since, &mut memory)
+                    .await;
+                round.asked = Some(memory.asked());
+                eprintln!(
+                    "mesh recovery round={} wakes={} waited_ms={} asked={}",
+                    round.number, round.wakes, round.waited_ms, asked_count
+                );
+                #[cfg(feature = "relay")]
+                recovered.send_replace(round);
             }
             () = crate::candidate_walks::walk_due(next_walk), if next_walk.is_some() => {
                 state.step_walks().await;
@@ -1887,6 +2192,10 @@ pub async fn announce_underlay(
     request_keepalives().await
 }
 
+/// The worker's recovery round with real handshake packets.
+#[cfg(all(test, feature = "relay"))]
+mod recovery_worker_tests;
+
 #[cfg(all(test, feature = "relay"))]
 mod relay_tests {
     //! Regression tests for portable relay bookkeeping, key-rotation overlap, responder resets,
@@ -1905,6 +2214,8 @@ mod relay_tests {
     #[cfg(feature = "mesh-dns")]
     use std::net::Ipv6Addr;
     use std::{
+        cell::RefCell,
+        collections::VecDeque,
         net::Ipv4Addr,
         os::{fd::OwnedFd, unix::net::UnixDatagram},
         sync::atomic::{AtomicBool, Ordering},
@@ -1916,23 +2227,30 @@ mod relay_tests {
 
     /// Minimal in-process tunnel backed by a non-blocking Unix datagram socket pair.
     #[derive(Clone)]
-    struct TestTunnel {
+    pub(super) struct TestTunnel {
         fd: Arc<AsyncFd<OwnedFd>>,
-        _peer: Arc<OwnedFd>,
+        /// The test's end of the tunnel, used to inject packets.
+        peer_fd: Arc<OwnedFd>,
         mtu: Arc<watch::Sender<u16>>,
         filter: Arc<PacketFilter>,
         /// Simulate the unprivileged adapter's root helper being offline.
         helper_offline: Arc<AtomicBool>,
     }
 
+    thread_local! {
+        /// Underlay listeners for the next workers started on this thread, oldest first.
+        pub(super) static UNDERLAY: RefCell<VecDeque<mpsc::UnboundedReceiver<()>>> =
+            const { RefCell::new(VecDeque::new()) };
+    }
+
     /// Mock `HostNet` for testing `RuntimeState` relay bookkeeping without OS utun/route calls.
-    struct TestHost;
+    pub(super) struct TestHost;
 
     impl HostNet for TestHost {
         type OpenTunnel = ();
         type Tunnel = TestTunnel;
         type NetworkStatus = ();
-        type Underlay = ();
+        type Underlay = mpsc::UnboundedReceiver<()>;
         #[cfg(feature = "mesh-dns")]
         type Resolver = ();
         #[cfg(feature = "mesh-dns")]
@@ -1947,7 +2265,7 @@ mod relay_tests {
             let (mtu, _) = watch::channel(crate::mesh_mtu::IPV6_MINIMUM_MTU);
             Ok(TestTunnel {
                 fd,
-                _peer: Arc::new(OwnedFd::from(b)),
+                peer_fd: Arc::new(OwnedFd::from(b)),
                 mtu: Arc::new(mtu),
                 filter,
                 helper_offline: Arc::new(AtomicBool::new(false)),
@@ -2006,14 +2324,20 @@ mod relay_tests {
         }
 
         fn start_underlay(_tunnel_name: Option<&str>) -> Option<Self::Underlay> {
-            None
+            UNDERLAY.with(|queue| queue.borrow_mut().pop_front())
         }
 
-        async fn underlay_due(_listener: &mut Self::Underlay) {
-            std::future::pending::<()>().await;
+        async fn underlay_due(listener: &mut Self::Underlay) {
+            if listener.recv().await.is_none() {
+                std::future::pending::<()>().await;
+            }
         }
 
         fn resync_underlay(_listener: &mut Self::Underlay) {}
+
+        fn recovers_peers() -> bool {
+            true
+        }
 
         fn reconcile_networks<'a>(
             _state: &'a mut RuntimeState<Self>,
@@ -2107,14 +2431,14 @@ mod relay_tests {
         }
     }
 
-    /// Derive a deterministic WireGuard public key from `byte`.
-    fn key(byte: u8) -> PublicKey {
+    /// Derive a deterministic `WireGuard` public key from `byte`.
+    pub(super) fn key(byte: u8) -> PublicKey {
         let secret = StaticSecret::from([byte; 32]);
         PublicKey(*X25519PublicKey::from(&secret).as_bytes())
     }
 
     /// Build a single-peer mesh snapshot for `RuntimeState` relay tests.
-    fn test_config(peer: Peer, version: u64, epoch: Option<&str>) -> Config {
+    pub(super) fn test_config(peer: Peer, version: u64, epoch: Option<&str>) -> Config {
         Config {
             version,
             authority_epoch: epoch.map(str::to_owned),
@@ -2149,7 +2473,12 @@ mod relay_tests {
 
     /// Start an in-process `RuntimeState<TestHost>` with `config` installed.
     async fn start_runtime(config: Config) -> RuntimeState<TestHost> {
-        let secret = StaticSecret::from([99; 32]);
+        start_runtime_as(99, config).await
+    }
+
+    /// [`start_runtime`] for the node whose private key is `byte` repeated.
+    pub(super) async fn start_runtime_as(byte: u8, config: Config) -> RuntimeState<TestHost> {
+        let secret = StaticSecret::from([byte; 32]);
         let filter = Arc::new(PacketFilter::new(&config, MeshProxyIngress::default()).unwrap());
         let utun = TestHost::register((), filter).unwrap();
         let (factory, port) = bind_udp(
@@ -2187,6 +2516,9 @@ mod relay_tests {
             handshakes: tokio::task::JoinSet::new(),
             walks: crate::candidate_walks::Walks::default(),
             relayed: BTreeMap::new(),
+            left_shims: BTreeMap::new(),
+            #[cfg(feature = "relay")]
+            proofs: BTreeMap::new(),
             relay_mtus: BTreeMap::new(),
             base_budgets: budgets.clone(),
             config: Some(config),
@@ -2290,7 +2622,7 @@ mod relay_tests {
 
         let tunnel = state.utun.as_ref().unwrap();
         let input =
-            AsyncUnixDatagram::from_std(UnixDatagram::from(tunnel._peer.try_clone().unwrap()))
+            AsyncUnixDatagram::from_std(UnixDatagram::from(tunnel.peer_fd.try_clone().unwrap()))
                 .unwrap();
         let bulk = relay_test_frame(304);
         let reply = relay_test_frame(80);
@@ -2560,5 +2892,509 @@ mod relay_tests {
         assert_eq!(filter.oversized_relay_packet(&outgoing), Some(1104));
         assert_eq!(state.interface_mtu, 1280);
         let _ = state.stop().await;
+    }
+
+    /// `WorkerCommand::Rehandshake` sends a fresh `WireGuard` handshake initiation to the peer's
+    /// relay shim, both after a fresh preparation and over an unanswered initiation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_rehandshaker_sends_a_fresh_initiation_over_one_in_flight() {
+        use std::time::Duration;
+        use tokio::net::UdpSocket;
+
+        let peer_key = key(9);
+        let shim = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let shim_addr = shim.local_addr().unwrap();
+        let peer = Peer {
+            key: peer_key,
+            previous_key: None,
+            previous_active: false,
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 9),
+                ipv6: "fd01::9".parse().unwrap(),
+            },
+            endpoint: Some(shim_addr),
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: false,
+        };
+        let state = start_runtime(test_config(peer, 1, None)).await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run_worker::<TestHost>(rx, state));
+
+        let (reply, result) = sync::sync_channel(1);
+        tx.send(WorkerCommand::PrepareHandshake {
+            key: peer_key,
+            endpoint: shim_addr,
+            reply,
+        })
+        .unwrap();
+        result.recv().unwrap().unwrap();
+        tx.send(WorkerCommand::Rehandshake {
+            key: peer_key,
+            endpoint: shim_addr,
+        })
+        .unwrap();
+
+        let mut buf = [0_u8; 256];
+        let first = tokio::time::timeout(Duration::from_secs(2), shim.recv(&mut buf))
+            .await
+            .expect("first handshake initiation must arrive")
+            .unwrap();
+        assert_eq!(first, 148, "WireGuard handshake initiation is 148 bytes");
+        assert_eq!(buf[0], 1, "type 1 is handshake initiation");
+
+        // While the first initiation is still unanswered (the engine's own retry is >= 5 s),
+        // Rehandshake must send a second initiation immediately.
+        tx.send(WorkerCommand::Rehandshake {
+            key: peer_key,
+            endpoint: shim_addr,
+        })
+        .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(1), shim.recv(&mut buf))
+            .await
+            .expect("Rehandshake must send a fresh initiation before the 5 s retry timer")
+            .unwrap();
+        assert_eq!(second, 148, "second initiation must be 148 bytes");
+        assert_eq!(buf[0], 1, "type 1 is handshake initiation");
+
+        let (reply, stopped) = sync::sync_channel(1);
+        tx.send(WorkerCommand::Stop(reply)).unwrap();
+        let _ = stopped.recv();
+        let _ = task.await;
+    }
+
+    /// Two paths to one peer, and that peer's half of the handshake with the node of
+    /// [`start_runtime`].
+    struct TwoPaths {
+        /// The socket that stands for the relay shim.
+        relay: tokio::net::UdpSocket,
+        /// The peer's direct socket.
+        direct: tokio::net::UdpSocket,
+        /// The address of `relay`.
+        relay_addr: SocketAddr,
+        /// The address of `direct`.
+        direct_addr: SocketAddr,
+        /// The peer's handshakes.
+        tunnel: gotatun::noise::Tunn,
+        /// The peer's key.
+        key: PublicKey,
+        /// The engine under test.
+        state: RuntimeState<TestHost>,
+    }
+
+    /// Start the engine with one peer that is reached on two loopback sockets.
+    async fn two_paths() -> TwoPaths {
+        use gotatun::noise::{Tunn, index_table::IndexTable, rate_limiter::RateLimiter};
+        use tokio::net::UdpSocket;
+
+        let relay = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let direct = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let direct_addr = direct.local_addr().unwrap();
+        // The private key that `start_runtime` gives the node.
+        let node_secret = StaticSecret::from([99; 32]);
+        let peer_secret = StaticSecret::from([9; 32]);
+        let peer_public = X25519PublicKey::from(&peer_secret);
+        let peer_key = PublicKey(*peer_public.as_bytes());
+        let tunnel = Tunn::new(
+            peer_secret,
+            X25519PublicKey::from(&node_secret),
+            None,
+            None,
+            IndexTable::from_os_rng(),
+            Arc::new(RateLimiter::new(&peer_public, 100)),
+        );
+        let peer = Peer {
+            key: peer_key,
+            previous_key: None,
+            previous_active: false,
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 9),
+                ipv6: "fd01::9".parse().unwrap(),
+            },
+            endpoint: None,
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: false,
+        };
+        let state = start_runtime(test_config(peer, 1, None)).await;
+        TwoPaths {
+            relay,
+            direct,
+            relay_addr,
+            direct_addr,
+            tunnel,
+            key: peer_key,
+            state,
+        }
+    }
+
+    /// Answer the next initiation at `path`; returns the reply and the engine's address.
+    async fn answer_initiation(
+        path: &tokio::net::UdpSocket,
+        peer: &mut gotatun::noise::Tunn,
+    ) -> (Vec<u8>, SocketAddr) {
+        use gotatun::{
+            noise::TunnResult,
+            packet::{Packet, WgKind},
+        };
+        use std::time::Duration;
+
+        let mut buffer = [0_u8; 256];
+        let (len, from) = tokio::time::timeout(Duration::from_secs(3), path.recv_from(&mut buffer))
+            .await
+            .expect("an initiation must arrive")
+            .unwrap();
+        let packet = Packet::copy_from(&buffer[..len])
+            .try_into_wg()
+            .expect("WireGuard initiation");
+        let TunnResult::WriteToNetwork(WgKind::HandshakeResp(reply)) =
+            peer.handle_incoming_packet(packet)
+        else {
+            panic!("the peer must answer the initiation");
+        };
+        (reply.into_bytes().to_vec(), from)
+    }
+
+    /// The Apple worker proves a direct move on a real engine: the reply to the earlier relay
+    /// initiation does not count from either path, and the direct reply does (#580).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_direct_proof_refuses_an_old_relay_reply() {
+        use std::time::Duration;
+
+        let TwoPaths {
+            relay,
+            direct,
+            relay_addr,
+            direct_addr,
+            mut tunnel,
+            key: peer_key,
+            mut state,
+        } = two_paths().await;
+        state.force_handshake(peer_key, relay_addr).await.unwrap();
+        let (old, engine) = answer_initiation(&relay, &mut tunnel).await;
+        let left = state.move_direct(peer_key, direct_addr).await.unwrap();
+        assert_eq!(left, Some(relay_addr));
+        let (answered, mut proof) = tokio::sync::oneshot::channel();
+        state
+            .prove_direct(peer_key, direct_addr, left, answered)
+            .await;
+        let _ = answer_initiation(&direct, &mut tunnel).await;
+        let (reply, _) = answer_initiation(&direct, &mut tunnel).await;
+        for (path, packet) in [(&relay, &old), (&direct, &old), (&relay, &reply)] {
+            path.send_to(packet, engine).await.unwrap();
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), &mut proof)
+                .await
+                .is_err(),
+            "an old relay reply must leave the direct proof pending"
+        );
+        direct.send_to(&reply, engine).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), proof)
+                .await
+                .expect("the direct reply ends the proof")
+                .unwrap()
+        );
+        let _ = state.stop().await;
+    }
+
+    /// A recheck of the direct path counts only an answer from the endpoint the engine uses: not
+    /// one through the shim the peer left, and not one from another address. A peer whose
+    /// endpoint is that shim has no direct path to prove (#580).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_recheck_direct_requires_the_direct_endpoint() {
+        use std::time::Duration;
+
+        let mut paths = two_paths().await;
+        let elsewhere = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        paths
+            .state
+            .force_handshake(paths.key, paths.relay_addr)
+            .await
+            .unwrap();
+        let (_, engine) = answer_initiation(&paths.relay, &mut paths.tunnel).await;
+        paths
+            .state
+            .move_direct(paths.key, paths.direct_addr)
+            .await
+            .unwrap();
+
+        let (answered, first) = tokio::sync::oneshot::channel();
+        paths.state.recheck_direct(paths.key, answered).await;
+        let _ = answer_initiation(&paths.direct, &mut paths.tunnel).await;
+        let _ = answer_initiation(&paths.direct, &mut paths.tunnel).await;
+        // A second change replaces the running recheck, whose caller no longer waits.
+        let (answered, mut recheck) = tokio::sync::oneshot::channel();
+        paths.state.recheck_direct(paths.key, answered).await;
+        assert!(first.await.is_err(), "the replaced recheck has no result");
+        let _ = answer_initiation(&paths.direct, &mut paths.tunnel).await;
+        let (reply, _) = answer_initiation(&paths.direct, &mut paths.tunnel).await;
+        // Through the shim: held. From elsewhere: the engine takes it, the recheck does not.
+        for path in [&paths.relay, &elsewhere] {
+            path.send_to(&reply, engine).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut recheck)
+                    .await
+                    .is_err(),
+                "an answer that did not come from the direct endpoint proved it"
+            );
+        }
+        // It asks the direct endpoint once more (one initiation per retry), and that answer counts.
+        let (reply, _) = answer_initiation(&paths.direct, &mut paths.tunnel).await;
+        paths.direct.send_to(&reply, engine).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), recheck)
+                .await
+                .expect("the direct reply ends the recheck")
+                .unwrap()
+        );
+
+        paths
+            .state
+            .set_endpoint(paths.key, paths.relay_addr, true)
+            .await
+            .unwrap();
+        // sleep: let the first recheck's task end, so it is not why the second one is refused.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (answered, recheck) = tokio::sync::oneshot::channel();
+        paths.state.recheck_direct(paths.key, answered).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), recheck)
+                .await
+                .expect("a relay endpoint is refused at once")
+                .is_err()
+        );
+        let _ = paths.state.stop().await;
+    }
+
+    /// Moving a peer with `set_endpoint` aborts an in-flight direct proof so the proof cannot
+    /// overwrite the newer endpoint (#580, J1707 P1).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_set_endpoint_aborts_running_direct_proof() {
+        use std::time::Duration;
+
+        let mut paths = two_paths().await;
+        let newer = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let newer_addr = newer.local_addr().unwrap();
+
+        paths
+            .state
+            .force_handshake(paths.key, paths.relay_addr)
+            .await
+            .unwrap();
+        let _ = answer_initiation(&paths.relay, &mut paths.tunnel).await;
+        let left = paths
+            .state
+            .move_direct(paths.key, paths.direct_addr)
+            .await
+            .unwrap();
+        let (answered, proof) = tokio::sync::oneshot::channel();
+        paths
+            .state
+            .prove_direct(paths.key, paths.direct_addr, left, answered)
+            .await;
+        let _ = answer_initiation(&paths.direct, &mut paths.tunnel).await;
+
+        paths
+            .state
+            .set_endpoint(paths.key, newer_addr, false)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), proof)
+                .await
+                .expect("set_endpoint must abort the running proof at once")
+                .is_err(),
+            "the aborted proof must not produce a result"
+        );
+        let endpoint = paths
+            .state
+            .counters()
+            .await
+            .unwrap()
+            .get(&paths.key)
+            .and_then(|c| c.endpoint);
+        assert_eq!(endpoint, Some(newer_addr));
+        let _ = paths.state.stop().await;
+    }
+
+    /// If relayed data moves the engine endpoint back to the relay shim before `prove_direct`
+    /// runs, the proof still points at the direct address before sending its waited initiation
+    /// instead of stalling for `ATTEMPT` (#580, J1707 P2).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_direct_proof_does_not_stall_when_relayed_data_moves_endpoint_before_prove() {
+        use std::time::Duration;
+
+        let mut paths = two_paths().await;
+        paths
+            .state
+            .force_handshake(paths.key, paths.relay_addr)
+            .await
+            .unwrap();
+        let _ = answer_initiation(&paths.relay, &mut paths.tunnel).await;
+        let left = paths
+            .state
+            .move_direct(paths.key, paths.direct_addr)
+            .await
+            .unwrap();
+        // Simulate relayed data moving the peer's endpoint back to the shim before prove starts.
+        paths
+            .state
+            .set_endpoint(paths.key, paths.relay_addr, true)
+            .await
+            .unwrap();
+
+        let (answered, proof) = tokio::sync::oneshot::channel();
+        paths
+            .state
+            .prove_direct(paths.key, paths.direct_addr, left, answered)
+            .await;
+        let (reply, engine) = tokio::time::timeout(
+            Duration::from_secs(1),
+            answer_initiation(&paths.direct, &mut paths.tunnel),
+        )
+        .await
+        .expect("direct proof must re-point at direct and send without a 6 s stall");
+        paths.direct.send_to(&reply, engine).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), proof)
+                .await
+                .expect("direct reply completes the proof")
+                .unwrap()
+        );
+        let _ = paths.state.stop().await;
+    }
+
+    /// A `recheck_direct` during an active `MoveDirect` proof is refused and leaves the
+    /// in-flight move proof running (#580, J1707 M7).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_recheck_direct_does_not_replace_active_move_proof() {
+        use std::time::Duration;
+
+        let mut paths = two_paths().await;
+        paths
+            .state
+            .force_handshake(paths.key, paths.relay_addr)
+            .await
+            .unwrap();
+        let _ = answer_initiation(&paths.relay, &mut paths.tunnel).await;
+        let left = paths
+            .state
+            .move_direct(paths.key, paths.direct_addr)
+            .await
+            .unwrap();
+        let (answered, move_proof) = tokio::sync::oneshot::channel();
+        paths
+            .state
+            .prove_direct(paths.key, paths.direct_addr, left, answered)
+            .await;
+        let _ = answer_initiation(&paths.direct, &mut paths.tunnel).await;
+        let (reply, engine) = answer_initiation(&paths.direct, &mut paths.tunnel).await;
+
+        let (recheck_tx, recheck_rx) = tokio::sync::oneshot::channel();
+        paths.state.recheck_direct(paths.key, recheck_tx).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), recheck_rx)
+                .await
+                .expect("recheck during an active move proof is refused at once")
+                .is_err()
+        );
+
+        paths.direct.send_to(&reply, engine).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), move_proof)
+                .await
+                .expect("the move proof stayed alive and completed")
+                .unwrap()
+        );
+        let _ = paths.state.stop().await;
+    }
+
+    /// Snapshot `apply`, `replace_authority`, and `stop` drop running direct proofs for
+    /// affected peers (after the device write in `apply`; #580, J1716 variants 3, 5, 6).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_apply_replace_authority_and_stop_abort_running_direct_proofs() {
+        use std::time::Duration;
+
+        let mut paths = two_paths().await;
+        let newer = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let newer_addr = newer.local_addr().unwrap();
+
+        // Variant 3: `apply` re-addressing a peer drops its running proof.
+        let left = paths
+            .state
+            .move_direct(paths.key, paths.direct_addr)
+            .await
+            .unwrap();
+        let (answered, proof) = tokio::sync::oneshot::channel();
+        paths
+            .state
+            .prove_direct(paths.key, paths.direct_addr, left, answered)
+            .await;
+        let _ = answer_initiation(&paths.direct, &mut paths.tunnel).await;
+        let mut next = paths.state.config.clone().unwrap();
+        next.version = 2;
+        next.peers.values_mut().next().unwrap().peer.endpoint = Some(newer_addr);
+        let budgets = PathBudgets {
+            route_mtus: BTreeMap::new(),
+            interface_mtu: 1280,
+        };
+        paths
+            .state
+            .apply(next.clone(), budgets.clone(), &BTreeMap::new())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), proof)
+                .await
+                .expect("apply must abort the running proof")
+                .is_err()
+        );
+        assert!(paths.state.proofs.is_empty());
+
+        // Variant 5: `replace_authority` clears running proofs.
+        let (answered, proof) = tokio::sync::oneshot::channel();
+        paths
+            .state
+            .prove_direct(paths.key, paths.direct_addr, left, answered)
+            .await;
+        let mut replaced = next.clone();
+        replaced.version = 3;
+        replaced.peers.values_mut().next().unwrap().peer.endpoint = Some(paths.direct_addr);
+        paths
+            .state
+            .replace_authority(replaced, budgets)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), proof)
+                .await
+                .expect("replace_authority must abort the running proof")
+                .is_err()
+        );
+        assert!(paths.state.proofs.is_empty());
+
+        // Variant 6: `stop` clears running proofs.
+        let (answered, proof) = tokio::sync::oneshot::channel();
+        paths
+            .state
+            .prove_direct(paths.key, paths.direct_addr, left, answered)
+            .await;
+        let _ = paths.state.stop().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), proof)
+                .await
+                .expect("stop must abort the running proof")
+                .is_err()
+        );
+        assert!(paths.state.proofs.is_empty());
     }
 }

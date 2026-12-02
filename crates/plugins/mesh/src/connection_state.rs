@@ -99,8 +99,7 @@ pub fn retired_proxy_flows(
                 .peers
                 .get(id)
                 .filter(|peer| peer.peer.addresses == old.peer.addresses)
-                .map(|peer| crate::proxy_access::routes(peer, ingress))
-                .unwrap_or_default();
+                .map_or_default(|peer| crate::proxy_access::routes(peer, ingress));
             !before.is_subset(&after)
         })
         .flat_map(|(_, old)| {
