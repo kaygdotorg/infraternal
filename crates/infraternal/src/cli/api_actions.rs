@@ -1414,6 +1414,45 @@ mod tests {
         assert!(failure.message.starts_with("No person has that username."));
     }
 
+    /// Every hosted People request retains the exact action and target through CLI parsing.
+    #[test]
+    #[cfg(feature = "plugin-server")]
+    fn every_people_command_encodes_the_registered_approval_request() {
+        use crate::cli::{actions::registry, command_tree};
+        use infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS;
+
+        let registry = registry().expect("action registry");
+        for (kind, definition) in PEOPLE_APPROVAL_ACTIONS {
+            let path = ["people", kind];
+            let mut args = vec!["infraternal", "people", kind, "fixture_person"];
+            let expected = match kind {
+                "invite" => {
+                    args.push("--admin");
+                    json!({"kind":kind,"username":"fixture_person","role":"admin"})
+                }
+                "role" => {
+                    args.push("member");
+                    json!({"kind":kind,"username":"fixture_person","role":"member"})
+                }
+                _ => json!({"kind":kind,"username":"fixture_person"}),
+            };
+            let matches = command_tree::build(&registry)
+                .try_get_matches_from(args)
+                .expect("People command");
+            let command = command_tree::selected(&matches);
+            assert_eq!(command.path, path);
+            let registered = registry.find(&path).expect("registered People command");
+            let hosted = registered.action.hosted.expect("hosted People command");
+            assert_eq!(hosted.id, definition.id);
+            assert!(hosted.fresh_passkey);
+            assert_eq!(
+                super::command_input(definition, command.matches)
+                    .unwrap_or_else(|failure| panic!("People payload: {}", failure.message)),
+                expected
+            );
+        }
+    }
+
     /// Cleanup completing between review and commit gives a host-state refusal.
     #[test]
     fn forget_state_conflict_does_not_blame_the_api_key() {

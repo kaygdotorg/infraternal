@@ -388,7 +388,7 @@ fn hosted_server_actions() -> Vec<ActionDefinition> {
                     (
                         "yes".to_owned(),
                         JsonSchema::boolean(
-                            "Remove after showing the dry run, without asking. For scripts that already reviewed it.",
+                            "Skip the terminal confirmation after the dry run. Passkey approval is still required.",
                         ),
                     ),
                 ],
