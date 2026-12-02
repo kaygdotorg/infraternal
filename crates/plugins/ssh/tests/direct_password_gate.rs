@@ -149,7 +149,7 @@ async fn a_changed_host_key_never_receives_the_password() {
         failure.to_string().contains("differs from the saved setup"),
         "{failure}"
     );
-    // The stand-in would have written the status after its one second pause.
+    // sleep: let the stand-in finish its 1 s pause to confirm it never writes the delivered marker.
     std::thread::sleep(Duration::from_millis(1500));
     assert!(
         !root.join("delivered").exists(),

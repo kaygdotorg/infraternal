@@ -7,7 +7,9 @@
 import { expect, test } from "bun:test";
 import { TerminalClient } from "./terminal";
 
+/** Recorded outbound terminal protocol frame inspected by the first-fit test. */
 type Frame = { type: string; cols?: number; rows?: number; pxW?: number; pxH?: number };
+/** Minimal `TerminalClient` test harness exposing `scheduleFit` and `tryAttach`. */
 type Harness = {
   scheduleFit(): void; tryAttach(): void;
   [field: string]: unknown;

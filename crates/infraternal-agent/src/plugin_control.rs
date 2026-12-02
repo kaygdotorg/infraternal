@@ -1700,6 +1700,8 @@ mod tests {
         );
     }
 
+    /// Verifies that macOS remote service startup builds its mesh plugin
+    /// registry eagerly before returning to the caller.
     #[cfg(all(feature = "remote", feature = "mesh", target_os = "macos"))]
     #[tokio::test]
     async fn macos_remote_service_constructs_mesh_registry_before_returning() {
@@ -1738,6 +1740,8 @@ mod tests {
                 .any(|descriptor| descriptor.id == "mesh")
         );
     }
+    /// Verifies that retaining a runtime registry keeps its lifetime ownership
+    /// alive even after the plugin control listener task is aborted.
     #[cfg(all(feature = "remote", target_os = "linux"))]
     #[tokio::test]
     #[allow(
@@ -1799,6 +1803,8 @@ mod tests {
         release.send(()).unwrap();
         assert!(call.await.unwrap().is_ok());
     }
+    /// Verifies that an already-accepted public plugin transaction completes
+    /// even when its execution outlives the initial framing deadline.
     #[tokio::test]
     async fn accepted_public_transaction_outlives_the_framing_deadline() {
         let directory = crate::socket_test_dir("plugins.sock");
@@ -1822,6 +1828,8 @@ mod tests {
         );
         assert_eq!(result.unwrap(), b"{\"hold\":true}");
     }
+    /// Verifies that local public actions refuse control-plane calls and
+    /// refuse replacing an already-bound active plugin socket.
     #[tokio::test]
     async fn local_public_actions_refuse_controls_and_active_socket_replacement() {
         let directory = crate::socket_test_dir("plugins.sock");
@@ -1893,6 +1901,8 @@ mod tests {
         send.write_all(&two).await.unwrap();
         assert!(read_one(&mut receive).await.is_err());
     }
+    /// Verifies that dropping a plugin listener only unlinks its own socket
+    /// inode and leaves an unrelated replacement file untouched.
     #[tokio::test]
     async fn dropping_a_listener_does_not_unlink_a_replacement_file() {
         let directory = crate::socket_test_dir("plugins.sock");

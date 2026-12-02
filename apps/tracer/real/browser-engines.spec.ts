@@ -14,12 +14,17 @@ import { chromium, expect, firefox, test, webkit, type Browser, type Page } from
 import { personName, startRealServer, type RealServer } from "./server";
 import { answerDir, observe, programSize, sizes } from "./terminal-sockets";
 
+/** Browser engine under test (`chromium`, `firefox`, or `webkit`), defaulted to Chromium. */
 const ENGINE = process.env.TRACER_TEST_BROWSER ?? "chromium";
+/** Map from engine name to its Playwright browser launcher. */
 const launchers = { chromium, firefox, webkit } as const;
+/** Number of live Console windows to open in the multi-engine smoke test. */
 const WINDOWS = Number(process.env.REAL_ENGINE_WINDOWS ?? 10);
+/** Platform-appropriate shortcut to step backward through open windows. */
 const WALK_BACK = process.platform === "darwin" ? "Meta+BracketLeft" : "Control+Shift+BracketLeft";
 test.describe.configure({ mode: "serial" });
 
+/** Shared Playwright browser instance launched once per engine file run. */
 let browser: Browser;
 test.beforeAll(async () => {
   const launcher = launchers[ENGINE as keyof typeof launchers];
@@ -50,6 +55,7 @@ async function enrolWithSoftwareAuthenticator(page: Page, server: RealServer): P
   await page.locator(".cl-viewport").waitFor({ timeout: 60_000 });
 }
 
+/** Returns a locator for every live Console terminal window currently mounted on `page`. */
 const live = (page: Page) => page.locator('.cl[data-view="console"] .ui-window[data-status="live"]');
 
 test(`${ENGINE}: ${WINDOWS} windows live, each grid is its shell's size, an oversized host is capped, a drop resumes`, async () => {
