@@ -761,8 +761,9 @@ async fn an_approval_that_waits_past_the_deadline_is_refused_and_not_audited() {
                 .await
         }
     });
-    // sleep: the spawned approval must reach its wait for the held writer; nothing
-    // observable marks that moment, and a longer wait only makes the test slower.
+    // Nothing observable marks when the spawned approval reaches the SQLite writer lock,
+    // and a longer wait only makes the test slower.
+    // sleep: let the spawned approval reach its wait on the held SQLite writer lock.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
         !finishing.is_finished(),
