@@ -148,6 +148,12 @@ export function createShellLayout(): ShellLayout {
   function paint(): void {
     visible = saved;
     for (const [id, draft] of drafts) {
+      // Leaving an arrangement disposes the creating view. Reopening must not replay that request.
+      if (draft.pending && !samePlace(draft.place, saved.current)) {
+        drafts.delete(id);
+        if (draftFocus === id) draftFocus = undefined;
+        continue;
+      }
       const next = applyEdit(visible, { type: "arrange", place: draft.place, operation: draft.preview }, draft.pending);
       if (next) {
         const focus = arrangement(visible, draft.place).focus;

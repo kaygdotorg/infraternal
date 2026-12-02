@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Lists live desktop sources and mounts the product's shared app or screen stream. */
 import { createGroupedList, type ListGroup } from "../../../../../packages/ui/src/grouped-list";
-import { ICONS } from "../../../../../packages/ui/src/icons";
 import type { AppWindowsAdapter } from "../../canvas/appwin/adapter";
 import { entryTitle, type Entry } from "../../canvas/appwin/inventory";
 import { ICON, lineIcon, SECTION_ICON } from "../../canvas/views/icons";
