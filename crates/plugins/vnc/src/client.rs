@@ -49,8 +49,8 @@ pub use mac_carrier::{MacHostPin, MacSshTarget, probe_mac_login};
 mod mac_redial;
 #[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
 pub use mac_redial::{
-    MacRedialAttempt, MacRedialAuthority, MacRedialFence, MacSavedCredential, MacSessionBinding,
-    MacUnlockApproval, probe_mac_redial,
+    MacRedialAttempt, MacRedialAuthority, MacRedialFence, MacRedialLease, MacRedialResult,
+    MacSavedCredential, MacSessionBinding, MacUnlockApproval, probe_mac_redial,
 };
 
 /// Admission for the named local console process.

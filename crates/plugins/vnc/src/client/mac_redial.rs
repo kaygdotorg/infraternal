@@ -2,10 +2,11 @@
 
 use super::{
     MacHostPin, MacLogin, MacSessionChoice, MacSessionOffer, MacSshTarget,
-    mac_carrier::probe_mac_with_guard,
+    mac_carrier::{MacProbeGuard, probe_mac_with_guard},
 };
-use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::OnceCell;
+use std::io::{self, Write};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use zeroize::Zeroizing;
 
@@ -43,12 +44,13 @@ pub struct MacSessionBinding {
 
 /// Invalidates old work when the holder begins or cancels a reconnect attempt.
 #[derive(Default)]
-pub struct MacRedialFence(AtomicU64);
+pub struct MacRedialFence(Arc<RwLock<u64>>);
 
-/// Borrowed identity of the reconnect attempt that the holder can still publish.
-pub struct MacRedialAttempt<'a> {
-    /// Advances when the holder supersedes or cancels an attempt.
-    fence: &'a MacRedialFence,
+/// Identity of one reconnect attempt and handle for the holder to revoke it.
+#[derive(Clone)]
+pub struct MacRedialAttempt {
+    /// Shared generation for this holder session.
+    fence: Arc<RwLock<u64>>,
     /// Generation granted to this attempt.
     generation: u64,
 }
@@ -56,39 +58,103 @@ pub struct MacRedialAttempt<'a> {
 impl MacRedialFence {
     /// Starts an attempt and invalidates earlier work.
     /// # Errors
-    /// Refuses to wrap the generation counter.
-    pub fn begin(&self) -> io::Result<MacRedialAttempt<'_>> {
-        let next = self.advance()?;
-        if next == u64::MAX {
-            return Err(denied("The Screen Sharing reconnect fence expired"));
+    /// Refuses to wrap the generation counter or recover a poisoned fence.
+    pub fn begin(&self) -> io::Result<MacRedialAttempt> {
+        let mut generation = self.0.write().map_err(|_| ended())?;
+        *generation = generation.checked_add(1).ok_or_else(ended)?;
+        if *generation == u64::MAX {
+            return Err(ended());
         }
         Ok(MacRedialAttempt {
-            fence: self,
-            generation: next,
+            fence: Arc::clone(&self.0),
+            generation: *generation,
         })
     }
 
-    /// Invalidates the current attempt without taking ownership of its I/O.
+    /// Invalidates any current attempt when the holder ends the session.
     pub fn cancel(&self) {
-        let _ = self.advance();
-    }
-
-    /// Reserves the next generation without wrapping stale work back into authority.
-    fn advance(&self) -> io::Result<u64> {
-        self.0
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                current.checked_add(1)
-            })
-            .map(|previous| previous + 1)
-            .map_err(|_| denied("The Screen Sharing reconnect fence expired"))
+        if let Ok(mut generation) = self.0.write() {
+            *generation = generation.saturating_add(1);
+        }
     }
 }
 
-impl MacRedialAttempt<'_> {
-    /// Checks ownership before using the attempt or publishing its result.
+impl MacRedialAttempt {
+    /// Revokes this attempt on permit, saved entry or Secrets authority changes.
+    /// A stale handle cannot revoke a newer attempt.
+    pub fn revoke(&self) {
+        if let Ok(mut generation) = self.fence.write()
+            && *generation == self.generation
+        {
+            *generation += 1;
+        }
+    }
+
+    /// Whether the holder still recognizes this attempt.
     #[must_use]
     pub fn is_current(&self) -> bool {
-        self.fence.0.load(Ordering::Acquire) == self.generation
+        self.with_current(|| Ok(())).is_ok()
+    }
+
+    /// Compares attempts even when two holder sessions reuse generation numbers.
+    fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.fence, &other.fence) && self.generation == other.generation
+    }
+
+    /// Holds authority through one short operation that must not reenter the fence.
+    fn with_current<T>(&self, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let generation = self.fence.read().map_err(|_| ended())?;
+        if *generation != self.generation {
+            return Err(ended());
+        }
+        action()
+    }
+}
+
+/// Authority for the one entry and attempt on this verified carrier.
+pub struct MacRedialLease {
+    /// Verified binding and permit expiry.
+    authority: MacRedialAuthority,
+}
+
+impl MacRedialLease {
+    /// Checks the attempt and permit while starting a short authorized operation.
+    ///
+    /// A credential store can use this around its compare-and-read step.
+    /// The action must finish promptly and must not call revoke on this attempt.
+    ///
+    /// # Errors
+    /// Refuses a revoked attempt or expired permit before running the action.
+    pub fn with_current<T>(&self, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        self.authority.attempt.with_current(|| {
+            if self
+                .authority
+                .permit_until
+                .is_none_or(|until| until <= Instant::now())
+            {
+                return Err(denied("The Screen Sharing permit expired"));
+            }
+            action()
+        })
+    }
+}
+
+/// A completed reconnect whose result still belongs to its holder lease.
+pub struct MacRedialResult {
+    /// Kept private until the publication lease is acquired.
+    login: MacLogin,
+    /// The same lease that admitted credential fetch and carrier writes.
+    lease: MacRedialLease,
+}
+
+impl MacRedialResult {
+    /// Publishes a grant with the holder lease held for the brief publication.
+    ///
+    /// # Errors
+    /// Refuses a late result from a cancelled attempt or expired permit.
+    pub fn publish<T>(self, publish: impl FnOnce(MacLogin) -> io::Result<T>) -> io::Result<T> {
+        let Self { login, lease } = self;
+        lease.with_current(|| publish(login))
     }
 }
 
@@ -98,10 +164,15 @@ pub struct MacUnlockApproval {
     pub session: String,
     /// The lock epoch under which the approval was given.
     pub lock_epoch: u64,
+    /// The exact attempt named by the holder when it granted approval.
+    pub attempt: MacRedialAttempt,
 }
 
 /// Current state read from the holder after the new Mac carrier is verified.
 pub struct MacRedialAuthority {
+    /// The holder registers this handle for revocation on permit, Secrets or entry changes
+    /// before returning the authority.
+    pub attempt: MacRedialAttempt,
     /// Current binding from the authenticated viewer, permit and entry store.
     pub binding: MacSessionBinding,
     /// Expiry of the verified permit. A revoked or missing permit supplies no expiry.
@@ -117,7 +188,8 @@ pub struct MacRedialAuthority {
 /// Opens a new carrier and rechecks the holder's current state just before fetch.
 ///
 /// The holder supplies the original binding and a callback that reads current
-/// authority. The credential supplier gets the exact approved entry version.
+/// authority. The supplier uses the lease around its compare-and-read of the
+/// exact entry version. Blocking vault work must run outside that short guard.
 /// An already open session never calls this redial entry point when Secrets locks.
 ///
 /// # Errors
@@ -127,37 +199,84 @@ pub fn probe_mac_redial(
     target: &MacSshTarget<'_>,
     deadline: Instant,
     original: &MacSessionBinding,
-    attempt: &MacRedialAttempt<'_>,
+    attempt: &MacRedialAttempt,
     authority: impl FnOnce() -> io::Result<MacRedialAuthority>,
-    credentials: impl FnOnce(&MacSavedCredential) -> io::Result<(Zeroizing<String>, Zeroizing<String>)>,
+    credentials: impl FnOnce(
+        &MacSavedCredential,
+        &MacRedialLease,
+    ) -> io::Result<(Zeroizing<String>, Zeroizing<String>)>,
     choose: impl FnOnce(MacSessionOffer) -> Option<MacSessionChoice>,
-) -> io::Result<MacLogin> {
+) -> io::Result<MacRedialResult> {
     if target.pin != &original.host_key {
         return Err(denied("The Mac identity changed"));
     }
-    probe_mac_with_guard(
+    let lease = OnceCell::new();
+    let guard = RedialGuard {
+        attempt,
+        lease: &lease,
+    };
+    let login = probe_mac_with_guard(
         target,
         deadline,
-        &|| attempt.is_current(),
+        &guard,
         || {
             let current = authority()?;
-            check_authority(original, &current, Instant::now())?;
-            let credentials = credentials(&original.credential)?;
+            check_authority(original, &current, attempt, Instant::now())?;
+            let lease = lease.get_or_init(|| MacRedialLease { authority: current });
+            lease.with_current(|| Ok(()))?;
+            let credentials = credentials(&original.credential, lease)?;
             if credentials.0.as_str() != original.target_account {
                 return Err(denied("The saved Mac account changed"));
             }
             Ok(credentials)
         },
         choose,
-    )
+    )?;
+    let lease = lease.into_inner().ok_or_else(ended)?;
+    Ok(MacRedialResult { login, lease })
+}
+
+/// Uses the attempt before carrier admission and its holder lease after admission.
+struct RedialGuard<'a> {
+    /// Guards the credential-free part of the handshake.
+    attempt: &'a MacRedialAttempt,
+    /// The authorization granted on the verified carrier.
+    lease: &'a OnceCell<MacRedialLease>,
+}
+
+impl MacProbeGuard for RedialGuard<'_> {
+    /// Checks liveness and expiry without retaining a lock across blocking I/O.
+    fn check(&self) -> io::Result<()> {
+        match self.lease.get() {
+            Some(lease) => lease.with_current(|| Ok(())),
+            None => self.attempt.with_current(|| Ok(())),
+        }
+    }
+
+    /// Holds the active attempt or lease for one nonblocking write.
+    fn write(&self, writer: &mut dyn Write, bytes: &[u8]) -> io::Result<usize> {
+        match self.lease.get() {
+            Some(lease) => lease.with_current(|| writer.write(bytes)),
+            None => self.attempt.with_current(|| writer.write(bytes)),
+        }
+    }
+}
+
+/// Describes a revoked or exhausted attempt without exposing its identity.
+fn ended() -> io::Error {
+    denied("The Screen Sharing reconnect attempt ended")
 }
 
 /// Checks all binding fields and invalidates approvals from other lock epochs.
 fn check_authority(
     original: &MacSessionBinding,
     current: &MacRedialAuthority,
+    attempt: &MacRedialAttempt,
     now: Instant,
 ) -> io::Result<()> {
+    if !current.attempt.matches(attempt) || !attempt.is_current() {
+        return Err(ended());
+    }
     let binding = &current.binding;
     if binding.host_key != original.host_key {
         return Err(denied("The Mac identity changed"));
@@ -181,7 +300,9 @@ fn check_authority(
         || current.lock_epoch < original.lock_epoch_at_open
         || (current.lock_epoch != original.lock_epoch_at_open
             && !current.approval.as_ref().is_some_and(|approval| {
-                approval.session == original.session && approval.lock_epoch == current.lock_epoch
+                approval.session == original.session
+                    && approval.lock_epoch == current.lock_epoch
+                    && approval.attempt.matches(attempt)
             }))
     {
         return Err(denied("Unlock Secrets to reconnect"));
@@ -209,6 +330,7 @@ mod tests {
         assert!(first.is_current());
         let second = fence.begin().unwrap();
         assert!(!first.is_current());
+        first.revoke();
         assert!(second.is_current());
         fence.cancel();
         assert!(!second.is_current());
@@ -220,20 +342,18 @@ mod tests {
             identity_file: std::path::Path::new("/dev/null"),
             pin: &original.host_key,
         };
-        assert_eq!(
-            probe_mac_redial(
-                &target,
-                Instant::now(),
-                &original,
-                &second,
-                || panic!("cancelled attempt must not read authority"),
-                |_| panic!("cancelled attempt must not fetch credentials"),
-                |_| panic!("cancelled attempt must not receive a session offer"),
-            )
-            .unwrap_err()
-            .kind(),
-            io::ErrorKind::PermissionDenied,
-        );
+        let Err(error) = probe_mac_redial(
+            &target,
+            Instant::now(),
+            &original,
+            &second,
+            || panic!("cancelled attempt must not read authority"),
+            |_, _| panic!("cancelled attempt must not fetch credentials"),
+            |_| panic!("cancelled attempt must not receive a session offer"),
+        ) else {
+            panic!("cancelled attempt was admitted");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 
     /// Builds a local test binding with synthetic identifiers.
@@ -254,19 +374,139 @@ mod tests {
         }
     }
 
+    /// Cancellation while reading authority must stop before the credential callback.
+    #[test]
+    fn cancellation_during_authority_stops_before_fetch() {
+        use std::os::unix::fs::PermissionsExt;
+        let template = std::env::temp_dir().join("vnc-redial-XXXXXX");
+        let (fd, path) = nix::unistd::mkstemp(&template).unwrap();
+        let mut fake = std::fs::File::from(fd);
+        std::io::Write::write_all(
+            &mut fake,
+            b"#!/bin/sh\nprintf 'RFB 003.889\\n\\001\\036'\nexec cat >/dev/null\n",
+        )
+        .unwrap();
+        fake.set_permissions(std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        drop(fake);
+        for during_fetch in [false, true] {
+            let original = fixture();
+            let fence = MacRedialFence::default();
+            let attempt = fence.begin().unwrap();
+            let target = MacSshTarget {
+                executable: &path,
+                endpoint: ([127, 0, 0, 1], 22).into(),
+                user: "fixture",
+                identity_file: std::path::Path::new("/dev/null"),
+                pin: &original.host_key,
+            };
+            let mut fetched = false;
+            let now = Instant::now();
+            let result = probe_mac_redial(
+                &target,
+                now + Duration::from_secs(2),
+                &original,
+                &attempt,
+                || {
+                    if !during_fetch {
+                        fence.cancel();
+                    }
+                    Ok(MacRedialAuthority {
+                        attempt: attempt.clone(),
+                        binding: original.clone(),
+                        permit_until: Some(now + Duration::from_secs(2)),
+                        lock_epoch: 3,
+                        unlocked: true,
+                        approval: None,
+                    })
+                },
+                |_, lease| {
+                    fetched = true;
+                    lease.with_current(|| Ok(()))?;
+                    attempt.revoke();
+                    Ok((
+                        Zeroizing::new("mac".into()),
+                        Zeroizing::new("test-only".into()),
+                    ))
+                },
+                |_| None,
+            );
+            assert_eq!(fetched, during_fetch);
+            let Err(error) = result else {
+                panic!("cancelled attempt was admitted");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// An invalid lease cannot start another wire write or publish a completed login.
+    #[test]
+    fn expired_or_revoked_lease_cannot_write_or_publish() {
+        for revoked in [false, true] {
+            let fence = MacRedialFence::default();
+            let attempt = fence.begin().unwrap();
+            let now = Instant::now();
+            let expiry = if revoked {
+                now + Duration::from_secs(5)
+            } else {
+                now
+            };
+            let lease = OnceCell::from(MacRedialLease {
+                authority: MacRedialAuthority {
+                    attempt: attempt.clone(),
+                    binding: fixture(),
+                    permit_until: Some(expiry),
+                    lock_epoch: 3,
+                    unlocked: true,
+                    approval: None,
+                },
+            });
+            let guard = RedialGuard {
+                attempt: &attempt,
+                lease: &lease,
+            };
+            if revoked {
+                attempt.revoke();
+            }
+            let mut bytes = Vec::new();
+            assert_eq!(
+                guard.write(&mut bytes, b"fixture").unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(bytes, [] as [u8; 0]);
+            let result = MacRedialResult {
+                login: MacLogin {
+                    width: 2,
+                    height: 1,
+                },
+                lease: lease.into_inner().unwrap(),
+            };
+            let published: io::Result<()> =
+                result.publish(|_| panic!("invalid lease must not publish"));
+            assert_eq!(
+                published.unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+    }
+
     /// A valid carrier still needs the original device, account, permit and credential.
     #[test]
     fn redial_requires_the_original_binding() {
         let now = Instant::now();
         let original = fixture();
+        let fence = MacRedialFence::default();
+        let attempt = fence.begin().unwrap();
         let mut current = MacRedialAuthority {
+            attempt: attempt.clone(),
             binding: original.clone(),
             permit_until: Some(now + Duration::from_secs(1)),
             lock_epoch: 3,
             unlocked: true,
             approval: None,
         };
-        assert!(check_authority(&original, &current, now).is_ok());
+        assert!(check_authority(&original, &current, &attempt, now).is_ok());
         for change in [
             |binding: &mut MacSessionBinding| binding.device.push('x'),
             |binding: &mut MacSessionBinding| binding.account.push('x'),
@@ -284,13 +524,13 @@ mod tests {
         {
             current.binding = original.clone();
             change(&mut current.binding);
-            assert!(check_authority(&original, &current, now).is_err());
+            assert!(check_authority(&original, &current, &attempt, now).is_err());
         }
         current.binding = original.clone();
         current.permit_until = Some(now);
-        assert!(check_authority(&original, &current, now).is_err());
+        assert!(check_authority(&original, &current, &attempt, now).is_err());
         current.permit_until = None;
-        assert!(check_authority(&original, &current, now).is_err());
+        assert!(check_authority(&original, &current, &attempt, now).is_err());
     }
 
     /// Unlocking by itself cannot restore redial after a lock.
@@ -298,28 +538,39 @@ mod tests {
     fn redial_requires_approval_for_this_session_and_lock_epoch() {
         let now = Instant::now();
         let original = fixture();
+        let fence = MacRedialFence::default();
+        let attempt = fence.begin().unwrap();
         let mut current = MacRedialAuthority {
+            attempt: attempt.clone(),
             binding: original.clone(),
             permit_until: Some(now + Duration::from_secs(1)),
             lock_epoch: 4,
             unlocked: true,
             approval: None,
         };
-        assert!(check_authority(&original, &current, now).is_err());
+        assert!(check_authority(&original, &current, &attempt, now).is_err());
         current.approval = Some(MacUnlockApproval {
             session: "other".into(),
             lock_epoch: 4,
+            attempt: attempt.clone(),
         });
-        assert!(check_authority(&original, &current, now).is_err());
+        assert!(check_authority(&original, &current, &attempt, now).is_err());
         current.approval = Some(MacUnlockApproval {
             session: original.session.clone(),
             lock_epoch: 4,
+            attempt: attempt.clone(),
         });
-        assert!(check_authority(&original, &current, now).is_ok());
+        assert!(check_authority(&original, &current, &attempt, now).is_ok());
+        let replacement = fence.begin().unwrap();
+        current.attempt = replacement.clone();
+        assert!(check_authority(&original, &current, &replacement, now).is_err());
+        current.approval.as_mut().unwrap().attempt = replacement.clone();
+        assert!(check_authority(&original, &current, &replacement, now).is_ok());
+        let attempt = replacement;
         current.lock_epoch = 5;
-        assert!(check_authority(&original, &current, now).is_err());
+        assert!(check_authority(&original, &current, &attempt, now).is_err());
         current.lock_epoch = 4;
         current.unlocked = false;
-        assert!(check_authority(&original, &current, now).is_err());
+        assert!(check_authority(&original, &current, &attempt, now).is_err());
     }
 }
