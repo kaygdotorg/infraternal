@@ -2116,17 +2116,20 @@ mod capability_fixture {
         false
     }
 
-    /// Write one short procfs file with direct syscalls.
-    unsafe fn write_file(path: &std::ffi::CStr, bytes: &[u8]) -> std::io::Result<()> {
-        let fd = nix::libc::open(path.as_ptr(), nix::libc::O_WRONLY);
-        if fd == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let written = nix::libc::write(fd, bytes.as_ptr().cast(), bytes.len());
-        let error = std::io::Error::last_os_error();
-        nix::libc::close(fd);
-        if written < 0 || written as usize != bytes.len() {
-            return Err(error);
+    /// Write one short procfs file with direct syscalls, safe to call between fork and exec.
+    fn write_file(path: &std::ffi::CStr, bytes: &[u8]) -> std::io::Result<()> {
+        // SAFETY: the path is NUL-terminated and the buffer is valid for its length.
+        unsafe {
+            let fd = nix::libc::open(path.as_ptr(), nix::libc::O_WRONLY);
+            if fd == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let written = nix::libc::write(fd, bytes.as_ptr().cast(), bytes.len());
+            let error = std::io::Error::last_os_error();
+            nix::libc::close(fd);
+            if written < 0 || written as usize != bytes.len() {
+                return Err(error);
+            }
         }
         Ok(())
     }
