@@ -624,10 +624,13 @@ export class TerminalClient {
     try {
       const font = config.font ?? fontById(DEFAULT_FONT_ID)!;
       await TerminalClient.prepareResources(font);
-      // Restored windows share the resource promise. Give each renderer its own
-      // task so dozens of initializations cannot hold queued socket replies in
-      // one microtask batch (#245); the first window pays only one task turn.
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+      // A selected new desktop shell needs its input ready before the next key can
+      // reach the preceding window (#420). Restores and background opens still
+      // yield so a batch of renderers cannot hold queued socket replies (#245).
+      const takesFocus = () => focusIntent.isCurrent() && !matchMedia("(pointer: coarse)").matches;
+      if (config.attachSessionId || config.initialSessionId || !takesFocus() || !config.shouldFocusOnOpen?.()) {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+      }
       // Last chance to stop without a trace: the constructor below opens the connection, and after a sign-out that is a
       // connection nobody is entitled to make.
       if (config.isCurrent && !config.isCurrent()) throw new TerminalOpenCancelled();
@@ -643,7 +646,7 @@ export class TerminalClient {
       // An already opened terminal has paid the same first-renderer cost. Also
       // supersede an optional warm-up still waiting for resources on this font.
       TerminalClient.rendererWarmups.set(font.id, Promise.resolve());
-      if (focusIntent.isCurrent() && (config.shouldFocusOnOpen?.() ?? true) && !matchMedia("(pointer: coarse)").matches) {
+      if (takesFocus() && (config.shouldFocusOnOpen?.() ?? true)) {
         // Automatic focus is immediate, with no deferred renderer callback that
         // could take focus back after the person has moved to another surface.
         (terminal.textarea ?? config.host).focus();
