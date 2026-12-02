@@ -747,8 +747,10 @@ impl Pty {
         // child ever ran, which is what lets the shim seal a failed start as an exit and release
         // the person's attribution. Nothing after the spawn may fail.
         let master = File::from(terminal.master);
-        fcntl(&master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(errno)?;
+        set_master_nonblocking(&master)?;
         let child = command.spawn()?;
+        #[cfg(test)]
+        SPAWNED.with(|spawned| spawned.set(true));
         Ok(Self {
             master,
             child: crate::child::OwnedChild::Local(child),
@@ -1311,6 +1313,25 @@ pub(crate) fn prepare_proxy_child(
         });
     }
     Ok(())
+}
+
+/// Make the PTY master non-blocking. A test can make this step fail, to prove that the builder
+/// has started no child when any step before the spawn fails.
+fn set_master_nonblocking(master: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_NONBLOCKING.with(std::cell::Cell::get) {
+        return Err(io::Error::other("injected non-blocking failure"));
+    }
+    fcntl(master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(errno)?;
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test on its own thread so the next builder call fails before its spawn.
+    static FAIL_NONBLOCKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by the builder on the calling thread when it has spawned a child.
+    static SPAWNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Linux capability syscall header for the calling thread.
@@ -1968,6 +1989,26 @@ mod descriptor_allowlist_tests {
         assert!(
             !command.status().unwrap().success(),
             "descriptor {high} above the lowered limit reached the child"
+        );
+    }
+
+    /// A failure of any step before the spawn starts no child (#629).
+    ///
+    /// The shim seals a failed start as an exit and releases the person's attribution, which
+    /// is only safe when the builder never spawned. The builder records every spawn it makes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_builder_failure_before_the_spawn_starts_no_child() {
+        let program = ["/bin/sh", "-c", "exit 0"].map(std::ffi::OsString::from);
+        SPAWNED.with(|spawned| spawned.set(false));
+        FAIL_NONBLOCKING.with(|fail| fail.set(true));
+        let result =
+            Pty::spawn_with_command(Uid::effective().as_raw(), 80, 24, false, &program, None);
+        FAIL_NONBLOCKING.with(|fail| fail.set(false));
+        assert!(result.is_err(), "the injected failure reaches the caller");
+        assert!(
+            !SPAWNED.with(std::cell::Cell::get),
+            "the builder spawned a child before it failed"
         );
     }
 
