@@ -724,7 +724,7 @@ fn copy_identity(metadata: &std::fs::Metadata) -> String {
         metadata.mtime(),
         metadata.mtime_nsec(),
     );
-    format!("{:x}", Sha256::digest(identity.as_bytes()))
+    hex(&Sha256::digest(identity.as_bytes()))
 }
 
 /// Begin the owner's roll back of the committed update: mark phase [`Phase::Rollback`] (reason [`MANUAL`]) and
