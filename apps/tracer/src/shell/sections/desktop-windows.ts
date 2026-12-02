@@ -32,6 +32,7 @@ function targetOf(machine: HostEntry, entry: Entry): WindowTarget {
 export function registerDesktopWindows(registry: WindowRegistry, sessions: SessionService, adapter: AppWindowsAdapter): void {
   registry.register({
     section: "app-windows", kind: "inventory", title: "Screen sharing", icon: SECTION_ICON.windows!,
+    quietHeading: true,
     navigation: () => adapter.available() ? "" : undefined,
     route: suffixRoute([]),
     mount: (context) => mountDesktop(context, sessions, adapter),
