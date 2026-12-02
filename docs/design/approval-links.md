@@ -243,3 +243,88 @@ separate window action on this head. Its tap policy is an owner question.
   root-install request lifetime. Keep specialized secret delivery.
   Confirm the retry window length and whether the approver may explicitly
   refuse from the page.
+
+## D427 event route and conformance
+
+[D427](https://git.kayg.org/kayg/infraternal/issues/686) adds an exact tap
+for deleting a host, removing a person and wiping data. The audit above
+describes the pinned source, where host removal used the browser admin
+window and scoped keys could complete a reviewed removal without a tap.
+Person removal already uses an exact tap. Preserve the dry run as the
+description of what will be lost. Check the passkey against the frozen
+target and wipe options at the write.
+
+### Shared challenge contract
+
+J1613 owns the event type, common gate and adapter conformance suite.
+The action route alone decides when it needs proof. It gives an admitted
+caller a challenge event with `action_id`, `code: "approval_needed"`
+and a typed `challenge`. A passkey challenge has `kind: "passkey"`
+and an explicit purpose. OIDC uses `kind: "oidc"`. OIDC sign-in cannot
+satisfy an action that requires an exact passkey. Bind any OIDC
+continuation to the same action request and the server's login state.
+
+J1615 supplies the request ID, server-origin link and comparison code
+after the gate authorizes the caller and requests proof. Approval and
+result reads resolve the same request. The request ID and link grant no
+authority by themselves. The write spends the verified proof once and
+rechecks the live scope, role and target. Keep the code and URL out of
+audit logs.
+
+| Adapter | Receives | Presents |
+| --- | --- | --- |
+| Web | Typed event from the common route | Same-origin sheet with the exact consequence and ceremony |
+| Local or remote CLI | Same event. Local exceptions are explicit gate decisions. | URL, QR and comparison code. Pending and final outcomes remain script-readable. |
+| Mac and iPhone | Same event as UI nodes | Native approval view with the server-origin URL, QR and comparison code |
+| HTTP API | HTTP 428 and the same event | JSON containing the challenge and its continuation |
+| MCP | Same event in the tool result | Structured `approval_needed` with the link and result ID |
+
+Scoped root SSH uses `ssh.start` with one validated root target. Legacy
+host setup goes straight from a scoped WebSocket request to
+`Bootstrap::start_api_key`. The bearer HTTP action filter cannot decide
+proof for an argument it never sees. Send this intent through the common
+gate before creating any SSH work. Attach the J1615 link to that challenge
+and let the stream resume only the exact claimed request. The stream does
+the target and OS work once the gate admits it. The connection needs no
+poll timer. The exact approval change, revocation, or deadline wakes it.
+
+### Required conformance cases
+
+Run the generated matrix through the real adapter entry points. Build
+its action inventory from the registry and fail the suite when an action
+has no expected proof case. Use a fixture handler with a write counter
+when the real operation would destroy data. Keep the real decoder,
+authority gate, request store, and result projection in the path.
+Use the real handlers for representative integration checks.
+
+1. Walk every governed action through web, local CLI, remote CLI, API,
+   MCP and native. Live reads and ordinary authorized actions retain
+   their existing results. A browser window can expire or renew without
+   widening the rules for keys. Document existing explicit local
+   exceptions such as D400. Inputs with conditional proof cover both
+   branches, including rootless and root `ssh.start`.
+2. For every exact-tap action, check that an authorized request returns
+   the same action and challenge type in all adapters and produces no
+   write before proof. Check host deletion, person removal and data wipe
+   with a live admin window and a scoped key. Give the actor no grant and
+   check that every adapter refuses without issuing a link.
+3. Send a proof for another request, change any validated argument, and
+   swap the session, requesting key or stable target. Check that the
+   original request retains its own proof and that the modified call
+   produces no write. Race two claims on the exact request. The writer
+   sees one. Revoke a key, remove a passkey and remove a grant between
+   approval and the writer to cover live removal.
+4. Complete a passkey ceremony and an OIDC continuation through the
+   same event contract. Assert that OIDC cannot redeem an exact passkey
+   request. Check that every adapter validates the server origin for
+   its continuation and excludes secret or proof fields from its output.
+5. Lose the result response after a committed write. Read the same safe
+   receipt once from the live service and again after restart. Test the
+   pending-restart response, explicit refusal if added, expiry, audit
+   correlation, and the request cap. For a remote runner, correlate the
+   receipt with its operation identity and cover a lost terminal event.
+
+D427 still needs a concrete inventory of standalone wipe operations.
+D410 calls release rollback an ordinary admin action. Keep its existing
+data-loss review and ask whether the owner intends D427 to include it.
+Enroll-mode promotion stays a separate owner question under D339.
