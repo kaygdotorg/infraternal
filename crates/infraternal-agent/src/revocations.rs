@@ -35,6 +35,30 @@ type Execute = fn(
     bool,
 ) -> Pin<Box<dyn Future<Output = io::Result<super::Revoked>> + Send>>;
 
+/// Says that a revocation is unresolved. Best effort: it must never affect denial or retry.
+type Report = fn(&str);
+
+/// The attempt and the reporter of one registry; only tests replace them.
+#[derive(Clone, Copy)]
+struct Hooks {
+    /// Runs one revocation attempt.
+    execute: Execute,
+    /// Publishes the unresolved message.
+    report: Report,
+}
+
+/// Write the message to standard error and ignore any failure (a closed or full stderr).
+fn report_to_stderr(message: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{message}");
+}
+
+/// The real attempt and reporter.
+const REAL: Hooks = Hooks {
+    execute: execute_real,
+    report: report_to_stderr,
+};
+
 /// Run the host revocation for one person.
 fn execute_real(
     root: PathBuf,
@@ -132,8 +156,11 @@ struct Registry {
     state: Mutex<State>,
     /// Wakes a worker that is waiting for backoff when another person arrives.
     wake: Notify,
-    /// How one attempt runs; only tests replace it.
-    execute: Execute,
+    /// How one attempt runs and is reported; only tests replace it.
+    hooks: Hooks,
+    /// Passes of the worker loop, so tests can see that a pass needs a reason.
+    #[cfg(test)]
+    steps: std::sync::atomic::AtomicUsize,
 }
 
 /// Weak entries avoid retaining finished test or retired configuration roots.
@@ -166,13 +193,13 @@ pub(super) async fn submit(
     rootless: bool,
     report: bool,
 ) -> io::Result<super::Revoked> {
-    submit_with(root, execute_real, manager, person, rootless, report).await
+    submit_with(root, REAL, manager, person, rootless, report).await
 }
 
-/// [`submit`] with an injectable attempt, used by the registry for a new root.
+/// [`submit`] with injectable hooks, used by the registry for a new root.
 async fn submit_with(
     root: &Path,
-    execute: Execute,
+    hooks: Hooks,
     manager: Manager,
     person: uuid::Uuid,
     rootless: bool,
@@ -190,17 +217,20 @@ async fn submit_with(
                 root: root.to_owned(),
                 state: Mutex::default(),
                 wake: Notify::new(),
-                execute,
+                hooks,
+                #[cfg(test)]
+                steps: std::sync::atomic::AtomicUsize::new(0),
             });
             registries.insert(root.to_owned(), Arc::downgrade(&registry));
             registry
         }
     };
-    let (mut receipt, start) = {
+    let (mut receipt, start, admitted) = {
         let mut state = registry
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut admitted = false;
         let receipt = if let Some(intent) = state.pending.get(&person) {
             intent.reply.subscribe()
         } else {
@@ -219,16 +249,19 @@ async fn submit_with(
             };
             state.pending.insert(person, intent);
             state.queue.push_back(person);
+            admitted = true;
             receipt
         };
         let start = !state.running;
         state.running = true;
-        (receipt, start)
+        (receipt, start, admitted)
     };
     if start {
         // Detach only the single bounded owner; leaving a receipt cannot cancel refusal.
         drop(tokio::spawn(run(registry)));
-    } else {
+    } else if admitted {
+        // Only a new person changes what the worker may do. A repeated request for a person
+        // already waiting must not wake the timer.
         registry.wake.notify_one();
     }
     loop {
@@ -245,6 +278,10 @@ async fn submit_with(
 /// every receipt has been dropped or all finite callers have exhausted retries.
 async fn run(registry: Arc<Registry>) {
     loop {
+        #[cfg(test)]
+        registry
+            .steps
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let step = {
             let mut state = registry
                 .state
@@ -276,7 +313,7 @@ async fn run(registry: Arc<Registry>) {
             state.pending.get(&person).cloned()
         };
         let Some(intent) = intent else { continue };
-        let result = (registry.execute)(
+        let result = (registry.hooks.execute)(
             registry.root.clone(),
             intent.manager,
             person,
@@ -286,6 +323,7 @@ async fn run(registry: Arc<Registry>) {
         .await;
         // Remove a completed intent before waking callers: an immediate explicit
         // restoration must observe completed cleanup. Disk is already durable.
+        let mut message = None;
         {
             let mut state = registry
                 .state
@@ -300,19 +338,26 @@ async fn run(registry: Arc<Registry>) {
                 let unprovable = super::UnprovableLogin::of(error);
                 if (unprovable || failures >= UNRESOLVED_AFTER) && state.reported.insert(person) {
                     // The person stays denied; the host's administrator may need to act.
-                    eprintln!(
+                    message = Some(format!(
                         "Revoking host access for person {} is unresolved after {failures} \
                          attempt{}: {error}. The person stays denied; retrying at most every {} s.",
                         person.simple(),
                         if failures == 1 { "" } else { "s" },
                         LONGEST_RETRY.as_secs(),
-                    );
+                    ));
                 }
             } else {
                 state.pending.remove(&person);
                 state.reported.remove(&person);
                 state.retries.remove(&person);
             }
+        }
+        if let Some(message) = message {
+            // Outside the lock and after denial and the retry time are recorded: a reporter that
+            // fails or panics must not unwind the only worker.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (registry.hooks.report)(&message);
+            }));
         }
         intent.reply.send_replace(Some(
             result.map_err(|error| (error.kind(), error.to_string())),
@@ -387,6 +432,29 @@ mod tests {
         })
     }
 
+    /// Messages the injected reporter received.
+    static REPORTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// A reporter that records the message and then fails the way a broken stderr can: by panicking.
+    fn failing_reporter(message: &str) {
+        REPORTS.lock().unwrap().push(message.to_owned());
+        panic!("the reporter failed");
+    }
+
+    /// The injected attempt and the failing reporter.
+    const HOOKS: Hooks = Hooks {
+        execute: injected,
+        report: failing_reporter,
+    };
+
+    /// Passes the worker of `root` has made.
+    fn steps(root: &Path) -> usize {
+        let registry = REGISTRIES.lock().unwrap().get(root).and_then(Weak::upgrade);
+        registry.map_or(0, |registry| {
+            registry.steps.load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
     /// Whether the registry for `root` has already reported `person` as unresolved.
     fn reported(root: &Path, person: uuid::Uuid) -> bool {
         let registry = REGISTRIES.lock().unwrap().get(root).and_then(Weak::upgrade);
@@ -402,7 +470,7 @@ mod tests {
         *STUCK.lock().unwrap() = Some(stuck);
         let start = Instant::now();
         // Each failed attempt answers the caller, while the intent keeps retrying.
-        let first = submit_with(&root, injected, Manager::Detached, stuck, true, true).await;
+        let first = submit_with(&root, HOOKS, Manager::Detached, stuck, true, true).await;
         assert!(first.is_err());
         assert!(denied(&root, stuck));
         // Five failures so far by t = 1.5 s: not yet unresolved. The sixth, at 3.1 s, reports it.
@@ -410,9 +478,28 @@ mod tests {
         assert!(!reported(&root, stuck));
         tokio::time::sleep(Duration::from_millis(1_200)).await;
         assert!(reported(&root, stuck));
+        // The reporter panicked, yet denial and retry go on (the later attempts check retry).
+        let said = REPORTS.lock().unwrap().clone();
+        assert_eq!(said.len(), 1, "reported once: {said:?}");
+        assert!(
+            said[0].contains("unresolved after 6 attempts"),
+            "{}",
+            said[0]
+        );
+        // Repeating the request for a waiting person changes nothing, so it must not wake the timer.
+        let waiting = steps(&root);
+        for _ in 0..5 {
+            assert!(
+                submit_with(&root, HOOKS, Manager::Detached, stuck, true, true)
+                    .await
+                    .is_err()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(steps(&root), waiting, "duplicate requests woke the worker");
         // Another person is revoked at once while the first waits out its 3.2 s backoff.
         let before = Instant::now();
-        submit_with(&root, injected, Manager::Detached, fresh, true, true)
+        submit_with(&root, HOOKS, Manager::Detached, fresh, true, true)
             .await
             .expect("an unrelated person is not delayed");
         assert_eq!(
@@ -420,6 +507,7 @@ mod tests {
             before,
             "no time passed for the other person"
         );
+        assert!(steps(&root) > waiting, "a new person wakes the worker");
         assert!(!denied(&root, fresh));
         assert!(denied(&root, stuck), "the stuck person stays denied");
         tokio::time::sleep(Duration::from_secs(120)).await;
