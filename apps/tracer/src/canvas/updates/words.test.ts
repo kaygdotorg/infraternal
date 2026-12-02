@@ -51,7 +51,7 @@ describe("Updates words", () => {
   });
 
   test("buttons: nothing is pressable while work runs or updates are off; Update now only when one is staged", () => {
-    const rollback = { available: true as const, to: "0.4.1", lost: "x", since: NOW - 3_600_000 };
+    const rollback = { available: true as const, copyId: "fixture-copy", to: "0.4.1", lost: "x", since: NOW - 3_600_000 };
     expect(buttons({ state: { kind: "current" }, rollback }, NOW)).toEqual({ check: true, apply: false, rollback: true });
     expect(buttons({ state: { kind: "ready", version: "1" }, rollback }, NOW)).toEqual({ check: true, apply: true, rollback: true });
     expect(buttons({ state: { kind: "checking" }, rollback }, NOW)).toEqual({ check: false, apply: false, rollback: false });
@@ -61,7 +61,7 @@ describe("Updates words", () => {
   });
 
   test("Roll back is offered for 24 hours after the install and not a minute longer", () => {
-    const at = (hoursAgo: number, extra = 0) => ({ available: true as const, to: "0.4.1", lost: "x", since: NOW - hoursAgo * 3_600_000 - extra });
+    const at = (hoursAgo: number, extra = 0) => ({ available: true as const, copyId: "fixture-copy", to: "0.4.1", lost: "x", since: NOW - hoursAgo * 3_600_000 - extra });
     expect(buttons({ state: { kind: "current" }, rollback: at(23.9) }, NOW).rollback).toBe(true);
     expect(buttons({ state: { kind: "current" }, rollback: at(24, 1) }, NOW).rollback).toBe(false);
     expect(buttons({ state: { kind: "current" }, rollback: at(30) }, NOW).rollback).toBe(false);
@@ -84,12 +84,12 @@ describe("the double plays the transitions the buttons cause", () => {
     const facts = double.facts();
     expect(facts.running).toBe("0.5.0");
     expect(facts.history[0]).toMatchObject({ version: "0.5.0", from: "0.4.2", outcome: "applied" });
-    expect(facts.rollback).toMatchObject({ available: true, to: "0.4.2" });
+    expect(facts.rollback).toMatchObject({ available: true, copyId: "fixture-copy", to: "0.4.2" });
   });
 
   test("Roll back puts the previous version back and says so", async () => {
     const double = createUpdatesDouble("current");
-    await double.rollback();
+    await double.rollback({ to: "0.4.1", copyId: "fixture-copy" });
     expect(double.facts()).toMatchObject({ running: "0.4.1", state: { kind: "rolled-back", version: "0.4.2" }, rollback: { available: false } });
     expect(double.facts().history[0]).toMatchObject({ outcome: "rolled-back", reason: "You rolled it back." });
   });
@@ -97,7 +97,7 @@ describe("the double plays the transitions the buttons cause", () => {
   test("a refused call says why in a sentence and changes nothing", async () => {
     const double = createUpdatesDouble("current");
     double.refuseNext("Confirm with your passkey first.");
-    await expect(double.rollback()).rejects.toThrow("Confirm with your passkey first.");
+    await expect(double.rollback({ to: "0.4.1", copyId: "fixture-copy" })).rejects.toThrow("Confirm with your passkey first.");
     expect(double.facts().running).toBe("0.4.2");
   });
 });

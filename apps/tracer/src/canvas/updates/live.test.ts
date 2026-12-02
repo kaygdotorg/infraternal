@@ -6,6 +6,14 @@ import { connectUpdates, historyOf, stateOf, type UpdatesLink } from "./live";
 /** A fixed time (seconds) the scripted statuses are measured from. */
 const NOW = 1_800_000_000;
 
+/** The explicit renewal response received from a governed action. */
+function renewal() {
+  return new ActionRefused(undefined, "confirm with your passkey again", undefined, undefined, {
+    code: "proof_required", actionId: "release.update.settings",
+    proof: { kind: "passkey", purpose: "renew_admin_window" },
+  });
+}
+
 /** A link with a scripted server: `answers` by action id, every call recorded, and a way to push a topic event. */
 function link(answers: Record<string, () => Record<string, unknown>>, refuseFirst: string[] = []) {
   const calls: Array<[string, Record<string, unknown>]> = [];
@@ -15,7 +23,7 @@ function link(answers: Record<string, () => Record<string, unknown>>, refuseFirs
   const l: UpdatesLink = {
     async call(id, input) {
       calls.push([id, input]);
-      if (refused.delete(id)) throw new ActionRefused(undefined, "confirm with your passkey again");
+      if (refused.delete(id)) throw renewal();
       const answer = answers[id];
       if (!answer) throw new Error(`no answer for ${id}`);
       return answer();
@@ -56,10 +64,10 @@ describe("what the server's state means in the window", () => {
 
 describe("the live source", () => {
   test("reads status and history, and offers Roll back only inside 24 hours of the copy", async () => {
-    const fresh = link({ "release.update.status": status({ rollback: { to: "0.4.1", copy_taken_at: Math.floor(Date.now() / 1000) - 3600 } }), "release.update.history": () => ({ entries: [] }) });
+    const fresh = link({ "release.update.status": status({ rollback: { to: "0.4.1", copy_id: "copy-a", copy_taken_at: Math.floor(Date.now() / 1000) - 3600 } }), "release.update.history": () => ({ entries: [] }) });
     const a = await connectUpdates(fresh.l);
     expect(a.facts()).toMatchObject({ running: "0.4.2", channel: "stable", quietMinutes: 5, rollback: { available: true, to: "0.4.1" } });
-    const old = link({ "release.update.status": status({ rollback: { to: "0.4.1", copy_taken_at: Math.floor(Date.now() / 1000) - 25 * 3600 } }), "release.update.history": () => ({ entries: [] }) });
+    const old = link({ "release.update.status": status({ rollback: { to: "0.4.1", copy_id: "copy-a", copy_taken_at: Math.floor(Date.now() / 1000) - 25 * 3600 } }), "release.update.history": () => ({ entries: [] }) });
     expect((await connectUpdates(old.l)).facts().rollback).toEqual({ available: false });
   });
 
@@ -86,7 +94,7 @@ describe("the live source", () => {
   test("a second proof refusal ends the retry and clears the local apply state", async () => {
     const l = link({ "release.update.status": status({ staged: "0.5.0" }), "release.update.history": () => ({ entries: [] }) });
     const source = await connectUpdates({ ...l.l, call: async (id, input) => {
-      if (id === "release.update.apply") throw new ActionRefused(undefined, "confirm with your passkey again");
+      if (id === "release.update.apply") throw renewal();
       return l.l.call(id, input);
     } });
     await expect(source.apply()).rejects.toThrow("confirm with your passkey again");
@@ -126,6 +134,22 @@ describe("the live source", () => {
     await source.check();
     expect(l.confirmed()).toBe(1);
     expect(l.calls.filter(([id]) => id === "release.update.check").length).toBe(2);
+  });
+
+  test("a confirmation sends the reviewed database copy even when the plan changed", async () => {
+    const when = Math.floor(Date.now() / 1000) - 60;
+    const l = link({
+      "release.update.status": status({ rollback: { to: "0.4.1", copy_id: "copy-a", copy_taken_at: when } }),
+      "release.update.history": () => ({ entries: [] }),
+      "release.update.rollback": () => { throw new ActionRefused(undefined, "the database copy changed; review the roll back again"); },
+    });
+    const source = await connectUpdates(l.l);
+    const reviewed = source.facts().rollback;
+    if (!reviewed.available) throw new Error("fixture has no rollback");
+    l.push(status({ rollback: { to: "0.4.1", copy_id: "copy-b", copy_taken_at: when } })());
+    await expect(source.rollback(reviewed)).rejects.toThrow("the database copy changed; review the roll back again");
+    expect(l.calls.at(-1)).toEqual(["release.update.rollback", { version: "0.4.1", copy_id: "copy-a" }]);
+    expect(l.confirmed()).toBe(0);
   });
 
   test("Edge is sent confirmed (the person confirmed it in the window); Stable is not", async () => {

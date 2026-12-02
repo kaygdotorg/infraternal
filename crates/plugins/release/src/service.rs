@@ -1,5 +1,5 @@
 //! Persists release opt-in atomically and delegates bounded verified lookups without polling [198,226].
-use crate::applier::{Unavailable, UpdateApplier};
+use crate::applier::{RollbackReview, Unavailable, UpdateApplier};
 use crate::descriptor::{
     CHANNEL_GET, CHANNEL_SET, EDGE_WARNING, LATEST, LATEST_CANCEL, UPDATE_ACTIONS, UPDATE_APPLY,
     UPDATE_CANCEL, UPDATE_CHECK, UPDATE_HISTORY, UPDATE_ROLLBACK, UPDATE_SETTINGS, UPDATE_STATUS,
@@ -460,7 +460,7 @@ impl ReleaseService {
         admission: Arc<dyn authority::Admission>,
     ) -> Result<Value, &'static str> {
         if action == UPDATE_CHECK.id {
-            return self.update_check(input, admission.as_ref()).await;
+            return self.update_check(input, admission).await;
         }
         if action == UPDATE_APPLY.id {
             return self.update_apply(input, admission.as_ref()).await;
@@ -469,9 +469,10 @@ impl ReleaseService {
             return self.update_settings(input, admission.as_ref()).await;
         }
         if action == UPDATE_ROLLBACK.id {
-            let Versioned { version } = parse_versioned(input).map_err(|_| "invalid input")?;
-            self.confirm_rollback(version.as_deref(), admission.surface())?;
-            let started = self.applier.rollback(admission.clone(), version).await?;
+            let review: RollbackReview =
+                serde_json::from_slice(input).map_err(|_| "invalid input")?;
+            self.confirm_rollback(&review, admission.surface())?;
+            let started = self.applier.rollback(admission.clone(), review).await?;
             admission.name_target(started.to.clone());
             return to_json(started);
         }
@@ -500,21 +501,32 @@ impl ReleaseService {
     /// A named version must be the one that would be restored.
     fn confirm_rollback(
         &self,
-        version: Option<&str>,
+        review: &RollbackReview,
         surface: authority::Surface,
     ) -> Result<(), &'static str> {
         use authority::Surface;
-        match version {
-            None if matches!(surface, Surface::Api | Surface::Cli | Surface::Mcp) => {
-                Err(NAME_THE_VERSION)
-            }
-            Some(version)
-                if self.applier.rollback_plan().map(|plan| plan.to).as_deref() != Some(version) =>
-            {
-                Err(OTHER_VERSION)
-            }
-            _ => Ok(()),
+        if review.version.is_none() && matches!(surface, Surface::Api | Surface::Cli | Surface::Mcp)
+        {
+            return Err(NAME_THE_VERSION);
         }
+        if review.version.is_some() || review.copy_id.is_some() {
+            let plan = self.applier.rollback_plan().ok_or(OTHER_VERSION)?;
+            if review
+                .version
+                .as_ref()
+                .is_some_and(|version| version != &plan.to)
+            {
+                return Err(OTHER_VERSION);
+            }
+            if review
+                .copy_id
+                .as_ref()
+                .is_some_and(|id| id != &plan.copy_id)
+            {
+                return Err(OTHER_COPY);
+            }
+        }
+        Ok(())
     }
 
     /// `release.update.check`: a periodic check now, or with `version` an explicit stage of
@@ -523,7 +535,7 @@ impl ReleaseService {
     async fn update_check(
         &self,
         input: &[u8],
-        admission: &dyn authority::Admission,
+        admission: Arc<dyn authority::Admission>,
     ) -> Result<Value, &'static str> {
         let Versioned { version } = parse_versioned(input).map_err(|_| "invalid input")?;
         let kind = if version.is_some() {
@@ -533,7 +545,7 @@ impl ReleaseService {
         };
         let updater = self.lookup.updater()?;
         let outcome = updater
-            .check_for(version.as_deref(), kind, admission)
+            .check_for(version.as_deref(), kind, admission.clone())
             .await?;
         let (name, version, reason) = match outcome {
             Outcome::Empty => ("empty", None, None),
@@ -560,7 +572,7 @@ impl ReleaseService {
     ) -> Result<Value, &'static str> {
         let Versioned { version } = parse_versioned(input).map_err(|_| "invalid input")?;
         let updater = self.lookup.updater()?;
-        let confirmed = updater.confirm_staged().await?;
+        let confirmed = updater.confirm_staged_for(admission).await?;
         if version.as_deref().is_some_and(|v| v != confirmed.version()) {
             return Err("a different release is staged");
         }
@@ -570,8 +582,7 @@ impl ReleaseService {
         self.applier.apply(confirmed).await.and_then(to_json)
     }
 
-    /// `release.update.settings`: turn automatic apply on or off, and save the quiet window next
-    /// to the channel in the same plugin settings row.
+    /// `release.update.settings`: save automatic apply and the quiet window in the update state.
     async fn update_settings(
         &self,
         input: &[u8],
@@ -590,19 +601,17 @@ impl ReleaseService {
         self.update_status().await
     }
 
-    /// Keep both settings or neither. The update folder is held for the automatic switch and the
-    /// database writer for the quiet window; the caller is then asked once more, and only a
-    /// caller who still passes changes anything. A failed write leaves both as they were.
+    /// Ask for live authority after the folder and database writer waits, then publish
+    /// both settings together. The transaction holds authority through the file replacement.
     async fn write_settings(
         &self,
         automatic: Option<bool>,
         minutes: Option<u32>,
         admission: &dyn authority::Admission,
     ) -> Result<(), &'static str> {
-        let mut switch = match automatic {
-            Some(_) => Some(self.lookup.updater()?.hold_automatic().await?),
-            None => None,
-        };
+        // Preserve the refusal when authority ended even if this build has no updater.
+        admission.recheck(&ServerAdmin).await?;
+        let preferences = self.lookup.updater()?.hold_preferences().await?;
         let _writer = self
             .writer_admission
             .acquire()
@@ -611,25 +620,8 @@ impl ReleaseService {
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool)
             .await
             .map_err(|_| "release unavailable")?;
-        if let Some(minutes) = minutes {
-            sqlx::query("INSERT INTO plugin_settings(role,plugin,enabled,settings) VALUES('server','release',1,json_object('quiet_minutes',?)) ON CONFLICT(role,plugin) DO UPDATE SET settings=json_set(plugin_settings.settings,'$.quiet_minutes',?)")
-                .bind(minutes).bind(minutes).execute(&mut *tx).await.map_err(|_| "release unavailable")?;
-        }
-        // The one check, after every wait. The writer lock keeps the authority from ending
-        // before the commit, and a refusal here rolls the quiet window back.
         admission.check(&mut tx, &ServerAdmin).await?;
-        let before = switch.as_ref().map(crate::update::AutomaticSwitch::on);
-        if let (Some(switch), Some(automatic)) = (switch.as_mut(), automatic) {
-            switch.set(automatic)?;
-        }
-        if tx.commit().await.is_err() {
-            if let (Some(switch), Some(before)) = (switch.as_mut(), before) {
-                switch.set(before)?;
-            }
-            return Err("release unavailable");
-        }
-        crate::update::notify_changed();
-        Ok(())
+        preferences.set(automatic, minutes)
     }
 
     /// `release.update.status`: the update state with `mode` and `reason` (J725 P3-4).
@@ -650,7 +642,10 @@ impl ReleaseService {
             Err("invalid release channel setting") => Some(NO_CHANNEL),
             Err(reason) => return Err(reason),
         };
-        state["quiet_minutes"] = json!(quiet_minutes(&self.pool).await);
+        let saved_quiet = state["quiet_minutes"]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok());
+        state["quiet_minutes"] = json!(quiet_minutes(&self.pool, saved_quiet).await);
         state["rollback"] =
             serde_json::to_value(self.applier.rollback_plan()).unwrap_or(Value::Null);
         if let Some(reason) = off
@@ -693,12 +688,15 @@ fn to_json(started: crate::applier::Started) -> Result<Value, &'static str> {
     serde_json::to_value(started).map_err(|_| "release unavailable")
 }
 
-/// Read the saved quiet window in minutes from `plugin_settings`.
+/// Resolve the quiet window from the update state, with the previous database setting as fallback.
 ///
 /// Returns [`DEFAULT_QUIET_MINUTES`] (5 minutes) when no value is saved, the database read
 /// fails, or the saved value is outside `1..=MAX_QUIET_MINUTES`. Both `release.update.status`
 /// and the server's apply loop call this so they always agree.
-pub async fn quiet_minutes(pool: &SqlitePool) -> u32 {
+pub async fn quiet_minutes(pool: &SqlitePool, saved: Option<u32>) -> u32 {
+    if let Some(minutes) = saved.filter(|m| (1..=MAX_QUIET_MINUTES).contains(m)) {
+        return minutes;
+    }
     let saved: Option<i64> = sqlx::query_scalar("SELECT json_extract(settings,'$.quiet_minutes') FROM plugin_settings WHERE role='server' AND plugin='release'")
         .fetch_optional(pool).await.ok().flatten().flatten();
     saved
@@ -712,6 +710,8 @@ const NAME_THE_VERSION: &str =
     "name the version to go back to as confirmation; the update status shows it";
 /// Why a roll back naming another version than the plan's is refused.
 pub const OTHER_VERSION: &str = "a roll back would restore a different version";
+/// The saved database copy differs from the one confirmed by the browser.
+pub const OTHER_COPY: &str = "the database copy changed; review the roll back again";
 
 /// The status reason when the saved channel is neither stable nor edge.
 const NO_CHANNEL: &str = "no valid release channel is set; choose stable or edge";

@@ -11,7 +11,7 @@
 //! able to change anything, which is the safe default.
 use crate::update::Confirmed;
 use infraternal_plugin_api::{Operation, authority::Admission};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 /// Why apply and rollback refuse while S4 is not part of this build.
@@ -27,6 +27,18 @@ pub struct RollbackPlan {
     pub to: String,
     /// When the pre-update database copy was taken, in Unix seconds. Data written after this is lost.
     pub copy_taken_at: i64,
+    /// Opaque identity of the reviewed database copy.
+    pub copy_id: String,
+}
+
+/// Exact rollback target the caller reviewed, when it supplied one.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollbackReview {
+    /// Version the caller expects to restore.
+    pub version: Option<String>,
+    /// Database copy the browser reviewed. A version alone can name a different copy later.
+    pub copy_id: Option<String>,
 }
 
 /// What was started, for the answer to the caller. The server restarts warm, so the
@@ -56,7 +68,7 @@ pub trait UpdateApplier: Send + Sync {
     fn rollback(
         &self,
         admission: Arc<dyn Admission>,
-        version: Option<String>,
+        review: RollbackReview,
     ) -> Operation<'_, Result<Started, &'static str>>;
 
     /// What [`UpdateApplier::rollback`] would do now, or `None` when there is nothing to go back to.
@@ -73,7 +85,7 @@ impl UpdateApplier for Unavailable {
     fn rollback(
         &self,
         _admission: Arc<dyn Admission>,
-        _version: Option<String>,
+        _review: RollbackReview,
     ) -> Operation<'_, Result<Started, &'static str>> {
         Box::pin(async { Err(NOT_BUILT) })
     }

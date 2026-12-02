@@ -641,5 +641,8 @@ async fn a_refusal_at_the_commit_leaves_the_quiet_window() {
             .await,
         Err("not permitted")
     );
-    assert_eq!(quiet_minutes(&service.pool).await, DEFAULT_QUIET_MINUTES);
+    assert_eq!(
+        quiet_minutes(&service.pool, None).await,
+        DEFAULT_QUIET_MINUTES
+    );
 }

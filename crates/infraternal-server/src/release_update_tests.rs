@@ -846,7 +846,7 @@ impl infraternal_plugin_release::applier::UpdateApplier for Recorder {
     fn rollback(
         &self,
         admission: Arc<dyn infraternal_plugin_api::authority::Admission>,
-        _version: Option<String>,
+        _review: infraternal_plugin_release::applier::RollbackReview,
     ) -> infraternal_plugin_api::Operation<
         '_,
         Result<infraternal_plugin_release::applier::Started, &'static str>,
@@ -866,6 +866,7 @@ impl infraternal_plugin_release::applier::UpdateApplier for Recorder {
         Some(infraternal_plugin_release::applier::RollbackPlan {
             to: OLD.into(),
             copy_taken_at: 1_700_000_000,
+            copy_id: "fixture-copy".to_owned(),
         })
     }
 }
