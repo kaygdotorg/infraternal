@@ -2838,7 +2838,7 @@ mod tests {
             port,
             peers,
             admitted_peer_keys(&config),
-            probe_sources_for_config(&config),
+            super::probe_sources_for_config(&config),
             tun.clone(),
         )
         .await
@@ -2992,7 +2992,7 @@ mod tests {
             port,
             peers_for_config(&config).expect("peers"),
             admitted_peer_keys(&config),
-            probe_sources_for_config(&config),
+            super::probe_sources_for_config(&config),
             tun.clone(),
         )
         .await
@@ -3246,7 +3246,7 @@ mod tests {
                 port,
                 peers,
                 admitted_peer_keys(&config),
-                probe_sources_for_config(&config),
+                super::probe_sources_for_config(&config),
                 tun.clone(),
             )
             .await
@@ -3411,7 +3411,7 @@ mod tests {
             port,
             peers,
             admitted_peer_keys(&config),
-            probe_sources_for_config(&config),
+            super::probe_sources_for_config(&config),
             tun.clone(),
         )
         .await
@@ -3712,7 +3712,7 @@ mod tests {
             port,
             peers_for_config(&config).expect("peers"),
             admitted_peer_keys(&config),
-            probe_sources_for_config(&config),
+            super::probe_sources_for_config(&config),
             tun.clone(),
         )
         .await
@@ -3815,7 +3815,7 @@ mod tests {
         let admission = Arc::clone(&factory.admission);
         let mut state = RuntimeState {
             tun: Some(tun),
-            installed_keys: BTreeSet::new(),
+            installed_keys: std::collections::BTreeSet::new(),
             device: None,
             handshakes: tokio::task::JoinSet::new(),
             pending: Some(PendingDevice {
@@ -3837,12 +3837,9 @@ mod tests {
         };
 
         state
-            .apply(
-                config,
-                infraternal_mesh::proxy_ports::MeshProxyIngress::default(),
-            )
+            .start_device(&config)
             .await
-            .expect("first apply starts device");
+            .expect("first start_device builds GotaTun with probe sources");
 
         let guard = admission.read().await;
         assert!(

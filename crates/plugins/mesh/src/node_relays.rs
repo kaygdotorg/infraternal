@@ -1388,7 +1388,7 @@ mod stale_relay_path_review_tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let (store, _) = crate::node_state::NodeStore::open(&dir).unwrap();
+        let (store, _) = crate::node_state::Store::open(&dir).unwrap();
         let secret = [21_u8; 32];
         store.write_private_key(&secret).unwrap();
         let identity = crate::dataplane::Identity {

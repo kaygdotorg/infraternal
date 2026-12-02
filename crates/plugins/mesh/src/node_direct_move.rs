@@ -30,7 +30,7 @@ impl Node {
     #[cfg(all(test, feature = "relay"))]
     pub(crate) fn with_identity_and_store_for_test(
         identity: crate::dataplane::Identity,
-        store: crate::node_state::NodeStore,
+        store: crate::node_state::Store,
     ) -> Self {
         Self {
             identity: Some(identity),
