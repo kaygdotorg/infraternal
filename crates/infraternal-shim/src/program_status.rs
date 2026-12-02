@@ -262,7 +262,7 @@ impl Records {
     /// Apply only validated input; repeated updates move their id to the tail.
     pub fn apply(&mut self, report: Report) {
         match report {
-            Report::Query => return,
+            Report::Query => (),
             Report::Clear(id) => self.records.retain(|r| !descendant(&r.id, &id)),
             Report::Replace(record) => {
                 self.records.retain(|r| r.id != record.id);

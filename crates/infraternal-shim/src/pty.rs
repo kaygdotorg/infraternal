@@ -753,8 +753,8 @@ impl Pty {
         Ok(Self {
             master,
             child: crate::child::OwnedChild::Local(child),
-            program_status: Default::default(),
-            session_label: Default::default(),
+            program_status: crate::status_scanner::StatusScanner::default(),
+            session_label: crate::process_label::LabelSampler::default(),
         })
     }
 
@@ -805,8 +805,8 @@ impl Pty {
         Ok(Self {
             master,
             child,
-            program_status: Default::default(),
-            session_label: Default::default(),
+            program_status: crate::status_scanner::StatusScanner::default(),
+            session_label: crate::process_label::LabelSampler::default(),
         })
     }
     pub fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> io::Result<()> {
