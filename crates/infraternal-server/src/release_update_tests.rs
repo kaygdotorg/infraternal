@@ -846,7 +846,7 @@ impl infraternal_plugin_release::applier::UpdateApplier for Recorder {
     fn rollback(
         &self,
         admission: Arc<dyn infraternal_plugin_api::authority::Admission>,
-        _version: Option<String>,
+        _review: infraternal_plugin_release::applier::RollbackReview,
     ) -> infraternal_plugin_api::Operation<
         '_,
         Result<infraternal_plugin_release::applier::Started, &'static str>,
@@ -866,6 +866,7 @@ impl infraternal_plugin_release::applier::UpdateApplier for Recorder {
         Some(infraternal_plugin_release::applier::RollbackPlan {
             to: OLD.into(),
             copy_taken_at: 1_700_000_000,
+            copy_id: "fixture-copy".to_owned(),
         })
     }
 }
@@ -1025,7 +1026,9 @@ async fn owner_controls_need_a_fresh_owner_and_reach_the_applier() {
         );
     }
     // Rollback reaches the applier and says which data is lost.
-    let back = call("release.update.rollback", b"{}").await.unwrap();
+    let request = format!("{{\"version\":\"{OLD}\",\"copy_id\":\"fixture-copy\"}}");
+    let request: &'static [u8] = Box::leak(request.into_bytes().into_boxed_slice());
+    let back = call("release.update.rollback", request).await.unwrap();
     assert_eq!(back["lost_since"], 1_700_000_000);
     // Cancel removes the hold; history lists newest first.
     let cancelled = call("release.update.cancel", b"{}").await.unwrap();

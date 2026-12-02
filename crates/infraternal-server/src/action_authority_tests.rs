@@ -490,7 +490,21 @@ async fn an_unwritable_audit_stops_remote_callers_and_not_the_local_operator() {
         admit(&browser, CHANGE).await.err(),
         Some(Refusal::Unavailable)
     );
+    let read = |gate| async move {
+        dispatch(
+            &Host(gate),
+            ActionCall {
+                action: READ,
+                target: None,
+                grant: &ServerAdmin,
+            },
+            |_| async { Ok::<_, &'static str>("private result") },
+        )
+        .await
+    };
+    assert_eq!(read(browser).await, Err("action unavailable"));
     let operator = local(&pool, nix::unistd::geteuid().as_raw());
+    assert_eq!(read(operator.clone()).await, Ok("private result"));
     for action in [CHANGE, READ] {
         let admitted = admit(&operator, action).await.unwrap();
         assert_eq!(admitted.recheck(&ServerAdmin).await, Ok(()));

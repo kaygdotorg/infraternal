@@ -74,7 +74,7 @@ export interface UpdateFacts {
    * what was written since the copy of the database was taken), in a sentence for the confirmation; `since` is when that copy
    * was taken (milliseconds since the epoch). The window offers the button only for `ROLLBACK_HOURS` after `since`.
    */
-  rollback: { available: false } | { available: true; to: string; lost: string; since: number };
+  rollback: { available: false } | { available: true; to: string; copyId: string; lost: string; since: number };
 }
 
 /** What the window asks of the server. Each call needs the owner or an administrator, and a change needs a fresh sign-in; a refusal rejects with a plain sentence. */
@@ -85,7 +85,7 @@ export interface UpdatesSource {
   /** Applies the staged version now instead of waiting for a quiet moment. */
   apply(): Promise<void>;
   /** Puts the previous version back, with the database copy taken before the update. */
-  rollback(): Promise<void>;
+  rollback(review: { to: string; copyId: string }): Promise<void>;
   setChannel(channel: Channel): Promise<void>;
   /** Turns automatic updates on or off (`release.update.settings`). */
   setAutomatic(on: boolean): Promise<void>;

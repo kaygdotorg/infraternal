@@ -151,7 +151,7 @@ impl UpdateApplier for Recorder {
     fn rollback(
         &self,
         admission: Arc<dyn infraternal_plugin_api::authority::Admission>,
-        _version: Option<String>,
+        _review: infraternal_plugin_release::applier::RollbackReview,
     ) -> Operation<'_, Result<Started, &'static str>> {
         Box::pin(async move {
             if self.1.load(Ordering::Relaxed) {
@@ -162,9 +162,16 @@ impl UpdateApplier for Recorder {
                 ready.send(()).unwrap();
                 resume.await.unwrap();
                 let held = admission.clone();
-                tokio::task::spawn_blocking(move || applier.prepare_rollback(held.as_ref(), OLDER))
-                    .await
-                    .unwrap()?;
+                tokio::task::spawn_blocking(move || {
+                    applier.prepare_rollback(
+                        held.as_ref(),
+                        OLDER,
+                        &applier.rollback_plan().unwrap().copy_id,
+                        || false,
+                    )
+                })
+                .await
+                .unwrap()?;
             } else {
                 admission
                     .recheck(&infraternal_plugin_api::authority::ServerAdmin)
@@ -181,6 +188,7 @@ impl UpdateApplier for Recorder {
         Some(RollbackPlan {
             to: OLDER.into(),
             copy_taken_at: 1_700_000_000,
+            copy_id: "fixture-copy".to_owned(),
         })
     }
 }
@@ -950,36 +958,42 @@ async fn a_key_that_ends_while_a_change_waits_for_the_update_folder_changes_noth
     }
 }
 
-/// A settings call keeps both values or neither: when the quiet window cannot be written, the
-/// automatic switch stays as it was (J1494 S3).
+/// A failed state-file replacement leaves both settings at the values a restart reads.
 #[tokio::test]
 async fn a_failed_settings_change_keeps_both_values() {
     let server = server().await;
     let held = server.held("owner").await;
-    sqlx::query("CREATE TRIGGER refuse_quiet BEFORE UPDATE ON plugin_settings WHEN json_extract(NEW.settings,'$.quiet_minutes') IS NOT NULL BEGIN SELECT RAISE(ABORT,'fixture'); END")
-        .execute(&server.pool)
+    let request = json!({"automatic": false, "quiet_minutes": 9});
+    server
+        .run("api", &held, "release.update.settings", request.clone())
         .await
         .unwrap();
+    let before =
+        infraternal_plugin_release::update::status(&server.data, infraternal_plugin_api::VERSION);
+    assert_eq!((before.automatic, before.quiet_minutes), (false, Some(9)));
+
+    let temporary = server.data.join("updates/state.json.tmp");
+    std::fs::create_dir(&temporary).unwrap();
     let refused = server
         .run(
             "api",
             &held,
             "release.update.settings",
-            json!({"automatic": false, "quiet_minutes": 9}),
+            json!({"automatic": true, "quiet_minutes": 12}),
         )
         .await;
-    assert_eq!(refused.unwrap_err(), "release unavailable");
-    let state = server
-        .run("local", &held, "release.update.status", json!({}))
-        .await
-        .unwrap();
-    assert_eq!(state["automatic"], true);
-    assert_eq!(state["quiet_minutes"], 5);
+    assert_eq!(refused.unwrap_err(), "the update state could not be saved");
+    let reopened =
+        infraternal_plugin_release::update::status(&server.data, infraternal_plugin_api::VERSION);
+    assert_eq!(
+        (reopened.automatic, reopened.quiet_minutes),
+        (false, Some(9))
+    );
 }
 
 /// A key's roll back is confirmed by the version it goes back to: without it, or with another one,
-/// nothing is handed to the applier and the attempt is on record. The web app needs none, and a
-/// version it names must still match (J1494 S5, D333).
+/// nothing is handed to the applier and the attempt is on record. The web app must also name
+/// the reviewed database copy (J1494 S5, D333).
 #[tokio::test]
 async fn a_key_roll_back_names_the_version_it_restores() {
     let server = server().await;
@@ -1016,14 +1030,35 @@ async fn a_key_roll_back_names_the_version_it_restores() {
                 "web",
                 &held,
                 "release.update.rollback",
-                json!({"version": NEWER})
+                json!({"version": NEWER, "copy_id": "fixture-copy"})
             )
             .await
             .unwrap_err(),
         "a roll back would restore a different version"
     );
+    for (input, expected) in [
+        (
+            json!({}),
+            "review the version and database copy before rolling back",
+        ),
+        (
+            json!({"version": OLDER, "copy_id": "old-copy"}),
+            "the database copy changed; review the roll back again",
+        ),
+    ] {
+        assert_eq!(
+            server
+                .run("web", &held, "release.update.rollback", input)
+                .await
+                .unwrap_err(),
+            expected
+        );
+    }
     assert_eq!(server.channel.applied.seen(), Vec::<String>::new());
-    for (surface, input) in [("web", json!({})), ("mcp", json!({"version": OLDER}))] {
+    for (surface, input) in [
+        ("web", json!({"version": OLDER, "copy_id": "fixture-copy"})),
+        ("mcp", json!({"version": OLDER})),
+    ] {
         server
             .run(surface, &held, "release.update.rollback", input)
             .await
@@ -1119,7 +1154,12 @@ async fn every_update_change_records_its_target() {
     go("release.update.cancel", json!({})).await.unwrap();
     server.channel.applied.1.store(true, Ordering::Relaxed);
     assert_eq!(
-        go("release.update.rollback", json!({})).await.unwrap_err(),
+        go(
+            "release.update.rollback",
+            json!({"version": OLDER, "copy_id": "fixture-copy"})
+        )
+        .await
+        .unwrap_err(),
         ROLLBACK_FAULT
     );
     go("release.update.settings", json!({"quiet_minutes": 9}))
@@ -1218,9 +1258,12 @@ async fn update_parity(person: &str) {
         let applied = go("release.update.apply", json!({"version": OLDER}))
             .await
             .unwrap();
-        let back = go("release.update.rollback", json!({"version": OLDER}))
-            .await
-            .unwrap();
+        let back = go(
+            "release.update.rollback",
+            json!({"version": OLDER, "copy_id": "fixture-copy"}),
+        )
+        .await
+        .unwrap();
         let cancelled = go("release.update.cancel", json!({})).await.unwrap();
         let history = go("release.update.history", json!({})).await.unwrap();
         let restored = go(
@@ -1722,20 +1765,38 @@ async fn authority_that_ends_during_slow_work_changes_nothing() {
         .unwrap();
     assert!(state["staged"].is_null(), "{state}");
 
-    // The channel read of apply's re-verification.
+    // Keep a real staged release and a saved hold. Both operations prepare state edits
+    // after the channel read. Neither may publish those edits once the key has ended.
     server
         .run("local", &owner, "release.update.check", json!({}))
         .await
         .unwrap();
-    let key = server.key("owner", &["settings:write"]).await;
-    *server.channel.hold.armed.lock().unwrap() = Some("channels/edge.json".to_owned());
-    let apply = slow(key.clone(), "release.update.apply", json!({}));
-    wait().await;
-    revoke(key).await;
-    server.channel.hold.go.notify_one();
-    let (status, body) = apply.await.unwrap();
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(server.channel.applied.seen(), Vec::<String>::new());
+    let file = server.data.join("updates/state.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    saved["last_check"] = json!(1);
+    saved["hold"] = json!(OLDER);
+    saved["available"] = Value::Null;
+    let original = serde_json::to_vec(&saved).unwrap();
+    std::fs::write(&file, &original).unwrap();
+    let staged = server.data.join("updates/staged").join(SERVER_IMAGE);
+    let image = std::fs::read(&staged).unwrap();
+    for action in ["release.update.check", "release.update.apply"] {
+        let key = server.key("owner", &["settings:write"]).await;
+        *server.channel.hold.armed.lock().unwrap() = Some("channels/edge.json".to_owned());
+        let work = slow(key.clone(), action, json!({}));
+        wait().await;
+        revoke(key).await;
+        server.channel.hold.go.notify_one();
+        let (status, body) = work.await.unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            original,
+            "{action}: state and hold"
+        );
+        assert_eq!(std::fs::read(&staged).unwrap(), image, "{action}: stage");
+        assert!(server.channel.applied.seen().is_empty());
+    }
     let outcomes: Vec<(String, String)> =
         sqlx::query_as("SELECT action_id,state FROM action_audit WHERE actor='key' ORDER BY id")
             .fetch_all(&server.pool)
@@ -1744,6 +1805,7 @@ async fn authority_that_ends_during_slow_work_changes_nothing() {
     assert_eq!(
         outcomes,
         [
+            ("release.update.check".to_owned(), "denied".to_owned()),
             ("release.update.check".to_owned(), "denied".to_owned()),
             ("release.update.apply".to_owned(), "denied".to_owned()),
         ]
@@ -1847,14 +1909,11 @@ async fn the_mac_release_check_passes_the_one_authority_check() {
     }
 }
 
-/// A key revoked during rollback preparation cannot commit the rollback.
-#[tokio::test]
-async fn a_revoked_key_cannot_commit_a_prepared_rollback() {
+/// Put a verified fixture version and database backup in the private update folder.
+fn rollback_fixture(data: &Path) -> PathBuf {
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 
-    let server = server().await;
-    let held = server.held("owner").await;
-    let updates = server.data.join("updates");
+    let updates = data.join("updates");
     let previous = updates.join("previous");
     std::fs::DirBuilder::new()
         .mode(0o700)
@@ -1884,6 +1943,15 @@ async fn a_revoked_key_cannot_commit_a_prepared_rollback() {
             .write_all(&content)
             .unwrap();
     }
+    updates
+}
+
+/// A key revoked during rollback preparation cannot commit the rollback.
+#[tokio::test]
+async fn a_revoked_key_cannot_commit_a_prepared_rollback() {
+    let server = server().await;
+    let held = server.held("owner").await;
+    let updates = rollback_fixture(&server.data);
     let applier = crate::update_apply::ServerApplier::new(&server.data, SERVER_IMAGE);
     assert_eq!(applier.rollback_plan().unwrap().to, OLDER);
     let (ready, prepared) = tokio::sync::oneshot::channel();
@@ -1922,5 +1990,79 @@ async fn a_revoked_key_cannot_commit_a_prepared_rollback() {
             "denied",
             "not_permitted"
         )]
+    );
+}
+
+/// An expired rollback caller leaves no pending switch or changed boot pointer.
+#[tokio::test]
+async fn rollback_caller_timeout_does_not_abandon_a_switch() {
+    use crate::action_authority::{Caller, Gate};
+    use infraternal_plugin_api::authority::{ActionCall, ServerAdmin, Surface};
+    use infraternal_plugin_release::{applier::RollbackReview, descriptor::UPDATE_ROLLBACK};
+
+    let server = server().await;
+    let updates = rollback_fixture(&server.data);
+    let pointer = Path::new("releases").join(infraternal_plugin_api::VERSION);
+    std::os::unix::fs::symlink(&pointer, updates.join("current")).unwrap();
+    let gate = Gate {
+        pool: server.pool.clone(),
+        surface: Surface::Local,
+        caller: Caller::Local {
+            uid: nix::unistd::geteuid().as_raw(),
+        },
+        refusal: Arc::default(),
+    };
+    let admitted = gate
+        .admit(&ActionCall {
+            action: UPDATE_ROLLBACK,
+            target: Some(OLDER.to_owned()),
+            grant: &ServerAdmin,
+        })
+        .await
+        .unwrap();
+    let applier = crate::update_apply::ServerApplier::new(&server.data, SERVER_IMAGE);
+    let held = server.hold_update_folder();
+    let plan = applier.rollback_plan().unwrap();
+    let wait = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        applier.rollback(
+            admitted,
+            RollbackReview {
+                version: Some(plan.to),
+                copy_id: Some(plan.copy_id),
+            },
+        ),
+    )
+    .await;
+    assert!(wait.is_err());
+    drop(held);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let changes = server.changes("local").await;
+            if changes.iter().any(|(_, _, state, _)| state != "pending") {
+                assert_eq!(
+                    changes,
+                    [row(
+                        UPDATE_ROLLBACK.id,
+                        OLDER,
+                        "failed",
+                        "the roll back request ended"
+                    )]
+                );
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_link(updates.join("current")).unwrap(),
+        pointer
+    );
+    assert!(
+        !updates
+            .join(infraternal_plugin_release::apply::PENDING)
+            .exists()
     );
 }

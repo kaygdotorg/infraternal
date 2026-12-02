@@ -15,7 +15,7 @@
  * The source is registered only once the first `status` was answered: a person who is neither the owner nor an administrator is refused
  * it, and then the window keeps its "Not available yet" line.
  */
-import { ActionRefused, CONFIRM_AGAIN } from "../../connection";
+import { isPasskeyRenewal } from "../../connection";
 import { setUpdatesSource, ROLLBACK_HOURS, type Channel, type UpdateFacts, type UpdateHistoryEntry, type UpdateState, type UpdatesSource } from "./source";
 import { lostSince } from "./words";
 
@@ -32,7 +32,7 @@ export interface UpdatesLink {
 interface ServerState {
   current?: string; channel?: string; available?: string | null; staged?: string | null; last_check?: number | null; last_error?: string | null;
   applied?: { version?: string; outcome?: string; reason?: string | null; at?: number } | null;
-  mode?: string; reason?: string | null; automatic?: boolean; quiet_minutes?: number; rollback?: { to?: string; copy_taken_at?: number } | null;
+  mode?: string; reason?: string | null; automatic?: boolean; quiet_minutes?: number; rollback?: { to?: string; copy_taken_at?: number; copy_id?: string } | null;
 }
 
 /** The sentence for a refusal that carried none of its own. */
@@ -102,7 +102,7 @@ export async function connectUpdates(link: UpdatesLink): Promise<UpdatesSource &
   /** Runs a call that changes something: on a proof request, asks for the passkey once and tries again; a second refusal is final. */
   const write = async (id: string, input: Record<string, unknown>): Promise<Record<string, unknown>> => {
     try { return await link.call(id, input); } catch (error) {
-      if (!(error instanceof ActionRefused) || error.reason !== CONFIRM_AGAIN) throw new Error(sentence(error));
+      if (!isPasskeyRenewal(error)) throw new Error(sentence(error));
     }
     try { await link.confirmAndReconnect(); return await link.call(id, input); } catch (error) { throw new Error(sentence(error)); }
   };
@@ -123,7 +123,7 @@ export async function connectUpdates(link: UpdatesLink): Promise<UpdatesSource &
         checkedAt: server.last_check ? server.last_check * 1000 : undefined,
         history,
         // Past ROLLBACK_HOURS the plan is not offered at all, so the confirmation never has to word a loss of days.
-        rollback: rb?.to && since !== undefined && now - since < ROLLBACK_HOURS * 3_600_000 ? { available: true, to: rb.to, lost: lostSince(running, since, now), since } : { available: false },
+        rollback: rb?.to && rb.copy_id && since !== undefined && now - since < ROLLBACK_HOURS * 3_600_000 ? { available: true, to: rb.to, copyId: rb.copy_id, lost: lostSince(running, since, now), since } : { available: false },
       };
     },
     async check() {
@@ -136,9 +136,9 @@ export async function connectUpdates(link: UpdatesLink): Promise<UpdatesSource &
       try { await write("release.update.apply", server.staged ? { version: server.staged } : {}); } catch (error) { local = undefined; emit(); throw error; }
       // The switch has started; the socket drops and returns, and the status read after that ends the work.
     },
-    async rollback() {
+    async rollback(review) {
       startedAt = Date.now(); runningAtStart = server.current ?? ""; local = "applying"; emit();
-      try { await write("release.update.rollback", {}); } catch (error) { local = undefined; emit(); throw error; }
+      try { await write("release.update.rollback", { version: review.to, copy_id: review.copyId }); } catch (error) { local = undefined; emit(); throw error; }
     },
     async setChannel(channel: Channel) { await write("release.channel.set", channel === "edge" ? { channel, confirmed: true } : { channel }); await refresh(); },
     async setAutomatic(on) { await write("release.update.settings", { automatic: on }); await refresh(); },

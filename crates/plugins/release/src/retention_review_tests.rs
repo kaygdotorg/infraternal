@@ -470,8 +470,10 @@ fn manual_roll_back_works_over_a_retained_previous_folder() {
     let pending = trial(&data, &v[2], &v[3]);
     commit(&data.0, &pending).unwrap();
     let _ = prune_server_locked(&data.0, &v[3], Some(&v[2])).unwrap();
-    let undo =
-        begin_manual_rollback(&data.0, "infraternal", &v[3], &"bb".repeat(32), |_| Ok(())).unwrap();
+    let undo = begin_manual_rollback(&data.0, "infraternal", &v[3], &"bb".repeat(32), |_, _| {
+        Ok(())
+    })
+    .unwrap();
     assert_eq!(undo.path, PathBuf::from("/opt/i"));
     assert_eq!(
         std::fs::read_link(data.updates().join("current")).unwrap(),

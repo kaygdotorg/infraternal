@@ -698,7 +698,7 @@ fn a_manual_rollback_goes_through_the_same_undo_as_a_failed_trial() {
         None,
         "the kept version is the running one"
     );
-    let undo = begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32), |_| Ok(())).unwrap();
+    let undo = begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32), |_, _| Ok(())).unwrap();
     assert_eq!(undo.path, Path::new("/opt/a/infraternal"));
     assert_eq!(undo.sha256, apply_digest(b"image-a"));
     assert!(in_flight(&data.0));
@@ -738,7 +738,7 @@ fn manual_rollback_rechecks_after_preparing_the_release() {
     let data = Data::new();
     committed(&data);
     let mut checks = 0;
-    let undo = begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32), |previous| {
+    let undo = begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32), |previous, _| {
         assert_eq!(previous, A);
         checks += 1;
         if checks == 1 {
@@ -761,7 +761,7 @@ fn manual_rollback_rechecks_after_preparing_the_release() {
 fn a_refused_manual_rollback_leaves_the_running_release_in_place() {
     let data = Data::new();
     committed(&data);
-    begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32), |_| Ok(())).unwrap();
+    begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32), |_, _| Ok(())).unwrap();
     cancel_manual_rollback(&data.0, B).unwrap();
     assert!(!in_flight(&data.0));
     assert_eq!(
@@ -779,7 +779,7 @@ fn a_refused_manual_rollback_leaves_the_running_release_in_place() {
 fn there_is_nothing_to_roll_back_to_without_a_kept_release() {
     let data = Data::new();
     assert_eq!(rollback_plan(&data.0, B, IMAGE), None);
-    assert!(begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32), |_| Ok(())).is_err());
+    assert!(begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32), |_, _| Ok(())).is_err());
     assert!(!in_flight(&data.0));
     committed(&data);
     std::fs::remove_file(data.updates().join("previous").join(FROM)).unwrap();

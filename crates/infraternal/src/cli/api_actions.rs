@@ -721,7 +721,10 @@ async fn add_host_stream(
                     )
                 })?;
                 event = scrub_value(event, api_key);
-                if event["code"] == "approval_needed" {
+                if is_challenge(&event)
+                    && event["code"] == "approval_needed"
+                    && event["approval_url"].is_string()
+                {
                     print_action_approval(server, "action-approval", &event).ok_or_else(|| {
                         ActionFailure::new(
                             Exit::Failed,
@@ -729,6 +732,9 @@ async fn add_host_stream(
                         )
                     })?;
                     continue;
+                }
+                if is_challenge(&event) {
+                    return Err(challenge_failure(event));
                 }
                 let step = event["step"].as_str().unwrap_or_default();
                 let message = event["message"]
@@ -817,7 +823,6 @@ fn bootstrap_event_failure(event: Value) -> ActionFailure {
             Exit::NotAllowed,
             "The saved server key is no longer authorized. Sign in again with hosts:write.",
         ),
-        "approval needed" => (Exit::NotAllowed, "Root host setup needs passkey approval."),
         _ => (Exit::Failed, "The server refused the host setup request."),
     };
     let details = event["error"]
@@ -874,11 +879,15 @@ async fn post_json_inner(
         });
     }
     if status == StatusCode::PRECONDITION_REQUIRED
-        && let Ok(event) = serde_json::from_slice::<Value>(&bytes)
-        && event["type"] == "challenge"
-        && event["code"] == "approval_needed"
+        && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+        && is_challenge(&value)
     {
-        return Ok(event);
+        let value = scrub_value(value, api_key);
+        return if value["code"] == "approval_needed" && value["approval_url"].is_string() {
+            Ok(value)
+        } else {
+            Err(challenge_failure(value))
+        };
     }
     if !status.is_success() {
         return Err(action_status_failure(path, status));
@@ -889,6 +898,36 @@ async fn post_json_inner(
             "The server returned an invalid action result.",
         )
     })
+}
+
+/// A typed challenge is a route result. Error text alone never requests another sign-in.
+fn is_challenge(value: &Value) -> bool {
+    value["type"] == "challenge"
+        && value["action_id"].is_string()
+        && matches!(
+            value["code"].as_str(),
+            Some("proof_required" | "approval_needed")
+        )
+        && matches!(
+            value["challenge"]["kind"].as_str(),
+            Some("passkey" | "oidc")
+        )
+}
+
+/// Present a route challenge. Keep its fields for JSON output and show issued delivery in text.
+fn challenge_failure(event: Value) -> ActionFailure {
+    let details = if let (Some(url), Some(code)) =
+        (event["approval_url"].as_str(), event["user_code"].as_str())
+    {
+        format!(
+            "Open {} and match code {}.",
+            terminal_safe(url),
+            terminal_safe(code)
+        )
+    } else {
+        "The server asked for approval before it can run this action.".to_owned()
+    };
+    ActionFailure::new(Exit::NotAllowed, "Approval needed.").with_details(details, event)
 }
 
 /// How one request can fail before there is an answer to read.
@@ -976,6 +1015,8 @@ pub(crate) enum RemoteFailure {
     NoAnswer,
     /// The server refused, with its status and its own sentence when it sent one.
     Refused(StatusCode, Option<String>),
+    /// The route asked the caller to complete this proof.
+    Challenge(Value),
     /// The answer could not be read.
     Unreadable,
 }
@@ -1070,12 +1111,10 @@ impl Remote {
         match (status.is_success(), value) {
             (true, Some(value)) => Ok(value),
             (true, None) => Err(RemoteFailure::Unreadable),
-            (false, Some(event))
-                if status == StatusCode::PRECONDITION_REQUIRED
-                    && event["type"] == "challenge"
-                    && event["code"] == "approval_needed" =>
+            (false, Some(value))
+                if status == StatusCode::PRECONDITION_REQUIRED && is_challenge(&value) =>
             {
-                Ok(event)
+                Err(RemoteFailure::Challenge(value))
             }
             (false, value) => Err(RemoteFailure::Refused(
                 status,

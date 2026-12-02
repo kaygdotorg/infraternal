@@ -116,7 +116,7 @@ export function renderUpdates(cx: Ctx, pane: HTMLElement, source: UpdatesSource)
   back.addEventListener("click", () => {
     const { rollback } = source.facts();
     if (!rollback.available || !rollbackOffered(rollback, Date.now())) return;
-    mountConfirmTip(back, { ...rollbackConfirm(rollback.to, rollback.lost), named: true, onConfirm: () => run(() => source.rollback()) });
+    mountConfirmTip(back, { ...rollbackConfirm(rollback.to, rollback.lost), named: true, onConfirm: () => run(() => source.rollback(rollback)) });
   });
 
   const paint = (): void => {

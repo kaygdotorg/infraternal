@@ -7,10 +7,10 @@
  * canvas connection. The server decides everything: who may act (the owner, an administrator, or a Mesh role with `mesh.manage_nodes` that
  * covers the node), which nodes the list names, and which node is eligible (a Linux node installed as root).
  *
- * A change needs a passkey tap in the last 15 minutes (D333). The server refuses a missing tap and a missing grant with the
- * same words, so a refused change asks for the passkey once and tries again; a second refusal is final. Any other refusal is
- * passed on at once with the server's own words.
+ * A typed renewal request opens the passkey prompt once. Other refusals go to the caller unchanged.
  */
+
+import { isPasskeyRenewal } from "../../connection";
 
 /** What these calls need from the canvas: the action call and a fresh passkey sign-in. */
 export interface PublishLink {
@@ -32,7 +32,9 @@ export interface PublishNode {
 
 /** What a mark or unmark did. */
 export interface PublishChange {
+  /** The node after applying the assignment. */
   node: PublishNode;
+  /** Whether it now holds the Publish role. */
   assigned: boolean;
   /** False when the node already was as asked. */
   changed: boolean;
@@ -48,8 +50,6 @@ export interface PublishAssignments {
   unmark(node: string): Promise<PublishChange>;
 }
 
-/** The server's one refusal sentence for authority; a passkey tap lifts it when only the tap was missing. */
-const REFUSED = "not permitted";
 /** A bound on pages, far above the server's 256 nodes a page for any real mesh, so a broken cursor cannot loop. */
 const MAX_PAGES = 128;
 /** What an answer that does not have the expected shape says. */
@@ -70,7 +70,7 @@ export function publishAssignments(link: PublishLink): PublishAssignments {
     try {
       answer = await link.call(action, { node: target });
     } catch (error) {
-      if ((error as { reason?: unknown } | undefined)?.reason !== REFUSED) throw error;
+      if (!isPasskeyRenewal(error)) throw error;
       await link.confirmAndReconnect();
       answer = await link.call(action, { node: target });
     }
