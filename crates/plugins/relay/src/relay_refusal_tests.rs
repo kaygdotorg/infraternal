@@ -141,7 +141,7 @@ async fn refusal_totals_reach_stderr() {
 async fn blocked_refusal_writer_leaves_admission_free() {
     let mut ca = Authority::new();
     let (began, mut writes) = mpsc::unbounded_channel();
-    let (release, blocked) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
     let blocked = Mutex::new(blocked);
     let relay = Relay::start_reporting(
         "127.0.0.1:0".parse().unwrap(),

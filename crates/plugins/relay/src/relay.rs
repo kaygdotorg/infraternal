@@ -998,17 +998,6 @@ impl Relay {
     /// # Errors
     /// Refuses credentials the TLS stack cannot use; the old leaf keeps serving.
     pub fn set_credentials(&self, credentials: tls::Credentials) -> io::Result<()> {
-        Self::start_reporting(listen, credentials, limits, admission, write_summary)
-    }
-
-    /// Start the relay and send aggregated counts to its stderr writer.
-    fn start_reporting(
-        listen: SocketAddr,
-        credentials: tls::Credentials,
-        limits: Limits,
-        admission: Admission,
-        write: impl Fn(Totals) + Send + Sync + 'static,
-    ) -> io::Result<Self> {
         let stream_tls = Arc::new(tls::stream_server_config(credentials)?);
         let quic = tls::quic_server_config((*stream_tls).clone())?;
         self.endpoint.set_server_config(Some(quic));
