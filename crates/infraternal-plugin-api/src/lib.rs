@@ -24,6 +24,9 @@ pub mod login_access;
 pub mod mesh_publish;
 pub mod mesh_ssh_files;
 pub mod mesh_view;
+/// Name lookups one address family at a time, for dials that must not wait (#580).
+#[cfg(feature = "name-lookup")]
+pub mod name_lookup;
 /// Host network-change and power-state event bus (#580).
 pub mod network_change;
 pub mod node_channel;
@@ -71,6 +74,9 @@ pub const FRESH_SECONDS: i64 = 300;
 /// actions (plugin switches, mesh and release settings, node approvals, key revocation) accept
 /// a session whose tap is at most this old. Per-action changes still spend their own tap.
 pub const ADMIN_WINDOW_SECONDS: i64 = 900;
+/// What a browser is told when a change needs a newer passkey tap than its session has. Pages match
+/// this text to say "sign in again", so a change to it is a protocol change.
+pub const CONFIRM_AGAIN: &str = "confirm with your passkey again";
 /// A plugin operation remains cancellable by the host's session watchdog.
 pub type Operation<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Permission and confirmation semantics exposed to every adapter.

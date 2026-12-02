@@ -2,11 +2,12 @@
 use super::*;
 use crate::mesh_api::MeshCursor;
 
+/// A page cursor restarts after a change and permissions are checked again on each page.
 #[tokio::test]
 async fn continuation_restarts_on_change_and_rechecks_permissions() {
     let fixture = Fixture::new().await;
-    enroll(&fixture.service, "first", 1).await;
-    enroll(&fixture.service, "second", 2).await;
+    enroll(&fixture.service, &fixture.pool, "first", 1).await;
+    enroll(&fixture.service, &fixture.pool, "second", 2).await;
     let first = fixture
         .service
         .list(OWNER, MeshFilter::default(), NOW)
@@ -30,7 +31,7 @@ async fn continuation_restarts_on_change_and_rechecks_permissions() {
         fixture.service.list(MEMBER, filter.clone(), NOW).await,
         Err(MeshApiError::Denied)
     );
-    enroll(&fixture.service, "third", 3).await;
+    enroll(&fixture.service, &fixture.pool, "third", 3).await;
     let restarted = fixture.service.list(OWNER, filter, NOW).await.unwrap();
     assert_eq!(restarted.revision, first.revision + 1);
     assert_eq!(restarted.nodes.len(), 3);

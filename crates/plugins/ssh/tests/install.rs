@@ -5,6 +5,9 @@ mod common;
 /// Remote-consumption and inactivity oracles for duplex setup.
 #[path = "install/progress.rs"]
 mod progress;
+/// The signed release check on every staging path (#721).
+#[path = "install/release.rs"]
+mod release;
 #[path = "install/streaming.rs"]
 mod streaming;
 
@@ -262,6 +265,7 @@ impl Fixture {
             binary,
         }
     }
+    /// An unsigned (development) installation over the one-command-at-a-time fixture.
     fn transaction(&self) -> Installation {
         Installation::new(
             Arc::new(Local {
@@ -269,6 +273,7 @@ impl Fixture {
             }),
             &self.target,
             &self.join,
+            infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
         )
         .unwrap()
     }
@@ -389,6 +394,7 @@ async fn join_key_preflight_refusal_keeps_its_https_cause() {
     transaction.rollback().await.unwrap();
 }
 
+/// The invitation arrives intact after a raw or compressed payload on the same channel.
 #[tokio::test]
 async fn framed_upload_keeps_invitation_after_verified_raw_and_compressed_payloads() {
     for compressed in [false, true] {
@@ -409,6 +415,7 @@ async fn framed_upload_keeps_invitation_after_verified_raw_and_compressed_payloa
             })),
             &fixture.target,
             &fixture.join,
+            infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
         )
         .unwrap();
         assert!(
@@ -423,6 +430,7 @@ async fn framed_upload_keeps_invitation_after_verified_raw_and_compressed_payloa
     }
 }
 
+/// A join refusal reports its own status and step, not the upload's.
 #[tokio::test]
 async fn framed_join_refusal_keeps_status_separate_from_upload() {
     let fixture = Fixture::new();
@@ -436,6 +444,7 @@ async fn framed_join_refusal_keeps_status_separate_from_upload() {
         })),
         &fixture.target,
         &fixture.join,
+        infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
     )
     .unwrap();
     let error = install
@@ -540,6 +549,7 @@ impl SshSession for NegotiatedChoices {
     }
 }
 
+/// A retry reuses the cached payload only after its digest verifies again.
 #[tokio::test]
 async fn negotiated_retry_reuses_only_a_verified_cache_after_activation_refusal() {
     use infraternal_plugin_ssh::model::InstallStep;
@@ -556,6 +566,7 @@ async fn negotiated_retry_reuses_only_a_verified_cache_after_activation_refusal(
                 }),
                 &fixture.target,
                 &fixture.join,
+                infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
             )
             .unwrap()
         };
@@ -603,6 +614,7 @@ async fn negotiated_retry_reuses_only_a_verified_cache_after_activation_refusal(
     }
 }
 
+/// A compressed upload round-trips, and a corrupt stream stops before anything runs.
 #[tokio::test]
 async fn compressed_stage_roundtrips_and_rejects_corruption_before_execution() {
     for corrupt in [false, true] {
@@ -621,7 +633,13 @@ async fn compressed_stage_roundtrips_and_rejects_corruption_before_execution() {
         } else {
             Arc::new(local)
         };
-        let install = Installation::new(session, &fixture.target, &fixture.join).unwrap();
+        let install = Installation::new(
+            session,
+            &fixture.target,
+            &fixture.join,
+            infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
+        )
+        .unwrap();
         let result = install.stage(&fixture.binary).await;
         if corrupt {
             assert!(result.is_err());
@@ -698,6 +716,7 @@ async fn commit_signal_retains_journal_until_proof_and_on_cancel() {
             })),
             &fixture.target,
             &fixture.join,
+            infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
         )
         .unwrap();
         install.stage(&fixture.binary).await.unwrap();
@@ -772,6 +791,7 @@ async fn commit_waits_for_a_brief_shared_holder_and_refuses_a_long_one() {
             })),
             &fixture.target,
             &fixture.join,
+            infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
         )
         .unwrap();
         install.stage(&fixture.binary).await.unwrap();
@@ -838,13 +858,20 @@ async fn commit_waits_for_a_brief_shared_holder_and_refuses_a_long_one() {
     }
 }
 
+/// The compound setup keeps the rollback journal and reports a denied linger request.
 #[tokio::test]
 async fn compound_setup_keeps_owned_rollback_and_linger_warning() {
     let fixture = Fixture::new();
     let session = Arc::new(Compound(Local {
         root: fixture.root.clone(),
     }));
-    let install = Installation::new(session, &fixture.target, &fixture.join).unwrap();
+    let install = Installation::new(
+        session,
+        &fixture.target,
+        &fixture.join,
+        infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
+    )
+    .unwrap();
     install.stage(&fixture.binary).await.unwrap();
     std::fs::write(fixture.root.join("deny-linger"), b"deny").unwrap();
     assert!(!install.setup(&fixture.join).await.unwrap());
@@ -853,6 +880,7 @@ async fn compound_setup_keeps_owned_rollback_and_linger_warning() {
     assert!(!fixture.base().exists());
 }
 
+/// Activation and start failures name their own step and can be rolled back.
 #[tokio::test]
 async fn compound_activation_and_start_failures_keep_exact_step_and_rollback() {
     use infraternal_plugin_ssh::model::InstallStep;
@@ -864,6 +892,7 @@ async fn compound_activation_and_start_failures_keep_exact_step_and_rollback() {
             })),
             &fixture.target,
             &fixture.join,
+            infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
         )
         .unwrap();
         install.stage(&fixture.binary).await.unwrap();
@@ -890,6 +919,7 @@ async fn compound_activation_and_start_failures_keep_exact_step_and_rollback() {
     }
 }
 
+/// A join failure keeps the host's exit status and the join step.
 #[tokio::test]
 async fn compound_join_failure_preserves_the_original_status_and_boundary() {
     let fixture = Fixture::new();
@@ -900,7 +930,13 @@ async fn compound_join_failure_preserves_the_original_status_and_boundary() {
     let session = Arc::new(Compound(Local {
         root: fixture.root.clone(),
     }));
-    let install = Installation::new(session, &fixture.target, &fixture.join).unwrap();
+    let install = Installation::new(
+        session,
+        &fixture.target,
+        &fixture.join,
+        infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
+    )
+    .unwrap();
     install.stage(&fixture.binary).await.unwrap();
     let error = install.setup(&fixture.join).await.unwrap_err();
     assert!(matches!(
@@ -1065,6 +1101,7 @@ impl SshSession for TransferCount {
     }
 }
 
+/// A transaction that counts the payload transfers it makes.
 fn counted_transaction(
     fixture: &Fixture,
     bytes: &Arc<std::sync::atomic::AtomicUsize>,
@@ -1078,6 +1115,7 @@ fn counted_transaction(
         }),
         &fixture.target,
         &fixture.join,
+        infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
     )
     .unwrap()
 }
@@ -1866,6 +1904,7 @@ impl SshSession for FailAt {
         })
     }
 }
+/// A command that fails is attributed to upload, join, install or start.
 #[tokio::test]
 async fn command_failure_names_upload_join_install_and_start_separately() {
     let fixture = Fixture::new();
@@ -1873,6 +1912,7 @@ async fn command_failure_names_upload_join_install_and_start_separately() {
         Arc::new(FailAt(0.into(), 0)),
         &fixture.target,
         &fixture.join,
+        infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
     )
     .unwrap();
     let failed = upload.stage(&fixture.binary).await.unwrap_err();
@@ -1885,6 +1925,7 @@ async fn command_failure_names_upload_join_install_and_start_separately() {
             Arc::new(FailAt(0.into(), call)),
             &fixture.target,
             &fixture.join,
+            infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
         )
         .unwrap();
         let failed = transaction
@@ -2779,6 +2820,7 @@ impl SshSession for SingleCheckChannel {
     }
 }
 
+/// Check, verified upload and terminal bytes share one SSH command channel.
 #[tokio::test]
 async fn one_command_channel_carries_check_verified_upload_and_bridge_bytes() {
     let f = Fixture::new();
@@ -2815,7 +2857,13 @@ async fn one_command_channel_carries_check_verified_upload_and_bridge_bytes() {
             .1
             .is_none()
     );
-    let transaction = Installation::new(session.clone(), &f.target, &f.join).unwrap();
+    let transaction = Installation::new(
+        session.clone(),
+        &f.target,
+        &f.join,
+        infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
+    )
+    .unwrap();
     let (actual, bridge) = transaction
         .stage_session_on(&f.binary, Some(checked))
         .await
@@ -2964,7 +3012,13 @@ async fn negotiated_transfer_delivers_the_invitation_after_a_buffering_head() {
         let session = Arc::new(Compound(Local {
             root: fixture.root.clone(),
         }));
-        let install = Installation::new(session, &fixture.target, &fixture.join).unwrap();
+        let install = Installation::new(
+            session,
+            &fixture.target,
+            &fixture.join,
+            infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
+        )
+        .unwrap();
         let result = install
             .stage_and_setup(&fixture.binary, &fixture.join)
             .await;
@@ -3049,7 +3103,13 @@ async fn scripted_staging(
     let (_, checked) = Installation::check_channel(session.as_ref(), "true")
         .await
         .unwrap();
-    let transaction = Installation::new(session, &f.target, &f.join).unwrap();
+    let transaction = Installation::new(
+        session,
+        &f.target,
+        &f.join,
+        infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
+    )
+    .unwrap();
     tokio::time::timeout(
         INSTALL_HANG,
         transaction.stage_session_on(&f.binary, Some(checked)),
@@ -3156,6 +3216,7 @@ async fn declared_transfer_refuses_a_different_selection_or_a_named_refusal() {
     assert_eq!(failure.exit_status, Some(72));
 }
 
+/// Staging survives a payload reader that buffers, and the next attempt reuses the cache.
 #[tokio::test]
 async fn checked_staging_survives_a_buffering_payload_reader_and_reuses_the_cache() {
     let f = Fixture::new();
@@ -3194,7 +3255,13 @@ async fn checked_staging_survives_a_buffering_payload_reader_and_reuses_the_cach
         let (_, checked) = Installation::check_channel(session.as_ref(), check)
             .await
             .unwrap();
-        let transaction = Installation::new(session.clone(), &f.target, &f.join).unwrap();
+        let transaction = Installation::new(
+            session.clone(),
+            &f.target,
+            &f.join,
+            infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
+        )
+        .unwrap();
         let (actual, bridge) = transaction
             .stage_session_on(&f.binary, Some(checked))
             .await
@@ -3215,6 +3282,7 @@ async fn checked_staging_survives_a_buffering_payload_reader_and_reuses_the_cach
     }
 }
 
+/// A short file or a changed stream fails the digest before anything starts.
 #[tokio::test]
 async fn streamed_digest_refuses_a_short_file_or_a_changed_stream_before_launch() {
     // `tee` that keeps the stream intact but truncates its file models a
@@ -3260,7 +3328,13 @@ async fn streamed_digest_refuses_a_short_file_or_a_changed_stream_before_launch(
         let (_, checked) = Installation::check_channel(session.as_ref(), check)
             .await
             .unwrap();
-        let transaction = Installation::new(session, &f.target, &f.join).unwrap();
+        let transaction = Installation::new(
+            session,
+            &f.target,
+            &f.join,
+            infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
+        )
+        .unwrap();
         let failure = transaction
             .stage_session_on(&f.binary, Some(checked))
             .await
@@ -3305,6 +3379,7 @@ fn optional_session_payload_is_architecture_scoped_and_refuses_symlinks() {
     assert!(paths.session_payload(Architecture::X86_64).is_err());
 }
 
+/// Restaging the full program leaves the running session program in place.
 #[tokio::test]
 async fn full_payload_restaging_preserves_the_running_session_build() {
     let f = Fixture::new();
@@ -3322,6 +3397,7 @@ async fn full_payload_restaging_preserves_the_running_session_build() {
         })),
         &f.target,
         &f.join,
+        infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
     )
     .unwrap();
     let (session, channel) = transaction.stage_session(&starter).await.unwrap();
@@ -3382,7 +3458,13 @@ async fn session_restaging_uses_one_compound_command() {
         },
         calls: std::sync::atomic::AtomicUsize::new(0),
     });
-    let transaction = Installation::new(counted.clone(), &f.target, &f.join).unwrap();
+    let transaction = Installation::new(
+        counted.clone(),
+        &f.target,
+        &f.join,
+        infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
+    )
+    .unwrap();
     transaction.stage(&f.binary).await.unwrap();
     counted.calls.store(0, std::sync::atomic::Ordering::SeqCst);
     transaction.restart_setup(&f.binary, &f.join).await.unwrap();
@@ -3405,6 +3487,7 @@ async fn compound_restaging_refuses_a_foreign_journal_before_upload() {
         })),
         &f.target,
         &f.join,
+        infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
     )
     .unwrap();
     transaction.stage(&f.binary).await.unwrap();
@@ -3453,6 +3536,7 @@ async fn partial_full_upload_rebridges_from_a_verified_image() {
         })),
         &f.target,
         &f.join,
+        infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
     )
     .unwrap();
     let (_, original) = transaction.stage_session(&starter).await.unwrap();
@@ -3580,6 +3664,7 @@ async fn interrupted_control_cleanup_is_resumed_only_by_its_original_attempt() {
             url: fixture.join.url.clone(),
             stdin: Secret::new(Vec::new()),
         },
+        infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
     )
     .unwrap();
     assert!(foreign.rollback().await.is_err());
@@ -4207,6 +4292,7 @@ impl SshSession for LengthRecorder {
     }
 }
 
+/// Every setup command, with a release check of real size, fits one kernel argument.
 #[tokio::test]
 async fn every_setup_command_fits_one_kernel_argument_in_both_modes() {
     // The remote shell receives each program as one `sh -c` argument, which
@@ -4220,7 +4306,14 @@ async fn every_setup_command_fits_one_kernel_argument_in_both_modes() {
             root_consent: mode == InstallMode::Root,
             ..f.target.clone()
         };
-        let install = Installation::new(recorder.clone(), &target, &f.join).unwrap();
+        let install = Installation::new(
+            recorder.clone(),
+            &target,
+            &f.join,
+            // The release check travels inside the upload step: size it like a real release.
+            release::published_size(),
+        )
+        .unwrap();
         let _ = install.restart_setup_with(&f.binary, &f.join, None).await;
         let _ = install.stage_and_setup(&f.binary, &f.join).await;
         let _ = install.rollback().await;
@@ -4295,6 +4388,7 @@ async fn infra_alias_compound_setup_reports_foreign_name() {
         })),
         &fixture.target,
         &fixture.join,
+        infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
     )
     .unwrap();
     install.stage(&fixture.binary).await.unwrap();

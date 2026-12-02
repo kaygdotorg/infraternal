@@ -10,10 +10,14 @@
 //!
 //! Session start on a new link (see `settle`): both ends keep an established
 //! session and only move its endpoint to the shim. Without one, both ends drop
-//! any direct-path attempt still in flight and wait without an endpoint; the
-//! lower host id then initiates through the shim, and the other end learns the
-//! shim's address from that authenticated initiation. Moving the endpoint
-//! before a link exists would send initiations into a shim that drops them.
+//! any direct-path attempt still in flight and wait without an endpoint, then
+//! initiate through the shim, and the other end learns the shim's address from
+//! that authenticated initiation. Moving the endpoint before a link exists would
+//! send initiations into a shim that drops them. A userspace engine starts from
+//! both ends, because the end that restarted or woke cannot know whether its peer
+//! still holds the old session, and it settles crossing starts by itself; the
+//! kernel engine starts from the lower key only (see
+//! [`EndpointUpdater::starts_from_both_ends`]).
 //!
 //! Relay choice (#201, D185, D313 Q5): every node gets the same relay list and keeps
 //! bounded connections to them. A relayed pair asks every live carrier for a link
@@ -70,7 +74,7 @@
 use super::relay_socket::ShimSocket;
 use crate::{
     dataplane,
-    direct_probe::{self, Answer, DirectProbes},
+    direct_probe::{self, Answer, DirectProbes, ProbeOwner},
     pair_path::{PairDirectState, ProofOutcome, ProofToken},
     relay_list::RelayEntry,
 };
@@ -89,7 +93,7 @@ use std::{
     collections::HashMap,
     future::pending,
     io,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -445,25 +449,40 @@ impl SessionNotices {
     }
 }
 
+/// Fresh handshakes once a relay carries again or forms a link after a network change.
+#[path = "relay_path_carry.rs"]
+mod carry;
+
 /// Holds a connected relay session and the peer links that use it.
 struct Live {
     /// Relay slot that owns this connection.
     index: usize,
     client: Session,
     links: RwLock<HashMap<LinkId, HostId>>,
+    /// Relayed datagrams and notices received, for a carrier with no transport counts.
+    arrived: AtomicU64,
 }
+
+/// Allocate a distinct identity for each pair registration across relay path replacements.
+static NEXT_PROBE_REGISTRATION: AtomicU64 = AtomicU64::new(0);
 
 /// Tracks one peer's relay control state and active path callbacks.
 struct Peer {
     host: HostId,
-    /// The peer's mesh public key when it was added; the lower key starts relayed sessions.
+    /// Identifies this registration in the engine's shared probe queue.
+    probe_registration: u64,
+    /// The peer's mesh public key when it was added.
     key: PeerKey,
+    /// Whether this end may start the pair's relayed session whatever the key order.
+    both_start: bool,
     /// The pair's token on each relay, by relay index (D402 Q8).
     tokens: Vec<Token>,
     /// Moves the peer to the shim once a relay link is active (see `settle`).
     prepare_handshake: Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
     /// Starts a handshake through the engine that owns this peer.
     handshake_starter: Arc<dyn Fn() + Send + Sync>,
+    /// Sends a fresh handshake through the relay entrance now (see [`carry`]).
+    rehandshake: Arc<dyn Fn() + Send + Sync>,
     /// Updates this peer's route from the live relay MTU, or re-derives its direct-path budget.
     route_mtu_updater: RouteMtuUpdater,
     /// For each direct address of the peer, what moves the engine's endpoint there, keeping
@@ -474,7 +493,7 @@ struct Peer {
     /// peer whose last endpoint was the loopback shim.
     restore: Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
     /// Connected loopback socket for receiving engine traffic and injecting relay traffic.
-    socket: ShimSocket,
+    socket: Arc<ShimSocket>,
     /// A delayed session start is pending (see `settle`).
     starting: std::sync::atomic::AtomicBool,
     state: Mutex<PeerState>,
@@ -491,11 +510,19 @@ struct Peer {
     /// without taking `state`, so the receive path stays lock-free. A missed probe does not
     /// count while this shows the link still delivering (owner, 2026-11-29, #580).
     received_us: Box<[AtomicU64]>,
-    /// Serializes publication of `state.active` to `active` and the route (see [`publish`]).
-    publishing: tokio::sync::Mutex<()>,
+    /// Serializes endpoint changes and remembers the last direct move sent to the engine.
+    publishing: tokio::sync::Mutex<Option<ProofToken>>,
 }
 
 impl Peer {
+    /// Return the published relay if the pair still wants a relay endpoint.
+    fn current_relay(&self) -> Option<(Arc<Live>, LinkId)> {
+        if lock(&self.state).on_direct() {
+            return None;
+        }
+        read(&self.active).clone()
+    }
+
     /// Record that relay slot `index` delivered a datagram for this pair at `now`.
     fn record_received(&self, index: usize, now: Duration) {
         if let Some(slot) = self.received_us.get(index) {
@@ -1004,6 +1031,106 @@ impl PeerState {
     }
 }
 
+/// How often this node's network changed, how often it woke from sleep, and when the latest
+/// change was reported.
+#[derive(Clone, Copy, Default)]
+struct NetworkChange {
+    /// Every change, wakes included.
+    changes: u64,
+    /// The changes that followed a sleep.
+    wakes: u64,
+    /// Monotonic time of the latest reported change, if any.
+    at: Option<Instant>,
+}
+
+/// What one carrier attempt was built on: if either differs later, the carrier is stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Dialed {
+    /// The wakes seen when the attempt started.
+    wakes: u64,
+    /// The local address the operating system would send from toward the relay; `None`
+    /// with no route to it, or for a relay reached by name only.
+    source: Option<IpAddr>,
+}
+
+impl Dialed {
+    /// What an attempt for slot `index` would be built on now.
+    ///
+    /// A WebSocket-only relay with no resolved address and no QUIC sibling falls back to
+    /// [`default_source`], so non-wake source-address changes still replace it (J1551 P3).
+    fn now(shared: &Shared, index: usize) -> Self {
+        let address = shared.relays[index].address.or_else(|| {
+            // The extra TCP slot reaches the same relay as its QUIC sibling.
+            let primary = shared.standby_for.get(index).copied().flatten()?;
+            shared.relays[primary].address
+        });
+        Self {
+            wakes: shared.network.borrow().wakes,
+            source: address.and_then(source_toward).or_else(default_source),
+        }
+    }
+}
+
+/// The local address the operating system picks for packets to `target`, found by connecting
+/// a UDP socket, which sends nothing.
+#[must_use]
+pub fn source_toward(target: SocketAddr) -> Option<IpAddr> {
+    let local: SocketAddr = if target.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let socket = std::net::UdpSocket::bind(local).ok()?;
+    socket.connect(target).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// The local address the default route sends from, found the same way: no packet is sent.
+/// `None` with no default route.
+#[must_use]
+pub fn default_source() -> Option<IpAddr> {
+    // A documentation address: only the routing table is asked about it.
+    source_toward(SocketAddr::from(([192, 0, 2, 1], 9)))
+}
+
+/// Wait until a network change leaves the carrier built on `dialed` stale: the host slept, or
+/// packets to the relay would now leave from another address. A change that touches neither
+/// keeps the carrier, so churning routes do not cut a working relay.
+async fn stale(
+    shared: &Shared,
+    index: usize,
+    changes: &mut watch::Receiver<NetworkChange>,
+    dialed: Dialed,
+) {
+    while changes.changed().await.is_ok() {
+        if Dialed::now(shared, index) != dialed {
+            return;
+        }
+    }
+    pending::<()>().await;
+}
+
+/// Window in which consecutive `stale()` relay replacements count as flapping and back off.
+const STALE_WINDOW: Duration = Duration::from_secs(10);
+/// Starting backoff for repeated rapid `stale()` relay replacements (J1551 P1).
+const STALE_BACKOFF: Duration = Duration::from_millis(500);
+/// Maximum backoff for repeated rapid `stale()` relay replacements (J1551 P1).
+const STALE_BACKOFF_MAX: Duration = Duration::from_secs(8);
+
+/// How long to wait before redialing after `replaces` consecutive `stale()` replacements
+/// within [`STALE_WINDOW`]. The first replacement reconnects immediately (zero delay) so a
+/// single wake or source change recovers within 1 s; repeated flaps back off exponentially.
+fn stale_backoff(replaces: u32) -> Duration {
+    if replaces <= 1 {
+        Duration::ZERO
+    } else {
+        let shift = (replaces - 2).min(4);
+        STALE_BACKOFF
+            .saturating_mul(1_u32 << shift)
+            .min(STALE_BACKOFF_MAX)
+    }
+}
+
 /// What every task of one node's relay paths shares: identity, relay connections, peers,
 /// counters and the clock the path rule reads.
 struct Shared {
@@ -1017,6 +1144,10 @@ struct Shared {
     quic: Option<QuicDial>,
     /// Phones pause relay traffic offline and discard a carrier on every underlay change.
     underlay: Option<watch::Receiver<bool>>,
+    /// Network changes this node was told about ([`RelayPaths::network_changed`]).
+    network: watch::Sender<NetworkChange>,
+    /// Shared per-relay-slot budget for post-change fresh rehandshakes ([`carry`]).
+    carry: carry::Budget,
     fallback: Option<TcpFallback>,
     relays: Vec<RelaySpec>,
     /// For an extra TCP slot, the index of its QUIC sibling among the listed relays.
@@ -1147,20 +1278,6 @@ pub type DirectProof = Box<dyn FnOnce() -> bool + Send>;
 /// Moves a peer to the direct address it was made for and starts a handshake there.
 pub type DirectMove = Arc<dyn Fn() -> io::Result<DirectProof> + Send + Sync>;
 
-/// The local address the operating system picks for packets to `target`, found by
-/// connecting a UDP socket, which sends nothing.
-#[must_use]
-pub fn source_toward(target: SocketAddr) -> Option<std::net::IpAddr> {
-    let local: SocketAddr = if target.is_ipv4() {
-        (Ipv4Addr::UNSPECIFIED, 0).into()
-    } else {
-        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
-    };
-    let socket = std::net::UdpSocket::bind(local).ok()?;
-    socket.connect(target).ok()?;
-    Some(socket.local_addr().ok()?.ip())
-}
-
 /// Whether packets to `address` would come back to this node's own engine, which listens
 /// on `port`: a peer may list an address this node has too, as two private networks often
 /// do (#580). Connecting a socket to one of its own addresses sends from that address.
@@ -1229,6 +1346,25 @@ pub trait EndpointUpdater {
     /// Reports a stopped or unavailable data plane.
     fn handshake_starter(&self, peer: &dataplane::Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>>;
 
+    /// Return a callback that sends a fresh handshake to this peer now, even while an
+    /// earlier initiation is unanswered or a session is live: the relay paths call it when
+    /// a relay carries again or forms a link shortly after a network change. The default
+    /// falls back to the handshake starter.
+    /// # Errors
+    /// Reports a stopped or unavailable data plane.
+    fn rehandshake(&self, peer: &dataplane::Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        self.handshake_starter(peer)
+    }
+
+    /// Whether each end of a pair may start a relayed session, whatever the order of
+    /// their keys. An end that restarted or woke must be able to start at once, since
+    /// its peer may hold the old session and then never starts. Only a data plane
+    /// whose start does not disturb a live session returns `true`; the kernel engine
+    /// resets the peer to start, so it keeps the lower-key rule.
+    fn starts_from_both_ends(&self) -> bool {
+        false
+    }
+
     /// Return a callback that writes this peer's route budget for a direct or relayed path.
     fn route_mtu_updater(&self, peer: &dataplane::Peer) -> RouteMtuUpdater;
 
@@ -1259,6 +1395,14 @@ pub trait EndpointUpdater {
 impl<H: crate::engine::node::NodeHost> EndpointUpdater for crate::engine::node::Node<H> {
     fn direct_move(&self, peer: &dataplane::Peer) -> io::Result<Option<DirectMove>> {
         self.relay_direct_move(peer).map(Some)
+    }
+
+    fn starts_from_both_ends(&self) -> bool {
+        self.relay_starts_from_both_ends()
+    }
+
+    fn rehandshake(&self, peer: &dataplane::Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        self.relay_rehandshake(peer)
     }
 
     fn handshake_starter(&self, peer: &dataplane::Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
@@ -1404,6 +1548,8 @@ impl RelayPaths {
             wg_port,
             quic,
             underlay,
+            network: watch::channel(NetworkChange::default()).0,
+            carry: carry::Budget::new(relays.len()),
             fallback,
             standby_for: standby_for.into(),
             live: relays.iter().map(|_| RwLock::new(None)).collect(),
@@ -1415,9 +1561,10 @@ impl RelayPaths {
             tokens: AtomicU64::new(token_seed()),
             probes: OnceLock::new(),
         });
-        let drivers = (0..shared.relays.len())
+        let mut drivers: Vec<_> = (0..shared.relays.len())
             .map(|index| tokio::spawn(drive(shared.clone(), index)))
             .collect();
+        drivers.push(tokio::spawn(carry::watch(shared.clone())));
         Self {
             shared,
             drivers,
@@ -1518,7 +1665,7 @@ impl RelayPaths {
         // Connected: only the selected engine's UDP socket can feed this shim. Do not
         // update the peer endpoint until settle confirms an active relay; updating both
         // endpoints while the direct path is still pending starts crossed handshakes.
-        let socket = ShimSocket::bind(self.shared.wg_port)?;
+        let socket = Arc::new(ShimSocket::bind(self.shared.wg_port)?);
         let local = socket.local_addr()?;
         let relayed_peer = dataplane::Peer {
             endpoint: Some(local),
@@ -1526,6 +1673,8 @@ impl RelayPaths {
         };
         let prepare_handshake = endpoint_updater.handshake_preparer(&relayed_peer)?;
         let handshake_starter = endpoint_updater.handshake_starter(&relayed_peer)?;
+        let rehandshake = endpoint_updater.rehandshake(&relayed_peer)?;
+        let both_start = endpoint_updater.starts_from_both_ends();
         let route_mtu_updater = endpoint_updater.route_mtu_updater(kernel);
         let restore = endpoint_updater.restorer(kernel)?;
         let (addresses, use_direct) = direct_moves(endpoint_updater, kernel, &restore)?;
@@ -1539,10 +1688,13 @@ impl RelayPaths {
         }
         let shim = Arc::new(Peer {
             host: peer,
+            probe_registration: NEXT_PROBE_REGISTRATION.fetch_add(1, Ordering::Relaxed),
             key,
+            both_start,
             tokens: tokens.clone(),
             prepare_handshake,
             handshake_starter,
+            rehandshake,
             route_mtu_updater,
             use_direct: Mutex::new(use_direct),
             restore,
@@ -1554,7 +1706,7 @@ impl RelayPaths {
             refreshing_route_mtu: std::sync::atomic::AtomicBool::new(false),
             next_round_ms: AtomicU64::new(0),
             received_us: (0..relays).map(|_| AtomicU64::new(0)).collect(),
-            publishing: tokio::sync::Mutex::new(()),
+            publishing: tokio::sync::Mutex::new(None),
         });
         write(&self.shared.by_token).extend(tokens.into_iter().map(|token| (token, peer)));
         write(&self.shared.peers).insert(peer, shim.clone());
@@ -1651,18 +1803,11 @@ impl RelayPaths {
         }
     }
 
-    /// Handle a host network change or wake (#580, J1487-1): advance every pair's direct
-    /// proof epoch so in-flight proofs from the old network are ignored, and clear
-    /// direct-address back-offs so every direct address is probed again on the new network.
-    pub fn network_changed(&self, woke: bool) {
-        apply_network_change(&self.shared, woke);
-    }
-
-    /// Subscribe these relay paths to Slice B's host [`NetworkChanges`] bus (#580).
+    /// Subscribe these relay paths to the host [`NetworkChanges`](infraternal_plugin_api::network_change::NetworkChanges) bus (#580).
     ///
     /// Every wake or network-change event (`kind.is_recovery_trigger()`) advances each
-    /// pair's direct proof epoch and clears direct-address back-offs; `Sleep` events are
-    /// ignored.
+    /// pair's direct proof epoch, clears direct-address back-offs, and wakes relay recovery.
+    /// A sleep notice leaves both paths alone.
     #[must_use]
     pub fn with_network_changes(
         mut self,
@@ -1682,6 +1827,14 @@ impl RelayPaths {
             }
         }));
         self
+    }
+
+    /// Tell every relay driver that the host's network changed. After a wake (`woke`) or when
+    /// the local source address toward a relay changed, that relay's connection is replaced at
+    /// once and any retry backoff is cleared; a change that leaves the path intact keeps the
+    /// live connection. Every change also invalidates direct proofs and clears their back-offs.
+    pub fn network_changed(&self, woke: bool) {
+        apply_network_change(&self.shared, woke);
     }
 
     /// Stop relaying `peer`: withdraw its requests and close its shim socket.
@@ -2078,6 +2231,7 @@ async fn inbound(shared: Arc<Shared>, live: Arc<Live>) {
                 .fetch_add(1, Ordering::Relaxed);
             return;
         };
+        live.arrived.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "test-support")]
         shared
             .counters
@@ -2246,9 +2400,13 @@ fn probe_round(shared: &Arc<Shared>, peer: &Arc<Peer>) {
     if let Some(direct_probes) = shared.probes.get() {
         for endpoint in direct_ping {
             let direct_probes = direct_probes.clone();
+            let owner = ProbeOwner {
+                host: peer.host.0,
+                registration: peer.probe_registration,
+            };
             tokio::spawn(async move {
                 // A refused send is a lost sample in due course; nothing to do here.
-                let _ = direct_probes.ping(endpoint).await;
+                let _ = direct_probes.ping_for(endpoint, Some(owner)).await;
             });
         }
     }
@@ -2449,37 +2607,44 @@ async fn direct_answers(
 /// Record one finished direct probe for the pair it belongs to, apply the path rule, and
 /// consider standby relays.
 fn apply_direct(shared: &Arc<Shared>, answer: &Answer) {
+    let Some(owner) = answer.owner else {
+        return;
+    };
+    let Some(peer) = read(&shared.peers)
+        .get(&HostId(owner.host))
+        .filter(|peer| peer.probe_registration == owner.registration)
+        .cloned()
+    else {
+        return;
+    };
     let now = shared.now();
-    let peers: Vec<Arc<Peer>> = read(&shared.peers).values().cloned().collect();
-    for peer in peers {
-        let moved = {
-            let mut state = lock(&peer.state);
-            if !state.heard_from(now, answer.endpoint, answer.lost) {
-                continue;
-            }
-            state.record_direct(now, answer.rtt, answer.lost);
-            // A sample that breaks the steady picture reopens the decision at the fast rate
-            // now, not at the end of the steady interval that was set before it arrived.
-            let interval = state.round_interval(now);
-            if interval < STEADY_INTERVAL {
-                let due = millis(now).saturating_add(millis(interval));
-                if peer.next_round_ms.fetch_min(due, Ordering::Relaxed) > due
-                    && let Some(probes) = shared.probes.get()
-                {
-                    probes.want_round_in(interval);
-                }
-            }
-            let moved = state.first_measured(now) || state.choose(now);
-            if moved {
-                advance_generation(&peer);
-            }
-            moved
-        };
-        if moved {
-            switched(shared, &peer);
+    let moved = {
+        let mut state = lock(&peer.state);
+        if !state.heard_from(now, answer.endpoint, answer.lost) {
+            return;
         }
-        consider_relays(shared, &peer);
+        state.record_direct(now, answer.rtt, answer.lost);
+        // A sample that breaks the steady picture reopens the decision at the fast rate
+        // now, not at the end of the steady interval that was set before it arrived.
+        let interval = state.round_interval(now);
+        if interval < STEADY_INTERVAL {
+            let due = millis(now).saturating_add(millis(interval));
+            if peer.next_round_ms.fetch_min(due, Ordering::Relaxed) > due
+                && let Some(probes) = shared.probes.get()
+            {
+                probes.want_round_in(interval);
+            }
+        }
+        let moved = state.first_measured(now) || state.choose(now);
+        if moved {
+            advance_generation(&peer);
+        }
+        moved
+    };
+    if moved {
+        switched(shared, &peer);
     }
+    consider_relays(shared, &peer);
 }
 
 /// A pair on the direct path asks its relays for standby links only when one could win: some
@@ -2614,7 +2779,7 @@ async fn settle(shared: &Arc<Shared>, peer: &Arc<Peer>) {
 /// change to a linked path (link changes, as before); a measured move passes `false` and
 /// prepares only if the pair had no published link.
 async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
-    let turn = peer.publishing.lock().await;
+    let mut turn = peer.publishing.lock().await;
     let (active, route_mtu_generation, proof_token) = {
         let state = lock(&peer.state);
         (
@@ -2632,12 +2797,13 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
         (Some((current, current_id)), Some((next, next_id))) => {
             Arc::ptr_eq(current, next) && current_id == next_id
         }
-        (None, None) => true,
+        (None, None) => *turn == proof_token,
         _ => false,
     };
     if unchanged {
         return;
     }
+    *turn = proof_token;
     let was_linked = read(&peer.active).is_some();
     let previous_mtu = read(&peer.active)
         .as_ref()
@@ -2716,13 +2882,20 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
     }
     // Prepare the endpoint only after the relay is active. Existing sessions are
     // retained with an endpoint-only update; incomplete handshakes are reset on
-    // both ends and the lower host id starts the replacement session after settling.
+    // both ends, which then start the replacement session after settling.
     if linked && (prepare || !was_linked) && !peer.starting.swap(true, Ordering::AcqRel) {
+        let shared = shared.clone();
         let peer = peer.clone();
         let prepare_handshake = peer.prepare_handshake.clone();
         let handshake_starter = peer.handshake_starter.clone();
-        let initiates = shared.local < peer.key;
+        let initiates = peer.both_start || shared.local < peer.key;
+        let fresh = carry::recently_changed(&shared);
         tokio::spawn(async move {
+            let turn = peer.publishing.lock().await;
+            if peer.current_relay().is_none() {
+                peer.starting.store(false, Ordering::Release);
+                return;
+            }
             let prepared = tokio::task::spawn_blocking(move || prepare_handshake())
                 .await
                 .is_ok_and(|result| result.is_ok());
@@ -2730,10 +2903,21 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
                 peer.starting.store(false, Ordering::Release);
                 return;
             }
+            drop(turn);
             tokio::time::sleep(SETTLE).await;
+            let _turn = peer.publishing.lock().await;
             peer.starting.store(false, Ordering::Release);
-            if initiates && read(&peer.active).is_some() {
-                let _ = tokio::task::spawn_blocking(move || handshake_starter()).await;
+            if initiates && let Some((live, _)) = peer.current_relay() {
+                // A link formed within 30 s of a network change (including on a replaced
+                // relay connection) sends a fresh handshake even over a live session
+                // (J1487-3, W1), bounded through the shared per-slot carry budget
+                // (1/s, 128 pairs per turn, cursor rotation) so flapping with many peers
+                // cannot burst (J1551 P1).
+                if fresh || carry::recently_changed(&shared) {
+                    carry::request_link_rehandshake(&shared, live.index, peer.host);
+                } else {
+                    let _ = tokio::task::spawn_blocking(move || handshake_starter()).await;
+                }
             }
         });
     }
@@ -2750,8 +2934,8 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
     }
 }
 
-/// Apply a host network change or wake to every peer's direct-path state (#580, J1487-1).
-fn apply_network_change(shared: &Arc<Shared>, _woke: bool) {
+/// Reset direct recovery before waking the relay drivers and carry watcher (#580).
+fn apply_network_change(shared: &Shared, woke: bool) {
     let peers: Vec<Arc<Peer>> = read(&shared.peers).values().cloned().collect();
     for peer in &peers {
         if let Some(direct) = lock(&peer.state).direct.as_mut() {
@@ -2762,6 +2946,13 @@ fn apply_network_change(shared: &Arc<Shared>, _woke: bool) {
     if let Some(probes) = shared.probes.get() {
         probes.want_round_in(Duration::ZERO);
     }
+    shared.network.send_modify(|network| {
+        network.changes = network.changes.saturating_add(1);
+        if woke {
+            network.wakes = network.wakes.saturating_add(1);
+        }
+        network.at = Some(Instant::now());
+    });
 }
 
 /// Wait for the handshake over the direct path `peer` just moved to, and apply its
@@ -2836,9 +3027,12 @@ async fn watch_relay_mtu(shared: Arc<Shared>, live: Arc<Live>) {
 /// Keep one relay connected, apply its notices, and repair pairs when it goes.
 async fn drive(shared: Arc<Shared>, index: usize) {
     let mut failures = 0_u32;
+    let mut stale_replaces = 0_u32;
+    let mut last_stale: Option<Instant> = None;
     let mut last_healthy = None;
     let mut udp_unreachable_until = None;
     let mut underlay = shared.underlay.clone();
+    let mut changes = shared.network.subscribe();
     loop {
         if let Some(underlay) = &mut underlay
             && (underlay.has_changed().is_err()
@@ -2855,10 +3049,37 @@ async fn drive(shared: Arc<Shared>, index: usize) {
             CONNECT
         };
         let try_udp = udp_unreachable_until.is_none_or(|until| Instant::now() >= until);
+        let dialed = Dialed::now(&shared, index);
         let connection = tokio::select! {
             biased;
             () = underlay_changed(&mut underlay) => {
                 failures = 0;
+                stale_replaces = 0;
+                last_stale = None;
+                continue;
+            }
+            () = stale(&shared, index, &mut changes, dialed) => {
+                // The new path may carry UDP again; retry soon while it comes up,
+                // backing off if stale replacements repeat rapidly (J1551 P1).
+                failures = 0;
+                udp_unreachable_until = None;
+                last_healthy = Some(Instant::now());
+                stale_replaces = if last_stale.is_some_and(|at| at.elapsed() < STALE_WINDOW) {
+                    stale_replaces.saturating_add(1)
+                } else {
+                    1
+                };
+                last_stale = Some(Instant::now());
+                let wait = stale_backoff(stale_replaces);
+                if !wait.is_zero() {
+                    tokio::select! {
+                        () = underlay_changed(&mut underlay) => {
+                            stale_replaces = 0;
+                            last_stale = None;
+                        }
+                        () = tokio::time::sleep(wait) => {}
+                    }
+                }
                 continue;
             }
             connection = connect(&shared, spec, connect_deadline, try_udp) => connection,
@@ -2867,7 +3088,29 @@ async fn drive(shared: Arc<Shared>, index: usize) {
             if matches!(client, Session::Tcp(_)) && try_udp {
                 udp_unreachable_until = Some(Instant::now() + RECENT_HEALTH);
             }
-            serve(&shared, index, client, notices, &mut underlay).await;
+            let replaced = stale(&shared, index, &mut changes, dialed);
+            if serve(&shared, index, client, notices, &mut underlay, replaced).await {
+                udp_unreachable_until = None;
+                stale_replaces = if last_stale.is_some_and(|at| at.elapsed() < STALE_WINDOW) {
+                    stale_replaces.saturating_add(1)
+                } else {
+                    1
+                };
+                last_stale = Some(Instant::now());
+                let wait = stale_backoff(stale_replaces);
+                if !wait.is_zero() {
+                    tokio::select! {
+                        () = underlay_changed(&mut underlay) => {
+                            stale_replaces = 0;
+                            last_stale = None;
+                        }
+                        () = tokio::time::sleep(wait) => {}
+                    }
+                }
+            } else {
+                stale_replaces = 0;
+                last_stale = None;
+            }
             last_healthy = Some(Instant::now());
             failures = 0;
             continue;
@@ -2880,6 +3123,11 @@ async fn drive(shared: Arc<Shared>, index: usize) {
         };
         tokio::select! {
             () = underlay_changed(&mut underlay) => failures = 0,
+            // Any change may be the one that brought the network up.
+            Ok(()) = changes.changed() => {
+                failures = 0;
+                udp_unreachable_until = None;
+            }
             () = tokio::time::sleep(backoff) => {}
         }
     }
@@ -2965,6 +3213,7 @@ async fn connect(
 async fn receive_notices(shared: &Arc<Shared>, live: &Live, mut notices: SessionNotices) {
     let index = live.index;
     while let Some(notice) = notices.next().await {
+        live.arrived.fetch_add(1, Ordering::Relaxed);
         let (token, link) = match notice {
             Notice::Linked { token, id } => (token, Some(id)),
             Notice::Unlinked { token } => (token, None),
@@ -3011,17 +3260,20 @@ async fn receive_notices(shared: &Arc<Shared>, live: &Live, mut notices: Session
 }
 
 /// Serve one relay connection until its control stream closes, watching path MTU changes too.
+/// Returns whether it ended because `replaced` or an underlay change finished under it.
 async fn serve(
     shared: &Arc<Shared>,
     index: usize,
     client: Session,
     notices: SessionNotices,
     underlay: &mut Option<watch::Receiver<bool>>,
-) {
+    replaced: impl std::future::Future<Output = ()>,
+) -> bool {
     let live = Arc::new(Live {
         index,
         client,
         links: RwLock::new(HashMap::new()),
+        arrived: AtomicU64::new(0),
     });
     *write(&shared.live[index]) = Some(live.clone());
     emit(shared, Event::RelayUp { relay: index });
@@ -3031,11 +3283,12 @@ async fn serve(
     for peer in &peers {
         request_everywhere(shared, peer).await;
     }
-    tokio::select! {
+    let moved = tokio::select! {
         biased;
-        () = underlay_changed(underlay) => {}
-        () = receive_notices(shared, &live, notices) => {}
-    }
+        () = underlay_changed(underlay) => true,
+        () = replaced => true,
+        () = receive_notices(shared, &live, notices) => false,
+    };
     live.client.close();
     reader.abort();
     mtu_watcher.abort();
@@ -3052,6 +3305,7 @@ async fn serve(
         // Settling also asks the remaining live relays for any link still missing.
         settle(shared, peer).await;
     }
+    moved
 }
 
 #[cfg(test)]
@@ -3991,6 +4245,7 @@ mod review_j375_tests {
             index: 0,
             client: Session::Quic(Box::new(client)),
             links: RwLock::default(),
+            arrived: AtomicU64::new(0),
         });
         let maximum = live.client.max_datagram_size();
         assert_eq!(maximum, Some(1434));
@@ -4005,14 +4260,17 @@ mod review_j375_tests {
         let engine = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let peer = Arc::new(Peer {
             host,
+            probe_registration: 0,
             key: PairSecret::from_private(&[2; 32]).unwrap().public(),
+            both_start: false,
             tokens: vec![],
             prepare_handshake: Arc::new(|| Ok(())),
             handshake_starter: Arc::new(|| {}),
+            rehandshake: Arc::new(|| {}),
             route_mtu_updater: callback,
             use_direct: Mutex::new(Vec::new()),
             restore: Arc::new(|| Ok(())),
-            socket: ShimSocket::bind(engine.local_addr().unwrap().port()).unwrap(),
+            socket: Arc::new(ShimSocket::bind(engine.local_addr().unwrap().port()).unwrap()),
             starting: AtomicBool::new(false),
             route_mtu_generation: Mutex::new(0),
             state: Mutex::new(PeerState {
@@ -4023,7 +4281,7 @@ mod review_j375_tests {
             refreshing_route_mtu: AtomicBool::new(false),
             next_round_ms: AtomicU64::new(0),
             received_us: Box::new([AtomicU64::new(0)]),
-            publishing: tokio::sync::Mutex::new(()),
+            publishing: tokio::sync::Mutex::new(None),
         });
         let (events, _rx) = mpsc::channel(16);
         let shared = Arc::new(Shared {
@@ -4036,6 +4294,8 @@ mod review_j375_tests {
                 config: Arc::new(move || Ok(client_config.clone())),
             }),
             underlay: None,
+            network: watch::channel(NetworkChange::default()).0,
+            carry: carry::Budget::new(0),
             fallback: None,
             standby_for: Arc::from([]),
             relays: vec![],
@@ -4250,6 +4510,7 @@ mod relay_identity_refresh_tests {
             index: 0,
             client: Session::Quic(Box::new(client)),
             links: RwLock::new(HashMap::new()),
+            arrived: AtomicU64::new(0),
         });
         *write(&shim.active) = Some((live, infraternal_plugin_relay::wire::LinkId(1)));
         paths.release(host).await;
@@ -4260,6 +4521,196 @@ mod relay_identity_refresh_tests {
         endpoint.close(0u32.into(), b"done");
         relay.close().await;
         paths.shutdown(false).await;
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod session_start_rule_tests {
+    //! Who starts a relayed session, and when.
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use infraternal_plugin_relay::{
+        relay::{Limits, Relay},
+        testing::{Authority, Purpose},
+    };
+
+    /// Records when this end was told to start its session.
+    #[derive(Clone, Default)]
+    struct Starts(Arc<Mutex<Vec<Instant>>>, bool);
+
+    impl EndpointUpdater for Starts {
+        fn starts_from_both_ends(&self) -> bool {
+            !self.1
+        }
+
+        fn handshake_preparer(
+            &self,
+            _peer: &dataplane::Peer,
+        ) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
+            Ok(Arc::new(|| Ok(())))
+        }
+
+        fn handshake_starter(
+            &self,
+            _peer: &dataplane::Peer,
+        ) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+            let starts = self.0.clone();
+            Ok(Arc::new(move || lock(&starts).push(Instant::now())))
+        }
+
+        fn route_mtu_updater(&self, _peer: &dataplane::Peer) -> RouteMtuUpdater {
+            Arc::new(|_| Ok(()))
+        }
+
+        fn restorer(
+            &self,
+            _peer: &dataplane::Peer,
+        ) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
+            Ok(Arc::new(|| Ok(())))
+        }
+    }
+
+    /// Both ends of one pair are linked through a relay in this process. Each end's
+    /// starts are returned, the lower key's first.
+    async fn linked_pair(kernel: bool) -> (Starts, Starts) {
+        let mut authority = Authority::new();
+        let relay = Relay::start(
+            "127.0.0.1:0".parse().unwrap(),
+            authority.issue(Purpose::Relay("relay.example.org")),
+            Limits::default(),
+            Arc::new(|_| true),
+        )
+        .unwrap();
+        let mut keys = [[11_u8; 32], [12_u8; 32]];
+        keys.sort_by_key(|key| PairSecret::from_private(key).unwrap().public());
+        let mut ends = Vec::new();
+        for (own, other, label) in [(keys[0], keys[1], 1_u8), (keys[1], keys[0], 2)] {
+            let (events, receiver) = mpsc::channel(64);
+            let paths = RelayPaths::start(
+                PairSecret::from_private(&own).unwrap(),
+                9,
+                vec![RelaySpec {
+                    address: Some(relay.local_addr().unwrap()),
+                    websocket: false,
+                    name: "relay.example.org".into(),
+                }],
+                authority.issue(Purpose::Host(HostId([label; 16]))),
+                events,
+            )
+            .unwrap();
+            let mut starts = Starts(Arc::default(), kernel);
+            let peer = dataplane::Peer {
+                key: PairSecret::from_private(&other).unwrap().public(),
+                previous_key: None,
+                previous_active: false,
+                addresses: crate::policy::model::Addresses {
+                    ipv4: "10.254.0.2".parse().unwrap(),
+                    ipv6: "fd01::2".parse().unwrap(),
+                },
+                endpoint: None,
+                candidates: Vec::new(),
+                ipv4_only: false,
+                side_port: false,
+            };
+            paths
+                .relay_with_endpoint(&mut starts, HostId([3 - label; 16]), &peer)
+                .await
+                .unwrap();
+            ends.push((starts, paths, receiver));
+        }
+        // sleep: both ends link and start; the start has no other signal here.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let starts = (ends[0].0.clone(), ends[1].0.clone());
+        for (_, paths, _) in ends {
+            paths.shutdown(false).await;
+        }
+        relay.close().await;
+        starts
+    }
+
+    /// A peer that kept an old session never starts a new one, so an end that just
+    /// restarted must start it whatever the order of the two keys, and at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn both_ends_start_a_relayed_session_at_once() {
+        let (lower, higher) = linked_pair(false).await;
+        let (lower, higher) = (lock(&lower.0).clone(), lock(&higher.0).clone());
+        assert_eq!((lower.len(), higher.len()), (1, 1), "each end starts once");
+        let apart = higher[0]
+            .saturating_duration_since(lower[0])
+            .max(lower[0].saturating_duration_since(higher[0]));
+        assert!(apart < Duration::from_millis(500), "{apart:?}");
+    }
+
+    /// The kernel engine starts a session by resetting the peer, so only the lower key
+    /// does it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn kernel_ends_keep_the_lower_key_rule() {
+        let (lower, higher) = linked_pair(true).await;
+        assert_eq!((lock(&lower.0).len(), lock(&higher.0).len()), (1, 0));
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod network_change_tests {
+    //! What a desktop's relay connection does when the host wakes or its network changes.
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use infraternal_plugin_relay::{
+        relay::{Limits, Relay},
+        testing::{Authority, Purpose},
+    };
+    use tokio::time::timeout;
+
+    /// A change that leaves packets leaving from the same address keeps the connection; a
+    /// wake replaces it at once, without waiting for it to time out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_replaces_the_relay_connection_at_once() {
+        let mut authority = Authority::new();
+        let relay = Relay::start(
+            "127.0.0.1:0".parse().unwrap(),
+            authority.issue(Purpose::Relay("relay.example.org")),
+            Limits::default(),
+            Arc::new(|_| true),
+        )
+        .unwrap();
+        let (events, mut received) = mpsc::channel(64);
+        let paths = RelayPaths::start(
+            PairSecret::from_private(&[21; 32]).unwrap(),
+            9,
+            vec![RelaySpec {
+                address: Some(relay.local_addr().unwrap()),
+                websocket: false,
+                name: "relay.example.org".into(),
+            }],
+            authority.issue(Purpose::Host(HostId([5; 16]))),
+            events,
+        )
+        .unwrap();
+        let second = Duration::from_secs(1);
+        let next = timeout(second, received.recv()).await.unwrap();
+        assert_eq!(next, Some(Event::RelayUp { relay: 0 }));
+
+        paths.network_changed(false);
+        let quiet = timeout(Duration::from_millis(300), received.recv()).await;
+        assert!(quiet.is_err(), "the same path keeps the relay: {quiet:?}");
+
+        paths.network_changed(true);
+        let down = timeout(second, received.recv()).await.unwrap();
+        assert_eq!(down, Some(Event::RelayDown { relay: 0 }));
+        let up = timeout(second, received.recv()).await.unwrap();
+        assert_eq!(up, Some(Event::RelayUp { relay: 0 }));
+        paths.shutdown(false).await;
+        relay.close().await;
+    }
+
+    /// The source address of a connected socket is the one packets leave from; nothing is
+    /// sent to find it.
+    #[test]
+    fn the_source_toward_this_host_is_loopback() {
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        assert_eq!(source_toward(target), Some(Ipv4Addr::LOCALHOST.into()));
     }
 }
 
@@ -4347,3 +4798,8 @@ mod mobile_retry_tests {
 #[cfg(all(test, feature = "test-support", feature = "engine"))]
 #[path = "relay_path_direct_tests.rs"]
 mod candidate_return_tests;
+
+/// Relayed recovery tests covering carry-again handshakes, replaced connections, and TCP counting.
+#[cfg(all(test, feature = "test-support"))]
+#[path = "relay_path_carry_tests.rs"]
+mod carry_tests;

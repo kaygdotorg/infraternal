@@ -6,6 +6,9 @@ pub mod descriptor;
 #[cfg(feature = "server")]
 pub mod latest;
 pub mod pointer;
+/// Retention of downloaded release folders on a server (keep newest 3 plus protected; #580).
+#[cfg(feature = "server")]
+pub mod retention;
 #[cfg(feature = "server")]
 pub mod service;
 #[cfg(feature = "server")]

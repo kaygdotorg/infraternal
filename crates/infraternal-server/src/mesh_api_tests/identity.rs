@@ -3,10 +3,11 @@ use super::*;
 
 #[tokio::test]
 
+/// A request that names a deleted node cannot reach the node enrolled after it.
 async fn review_deleted_node_identity_is_not_reused() {
     let fixture = Fixture::new().await;
     let service = &fixture.service;
-    let removed = enroll(service, "old-host", 1).await;
+    let removed = enroll(service, &fixture.pool, "old-host", 1).await;
     call(
         service,
         OWNER,
@@ -16,7 +17,7 @@ async fn review_deleted_node_identity_is_not_reused() {
     )
     .await
     .unwrap();
-    let replacement = enroll(service, "new-host", 2).await;
+    let replacement = enroll(service, &fixture.pool, "new-host", 2).await;
     let delayed = call(
         service,
         OWNER,
@@ -42,10 +43,11 @@ async fn review_deleted_node_identity_is_not_reused() {
     );
 }
 
+/// Node ids stay retired across a database reopen, and running out changes nothing.
 #[tokio::test]
 async fn retired_identity_survives_database_reopen_and_exhaustion_is_atomic() {
     let fixture = Fixture::new().await;
-    let removed = enroll(&fixture.service, "retired-host", 4).await;
+    let removed = enroll(&fixture.service, &fixture.pool, "retired-host", 4).await;
     call(
         &fixture.service,
         OWNER,
@@ -65,7 +67,7 @@ async fn retired_identity_survives_database_reopen_and_exhaustion_is_atomic() {
         .await
         .unwrap();
     let service = MeshService::new(pool.clone());
-    let replacement = enroll(&service, "replacement-host", 5).await;
+    let replacement = enroll(&service, &pool, "replacement-host", 5).await;
     assert!(replacement > removed);
     assert_eq!(
         call(
@@ -88,12 +90,13 @@ async fn retired_identity_survives_database_reopen_and_exhaustion_is_atomic() {
         .await
         .unwrap();
     let key = [6_u8; 32];
+    let host = host_for(&pool, 6).await;
     assert_eq!(
         call(
             &service,
             OWNER,
             "mesh.node.enroll",
-            json!({"name":"overflow-host","public_key":key}),
+            json!({"name":"overflow-host","public_key":key,"host_id":host}),
             NOW
         )
         .await,
@@ -110,6 +113,7 @@ async fn retired_identity_survives_database_reopen_and_exhaustion_is_atomic() {
     fixture.cleanup().await;
 }
 
+/// The identity migration keeps old rows and never reissues an id that only the audit log remembers.
 #[tokio::test]
 async fn identity_migration_preserves_inventory_and_retired_audit_ids() {
     let pool = SqlitePoolOptions::new()
@@ -144,7 +148,7 @@ async fn identity_migration_preserves_inventory_and_retired_audit_ids() {
         .unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
     let service = MeshService::new(pool.clone());
-    let next = enroll(&service, "new-host", 8).await;
+    let next = enroll(&service, &pool, "new-host", 8).await;
     assert_eq!(next, 72);
     let snapshot = service
         .list(OWNER, MeshFilter::default(), NOW)

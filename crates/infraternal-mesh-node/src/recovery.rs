@@ -342,14 +342,27 @@ impl<K> Default for RoundMemory<K> {
 }
 
 /// The local address the OS routing table picks for the default route, without sending
-/// any packet (`UdpSocket::connect` only queries the routing table). Returns `None` when
-/// there is no default route.
+/// any packet (`UdpSocket::connect` only queries the routing table). Tries IPv4 first
+/// and falls back to IPv6 so IPv6-only hosts also observe source changes (J1552 P3-9).
+/// Returns `None` when there is no default route.
 #[must_use]
 pub fn default_source() -> Option<IpAddr> {
-    let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    // Documentation address (RFC 5737): only the routing table is queried; no packet leaves.
+    if let Ok(socket) = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+        && socket
+            // Documentation address (RFC 5737): only the routing table is queried; no packet leaves.
+            .connect(std::net::SocketAddr::from(([192, 0, 2, 1], 9)))
+            .is_ok()
+        && let Ok(addr) = socket.local_addr()
+    {
+        return Some(addr.ip());
+    }
+    let socket = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)).ok()?;
+    // Documentation address (RFC 3849): only the routing table is queried; no packet leaves.
     socket
-        .connect(std::net::SocketAddr::from(([192, 0, 2, 1], 9)))
+        .connect(std::net::SocketAddr::from((
+            std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1),
+            9,
+        )))
         .ok()?;
     socket.local_addr().ok().map(|addr| addr.ip())
 }
@@ -769,8 +782,9 @@ mod tests {
         rounds.request(now, false);
         assert!(rounds.due.unwrap() > now + Duration::from_secs(1));
 
-        // A new source address pulls the scheduled round forward to `now` at once.
-        for i in 0..SOURCE_BURST {
+        // A new source address pulls the scheduled round forward to `now` at once
+        // up to the concrete 3-round new-source burst allowance (J1552 P1-2).
+        for i in 0..3u32 {
             let t = now + Duration::from_millis(u64::from(i) * 50);
             rounds.request_new_source(t);
             assert_eq!(rounds.due, Some(t), "source change {i} must run at once");

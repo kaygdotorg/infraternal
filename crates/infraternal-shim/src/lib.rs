@@ -38,9 +38,11 @@ pub mod login;
 pub mod login_handoff;
 // The macOS record codec stays for the agent's Linux login code paths; its
 // receive refuses there, because host-login workers are Linux-only (D247).
-/// Code-signing identity of this process and of a local socket peer, for the
-/// root agent's desktop helper admission (D203 C2, #146).
-#[cfg(all(feature = "desktop-user", target_os = "macos"))]
+/// Code-signing identity for Mac refresh verification and desktop helper admission.
+#[cfg(all(
+    any(feature = "desktop-user", feature = "macos-refresh"),
+    target_os = "macos"
+))]
 pub use infraternal_code_identity as code_identity;
 /// Private macOS entry that starts the desktop helper as the console user (D203 C2, #146).
 #[cfg(all(feature = "desktop-user", target_os = "macos"))]

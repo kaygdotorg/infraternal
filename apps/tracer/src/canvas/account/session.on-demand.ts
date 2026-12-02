@@ -19,7 +19,8 @@ import { identityModel, type AccountModel } from "./model";
 export interface AccountSessionEnv {
   person: { name: string; username: string };
   accountId: string;
-  sessionIncarnation?: string | undefined;
+  /** The account lifetime the screen belongs to now (#706). */
+  lifetime(): string | undefined;
   toast: ToastController;
 }
 
@@ -36,7 +37,7 @@ export interface AccountSession {
  * The recovery row is read-only: it states whether a key is set up and says that its verification history is unavailable.
  */
 export function createAccountSession(env: AccountSessionEnv): AccountSession {
-  const model = identityModel(env.person, env.accountId, env.sessionIncarnation);
+  const model = identityModel(env.person, env.accountId, env.lifetime);
   let busy = false;
   const listeners = new Set<() => void>();
   const changed = (): void => { for (const listener of listeners) listener(); };

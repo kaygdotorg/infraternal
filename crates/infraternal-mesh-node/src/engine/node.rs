@@ -1103,6 +1103,16 @@ impl<H: NodeHost> Node<H> {
             .map_or_else(|| Ok(CounterMap::new()), Worker::counters)
     }
 
+    /// Whether this userspace node may start relayed sessions from both ends of a pair.
+    ///
+    /// A userspace engine settles crossing starts without tearing down a live session, so
+    /// either end can initiate immediately after restart or wake.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    pub fn relay_starts_from_both_ends(&self) -> bool {
+        true
+    }
+
     /// Return a relay callback that points `peer` at its relay shim and starts a handshake.
     /// # Errors
     /// Reports a stopped worker or a peer without a relay shim endpoint.
@@ -1136,6 +1146,24 @@ impl<H: NodeHost> Node<H> {
             .as_ref()
             .ok_or(io::ErrorKind::NotConnected)?;
         Ok(worker.direct_move(crate::candidate_walks::active_peer_key(peer), endpoint))
+    }
+
+    /// Return a relay callback that sends `peer` a fresh handshake at its current address,
+    /// even while a session is live or an earlier initiation is unanswered (see
+    /// [`crate::relay_path::EndpointUpdater::rehandshake`]).
+    /// # Errors
+    /// Reports a stopped worker.
+    #[cfg(feature = "relay")]
+    pub fn relay_rehandshake(
+        &self,
+        peer: &crate::dataplane::Peer,
+    ) -> io::Result<std::sync::Arc<dyn Fn() + Send + Sync>> {
+        let worker = self
+            .state
+            .worker
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?;
+        Ok(worker.rehandshaker(crate::candidate_walks::active_peer_key(peer)))
     }
 
     /// Return a relay callback that preserves a live session or resets an incomplete handshake.

@@ -580,7 +580,8 @@ impl UnderlayAnnouncer {
                     return;
                 }
                 // A wake or a new path counts even with no routing message; the worker
-                // sees the sleep on its own clocks.
+                // sees the sleep on its own clocks. Also publish onto the shared
+                // NetworkChanges bus so server links and relay paths see silent wakes.
                 event = next_event(self.power.as_mut()) => {
                     match event {
                         power::PowerEvent::Sleep => {

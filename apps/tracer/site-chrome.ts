@@ -51,6 +51,8 @@ export interface Chrome {
   side?: string;
   /** The docs roots the page's search covers (site-search.ts). Defaults to the three audiences; an instance's own flat docs pass `["/docs"]`. */
   searchRoots?: readonly string[];
+  /** Optional extra stylesheet paths loaded after `site.css` (e.g. `/docs/ui.css` on `/install/`). */
+  extraStyles?: readonly string[];
 }
 
 /** The site's links, in the order of the top bar and the footer. The `href`s are the addresses D388 names. */
@@ -110,7 +112,7 @@ export function sitePage(chrome: Chrome): string {
 <link rel="stylesheet" href="/docs/docs-theme.css">
 <link rel="stylesheet" href="/docs/docs.css">
 <link rel="stylesheet" href="/docs/doc.css">
-<link rel="stylesheet" href="/docs/site.css">
+<link rel="stylesheet" href="/docs/site.css">${(chrome.extraStyles ?? []).map((href) => `\n<link rel="stylesheet" href="${escapeHtml(href)}">`).join("")}
 <script src="/docs/doc.js" defer></script>
 </head><body>
 ${topBar(here, chrome.area, chrome.searchRoots ?? (Object.keys(AUDIENCES) as Audience[]).map((id) => `/docs/${id}`))}

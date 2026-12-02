@@ -481,10 +481,10 @@ fn a_nodes_own_address_is_recognised() {
     assert!(!is_own_address(far, own.port()));
 }
 
-/// Slice B + D integration: a `NetworkChanges` bus event (`Wake` or `NetworkChange`) clears
-/// direct-address back-off and invalidates in-flight proofs; `Sleep` does not.
+/// One host wake clears direct-address back-off and replaces the relay. A sleep
+/// leaves both paths alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn network_change_bus_clears_backoff_and_ignores_sleep() {
+async fn wake_bus_replaces_relay_and_clears_direct_backoff() {
     use infraternal_plugin_api::network_change::{NetworkChangeKind, NetworkChanges};
     let bus = NetworkChanges::new();
     let mut authority = Authority::new();
@@ -496,7 +496,7 @@ async fn network_change_bus_clears_backoff_and_ignores_sleep() {
     )
     .unwrap();
     let end = End::start(41).await;
-    let (events, _receiver) = mpsc::channel(64);
+    let (events, mut receiver) = mpsc::channel(64);
     let paths = RelayPaths::start(
         PairSecret::from_private(&[41_u8; 32]).unwrap(),
         end.address.port(),
@@ -511,7 +511,7 @@ async fn network_change_bus_clears_backoff_and_ignores_sleep() {
     .unwrap()
     .with_direct_probes(end.probes.clone(), end.answers)
     .with_network_changes(&bus);
-    let target: SocketAddr = "198.51.100.41:51820".parse().unwrap();
+    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 51820));
     let peer = dataplane::Peer {
         key: PairSecret::from_private(&[42_u8; 32]).unwrap().public(),
         previous_key: None,
@@ -540,46 +540,35 @@ async fn network_change_bus_clears_backoff_and_ignores_sleep() {
         let _ = direct.finish_proof(token, false, paths.shared.now());
         assert!(direct.is_backed_off(target, paths.shared.now()));
     }
-    // Sleep is informational only: back-off stays active.
-    let _ = bus.publish(NetworkChangeKind::Sleep);
-    // sleep: give the subscriber task a moment to process the Sleep event.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    {
-        let shim = read(&paths.shared.peers).get(&host).cloned().unwrap();
-        let state = lock(&shim.state);
-        assert!(
-            state
-                .direct
-                .as_ref()
-                .unwrap()
-                .is_backed_off(target, paths.shared.now())
-        );
-    }
-    // NetworkChange clears the back-off immediately.
-    let _ = bus.publish(NetworkChangeKind::NetworkChange {
-        source_changed: true,
-    });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let cleared = {
-            let shim = read(&paths.shared.peers).get(&host).cloned().unwrap();
-            let state = lock(&shim.state);
-            !state
-                .direct
-                .as_ref()
-                .unwrap()
-                .is_backed_off(target, paths.shared.now())
-        };
-        if cleared {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "NetworkChange did not clear direct back-off"
-        );
-        // sleep: poll until the bus subscriber processes the event.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap(),
+        Some(Event::RelayUp { relay: 0 })
+    );
+    bus.publish(NetworkChangeKind::Sleep);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), receiver.recv())
+            .await
+            .is_err()
+    );
+    assert!(paths.is_direct_backed_off_for_test(host, target));
+
+    bus.publish(NetworkChangeKind::Wake);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap(),
+        Some(Event::RelayDown { relay: 0 })
+    );
+    assert!(!paths.is_direct_backed_off_for_test(host, target));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap(),
+        Some(Event::RelayUp { relay: 0 })
+    );
+    assert_eq!(paths.shared.network.borrow().changes, 1);
     paths.shutdown(false).await;
     relay.close().await;
 }

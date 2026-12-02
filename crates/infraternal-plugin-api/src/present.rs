@@ -8,6 +8,7 @@
 //! Raw values (byte counts, epoch times) belong in `--json`; people get the units here.
 
 use serde_json::Value;
+use std::ffi::{OsStr, OsString};
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr};
 
 /// How the answer reads at a glance; the CLI maps it to a state word and a mark.
@@ -19,6 +20,21 @@ pub enum Tone {
     Idle,
     /// Needs a person to do something.
     Attention,
+    /// The request failed or was refused.
+    Failure,
+}
+
+/// A value's meaning in human-readable output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ColorRole {
+    /// A peer, node, server, or device name.
+    Name,
+    /// A byte count or human-readable size.
+    Size,
+    /// An IP address or network endpoint.
+    Address,
+    /// A file, directory, socket, or other filesystem location.
+    Path,
 }
 
 /// What a plugin hands the CLI for one reply: the one-line answer, the aligned detail,
@@ -46,6 +62,782 @@ const RESET: &str = "\u{1b}[0m";
 const MIN_COLUMN: usize = 6;
 /// Blank columns between two table columns, and between a label and its value in `pairs`.
 const GAP: usize = 2;
+
+/// The five marks shared by every human-readable CLI result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Glyph {
+    /// A requested action finished.
+    Done,
+    /// An action failed or was refused.
+    Failed,
+    /// A service or component has a state to report.
+    State,
+    /// A person or another step must complete work.
+    Waiting,
+    /// An action the person can take next.
+    Next,
+}
+
+/// Terminal environment values used to decide which output features are safe.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct TerminalEnvironment {
+    /// `TERM` identifies the terminal family and disables styling when absent or dumb.
+    pub(crate) term: Option<OsString>,
+    /// A non-empty value disables color and all optional terminal features.
+    pub(crate) no_color: Option<OsString>,
+    /// The effective locale controls whether Unicode glyphs are safe.
+    pub(crate) locale: Option<OsString>,
+    /// `COLORTERM` advertises truecolor support in some terminals.
+    pub(crate) color_term: Option<OsString>,
+    /// The background index selects a light or dark ANSI palette when known.
+    pub(crate) color_fg_bg: Option<OsString>,
+    /// CI output omits progress, links, and truecolor accents.
+    pub(crate) ci: Option<OsString>,
+    /// The terminal program name can advertise OSC 8 support.
+    pub(crate) term_program: Option<OsString>,
+    /// VTE terminals support OSC 8 from version 0.50.
+    pub(crate) vte_version: Option<OsString>,
+    /// Windows Terminal identifies itself with `WT_SESSION`.
+    pub(crate) wt_session: Option<OsString>,
+    /// A terminal may set `DOMTERM` to identify OSC 8 support.
+    pub(crate) domterm: Option<OsString>,
+    /// Konsole identifies its version in the shell environment.
+    pub(crate) konsole_version: Option<OsString>,
+    /// Whether a terminal multiplexer is active around the terminal.
+    pub(crate) multiplexer: bool,
+}
+
+impl TerminalEnvironment {
+    /// Read the process environment once for one output stream.
+    fn detect() -> Self {
+        let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .find(|value| !value.is_empty());
+        let term = std::env::var_os("TERM");
+        let terminal_name = term.as_deref().map(OsStr::to_string_lossy);
+        let multiplexer = ["TMUX", "STY", "ZELLIJ"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .any(|value| !value.is_empty())
+            || terminal_name
+                .is_some_and(|value| value.starts_with("screen") || value.starts_with("tmux"));
+        Self {
+            term,
+            no_color: std::env::var_os("NO_COLOR"),
+            locale,
+            color_term: std::env::var_os("COLORTERM"),
+            color_fg_bg: std::env::var_os("COLORFGBG"),
+            ci: std::env::var_os("CI"),
+            term_program: std::env::var_os("TERM_PROGRAM"),
+            vte_version: std::env::var_os("VTE_VERSION"),
+            wt_session: std::env::var_os("WT_SESSION"),
+            domterm: std::env::var_os("DOMTERM"),
+            konsole_version: std::env::var_os("KONSOLE_VERSION"),
+            multiplexer,
+        }
+    }
+}
+
+/// The color capability that the output destination can safely use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ColorDepth {
+    /// Do not print ANSI color sequences.
+    None,
+    /// Use the semantic ANSI fallback colors.
+    Ansi16,
+    /// Use ANSI colors selected for a light terminal background.
+    Ansi16Light,
+    /// Use 24-bit color for semantic accents.
+    Truecolor,
+}
+
+/// The progress output allowed by the destination and its environment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProgressMode {
+    /// Do not print a progress line, as in CI.
+    Off,
+    /// Print one static ASCII hint when animation is unavailable.
+    StaticLine,
+    /// Animate the approved waiting dots on terminal stderr.
+    Animated,
+}
+
+/// Terminal styling allowed by the output destination and its environment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OutputStyle {
+    /// Whether the approved UTF-8 symbols and table frames can be shown.
+    pub unicode: bool,
+    /// The color depth allowed for state words, symbols, and value roles.
+    pub color: ColorDepth,
+    /// Whether the terminal is known to support OSC 8 hyperlinks.
+    pub hyperlinks: bool,
+    /// Whether to show no progress, a static hint, or animated dots.
+    pub progress: ProgressMode,
+}
+
+impl OutputStyle {
+    /// Detect styling from this output stream, `TERM`, `NO_COLOR`, and the effective locale.
+    #[must_use]
+    pub fn detect(is_terminal: bool) -> Self {
+        Self::from_environment(is_terminal, &TerminalEnvironment::detect())
+    }
+
+    /// Select progress output from both output streams and the command's output mode.
+    ///
+    /// Animated dots need a UTF-8 terminal on stderr and a terminal on stdout. JSON output,
+    /// pipes, `NO_COLOR`, dumb terminals, and non-UTF-8 locales use one plain stderr line;
+    /// CI omits progress.
+    #[must_use]
+    pub fn for_progress(
+        stdout_is_terminal: bool,
+        stderr_is_terminal: bool,
+        json_output: bool,
+    ) -> Self {
+        Self::for_progress_with_environment(
+            stdout_is_terminal,
+            stderr_is_terminal,
+            json_output,
+            &TerminalEnvironment::detect(),
+        )
+    }
+
+    /// Apply stream and JSON rules to a supplied environment snapshot.
+    fn for_progress_with_environment(
+        stdout_is_terminal: bool,
+        stderr_is_terminal: bool,
+        json_output: bool,
+        environment: &TerminalEnvironment,
+    ) -> Self {
+        let mut style = Self::from_environment(stderr_is_terminal, environment);
+        if style.progress == ProgressMode::Animated && (!stdout_is_terminal || json_output) {
+            style.progress = ProgressMode::StaticLine;
+        }
+        style
+    }
+
+    /// Detect every feature from one environment snapshot and one output stream.
+    #[must_use]
+    pub(crate) fn from_environment(is_terminal: bool, environment: &TerminalEnvironment) -> Self {
+        let usable_term = environment
+            .term
+            .as_deref()
+            .is_some_and(|term| !term.is_empty() && term != "dumb");
+        let no_color = environment
+            .no_color
+            .as_deref()
+            .is_some_and(|value| !value.is_empty());
+        let utf8_locale = environment.locale.as_deref().is_some_and(|value| {
+            let locale = value.to_string_lossy().to_ascii_lowercase();
+            locale.contains("utf-8") || locale.contains("utf8")
+        });
+        let enabled = is_terminal && usable_term && utf8_locale && !no_color;
+        let ci = environment
+            .ci
+            .as_deref()
+            .is_some_and(|value| !value.is_empty());
+        let truecolor = enabled
+            && !ci
+            && environment.color_term.as_deref().is_some_and(|value| {
+                let value = value.to_string_lossy();
+                value.eq_ignore_ascii_case("truecolor") || value.eq_ignore_ascii_case("24bit")
+            });
+        let color = if !enabled {
+            ColorDepth::None
+        } else if truecolor {
+            ColorDepth::Truecolor
+        } else if has_light_background(environment.color_fg_bg.as_deref()) {
+            ColorDepth::Ansi16Light
+        } else {
+            ColorDepth::Ansi16
+        };
+        let progress = if ci {
+            ProgressMode::Off
+        } else if enabled {
+            ProgressMode::Animated
+        } else {
+            ProgressMode::StaticLine
+        };
+        let hyperlinks = enabled && !ci && supports_hyperlinks(environment);
+        Self {
+            unicode: enabled,
+            color,
+            hyperlinks,
+            progress,
+        }
+    }
+}
+
+/// Return whether `COLORFGBG` names a standard light background color.
+fn has_light_background(value: Option<&OsStr>) -> bool {
+    value
+        .and_then(OsStr::to_str)
+        .and_then(|value| value.rsplit(';').next())
+        .and_then(|value| value.parse::<u8>().ok())
+        .is_some_and(|index| matches!(index, 7 | 15))
+}
+
+/// Return whether known terminal markers identify OSC 8 support.
+fn supports_hyperlinks(environment: &TerminalEnvironment) -> bool {
+    if environment.multiplexer {
+        return false;
+    }
+    let program = environment
+        .term_program
+        .as_deref()
+        .map(OsStr::to_string_lossy);
+    let program_supports_links = program.is_some_and(|program| {
+        matches!(
+            program.as_ref(),
+            "Hyper" | "iTerm.app" | "terminology" | "WezTerm" | "vscode" | "Ghostty"
+        )
+    });
+    let term_supports_links = environment
+        .term
+        .as_deref()
+        .and_then(OsStr::to_str)
+        .is_some_and(|term| matches!(term, "xterm-kitty" | "xterm-ghostty" | "xterm-wezterm"));
+    let vte_supports_links = environment
+        .vte_version
+        .as_deref()
+        .and_then(|version| version.to_string_lossy().parse::<u32>().ok())
+        .is_some_and(|version| version >= 5000);
+    program_supports_links
+        || term_supports_links
+        || vte_supports_links
+        || environment
+            .wt_session
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        || environment
+            .domterm
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        || environment
+            .konsole_version
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+}
+
+/// Return one approved mark or its ASCII fallback.
+#[must_use]
+pub const fn glyph(mark: Glyph, unicode: bool) -> &'static str {
+    match (mark, unicode) {
+        (Glyph::Done, true) => "✓",
+        (Glyph::Failed, true) => "✗",
+        (Glyph::State, true) => "●",
+        (Glyph::Waiting, true) => "…",
+        (Glyph::Next, true) => "→",
+        (Glyph::Next, false) => "->",
+        (_, false) => "",
+    }
+}
+
+/// Return the ANSI color for a semantic accent, with the approved truecolor palette.
+#[must_use]
+pub const fn color_prefix(tone: Tone, truecolor: bool) -> &'static str {
+    tone_color_prefix(
+        tone,
+        if truecolor {
+            ColorDepth::Truecolor
+        } else {
+            ColorDepth::Ansi16
+        },
+    )
+}
+
+/// Return the prefix for one state color at the selected terminal color depth.
+#[must_use]
+pub const fn tone_color_prefix(tone: Tone, depth: ColorDepth) -> &'static str {
+    match (tone, depth) {
+        (_, ColorDepth::None) => "",
+        (Tone::Good, ColorDepth::Truecolor) => "\u{1b}[38;2;34;136;42m",
+        (Tone::Idle, ColorDepth::Truecolor) => "\u{1b}[38;2;35;130;138m",
+        (Tone::Attention, ColorDepth::Truecolor) => "\u{1b}[38;2;137;116;34m",
+        (Tone::Failure, ColorDepth::Truecolor) => "\u{1b}[38;2;218;54;54m",
+        (Tone::Good, ColorDepth::Ansi16) => "\u{1b}[92m",
+        (Tone::Idle, ColorDepth::Ansi16) => "\u{1b}[96m",
+        (Tone::Attention, ColorDepth::Ansi16) => "\u{1b}[93m",
+        (Tone::Failure, ColorDepth::Ansi16) => "\u{1b}[91m",
+        (Tone::Good, ColorDepth::Ansi16Light) => "\u{1b}[32m",
+        (Tone::Idle, ColorDepth::Ansi16Light) => "\u{1b}[36m",
+        (Tone::Attention, ColorDepth::Ansi16Light) => "\u{1b}[33m",
+        (Tone::Failure, ColorDepth::Ansi16Light) => "\u{1b}[31m",
+    }
+}
+
+/// Return the prefix for one value role at the selected terminal color depth.
+#[must_use]
+pub const fn role_color_prefix(role: ColorRole, depth: ColorDepth) -> &'static str {
+    match (role, depth) {
+        (_, ColorDepth::None) => "",
+        (ColorRole::Name, ColorDepth::Truecolor) => "\u{1b}[38;2;52;117;207m",
+        (ColorRole::Size, ColorDepth::Truecolor) => "\u{1b}[38;2;181;56;222m",
+        (ColorRole::Address, ColorDepth::Truecolor) => "\u{1b}[38;2;33;132;108m",
+        (ColorRole::Path, ColorDepth::Truecolor) => "\u{1b}[38;2;169;101;42m",
+        (ColorRole::Name, ColorDepth::Ansi16) => "\u{1b}[94m",
+        (ColorRole::Size, ColorDepth::Ansi16) => "\u{1b}[95m",
+        (ColorRole::Address, ColorDepth::Ansi16) => "\u{1b}[96m",
+        (ColorRole::Path, ColorDepth::Ansi16) => "\u{1b}[93m",
+        (ColorRole::Name, ColorDepth::Ansi16Light) => "\u{1b}[34m",
+        (ColorRole::Size, ColorDepth::Ansi16Light) => "\u{1b}[35m",
+        (ColorRole::Address, ColorDepth::Ansi16Light) => "\u{1b}[36m",
+        (ColorRole::Path, ColorDepth::Ansi16Light) => "\u{1b}[33m",
+    }
+}
+
+/// Return the state represented by a complete state word.
+#[must_use]
+pub fn state_tone(word: &str) -> Option<Tone> {
+    match word.to_ascii_lowercase().as_str() {
+        "running" | "ready" | "connected" | "granted" | "done" | "active" | "healthy" => {
+            Some(Tone::Good)
+        }
+        "stopped" | "idle" | "unknown" | "disconnected" | "off" | "disabled" => Some(Tone::Idle),
+        "waiting" | "pending" | "unavailable" | "starting" | "updating" => Some(Tone::Attention),
+        "failed" | "failure" | "refused" | "restarting" | "denied" | "error" => Some(Tone::Failure),
+        _ => None,
+    }
+}
+
+/// Find the color role named by a human-readable field label.
+#[must_use]
+pub fn role_for_label(label: &str, value: &str) -> Option<ColorRole> {
+    let normalized: String = label
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .flat_map(char::to_lowercase)
+        .collect();
+    match normalized.as_str() {
+        "server" if !looks_like_address(value) => Some(ColorRole::Name),
+        "server" => Some(ColorRole::Address),
+        "command" if looks_like_path(value) => Some(ColorRole::Path),
+        "peer" | "node" | "device" | "machine" | "user" | "owner" | "host"
+            if !looks_like_address(value) =>
+        {
+            Some(ColorRole::Name)
+        }
+        _ if normalized.contains("name") || normalized.contains("hostname") => {
+            Some(ColorRole::Name)
+        }
+        _ if normalized.contains("size")
+            || normalized.ends_with("bytes")
+            || matches!(normalized.as_str(), "disk" | "storage" | "memory") =>
+        {
+            Some(ColorRole::Size)
+        }
+        _ if normalized.contains("address")
+            || normalized.contains("endpoint")
+            || normalized.contains("origin")
+            || normalized.contains("url")
+            || normalized == "ip"
+            || normalized.starts_with("ipv") =>
+        {
+            Some(ColorRole::Address)
+        }
+        _ if normalized.contains("path")
+            || matches!(normalized.as_str(), "file" | "directory" | "socket") =>
+        {
+            Some(ColorRole::Path)
+        }
+        _ => None,
+    }
+}
+
+/// Color state words in ordinary human text without changing the words or punctuation.
+#[must_use]
+pub fn style_state_words(text: &str, depth: ColorDepth) -> String {
+    if depth == ColorDepth::None {
+        return text.to_owned();
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut token_start = None;
+    let mut index = 0;
+    while index < text.len() {
+        let rest = &text[index..];
+        if rest.starts_with("https://") || rest.starts_with("http://") {
+            if let Some(start) = token_start.take() {
+                push_state_token(&mut output, &text[start..index], depth);
+            }
+            let end = rest
+                .char_indices()
+                .find(|(_, character)| character.is_whitespace())
+                .map_or(text.len(), |(offset, _)| index + offset);
+            output.push_str(&text[index..end]);
+            index = end;
+            continue;
+        }
+        let Some(character) = rest.chars().next() else {
+            break;
+        };
+        if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+            token_start.get_or_insert(index);
+        } else if let Some(start) = token_start.take() {
+            push_state_token(&mut output, &text[start..index], depth);
+            output.push_str(&text[index..index + character.len_utf8()]);
+        } else {
+            output.push_str(&text[index..index + character.len_utf8()]);
+        }
+        index += character.len_utf8();
+    }
+    if let Some(start) = token_start {
+        push_state_token(&mut output, &text[start..], depth);
+    }
+    output
+}
+
+/// Add one state word and its semantic color to a rendered sentence.
+fn push_state_token(output: &mut String, token: &str, depth: ColorDepth) {
+    if let Some(tone) = state_tone(token) {
+        output.push_str(tone_color_prefix(tone, depth));
+        output.push_str(token);
+        output.push_str(RESET);
+    } else {
+        output.push_str(token);
+    }
+}
+
+/// Return whether a server field contains an address rather than a display name.
+fn looks_like_address(value: &str) -> bool {
+    value.starts_with("https://")
+        || value.starts_with("http://")
+        || value.parse::<std::net::IpAddr>().is_ok()
+        || value.contains(':')
+}
+
+/// Return whether a complete field value names a filesystem path.
+fn looks_like_path(value: &str) -> bool {
+    value.starts_with('/') || value.starts_with("~/") || value.starts_with("./")
+}
+
+/// Color a pre-laid-out field value while keeping state words more specific.
+fn style_field_value(value: &str, role: Option<ColorRole>, depth: ColorDepth) -> String {
+    if depth == ColorDepth::None {
+        return value.to_owned();
+    }
+    match role {
+        Some(role) => format!("{}{value}{RESET}", role_color_prefix(role, depth)),
+        None => style_state_words(value, depth),
+    }
+}
+
+/// Apply one semantic color role to a value outside the shared result renderer.
+#[must_use]
+pub fn style_role_value(value: &str, role: ColorRole, depth: ColorDepth) -> String {
+    style_field_value(value, Some(role), depth)
+}
+
+/// Color state words and recognized label/value rows in an already aligned block.
+#[must_use]
+pub fn style_preformatted(text: &str, depth: ColorDepth) -> String {
+    if depth == ColorDepth::None {
+        return text.to_owned();
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut table_header: Option<Vec<(String, usize)>> = None;
+    for line in text.split_inclusive('\n') {
+        let (line, newline) = line
+            .strip_suffix('\n')
+            .map_or((line, ""), |line| (line, "\n"));
+        if let Some(header) = parse_table_header(line) {
+            output.push_str(line);
+            table_header = Some(header);
+        } else if is_table_rule(line) || line.trim().is_empty() {
+            output.push_str(line);
+            table_header = None;
+        } else if let Some(header) = &table_header {
+            output.push_str(&style_table_row(line, header, depth));
+        } else {
+            output.push_str(&style_preformatted_line(line, depth));
+        }
+        output.push_str(newline);
+    }
+    output
+}
+
+/// Read role names and display-column starts from a wide-spaced table heading.
+fn parse_table_header(line: &str) -> Option<Vec<(String, usize)>> {
+    let (_, content, _) = panel_content(line).unwrap_or(("", line, ""));
+    if !is_uppercase_heading(content) {
+        return None;
+    }
+    let bytes = content.as_bytes();
+    let mut cells = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b' ' {
+            index += 1;
+            continue;
+        }
+        let run_start = index;
+        while bytes.get(index) == Some(&b' ') {
+            index += 1;
+        }
+        if index - run_start >= GAP {
+            let label = content[start..run_start].trim();
+            if !label.is_empty() {
+                cells.push((label.to_owned(), terminal_width(&content[..start])));
+            }
+            start = index;
+        }
+    }
+    let label = content[start..].trim();
+    if !label.is_empty() {
+        cells.push((label.to_owned(), terminal_width(&content[..start])));
+    }
+    (cells.len() >= 2).then_some(cells)
+}
+
+/// Keep the table frame rule unchanged and end the current table after it.
+fn is_table_rule(line: &str) -> bool {
+    line.chars()
+        .any(|character| matches!(character, '┌' | '└' | '─'))
+}
+
+/// Color each role-bearing cell while preserving its aligned padding and frame.
+fn style_table_row(line: &str, header: &[(String, usize)], depth: ColorDepth) -> String {
+    let (prefix, content, suffix) = panel_content(line).unwrap_or(("", line, ""));
+    let mut output = String::with_capacity(line.len() + 32);
+    output.push_str(prefix);
+    let mut cursor = 0;
+    for (index, (label, start_column)) in header.iter().enumerate() {
+        let end_column = header.get(index + 1).map_or_else(
+            || terminal_width(content),
+            |(_, next)| next.saturating_sub(GAP),
+        );
+        let start_byte = byte_at_column(content, *start_column);
+        let end_byte = byte_at_column(content, end_column.max(*start_column));
+        if start_byte < cursor || end_byte < start_byte || end_byte > content.len() {
+            continue;
+        }
+        output.push_str(&content[cursor..start_byte]);
+        let cell = &content[start_byte..end_byte];
+        let value = cell.trim_matches(' ');
+        if value.is_empty() {
+            output.push_str(cell);
+            cursor = end_byte;
+            continue;
+        }
+        let leading = cell.len() - cell.trim_start_matches(' ').len();
+        let trailing = cell.len() - cell.trim_end_matches(' ').len();
+        output.push_str(&cell[..leading]);
+        output.push_str(&style_field_value(
+            value,
+            role_for_label(label, value),
+            depth,
+        ));
+        output.push_str(&cell[cell.len().saturating_sub(trailing)..]);
+        cursor = end_byte;
+    }
+    output.push_str(&content[cursor..]);
+    output.push_str(suffix);
+    output
+}
+
+/// Find the byte offset at one visible display column in plain table text.
+fn byte_at_column(text: &str, column: usize) -> usize {
+    let mut width = 0;
+    for (index, character) in text.char_indices() {
+        if width >= column {
+            return index;
+        }
+        width += character.width().unwrap_or(0);
+    }
+    text.len()
+}
+
+/// Color one pair line without counting ANSI escapes as terminal columns.
+fn style_preformatted_line(line: &str, depth: ColorDepth) -> String {
+    let (prefix, content, suffix) = panel_content(line).unwrap_or(("", line, ""));
+    if content.trim().is_empty() || is_uppercase_heading(content) {
+        return line.to_owned();
+    }
+    let bytes = content.as_bytes();
+    let separator = bytes.windows(2).position(|pair| pair == b"  ");
+    let Some(separator) = separator else {
+        return style_state_words(line, depth);
+    };
+    let mut value_start = separator;
+    while bytes.get(value_start) == Some(&b' ') {
+        value_start += 1;
+    }
+    let label = content[..separator].trim();
+    let padded_value = &content[value_start..];
+    let value = padded_value.trim_end_matches(' ');
+    let trailing = &padded_value[value.len()..];
+    let role = role_for_label(label, value);
+    let styled = style_field_value(value, role, depth);
+    let mut output = String::with_capacity(line.len() + styled.len());
+    output.push_str(prefix);
+    output.push_str(&content[..value_start]);
+    output.push_str(&styled);
+    output.push_str(trailing);
+    output.push_str(suffix);
+    output
+}
+
+/// Split a framed row into its visible content and its unchanged border characters.
+fn panel_content(line: &str) -> Option<(&str, &str, &str)> {
+    let start = line.find('│')? + '│'.len_utf8();
+    let end = line.rfind('│')?;
+    if end < start {
+        return None;
+    }
+    Some((&line[..start], &line[start..end], &line[end..]))
+}
+
+/// Keep uppercase table headings plain.
+fn is_uppercase_heading(text: &str) -> bool {
+    let text = text.trim();
+    text.chars().any(|character| character.is_ascii_uppercase())
+        && !text.chars().any(|character| character.is_ascii_lowercase())
+}
+
+/// Render aligned label/value rows and color each value by its field role.
+#[must_use]
+pub fn styled_pairs(
+    rows: &[(&str, String)],
+    indent: usize,
+    width: usize,
+    depth: ColorDepth,
+) -> String {
+    let label_width = rows
+        .iter()
+        .map(|(label, _)| UnicodeWidthStr::width(*label))
+        .max()
+        .unwrap_or(0);
+    let value_column = indent + label_width + GAP;
+    let room = width.saturating_sub(value_column).max(12);
+    let mut output = String::new();
+    for (label, value) in rows {
+        let role = role_for_label(label, value);
+        for (index, line) in wrap(value, room).iter().enumerate() {
+            output.push_str(&" ".repeat(if index == 0 { indent } else { value_column }));
+            if index == 0 {
+                output.push_str(label);
+                output.push_str(&" ".repeat(label_width - UnicodeWidthStr::width(*label) + GAP));
+            }
+            output.push_str(&style_field_value(line, role, depth));
+            output.push('\n');
+        }
+    }
+    output
+}
+
+/// Render a bordered table and color values by their column names or state words.
+#[must_use]
+pub fn styled_terminal_table(
+    header: &[&str],
+    rows: &[Vec<String>],
+    indent: usize,
+    width: usize,
+    unicode: bool,
+    depth: ColorDepth,
+) -> String {
+    let tint = |column: usize, text: &str| {
+        if let Some(tone) = state_tone(text) {
+            return nonempty_color(tone_color_prefix(tone, depth));
+        }
+        header
+            .get(column)
+            .and_then(|label| role_for_label(label, text))
+            .map(|role| role_color_prefix(role, depth))
+            .and_then(nonempty_color)
+    };
+    let body = table(
+        header,
+        rows,
+        0,
+        width.saturating_sub(indent + if unicode { 4 } else { 0 }),
+        Some(&tint),
+    );
+    let framed = panel(&body, indent, width, unicode);
+    if framed.contains('\u{1b}') {
+        framed
+    } else {
+        style_preformatted(&framed, depth)
+    }
+}
+
+/// Return no tint when styling is disabled.
+fn nonempty_color(color: &'static str) -> Option<&'static str> {
+    (!color.is_empty()).then_some(color)
+}
+
+/// Return the standard next-step progress dots for one animation frame.
+#[must_use]
+pub const fn progress_dots(frame: usize) -> &'static str {
+    match frame % 3 {
+        0 => ".",
+        1 => "..",
+        _ => "...",
+    }
+}
+
+/// Add OSC 8 links to visible HTTP URLs without changing their visible text.
+#[must_use]
+pub fn hyperlink_urls(text: &str, enabled: bool) -> String {
+    if !enabled {
+        return text.to_owned();
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut start = 0;
+    for (index, character) in text.char_indices() {
+        if character.is_whitespace() {
+            output.push_str(&hyperlink_token(&text[start..index]));
+            output.push(character);
+            start = index + character.len_utf8();
+        }
+    }
+    output.push_str(&hyperlink_token(&text[start..]));
+    output
+}
+
+/// Link one safe URL token and leave sentence punctuation outside the link.
+fn hyperlink_token(token: &str) -> String {
+    let (color, visible, color_suffix) = split_color_wrapper(token).unwrap_or(("", token, ""));
+    let end = visible
+        .trim_end_matches(['.', ',', ';', ':', '!', '?'])
+        .len();
+    let (url, suffix) = visible.split_at(end);
+    let safe = (url.starts_with("https://") || url.starts_with("http://"))
+        && url.len() <= 2048
+        && url
+            .as_bytes()
+            .iter()
+            .all(|byte| (0x21..=0x7e).contains(byte))
+        && url
+            .split_once("://")
+            .is_some_and(|(_, authority)| !authority.is_empty());
+    if !safe {
+        return token.to_owned();
+    }
+    if color.is_empty() {
+        format!("\u{1b}]8;;{url}\u{1b}\\{url}\u{1b}]8;;\u{1b}\\{suffix}")
+    } else {
+        format!(
+            "\u{1b}]8;;{url}\u{1b}\\{color}{url}{RESET}\u{1b}]8;;\u{1b}\\{suffix}{color_suffix}"
+        )
+    }
+}
+
+/// Split one value wrapped in a single ANSI color and reset.
+fn split_color_wrapper(text: &str) -> Option<(&str, &str, &str)> {
+    if !text.starts_with("\u{1b}[") {
+        return None;
+    }
+    let color_end = text.find('m')? + 1;
+    let reset_start = text.rfind(RESET)?;
+    if reset_start < color_end {
+        return None;
+    }
+    Some((
+        &text[..color_end],
+        &text[color_end..reset_start],
+        &text[reset_start + RESET.len()..],
+    ))
+}
 
 /// Render rows as an aligned table indented by `indent` columns and fitted to `width`.
 ///
@@ -258,32 +1050,29 @@ pub fn interactive(is_terminal: bool) -> bool {
 /// Use terminal glyphs only when the effective locale declares UTF-8.
 #[must_use]
 pub fn supports_unicode(is_terminal: bool) -> bool {
-    interactive(is_terminal)
-        && ["LC_ALL", "LC_CTYPE", "LANG"]
-            .into_iter()
-            .filter_map(std::env::var_os)
-            .find(|locale| !locale.is_empty())
-            .is_some_and(|locale| {
-                let locale = locale.to_string_lossy().to_ascii_lowercase();
-                locale.contains("utf-8") || locale.contains("utf8")
-            })
+    OutputStyle::detect(is_terminal).unicode
 }
 
-/// Put a list marker on each item's first line and align its continuations.
+/// Put a next-action arrow on each item's first line and align its continuations.
 #[must_use]
-pub fn bullets(items: &[String], indent: usize, width: usize, unicode: bool) -> String {
+pub fn next_steps(items: &[String], indent: usize, width: usize, unicode: bool) -> String {
     use std::fmt::Write as _;
 
-    let marker = if unicode { "•" } else { "-" };
+    let marker = glyph(Glyph::Next, unicode);
+    let marker_width = marker.width();
+    let prefix_width = marker_width + 1;
     let margin = " ".repeat(indent);
     let mut out = String::new();
     for item in items {
-        for (index, line) in wrap(item, width.saturating_sub(indent + 2))
+        for (index, line) in wrap(item, width.saturating_sub(indent + prefix_width))
             .iter()
             .enumerate()
         {
-            let prefix = if index == 0 { marker } else { " " };
-            let _ = writeln!(out, "{margin}{prefix} {line}");
+            if index == 0 {
+                let _ = writeln!(out, "{margin}{marker} {line}");
+            } else {
+                let _ = writeln!(out, "{margin}{}{line}", " ".repeat(prefix_width));
+            }
         }
     }
     out
@@ -295,7 +1084,7 @@ pub fn bullets(items: &[String], indent: usize, width: usize, unicode: bool) -> 
 pub fn panel(body: &str, indent: usize, width: usize, unicode: bool) -> String {
     use std::fmt::Write as _;
 
-    let content = body.lines().map(UnicodeWidthStr::width).max().unwrap_or(0);
+    let content = body.lines().map(terminal_width).max().unwrap_or(0);
     if !unicode || content == 0 || content + indent + 4 > width {
         let margin = " ".repeat(indent);
         let mut plain = String::new();
@@ -308,11 +1097,43 @@ pub fn panel(body: &str, indent: usize, width: usize, unicode: bool) -> String {
     let rule = "─".repeat(content + 2);
     let mut out = format!("{margin}┌{rule}┐\n");
     for line in body.lines() {
-        let padding = " ".repeat(content - line.width());
+        let padding = " ".repeat(content.saturating_sub(terminal_width(line)));
         let _ = writeln!(out, "{margin}│ {line}{padding} │");
     }
     let _ = writeln!(out, "{margin}└{rule}┘");
     out
+}
+
+/// Count display columns while ignoring ANSI and OSC terminal controls.
+fn terminal_width(text: &str) -> usize {
+    let mut width = 0;
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character != '\u{1b}' {
+            width += character.width().unwrap_or(0);
+            continue;
+        }
+        match characters.next() {
+            Some('[') => {
+                for control in characters.by_ref() {
+                    if ('@'..='~').contains(&control) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                let mut previous_escape = false;
+                for control in characters.by_ref() {
+                    if control == '\u{7}' || (previous_escape && control == '\\') {
+                        break;
+                    }
+                    previous_escape = control == '\u{1b}';
+                }
+            }
+            Some(_) | None => {}
+        }
+    }
+    width
 }
 
 /// Render an aligned table in a frame on a Unicode terminal.
@@ -394,7 +1215,11 @@ pub fn age(seconds: u64) -> String {
 mod tests {
     //! Pins the output shared by the CLI and plugin presenters.
 
-    use super::{age, bullets, bytes, pairs, table, terminal_table, truncate, wrap};
+    use super::{
+        ColorDepth, ColorRole, Glyph, OutputStyle, ProgressMode, TerminalEnvironment, Tone, age,
+        bytes, color_prefix, glyph, hyperlink_urls, next_steps, pairs, panel, progress_dots,
+        role_color_prefix, styled_pairs, table, terminal_table, tone_color_prefix, truncate, wrap,
+    };
 
     fn rows(items: &[&[&str]]) -> Vec<Vec<String>> {
         items
@@ -478,14 +1303,291 @@ mod tests {
         );
     }
 
+    /// ANSI accents do not change the width of a framed panel.
+    #[test]
+    fn panel_width_ignores_ansi_color_sequences() {
+        assert_eq!(
+            panel("\u{1b}[92mhello\u{1b}[0m\nx", 0, 80, true),
+            "┌───────┐\n│ \u{1b}[92mhello\u{1b}[0m │\n│ x     │\n└───────┘\n"
+        );
+    }
+
     /// Long copyable values stay intact even if the line has to overflow.
     #[test]
     fn wrapping_preserves_commands_and_urls() {
         let url = "https://server.example.org/#join=fake-code";
         assert_eq!(wrap(&format!("Open {url}"), 20), ["Open", url]);
         assert_eq!(
-            bullets(&["Run this command again".to_owned()], 0, 16, false),
-            "- Run this\n  command again\n"
+            next_steps(&["Run this command again".to_owned()], 0, 16, false),
+            "-> Run this\n   command again\n"
+        );
+        assert_eq!(
+            next_steps(&["Run this command again".to_owned()], 0, 16, true),
+            "→ Run this\n  command again\n"
+        );
+    }
+
+    /// One symbol table supplies every state and next-action mark, with a useful ASCII fallback.
+    #[test]
+    fn glyphs_have_one_utf8_set_and_one_ascii_fallback() {
+        assert_eq!(glyph(Glyph::Done, true), "✓");
+        assert_eq!(glyph(Glyph::Failed, true), "✗");
+        assert_eq!(glyph(Glyph::State, true), "●");
+        assert_eq!(glyph(Glyph::Waiting, true), "…");
+        assert_eq!(glyph(Glyph::Next, true), "→");
+        assert_eq!(glyph(Glyph::Done, false), "");
+        assert_eq!(glyph(Glyph::Failed, false), "");
+        assert_eq!(glyph(Glyph::State, false), "");
+        assert_eq!(glyph(Glyph::Waiting, false), "");
+        assert_eq!(glyph(Glyph::Next, false), "->");
+        assert_eq!(progress_dots(0), ".");
+        assert_eq!(progress_dots(1), "..");
+        assert_eq!(progress_dots(2), "...");
+        assert_eq!(progress_dots(3), ".");
+    }
+
+    /// The approved fallback applies to color and Unicode together.
+    #[test]
+    fn terminal_style_uses_utf8_only_for_a_suitable_tty() {
+        let terminal = TerminalEnvironment {
+            term: Some("xterm-256color".into()),
+            locale: Some("en_US.UTF-8".into()),
+            ..TerminalEnvironment::default()
+        };
+        let styled = OutputStyle::from_environment(true, &terminal);
+        assert_eq!(
+            styled,
+            OutputStyle {
+                unicode: true,
+                color: ColorDepth::Ansi16,
+                hyperlinks: false,
+                progress: ProgressMode::Animated,
+            }
+        );
+
+        let mut no_color_env = terminal.clone();
+        no_color_env.no_color = Some("1".into());
+        assert_eq!(
+            OutputStyle::from_environment(true, &no_color_env),
+            OutputStyle {
+                unicode: false,
+                color: ColorDepth::None,
+                hyperlinks: false,
+                progress: ProgressMode::StaticLine,
+            }
+        );
+
+        let mut ascii_env = terminal.clone();
+        ascii_env.locale = Some("C".into());
+        assert!(!OutputStyle::from_environment(true, &ascii_env).unicode);
+        assert_eq!(
+            OutputStyle::from_environment(true, &ascii_env).color,
+            ColorDepth::None
+        );
+
+        let pipe = OutputStyle::from_environment(false, &terminal);
+        assert!(
+            !pipe.unicode
+                && pipe.color == ColorDepth::None
+                && pipe.progress == ProgressMode::StaticLine
+        );
+    }
+
+    /// Waiting output animates only when both streams are interactive and the reply is human text.
+    #[test]
+    fn progress_requires_terminal_stdout_and_stderr_and_is_static_for_json() {
+        let terminal = TerminalEnvironment {
+            term: Some("xterm-256color".into()),
+            locale: Some("en_US.UTF-8".into()),
+            ..TerminalEnvironment::default()
+        };
+        assert_eq!(
+            OutputStyle::for_progress_with_environment(true, true, false, &terminal).progress,
+            ProgressMode::Animated
+        );
+        assert_eq!(
+            OutputStyle::for_progress_with_environment(false, true, false, &terminal).progress,
+            ProgressMode::StaticLine
+        );
+        assert_eq!(
+            OutputStyle::for_progress_with_environment(true, false, false, &terminal).progress,
+            ProgressMode::StaticLine
+        );
+        assert_eq!(
+            OutputStyle::for_progress_with_environment(true, true, true, &terminal).progress,
+            ProgressMode::StaticLine
+        );
+
+        let mut no_color = terminal.clone();
+        no_color.no_color = Some("1".into());
+        assert_eq!(
+            OutputStyle::for_progress_with_environment(true, true, false, &no_color).progress,
+            ProgressMode::StaticLine
+        );
+
+        let mut ci = terminal;
+        ci.ci = Some("true".into());
+        assert_eq!(
+            OutputStyle::for_progress_with_environment(true, true, false, &ci).progress,
+            ProgressMode::Off
+        );
+    }
+
+    /// CI keeps the 16-color fallback but omits progress, links, and truecolor.
+    #[test]
+    fn ci_uses_plain_progress_rules_and_sixteen_color_accents() {
+        let environment = TerminalEnvironment {
+            term: Some("xterm-256color".into()),
+            locale: Some("en_US.UTF-8".into()),
+            color_term: Some("truecolor".into()),
+            term_program: Some("iTerm.app".into()),
+            ci: Some("true".into()),
+            ..TerminalEnvironment::default()
+        };
+        assert_eq!(
+            OutputStyle::from_environment(true, &environment),
+            OutputStyle {
+                unicode: true,
+                color: ColorDepth::Ansi16,
+                hyperlinks: false,
+                progress: ProgressMode::Off,
+            }
+        );
+    }
+
+    /// Truecolor is enabled only when the terminal advertises it outside CI.
+    #[test]
+    fn terminal_color_depth_uses_colorterm_when_available() {
+        let environment = TerminalEnvironment {
+            term: Some("xterm-256color".into()),
+            locale: Some("en_US.UTF-8".into()),
+            color_term: Some("24bit".into()),
+            ..TerminalEnvironment::default()
+        };
+        assert_eq!(
+            OutputStyle::from_environment(true, &environment).color,
+            ColorDepth::Truecolor
+        );
+    }
+
+    /// A light background uses normal ANSI colors, and a dark background uses bright colors.
+    #[test]
+    fn colorfgbg_selects_light_and_dark_ansi_palettes() {
+        let light = TerminalEnvironment {
+            term: Some("xterm-256color".into()),
+            locale: Some("en_US.UTF-8".into()),
+            color_fg_bg: Some("0;15".into()),
+            ..TerminalEnvironment::default()
+        };
+        assert_eq!(
+            OutputStyle::from_environment(true, &light).color,
+            ColorDepth::Ansi16Light
+        );
+        assert_eq!(
+            tone_color_prefix(Tone::Good, ColorDepth::Ansi16Light),
+            "\u{1b}[32m"
+        );
+        assert_eq!(
+            role_color_prefix(ColorRole::Path, ColorDepth::Ansi16Light),
+            "\u{1b}[33m"
+        );
+        let dark = TerminalEnvironment {
+            color_fg_bg: Some("15;0".into()),
+            ..light
+        };
+        assert_eq!(
+            OutputStyle::from_environment(true, &dark).color,
+            ColorDepth::Ansi16
+        );
+        assert_eq!(
+            tone_color_prefix(Tone::Good, ColorDepth::Ansi16),
+            "\u{1b}[92m"
+        );
+        assert_eq!(
+            role_color_prefix(ColorRole::Path, ColorDepth::Ansi16),
+            "\u{1b}[93m"
+        );
+    }
+
+    /// State and value roles share one color map and honor the plain mode.
+    #[test]
+    fn state_and_value_roles_use_the_shared_palette() {
+        assert_eq!(
+            tone_color_prefix(Tone::Good, ColorDepth::Truecolor),
+            "\u{1b}[38;2;34;136;42m"
+        );
+        assert_eq!(
+            role_color_prefix(ColorRole::Name, ColorDepth::Truecolor),
+            "\u{1b}[38;2;52;117;207m"
+        );
+        assert_eq!(role_color_prefix(ColorRole::Path, ColorDepth::None), "");
+        assert_eq!(
+            super::role_for_label("Command", "/usr/local/bin/infraternal"),
+            Some(ColorRole::Path)
+        );
+        assert_eq!(
+            super::style_state_words("Mesh is connected, then stopped.", ColorDepth::Ansi16),
+            "Mesh is \u{1b}[92mconnected\u{1b}[0m, then \u{1b}[96mstopped\u{1b}[0m."
+        );
+        let rows = [
+            ("Name", "mesh0".to_owned()),
+            ("Path", "/var/lib/app".to_owned()),
+        ];
+        let rendered = styled_pairs(&rows, 0, 80, ColorDepth::Truecolor);
+        assert!(rendered.contains("\u{1b}[38;2;52;117;207mmesh0\u{1b}[0m"));
+        assert!(rendered.contains("\u{1b}[38;2;169;101;42m/var/lib/app\u{1b}[0m"));
+        assert!(!styled_pairs(&rows, 0, 80, ColorDepth::None).contains('\u{1b}'));
+    }
+
+    /// State words inside a URL stay visible and clickable after sentence coloring.
+    #[test]
+    fn state_word_styling_keeps_urls_intact() {
+        let text = "Connected to https://mesh.example/connected.";
+        let colored = super::style_state_words(text, ColorDepth::Truecolor);
+        assert!(colored.contains("\u{1b}[38;2;34;136;42mConnected\u{1b}[0m"));
+        assert!(colored.contains("https://mesh.example/connected."));
+        assert!(!colored.contains("https://mesh.example/\u{1b}"));
+        let linked = hyperlink_urls(&colored, true);
+        assert!(linked.contains(
+            "\u{1b}]8;;https://mesh.example/connected\u{1b}\\https://mesh.example/connected\u{1b}]8;;\u{1b}\\."
+        ));
+    }
+
+    /// Known terminals can use links; multiplexers stay plain without a feature query.
+    #[test]
+    fn hyperlink_detection_is_conservative_and_respects_multiplexers() {
+        let environment = TerminalEnvironment {
+            term: Some("xterm-256color".into()),
+            locale: Some("en_US.UTF-8".into()),
+            term_program: Some("WezTerm".into()),
+            ..TerminalEnvironment::default()
+        };
+        assert!(OutputStyle::from_environment(true, &environment).hyperlinks);
+        let mut mux = environment;
+        mux.multiplexer = true;
+        assert!(!OutputStyle::from_environment(true, &mux).hyperlinks);
+    }
+
+    /// Truecolor accents have a stable 16-color fallback.
+    #[test]
+    fn semantic_colors_use_truecolor_only_when_supported() {
+        assert_eq!(color_prefix(Tone::Good, false), "\u{1b}[92m");
+        assert_eq!(color_prefix(Tone::Good, true), "\u{1b}[38;2;34;136;42m");
+        assert_eq!(color_prefix(Tone::Failure, false), "\u{1b}[91m");
+    }
+
+    /// OSC 8 links preserve visible URLs and leave unsafe or plain output unchanged.
+    #[test]
+    fn hyperlinks_keep_the_url_visible_and_have_a_plain_fallback() {
+        let text = "Open https://example.org/join?code=sample.";
+        assert_eq!(
+            hyperlink_urls(text, true),
+            "Open \u{1b}]8;;https://example.org/join?code=sample\u{1b}\\https://example.org/join?code=sample\u{1b}]8;;\u{1b}\\."
+        );
+        assert_eq!(hyperlink_urls(text, false), text);
+        assert_eq!(
+            hyperlink_urls("Open https://bad\u{1b}host", true),
+            "Open https://bad\u{1b}host"
         );
     }
 

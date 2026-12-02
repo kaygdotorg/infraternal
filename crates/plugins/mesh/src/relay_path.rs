@@ -34,13 +34,114 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 #[cfg(target_os = "linux")]
+impl crate::node::Node {
+    /// Whether this node's selected engine may start relayed sessions from both ends of a pair.
+    ///
+    /// Userspace (`GotaTun`) settles crossing starts without disturbing a live session; the
+    /// kernel engine resets the peer to start, so it keeps the lower-key rule.
+    #[must_use]
+    pub(crate) fn relay_starts_from_both_ends(&self) -> bool {
+        matches!(self.engine_kind, crate::node::EngineKind::GotaTun)
+    }
+
+    /// Return a relay callback that starts a handshake through this node's selected engine.
+    /// # Errors
+    /// Reports a stopped or unavailable data plane.
+    pub(crate) fn relay_handshake_starter(
+        &self,
+        peer: &dataplane::Peer,
+    ) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        match self.engine_kind {
+            crate::node::EngineKind::Kernel => {
+                let peer = peer.clone();
+                Ok(Arc::new(move || {
+                    let _ = start_kernel_handshake(&peer);
+                }))
+            }
+            crate::node::EngineKind::GotaTun => Ok(self
+                .gotatun
+                .as_ref()
+                .ok_or(io::ErrorKind::NotConnected)?
+                .handshake_starter(peer.key, peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?)),
+        }
+    }
+
+    /// Return a callback that preserves a completed session or clears an incomplete relay
+    /// handshake.
+    /// # Errors
+    /// Reports a stopped or unavailable data plane.
+    pub(crate) fn relay_handshake_preparer(
+        &self,
+        peer: &dataplane::Peer,
+    ) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
+        match self.engine_kind {
+            crate::node::EngineKind::Kernel => {
+                let peer = peer.clone();
+                Ok(Arc::new(move || prepare_kernel_handshake(&peer)))
+            }
+            crate::node::EngineKind::GotaTun => Ok(self
+                .gotatun
+                .as_ref()
+                .ok_or(io::ErrorKind::NotConnected)?
+                .handshake_preparer(peer.key, peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?)),
+        }
+    }
+
+    /// Return a relay callback that restores this peer from its accepted Mesh configuration.
+    /// # Errors
+    /// Reports a stopped or unavailable data plane.
+    pub(crate) fn relay_endpoint_restorer(
+        &self,
+        peer: &dataplane::Peer,
+    ) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
+        match self.engine_kind {
+            crate::node::EngineKind::Kernel => {
+                let peer = peer.clone();
+                Ok(Arc::new(move || crate::node::restore_kernel_peer(&peer)))
+            }
+            crate::node::EngineKind::GotaTun => Ok(self
+                .gotatun
+                .as_ref()
+                .ok_or(io::ErrorKind::NotConnected)?
+                .endpoint_restorer(peer.key)),
+        }
+    }
+
+    /// Return a relay callback that sends a fresh handshake to `peer` at its current address,
+    /// even over a live session or an unanswered initiation.
+    /// # Errors
+    /// Reports a stopped or unavailable data plane.
+    pub(crate) fn relay_rehandshake(
+        &self,
+        peer: &dataplane::Peer,
+    ) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        match self.engine_kind {
+            crate::node::EngineKind::Kernel => self.relay_handshake_starter(peer),
+            crate::node::EngineKind::GotaTun => Ok(self
+                .gotatun
+                .as_ref()
+                .ok_or(io::ErrorKind::NotConnected)?
+                .rehandshaker(crate::candidate_walks::active_peer_key(peer))),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl EndpointUpdater for crate::node::Node {
     fn direct_move(&self, peer: &dataplane::Peer) -> io::Result<Option<DirectMove>> {
         self.relay_direct_move(peer)
     }
 
+    fn starts_from_both_ends(&self) -> bool {
+        self.relay_starts_from_both_ends()
+    }
+
     fn handshake_starter(&self, peer: &dataplane::Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
         self.relay_handshake_starter(peer)
+    }
+
+    fn rehandshake(&self, peer: &dataplane::Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        self.relay_rehandshake(peer)
     }
 
     fn handshake_preparer(

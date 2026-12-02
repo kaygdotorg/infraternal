@@ -228,6 +228,11 @@ impl OwnerUpdater {
 }
 
 impl EndpointUpdater for OwnerUpdater {
+    fn starts_from_both_ends(&self) -> bool {
+        self.with_node(|node| Ok(node.relay_starts_from_both_ends()))
+            .unwrap_or(false)
+    }
+
     fn handshake_preparer(
         &self,
         peer: &Peer,
@@ -241,6 +246,10 @@ impl EndpointUpdater for OwnerUpdater {
 
     fn direct_move(&self, peer: &Peer) -> io::Result<Option<DirectMove>> {
         self.with_node(|node| direct_move(node, peer))
+    }
+
+    fn rehandshake(&self, peer: &Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        self.with_node(|node| node.relay_rehandshake(peer))
     }
 
     fn route_mtu_updater(&self, peer: &Peer) -> RouteMtuUpdater {
@@ -590,8 +599,8 @@ impl RelayManager {
         }
     }
 
-    /// Attach the host [`NetworkChanges`] bus so every started [`RelayPaths`] clears
-    /// direct-address back-offs and drops stale handshake proofs on wake or network changes (#580).
+    /// Give started relay paths the host bus for both recovery paths. Store the bus
+    /// without starting the relay runtime while there are no relays to use (D81, #580).
     pub(super) fn set_network_changes(&self, changes: NetworkChanges) {
         lock(&self.state).network_changes = Some(changes);
     }
@@ -1366,10 +1375,10 @@ mod stale_relay_path_review_tests {
         );
     }
 
-    /// Production constructors (`MeshNodePlugin::from_node_at` + `.with_network_changes` ->
+    /// Production constructors (`MeshNodePlugin::from_node_at` ->
     /// `run_paths`) subscribe `RelayPaths` to Slice B's `NetworkChanges` bus so `Wake` clears
     /// direct-address back-offs while `Sleep` leaves them alone (#580, P1-1).
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn production_relay_manager_wires_network_changes_bus() {
         use infraternal_plugin_api::network_change::{NetworkChangeKind, NetworkChanges};
@@ -1403,9 +1412,9 @@ mod stale_relay_path_review_tests {
         };
         let node = crate::node::Node::with_identity_and_store_for_test(identity, store);
         let bus = NetworkChanges::new();
-        let plugin = crate::node_actions::MeshNodePlugin::from_node_at(node, &dir)
-            .with_network_changes(&bus);
+        let plugin = crate::node_actions::MeshNodePlugin::from_node_at(node, &dir, Some(&bus));
         let manager = plugin.relays.as_ref().expect("relay manager");
+        assert!(manager.runtime.get().is_none());
 
         let mut authority = Authority::new();
         let relay = Relay::start(
@@ -1451,7 +1460,7 @@ mod stale_relay_path_review_tests {
             .expect("run_paths installed RelayPaths")
             .running
             .clone();
-        let target: SocketAddr = "198.51.100.21:51820".parse().unwrap();
+        let target: SocketAddr = (Ipv4Addr::LOCALHOST, 51820).into();
         let mut peer = test_peer(22);
         peer.endpoint = Some(target);
         let host = label(NodeId(22));

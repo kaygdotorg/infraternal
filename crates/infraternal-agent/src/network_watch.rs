@@ -13,9 +13,9 @@
 //!   down a healthy server link.
 //! - **macOS:** one `PF_ROUTE` routing socket (`RTM_NEWADDR`, `RTM_DELADDR`,
 //!   `RTM_ADD`, `RTM_DELETE`, `RTM_CHANGE`, `RTM_IFINFO`, ignoring lookups,
-//!   misses, failed requests, and ARP/cloned routes), plus the
-//!   `infraternal-power-events` helper (`sleep`, `wake`, `path`) when present
-//!   beside the running agent binary.
+//!   misses, failed requests, and ARP/cloned routes). Sleep, wake, and path
+//!   notices from `infraternal-power-events` are published onto the same
+//!   [`NetworkChanges`] bus by `infraternal_plugin_mesh::macos_node::underlay`.
 //!
 //! Rapid kernel bursts (for example `ip link set up` followed milliseconds
 //! later by `ip addr add` and a connected route) are coalesced over a short
@@ -70,17 +70,26 @@ pub(crate) fn start(bus: NetworkChanges) -> NetworkWatcher {
 }
 
 /// Wait until a recovery-triggering event (`Wake` or `NetworkChange`) arrives
+/// on `rx` and return it. Pends forever if the bus is closed so `tokio::select!`
+/// callers never busy-loop.
+pub(crate) async fn wait_recovery_event(
+    rx: &mut infraternal_plugin_api::network_change::NetworkChangeReceiver,
+) -> infraternal_plugin_api::network_change::NetworkChange {
+    while let Some(event) = rx.recv().await {
+        if event.kind.is_recovery_trigger() {
+            return event;
+        }
+    }
+    std::future::pending().await
+}
+
+/// Wait until a recovery-triggering event (`Wake` or `NetworkChange`) arrives
 /// on `rx`. Pends forever if the bus is closed so `tokio::select!` callers
 /// never busy-loop.
 pub(crate) async fn wait_recovery_change(
     rx: &mut infraternal_plugin_api::network_change::NetworkChangeReceiver,
 ) {
-    while let Some(event) = rx.recv().await {
-        if event.kind.is_recovery_trigger() {
-            return;
-        }
-    }
-    std::future::pending::<()>().await;
+    let _ = wait_recovery_event(rx).await;
 }
 
 /// Tracks a pending coalesced kernel burst before publishing one event.
@@ -259,6 +268,10 @@ mod linux_filter {
                 }
                 let present = nlmsg_type == RTM_NEWADDR;
                 let prev = state.addrs.insert((ifindex, addr, prefixlen), present);
+                // Keep tombstones bounded when IPv6 privacy addresses rotate (J1552 P3-7).
+                if !present && state.addrs.len() > 256 {
+                    state.addrs.retain(|_, &mut alive| alive);
+                }
                 (prev != Some(present)).then_some(true)
             }
             RTM_NEWROUTE | RTM_DELROUTE => {
@@ -370,14 +383,18 @@ mod linux {
                 if let Some(deadline) = coalescer.deadline() {
                     tokio::select! {
                         biased;
-                        ready = async_fd.readable() => {
-                            let Ok(mut guard) = ready else { return; };
-                            drain(&async_fd, &mut buffer, &mut state, &mut coalescer);
-                            guard.clear_ready();
-                        }
+                        // Poll the coalescing deadline before socket readability so a
+                        // sustained route burst cannot starve the 50 ms cap (J1552 P2-4).
                         () = tokio::time::sleep_until(deadline) => {
                             if let Some(source_changed) = coalescer.take() {
                                 bus.publish(NetworkChangeKind::NetworkChange { source_changed });
+                            }
+                        }
+                        ready = async_fd.readable() => {
+                            let Ok(mut guard) = ready else { return; };
+                            let hit_cap = drain(&async_fd, &mut buffer, &mut state, &mut coalescer);
+                            if !hit_cap {
+                                guard.clear_ready();
                             }
                         }
                     }
@@ -385,36 +402,47 @@ mod linux {
                     let Ok(mut guard) = async_fd.readable().await else {
                         return;
                     };
-                    drain(&async_fd, &mut buffer, &mut state, &mut coalescer);
-                    guard.clear_ready();
+                    let hit_cap = drain(&async_fd, &mut buffer, &mut state, &mut coalescer);
+                    if !hit_cap {
+                        guard.clear_ready();
+                    }
                 }
             }
         }))
     }
 
-    /// Drain all immediately available datagrams from the netlink socket.
+    /// Drain immediately available datagrams from the netlink socket, stopping
+    /// early if the coalescing deadline has already been reached.
     fn drain(
         async_fd: &AsyncFd<OwnedFd>,
         buffer: &mut [u8],
         state: &mut linux_filter::WatchState,
         coalescer: &mut BurstCoalescer,
-    ) {
+    ) -> bool {
         let raw = async_fd.get_ref().as_raw_fd();
         loop {
             match recv(raw, buffer, MsgFlags::MSG_DONTWAIT) {
                 Ok(len @ 1..) => {
+                    let now = tokio::time::Instant::now();
                     if let Some(source_changed) =
                         linux_filter::classify_datagram(&buffer[..len], state)
                     {
-                        coalescer.record(tokio::time::Instant::now(), source_changed);
+                        coalescer.record(now, source_changed);
+                    }
+                    if coalescer.deadline().is_some_and(|deadline| now >= deadline) {
+                        return true;
                     }
                 }
                 Err(nix::errno::Errno::ENOBUFS) => {
+                    let now = tokio::time::Instant::now();
                     state.clear();
-                    coalescer.record(tokio::time::Instant::now(), true);
+                    coalescer.record(now, true);
+                    if coalescer.deadline().is_some_and(|deadline| now >= deadline) {
+                        return true;
+                    }
                 }
                 Err(nix::errno::Errno::EINTR) => {}
-                Ok(0) | Err(_) => break,
+                Ok(0) | Err(_) => return false,
             }
         }
     }
@@ -486,14 +514,18 @@ mod macos {
                 if let Some(deadline) = coalescer.deadline() {
                     tokio::select! {
                         biased;
-                        ready = async_fd.readable() => {
-                            let Ok(mut guard) = ready else { return; };
-                            drain(&async_fd, &mut buffer, &mut coalescer);
-                            guard.clear_ready();
-                        }
+                        // Poll the coalescing deadline before socket readability so a
+                        // sustained route burst cannot starve the 50 ms cap (J1552 P2-4).
                         () = tokio::time::sleep_until(deadline) => {
                             if let Some(source_changed) = coalescer.take() {
                                 bus.publish(NetworkChangeKind::NetworkChange { source_changed });
+                            }
+                        }
+                        ready = async_fd.readable() => {
+                            let Ok(mut guard) = ready else { return; };
+                            let hit_cap = drain(&async_fd, &mut buffer, &mut coalescer);
+                            if !hit_cap {
+                                guard.clear_ready();
                             }
                         }
                     }
@@ -501,25 +533,36 @@ mod macos {
                     let Ok(mut guard) = async_fd.readable().await else {
                         return;
                     };
-                    drain(&async_fd, &mut buffer, &mut coalescer);
-                    guard.clear_ready();
+                    let hit_cap = drain(&async_fd, &mut buffer, &mut coalescer);
+                    if !hit_cap {
+                        guard.clear_ready();
+                    }
                 }
             }
         }))
     }
 
-    /// Drain all immediately available routing messages from the socket.
-    fn drain(async_fd: &AsyncFd<OwnedFd>, buffer: &mut [u8], coalescer: &mut BurstCoalescer) {
+    /// Drain immediately available routing messages from the socket, stopping
+    /// early if the coalescing deadline has already been reached.
+    fn drain(
+        async_fd: &AsyncFd<OwnedFd>,
+        buffer: &mut [u8],
+        coalescer: &mut BurstCoalescer,
+    ) -> bool {
         let raw = async_fd.get_ref().as_raw_fd();
         loop {
             match recv(raw, buffer, MsgFlags::MSG_DONTWAIT) {
                 Ok(len @ 1..) => {
+                    let now = tokio::time::Instant::now();
                     if let Some(source_changed) = classify_route_message(&buffer[..len]) {
-                        coalescer.record(tokio::time::Instant::now(), source_changed);
+                        coalescer.record(now, source_changed);
+                    }
+                    if coalescer.deadline().is_some_and(|deadline| now >= deadline) {
+                        return true;
                     }
                 }
                 Err(nix::errno::Errno::EINTR) => {}
-                Ok(0) | Err(_) => break,
+                Ok(0) | Err(_) => return false,
             }
         }
     }
@@ -528,7 +571,7 @@ mod macos {
 /// Unit tests for Linux netlink message filtering and burst coalescing.
 #[cfg(test)]
 mod tests {
-    use super::{BurstCoalescer, COALESCE_MAX_DELAY, COALESCE_QUIET, linux_filter};
+    use super::{BurstCoalescer, linux_filter};
     use std::time::Duration;
 
     /// Build a synthetic aligned netlink message header + payload.
@@ -634,23 +677,23 @@ mod tests {
         assert_eq!(linux_filter::classify_datagram(&add_new, &mut state), None);
     }
 
-    /// Rapid kernel events merge into one burst, preserve `source_changed`, and never exceed `COALESCE_MAX_DELAY`.
+    /// Rapid kernel events merge into one burst, preserve `source_changed`, and never exceed 50 ms.
     #[tokio::test(start_paused = true)]
     async fn burst_coalescer_merges_and_preserves_source_changed_up_to_cap() {
         let mut coalescer = BurstCoalescer::default();
         let t0 = tokio::time::Instant::now();
         coalescer.record(t0, false);
-        assert_eq!(coalescer.deadline(), Some(t0 + COALESCE_QUIET));
+        assert_eq!(coalescer.deadline(), Some(t0 + Duration::from_millis(25)));
 
-        // Second event 10 ms later extends deadline and upgrades source_changed.
+        // Second event 10 ms later extends deadline by 25 ms and upgrades source_changed.
         let t1 = t0 + Duration::from_millis(10);
         coalescer.record(t1, true);
-        assert_eq!(coalescer.deadline(), Some(t1 + COALESCE_QUIET));
+        assert_eq!(coalescer.deadline(), Some(t1 + Duration::from_millis(25)));
 
-        // Continuous events cannot push the deadline past COALESCE_MAX_DELAY.
+        // Continuous events cannot push the deadline past the 50 ms cap.
         let t2 = t0 + Duration::from_millis(40);
         coalescer.record(t2, false);
-        assert_eq!(coalescer.deadline(), Some(t0 + COALESCE_MAX_DELAY));
+        assert_eq!(coalescer.deadline(), Some(t0 + Duration::from_millis(50)));
         assert_eq!(coalescer.take(), Some(true));
         assert_eq!(coalescer.deadline(), None);
     }

@@ -216,8 +216,8 @@ fn mesh_enrolment_for(
     ))
 }
 
-/// Reuse the service across reconnects, carrying the enrollment into Linux Mesh startup
-/// and the shared host network-change bus into the Mesh plugin (#580).
+/// Reuse the service across reconnects, carrying the enrollment and shared
+/// network-change bus into Mesh startup.
 async fn ensure_service(
     service: &Mutex<Option<crate::plugin_control::Service>>,
     state: &std::path::Path,
@@ -251,9 +251,9 @@ async fn ensure_service(
                     state,
                     installation,
                     &mut *lifetime.lock().await,
-                    network_changes,
                     #[cfg(all(feature = "mesh", target_os = "linux"))]
                     mesh_enrolment_for(identity)?,
+                    network_changes,
                 )
                 .await,
             )?;

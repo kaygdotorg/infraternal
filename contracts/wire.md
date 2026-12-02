@@ -959,3 +959,18 @@ This refusal does not reveal another account or session. On Welcome, a tab drops
 old queue without sending if the incarnation changed; it reports lost edits with the
 existing not-saved notice. Account-only binding is insufficient because signing out
 and signing back into the same account revokes the original lifetime too.
+
+One change is expected (#706). A Settings change that needs a fresh passkey tap makes
+the page sign in again, which creates a new session. When a sign-in started by the same
+page signs in the same account, the tab accepts exactly the label its own
+`unlock-session` response named and keeps its screen. Every passkey unlock the page makes
+counts, whatever asked for it, and the tab accepts the new label even when the session it
+replaces was already removed on the server.
+
+Edits that never left the tab are sent under the new label. An edit already sent without
+a receipt is never sent again under it: the server's receipt hash covers the label, so a
+copy would be refused as `operation_conflict` even when the first was saved. The tab drops
+such edits, loads the snapshot and says that a change may not have saved.
+
+Any other label, a sign-in from another tab, another account, or a tab that had no label
+still ends the screen as above.

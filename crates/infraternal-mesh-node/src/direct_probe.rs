@@ -87,12 +87,23 @@ pub const PROBE_LOST: Duration = Duration::from_secs(2);
 /// never answered is reported with [`PROBE_LOST`] as its round trip and `lost` set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Answer {
+    /// Local identity of the registration that sent this probe. Never sent on the wire.
+    pub(crate) owner: Option<ProbeOwner>,
     /// The peer endpoint the probe was sent to.
     pub endpoint: SocketAddr,
     /// The measured round trip, or [`PROBE_LOST`] for a loss.
     pub rtt: Duration,
     /// Whether this is a timeout rather than an answer.
     pub lost: bool,
+}
+
+/// Identify the exact local pair registration that sent a probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProbeOwner {
+    /// The relay manager's peer identifier.
+    pub(crate) host: [u8; 16],
+    /// Distinguishes old answers after the peer or relay paths have been replaced.
+    pub(crate) registration: u64,
 }
 
 /// Build one probe frame of `kind` carrying `token`.
@@ -138,6 +149,7 @@ pub fn canonical(address: SocketAddr) -> SocketAddr {
 
 /// A probe on its way: where it went and when.
 struct InFlight {
+    owner: Option<ProbeOwner>,
     endpoint: SocketAddr,
     sent: Instant,
 }
@@ -282,6 +294,15 @@ impl DirectProbes {
     /// # Errors
     /// Returns the socket's send error; the ping is then forgotten.
     pub async fn ping(&self, endpoint: SocketAddr) -> io::Result<()> {
+        self.ping_for(endpoint, None).await
+    }
+
+    /// Send a probe and attach the pair registration to its eventual answer or timeout.
+    pub(crate) async fn ping_for(
+        &self,
+        endpoint: SocketAddr,
+        owner: Option<ProbeOwner>,
+    ) -> io::Result<()> {
         let inner = &self.inner;
         let token = inner.tokens.fetch_add(1, Ordering::Relaxed);
         {
@@ -293,6 +314,7 @@ impl DirectProbes {
                 flight.pop_first();
             }
             let probe = InFlight {
+                owner,
                 endpoint: canonical(endpoint),
                 sent: Instant::now(),
             };
@@ -364,6 +386,7 @@ impl DirectProbes {
         if let Some(probe) = matched {
             self.inner.matched.fetch_add(1, Ordering::Relaxed);
             let _ = self.inner.answers.try_send(Answer {
+                owner: probe.owner,
                 endpoint: probe.endpoint,
                 rtt: now.saturating_duration_since(probe.sent),
                 lost: false,
@@ -407,6 +430,7 @@ impl DirectProbes {
             let (_, probe) = flight.pop_first()?;
             self.inner.lost.fetch_add(1, Ordering::Relaxed);
             let _ = self.inner.answers.try_send(Answer {
+                owner: probe.owner,
                 endpoint: probe.endpoint,
                 rtt: PROBE_LOST,
                 lost: true,

@@ -587,6 +587,7 @@ async fn join(
         &origin,
         name,
         &executable,
+        None,
         |approval| {
             emit_event(&json!({
                 "event": "approval",

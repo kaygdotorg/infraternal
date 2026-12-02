@@ -377,14 +377,23 @@ fn recording_worker_with_replace_hook(
                     let _ = moved.send(Ok(()));
                     let _ = answered.send(true);
                 }
+                #[cfg(feature = "relay")]
+                WorkerCommand::Rehandshake { .. } => {}
+                #[cfg(feature = "relay")]
+                WorkerCommand::RecheckDirect { answered, .. } => {
+                    let _ = answered.send(false);
+                }
+                #[cfg(feature = "relay")]
+                WorkerCommand::Recoveries { reply } => drop(reply),
+                WorkerCommand::RecoveryReport(reply) => {
+                    let _ = reply.send(infraternal_mesh_node::recovery::Report::default());
+                }
                 WorkerCommand::Stop(reply) => {
                     let _ = reply.send(Ok(()));
                     break;
                 }
-                // A recording worker has no guard or recovery scheduler; dropping replies tells the asker so.
-                WorkerCommand::Admission(_) | WorkerCommand::RecoveryReport(_) => {}
-                #[cfg(feature = "relay")]
-                WorkerCommand::RecheckDirect { .. } | WorkerCommand::Recoveries { .. } => {}
+                // Dropping the reply tells the caller this recording worker has no guard.
+                WorkerCommand::Admission(_) => {}
             }
         }
     });

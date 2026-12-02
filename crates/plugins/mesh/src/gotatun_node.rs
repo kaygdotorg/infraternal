@@ -329,6 +329,7 @@ enum WorkerCommand {
         endpoint: SocketAddr,
         reply: sync::SyncSender<io::Result<()>>,
     },
+    /// Move the peer off its relay and prove the direct endpoint with a new handshake.
     #[cfg(feature = "relay")]
     MoveDirect {
         /// The peer to move off its relay.
@@ -339,6 +340,12 @@ enum WorkerCommand {
         moved: sync::SyncSender<io::Result<()>>,
         /// Whether the handshake started there completed in time.
         answered: tokio::sync::oneshot::Sender<bool>,
+    },
+    /// Send a fresh handshake at the peer's current address.
+    #[cfg(feature = "relay")]
+    Rehandshake {
+        /// The active key of the relayed peer.
+        key: PublicKey,
     },
     Stop(sync::SyncSender<()>),
 }
@@ -718,6 +725,16 @@ impl Engine {
             let proof: infraternal_mesh_node::relay_path::DirectProof =
                 Box::new(move || proof.blocking_recv().unwrap_or(false));
             Ok(proof)
+        })
+    }
+
+    /// Return a relay callback that sends `key` a fresh handshake at its current address,
+    /// even over a live session or an unanswered initiation.
+    #[cfg(feature = "relay")]
+    pub(crate) fn rehandshaker(&self, key: PublicKey) -> Arc<dyn Fn() + Send + Sync> {
+        let commands = self.commands.clone();
+        Arc::new(move || {
+            let _ = commands.send(WorkerCommand::Rehandshake { key });
         })
     }
 
@@ -1112,6 +1129,10 @@ async fn run_worker(
                         state.prove_direct(key, answered);
                     }
                     let _ = moved.send(result);
+                }
+                #[cfg(feature = "relay")]
+                Some(WorkerCommand::Rehandshake { key }) => {
+                    let _ = state.rehandshake_all(vec![key]);
                 }
                 Some(WorkerCommand::Stop(reply)) => {
                     state.stop().await;

@@ -2,16 +2,22 @@
 /**
  * Browser entrypoint for `/install/` (`/docs/install-links.js`, lazy-imported by `doc.js` only on the install page).
  *
- * Reads release files from the page’s own origin. Reads the requested channel from `location.search` (`stable` by default; `edge` only when `?channel=edge` is set),
- * updates the curl one-liner, and resolves the signed channel pointer against the embedded `release/allowed_signers`
- * trust anchors before populating any download link. Refuses unverified releases and never falls back from stable to edge.
+ * Mounts the web install wizard (Mode, Platform, Channel, Server, Host name, Root) using shared `packages/ui`
+ * components (`createCapsuleTabs`, `createSettingRow`, `.ui-row-card`), keeps the zsh-safe `curl | sh` command
+ * updated live, and resolves the signed channel pointer against the embedded `release/allowed_signers` trust
+ * anchors before populating any download link. Refuses unverified releases and never falls back from stable to edge.
  */
+import { createCapsuleTabs } from "../../packages/ui/src/capsule-tabs";
+import { createSettingRow } from "../../packages/ui/src/setting-row";
 import {
+  buildInstallCommand,
   DEFAULT_SITE_ORIGIN,
-  installCommandFor,
+  parseInstallWizardQuery,
   resolveChannelRelease,
-  selectChannel,
   SERVER_IMAGE_NAME,
+  type InstallMode,
+  type InstallPlatform,
+  type InstallWizardState,
   type ReleaseChannel,
 } from "./install-release";
 
@@ -52,9 +58,37 @@ function updateChannelNotice(root: HTMLElement, channel: ReleaseChannel): void {
   notice.hidden = false;
 }
 
+/** Builds one shared `.ui-setting` text input row for the install wizard card. */
+function wizardInputRow(
+  id: string,
+  label: string,
+  value: string,
+  placeholder: string,
+  onInput: (next: string) => void,
+): HTMLElement {
+  const row = document.createElement("label");
+  row.className = "ui-setting ui-list-tint";
+  row.htmlFor = id;
+  const title = document.createElement("span");
+  title.className = "ui-setting-title";
+  title.textContent = label;
+  const input = document.createElement("input");
+  input.id = id;
+  input.type = "text";
+  input.className = "ui-setting-field ui-setting-input";
+  input.value = value;
+  input.placeholder = placeholder;
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  input.addEventListener("input", () => onInput(input.value));
+  row.append(title, input);
+  return row;
+}
+
 /**
- * Enhances the `/install/` page root element: selects the channel, updates the curl one-liner, and resolves
- * the signed channel pointer into verified download links or a fail-closed status message.
+ * Enhances the `/install/` page root element: mounts the interactive web install wizard,
+ * keeps the zsh-safe `curl | sh` command in sync with the chosen options, and resolves the
+ * signed channel pointer into verified download links or a fail-closed status message.
  */
 export async function enhanceInstallPage(
   root: HTMLElement,
@@ -62,53 +96,170 @@ export async function enhanceInstallPage(
 ): Promise<void> {
   const origin = window.location.origin;
   const siteOrigin = root.dataset.siteOrigin || DEFAULT_SITE_ORIGIN;
-  const channel = selectChannel(options?.search ?? window.location.search);
+  const state: InstallWizardState = parseInstallWizardQuery(options?.search ?? window.location.search);
   const allowedSigners = options?.allowedSigners ?? __INFRATERNAL_ALLOWED_SIGNERS__;
 
-  updateChannelNotice(root, channel);
-
   const cmdEl = root.querySelector<HTMLElement>("[data-install-cmd]");
-  if (cmdEl) cmdEl.textContent = installCommandFor(siteOrigin, channel);
-
+  const hintEl = root.querySelector<HTMLElement>("[data-install-wizard-hint]");
   const versionEl = root.querySelector<HTMLElement>("[data-install-version]");
   const linksEl = root.querySelector<HTMLElement>("[data-install-links]");
   const statusEl = root.querySelector<HTMLElement>("[data-install-status]");
+  const wizardEl = root.querySelector<HTMLElement>("[data-install-wizard]");
 
-  const result = await resolveChannelRelease({
-    origin,
-    channel,
-    allowedSigners,
-    ...(options?.fetchFn ? { fetchFn: options.fetchFn } : {}),
-  });
+  let checkSerial = 0;
+  const refreshRelease = async (channel: ReleaseChannel): Promise<void> => {
+    const token = ++checkSerial;
+    updateChannelNotice(root, channel);
+    const result = await resolveChannelRelease({
+      origin,
+      channel,
+      allowedSigners,
+      ...(options?.fetchFn ? { fetchFn: options.fetchFn } : {}),
+    });
+    if (token !== checkSerial) return;
 
-  if (result.state === "verified") {
-    if (versionEl) versionEl.textContent = `${SERVER_IMAGE_NAME} · ${result.version}`;
-    if (linksEl) renderVerifiedLinks(linksEl, result.binaryUrl, result.sumsUrl, result.signatureUrl);
-    if (statusEl) {
-      delete statusEl.dataset.state;
-      const prefix = channel === "edge"
-        ? `Signed edge release ${result.version} verified · sha256 `
-        : `Signed release ${result.version} verified · sha256 `;
-      const code = document.createElement("code");
-      code.textContent = result.binarySha256;
-      statusEl.replaceChildren(document.createTextNode(prefix), code);
+    if (result.state === "verified") {
+      if (versionEl) versionEl.textContent = `${SERVER_IMAGE_NAME} · ${result.version}`;
+      if (linksEl) renderVerifiedLinks(linksEl, result.binaryUrl, result.sumsUrl, result.signatureUrl);
+      if (statusEl) {
+        delete statusEl.dataset.state;
+        const prefix = channel === "edge"
+          ? `Signed edge release ${result.version} verified · sha256 `
+          : `Signed release ${result.version} verified · sha256 `;
+        const code = document.createElement("code");
+        code.textContent = result.binarySha256;
+        statusEl.replaceChildren(document.createTextNode(prefix), code);
+      }
+      return;
     }
-    return;
-  }
 
-  if (versionEl) versionEl.textContent = SERVER_IMAGE_NAME;
-  if (result.state === "empty") {
-    if (linksEl) linksEl.textContent = result.message;
-    if (statusEl) {
-      delete statusEl.dataset.state;
-      statusEl.textContent = "";
+    if (versionEl) versionEl.textContent = SERVER_IMAGE_NAME;
+    if (result.state === "empty") {
+      if (linksEl) linksEl.textContent = result.message;
+      if (statusEl) {
+        delete statusEl.dataset.state;
+        statusEl.textContent = "";
+      }
+      return;
     }
-    return;
+
+    if (linksEl) linksEl.textContent = "Verification failed";
+    if (statusEl) {
+      statusEl.dataset.state = "error";
+      statusEl.textContent = `Could not verify the release: ${result.message}.`;
+    }
+  };
+
+  const updateCommand = (): void => {
+    if (cmdEl) cmdEl.textContent = buildInstallCommand(siteOrigin, state);
+    if (hintEl) {
+      if (state.mode === "join") {
+        hintEl.hidden = false;
+        hintEl.textContent = state.platform === "macos"
+          ? "Run in Terminal on the Mac, allow Local Network if asked, and open the link it prints to approve the Mac with your passkey."
+          : "Run on the Linux machine, then open the link it prints to approve the host with your passkey.";
+      } else {
+        hintEl.hidden = true;
+        hintEl.textContent = "";
+      }
+    }
+  };
+
+  if (wizardEl) {
+    const tabRow = document.createElement("div");
+    tabRow.className = "install-wizard-tabs";
+
+    const joinCard = document.createElement("div");
+    joinCard.className = "ui-row-card";
+    joinCard.dataset.installJoinFields = "";
+
+    const platformWrap = document.createElement("div");
+    const syncVisibility = (): void => {
+      const joining = state.mode === "join";
+      platformWrap.hidden = !joining;
+      joinCard.hidden = !joining;
+    };
+
+    const modeTabs = createCapsuleTabs(
+      [
+        { id: "join", label: "Join a host" },
+        { id: "server", label: "Install server" },
+      ],
+      state.mode,
+      (id) => {
+        state.mode = id as InstallMode;
+        syncVisibility();
+        updateCommand();
+      },
+      "Install mode",
+    );
+    const platformTabs = createCapsuleTabs(
+      [
+        { id: "linux", label: "Linux" },
+        { id: "macos", label: "macOS" },
+      ],
+      state.platform,
+      (id) => {
+        state.platform = id as InstallPlatform;
+        updateCommand();
+      },
+      "Target platform",
+    );
+    const channelTabs = createCapsuleTabs(
+      [
+        { id: "stable", label: "Stable" },
+        { id: "edge", label: "Edge" },
+      ],
+      state.channel,
+      (id) => {
+        state.channel = id as ReleaseChannel;
+        updateCommand();
+        void refreshRelease(state.channel);
+      },
+      "Release channel",
+    );
+
+    platformWrap.append(platformTabs.root);
+    tabRow.append(modeTabs.root, platformWrap, channelTabs.root);
+
+    const serverRow = wizardInputRow(
+      "install-server",
+      "Server address",
+      state.server,
+      "https://ssh.example.com",
+      (next) => {
+        state.server = next;
+        updateCommand();
+      },
+    );
+    const nameRow = wizardInputRow(
+      "install-host-name",
+      "Host name",
+      state.hostName,
+      "Use machine hostname",
+      (next) => {
+        state.hostName = next;
+        updateCommand();
+      },
+    );
+    const rootRow = createSettingRow({
+      id: "install-root",
+      title: "Install as root",
+      explain: "Install a system service instead of a rootless user agent.",
+      spec: { kind: "switch", default: false },
+      value: state.root,
+      onSave: (value) => {
+        state.root = Boolean(value);
+        updateCommand();
+      },
+    });
+    rootRow.root.classList.add("ui-list-tint");
+
+    joinCard.append(serverRow, nameRow, rootRow.root);
+    wizardEl.replaceChildren(tabRow, joinCard);
+    syncVisibility();
   }
 
-  if (linksEl) linksEl.textContent = "Verification failed";
-  if (statusEl) {
-    statusEl.dataset.state = "error";
-    statusEl.textContent = `Could not verify the release: ${result.message}.`;
-  }
+  updateCommand();
+  await refreshRelease(state.channel);
 }

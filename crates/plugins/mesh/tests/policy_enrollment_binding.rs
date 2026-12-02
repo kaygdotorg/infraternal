@@ -123,6 +123,7 @@ async fn noncanonical_host_binding_is_refused() {
     }
 }
 
+/// A refused enrolment keeps the host's removal record and the revision.
 #[tokio::test]
 async fn refused_enrollment_preserves_removal_and_revision() {
     let (pool, service) = fixture().await;
@@ -131,16 +132,10 @@ async fn refused_enrollment_preserves_removal_and_revision() {
         .execute(&pool)
         .await
         .unwrap();
-    service
-        .execute(
-            "owner",
-            "mesh.node.enroll",
-            &serde_json::to_vec(&json!({
-                "name":"bound-host-2","public_key":PublicKey([9;32])
-            }))
-            .unwrap(),
-            1_800_000_000,
-        )
+    // A row no host owns, left by an earlier release, holds the name the next enrolment wants.
+    sqlx::query("INSERT INTO mesh_nodes(id,name,public_key) VALUES(7,'bound-host-2',?)")
+        .bind([9_u8; 32].as_slice())
+        .execute(&pool)
         .await
         .unwrap();
     let revision: i64 = sqlx::query_scalar("SELECT revision FROM mesh_state")
@@ -169,4 +164,79 @@ async fn refused_enrollment_preserves_removal_and_revision() {
             .await
             .unwrap();
     assert_eq!(bindings, 0);
+}
+
+/// Enrolment without a host, or with a null host, is invalid input and writes nothing (#722).
+#[tokio::test]
+async fn a_key_without_a_host_is_refused() {
+    let (pool, service) = fixture().await;
+    for input in [
+        json!({"name":"loose-key","public_key":PublicKey([9;32])}),
+        json!({"name":"loose-key","public_key":PublicKey([9;32]),"host_id":null}),
+    ] {
+        assert_eq!(
+            service
+                .execute(
+                    "owner",
+                    "mesh.node.enroll",
+                    &serde_json::to_vec(&input).unwrap(),
+                    1_800_000_000,
+                )
+                .await
+                .unwrap_err(),
+            MeshApiError::InvalidInput
+        );
+    }
+    let nodes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mesh_nodes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(nodes, 0);
+}
+
+/// A row without a host, saved by an earlier release, is listed but never reaches a peer list,
+/// even where the mesh allows everything by default.
+#[tokio::test]
+async fn a_row_without_a_host_never_becomes_a_peer() {
+    let (pool, service) = fixture().await;
+    let store = Store::new(pool.clone());
+    let (server, _) = store
+        .attach("server", PublicKey([1; 32]), None, true)
+        .await
+        .unwrap();
+    let (machine, _) = store
+        .attach(HOST, PublicKey([2; 32]), None, false)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO mesh_nodes(id,name,public_key) VALUES(40,'loose-key',?)")
+        .bind([9_u8; 32].as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE mesh_dataplane SET default_policy='allow'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE mesh_state SET revision=revision+1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    service.invalidate_dataplane().await;
+    for member in [server, machine] {
+        let config = service.dataplane().config(member).await.unwrap();
+        assert!(
+            config
+                .peers
+                .values()
+                .all(|peer| peer.peer.key != PublicKey([9; 32])),
+            "a key with no host reached node {}",
+            member.0
+        );
+        assert_eq!(config.peers.len(), 1, "node {}", member.0);
+    }
+    let listed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mesh_nodes WHERE id=40")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(listed, 1);
 }

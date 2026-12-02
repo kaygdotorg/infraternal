@@ -449,6 +449,12 @@ impl Registry {
         })?
     }
 
+    /// The capabilities the server link offers now, for tests.
+    #[cfg(all(test, feature = "remote"))]
+    pub(crate) fn offered_capabilities(&self) -> u64 {
+        self.capabilities.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Resolve retained component intent before dialing, without inventing a plugin action.
     #[cfg(any(test, feature = "remote"))]
     pub(crate) async fn initialize_paths(&self) -> Result<(), PluginError> {
@@ -546,18 +552,20 @@ impl Service {
             mode,
             installation,
             None,
-            #[cfg(feature = "remote")]
-            None,
             #[cfg(all(feature = "remote", target_os = "linux"))]
             None,
             #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
+            None,
+            #[cfg(feature = "remote")]
             None,
             #[cfg(any(test, feature = "native-streams"))]
             None,
         )
         .await
     }
-    /// Start a remote plugin service on non-Linux hosts with the shared host network-change bus (#580).
+    /// Start a remote plugin service with the shared host network-change bus
+    /// so plugins (Mesh / Slice R / macOS wake helper) share one event stream
+    /// (J1552 P2-5, #580).
     /// # Errors
     /// Returns an error if the state directory or its local control socket cannot be opened.
     #[cfg(all(feature = "remote", not(target_os = "linux")))]
@@ -587,11 +595,11 @@ impl Service {
             crate::plugins::ExecutionMode::Embedded,
             None,
             Some(mesh_state.to_owned()),
-            #[cfg(feature = "remote")]
-            None,
             #[cfg(all(feature = "remote", target_os = "linux"))]
             None,
             #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
+            None,
+            #[cfg(feature = "remote")]
             None,
             #[cfg(any(test, feature = "native-streams"))]
             None,
@@ -606,18 +614,18 @@ impl Service {
         state: &Path,
         installation: Option<&crate::plugins::Installation>,
         lifetime: &mut Option<std::sync::Arc<std::fs::File>>,
-        network_changes: infraternal_plugin_api::network_change::NetworkChanges,
         #[cfg(feature = "mesh")] enrolment: infraternal_plugin_mesh::node::Enrolment,
+        network_changes: infraternal_plugin_api::network_change::NetworkChanges,
     ) -> io::Result<Self> {
         let service = Self::start_inner(
             state,
             crate::plugins::ExecutionMode::Remote,
             installation,
             None,
-            Some(network_changes),
             lifetime.clone(),
             #[cfg(feature = "mesh")]
             Some(enrolment),
+            Some(network_changes),
             #[cfg(any(test, feature = "native-streams"))]
             None,
         )
@@ -632,23 +640,21 @@ impl Service {
     /// acquires one on a blocking thread, so the caller's event loop keeps
     /// running while acquisition waits (#355). `installation`, when present,
     /// binds acquisition to its host; `mesh_state` changes only the Mesh node's
-    /// files; `network_changes`, when present, connects the Mesh node's relay
-    /// manager to Slice B's host network-change bus (#580); `enrolment`
-    /// reconciles remote Mesh files under the lifetime lock; `supplied`
-    /// replaces the registry in tests.
+    /// files; `enrolment` reconciles remote Mesh files under the lifetime lock;
+    /// `supplied` replaces the registry in tests.
     fn start_inner<'a>(
         state: &'a Path,
         mode: crate::plugins::ExecutionMode,
         installation: Option<&'a crate::plugins::Installation>,
         mesh_state: Option<PathBuf>,
-        #[cfg(feature = "remote")] network_changes: Option<
-            infraternal_plugin_api::network_change::NetworkChanges,
-        >,
         #[cfg(all(feature = "remote", target_os = "linux"))] lifetime: Option<
             std::sync::Arc<std::fs::File>,
         >,
         #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))] enrolment: Option<
             infraternal_plugin_mesh::node::Enrolment,
+        >,
+        #[cfg(feature = "remote")] network_changes: Option<
+            infraternal_plugin_api::network_change::NetworkChanges,
         >,
         #[cfg(any(test, feature = "native-streams"))] supplied: Option<Registry>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Self>> + Send + 'a>> {
@@ -770,11 +776,11 @@ impl Service {
             crate::plugins::ExecutionMode::Remote,
             None,
             None,
-            #[cfg(feature = "remote")]
-            None,
             #[cfg(all(feature = "remote", target_os = "linux"))]
             None,
             #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
+            None,
+            #[cfg(feature = "remote")]
             None,
             Some(registry),
         )
@@ -1232,8 +1238,8 @@ mod tests {
                         None,
                         None,
                         None,
-                        None,
                         #[cfg(feature = "mesh")]
+                        None,
                         None,
                         None,
                     )

@@ -161,7 +161,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("identities required")?
                 .try_into()
                 .map_err(|_| "two identities required")?;
-            return enrollment_policy(&service, identities).await;
+            return enrollment_policy(&pool, &service, identities).await;
         }
         if let Some(identities) = request_identities {
             if members.is_some() {
@@ -549,6 +549,7 @@ async fn finish_fixture_rotation(
 /// A refused public-key claim must remain separate from the granted inventory;
 /// explicit permission afterwards proves the same service and tunnel were live.
 async fn enrollment_policy(
+    pool: &sqlx::SqlitePool,
     service: &MeshService,
     identities: [Identity; 2],
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -566,11 +567,19 @@ async fn enrollment_policy(
         )
         .await?;
     let now = 1_800_000_000;
+    // The machine the key was enrolled for; every enrolled key names one (#722).
+    let intended = "00000000-0000-4000-8000-0000000000f1";
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(unhex(?,'-'),'owner','rootful',0,1)")
+        .bind(intended)
+        .execute(pool)
+        .await?;
     let victim = service
         .execute(
             "owner",
             "mesh.node.enroll",
-            &serde_json::to_vec(&json!({"name":"intended-host","public_key":PublicKey([3;32])}))?,
+            &serde_json::to_vec(
+                &json!({"name":"intended-host","public_key":PublicKey([3;32]),"host_id":intended}),
+            )?,
             now,
         )
         .await

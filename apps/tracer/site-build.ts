@@ -14,6 +14,10 @@
  * of `docs/` stand in: they are copied, unchanged, into a scratch folder next to the output and rendered as that audience's pages. The
  * landing page claims only what is built today (D45); it has no prices, no trackers and no waitlist (D46).
  *
+ * `/install.sh` is the repository's installer with the publisher's Apple team written into it (D321, #725). The team ID is build
+ * configuration: pass it in `INFRATERNAL_APPLE_TEAM_ID`; it is never committed and never printed. `--without-mac-install` builds a review
+ * copy whose installer refuses to add a Mac.
+ *
  * The one screenshot of the landing page comes from the docs' figure pipeline (`figures/capture.ts`). Point `SITE_FIGURES` at the folder
  * the capture wrote (with its `manifest.json`); without it the slot shows "Figure pending", as every figure does until a capture exists.
  */
@@ -27,8 +31,27 @@ import { AUDIENCES, escapeHtml, sitePage, type Audience } from "./site-chrome";
 /** The repository root, found from this file's place (`apps/tracer/`). */
 const root = resolve(import.meta.dirname, "../..");
 
-/** What the standalone-site build is told: the folder to write, and where the captured figures are. */
-export interface SiteOptions { out: string; figures?: string }
+/**
+ * What the standalone-site build is told: the folder to write, where the captured figures are, and the Apple team the published
+ * installer requires. Without a team the installer keeps its placeholder and refuses to add a Mac.
+ */
+export interface SiteOptions { out: string; figures?: string; appleTeamId?: string }
+
+/** The placeholder `scripts/release/install.sh` holds where the published copy names the Apple team. */
+export const APPLE_TEAM_PLACEHOLDER = "@INFRATERNAL_APPLE_TEAM_ID@";
+
+/**
+ * The installer to publish: `script` with `teamId` in place of the placeholder. Refuses a value that is not an Apple team ID, and a
+ * script without exactly one placeholder, so a published installer can never carry an empty or altered signing requirement. The
+ * errors never quote the value.
+ */
+export function publishedInstaller(script: string, teamId: string | undefined): string {
+  if (teamId === undefined) return script;
+  if (!/^[A-Z0-9]{10}$/.test(teamId)) throw new Error("the Apple team ID must be ten capital letters or digits");
+  const parts = script.split(APPLE_TEAM_PLACEHOLDER);
+  if (parts.length !== 2) throw new Error("install.sh must hold the Apple team placeholder exactly once");
+  return parts.join(teamId);
+}
 
 /**
  * The existing pages that stand in for the admin and developer audiences: `from` is the file in `docs/`, `name` the page's address under
@@ -107,12 +130,14 @@ function downloads(): string {
 function install(): string {
   return `<div class="plain" data-install-page data-site-origin="${DEFAULT_SITE_ORIGIN}" data-install-script="/docs/install-links.js">
 <h1>Install Infraternal</h1>
-<p class="lede">One static program is the server. It runs on a Linux x86-64 machine. When you add a machine, the server installs the infraternal agent there for you, so you never download that part.</p>
+<p class="lede">Install the server on a Linux x86-64 machine, or build a customised command to join a Linux or macOS host.</p>
 <div class="note" data-install-notice hidden></div>
-<h2>1. Download</h2>
-<p>The installer reads the current signed release, verifies its signature and checksum, and saves <code>${SERVER_IMAGE_NAME}</code>.</p>
+<h2>1. Build your command</h2>
+<p>Choose what you are setting up. The installer reads the signed release, checks its signature and checksum, and runs safely in <code>zsh</code>, <code>bash</code>, and <code>sh</code>.</p>
+<div class="install-wizard" data-install-wizard></div>
 <div class="doc"><div class="doc-code"><pre tabindex="0"><code data-install-cmd>${escapeHtml(installCommandFor(DEFAULT_SITE_ORIGIN, "stable"))}</code></pre></div></div>
-<p>Or download the files by hand:</p>
+<p class="hint" data-install-wizard-hint hidden></p>
+<p>Or download the server files by hand:</p>
 ${downloads()}
 <p class="install-status" data-install-status aria-live="polite"></p>
 <p>Every file has a checksum and a signature next to it. Download <a href="/allowed_signers">allowed_signers</a> and check them before you run anything.</p>
@@ -204,16 +229,18 @@ export async function buildSite(options: SiteOptions): Promise<void> {
     define: { __INFRATERNAL_ALLOWED_SIGNERS__: JSON.stringify(allowedSigners) },
   });
   if (!installScript.success) throw new Error(`install script: ${installScript.logs.map(String).join("; ")}`);
-  await cp(resolve(root, "scripts/release/install.sh"), resolve(out, "install.sh"));
+  await cp(resolve(root, "packages/ui/styles.css"), resolve(docs, "ui.css"));
+  const shell = await readFile(resolve(root, "scripts/release/install.sh"), "utf8");
+  await writeFile(resolve(out, "install.sh"), publishedInstaller(shell, options.appleTeamId));
   await cp(resolve(root, "release/allowed_signers"), resolve(out, "allowed_signers"));
   // Route release objects and script requests through Pages Functions.
   await writeFile(resolve(out, "_routes.json"), JSON.stringify({
     version: 1, include: ["/releases/*", "/install"], exclude: ["/releases/"],
   }) + "\n");
 
-  const chrome = (title: string, body: string, area: "home" | "docs" | "install" | "releases" | "changelog", main: "docs" | "site" = "site", here?: string): string => sitePage({ title, body, area, main, ...(here ? { here } : {}) });
+  const chrome = (title: string, body: string, area: "home" | "docs" | "install" | "releases" | "changelog", main: "docs" | "site" = "site", here?: string, extraStyles?: readonly string[]): string => sitePage({ title, body, area, main, ...(here ? { here } : {}), ...(extraStyles ? { extraStyles } : {}) });
   await put(out, "", chrome("Infrastructure you fully own", landing(shot.html), "home", "site", "Infraternal"));
-  await put(out, "install", chrome("Install", install(), "install"));
+  await put(out, "install", chrome("Install", install(), "install", "site", undefined, ["/docs/ui.css"]));
   await put(out, "releases", chrome("Releases", emptyPage("Releases", "Signed builds of every release.", "The first release is not out yet. Each one will be listed here with its checksums and signature."), "releases"));
   await put(out, "changelog", chrome("Changelog", emptyPage("Changelog", "What changed in each release.", "Nothing to show yet: the first release is not out."), "changelog"));
   // `/docs/` is the hub. The audiences' own front pages were written under `/docs/<audience>/` by buildDocs.
@@ -224,7 +251,15 @@ export async function buildSite(options: SiteOptions): Promise<void> {
 }
 
 if (import.meta.main) {
-  const out = resolve(process.argv[2] ?? "site-dist");
-  await buildSite({ out, ...(process.env.SITE_FIGURES ? { figures: process.env.SITE_FIGURES } : {}) });
+  const args = process.argv.slice(2);
+  const review = args.includes("--without-mac-install");
+  const out = resolve(args.find((arg) => !arg.startsWith("--")) ?? "site-dist");
+  const appleTeamId = process.env.INFRATERNAL_APPLE_TEAM_ID;
+  // A site published without the team would silently stop every Mac install, so the command line asks for one or an explicit opt-out.
+  if (!review && !appleTeamId) {
+    console.error("set INFRATERNAL_APPLE_TEAM_ID to publish the site, or pass --without-mac-install for a review copy");
+    process.exit(2);
+  }
+  await buildSite({ out, ...(process.env.SITE_FIGURES ? { figures: process.env.SITE_FIGURES } : {}), ...(!review && appleTeamId ? { appleTeamId } : {}) });
   console.log(`site written to ${out}`);
 }

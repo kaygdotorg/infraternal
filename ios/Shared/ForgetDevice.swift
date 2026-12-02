@@ -30,7 +30,7 @@ enum ForgetDevice {
     struct NotErased: Error, CustomStringConvertible {
         /// What to do next.
         var description: String {
-            "The phone could not erase its key. Nothing was removed. Try again."
+            "The VPN could not confirm removal. Try again."
         }
     }
 
@@ -74,5 +74,47 @@ enum ForgetDevice {
             try await pause(interval)
         }
         throw NotErased()
+    }
+}
+
+/// Waits for one extension reply. The system may lose the callback when the
+/// extension exits, or deliver it after the app has cancelled the request.
+enum ProviderReplyWait {
+    /// The extension did not answer before the caller's deadline.
+    struct NoReply: Error {}
+
+    /// Starts a callback-based request and returns its first reply. A deadline
+    /// or cancellation releases the waiter even if the system keeps the callback.
+    @MainActor
+    static func receive(
+        timeout: Duration? = nil,
+        start: (@escaping @Sendable (Result<Data, Error>) -> Void) throws -> Void
+    ) async throws -> Data {
+        try Task.checkCancellation()
+        let (replies, reply) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        var deadline: Task<Void, Never>?
+        if let timeout {
+            deadline = Task {
+                do {
+                    try await Task.sleep(for: timeout)
+                    reply.finish(throwing: NoReply())
+                } catch {
+                    // The reply arrived before its deadline.
+                }
+            }
+        }
+        defer {
+            deadline?.cancel()
+            reply.finish()
+        }
+        try start { result in
+            reply.yield(with: result)
+            reply.finish()
+        }
+        var iterator = replies.makeAsyncIterator()
+        let bytes = try await iterator.next()
+        try Task.checkCancellation()
+        guard let bytes else { throw NoReply() }
+        return bytes
     }
 }
