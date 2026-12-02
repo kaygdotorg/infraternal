@@ -2047,11 +2047,12 @@ async fn browser_host_wait_returns_on_deadline_under_paused_clock() {
         permits_before
     );
     // Past the approval deadline, the wait returns the final non-pending receipt immediately.
-    f.auth.set_test_http_time(NOW + 3600);
+    let past_deadline = pending["expires"].as_i64().unwrap() + 1;
+    f.auth.set_test_http_time(past_deadline);
     let expired = f
         .auth
         .action_approvals
-        .wait_for_browser_host_result(&f.auth, &f.session, &request, NOW + 3600)
+        .wait_for_browser_host_result(&f.auth, &f.session, &request, past_deadline)
         .await
         .unwrap();
     assert_eq!(expired["state"], "ask_again");
