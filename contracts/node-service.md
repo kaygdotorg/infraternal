@@ -222,34 +222,41 @@ usable meanwhile, and each item can be changed without touching the rest.
 
 - **Sign-out closes direct connections.** A permission names the sign-in it was
   issued under (`sign_in`: the first 16 bytes of a domain-separated SHA-256 of
-  the stored sign-in hash, never the token). The coordinator remembers which
-  nodes it gave a permission under each sign-in, for as long as the sign-in
-  lives, not only until the permission expires: an admitted connection outlives
-  its permission. When the sign-in ends it sends `node.sign_in.end
-  {"sign_in": uuid}` to each of them, on the node's existing control channel
-  (the trusted server stream, like `terminal.login.revoke`). A sign-in ends by
-  logout, by expiry or removal of the person (the coordinator checks every
-  5 seconds that the session still exists), or when the person's login access
-  on that node lost something the permission was issued for (next item). The
-  node closes every connection admitted under the sign-in; the shell keeps
-  running. It keeps the sign-in on a list for 24 hours and refuses any
-  permission that names it. An undelivered end is retried after 5 seconds,
-  30 seconds, 5 minutes and then every 30 minutes, for 24 hours, then dropped.
-  A server restart forgets whom to tell. A node the coordinator cannot reach
-  keeps its open connections until the end arrives, and new ones are admitted
-  until their permission expires (at most 960 seconds by the node's clock). The
-  node's list is in its memory.
-- **A narrowed login rule cuts an admitted session (D242).** The coordinator
-  remembers the login grant each permission was issued for. Every 5 seconds it
-  reads the person's grant on each node again; if the person can no longer
-  become an account they could before (a rule removed, "names match people"
-  turned off, an ownership change), it sends the same `node.sign_in.end` to
-  that node only. The connections close and the shells keep running; the
-  person's permissions for that node are refused and the person signs in again
-  to get a new one, which is refused where access is gone. A grant that only
-  widens cuts nothing. A grant that cannot be read cuts nothing. This is the
-  same rule the server path applies to new logins; the server path does not cut
-  an open terminal on a rule change today, so this is stricter than it.
+  the stored sign-in hash, never the token). The coordinator records, in its
+  database, every (sign-in, terminal, node) it signed a permission for and the
+  account the shell runs as, before it signs, and keeps the row while the sign-in
+  and the terminal live: an admitted connection outlives its permission. A
+  sign-in ends by logout, by expiry or removal of the person, or by recovery; the
+  coordinator reads that from its database (a wake-up on each event and one timer
+  for the earliest expiry of a tracked sign-in; no periodic poll). It then sends
+  `node.sign_in.end {"sign_in": uuid}` to each node that holds a row, on the node's
+  existing control channel (the trusted server stream, like
+  `terminal.login.revoke`), concurrently with a bound and a timeout for each
+  send. The node closes every connection admitted under the sign-in (the shell
+  keeps running), writes the denial durably and only then acknowledges; it keeps
+  it for 24 hours and refuses any permission that names it, so a node restart
+  keeps a denial it acknowledged. An unacknowledged end is kept in the database
+  and retried after 5 seconds, 30 seconds, 5 minutes and then every 30 minutes,
+  for 24 hours. The number of rows and of pending ends is bounded; at the bound
+  the coordinator refuses a new permission (the client uses another path) rather
+  than drop a record. A node the coordinator cannot reach keeps its open
+  connections until the end arrives, and new ones are admitted until their
+  permission expires (at most 960 seconds by the node's clock). The node processes
+  an expired permission only after reading a bounded payload and before it
+  verifies it: the size bound comes first, the signature after.
+- **A narrowed login rule cuts exactly the admitted sessions it no longer
+  allows (D242).** When login rules or people change, the coordinator reads each
+  affected person's grant on each node again and checks every recorded session on
+  its own against the account its shell runs as (the node's default account needs
+  any non-empty grant). A session the rules no longer allow gets
+  `node.sign_in.end {"sign_in", "session"}` for that terminal only; a session an
+  earlier, wider rule allowed and the rules still allow is never cut, whatever
+  narrower permission was issued later. An own-name rule replaced by an explicit
+  rule for the same name changes nothing. A grant that only widens cuts nothing,
+  and a grant that cannot be read cuts nothing. An attach, direct or through the
+  server, is checked against the account the shell already runs as; a shell the
+  server did not record has no account on record and needs a non-empty grant (the
+  node checks the rest). The connections close and the shells keep running.
 - **Permissions last 15 minutes and the client renews them silently.** The
   limit of section 2 stays. A client asks `session.permit` again before its
   permission expires, over the signed-in socket it already holds. Nothing is

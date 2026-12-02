@@ -10,8 +10,8 @@ is a report: the certificate stays at 7 days. Part 2 is built provisionally
 ### What the window is today
 
 A grant key certificate is valid 7 days from `notBefore`, which is set up to one
-day early (clock differences), and it is renewed at half life (3.5 days) while
-the CA is unlocked. `notAfter` is normally 6 days after issue and never more
+day early (clock differences), and it is renewed at half life (3.5 days of a 7 day certificate; in practice about 3 days after the
+normal 6 day issue) while the CA is unlocked. `notAfter` is normally 6 days after issue and never more
 than 7: the backdate is cut short when the issuing certificate or the previous
 grant key starts later than a day ago. A node checks the certificate that comes
 inside each permission against the CA it pins, so there is no list to keep
@@ -73,10 +73,12 @@ list that is only sometimes current is not a control.
    Slice 2 is not deployed, so the payload can still change (`deny_unknown_fields`
    refuses it on older nodes).
 2. **The server remembers where it signed, for the sign-in's life.** As built,
-   the memory is the server process's (a map from `sign_in` to the nodes and the
-   login grant each was issued for). A permission's expiry does not delete it:
-   an admitted connection outlives its permission, so the record lasts until
-   the sign-in ends. A table that survives a restart is the step after.
+   the memory is in the server's database: one row for every (sign-in, terminal,
+   node) with the account the shell runs as, plus the ends not yet acknowledged.
+   A permission's expiry does not delete it: an admitted connection outlives its
+   permission, so the record lasts until the sign-in ends or the terminal closes.
+   A restart loses nothing, and the rows are bounded: at the bound a new
+   permission is refused, nothing recorded is dropped.
 3. **The server pushes one call.** When a sign-in ends (sign-out, expiry or
    removal of the person), the server sends `node.sign_in.end {"sign_in": "<hex>"}`
    on each of those hosts' existing control channel, the same path and the same
@@ -92,9 +94,13 @@ list that is only sometimes current is not a control.
 
 ### When the node cannot be reached
 
-- The push is best effort and idempotent. The server keeps the undelivered
-  `node.sign_in.end` for each host and retries it (5 s, 30 s, 5 min, then every
-  30 min, for 24 h). Memory is one entry for each sign-in and host out of reach.
+- The push is idempotent and durable. The server keeps the undelivered
+  `node.sign_in.end` for each host in its database and retries it (5 s, 30 s,
+  5 min, then every 30 min, for 24 h), woken by events and one timer for the
+  earliest retry; an idle server has no wake-up. The node acknowledges an end only
+  once it has stored it durably, so a node restart keeps a denial it acknowledged.
+  Accepted by the owner (D432): while a node is unreachable the end waits, and the
+  permission's own expiry bounds new connections.
 - **Bound while partitioned from the server:**
   - New connection with a permission already issued: at most 960 s after the
     sign-out (its own expiry), as today.

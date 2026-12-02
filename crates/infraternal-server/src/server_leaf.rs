@@ -117,8 +117,8 @@ pub(crate) fn issue(
 }
 
 /// Issue a fresh relay key and relay leaf for `name` with relay id `relay`, by the same
-/// ordering rules as [`issue`] and [`RELAY_LIFETIME`] (D402 Q3). The rotation task issues
-/// through [`Rotation::relay`]; this direct form is for tests.
+/// ordering rules as [`issue`] and [`RELAY_LIFETIME`] (D402 Q3). The rotation task selects
+/// a relay leaf with [`Rotation::kind`]; this direct form is for tests.
 /// # Errors
 /// The refusals of [`issue`].
 #[cfg(test)]

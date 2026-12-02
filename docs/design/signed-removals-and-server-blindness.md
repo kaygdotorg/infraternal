@@ -52,6 +52,19 @@ third that never met the coordinator; a forged or expired record is refused; a
 full store keeps the newest; a restart keeps records; withholding by one peer
 does not stop another.
 
+**Rules a node follows when it receives a removal (from the server or a peer).**
+- *Signer validation.* A removal counts only when its signature verifies against a
+  certificate the node's CA issued for signing removals; a removal that does not
+  verify is dropped without being stored or passed on.
+- *Retention at capacity.* The list never evicts: at its bound a new removal is
+  refused (the sender keeps it and tries again) and the node says so, rather than
+  forgetting an older one. Entries are kept for as long as the permission they
+  could affect can still be admitted.
+- *Enforced before admission.* A stored removal is applied before any admission
+  decision and before a resume, in order: a connection whose sign-in or terminal
+  was removed is closed, and a later permission that names it is refused.
+  Acknowledgement to the sender is sent only after the removal is durable.
+
 ## 3. A modified client: what it can and cannot do
 
 | It cannot | Because |
@@ -82,50 +95,70 @@ device: see `node-offline-rules.md`.
 
 ## 4. A server that sees nothing: removing the plaintext server path
 
+**Decided (owner, D432, 2026-12-02).** There are two paths: the end-to-end
+encrypted **relay** and the **direct** connection. The plaintext server path is
+**deleted** once every shipped client works directly and nobody fell back to it
+for **14 days**. A sign-out while a node is unreachable is accepted as designed
+(section 1 and `node-sign-out-and-grant-key-lifetime.md`): the end is kept and
+retried, and the node's own permission expiry bounds new connections.
+
 Today the server relays terminal bytes between browser and host, so it sees
-them. The owner's aim is that it carries only encrypted bytes. This is the plan,
-in order; each step ships alone and is measured.
+them. The aim is that it carries only encrypted bytes.
 
-**Preconditions (all must hold before step 3).**
-1. **Direct covers every client.** The browser is a mesh peer (D163, WebAssembly
-   peer first, J1556), the phone and the command-line client use the node
-   service. Today only a test client exists.
-2. **The encrypted relay covers hard NAT and firewalls.** The QUIC relay of
-   #580's relay manager ships first; TLS/WebSocket 443 is the next slice. The
-   relay forwards the node service's TLS bytes and cannot read them.
-3. **Everything the server does with plaintext has a new home.** It reads
-   terminal bytes today for the session census, screen state kept for
-   reattach, resize and input handling, and any recording. Each moves to
-   the node (it owns the shell) or the client. Metadata such as a session's
-   name and host stays on the server.
-4. **The server's own machine and macOS hosts** are not covered by the node
-   service yet (it needs a root infraternal agent on Linux). The server cannot
-   be blind to its own host's terminals; state that, or give that host a
-   node service too.
+### The cover list (what must work without the server path)
 
-**Steps.**
-1. *Measure.* Count, per day, terminals opened on each path (direct, relay,
-   server) and why a client fell back. Nothing changes for people.
+Each line is a client or a host kind, and what makes it covered. The path is not
+deleted while any line is open.
+
+| Kind | Covered when |
+|---|---|
+| Browser (PWA, desktop and phone) | it is a mesh peer through the WebAssembly peer (D163, J1556) and opens, attaches and resizes through the node service, directly or by the relay |
+| macOS app, iOS app | the same node client in the app, on the mesh |
+| Command-line client | `infraternal` opens and attaches through the node service |
+| Linux host with a root infraternal agent | the listener runs (the default) |
+| Linux host with only a rootless agent | gets the node service, or is declared out of scope by the owner (open question b) |
+| macOS host | gets the node service (today: none) |
+| The server's own host | gets the node service, or is exempt by the owner's call (open question b) |
+| Networks where direct fails | the relay (QUIC first, TLS on 443 next) carries the same TLS bytes and cannot read them |
+| What the server does with plaintext today | the session census, screen state for reattach, resize, input handling and any recording each have a new home on the node or the client; only metadata (name, host) stays on the server |
+
+### The fallback counter
+
+Before deletion the product counts, on each client and on the server, how often a
+terminal was opened or attached on each path (direct, relay, server) and why a
+client fell back. **The counter is local: it is kept in the client's and the
+server's own state, shown in Settings → Developer and in the CLI, and never sent
+anywhere (no telemetry).** The server counts what it sees itself: each terminal
+opened or attached on its path, per client kind. The rule "nobody fell back for 14
+days" is read from the server's counter, which covers every client because a
+fallback is by definition a use of the server path.
+
+### Steps
+
+1. *Count.* Add the local counter above. Nothing else changes for people.
 2. *Prefer.* Clients try direct, then relay, then the server path; the server
    path shows a visible notice that the server can read this session.
 3. *Default off.* A server setting (owner) turns the plaintext path off by
-   default for hosts that have a node service and a relay; per account override
-   to bring it back for one machine.
-4. *Delete.* After a period with no fallback use (the owner sets it), remove the
-   terminal byte relay, its frames on the host control stream, and their tests.
-   Stream 0 keeps management actions (revoke, sign-in end, census).
-5. *Close the doors.* A test that the server process cannot read terminal bytes
-   (a canary string typed through a relay never appears in the server's
-   memory or logs).
+   default for hosts that have a node service and a relay; a per-account override
+   brings it back for one machine.
+4. *Delete.* When every line of the cover list holds and the server's counter shows
+   **no use of the server path for 14 days**, remove the terminal byte relay, its
+   frames on the host control stream and their tests. Stream 0 keeps management
+   actions (revoke, sign-in end, census).
+5. *Close the doors.* A test that the server process cannot read terminal bytes (a
+   canary string typed through a relay never appears in the server's memory or
+   logs).
 
-**Risks and the owner's calls.**
+### Risks and the owner's calls
+
 - D416 ("the server path remains the fallback") and D10 change: with the path
   gone, a person on a network where neither direct nor relay works has no
   terminal. The relay on 443 is what keeps that rare.
 - A browser without WebAssembly or a locked-down managed device loses access.
-- Recovery when a node's listener is off or broken has no server-side route;
-  the node's own management over stream 0 stays for that.
+- Recovery when a node's listener is off or broken has no server-side route; the
+  node's own management over stream 0 stays for that.
 
-**Questions for the owner:** (a) the period of zero fallback before deletion;
-(b) whether the server's own host is exempt; (c) whether a per-account opt-in to
-the plaintext path survives as an explicit "server can see this" mode.
+**Still open for the owner:** (b) whether the server's own host and rootless or
+macOS hosts are exempt until they get a node service; (c) whether a per-account
+opt-in to the plaintext path survives as an explicit "server can see this" mode.
+(a), the period, is answered: 14 days.

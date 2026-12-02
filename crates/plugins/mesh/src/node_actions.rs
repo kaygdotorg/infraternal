@@ -580,7 +580,8 @@ impl AgentPlugin for MeshNodePlugin {
         // Published while the owner is still held: a concurrent `mesh.configure` or
         // `mesh.down` waits for this, so its newer view is published after the
         // restored one and never overwritten by it. The observer only hands the
-        // view to a watch channel and takes no plugin lock.
+        // view to a watch channel and takes no plugin lock. Followers that may
+        // enter Mesh again (the proxy) run below, once the owner is released.
         let generation = restored.as_ref().map(|_| self.publishing());
         if let Some((config, userspace_filter)) = &restored
             && let Some(observer) = &self.configuration_observer

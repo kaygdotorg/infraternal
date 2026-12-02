@@ -43,7 +43,7 @@ Nothing newer can arrive while it is unreachable, which is the owner's wording.
 |---|---|
 | Longest a pass works after the last renewal | 7 days (D427) |
 | Longest after the sign-in ends | until the end reaches the node: a sign-out while the node is reachable cuts at once; while it is not, the pass runs to its own expiry (7 days) unless a peer spreads the removal (see `signed-removals-and-server-blindness.md`) |
-| Rule narrowed meanwhile | reaches the node when the link returns (D242 cut, already built); a pass issued before the change is honoured until then |
+| Rule narrowed meanwhile | reaches the node when the link returns (D242 cut, already built, per admitted session); a pass issued before the change is honoured until then. A pass carries the rule revision it was issued under, and a node that later learns a higher revision refuses older passes |
 | A person with no pass (never signed in before the outage) | nothing: the coordinator is the only source |
 
 ## Revocation
@@ -88,13 +88,20 @@ to its certificate life (6 days normally, 7 at most; see
 `node-sign-out-and-grant-key-lifetime.md`); offline passes do not widen that,
 because a forger can already sign 15 minute permissions with the same key.
 
+## The pass never outlives the grant key
+
+A pass is capped at the end of the grant key certificate that signs it, so it
+runs at most until that certificate's `notAfter` (6 days after issue in the normal
+case, 7 at most; see `node-sign-out-and-grant-key-lifetime.md`), not for a flat 7
+days after the last renewal. Where this note says 7 days it means that cap.
+
 ## Clock
 
 All times are Unix seconds on the node, with 60 seconds of difference allowed
 at both ends. A node whose clock is set back would extend passes; the node
 keeps a high-water mark of the latest `issued_at` it has seen (in its state
 directory) and refuses any pass whose `expires_at` is below that mark. A fast
-clock only refuses sooner. A node with no trustworthy time (just booted, no
+clock only refuses sooner. A node whose clock was rolled back is held by the mark, and a node with no trustworthy time (just booted, no
 mark) refuses passes until it has a permission or a control message from the
 coordinator, which also moves the mark.
 

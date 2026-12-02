@@ -1815,8 +1815,16 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                                 renewals.spawn_blocking(move || (call_id, renewal.action(&action, &input)));
                             }
                         }
-                        // The trusted server says a sign-in ended: close the direct
-                        // connections admitted under it (the shells keep running).
+                        // `node.sign_in.end {"sign_in": "<uuid>", "session": "<uuid>"?}`:
+                        // the trusted server says a sign-in, or one terminal of it,
+                        // ended. The node closes the direct connections admitted under
+                        // it and refuses later admissions that name it (the shells keep
+                        // running). Trust boundary: this is the server control stream
+                        // (stream 0) only; a direct client, whose permission this
+                        // action revokes, cannot reach it. The payload is a small JSON
+                        // object bounded by `MAX_CONTROL_JSON` and `deny_unknown_fields`;
+                        // it carries ids only, never a token. The reply is `ok` only once
+                        // the denial is durable, so the server keeps retrying until then.
                         #[cfg(all(feature = "remote", target_os = "linux"))]
                         Frame::Call {call_id, action_id: "node.sign_in.end", input_json} if stream == 0 => {
                             #[derive(Deserialize)]
