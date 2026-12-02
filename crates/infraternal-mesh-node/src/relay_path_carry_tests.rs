@@ -706,8 +706,8 @@ async fn flapping_4096_peers_in_publish_stays_within_carry_budget() {
     tokio::time::sleep(Duration::from_millis(350)).await;
     let first_elapsed = started.elapsed();
     let in_first_window = total.load(Ordering::SeqCst);
-    let first_secs = usize::try_from(first_elapsed.as_secs()).expect("elapsed seconds fit");
-    let first_cap = (first_secs + 1) * carry::PAIRS;
+    let first_secs = usize::try_from(first_elapsed.as_secs()).unwrap_or(usize::MAX);
+    let first_cap = first_secs.saturating_add(1).saturating_mul(carry::PAIRS);
     assert!(
         in_first_window > 0 && in_first_window <= first_cap && in_first_window < 4_096,
         "4,096 flapping peers must stay within {first_cap} fresh handshakes in {first_elapsed:?}, got {in_first_window}"
@@ -717,8 +717,8 @@ async fn flapping_4096_peers_in_publish_stays_within_carry_budget() {
     tokio::time::sleep(Duration::from_millis(1_050)).await;
     let second_elapsed = started.elapsed();
     let after_second_window = total.load(Ordering::SeqCst);
-    let second_secs = usize::try_from(second_elapsed.as_secs()).expect("elapsed seconds fit");
-    let second_cap = (second_secs + 1) * carry::PAIRS;
+    let second_secs = usize::try_from(second_elapsed.as_secs()).unwrap_or(usize::MAX);
+    let second_cap = second_secs.saturating_add(1).saturating_mul(carry::PAIRS);
     assert!(
         after_second_window > in_first_window
             && after_second_window <= second_cap
