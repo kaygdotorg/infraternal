@@ -210,7 +210,10 @@ export class MeshPeerSocket {
     private readonly localKey: LocalKey,
     private readonly linkId: number,
     private readonly wasm: InitOutput,
-    private readonly initialMetrics: Omit<MeshPeerMetrics, "wasmMemoryBytes">,
+    private readonly initialMetrics: Omit<
+      MeshPeerMetrics,
+      "wasmMemoryBytes" | "timerTicks" | "wsFramesTx" | "wsFramesRx"
+    >,
     initialPending: Uint8Array<ArrayBuffer>,
   ) {
     this.relayWs.onmessage = (event: MessageEvent<ArrayBuffer>) => {
