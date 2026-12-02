@@ -114,6 +114,8 @@ struct Waiting {
     ready: Notify,
     /// The pump has finished; the sender ends once the backlog is empty.
     closed: AtomicBool,
+    /// The lane accepted at least one complete picture.
+    delivered: AtomicBool,
 }
 /// The producing end of [`Waiting`]. Dropping it lets the sender finish.
 struct PendingVideo {
@@ -263,11 +265,16 @@ async fn serve_attachments(
     attachment: &mut Option<Attachment>,
 ) -> Result<(), PluginError> {
     let mut pending = VecDeque::new();
+    let mut deadline = None;
     loop {
         let lane = attachment.as_ref().ok_or(PluginError::Rejected)?;
-        if pump(helper, leg, lane, &mut pending).await? {
+        let LaneEnd::Lost { used } = pump(helper, leg, lane, &mut pending).await? else {
             return Ok(());
-        }
+        };
+        let expires = deadline
+            .filter(|_| !used)
+            .unwrap_or_else(|| tokio::time::Instant::now() + REATTACH_GRACE);
+        deadline = Some(expires);
         // Turn off the indicator and release held keys and buttons. Its reply
         // also fences input and size changes already sent on the old lane.
         forward(
@@ -278,9 +285,8 @@ async fn serve_attachments(
             None,
         )
         .await?;
-        let deadline = tokio::time::Instant::now() + REATTACH_GRACE;
         if !matches!(
-            detached(helper, leg, &mut pending, deadline, false).await?,
+            detached(helper, leg, &mut pending, expires, false).await?,
             Detached::Ready
         ) {
             return Ok(());
@@ -289,7 +295,7 @@ async fn serve_attachments(
             .take()
             .ok_or(PluginError::Rejected)?
             .finish(Err(()));
-        let Detached::Attached(next) = detached(helper, leg, &mut pending, deadline, true).await?
+        let Detached::Attached(next) = detached(helper, leg, &mut pending, expires, true).await?
         else {
             return Ok(());
         };
@@ -335,7 +341,11 @@ async fn detached(
             () = reply_deadline(pending) => return Err(PluginError::Rejected),
             () = tokio::time::sleep_until(deadline) => return Ok(Detached::Ended),
             incoming = leg.incoming.recv(), if wait_for_lane => {
-                return Ok(incoming.map_or(Detached::Ended, Detached::Attached));
+                match incoming {
+                    Some(next) if next.done.is_closed() => next.finish(Err(())),
+                    Some(next) => return Ok(Detached::Attached(next)),
+                    None => return Ok(Detached::Ended),
+                }
             }
             Some(request) = leg.requests.recv(), if wait_for_lane && pending.len() < 64 => {
                 forward(helper, pending, request.kind, b"{}", request.reply).await?;
@@ -414,14 +424,21 @@ async fn reply_deadline(pending: &VecDeque<Pending>) {
     }
 }
 
-/// Pumps one lane. True means the capture was stopped, false means only the
-/// relay lane failed, and an error means native state cannot be reused.
+/// How an active relay lane ended.
+enum LaneEnd {
+    /// The capture was explicitly stopped.
+    Stopped,
+    /// The lane went away. Only a lane that carried work earns a new grace period.
+    Lost { used: bool },
+}
+
+/// Pumps one lane. An error means the native state cannot be used again.
 async fn pump(
     helper: &mut Helper,
     leg: &mut Capture,
     attachment: &Attachment,
     pending: &mut VecDeque<Pending>,
-) -> Result<bool, PluginError> {
+) -> Result<LaneEnd, PluginError> {
     let (send, receive) = pending_video();
     let lane = attachment.lane.clone();
     let repair = leg.repair.clone();
@@ -429,6 +446,7 @@ async fn pump(
     let mode = attachment.delivery;
     let mut sender = tokio::spawn(async move { send_video(lane, mode, id, receive, repair).await });
     let mut repair_owed = false;
+    let mut used = false;
     let mut console = helper.console_watch();
     let result = async {
         loop {
@@ -446,6 +464,7 @@ async fn pump(
                     let (kind, body) = command(&packet, &leg.metadata)?;
                     crate::measurement::control("source_control_receive", kind);
                     forward(helper, pending, kind, &body, None).await?;
+                    used = true;
                     crate::measurement::control("source_control_sent", kind);
                 },
                 request = leg.requests.recv(), if pending.len() < 64 => {
@@ -475,7 +494,15 @@ async fn pump(
         sender.abort();
         let _ = sender.await;
     }
-    result
+    result.map(|stopped| {
+        if stopped {
+            LaneEnd::Stopped
+        } else {
+            LaneEnd::Lost {
+                used: used || send.waiting.delivered.load(Ordering::Acquire),
+            }
+        }
+    })
 }
 
 /// Keeps the companion's permanent closure result across replacement capture lanes.
@@ -708,6 +735,9 @@ async fn send_video(
             .await
             .map_err(|_| PluginError::Rejected)?
             .map_err(|()| PluginError::Rejected)?;
+        if previous == 0 {
+            frames.delivered.store(true, Ordering::Release);
+        }
         crate::measurement::frame("source_send_end", &video);
         // Propagate leg-B backpressure to capture quality. This shares the
         // bounded repair queue, so slow links cannot create an unbounded task

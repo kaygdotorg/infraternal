@@ -530,6 +530,56 @@ async fn abandoned_detached_capture_retires_at_the_grace_deadline() {
     );
 }
 
+/// A queued attachment whose caller already left cannot renew the detached deadline.
+#[tokio::test]
+async fn cancelled_attachment_keeps_the_original_grace_deadline() {
+    let fixture = Fixture::new();
+    fixture.bridge.set_enabled(true).await.unwrap();
+    let id = Uuid::from_u128(1);
+    fixture.bridge.prepare(id, start()).unwrap();
+    let pair = Pair::new().await;
+    let (requester, provider, opening) = pair.lanes(id, 42, Delivery::Reliable).await;
+    let serving = tokio::spawn(fixture.bridge.serve(&WIRE, opening, provider));
+    next_video(requester.as_ref()).await;
+    let (_unused, provider, opening) = pair.lanes(id, 44, Delivery::Reliable).await;
+    requester.retire();
+    drop(requester);
+    assert_eq!(serving.await.unwrap(), Err(()));
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(14)).await;
+    tokio::time::resume();
+    {
+        let mut cancelled = fixture.bridge.serve(&WIRE, opening, provider);
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(cancelled.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        // Drop the caller before yielding to the capture worker.
+    }
+    fixture
+        .call("desktop.source.clock", json!({"session_id":id}))
+        .await
+        .unwrap();
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    let retired = tokio::time::timeout(Duration::from_secs(3), async {
+        while fixture.bridge.status().active_work != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    fixture.bridge.stop(id).await.unwrap();
+    assert!(
+        retired.is_ok(),
+        "a cancelled lane extended the original grace"
+    );
+    assert!(fixture.events().iter().all(|event| event["kind"] != 7));
+}
+
 /// Polls a new lane once. Refusal is synchronous, and a pending reply means the lane was admitted.
 async fn probe_attachment(
     bridge: &SourceBridge,
