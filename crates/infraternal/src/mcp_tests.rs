@@ -233,3 +233,38 @@ async fn lines_are_bounded_and_a_bad_one_does_not_end_the_server() {
     );
     assert_eq!(replies[3]["id"], 9);
 }
+
+/// Call every governed tool through the MCP JSON-RPC adapter in both protocol versions.
+#[tokio::test]
+async fn every_governed_tool_reaches_its_action() {
+    let server = Fake::answering(Ok(json!({"fixture":true})));
+    let definitions = actions();
+    for stateless_protocol in [false, true] {
+        let mut lines = String::new();
+        for (index, action) in definitions.iter().enumerate() {
+            let id = u8::try_from(index).unwrap();
+            let params = json!({"name": tool_name(action), "arguments": {}});
+            let line = if stateless_protocol {
+                stateless(id, "tools/call", params)
+            } else {
+                request(id, "tools/call", &params)
+            };
+            lines.push_str(&line);
+        }
+        let replies = exchange(&server, &lines).await;
+        assert_eq!(replies.len(), definitions.len());
+        for (reply, action) in replies.iter().zip(&definitions) {
+            assert_eq!(reply["result"]["isError"], false, "{}", action.id);
+            assert_eq!(
+                reply["result"]["structuredContent"],
+                json!({"fixture":true})
+            );
+        }
+        let called = std::mem::take(&mut *server.calls.lock().unwrap());
+        let expected: Vec<_> = definitions
+            .iter()
+            .map(|action| (action.id, json!({})))
+            .collect();
+        assert_eq!(called, expected);
+    }
+}
