@@ -786,3 +786,56 @@ async fn carry_start_caps_at_128_peers_and_rotates_cursor() {
     endpoint.close(0_u32.into(), b"done");
     relay.close().await;
 }
+
+/// When 10 peers settle staggered across ~100 ms after a relay reconnect, the per-slot
+/// token bucket (128/s) lets all 10 rehandshake within that same second instead of
+/// making peers 2..10 wait a full second behind the first peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ten_peers_settling_within_100ms_all_rehandshake_within_one_second() {
+    let peer_count = 10;
+    let (shared, _live, relay, endpoint, total, asked) = many_peers_fixture(peer_count).await;
+    let watcher = tokio::spawn(carry::watch(shared.clone()));
+
+    shared.network.send_modify(|n| {
+        n.changes += 1;
+        n.wakes += 1;
+        n.at = Some(Instant::now());
+    });
+
+    let started = Instant::now();
+    let peers: Vec<Arc<Peer>> = read(&shared.peers).values().cloned().collect();
+    for (idx, peer) in peers.iter().enumerate() {
+        if idx > 0 {
+            // sleep: stagger peer link settlement across 90 ms (within 100 ms).
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        publish(&shared, peer, true).await;
+    }
+
+    // Wait up to 650 ms from start (strictly under the 1 s EVERY window) for all 10 peers.
+    let deadline = started + Duration::from_millis(650);
+    while Instant::now() < deadline && total.load(Ordering::SeqCst) < peer_count {
+        // sleep: poll until all 10 settled peers finish their rehandshake callbacks.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let elapsed = started.elapsed();
+    let fired = total.load(Ordering::SeqCst);
+    let unique: std::collections::HashSet<HostId> = lock(&asked).iter().copied().collect();
+    assert_eq!(
+        fired, peer_count,
+        "all {peer_count} peers settling within 100 ms must rehandshake within 1 s, got {fired} in {elapsed:?}"
+    );
+    assert_eq!(
+        unique.len(),
+        peer_count,
+        "every one of the {peer_count} distinct peers must rehandshake"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "all {peer_count} peers must finish inside the first second, took {elapsed:?}"
+    );
+
+    watcher.abort();
+    endpoint.close(0_u32.into(), b"done");
+    relay.close().await;
+}

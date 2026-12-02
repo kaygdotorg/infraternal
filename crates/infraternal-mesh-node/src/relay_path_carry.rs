@@ -9,9 +9,10 @@
 //! of the change's notices.
 //!
 //! Both surviving connections that carry again and newly formed links within [`WATCH`]
-//! of a network change share one per-relay-slot [`Budget`] (`EVERY = 1 s`,
-//! `PAIRS = 128`, round-robin cursor), so a flapping network with thousands of peers
-//! cannot trigger an unbounded rehandshake storm (J1551 P1).
+//! of a network change share one per-relay-slot [`Budget`] (a token bucket of [`PAIRS`]
+//! rehandshakes per [`EVERY`], with a round-robin cursor), so peers that settle within
+//! the same second fire together while a flapping network with thousands of peers cannot
+//! trigger an unbounded rehandshake storm (J1551 P1).
 
 use super::{HostId, Live, Peer, Session, Shared, live, lock, read};
 use std::{
@@ -34,17 +35,61 @@ const EVERY: Duration = Duration::from_secs(1);
 /// handshakes a second per connection.
 pub(super) const PAIRS: usize = 128;
 
-/// Per-relay-slot fresh-rehandshake rate limit, round-robin cursor, and pending link
-/// queue shared between [`watch`] and `publish()`.
-#[derive(Default)]
+/// Per-relay-slot fresh-rehandshake token bucket (up to [`PAIRS`] per [`EVERY`]),
+/// surviving-connection carry cooldown, round-robin cursor, and pending link queue
+/// shared between [`watch`] and `publish()`.
 struct SlotBudget {
-    /// When this relay slot last fired a fresh-rehandshake turn.
-    last: Option<Instant>,
+    /// Start of the active [`EVERY`] token-bucket window, if any tokens have been spent.
+    window_start: Option<Instant>,
+    /// Remaining fresh-rehandshake tokens in the active [`EVERY`] window (at most [`PAIRS`]).
+    tokens: usize,
+    /// When this relay slot last fired a surviving-connection carry-again start, keeping
+    /// repeated arrivals on the same connection at least [`EVERY`] apart (J1487-7).
+    last_carry: Option<Instant>,
     /// Last peer asked on this relay slot, for round-robin rotation.
     cursor: Option<HostId>,
     /// Peers whose relay link formed on this slot within [`WATCH`] of a network change
     /// and are waiting for a fresh handshake turn.
     pending_links: HashSet<HostId>,
+}
+
+impl Default for SlotBudget {
+    fn default() -> Self {
+        Self {
+            window_start: None,
+            tokens: PAIRS,
+            last_carry: None,
+            cursor: None,
+            pending_links: HashSet::new(),
+        }
+    }
+}
+
+impl SlotBudget {
+    /// Refill the token bucket to [`PAIRS`] once [`EVERY`] has elapsed since
+    /// `window_start`, returning the number of tokens available now.
+    fn refill(&mut self, now: Instant) -> usize {
+        if self
+            .window_start
+            .is_some_and(|start| now.duration_since(start) >= EVERY)
+        {
+            self.window_start = None;
+            self.tokens = PAIRS;
+        }
+        self.tokens
+    }
+
+    /// Consume `used` tokens from the active window, starting the [`EVERY`] window on
+    /// the first token spent.
+    fn spend(&mut self, now: Instant, used: usize) {
+        if used == 0 {
+            return;
+        }
+        if self.window_start.is_none() {
+            self.window_start = Some(now);
+        }
+        self.tokens = self.tokens.saturating_sub(used);
+    }
 }
 
 /// Shared per-relay-slot budget for all fresh post-change rehandshakes.
@@ -163,24 +208,31 @@ pub(super) async fn watch(shared: Arc<Shared>) {
                     if seen == known.seen {
                         return true;
                     }
-                    let cursor = {
+                    let (limit, cursor) = {
                         let mut slots = lock(&shared.carry.slots);
                         let Some(slot) = slots.get_mut(index) else {
                             return false;
                         };
-                        if slot.last.is_some_and(|last| now.duration_since(last) < EVERY) {
+                        let available = slot.refill(now);
+                        if slot
+                            .last_carry
+                            .is_some_and(|last| now.duration_since(last) < EVERY)
+                            || available == 0
+                        {
                             // Keep `known.seen` unchanged while rate-limited so this arrival
                             // still fires once `EVERY` has elapsed (J1487-7).
                             return true;
                         }
-                        slot.last = Some(now);
-                        slot.cursor
+                        slot.last_carry = Some(now);
+                        (available, slot.cursor)
                     };
                     known.seen = seen;
-                    let (asked, next_cursor) = start(&shared, &known.live, cursor, None);
+                    let (asked, next_cursor, _) =
+                        select_and_fire(&shared, &known.live, cursor, None, limit);
                     {
                         let mut slots = lock(&shared.carry.slots);
                         if let Some(slot) = slots.get_mut(index) {
+                            slot.spend(now, asked);
                             slot.cursor = next_cursor;
                         }
                     }
@@ -193,8 +245,9 @@ pub(super) async fn watch(shared: Arc<Shared>) {
     }
 }
 
-/// Drain at most [`PAIRS`] queued post-change link rehandshakes per relay slot whose
-/// [`EVERY`] cooldown has elapsed, sharing the same cursor and rate limit as [`watch`].
+/// Drain up to the slot's remaining token-bucket allowance (at most [`PAIRS`] per
+/// [`EVERY`]) of queued post-change link rehandshakes, sharing the same cursor and token
+/// bucket as [`watch`].
 fn flush_pending_links(shared: &Shared, now: Instant) {
     let noticed = shared.network.borrow().at;
     let active_window = noticed.is_some_and(|at| now.saturating_duration_since(at) < WATCH);
@@ -219,21 +272,19 @@ fn flush_pending_links(shared: &Shared, now: Instant) {
                 slot.pending_links.clear();
                 continue;
             };
-            if slot
-                .last
-                .is_some_and(|last| now.duration_since(last) < EVERY)
-            {
+            let available = slot.refill(now);
+            if available == 0 {
                 continue;
             }
             let filter: HashSet<HostId> = slot.pending_links.iter().copied().collect();
             let cursor = slot.cursor;
-            slot.last = Some(now);
-            Some((live, filter, cursor))
+            Some((live, filter, cursor, available))
         };
-        let Some((live, filter, cursor)) = turn else {
+        let Some((live, filter, cursor, limit)) = turn else {
             continue;
         };
-        let (asked, next_cursor, fired) = select_and_fire(shared, &live, cursor, Some(&filter));
+        let (asked, next_cursor, fired) =
+            select_and_fire(shared, &live, cursor, Some(&filter), limit);
         let active_hosts: HashSet<HostId> = read(&shared.peers)
             .values()
             .filter(|peer| {
@@ -246,6 +297,7 @@ fn flush_pending_links(shared: &Shared, now: Instant) {
         {
             let mut slots = lock(&shared.carry.slots);
             if let Some(slot) = slots.get_mut(index) {
+                slot.spend(now, asked);
                 slot.cursor = next_cursor;
                 for host in &fired {
                     slot.pending_links.remove(host);
@@ -262,8 +314,8 @@ fn flush_pending_links(shared: &Shared, now: Instant) {
 
 /// Say on standard error, which is the Mac node's log, that relay `index` carried again
 /// `after` the latest change and that `asked` pairs got a handshake. The time is in Unix
-/// milliseconds, to set beside the power events' times; at most one line per connection
-/// per [`EVERY`].
+/// milliseconds, to set beside the power events' times; at most [`PAIRS`] pairs per
+/// connection per [`EVERY`].
 fn report(index: usize, after: Duration, asked: usize) {
     let at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -284,18 +336,19 @@ pub(super) fn start(
     cursor: Option<HostId>,
     only: Option<&HashSet<HostId>>,
 ) -> (usize, Option<HostId>) {
-    let (asked, next_cursor, _) = select_and_fire(shared, live, cursor, only);
+    let (asked, next_cursor, _) = select_and_fire(shared, live, cursor, only, PAIRS);
     (asked, next_cursor)
 }
 
-/// Select up to [`PAIRS`] eligible peers on `live` (optionally restricted to `only`),
-/// rotate past `cursor`, spawn their `rehandshake` callbacks, and return `(count,
-/// next_cursor, asked_hosts)`.
+/// Select up to `limit.min(PAIRS)` eligible peers on `live` (optionally restricted to
+/// `only`), rotate past `cursor`, spawn their `rehandshake` callbacks, and return
+/// `(count, next_cursor, asked_hosts)`.
 fn select_and_fire(
     shared: &Shared,
     live: &Arc<Live>,
     mut cursor: Option<HostId>,
     only: Option<&HashSet<HostId>>,
+    limit: usize,
 ) -> (usize, Option<HostId>, Vec<HostId>) {
     let mut pairs: Vec<Arc<Peer>> = read(&shared.peers)
         .values()
@@ -312,14 +365,15 @@ fn select_and_fire(
         })
         .cloned()
         .collect();
-    if pairs.len() > PAIRS {
+    let cap = limit.min(PAIRS);
+    if pairs.len() > cap {
         pairs.sort_unstable_by_key(|peer| peer.host.0);
         let next = cursor.map_or(0, |after| {
             pairs.partition_point(|peer| peer.host.0 <= after.0)
         });
         let turn = next % pairs.len();
         pairs.rotate_left(turn);
-        pairs.truncate(PAIRS);
+        pairs.truncate(cap);
         cursor = pairs.last().map(|peer| peer.host);
     }
     let asked = pairs.len();
