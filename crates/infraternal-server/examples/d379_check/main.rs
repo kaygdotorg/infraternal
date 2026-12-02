@@ -91,7 +91,7 @@ fn migrate_rusqlite(path: &Path, migrations: &[infraternal_db::Migration]) -> Ch
 /// Counts paired rows and unequal row positions, with any unpaired row treated as unequal.
 #[derive(Default)]
 struct Differences {
-    /// Rows read from the SQLx result or the original snapshot for history retention.
+    /// Rows read from the `SQLx` result or the original snapshot for history retention.
     old: usize,
     /// Rows read from the replacement result.
     new: usize,
