@@ -5912,3 +5912,45 @@ access (#341 B19).
      - **Hidden tab.** A hidden tab sleeps and reconnects when the person
        returns ("agreed, please extensively measure battery. our resource
        footprint should be as minimal as possible").
+
+423. **App shell headers and answers, admin window, browser peer (owner,
+     2026-12-02, #691, #686, #580):** the owner agreed to the recommended
+     option unless a quote says otherwise.
+     - **One title pill per window, no separate heading (amends the H1 of D417
+       and the blur part of D418).** "We should replace the title pill with
+       the current heading so we take up less vertical space and tapping the
+       heading should just behave like the machine pill does with the overflow
+       menu and its actions." While the content scrolls, the pill shows the
+       current heading and changes with the torph animation. Console windows
+       have no heading. Progressive blur starts at the lower end of the header,
+       never as a band, and nothing behind it takes a pointer.
+     - **Title pills have one format** (`web-api → Logs`). No middle dots in
+       text.
+     - **Drag.** While a window is dragged, no other element reacts (hover,
+       click, cursor).
+     - **Guided flows** open as a window that becomes the result.
+     - **Lists.** Up and Down select, Right goes to the details, Left goes
+       back, Return runs the main action. Typing filters, with "the same
+       engine as our search engine which should be extremely performant at an
+       incredible amount of items".
+     - **Palette.** Return jumps, ⌘Return opens a new window beside it,
+       ⌥Return opens a separate app or browser window.
+     - **Option-click (Alt-click) on a row** opens a new window on the web.
+       ⌘-click keeps the browser's meaning. The menu entry stays.
+     - **Mac app.** System structure with our look; first a working app.
+     - **One workspace is shown in one app window;** opening it again brings
+       that window forward. What a separate window opens is still open.
+     - **iPhone.** A two-finger sideways swipe in a terminal steps between
+       windows. The edge and middle swipes are still open.
+     - **Before the canvas goes:** Console, Mesh, Settings, Add hosts, Docs and
+       app windows work on desktop and phone and meet the speed targets.
+     - **Access rules are one list** with a filter (changes the headings of
+       D252): "we need to carefully design this ux to hand-hold the user when
+       adding/removing a new rule". The word for a rule is still open.
+     - **Admin window (amends the 15 minutes of D333 and the decisions that
+       repeat it):** 60 minutes after the last passkey by default,
+       configurable ("agreed but configurable"). Ordinary use never extends
+       it. Actions that ask each time do not change.
+     - **Browser tab as a mesh peer:** automatic once it measures faster and
+       battery stays low; until then behind a Developer switch. "We need to
+       discuss the ux of when and how it happens."
