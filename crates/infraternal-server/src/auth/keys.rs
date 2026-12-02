@@ -132,6 +132,10 @@ async fn inventory(
 
 impl Auth {
     /// List the signed-in person's active keys using the same inventory as the bearer adapter.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session is no longer live or storage is unavailable.
     pub async fn api_list(&self, token: &str, now: i64) -> Result<Value> {
         let session = self.session(token, now).await?;
         self.keys_list(&KeyActor::Session(hash(token)), &session.user_id, now)

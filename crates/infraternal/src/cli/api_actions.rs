@@ -1,7 +1,7 @@
 //! Sends registered CLI actions to their signed-in server over bearer-only HTTPS [16][202][303].
 
 use crate::{
-    cli::output::{CommandResult, CommandState, Exit, emit, print_progress},
+    cli::output::{CommandResult, CommandState, Exit, RenderOptions, emit, print_progress},
     sign_in,
 };
 use clap::ArgMatches;
@@ -12,7 +12,10 @@ use hyper::{
     header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderValue},
 };
 use serde_json::{Value, json};
-use std::{collections::HashSet, fmt::Write as _, pin::Pin, process::ExitCode, time::Duration};
+use std::{
+    collections::HashSet, fmt::Write as _, io::IsTerminal as _, pin::Pin, process::ExitCode,
+    time::Duration,
+};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{client_async, tungstenite::Message};
 use url::Url;
@@ -141,7 +144,10 @@ pub fn run(
                 let qr = sign_in::terminal_qr(link).unwrap_or_default();
                 Some(format!("{link}\n\n{qr}"))
             } else if definition.id == "keys.list" && !json_output {
-                Some(key_list_body(&data))
+                Some(key_list_body(
+                    &data,
+                    RenderOptions::detect(std::io::stdout().is_terminal()),
+                ))
             } else {
                 None
             };
@@ -447,6 +453,7 @@ async fn review_change(
     input["dry_run"] = true.into();
     let mut review = post_action(server, api_key, action_id, &input).await?;
     let token = take_review_token(&mut review);
+    let review = scrub_value(review, api_key);
     if action_id == "keys.revoke" {
         if review["id"] != input["id"]
             || !review["device"].is_string()
@@ -541,11 +548,9 @@ fn confirm_removal(review: &Value, yes: bool, json_output: bool) -> bool {
 }
 
 /// Render the inventory with the shared terminal table while keeping absolute timestamps in JSON.
-fn key_list_body(data: &Value) -> String {
-    use std::{
-        io::IsTerminal as _,
-        time::{SystemTime, UNIX_EPOCH},
-    };
+/// The final column preserves whole IDs even when the table falls back to labeled rows.
+fn key_list_body(data: &Value, options: RenderOptions) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
     let Some(keys) = data["keys"].as_array().filter(|keys| !keys.is_empty()) else {
         return String::new();
     };
@@ -553,7 +558,6 @@ fn key_list_body(data: &Value) -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let options = crate::cli::output::RenderOptions::detect(std::io::stdout().is_terminal());
     let rows: Vec<Vec<String>> = keys
         .iter()
         .map(|key| {
@@ -574,18 +578,18 @@ fn key_list_body(data: &Value) -> String {
                 format!("{}m {}s", ttl / 60, ttl % 60)
             };
             vec![
-                terminal_safe(key["id"].as_str().unwrap_or_default()),
                 terminal_safe(key["device"].as_str().unwrap_or_default()),
                 scopes,
                 expiry,
+                terminal_safe(key["id"].as_str().unwrap_or_default()),
             ]
         })
         .collect();
     infraternal_plugin_api::present::styled_terminal_table(
-        &["ID", "Name", "Scopes", "Expires in"],
+        &["Name", "Scopes", "Expires in", "ID"],
         &rows,
         0,
-        options.usable_width(),
+        options.usable_width().max(47),
         options.terminal,
         options.color,
     )
@@ -1172,6 +1176,26 @@ mod tests {
     };
     use hyper::StatusCode;
     use serde_json::json;
+
+    /// A narrow table keeps the exact key ID available for the revoke command.
+    #[test]
+    fn key_inventory_keeps_copyable_ids_in_narrow_tables() {
+        let id = "A".repeat(43);
+        let row = json!({
+            "id": id,
+            "device": "automation runner",
+            "scopes": ["hosts:read", "sessions:read", "status:read", "keys:read", "keys:write"],
+            "expires_at": 1_800_000_000,
+        });
+        let options = super::RenderOptions {
+            terminal: true,
+            color: infraternal_plugin_api::present::ColorDepth::None,
+            hyperlinks: false,
+            width: 40,
+        };
+        let text = super::key_list_body(&json!({"keys":[row, row]}), options);
+        assert_eq!(text.matches(&id).count(), 2);
+    }
 
     /// Keep expired and revoked key refusals consistent with the shared sign-in guidance.
     #[test]
