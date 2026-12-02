@@ -1350,6 +1350,7 @@ async fn confirm_preferred_login(
             "The host connected, but its preferred account login could not open. Check the host login path and try again."))
 }
 
+/// Restore the approved owner's login before declaring the SSH installation ready.
 async fn restore_login_access(actor: &EmbeddedAgent, person: Uuid) -> Result<(), Failure> {
     actor.restore_login(person).await.map_err(|_| {
         Failure::install(

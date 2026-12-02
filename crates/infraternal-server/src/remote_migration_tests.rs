@@ -1067,7 +1067,9 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
             .await
             .unwrap();
     let columns = "SELECT name FROM pragma_table_info('remote_hosts') ORDER BY cid";
-    let columns_before: Vec<String> = sqlx::query_scalar(columns).fetch_all(&pool).await.unwrap();
+    let mut expected_columns: Vec<String> =
+        sqlx::query_scalar(columns).fetch_all(&pool).await.unwrap();
+    expected_columns.push("login_restore_pending".into());
     // The D295 database copy the update takes before the new release migrates.
     sqlx::query("VACUUM INTO ?")
         .bind(copy.to_str().unwrap())
@@ -1093,8 +1095,18 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
             .fetch_all(&pool)
             .await
             .unwrap(),
-        columns_before,
-        "the same columns in the same order"
+        expected_columns,
+        "the same columns in order, followed by the enrollment restore flag"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM remote_hosts WHERE login_restore_pending"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        0,
+        "migrating an existing host cannot create a login restore grant"
     );
     let mut expected = objects;
     // Later migrations add these alongside the host-key trigger.
