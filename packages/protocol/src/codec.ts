@@ -235,9 +235,8 @@ export class WebSocketFrameDecoder {
     }
   }
 
+  /** Checks held fragments without making an incomplete-header error after a complete message. */
   private hasCompleteBufferedFrame(): boolean {
-    // A complete WebSocket message leaves no prefix to inspect. Avoid constructing
-    // an incomplete-header error on the common path after dispatching its last frame.
     if (this.bufferedCount === 0) return false;
     const length = muxedWireLength(this.buffer.subarray(0, this.bufferedCount));
     return length !== undefined && this.bufferedCount >= length;
