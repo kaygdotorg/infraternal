@@ -1982,13 +1982,21 @@ async fn a_revoked_key_cannot_commit_a_prepared_rollback() {
             .join(infraternal_plugin_release::apply::PENDING)
             .exists()
     );
+    // A recheck refusal replaces the pending write with a counted denial.
+    let audit: Vec<(String, String, String, String, i64)> = sqlx::query_as(
+        "SELECT action_id,COALESCE(target_id,''),state,result,calls FROM action_audit WHERE surface='api'",
+    )
+    .fetch_all(&server.pool)
+    .await
+    .unwrap();
     assert_eq!(
-        server.changes("api").await,
-        [row(
-            "release.update.rollback",
-            OLDER,
-            "denied",
-            "not_permitted"
+        audit,
+        [(
+            "release.update.rollback".to_owned(),
+            OLDER.to_owned(),
+            "denied".to_owned(),
+            "not_permitted".to_owned(),
+            1,
         )]
     );
 }
