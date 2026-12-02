@@ -43,10 +43,6 @@ export function createSharingHandle(cx: Ctx, adapter: SharingAdapter): SharingMo
       else if (cx.views.get(cx.state.currentView)?.view.team) void load().then((s) => s?.paintUnlink());
     },
     reset() { latest = undefined; real?.reset(); },
-    schedulePublish(c) {
-      if (real) real.schedulePublish(c);
-      else if (c.view.published) void load().then((s) => s?.schedulePublish(c));
-    },
     dispose() { disposed = true; off(); real?.dispose(); },
   };
 }

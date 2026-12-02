@@ -155,7 +155,7 @@ async function stubSummary(page: Page): Promise<void> {
     userId = ((await response.json()) as { user_id: string }).user_id;
     await route.fulfill({ response });
   });
-  await page.route("**/auth/account-summary", (route) => route.fulfill({ json: { user_id: userId, session_incarnation: "fixture", passkeys: 1, recovery_set_up: true } }));
+  await page.route("**/auth/account-summary", (route) => route.fulfill({ json: { user_id: userId, session_incarnation: "fixture", role: "member", passkeys: 1, recovery_set_up: true } }));
 }
 
 test("a press on the person pill before the account chunks have arrived opens the card once they have", async ({ page }) => {

@@ -1,4 +1,4 @@
-# Isolated parser fuzzing uses the production netlink source without the crypto or database engines.
+# Isolated parser fuzzing uses the production netlink and DNS parsers without the node engine.
 [package]
 name = "infraternal-mesh-netlink-fuzz"
 version = "0.0.0"
@@ -14,15 +14,12 @@ members = ["."]
 
 [features]
 default = ["mesh-dns"]
-ee = []
-mesh-dns = []
+mesh-dns = ["infraternal-mesh-node/mesh-dns"]
 
 [dependencies]
 libfuzzer-sys = "0.4"
-nix = { version = "0.32", features = ["poll", "socket", "time", "user"] }
-infraternal-mesh = { path = "../../../infraternal-mesh" }
-serde = "1.0"
-hickory-proto = { version = "=0.26.3", default-features = false, features = ["std"] }
+nix = { version = "0.32", features = ["socket", "time"] }
+infraternal-mesh-node = { path = "../../../infraternal-mesh-node", optional = true }
 zeroize = "1.9"
 
 [[bin]]
@@ -35,6 +32,7 @@ bench = false
 [[bin]]
 name = "dns"
 path = "fuzz_targets/dns.rs"
+required-features = ["mesh-dns"]
 test = false
 doc = false
 bench = false

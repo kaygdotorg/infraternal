@@ -3,24 +3,8 @@
  * the shared sidebar card the Inbox uses (it grows out of the pill and back, the host tree gives way, the pill toggles it).
  * Its body is the shared key/value list, so every fact behaves as it does everywhere else.
  *
- *   infraternal 5a0ec9e                                                     ×     the heading says the version, once
- *   Updates                                  ! 2 updates available — proceed?     one row: lag shows by itself
- *   Community edition                                                              the licence section is titled by the edition
- *   Every feature, unlimited hosts, up to 6 people
- *
- * What a press does (owner, 2026-11-01: the default action is contextual; copy only when there is none):
- * - the Updates value is the row's action (updates.ts): it checks every host together, then asks "proceed?", then updates;
- *   it never copies;
- * - the heading has no action of its own, so it copies the whole build id;
- * - the licence lines are plain text with no action, so each copies its own text.
- *
- * No word is said twice: the heading is the version (no "Version" row), the section title is the edition (no "Edition" row),
- * and a value never repeats its key. A licence that needs a word gets one sentence under the list, and only then. No prices.
- * Community is free, up to 6 people, every feature, unlimited hosts (D32).
- *
- * Not here yet: entering a licence key and the release notes. Both need a backend the product does not have (the key is
- * checked offline against the signing key's public half, D31; release notes need a place to read them); the source decides,
- * and the panel shows them only when it can (`releaseNotes`).
+ * Press Updates to check or apply an update. The heading copies the full build id and the Community description copies its
+ * own text. The release notes row opens the notes when the source supplies a link.
  */
 import { ICONS } from "../../../../../packages/ui/src/icons";
 import { installCopyCells, createKeyValueList, type KeyValueRow } from "../../../../../packages/ui/src/kv-list";
@@ -30,7 +14,7 @@ import { watchScrollFade } from "../../../../../packages/ui/src/scroll-fade";
 import { el } from "../dom";
 import type { VersionSource } from "./source";
 import type { FleetController } from "./updates";
-import { endLine, licenceLabel, licenceNote, panelTitle, effectiveTier, updatesLine } from "./words";
+import { panelTitle, updatesLine } from "./words";
 
 /** Where the panel goes and what it reads: the sidebar and the footer it sits above, the pill that toggles it, the version source and the update controller. */
 export interface VersionPanelEnv {
@@ -53,12 +37,12 @@ export interface VersionPanel {
   dispose(): void;
 }
 
-/** The panel's contents once they were first built: the key/value list, the note under it, the heading, and a function that stops its listeners. */
-interface Built { list: ReturnType<typeof createKeyValueList>; note: HTMLElement; heading: HTMLButtonElement; headingText: Text; stop(): void }
+/** The panel's contents once they were first built: the key/value list, the heading, and a function that stops its listeners. */
+interface Built { list: ReturnType<typeof createKeyValueList>; heading: HTMLButtonElement; headingText: Text; stop(): void }
 
 /**
  * Makes the panel as a sidebar card that grows out of the pill. The Updates row's value starts a check or the update; the heading copies the
- * full build id; licence lines copy their own text. The contents are built when the panel first opens and repainted when the facts or the
+ * full build id. The contents are built when the panel first opens and repainted when the facts or the
  * update state change. Call `dispose` to remove the card and its listeners.
  */
 export function createVersionPanel(env: VersionPanelEnv): VersionPanel {
@@ -86,20 +70,11 @@ export function createVersionPanel(env: VersionPanelEnv): VersionPanel {
       const url = facts.releaseNotes;
       out.push({ key: "What's new", value: "What's new", wide: true, copy: url, press: { tip: "Open the release notes", run: () => { window.open(url, "_blank", "noopener,noreferrer"); } } });
     }
-    // The licence section is titled by the edition itself; its rows never repeat that word.
-    const { licence } = facts;
-    const group = licenceLabel(licence);
-    const add = (row: KeyValueRow): void => { out.push({ group, ...row }); };
-    if (effectiveTier(licence) === "community") {
-      if (licence.endedTier) {
-        const end = endLine(licence);
-        add({ key: end.key, value: end.value, wide: true, mark: "off" });
-      } else add({ key: "Includes", value: "Every feature, unlimited hosts, up to 6 people", wide: true });
-    } else {
-      add({ key: "People", value: "Unlimited" });
-      const end = endLine(licence);
-      add({ key: end.key, value: end.value, ...(licence.days !== undefined && licence.days <= 14 ? { mark: "warn" as const } : {}) });
-    }
+    out.push({
+      key: "Community",
+      value: "Community is the full product for one person and small teams of up to six, with unlimited hosts and tags.",
+      wide: true,
+    });
     return out;
   };
 
@@ -109,9 +84,6 @@ export function createVersionPanel(env: VersionPanelEnv): VersionPanel {
     built.headingText.data = panelTitle(facts);
     built.heading.dataset.copy = facts.copy;
     built.list.set(rows());
-    const words = licenceNote(facts.licence);
-    built.note.textContent = words ?? "";
-    built.note.toggleAttribute("hidden", !words);
   };
 
   /** Builds the contents on the first open: nothing here is needed to paint the sidebar. */
@@ -127,15 +99,14 @@ export function createVersionPanel(env: VersionPanelEnv): VersionPanel {
     card.title.replaceChildren(heading);
     const stopCopy = installCopyCells(card.header, () => undefined);
     const list = createKeyValueList("Version and updates");
-    const note = el("p", "cl-vp-note");
     const body = el("div", "cl-vp-body");
-    body.append(list.root, note);
+    body.append(list.root);
     card.root.append(body);
     const stopFade = watchScrollFade(body);
     // The rows follow the fleet and the facts while the panel is closed too, so a warm open has nothing to rebuild.
     const stopFleet = fleet.onChange(render);
     const stopSource = source.onChange(render);
-    return { list, note, heading, headingText, stop: () => { stopFleet(); stopSource(); stopFade(); stopCopy(); list.dispose(); } };
+    return { list, heading, headingText, stop: () => { stopFleet(); stopSource(); stopFade(); stopCopy(); list.dispose(); } };
   };
 
   const setOpen = (open: boolean): void => {

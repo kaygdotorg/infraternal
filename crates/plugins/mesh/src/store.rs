@@ -2827,8 +2827,8 @@ impl Store {
             None => DefaultPolicy::default(),
             _ => return Err(storage_error("Mesh default invalid.")),
         };
-        // Freeze the edition fallback on first use. A later edition build must
-        // not silently change an already-running mesh without the Access preview.
+        // Save the initial policy on first use. Later allocation updates keep
+        // the policy written in Access settings.
         sqlx::query("INSERT INTO mesh_dataplane(singleton,allocation_json,default_policy) VALUES(1,?,?) ON CONFLICT(singleton) DO UPDATE SET allocation_json=excluded.allocation_json,default_policy=COALESCE(mesh_dataplane.default_policy,excluded.default_policy)").bind(serde_json::to_string(&state).map_err(|_| storage_error("Mesh allocation invalid."))?).bind(if default==DefaultPolicy::Allow {"allow"} else {"deny"}).execute(&mut *tx).await.map_err(|error| storage_sql_error(error))?;
         let revision: i64 = if origin_dns_suffix_changed {
             sqlx::query_scalar("UPDATE mesh_state SET revision=revision+1 WHERE singleton=1 AND revision<9223372036854775807 RETURNING revision")
@@ -3140,7 +3140,7 @@ mod candidate_tests {
             .await
             .unwrap();
         store.record_candidates(b, Some(&[])).await.unwrap();
-        // Deny by default (the enterprise edition's default); nobody grants a and b to each other.
+        // With Deny selected, nobody grants a and b access to each other.
         sqlx::query("UPDATE mesh_dataplane SET default_policy='deny' WHERE singleton=1")
             .execute(&store.pool)
             .await

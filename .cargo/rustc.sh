@@ -7,7 +7,7 @@ source "$root/.cargo/rust-remap-flags.sh"
 # The existing RUSTC_WRAPPER remains outside this driver, including sccache.
 compiler="$(cd "$root" && rustup which rustc)"
 cargo_root="${CARGO_HOME:-$HOME/.cargo}"
-target_root="${CARGO_TARGET_DIR:-$root/target}"
+target_root="${CARGO_TARGET_DIR:-${INFRATERNAL_BUILD_TARGET_DIR:-$root/target}}"
 rustup_root="${RUSTUP_HOME:-$HOME/.rustup}"
 [[ "$cargo_root" = /* ]] || cargo_root="$root/$cargo_root"
 [[ "$target_root" = /* ]] || target_root="$root/$target_root"
