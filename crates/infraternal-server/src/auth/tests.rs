@@ -3283,6 +3283,8 @@ async fn native_passkey_code_cannot_act_as_a_cookie_or_cross_verifiers() {
 
 /// The sign-in audit is unique, and another account cannot list or revoke this Console.
 async fn assert_native_console_revocation(f: &Fixture, token: &str) {
+    // Keep the browser refresh on the same clock as the direct passkey ceremony.
+    f.auth.set_test_http_time(NOW);
     let app = router(f.auth.clone());
     let cookie = format!("__Host-infraternal={}", f.session);
     let (status, _, sessions) =
