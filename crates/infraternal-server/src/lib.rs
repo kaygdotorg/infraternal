@@ -67,7 +67,7 @@ pub mod update_apply;
 #[cfg(feature = "release")]
 mod update_writer_clock;
 #[cfg(feature = "release")]
-pub use release_latest::release_service;
+pub use release_latest::{local_release_latest, release_service};
 #[cfg(feature = "parser-checks")]
 #[doc(hidden)]
 pub use terminal_queries::verify_terminal_query_sample;
