@@ -26,7 +26,8 @@ const LONG: &str = match std::str::from_utf8(&BYTES) {
     Ok(text) => text,
     Err(_) => panic!("constant UTF8"),
 };
-struct Rejected(AtomicUsize, &'static str);
+/// Reject hosted SSH admission, or provide facts without a working terminal.
+struct Rejected(AtomicUsize, &'static str, bool);
 impl Backend for Rejected {
     fn resolve<'a>(
         &'a self,
@@ -52,15 +53,166 @@ impl Backend for Rejected {
     ) -> Operation<'a, JoinMaterial> {
         Box::pin(async { panic!("rejected admission must not enroll") })
     }
+    fn invitation_registered_with_key<'a>(
+        &'a self,
+        _: &'a Authority,
+        _: &'a Target,
+        _: &'a Check,
+        _: Option<String>,
+        binding: infraternal_plugin_ssh::bootstrap::PreparedHostKey,
+        register: &'a mut (dyn FnMut(uuid::Uuid) -> Result<(), Failure> + Send),
+    ) -> Operation<'a, JoinMaterial> {
+        Box::pin(async move {
+            assert!(self.2);
+            register(binding.host)?;
+            Ok(JoinMaterial {
+                host: binding.host,
+                url: ORIGIN.to_owned(),
+                stdin: infraternal_plugin_ssh::transport::Secret::new(b"fixture".to_vec()),
+            })
+        })
+    }
     fn connected_facts<'a>(&'a self, _: &'a Authority, _: uuid::Uuid) -> Operation<'a, ()> {
-        impossible()
+        if self.2 {
+            Box::pin(async { Ok(()) })
+        } else {
+            impossible()
+        }
     }
     fn terminal_canary<'a>(&'a self, _: &'a Authority, _: uuid::Uuid) -> Operation<'a, ()> {
-        impossible()
+        if self.2 {
+            Box::pin(async { Err(Failure::install("The fixture terminal could not start.")) })
+        } else {
+            impossible()
+        }
     }
     fn failed<'a>(&'a self, _: &'a Authority, _: uuid::Uuid) -> Operation<'a, ()> {
-        impossible()
+        if self.2 {
+            Box::pin(async { Ok(()) })
+        } else {
+            impossible()
+        }
     }
+}
+
+/// Authenticated facts alone must never let direct setup commit a service.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn direct_setup_refuses_facts_without_a_working_terminal() {
+    let (_, owner, _, _, address, server, pool, _) = fixture_with_direct(false, true).await;
+    let token = "fixture-direct-canary-key";
+    let at = now().unwrap();
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,?,'j1592-cli','[\"hosts:write\"]',?,?,0)")
+        .bind(crate::auth::hash(token)).bind(owner).bind(at).bind(at + 3600)
+        .execute(&pool).await.unwrap();
+    let path = infraternal_plugin_ssh::direct_setup::PATH;
+    let mut request = format!("ws://{address}{path}")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut socket, _) = connect_async(request).await.unwrap();
+    socket
+        .send(ClientMessage::Text(
+            serde_json::json!({
+                "address":"user@fixture","root":false,
+                "check":"INFRATERNAL_CHECK_V1\nLinux\nx86_64\nsystemd\n1000\nno\nyes\nyes\nno\n",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    assert!(socket.next().await.unwrap().unwrap().is_text());
+    socket
+        .send(ClientMessage::Text(
+            serde_json::json!({"key_digest": vec![1_u8; 32]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    assert!(socket.next().await.unwrap().unwrap().is_binary());
+    socket
+        .send(ClientMessage::Text("started".into()))
+        .await
+        .unwrap();
+    let event = socket.next().await.unwrap().unwrap();
+    let event: serde_json::Value = serde_json::from_str(event.to_text().unwrap()).unwrap();
+    assert_eq!(
+        event["failure"]["message"],
+        "The fixture terminal could not start."
+    );
+    server.abort();
+}
+
+/// A new socket can recover only the exact completion decision already in the ledger.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn direct_setup_recovers_durable_completion_by_exact_host_and_address() {
+    use infraternal_plugin_ssh::direct_setup::{PATH, ResumeRequest};
+
+    let (_, owner, _, _, address, server, pool, _) = fixture(false).await;
+    let token = "fixture-direct-resume-key";
+    let at = now().unwrap();
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,?,'j1592-cli','[\"hosts:write\"]',?,?,0)")
+        .bind(crate::auth::hash(token)).bind(&owner).bind(at).bind(at + 3600)
+        .execute(&pool).await.unwrap();
+    let host = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,?,'rootless',1101,?)")
+        .bind(host.as_bytes().as_slice()).bind(&owner).bind(at).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,'user@fixture')")
+        .bind(host.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO remote_bootstrap_retirement_intents(host_id) VALUES(?)")
+        .bind(host.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let status = |host_id, target: &'static str| async move {
+        let mut request = format!("ws://{address}{PATH}")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        let (mut socket, _) = connect_async(request).await.unwrap();
+        let query = ResumeRequest {
+            host_id,
+            address: target.to_owned(),
+        };
+        socket
+            .send(ClientMessage::Text(
+                serde_json::to_string(&query).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        let event = socket.next().await.unwrap().unwrap();
+        serde_json::from_str::<String>(event.to_text().unwrap()).unwrap()
+    };
+    assert_eq!(status(host, "user@fixture").await, "pending");
+    sqlx::query("DELETE FROM remote_bootstrap_retirement_intents WHERE host_id=?")
+        .bind(host.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status(host, "user@fixture").await, "complete");
+    assert_eq!(status(host, "user@different").await, "retired");
+    assert_eq!(
+        status(uuid::Uuid::new_v4(), "user@fixture").await,
+        "retired"
+    );
+    sqlx::query("UPDATE remote_hosts SET revoked_at=? WHERE id=?")
+        .bind(at)
+        .bind(host.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status(host, "user@fixture").await, "retired");
+    server.abort();
 }
 fn impossible<'a>() -> Operation<'a, ()> {
     Box::pin(async { panic!("rejected admission has no remote identity") })
@@ -733,6 +885,24 @@ async fn fixture(
     sqlx::SqlitePool,
     Arc<Api>,
 ) {
+    fixture_with_direct(stalled, false).await
+}
+
+/// Configure the same real socket with a target that cannot open a canary.
+#[allow(clippy::type_complexity)]
+async fn fixture_with_direct(
+    stalled: bool,
+    direct: bool,
+) -> (
+    Auth,
+    String,
+    String,
+    Arc<Rejected>,
+    SocketAddr,
+    tokio::task::JoinHandle<()>,
+    sqlx::SqlitePool,
+    Arc<Api>,
+) {
     // Reuse auth fixtures' serial gate: their process-wide Argon2 budget is
     // intentionally two slots. Socket/backpressure checks run after release.
     let guard = crate::auth::tests::SERIAL.lock().await;
@@ -761,6 +931,7 @@ async fn fixture(
         } else {
             "Read-only admission fixture rejected the host."
         },
+        direct,
     ));
     let runner = Bootstrap::new(
         Arc::new(NoSsh),

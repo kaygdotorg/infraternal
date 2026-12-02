@@ -36,6 +36,28 @@ pub struct JoinRequest {
     pub key_digest: [u8; 32],
 }
 
+/// Query a prior attempt without reissuing an invitation or obtaining credentials.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResumeRequest {
+    /// Exact coordinator-assigned identity saved before any target write.
+    pub host_id: Uuid,
+    /// Match the same owner and SSH destination recorded for this attempt.
+    pub address: String,
+}
+
+/// The coordinator's durable decision for an exact setup.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Completion {
+    /// The target may remove its rollback journal.
+    Complete,
+    /// Keep the target journal while the server still owns provisional authority.
+    Pending,
+    /// No live or provisional join remains for this attempt.
+    Retired,
+}
+
 /// Validate the public-only join request schema.
 #[cfg(test)]
 mod tests {

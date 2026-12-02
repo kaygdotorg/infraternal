@@ -276,6 +276,8 @@ The target needs HTTPS access to `infraternal.com` and OpenSSH 8.1 or later to
 download and verify the server's signed release. Direct setup refuses configured
 SSH proxies. Use `--root` to consent to installing as root. Use a known host key
 and a loaded local SSH key when running with `--json`.
+If setup stops, run the same command from the same device. The CLI saves the
+attempt so it can finish a confirmed setup or remove the files from a failed one.
 
 `hosts remove <id> --dry-run` shows what would be
 removed and changes nothing. `hosts remove <id>` first shows that same dry run, asks

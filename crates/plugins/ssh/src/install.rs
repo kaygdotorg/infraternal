@@ -163,11 +163,20 @@ impl Installation {
 }
 
 /// Nonsecret rollback coordinates retained for a later retry with fresh SSH credentials.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Cleanup {
     host: uuid::Uuid,
     transaction: uuid::Uuid,
     mode: InstallMode,
+}
+
+impl Cleanup {
+    /// The coordinator-generated identity of the exact installation.
+    #[must_use]
+    pub fn host(self) -> uuid::Uuid {
+        self.host
+    }
 }
 
 /// One prepared public upload; input borrows cached bytes instead of copying them per host.
@@ -505,12 +514,38 @@ impl Installation {
         origin: &str,
     ) -> Result<[u8; 32], Failure> {
         let download = crate::release_check::direct_download(version, architecture)?;
-        let body = format!("{STAGE_TRANSACTION}\n{download}");
-        self.session
-            .run_with_timeout(&self.script(&body), Input::Empty, Duration::from_secs(120))
+        let body = format!(
+            "trap 'status=$?; if command -v stop_release_download >/dev/null; then stop_release_download; fi; printf \"DOWNLOAD %s\\n\" \"$status\"' EXIT\ntrap 'exit 84' HUP INT TERM PIPE\n{PAYLOAD_CACHE}\nvalidate_cache\n{STAGE_TRANSACTION}\n{download}\n{PUBLISH_PAYLOAD_CACHE}",
+        );
+        self.receive_download(&self.script(&body))
             .await
             .map_err(|error| error.at(InstallStep::Upload).in_mode(self.mode))?;
         self.prepare_staged_join_key(origin).await
+    }
+
+    /// Only increasing, bounded saved-byte receipts can extend the SSH idle limit.
+    async fn receive_download(&self, script: &str) -> Result<(), Failure> {
+        let channel = self.session.stream(script).await?;
+        let mut progress =
+            crate::transfer_progress::Progress::new(134_217_728 + 65_536 + 1024 + 128);
+        loop {
+            let line = channel.line(32).await?;
+            if let Some(status) = line
+                .strip_prefix(b"DOWNLOAD ")
+                .and_then(|line| line.strip_suffix(b"\n"))
+                .and_then(|status| std::str::from_utf8(status).ok())
+                .and_then(|status| status.parse::<u8>().ok())
+            {
+                if status == 0 {
+                    return Ok(());
+                }
+                let mut failure =
+                    Failure::install("The target could not stage the signed release.");
+                failure.exit_status = Some(status);
+                return Err(failure);
+            }
+            progress.accept(&line)?;
+        }
     }
 
     /// Prepare the host identity in the journal that owns the verified payload.
@@ -1254,7 +1289,16 @@ fi
     /// # Errors
     /// Reports failed cleanup without claiming that installation is complete.
     pub async fn commit(&self) -> Result<(), Failure> {
-        self.commit_with_timeout(None).await
+        self.commit_with_timeout(None, false).await
+    }
+
+    /// Finish only the exact setup the coordinator durably accepted. A retry
+    /// can also acknowledge a target that already finished this attempt.
+    ///
+    /// # Errors
+    /// Refuses a different owner or transaction, or an incomplete target commit.
+    pub async fn commit_direct(&self) -> Result<(), Failure> {
+        self.commit_with_timeout(None, true).await
     }
 
     /// Commit this transaction on the host, within `timeout` when one is given:
@@ -1262,14 +1306,29 @@ fi
     /// is durable (`COMMIT_RETIRE`).
     /// # Errors
     /// Reports a refused or failed commit; nothing is marked committed then.
-    async fn commit_with_timeout(&self, timeout: Option<Duration>) -> Result<(), Failure> {
+    async fn commit_with_timeout(
+        &self,
+        timeout: Option<Duration>,
+        recoverable: bool,
+    ) -> Result<(), Failure> {
         let marker = if self.mode == InstallMode::Root {
             commit_transaction_marker()
         } else {
             String::new()
         };
+        let recover = if recoverable {
+            r#"[ -f "$base/.bootstrap-owner" ] && [ ! -L "$base/.bootstrap-owner" ] && [ "$(cat "$base/.bootstrap-owner")" = "$host" ] || exit 71
+if [ ! -e "$base/.bootstrap-lock" ] && [ ! -L "$base/.bootstrap-lock" ]; then
+    [ -x "$base/bin/live" ] && [ ! -L "$base/bin/live" ] || exit 71
+    [ -L "$base/bin/current" ] && [ "$(readlink "$base/bin/current")" = "$base/bin/live" ] || exit 71
+    exit 0
+fi
+"#
+        } else {
+            ""
+        };
         let script = self.script(&format!(
-            r#"[ -f "$base/.bootstrap-lock/activating" ] && [ "$(cat "$base/.bootstrap-lock/transaction")" = "$transaction" ] || exit 71
+            r#"{recover}[ -f "$base/.bootstrap-lock/activating" ] && [ "$(cat "$base/.bootstrap-lock/transaction")" = "$transaction" ] || exit 71
 stage="$base/.bootstrap-lock"
 {marker}
 {COMMIT_RETIRE}"#
@@ -1300,7 +1359,7 @@ stage="$base/.bootstrap-lock"
             release.await.map_err(|_| {
                 Failure::install("Host setup stopped before the terminal could be checked.")
             })?;
-            return self.commit_with_timeout(timeout).await;
+            return self.commit_with_timeout(timeout, false).await;
         }
         let marker = if self.mode == InstallMode::Root {
             commit_transaction_marker()

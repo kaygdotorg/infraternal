@@ -12,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use hyper::header::AUTHORIZATION;
 use infraternal_plugin_api::present::{OutputStyle, Tone};
 use infraternal_plugin_ssh::{
-    direct_setup::{JoinRequest, PATH, ReleaseReference, SetupTarget},
+    direct_setup::{Completion, JoinRequest, PATH, ReleaseReference, ResumeRequest, SetupTarget},
     install::{Installation, JoinMaterial},
     model::{Destination, Failure, FailureKind, InstallMode, MeshEvidence, Target, TargetAddress},
     openssh::OpenSsh,
@@ -23,21 +23,40 @@ use infraternal_plugin_ssh::{
     },
     trust::TrustedOpenSsh,
 };
+use infraternal_shim::readiness::Registration;
 use serde_json::{Value, json};
 use std::{
-    fs::{File, OpenOptions},
-    io::{IsTerminal, Read, Write},
-    os::unix::fs::OpenOptionsExt as _,
+    fs::OpenOptions,
+    io::{IsTerminal, Write},
+    os::{fd::OwnedFd, unix::fs::OpenOptionsExt as _},
     sync::Arc,
     time::Duration,
 };
-use tokio::{io::unix::AsyncFd, net::TcpStream};
+use tokio::net::TcpStream;
 use tokio_tungstenite::{
     WebSocketStream, client_async_with_config,
     tungstenite::{Error, Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 use url::Url;
 use zeroize::Zeroizing;
+
+/// Persist only the exact coordinates needed to finish a stopped setup.
+#[path = "client_host_attempt.rs"]
+mod attempt;
+use attempt::{AttemptFile, Installed, Receipt};
+
+/// Keep cleanup live across an interrupt. Once startup is reported, only the
+/// server's durable decision can tell us whether to remove the journal.
+struct Pending {
+    file: AttemptFile,
+    installation: Installation,
+    deciding: bool,
+}
+
+/// Coordinator waits are separate from target download progress.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Facts, terminal and login are checked after the target reports startup.
+const PROOF_TIMEOUT: Duration = Duration::from_secs(240);
 
 /// Wire setup has one bounded coordinator connection per command.
 type SetupSocket = WebSocketStream<tokio_openssl::SslStream<TcpStream>>;
@@ -53,36 +72,31 @@ pub(super) async fn run(
         .as_str()
         .ok_or_else(|| ActionFailure::new(Exit::Usage, "Provide an SSH address."))?;
     let root = input["root"] == true;
-    let mut installation = None;
+    let mut pending = None;
     let result = tokio::select! {
         biased;
         signal = tokio::signal::ctrl_c() => {
             signal.map_err(|_| ActionFailure::new(Exit::Failed, "The interrupt handler could not start."))?;
             Err(ActionFailure::new(Exit::Interrupted, "Host setup stopped."))
         }
-        result = tokio::time::timeout(Duration::from_secs(240), install(
-            server, api_key, address, root, json_output, &mut installation,
-        )) => result.unwrap_or_else(|_| Err(ActionFailure::new(Exit::Unreachable, "Direct SSH setup timed out."))),
+        result = install(server, api_key, address, root, json_output, &mut pending) => result,
     };
     let Err(mut failure) = result else {
         return result;
     };
-    if let Some(installation) = installation {
-        if installation.committed() {
-            // A lost acknowledgement may mean the server finished. Never undo a
-            // committed target based only on a transport error.
+    if let Some(pending) = pending {
+        if pending.deciding {
             if failure.exit != Exit::Interrupted {
                 failure.exit = Exit::Partial;
-                failure.message = "The target finished setup, but the server result is unknown. Check the host list before retrying.".to_owned();
+                failure.details =
+                    Some("Run the same host add command to recover this attempt.".to_owned());
             }
         } else if !matches!(
-            tokio::time::timeout(Duration::from_secs(10), installation.rollback()).await,
+            tokio::time::timeout(REQUEST_TIMEOUT, pending.installation.rollback()).await,
             Ok(Ok(()))
-        ) {
-            failure.details = Some(
-                "The target could not confirm rollback. Check the target before retrying."
-                    .to_owned(),
-            );
+        ) || pending.file.clear().is_err()
+        {
+            failure.details = Some("Run the same host add command to finish cleanup.".to_owned());
         }
     }
     Err(failure)
@@ -95,17 +109,21 @@ async fn install(
     address: &str,
     root: bool,
     json_output: bool,
-    installation: &mut Option<Installation>,
+    pending: &mut Option<Pending>,
 ) -> Result<Value, ActionFailure> {
     let destination = Destination::parse(address).map_err(ssh_failure)?;
     let ssh = local_transport()?;
     let session = open(&ssh, destination, json_output).await?;
-    let style = OutputStyle::for_progress(
+    let mut style = OutputStyle::for_progress(
         std::io::stdout().is_terminal(),
         std::io::stderr().is_terminal(),
         json_output,
     );
-    let checking = Progress::start("Checking the target over SSH", style, Tone::Attention);
+    // Each phase prints once. Waiting for SSH or the server does not wake a renderer.
+    if style.progress == infraternal_plugin_api::present::ProgressMode::Animated {
+        style.progress = infraternal_plugin_api::present::ProgressMode::StaticLine;
+    }
+    let _phase = Progress::start("Checking the target over SSH", style, Tone::Attention);
     let check = session
         .run(CHECK_SCRIPT, Input::Empty)
         .await
@@ -118,6 +136,38 @@ async fn install(
     };
     facts.authorize_mode(mode).map_err(ssh_failure)?;
     let report = String::from_utf8(check.stdout).map_err(|_| protocol_failure())?;
+    let origin = server.origin().ascii_serialization();
+    let config = sign_in::credential_directory().map_err(|_| receipt_failure())?;
+    let file = AttemptFile::open(&config, &origin, address, root).map_err(|_| receipt_failure())?;
+    if let Some(previous) = file.read().map_err(|_| receipt_failure())? {
+        let host = previous.cleanup.host();
+        let target = target_for(address, mode, host);
+        let installation = Installation::resume_cleanup(session.clone(), &target, previous.cleanup)
+            .map_err(ssh_failure)?;
+        match completion(server, api_key, address, host).await? {
+            Completion::Complete => {
+                let installed = previous.installed.ok_or_else(receipt_failure)?;
+                installation.commit_direct().await.map_err(ssh_failure)?;
+                file.clear().map_err(|_| receipt_failure())?;
+                return Ok(done(host, installed));
+            }
+            Completion::Retired => {
+                installation.rollback().await.map_err(ssh_failure)?;
+                // Also handle a committed target whose coordinator subsequently retired it.
+                installation
+                    .uninstall_committed()
+                    .await
+                    .map_err(ssh_failure)?;
+                file.clear().map_err(|_| receipt_failure())?;
+            }
+            Completion::Pending => {
+                return Err(ActionFailure::new(
+                    Exit::Partial,
+                    "The server is still resolving this host setup. Retry the same command.",
+                ));
+            }
+        }
+    }
 
     let mut socket = connect(server, api_key).await?;
     let target = SetupTarget {
@@ -130,51 +180,133 @@ async fn install(
         serde_json::to_string(&target).map_err(|_| protocol_failure())?,
     )
     .await?;
-    let release: ReleaseReference =
-        serde_json::from_value(event(&mut socket).await?).map_err(|_| protocol_failure())?;
-    drop(checking);
-    let target = Target {
-        id: release.host_id.to_string(),
-        address: TargetAddress::Manual(address.to_owned()),
-        credential: None,
-        mode,
-        root_consent: root,
-    };
-    let install = installation.insert(
+    let release: ReleaseReference = serde_json::from_value(
+        tokio::time::timeout(REQUEST_TIMEOUT, event(&mut socket))
+            .await
+            .map_err(|_| protocol_failure())??,
+    )
+    .map_err(|_| protocol_failure())?;
+    let target = target_for(address, mode, release.host_id);
+    let installation =
         Installation::new_pending(session, &target, release.host_id, HostTrust::NoPrograms)
-            .map_err(ssh_failure)?,
-    );
-    let downloading = Progress::start("Verifying the target's download", style, Tone::Attention);
-    let origin = server.origin().ascii_serialization();
-    let key_digest = install
+            .map_err(ssh_failure)?;
+    let mut receipt = Receipt {
+        cleanup: installation.cleanup_coordinates(),
+        installed: None,
+    };
+    file.write(&receipt).map_err(|_| receipt_failure())?;
+    let pending = pending.insert(Pending {
+        file,
+        installation,
+        deciding: false,
+    });
+
+    let _phase = Progress::start("Verifying the target's download", style, Tone::Attention);
+    let key_digest = pending
+        .installation
         .download_join_key(&release.version, facts.architecture, &origin)
         .await
         .map_err(ssh_failure)?;
-    drop(downloading);
-    let request = JoinRequest { key_digest };
-    let request = serde_json::to_string(&request).map_err(|_| protocol_failure())?;
+    let request =
+        serde_json::to_string(&JoinRequest { key_digest }).map_err(|_| protocol_failure())?;
     send(&mut socket, request).await?;
-    let _joining = Progress::start(
-        "Joining the target and starting its service",
+    let _phase = Progress::start(
+        "Joining the target and checking a terminal",
         style,
         Tone::Attention,
     );
-    let material = invite(&mut socket, release.host_id, &origin).await?;
-    let linger = install.setup(&material).await.map_err(ssh_failure)?;
+    let material = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        invite(&mut socket, release.host_id, &origin),
+    )
+    .await
+    .map_err(|_| protocol_failure())??;
+    let linger = pending
+        .installation
+        .setup(&material)
+        .await
+        .map_err(ssh_failure)?;
     drop(material);
+    let installed = Installed {
+        linger,
+        alias_skipped: pending.installation.alias_skipped(),
+    };
+    receipt.installed = Some(installed);
+    pending
+        .file
+        .write(&receipt)
+        .map_err(|_| receipt_failure())?;
+    pending.deciding = true;
     send(&mut socket, "started".to_owned()).await?;
-    if event(&mut socket).await?["step"] != "ready" {
+    let message = tokio::time::timeout(PROOF_TIMEOUT, receive(&mut socket))
+        .await
+        .map_err(|_| protocol_failure())??;
+    let Message::Text(reply) = message else {
         return Err(protocol_failure());
+    };
+    let result: Value = serde_json::from_str(&reply).map_err(|_| protocol_failure())?;
+    if result["step"] == "failed" {
+        pending.deciding = false;
+        return Err(host_setup_failure(result));
     }
-    install.commit().await.map_err(ssh_failure)?;
-    send(&mut socket, "committed".to_owned()).await?;
-    let mut result = event(&mut socket).await?;
     if result["step"] != "done" || result["host_id"] != release.host_id.to_string() {
         return Err(protocol_failure());
     }
-    result["linger"] = linger.into();
-    result["alias_skipped"] = install.alias_skipped().into();
-    Ok(result)
+    pending
+        .installation
+        .commit_direct()
+        .await
+        .map_err(ssh_failure)?;
+    pending.file.clear().map_err(|_| receipt_failure())?;
+    Ok(done(release.host_id, installed))
+}
+
+/// Both fresh setup and retry use the same exact target coordinates.
+fn target_for(address: &str, mode: InstallMode, host: uuid::Uuid) -> Target {
+    Target {
+        id: host.to_string(),
+        address: TargetAddress::Manual(address.to_owned()),
+        credential: None,
+        mode,
+        root_consent: mode == InstallMode::Root,
+    }
+}
+
+/// Query before touching an earlier journal whose completion receipt was lost.
+async fn completion(
+    server: &Url,
+    api_key: &str,
+    address: &str,
+    host_id: uuid::Uuid,
+) -> Result<Completion, ActionFailure> {
+    let mut socket = connect(server, api_key).await?;
+    let request = ResumeRequest {
+        host_id,
+        address: address.to_owned(),
+    };
+    send(
+        &mut socket,
+        serde_json::to_string(&request).map_err(|_| protocol_failure())?,
+    )
+    .await?;
+    let reply = tokio::time::timeout(REQUEST_TIMEOUT, event(&mut socket))
+        .await
+        .map_err(|_| protocol_failure())??;
+    serde_json::from_value(reply).map_err(|_| protocol_failure())
+}
+
+/// Preserve the original user-visible policy and alias result on retry.
+fn done(host: uuid::Uuid, installed: Installed) -> Value {
+    json!({"step":"done","host_id":host,"message":"Host setup completed.",
+        "linger":installed.linger,"alias_skipped":installed.alias_skipped})
+}
+
+/// A local receipt must be available before setup can write anything to the target.
+fn receipt_failure() -> ActionFailure {
+    ActionFailure::new(
+        Exit::Failed,
+        "The private host setup receipt is unavailable. Check whether another setup is running.",
+    )
 }
 
 /// Keep app-managed fingerprints beside the CLI's device key configuration.
@@ -276,7 +408,7 @@ impl ConfirmationAuthority for LocalConfirmation {
 
 /// Restore the original terminal mode on success, refusal and cancellation.
 struct PromptTerminal {
-    tty: AsyncFd<File>,
+    tty: Registration<OwnedFd>,
     original: Option<nix::sys::termios::Termios>,
 }
 
@@ -289,7 +421,7 @@ impl Drop for PromptTerminal {
                 nix::sys::termios::SetArg::TCSANOW,
                 original,
             );
-            let _ = writeln!(self.tty.get_ref());
+            let _ = nix::unistd::write(self.tty.get_ref(), b"\n");
         }
     }
 }
@@ -306,7 +438,7 @@ async fn prompt_tty(prompt: &str, hidden: bool, json_output: bool) -> Option<Sec
         .custom_flags(nix::libc::O_NONBLOCK)
         .open("/dev/tty")
         .ok()?;
-    let tty = AsyncFd::new(file).ok()?;
+    let tty = Registration::new(file.into()).ok()?;
     let mut terminal = PromptTerminal {
         tty,
         original: None,
@@ -318,11 +450,15 @@ async fn prompt_tty(prompt: &str, hidden: bool, json_output: bool) -> Option<Sec
         tcsetattr(terminal.tty.get_ref(), SetArg::TCSAFLUSH, &no_echo).ok()?;
         terminal.original = Some(original);
     }
-    terminal.tty.get_ref().write_all(prompt.as_bytes()).ok()?;
+    if nix::unistd::write(terminal.tty.get_ref(), prompt.as_bytes()).ok()? != prompt.len() {
+        return None;
+    }
     let mut input = Zeroizing::new(vec![0_u8; 16386]);
     loop {
         let mut ready = terminal.tty.readable().await.ok()?;
-        if let Ok(read) = ready.try_io(|tty| tty.get_ref().read(&mut input)) {
+        if let Ok(read) =
+            ready.try_io(|tty| nix::unistd::read(tty, &mut input).map_err(std::io::Error::from))
+        {
             let len = read.ok()?;
             let line = input[..len].strip_suffix(b"\n")?;
             if line.is_empty()
@@ -346,22 +482,30 @@ async fn connect(server: &Url, api_key: &str) -> Result<SetupSocket, ActionFailu
         AUTHORIZATION,
         bearer_header(api_key).map_err(|()| protocol_failure())?,
     );
-    let stream = tls_stream(server).await.map_err(|()| {
-        ActionFailure::new(
-            Exit::Unreachable,
-            "The server could not be reached securely.",
-        )
-    })?;
+    let stream = tokio::time::timeout(REQUEST_TIMEOUT, tls_stream(server))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| {
+            ActionFailure::new(
+                Exit::Unreachable,
+                "The server could not be reached securely.",
+            )
+        })?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(8192))
         .max_frame_size(Some(8192));
-    client_async_with_config(request, stream, Some(config))
-        .await
-        .map(|(socket, _)| socket)
-        .map_err(|error| match error {
-            Error::Http(response) => status_failure(response.status()),
-            _ => protocol_failure(),
-        })
+    tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        client_async_with_config(request, stream, Some(config)),
+    )
+    .await
+    .map_err(|_| protocol_failure())?
+    .map(|(socket, _)| socket)
+    .map_err(|error| match error {
+        Error::Http(response) => status_failure(response.status()),
+        _ => protocol_failure(),
+    })
 }
 
 /// Write public enrollment metadata only.

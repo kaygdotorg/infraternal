@@ -7,12 +7,64 @@ use std::{os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
 /// Refuse a release reference that could select another origin or URL path.
 #[test]
 fn direct_download_uses_only_the_exact_release_version() {
-    use crate::probe::Architecture::X86_64;
+    use crate::probe::Architecture::{Aarch64, X86_64};
     let script = direct_download("0.1.0", X86_64).unwrap();
     assert!(script.contains("https://infraternal.com/releases/0.1.0"));
     assert!(script.contains("infraternal-x86_64-musl"));
+    assert!(
+        direct_download("0.1.0", Aarch64)
+            .unwrap()
+            .contains("release_artifact='infraternal-aarch64-musl'")
+    );
     for version in ["../0.1.0", "0.1.0?x=y", "https://example.invalid/0.1.0"] {
         assert!(direct_download(version, X86_64).is_err());
+    }
+}
+
+/// An old curl can stream an oversized response without an advertised length.
+#[test]
+fn direct_download_caps_unknown_length_writes() {
+    let fixture = Fixture::new("infraternal-release");
+    let curl = fixture.root.join("curl");
+    std::fs::write(
+        &curl,
+        r#"#!/bin/sh
+output=/dev/stdout
+while [ "$#" -gt 0 ]; do
+    case "$1" in --output|-o) output=$2; shift;; esac
+    shift
+done
+head -c 131072 /dev/zero > "$output"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let target = fixture.root.join("target");
+    std::fs::create_dir(&target).unwrap();
+    let script = direct_download("0.1.0", crate::probe::Architecture::X86_64).unwrap();
+    let output = Command::new("sh")
+        .args(["-euC", "-c", &script])
+        .env("stage", &target)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                fixture.root.display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(i32::from(REJECTED)));
+    for entry in std::fs::read_dir(&target).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            for file in std::fs::read_dir(path).unwrap() {
+                assert!(file.unwrap().metadata().unwrap().len() <= 65536);
+            }
+        } else {
+            assert!(path.metadata().unwrap().len() <= 65536);
+        }
     }
 }
 
@@ -39,9 +91,9 @@ fn direct_download_checks_signed_bytes_before_execution() {
         &curl,
         r#"#!/bin/sh
 set -eu
-[ "$#" -eq 14 ] && [ "$1 $2 $3 $4 $5" = "-qfsSL --proto =https --proto-redir =https" ] || exit 1
-[ "${12}" = "--output" ] && [ "${14%/*}" = "$fixture_url" ] || exit 1
-cp "$fixture_files/${14##*/}" "${13}"
+[ "$#" -eq 9 ] && [ "$1 $2 $3 $4 $5 $6" = "-qfsSL --no-buffer --proto =https --proto-redir =https" ] || exit 1
+[ "${9%/*}" = "$fixture_url" ] || exit 1
+cat "$fixture_files/${9##*/}"
 "#,
     )
     .unwrap();

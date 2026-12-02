@@ -12,7 +12,7 @@ use axum::{
 };
 use infraternal_plugin_ssh::{
     bootstrap::{Authority, PreparedHostKey},
-    direct_setup::{JoinRequest, ReleaseReference, SetupTarget},
+    direct_setup::{Completion, JoinRequest, ReleaseReference, ResumeRequest, SetupTarget},
     manifest::START,
     model::{Failure, InstallMode, Target, TargetAddress},
     probe::Check,
@@ -21,8 +21,10 @@ use infraternal_plugin_ssh::{
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
-/// Bound both time on an idle socket and the full active setup.
-const SETUP_TIMEOUT: Duration = Duration::from_secs(240);
+/// Bound the initial join request independently of any target download.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// After the invitation, the target must report service startup.
+const START_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Authenticate and share the existing bootstrap feature switch, limiter and audit.
 pub(super) async fn upgrade(
@@ -56,7 +58,6 @@ pub(super) async fn upgrade(
 
 /// Keep retirement ownership outside the cancellable protocol future.
 async fn run(api: &Api, identity: &AuthorizedKey, socket: &mut WebSocket) {
-    let host = Uuid::new_v4();
     let Some(authority) =
         Authority::for_api_key(identity.person_id.clone(), identity.key_id.clone())
     else {
@@ -65,6 +66,16 @@ async fn run(api: &Api, identity: &AuthorizedKey, socket: &mut WebSocket) {
     let Ok(at) = api.action_guard.authorize_identity(identity, &START).await else {
         return;
     };
+    let Ok(Ok(request)) = tokio::time::timeout(REQUEST_TIMEOUT, receive(socket)).await else {
+        return;
+    };
+    if let Ok(resume) = serde_json::from_str::<ResumeRequest>(&request) {
+        if let Ok(state) = completion(api, &authority, &resume).await {
+            let _ = tokio::time::timeout(REQUEST_TIMEOUT, send(socket, &state)).await;
+        }
+        return;
+    }
+    let host = Uuid::new_v4();
     let id = host.to_string();
     let Ok(audit) = api
         .action_guard
@@ -82,15 +93,13 @@ async fn run(api: &Api, identity: &AuthorizedKey, socket: &mut WebSocket) {
             biased;
             _ = enabled.changed() => Err(Failure::unsupported("Host setup was disabled.")),
             _ = backend.authority_cancelled(&authority) => Err(Failure::unsupported("This host setup session is no longer authorized.")),
-            result = tokio::time::timeout(SETUP_TIMEOUT, exchange(api, socket, &authority, host, &mut registered)) => {
-                result.unwrap_or_else(|_| Err(Failure::install("Host setup timed out.")))
-            }
+            result = exchange(api, socket, &authority, host, &request, &mut registered) => result,
         }
     } else {
         Err(Failure::unsupported("Host setup was disabled."))
     };
-    // After the commit receipt, finish the join even if its reply cannot be
-    // delivered. Cancelling a database commit could leave its outcome unknown.
+    // Prove login and record completion before allowing the target to delete
+    // its journal. The durable decision can be read if this receipt is lost.
     let result = match result {
         Ok(()) => backend.completed(&authority, host).await,
         Err(failure) => Err(failure),
@@ -98,6 +107,11 @@ async fn run(api: &Api, identity: &AuthorizedKey, socket: &mut WebSocket) {
     if registered && result.is_err() {
         // The synchronous fence starts retirement even if its acknowledgement stalls.
         let _ = backend.retire_failed(&authority, host);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.cleanup_sessions(&authority, host),
+        )
+        .await;
         let _ =
             tokio::time::timeout(Duration::from_secs(5), backend.failed(&authority, host)).await;
     }
@@ -119,6 +133,28 @@ async fn run(api: &Api, identity: &AuthorizedKey, socket: &mut WebSocket) {
     let _ = tokio::time::timeout(Duration::from_secs(5), send(socket, &event)).await;
 }
 
+/// Read only the owner's exact host and address. A starting or retired attempt
+/// never grants permission to commit the target installation.
+async fn completion(
+    api: &Api,
+    authority: &Authority,
+    request: &ResumeRequest,
+) -> Result<Completion, sqlx::Error> {
+    let state = sqlx::query_as::<_, (bool, bool)>(
+        "SELECT h.revoked_at IS NOT NULL OR EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0) OR EXISTS(SELECT 1 FROM remote_host_removals r WHERE r.host_id=h.id), EXISTS(SELECT 1 FROM remote_bootstrap_retirement_intents i WHERE i.host_id=h.id) FROM remote_hosts h JOIN remote_host_bootstrap b ON b.host_id=h.id WHERE h.id=? AND h.owner_id=? AND b.address=?",
+    )
+    .bind(request.host_id.as_bytes().as_slice())
+    .bind(&authority.owner)
+    .bind(&request.address)
+    .fetch_optional(api.auth.pool())
+    .await?;
+    Ok(match state {
+        Some((false, false)) => Completion::Complete,
+        Some((false, true)) => Completion::Pending,
+        _ => Completion::Retired,
+    })
+}
+
 /// The invitation goes only to the authenticated CLI, which feeds it to the target's stdin.
 struct InvitationBytes(Secret);
 
@@ -129,13 +165,14 @@ impl AsRef<[u8]> for InvitationBytes {
     }
 }
 
-/// Issue after signed staging, wait for the normal authenticated host link, then
-/// complete only after the CLI commits its target-side journal.
+/// Issue after signed staging, then require both the authenticated link and an
+/// actual terminal before the durable completion decision.
 async fn exchange(
     api: &Api,
     socket: &mut WebSocket,
     authority: &Authority,
     host: Uuid,
+    request: &str,
     registered: &mut bool,
 ) -> Result<(), Failure> {
     let version = infraternal_plugin_api::VERSION;
@@ -144,7 +181,7 @@ async fn exchange(
             "The server has no published release for direct SSH setup.",
         ));
     }
-    let request: SetupTarget = serde_json::from_str(&receive(socket).await?)
+    let request: SetupTarget = serde_json::from_str(request)
         .map_err(|_| Failure::unsupported("The direct host join record is invalid."))?;
     let target = Target {
         id: host.to_string(),
@@ -202,7 +239,10 @@ async fn exchange(
         ))))
         .await
         .map_err(|_| disconnected())?;
-    if receive(socket).await? != "started" {
+    let started = tokio::time::timeout(START_TIMEOUT, receive(socket))
+        .await
+        .map_err(|_| Failure::install("The target service did not start in time."))??;
+    if started != "started" {
         return Err(Failure::unsupported(
             "The host setup start receipt is invalid.",
         ));
@@ -210,13 +250,10 @@ async fn exchange(
     tokio::select! {
         biased;
         _ = receive(socket) => return Err(disconnected()),
-        result = backend.connected_facts(authority, host) => result?,
-    }
-    send(socket, &serde_json::json!({"step":"ready"})).await?;
-    if receive(socket).await? != "committed" {
-        return Err(Failure::unsupported(
-            "The host setup commit receipt is invalid.",
-        ));
+        result = async {
+            backend.connected_facts(authority, host).await?;
+            backend.terminal_canary(authority, host).await
+        } => result?,
     }
     Ok(())
 }
