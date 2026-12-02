@@ -2914,6 +2914,7 @@ mod child_environment_tests {
             .collect())
     }
 
+    /// Exercise the login-shell builder with the selected environment and no inherited capabilities.
     #[test]
     fn spawned_login_shell_receives_selected_environment_without_other_host_variables() {
         let expected = crate::locale::environment();
@@ -2942,6 +2943,19 @@ mod child_environment_tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
+        let status = std::fs::read_to_string(format!("/proc/{}/status", child.0.id())).unwrap();
+        for field in ["CapInh:", "CapAmb:", "CapEff:"] {
+            if field == "CapEff:" && Uid::effective().is_root() {
+                continue;
+            }
+            assert!(
+                status.lines().any(|line| {
+                    line.strip_prefix(field)
+                        .is_some_and(|mask| mask.trim() == "0000000000000000")
+                }),
+                "the login shell must start with an empty {field} mask"
+            );
+        }
         for (name, value) in expected {
             let name = name.as_os_str().as_encoded_bytes();
             let value = value.as_os_str().as_encoded_bytes();
