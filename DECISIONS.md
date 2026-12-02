@@ -6117,3 +6117,52 @@ access (#341 B19).
      - **Extension.** First use is the toolbar button. A link opens in the
        server browser on the machine chosen once per site, then remembered
        (extends D427).
+
+430. **Community and Enterprise, round 2 (owner, 2026-12-02, #643; amends D147,
+     D235, D375; follows D411, D425, D429):** the owner agreed to the
+     recommended option unless a quote says otherwise.
+     - **Licence of the code.** "stay AGPL, we already have an enterprise tier".
+       This closes how hard the six-person limit is made (D429).
+     - **Controlling other people is paid, all nine:** forcing a rule on people;
+       groups and directory sync; approving another person's request; watching,
+       recording or replaying another person's session; hiding machines or
+       sessions from people; custom roles; long history and export; recovering
+       another person's secrets; rules for other people's devices. "please
+       clearly segrgate and make sure nothing enterprise reaches community!"
+       Live code on this list is audited first (J1639); none moves unasked.
+     - **Free:** invite, remove, Admin and Member, rules with end dates, sharing,
+       stopping a session on your own machine, "ask me first" rules.
+     - **Signing in through your own identity provider stays free** (D30,
+       "didn't we decide no oidc tax?").
+     - **Paid code is a separate program.** CE and EE builds are both published;
+       EE needs a licence before it works. A 30-day trial licence is by request.
+     - **End of a licence.** An offline licence file carries its end date, with
+       payment reminders and a deadline. After 14 days the first six people keep
+       access (D411); paid features go read-only, readable and exportable.
+     - **Who counts.** People with a passkey sign-in. Scripts, API keys, AI
+       agents and machines do not.
+     - **AI agents.** Your own agents are free; company-wide control is paid.
+     - **History.** Changes stay 90 days. Connections stay 30 days for your own;
+       an admin's view of everybody's is paid.
+     - **Reports to us** are opt-in: most used features, frame drops and traces,
+       and feedback for bug reports and new features (D281).
+     - **Order.** Enterprise earns the money. Second-admin approval and access
+       requests are built first.
+     - **Rules.** A more specific rule that does not ask beats a wider rule that
+       asks, with a warning. A removal applies now and shows offline machines
+       as pending. Asking yourself is free; someone else agreeing is paid. The
+       Owner's device signs the full set of rules.
+     - **Taps.** Promoting a machine to root: one tap per machine (D139). An API
+       key may revoke only its own account's keys, when ticked. Uninstall on the
+       machine itself needs no tap. The approval page has Refuse.
+     - **Roles of nodes.** Relay and coordinator stay separate (D416).
+     - **Secrets.** "let's get the human side working first!": import and AutoFill.
+     - **Docs** carry a matrix of what Community and Enterprise can do.
+     - **Job names** start with CE or EE.
+
+431. **Screen sharing is the umbrella name (owner, 2026-12-02, #580, #146;
+     extends D421, D427; renames "app windows" and "remote screen" for people):**
+     the feature, the machine's switch and the action in rules are called
+     **Screen sharing**. Its three kinds are **Screen** (the whole screen),
+     **App** (one app's window) and **Browser** (the server browser). They open
+     in Console beside terminals. Older decisions keep their words.
