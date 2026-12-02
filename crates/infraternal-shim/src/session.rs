@@ -2155,6 +2155,19 @@ mod failed_start_checks {
     fn helper(state: &Path) {
         let mut config = Config::new(SESSION, NO_ACCOUNT);
         config.state = Some(state.to_owned());
+        // On macOS the launch carries its real pre-PTY marker, so the shim withdraws it
+        // (`begin_pty`) before the build that fails, as in a person-attributed launch.
+        #[cfg(target_os = "macos")]
+        let marker = {
+            let marker = crate::launch_proof::path(state, SESSION);
+            let file = crate::launch_proof::create(&marker).unwrap();
+            let descriptor = nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_DUPFD(50)).unwrap();
+            config.launch_proof = Some(std::sync::Arc::new(
+                crate::launch_proof::LaunchProof::inherit(state, SESSION, descriptor).unwrap(),
+            ));
+            // The marker is open in this process through `file`: keep it until the run ends.
+            (marker, file)
+        };
         let error = run(config).expect_err("an unknown account cannot start a terminal");
         assert!(error.to_string().contains("no login account"), "{error}");
         let sessions = crate::runtime_dir::create_session_dir(state).unwrap().0;
@@ -2163,5 +2176,7 @@ mod failed_start_checks {
             SESSION.map(|byte| format!("{byte:02x}")).concat()
         ));
         assert_eq!(crate::ended::read(&socket).unwrap(), Some((1, 0)));
+        #[cfg(target_os = "macos")]
+        assert!(!marker.0.exists(), "the pre-PTY marker was withdrawn");
     }
 }

@@ -743,15 +743,12 @@ impl Pty {
         };
         #[cfg(target_os = "linux")]
         let mut command = linux_command(&user, slave, readiness, program, child_thp)?;
-        let mut child = command.spawn()?;
+        // Every fallible step comes before the spawn. An error from this builder then means no
+        // child ever ran, which is what lets the shim seal a failed start as an exit and release
+        // the person's attribution. Nothing after the spawn may fail.
         let master = File::from(terminal.master);
-        // An error from this builder promises that no child is left running: the shim seals a
-        // failed start as an exit and releases the person's attribution on that promise.
-        if let Err(error) = fcntl(&master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(errno(error));
-        }
+        fcntl(&master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(errno)?;
+        let child = command.spawn()?;
         Ok(Self {
             master,
             child: crate::child::OwnedChild::Local(child),
