@@ -4,7 +4,7 @@ import type { TextMorph } from "torph";
 import { EASE_OUT } from "../../../../packages/ui/src/motion";
 import type { WindowCard } from "../../../../packages/ui/src/window-card";
 
-/** The text roles in the pill. Only a heading change needs a morph. */
+/** The text roles in the pill. A heading that passes under the header takes the place of the name, with a morph. */
 export interface TitlePill {
   setTitle(title: string, parent?: string, session?: string): void;
   setHeading(heading?: string): void;
@@ -13,7 +13,7 @@ export interface TitlePill {
 
 /** Mounts the title display, lazy loading the morph on its first animated change. */
 export function createTitlePill(card: WindowCard, initial: string): TitlePill {
-  const word = card.pill.querySelector<HTMLElement>(".ui-window-session")!;
+  const word = card.pill.querySelector<HTMLElement>(".ui-window-host")!;
   const reduce = matchMedia("(prefers-reduced-motion: reduce)");
   let title = initial;
   let parent: string | undefined;
@@ -25,26 +25,26 @@ export function createTitlePill(card: WindowCard, initial: string): TitlePill {
 
   /** Updates the name without animating inventory updates or changing the button's accessible name. */
   const paint = (animate: boolean): void => {
-    const last = heading ?? session;
+    const shown = heading ?? title;
     const label = [parent, title, session].filter(Boolean).join(", ");
-    if (animate && morph && last && !reduce.matches) {
-      morph.update(last);
-    } else {
+    const morphing = animate && morph && !reduce.matches;
+    if (!morphing) {
       morph?.destroy();
       morph = undefined;
       delete word.dataset.morph;
-      card.setTitle({ host: title, ...(parent ? { parent } : {}), ...(last ? { session: last } : {}) });
     }
+    // While a heading is on the pill it stands alone; at the top of the page the pill names the page with its parts.
+    card.setTitle(heading ? { host: heading } : { host: title, ...(parent ? { parent } : {}), ...(session ? { session } : {}) });
+    if (morphing) morph?.update(shown);
     card.root.setAttribute("aria-label", label);
     card.pill.setAttribute("aria-label", label);
-    if (animate && last && !morph && !loading && !reduce.matches) {
+    if (animate && !morph && !loading && !reduce.matches) {
       loading = true;
       void import("torph").then(({ TextMorph }) => {
-        const shown = heading ?? session;
-        if (disposed || !shown || reduce.matches) return;
+        if (disposed || reduce.matches) return;
         word.dataset.morph = "";
         morph = new TextMorph({ element: word, duration: 260, ease: EASE_OUT, scale: false, numbers: false });
-        morph.update(shown);
+        morph.update(heading ?? title);
       }, () => undefined).finally(() => { loading = false; });
     }
   };

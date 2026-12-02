@@ -692,7 +692,7 @@ export function mountShell(options: ShellOptions): Shell {
     },
     windows: () => layout.active().columns.flatMap(({ windows }) => windows.flatMap(({ id }) => {
       const frame = slots.get(id)?.frame;
-      return frame ? [{ id, name: frame.title, ...(frame.detail ? { detail: frame.detail } : {}), icon: frame.icon }] : [];
+      return frame ? [{ id, name: frame.title, ...(frame.detail ? { detail: frame.detail } : {}), ...(frame.passed ? { passed: frame.passed } : {}), icon: frame.icon }] : [];
     })),
     actions() {
       const id = layout.active().focus;

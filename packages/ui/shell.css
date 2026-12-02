@@ -519,15 +519,3 @@
   .ui-select-row { min-height: var(--sh-row-two, 2.75rem); }
   .ui-select-row .ui-select { min-block-size: var(--sh-control, 2.75rem); }
 }
-
-/* The content fades out while the background and the title stay untouched. */
-[data-edge-fade][data-edge-top-on] {
-  mask-image: linear-gradient(transparent calc(var(--ui-edge-top) - var(--ui-edge-top-run)), #000 var(--ui-edge-top));
-}
-[data-edge-fade][data-edge-bottom-on] {
-  mask-image: linear-gradient(#000 calc(100% - var(--ui-edge-bottom)), transparent calc(100% - var(--ui-edge-bottom) + var(--ui-edge-bottom-run)));
-}
-[data-edge-fade][data-edge-top-on][data-edge-bottom-on] {
-  mask-image: linear-gradient(transparent calc(var(--ui-edge-top) - var(--ui-edge-top-run)), #000 var(--ui-edge-top),
-    #000 calc(100% - var(--ui-edge-bottom)), transparent calc(100% - var(--ui-edge-bottom) + var(--ui-edge-bottom-run)));
-}

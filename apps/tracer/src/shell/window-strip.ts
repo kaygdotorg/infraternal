@@ -170,15 +170,6 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     drawn.handle.sync();
   }
 
-  /** Says which edges have more columns beyond them, so the row fades there and nowhere else. */
-  function fade(): void {
-    const area = root.parentElement;
-    if (!area) return;
-    const value = host.compact() || !frame || frame.covering ? "" : [root.scrollLeft > 1 ? "left" : "", root.scrollLeft < frame.overflow - 1 ? "right" : ""].filter(Boolean).join(" ");
-    if (value) area.dataset.fade = value; else delete area.dataset.fade;
-  }
-  root.addEventListener("scroll", fade, { signal, passive: true });
-
   /** Place frames without rebuilding their bodies when they become hidden or move to another stack. */
   function update(): void {
     const layout = host.layout.active();
@@ -262,7 +253,6 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     for (const [id, element] of columns) if (!usedColumns.has(id)) { element.remove(); columns.delete(id); }
     for (const [key, drawn] of handles) if (!usedHandles.has(key)) { drawn.handle.dispose(); handles.delete(key); }
     if (!frame.covering && (placeChanged || previousCover || root.scrollLeft > frame.overflow)) root.scrollLeft = frame.scroll;
-    fade();
     if (animate) flip.play(animate, true, { visualDuration: 0.2 });
   }
 

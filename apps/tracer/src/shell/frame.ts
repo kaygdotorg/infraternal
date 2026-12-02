@@ -29,6 +29,8 @@ export interface WindowFrame {
   readonly title: string;
   /** The dimmed part after the name: a terminal's session. */
   readonly detail: string | undefined;
+  /** The heading the pill shows in place of the name while the page is scrolled past it. */
+  readonly passed: string | undefined;
   readonly icon: string;
   /** What the window offers for the thing it shows, as its header capsule does. */
   readonly actions: readonly CapsuleAction[];
@@ -45,7 +47,7 @@ export interface WindowFrame {
 export function createWindowFrame(
   stage: HTMLElement,
   definition: WindowDefinition,
-  context: Omit<ViewContext, "body" | "stage" | "pill" | "signal" | "setTitle" | "setPageHeading" | "setHeading" | "setIcon" | "setStatus" | "setActions">,
+  context: Omit<ViewContext, "body" | "stage" | "pill" | "signal" | "setTitle" | "setPageHeading" | "setIcon" | "setStatus" | "setActions">,
   actions: FrameActions,
 ): WindowFrame {
   const life = new AbortController();
@@ -80,12 +82,42 @@ export function createWindowFrame(
   const run = (): number => rem("--sh-edge-run");
   /** How much of the end something covers: the end padding, when that is more than the page's own inset. */
   const under = (): number => { const end = Number.parseFloat(getComputedStyle(body).paddingBottom) || 0; return end > rem("--sh-inset") + 1 ? end : 0; };
-  const titleEnd = (): number => heading.offsetHeight ? heading.offsetTop + heading.offsetHeight : card.header.offsetHeight;
+  /** Where the fixed header ends: the heading starts there and scrolls under it. */
+  const titleEnd = (): number => heading.offsetHeight ? heading.offsetTop : card.header.offsetHeight;
   const edges = definition.interactive ? [] : [
-    attachEdge(body, { side: "top", shield: true, run, size: () => titleEnd() ? titleEnd() + run() : 0 }),
+    attachEdge(body, { side: "top", shield: true, run, size: () => heading.offsetHeight || titleEnd() ? titleEnd() + run() : 0 }),
     attachEdge(body, { side: "bottom", shield: true, run, size: () => { const covered = under(); return covered ? covered + run() : 0; } }),
   ];
   stage.addEventListener("sh:edges", () => { for (const edge of edges) edge.update(); }, { signal });
+
+  // One row in the top band: the large heading scrolls away with the content, smaller and fainter as it goes, and the
+  // pill takes its words, then each group heading that passes. Transform and opacity only, and nothing runs at rest.
+  let passed: string | undefined;
+  /** Moves the heading with the content and says which heading has gone under the header. Reads come before writes. */
+  const followHeading = (): void => {
+    const scrolled = body.scrollTop;
+    const travel = Math.max(1, heading.offsetHeight + rem("--sh-content-gap"));
+    const part = Math.min(1, scrolled / travel);
+    const line = card.header.getBoundingClientRect().bottom + 2;
+    let next: string | undefined;
+    if (scrolled > 8) {
+      if (heading.offsetHeight && part > 0.45) next = heading.textContent ?? undefined;
+      // The last group can never reach the header, so the end of the page names it.
+      const atEnd = scrolled + body.clientHeight >= body.scrollHeight - 2;
+      for (const group of body.querySelectorAll<HTMLElement>(".sh-group > h2, .ui-ts-title, h2.ui-kv-group")) {
+        if (!group.getClientRects().length) continue;
+        if (atEnd || group.getBoundingClientRect().top <= line) next = group.textContent ?? undefined;
+        else break;
+      }
+    }
+    heading.style.transform = scrolled > 0 ? `translateY(${-scrolled}px) scale(${(1 - 0.12 * part).toFixed(3)})` : "";
+    heading.style.opacity = scrolled > 0 ? String(1 - part) : "";
+    if (passed === next) return;
+    passed = next;
+    pill.setHeading(next);
+    actions.metadataChanged();
+  };
+  if (!definition.interactive) body.addEventListener("scroll", followHeading, { passive: true, signal });
 
   let title = definition.title;
   let detail: string | undefined;
@@ -152,7 +184,6 @@ export function createWindowFrame(
       actions.metadataChanged();
     },
     setPageHeading(next) { ownTitle = false; heading.textContent = next; },
-    setHeading: pill.setHeading,
     setIcon(next) { icon = next; card.setIcon(next); actions.metadataChanged(); },
     setStatus: card.setStatus,
     setActions(next) { itemActions = next; paintActions(); },
@@ -176,6 +207,7 @@ export function createWindowFrame(
     root: card.root,
     get title() { return title; },
     get detail() { return detail; },
+    get passed() { return passed; },
     get actions() { return shownActions(); },
     get icon() { return icon; },
     get captures() { return typeof mounted?.setCapture === "function"; },

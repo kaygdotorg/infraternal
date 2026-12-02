@@ -35,8 +35,6 @@ export interface ViewContext {
   setTitle(title: string, parent?: string, session?: string): void;
   /** Gives the page its own H1. Without this, the H1 is the window's name. */
   setPageHeading(heading: string): void;
-  /** Ends the pill with the heading that passes under the header, until it is cleared. */
-  setHeading(heading?: string): void;
   setIcon(icon: string): void;
   setStatus(status: WindowStatus): void;
   setActions(actions: readonly CapsuleAction[]): void;

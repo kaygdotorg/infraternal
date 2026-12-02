@@ -111,8 +111,10 @@
 /* Numbers (numbers.ts marks them) have their own font, with figures of one width. */
 :root[data-shell-type] [data-num], :root[data-shell-type] .perf-hud-fps { font-family: var(--sh-number-font, var(--font-ui)); font-variant-numeric: tabular-nums; }
 .sh-h1 { flex: none; margin: 0; padding: var(--sh-title-gap) var(--sh-inset) 0; overflow: hidden; font: var(--sh-type-h1); letter-spacing: var(--ui-tracking); white-space: nowrap; text-overflow: ellipsis; }
-/* A group heading: caps, on the row text edge, 8 above its card; 16 above it (J1524 sections 3.2 and 9). */
-.sh-root .ui-kv-group { margin: 0; padding: 0 calc(var(--sh-row-pad) + 1px) var(--sh-gap-heading); font: var(--sh-type-group); letter-spacing: var(--sh-group-tracking); }
+/* One scale: H1, H2 at 1.2 times the row text, row, caption. An H2 (a group's heading) stands on its card's outer left
+   edge, is not capitals, and has more room above than below. */
+.sh-root :is(.ui-kv-group, .ui-ts-title) { margin: var(--sh-h2-above) 0 0; padding: 0 0 var(--sh-h2-below); font: var(--sh-type-h2); letter-spacing: var(--ui-tracking); text-transform: none; color: var(--fg); }
+.sh-root .sh-content > :is(.sh-group, section):first-of-type > :is(.ui-kv-group, .ui-ts-title):first-child { margin-top: 0; }
 .sh-root .ui-grouped-section + .ui-grouped-section { margin-top: 0; }
 @media (pointer: coarse) { .sh-root .ui-row-card { --ui-row-separator-inset: var(--sh-row-pad); } }
 .terminal-screen[data-shell][data-shader-bg] { background: transparent; }
@@ -154,7 +156,9 @@
 .sh-root .ui-window-body { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; }
 /* A window's content fills it and scrolls under its header and its title. The first line at rest starts below the title. */
 .sh-body { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; outline: none; --sh-title-top: var(--sh-head-block); --sh-clear: calc(var(--sh-title-top) + var(--sh-title-gap) + var(--sh-lh-h1) + var(--sh-content-gap)); }
-.sh-body > .sh-h1 { position: absolute; z-index: calc(var(--z-content) + 2); top: var(--sh-title-top); right: 0; left: 0; pointer-events: auto; }
+.sh-body > .sh-h1 { position: absolute; top: var(--sh-title-top); right: 0; left: 0; }
+/* The large heading scrolls away with the content (frame.ts): below the edge's blur, transformed from the scroll event. */
+.sh-body:not([data-kind="live"]) > .sh-h1 { z-index: var(--z-content); pointer-events: none; transform-origin: left center; }
 .sh-body > .sh-h1[hidden] { display: none; }
 .sh-body:has(> .sh-h1[hidden]) { --sh-clear: calc(var(--sh-title-top) + var(--sh-content-gap)); }
 .sh-root .sh-body > .sh-content { box-sizing: border-box; flex: 1; min-width: 0; min-height: 0; padding: var(--sh-clear) var(--sh-inset) var(--sh-inset); overflow: hidden auto; overscroll-behavior-y: contain; isolation: isolate; outline: none; }
@@ -164,6 +168,9 @@
 .sh-root .sh-live-body .terminal-host { flex: 1; min-block-size: 0; }
 .sh-root .ui-edge { z-index: calc(var(--z-content) + 1); }
 .sh-root .ui-edge::after { content: none; }
+/* An edge at the top or bottom of a window follows the window's rounded corners: it blurs nothing outside them. */
+.sh-main[data-style="cards"] .sh-column > .ui-window .ui-edge[data-side="top"] { border-radius: var(--sh-radius-window) var(--sh-radius-window) 0 0; }
+.sh-main[data-style="cards"] .sh-column > .ui-window .ui-edge[data-side="bottom"] { border-radius: 0 0 var(--sh-radius-window) var(--sh-radius-window); }
 /* Plain words and buttons of a page take the row text, and a page's parts keep one distance. */
 .sh-root .sh-content > p { margin: 0 0 var(--sh-group-gap); color: var(--ui-text-secondary); font: var(--sh-type-row); }
 .sh-root .sh-content > p:empty, .sh-root .sh-content > p[hidden] { display: none; }
@@ -208,12 +215,8 @@
 /* Maximised: the window covers the whole app; its button or Escape brings it back. */
 .sh-root:not([data-phone]) .sh-column > .ui-window[data-maximised] { position: fixed; z-index: calc(var(--z-sidebar) + 1); inset: 0 !important; width: auto !important; height: auto !important; border: 0; border-radius: 0; padding-top: env(safe-area-inset-top); }
 
-/* Where more columns wait, the row fades at that edge, inside the app area: no band, no counter. */
-.sh-main[data-fade]:not([data-covering]) > .sh-window-strip { --sh-fade-left: 0px; --sh-fade-right: 0px; --sh-fade-clear: 0px; -webkit-mask-image: linear-gradient(90deg, transparent var(--sh-fade-clear), #000 calc(var(--sh-fade-clear) + var(--sh-fade-left)), #000 calc(100% - var(--sh-fade-right)), transparent); mask-image: linear-gradient(90deg, transparent var(--sh-fade-clear), #000 calc(var(--sh-fade-clear) + var(--sh-fade-left)), #000 calc(100% - var(--sh-fade-right)), transparent); }
-.sh-main[data-fade~="left"]:not([data-covering]) > .sh-window-strip { --sh-fade-left: var(--sh-fade); }
-.sh-main[data-fade~="right"]:not([data-covering]) > .sh-window-strip { --sh-fade-right: var(--sh-fade); }
-/* With the sidebar closed its toggle floats over the row's left edge, so the row fades out under it first. */
-.sh-root[data-sidebar-closed] .sh-main[data-fade~="left"]:not([data-covering]) > .sh-window-strip { --sh-fade-clear: var(--sh-toggle-clear); }
+/* No mask on the strip: it faded the windows' fills, and it was a backdrop root for every edge inside. The windows run to
+   the strip's edge and are clipped there. */
 
 .sh-nothing { display: flex; height: 100%; flex-direction: column; align-items: center; justify-content: center; gap: var(--sh-space-16); color: var(--ui-text-secondary); }
 .sh-nothing[hidden] { display: none; }

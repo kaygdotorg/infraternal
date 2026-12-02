@@ -78,25 +78,6 @@ const THEME_GROUPS = new Map([
   ["windows", "Window materials"], ["accent", "Accent colour"], ["fonts", "Fonts"],
 ]);
 
-/** Updates the existing frame pill on scroll when a new section passes under the title. */
-function followHeading(context: ViewContext): void {
-  let current: string | undefined;
-  context.body.addEventListener("scroll", () => {
-    const { body } = context;
-    const top = body.getBoundingClientRect().top;
-    const edge = Math.max(top, body.parentElement?.querySelector(":scope > h1")?.getBoundingClientRect().bottom ?? top) + 8;
-    const atEnd = body.scrollTop + body.clientHeight >= body.scrollHeight - 2;
-    let next: string | undefined;
-    if (body.scrollTop > 8) for (const node of body.querySelectorAll<HTMLElement>(".ui-ts-title, .ui-kv-group")) {
-      if (!node.getClientRects().length) continue;
-      if (atEnd || node.getBoundingClientRect().top <= edge) next = node.textContent ?? undefined;
-    }
-    if (current === next) return;
-    current = next;
-    context.setHeading(next);
-  }, { passive: true, signal: context.signal });
-}
-
 /** Lets the shell choose window edges through a shared setting row. */
 function mountWindowEdges(body: HTMLElement, edges: NonNullable<SettingsDependencies["windowEdges"]>): () => void {
   const group = createInsetGroup();
@@ -315,7 +296,6 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
           loading.remove();
           const livePage: Spot = group.id === "typing" ? { comp, group: { ...group, panel: "shortcuts" } } : spot;
           const stop = body.renderGroup(deps, context.body, context.id, livePage, () => context.body.isConnected, themes && ((pane) => themes.mountShellThemeEditor(pane, context.stage)));
-          followHeading(context);
           const frame = context.target.ref ? requestAnimationFrame(() => {
             if (context.signal.aborted) return;
             const ref = context.target.ref;
