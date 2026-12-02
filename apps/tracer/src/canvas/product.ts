@@ -421,7 +421,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
       dropStyles = await loadShellStyles();
       if (options.isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
       const setupHandoffs: HostSetupHandoffs = new Map();
-      const shell = mountProductShell({
+      const shell = await mountProductShell({
         core, connection, mesh, peopleAdmin: options.peopleAdmin === true,
         ...(options.person ? { person: options.person } : {}),
         ...(options.workspace ? { workspace: options.workspace } : {}),
@@ -432,7 +432,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
           read: () => shellLink,
           subscribe(listener) { linkListeners.add(listener); return () => linkListeners.delete(listener); },
         },
-      });
+      }, options.isCurrent);
       return { sessions, connection, dispose() { shell.dispose(); dropStyles?.(); release(); } };
     } catch (error) {
       dropStyles?.();

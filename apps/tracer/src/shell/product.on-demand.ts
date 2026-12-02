@@ -7,19 +7,15 @@ import { createSearchIndex } from "../search";
 import type { SettingsPanelContext } from "../canvas/views/settings-body.on-demand";
 import type { RowsSource } from "../canvas/settings-rows/source";
 import type { MeshSource } from "../canvas/mesh/source";
-import { mountShellAppearance } from "./appearance";
-import { mountShellBackdrop } from "./backdrop.on-demand";
 import { mountShell, sectionLabel, type Shell } from "./index";
 import { createShellLayout, mountShellStrip } from "./layout";
 import { mountShellPhone } from "./phone";
 import { createWindowRegistry } from "./registry";
-import { addHostTarget, registerAddHosts, type AddHostServices } from "./sections/add-host";
+import type { AddHostServices } from "./sections/add-host";
 import { registerDocs } from "./sections/docs";
 import { registerConnection, type ConnectionSource } from "./sections/connection";
-import { consoleNavigation, registerConsole, type ConsoleServices } from "./sections/console";
-import { registerMesh } from "./sections/mesh";
-import { mountQuickTerminal, type QuickTerminalController } from "./sections/quick-terminal";
-import { registerSettings } from "./sections/settings";
+import type { ConsoleServices } from "./sections/console";
+import type { QuickTerminalController } from "./sections/quick-terminal";
 import { bindWorkspaceTransport, type EncryptedWorkspaceBinding } from "./workspaces";
 
 /** Account-owned product dependencies. Both surfaces use one socket and session inventory. */
@@ -65,7 +61,18 @@ function cssPixels(element: HTMLElement, name: string, fallback: number): number
 }
 
 /** Creates the frame, registers live views and retains only event-driven subscriptions. */
-export function mountProductShell(services: ProductShellServices): Shell {
+export async function mountProductShell(services: ProductShellServices, isCurrent?: () => boolean): Promise<Shell> {
+  // Section chunks start together on the opt-in path and stay within the per-chunk transfer budget.
+  const [
+    { mountShellAppearance }, { mountShellBackdrop },
+    { addHostTarget, registerAddHosts }, { consoleNavigation, registerConsole },
+    { registerMesh }, { mountQuickTerminal }, { registerSettings },
+  ] = await Promise.all([
+    import("./appearance"), import("./backdrop.on-demand"),
+    import("./sections/add-host"), import("./sections/console"),
+    import("./sections/mesh"), import("./sections/quick-terminal"), import("./sections/settings"),
+  ]);
+  if (isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
   const { core, connection, mesh } = services;
   const registry = createWindowRegistry();
   const layout = createShellLayout();
