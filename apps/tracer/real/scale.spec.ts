@@ -13,6 +13,9 @@
  * Times are CPU (thread time), not wall time, so a busy host moves them far less than frame intervals; the browser
  * is started with a software GPU so raster and compositing stay in-process and the numbers compare run to run.
  */
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { chromium, expect, test, type CDPSession, type Page } from "playwright/test";
 import { WebSocket } from "ws";
 import { WebSocketFrameDecoder, encodeMuxedFrame, type WireFrame } from "../../../packages/protocol/src/codec";
@@ -40,7 +43,7 @@ const OPEN_WINDOWS = process.env.REAL_SCALE_OPEN === "window";
 /** Above the saved layout's 64-column limit, put two full-size windows in each column. */
 const STACK_WINDOWS = OPEN_WINDOWS && N > 64;
 const LABEL = process.env.REAL_SCALE_LABEL ?? "run";
-/** `REAL_SCALE_SIZES=1`: after the windows are live, check that each window's grid, the size the server was told, and the size the shell's program sees agree (#580). It records output, so it is off for the benchmark. */
+/** `REAL_SCALE_SIZES=1`: after the windows are live, check that each window's grid, the size the server was told, and the size the shell's program sees agree (#580). */
 const SIZES = process.env.REAL_SCALE_SIZES === "1";
 test.skip(!ENABLED, "set REAL_SCALE=1 to run the many-session benchmark");
 test.describe.configure({ mode: "serial" });
@@ -51,15 +54,17 @@ let close: () => Promise<void>;
 /** Sessions that were told to print: stopped again at the end, because a session outlives the server's own shutdown and `top` would run on for hours. */
 let printing: string[] = [];
 let cookies = "";
+let openProfile: CDPSession | undefined;
+let openProfileAt = 0;
 
 test.beforeAll(async () => {
   if (!ENABLED) return;
   server = REMOTE
     ? { origin: REMOTE, backend: "", bridges: [], token: process.env.REAL_REMOTE_TOKEN ?? "", binary: "", dispose: async () => undefined }
-    : await startRealServer({ lean: !SIZES, timedControls: true });
+    : await startRealServer({ lean: true, timedControls: true });
   const browser = await chromium.launch(GPU
     ? { channel: "chromium", args: ["--disable-renderer-backgrounding"] }
-    : { args: ["--disable-renderer-backgrounding", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"] });
+    : { args: ["--disable-renderer-backgrounding", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", ...(process.env.REAL_SCALE_ARGS ?? "").split(" ").filter(Boolean)] });
   if (GPU) {
     const info = await (await browser.newBrowserCDPSession()).send("SystemInfo.getInfo" as never) as { gpu: { devices: Array<{ vendorString: string; deviceString: string }>; auxAttributes?: Record<string, unknown> }; featureStatus?: Record<string, unknown> };
     console.log(`GPUINFO ${JSON.stringify({ devices: info.gpu.devices.map((d) => `${d.vendorString} ${d.deviceString}`), featureStatus: info.featureStatus, glRenderer: info.gpu.auxAttributes?.glRenderer, glVendor: info.gpu.auxAttributes?.glVendor })}`);
@@ -94,6 +99,27 @@ async function enrol(p: Page): Promise<void> {
   const cdp = await p.context().newCDPSession(p);
   await cdp.send("WebAuthn.enable");
   await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf: true } });
+  if (process.env.REAL_SCALE_PROFILE_OPEN === "1") await p.addInitScript(() => {
+    // Times the waits the first window can sit in: font loads and the engine's wasm, as [what, start, end] on the page clock.
+    const log: Array<[string, number, number]> = [];
+    (window as unknown as { __waits: typeof log }).__waits = log;
+    const wrap = (target: any, key: string, label: string): void => {
+      const original = target?.[key];
+      if (typeof original !== "function") return;
+      target[key] = function (this: unknown, ...args: unknown[]) {
+        const start = performance.now();
+        const out = original.apply(this, args);
+        if (out && typeof out.then === "function") out.then(() => log.push([label, start, performance.now()]), () => log.push([`${label}:failed`, start, performance.now()]));
+        return out;
+      };
+    };
+    wrap(document.fonts, "load", "fonts.load");
+    wrap(FontFace.prototype, "load", "FontFace.load");
+    wrap(WebAssembly, "compile", "wasm.compile");
+    wrap(WebAssembly, "compileStreaming", "wasm.compileStreaming");
+    wrap(WebAssembly, "instantiate", "wasm.instantiate");
+    wrap(WebAssembly, "instantiateStreaming", "wasm.instantiateStreaming");
+  });
   await p.goto(server.origin + "/?theme=ink&bg=none");
   await p.locator("#setup-token").fill(server.token);
   await p.getByRole("button", { name: "Continue", exact: true }).click();
@@ -103,6 +129,14 @@ async function enrol(p: Page): Promise<void> {
   await p.getByRole("button", { name: "Create passkey" }).click();
   await p.getByRole("heading", { name: "Save your recovery key" }).waitFor();
   await p.locator(".auth-check").click();
+  if (process.env.REAL_SCALE_PROFILE_OPEN === "1") {
+    // Profile the page from the moment the first window mounts to the time it is live: what the first open waits on.
+    openProfile = await p.context().newCDPSession(p);
+    await openProfile.send("Profiler.enable");
+    await openProfile.send("Profiler.setSamplingInterval", { interval: 1000 });
+    await openProfile.send("Profiler.start");
+    openProfileAt = Date.now();
+  }
   await p.getByRole("button", { name: "Open infraternal" }).click();
   await p.locator(".cl-viewport").waitFor();
 }
@@ -177,25 +211,29 @@ async function checkSizesAgree(): Promise<void> {
   const drawn = (await gridsInPage(page)).sort();
   console.log(`SCALE ${LABEL} n=${N} sizes ${JSON.stringify({ drawn: drawn.length, told: told.length, distinctDrawn: [...new Set(drawn)] })}`);
   expect(told, "the server was told each window's drawn grid").toEqual(drawn);
-  const outputOf = (): Map<string, string> => new Map(server.bridges.flatMap((bridge) => [...bridge.output].map(([stream, text]) => [`${bridge.id}:${stream}`, text] as const)));
+  // The program's answer goes to a file the test reads: the shell runs as this user, and the check then does not depend on the fixture's output recording.
+  const answers = await mkdtemp(join(tmpdir(), "sz"));
   const probed: string[] = [];
-  for (let step = 0; step < Math.min(N, 8); step++) {
-    const before = outputOf();
-    const grid = await page.evaluate(() => { const host = document.querySelector('.cl[data-view="console"] .ui-window[data-active] .terminal-host') as HTMLElement | null; return host ? `${host.dataset.cols}x${host.dataset.rows}` : "none"; });
-    await page.keyboard.type("stty size\n", { delay: 2 });
-    let seen = "";
-    await expect.poll(() => {
-      for (const [key, text] of outputOf()) {
-        const fresh = text.slice((before.get(key) ?? "").length);
-        const match = /(?:^|\n)(\d+) (\d+)\r?\n/.exec(fresh);
-        if (match) { seen = `${match[2]}x${match[1]}`; return seen; }
-      }
-      return "";
-    }, { message: "the shell answers stty size", timeout: 15_000 }).not.toBe("");
-    probed.push(`${grid}=>${seen}`);
-    expect(seen, "the program sees the grid the window draws").toBe(grid);
-    await page.keyboard.press(WALK_BACK);
-    await page.waitForTimeout(260);
+  try {
+    for (let step = 0; step < Math.min(N, 8); step++) {
+      const grid = await page.evaluate(() => { const host = document.querySelector('.cl[data-view="console"] .ui-window[data-active] .terminal-host') as HTMLElement | null; return host ? `${host.dataset.cols}x${host.dataset.rows}` : "none"; });
+      const file = join(answers, String(step));
+      await page.locator('.cl[data-view="console"] .ui-window[data-active] .terminal-host').click(); // focus, as a person would
+      await page.keyboard.type(`stty size > ${file}\n`, { delay: 2 });
+      let seen = "";
+      await expect.poll(async () => {
+        const text = await readFile(file, "utf8").catch(() => "");
+        const match = /^(\d+) (\d+)\s*$/.exec(text);
+        seen = match ? `${match[2]}x${match[1]}` : "";
+        return seen;
+      }, { message: "the shell answers stty size", timeout: 15_000 }).not.toBe("");
+      probed.push(`${grid}=>${seen}`);
+      expect(seen, "the program sees the grid the window draws").toBe(grid);
+      await page.keyboard.press(WALK_BACK);
+      await page.waitForTimeout(260);
+    }
+  } finally {
+    await rm(answers, { recursive: true, force: true });
   }
   console.log(`SCALE ${LABEL} n=${N} stty ${JSON.stringify(probed)}`);
 }
@@ -308,6 +346,9 @@ test(`${N} real sessions: what scales with the session count`, async () => {
   }
   await expect(windows(page)).toHaveCount(N);
   await page.waitForTimeout(Number(process.env.REAL_SCALE_SETTLE_MS ?? 20_000));
+  // A slow host can need longer than the settle time to open every window. Wait for liveness (up to two minutes), so the
+  // attach times below are real open-to-live times; the assertion further down still fails when a window never gets live.
+  await expect.poll(() => page.locator('.cl[data-view="console"] .ui-window[data-status="live"]').count(), { timeout: 120_000 }).toBe(N).catch(() => undefined);
   // About one session in five prints: half `top -b -d 1`, half a seq loop. The commands are typed into the windows
   // themselves, stepping from window to window with the keyboard. (A second socket that attaches the same sessions
   // from outside makes the server end the page's own socket, over and over: it is not what a person does.)
@@ -341,6 +382,7 @@ test(`${N} real sessions: what scales with the session count`, async () => {
     return counts;
   });
   console.log(`SCALE ${LABEL} n=${N} sockets ${JSON.stringify({ opened: server.bridges.length, open: live().length, status, attachedPerSocket: server.bridges.map((b) => [...b.attached.keys()].length) })}`);
+  if (openProfile) { await printProfile(openProfile, "first-open", (Date.now() - openProfileAt) / 1000); openProfile = undefined; }
   const samples = await firstAttachmentSamples(page);
   const attachmentMs = samples.map((sample) => sample.ms);
   console.log(`SCALE ${LABEL} n=${N} attach ${JSON.stringify({ samples: attachmentMs.length, p50Ms: pct(attachmentMs, 0.5), p99Ms: pct(attachmentMs, 0.99), maxMs: Math.max(0, ...attachmentMs) })}`);
@@ -349,6 +391,21 @@ test(`${N} real sessions: what scales with the session count`, async () => {
   const t0 = Math.min(...samples.map((sample) => sample.mountAt));
   const slowest = [...samples].sort((a, b) => b.ms - a.ms).slice(0, 5).map((sample) => ({ n: sample.n, ms: Math.round(sample.ms), mountedAfterMs: Math.round(sample.mountAt - t0) }));
   console.log(`SCALE ${LABEL} n=${N} attach-slowest ${JSON.stringify(slowest)}`);
+  // Where the slowest window's wait went: its own marks, and the host calls around it, on one clock (ms after its mount).
+  const worst = [...samples].sort((a, b) => b.ms - a.ms)[0];
+  if (worst) {
+    const marks = await page.evaluate((n) => performance.getEntriesByType("mark").filter((m) => m.name.startsWith(`sw:${n}:`)).map((m) => [m.name.split(":")[2], Math.round(m.startTime)] as const), worst.n);
+    const origin = await page.evaluate(() => performance.timeOrigin);
+    const stages = await page.evaluate(() => performance.getEntriesByType("mark").filter((m) => m.name.startsWith("tc:")).map((m) => `${m.name}@${Math.round(m.startTime)}`));
+    console.log(`SCALE ${LABEL} n=${N} terminal-stages(page clock; compare with marks) ${JSON.stringify({ stages, mountAt: Math.round(worst.mountAt) })}`);
+    const calls = server.bridges.flatMap((bridge) => bridge.control.filter((frame) => frame.at !== undefined && frame.type !== "Event").map((frame) => `${frame.type}:${frame.detail}@${Math.round(frame.at! - origin - worst.mountAt)}`));
+    // Static files the page fetched while that window waited (script, font, wasm, style), by start and end after the mount.
+    const files = await page.evaluate(({ at }) => performance.getEntriesByType("resource").filter((e) => /\.(woff2?|ttf|wasm)(\?|$)/.test(e.name) && e.responseEnd > at).map((e) => `${e.name.split("/").pop()?.slice(0, 28)} ${Math.round(e.startTime - at)}..${Math.round(e.responseEnd - at)}`).slice(0, 14), { at: worst.mountAt });
+    const waits = await page.evaluate(({ at }) => ((window as unknown as { __waits?: Array<[string, number, number]> }).__waits ?? []).map(([what, a, b]) => `${what} ${Math.round(a - at)}..${Math.round(b - at)}`), { at: worst.mountAt });
+    if (waits.length) console.log(`SCALE ${LABEL} n=${N} slowest-waits ${JSON.stringify(waits)}`);
+    console.log(`SCALE ${LABEL} n=${N} slowest-files ${JSON.stringify(files)}`);
+    console.log(`SCALE ${LABEL} n=${N} slowest-timeline ${JSON.stringify({ binding: worst.n, marksAfterMountMs: marks.map(([step, at]) => `${step}@${Math.round(at - worst.mountAt)}`), controlAfterMountMs: calls.slice(0, 24) })}`);
+  }
   expect(status.live ?? 0, "all Console windows have a live terminal at the same time").toBe(N);
   if (SIZES) await checkSizesAgree();
   const info = await page.evaluate(() => ({ windows: document.querySelectorAll(".ui-window").length, canvases: document.querySelectorAll("canvas").length, nodes: document.querySelectorAll("*").length }));
