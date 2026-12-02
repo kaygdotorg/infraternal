@@ -940,14 +940,33 @@ fn outcome(
     installation: Option<Installation<'_>>,
     pending: bool,
 ) -> (String, Option<String>) {
+    let native_command = if mode == "rootful" {
+        "infraternal uninstall --system"
+    } else {
+        "infraternal uninstall"
+    };
+    if cleanup == "refused" {
+        let command = match installation {
+            Some(Installation::Mac(_) | Installation::Up) => Some(native_command.to_owned()),
+            Some(Installation::Bootstrap(_)) => Some(manual_uninstall(mode, installation)),
+            None => None,
+        };
+        let next = if command.is_some() {
+            format!("Run the uninstall command on {name}.")
+        } else {
+            format!("If infraternal is still installed, remove it on {name}.")
+        };
+        return (
+            format!(
+                "Access revoked for {name}. The host replied but could not uninstall infraternal. {next}"
+            ),
+            command,
+        );
+    }
     if matches!(installation, Some(Installation::Mac(_) | Installation::Up))
         && !matches!(cleanup, "requested" | "retained")
     {
-        let command = if mode == "rootful" {
-            "infraternal uninstall --system"
-        } else {
-            "infraternal uninstall"
-        };
+        let command = native_command;
         let message = if pending {
             format!(
                 "Access revoked for {name}. Already uninstalled infraternal? Choose Forget. If it's still installed, run {command} on {name}."
@@ -993,10 +1012,6 @@ fn outcome(
                     Some(commands),
                 )
             }
-            "refused" if installation.is_none() => (
-                "the host replied but could not uninstall infraternal. If it is still installed, remove it there, then choose Forget".to_owned(),
-                None,
-            ),
             _ if installation.is_none() => (
                 "choose Forget if you've already uninstalled infraternal from the machine"
                     .to_owned(),

@@ -10,7 +10,7 @@ import { tracerEvidencePath } from "./evidence-path";
  */
 async function removeOffline(
   page: Page,
-  hostCleanup: "unreachable" | "pending",
+  hostCleanup: "unreachable" | "pending" | "refused",
   expired: boolean | "finish" = false,
   repeat = false,
   upInstall = false,
@@ -37,7 +37,7 @@ async function removeOffline(
       push?.();
     }
     return route.fulfill({ json: { state: "pending", host_id: id, host_cleanup: hostCleanup, up_install: upInstall,
-      message: upInstall ? "Access revoked for mbp. Already uninstalled infraternal? Choose Forget. If it's still installed, run infraternal uninstall on mbp." : "offline-worker: revoked, cleanup pending.",
+      message: hostCleanup === "refused" ? `Access revoked for ${name}. The host replied but could not uninstall infraternal. Run the uninstall command on ${name}.` : upInstall ? "Access revoked for mbp. Already uninstalled infraternal? Choose Forget. If it's still installed, run infraternal uninstall on mbp." : "offline-worker: revoked, cleanup pending.",
       manual: upInstall ? null : manual } });
   });
   await page.routeWebSocket(/\/v1\/ws(?:\?|$)/, socket => {
@@ -225,6 +225,14 @@ for (const width of [1440, 393]) {
       await page.locator("#palette-input").fill("offline-worker");
       await expect(page.getByRole("option").filter({ hasText: "offline-worker" })).toContainText("removal pending");
       expect(manual).toBe(`/usr/local/bin/infraternal --bootstrap-uninstall ${"11111111-2222-3333-4444-555555555555".replaceAll("-", "")}`);
+    });
+    /** A connected refusal and its local recovery action are visible together. */
+    test("a refused uninstall explains what happened and keeps Copy command", async ({ page }) => {
+      await removeOffline(page, "refused");
+      const toast = page.locator(".ui-toast").filter({ hasText: "The host replied but could not uninstall infraternal." });
+      await expect(toast).toBeVisible();
+      await expect(toast).toHaveAttribute("data-tone", "error");
+      await expect(toast.getByRole("button", { name: "Copy command", exact: true })).toBeVisible();
     });
   });
 }
