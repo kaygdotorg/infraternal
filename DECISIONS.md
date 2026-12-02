@@ -6219,3 +6219,18 @@ access (#341 B19).
        approval is paid. Sending events is paid. Personal keys are free;
        organisation keys are paid (that concept does not exist yet). The device
        health notice is free; rules on it are paid.
+
+433. **Own machines by default, the Mac viewer, pictures (owner, 2026-12-02,
+     #686, #223, #691; amends D216, builds on D421 and D425):**
+     - **Default rule.** "the default rule must be that everybody can reach their
+       own machine on all ports". Machines of different people: "own machines
+       only"; they reach nothing of each other until a rule is added. This
+       replaces the open-to-every-member default of D216.
+     - **No compatibility code.** "no backwads compat nedeed". There is one rule
+       engine. Access that an existing narrowing rule gives today stays the
+       same ("agreed"); the orchestrator checks the owner's own mesh by hand.
+     - **Screen sharing.** Our viewer connects to the built-in Screen Sharing of
+       macOS ("yyes i meant that"). Displays are chosen inside our viewer
+       ("agreed").
+     - **Background pictures** sync to the account, end to end encrypted
+       ("agreed, can just use the same logic as attachments in keepass right?").
