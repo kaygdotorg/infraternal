@@ -455,7 +455,7 @@ pub fn validate_command(kind: Kind, payload: &[u8]) -> io::Result<()> {
 /// The on/off request shared by control and viewer lifecycle commands.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Activity {
+pub struct Activity {
     /// Whether the named activity should run.
     pub active: bool,
 }
