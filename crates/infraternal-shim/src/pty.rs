@@ -1125,16 +1125,21 @@ pub fn detach() -> io::Result<bool> {
     }
 }
 
-/// Reset inherited signal policy and allow only standard handles at exec.
-/// The child invokes only async-signal-safe syscalls. Register explicit
-/// descriptor handoffs after this policy so they can admit their own handles.
+/// Reset the child state and allow only standard handles at exec.
+/// Register any explicit descriptor handoffs afterwards.
+pub(super) fn prepare_helper_child(command: &mut Command) {
+    prepare_child(command);
+    only_standard_descriptors(command);
+}
+
+/// Restore the launcher's signal, open-file and memory policies using
+/// async-signal-safe syscalls. PTY launchers add their own descriptor policy.
 ///
 /// On Linux it also gives the child the transparent-huge-page policy this
 /// process was started with, when startup recorded one (#522): the infraternal
 /// agent runs with THP off once the mesh engine starts, and without this every
 /// shim, shell and program started afterwards would silently inherit that.
 pub(super) fn prepare_child(command: &mut Command) {
-    only_standard_descriptors(command);
     // SAFETY: no captured state, allocation or locks after fork. The reset uses
     // only sigaction/sigprocmask and stack storage; errors abort this child's exec.
     unsafe {
@@ -1227,7 +1232,7 @@ pub(crate) fn prepare_proxy_child(
         })?;
     #[cfg(target_os = "linux")]
     let owner = unistd::getpid();
-    prepare_child(command);
+    prepare_helper_child(command);
     // SAFETY: the child policy resets signals and marks all unrelated
     // descriptors close-on-exec before this hook admits the mapped set.
     // This hook only joins the pre-opened cgroup, remaps pre-opened descriptors,
@@ -1837,7 +1842,7 @@ mod descriptor_allowlist_tests {
         command.args(["-c", &format!("[ -e /dev/fd/{descriptor} ]")]);
         command.stderr(Stdio::null());
         if allowlist {
-            prepare_child(&mut command);
+            prepare_helper_child(&mut command);
         }
         command.status().unwrap().success()
     }
@@ -1980,11 +1985,11 @@ mod isolated_spawn_tests {
                 Ok(())
             });
         }
-        prepare_child(&mut command);
+        prepare_helper_child(&mut command);
         assert!(command.status().unwrap().success());
 
         let mut missing = Command::new("/nonexistent/infraternal-spawn-fixture");
-        prepare_child(&mut missing);
+        prepare_helper_child(&mut missing);
         assert_eq!(missing.spawn().unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 
@@ -1995,7 +2000,7 @@ mod isolated_spawn_tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "printf 'ready\\n'; read line"]);
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
-        prepare_child(&mut command);
+        prepare_helper_child(&mut command);
         prepare_independent_session(&mut command);
         let mut child = command.spawn().unwrap();
         let mut ready = String::new();
@@ -2144,6 +2149,7 @@ fn linux_command(
     // Descriptor 0 is Command's installed slave; privilege order prevents
     // retaining supplementary root groups after dropping uid.
     prepare_child(&mut command);
+    only_standard_descriptors(&mut command);
     unsafe {
         command.pre_exec(move || {
             restore_child_thp(child_thp)?;
@@ -2194,6 +2200,7 @@ fn darwin_command(
     // macOS never forwards ZDOTDIR: zsh would run startup code from a
     // directory the root agent's environment named (#328 P3-1).
     prepare_child(&mut command);
+    only_standard_descriptors(&mut command);
     lead_terminal(&mut command);
     Ok(command)
 }
@@ -2238,12 +2245,13 @@ fn shell_command(user: &User, inherited: bool, readiness: bool) -> io::Result<Co
     // macOS never forwards ZDOTDIR: zsh would run startup code from a
     // directory the root agent's environment named (#328 P3-1).
     prepare_child(&mut command);
+    only_standard_descriptors(&mut command);
     lead_terminal(&mut command);
     Ok(command)
 }
 
-/// Start a Linux shell with the broker's login environment and limits, or the
-/// explicit environment used by the direct PTY path.
+// The broker inherits the host login environment/limits; legacy PTYs start
+// from the existing explicit environment. Both paths use the same shell setup.
 #[cfg(target_os = "linux")]
 fn shell_command(user: &User, inherited: bool, readiness: bool) -> io::Result<Command> {
     let name =
@@ -2305,6 +2313,7 @@ fn shell_command(user: &User, inherited: bool, readiness: bool) -> io::Result<Co
     // Descriptor 0 is Command's installed slave; privilege order prevents
     // retaining supplementary root groups after dropping uid.
     prepare_child(&mut command);
+    only_standard_descriptors(&mut command);
     unsafe {
         command.pre_exec(move || {
             unistd::setsid().map_err(errno)?;
@@ -2640,7 +2649,7 @@ mod child_signal_tests {
                 Ok(())
             });
         }
-        prepare_child(&mut child);
+        prepare_helper_child(&mut child);
         assert!(
             child.status().unwrap().success(),
             "leg-B control must be closed before direct child exec"

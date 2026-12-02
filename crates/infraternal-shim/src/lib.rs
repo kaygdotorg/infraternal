@@ -91,7 +91,7 @@ pub fn session_locale_environment() -> Vec<(std::ffi::OsString, std::ffi::OsStri
 /// Register any explicit descriptor handoffs afterwards. The parent retains its own handles.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn prepare_child(command: &mut std::process::Command) {
-    pty::prepare_child(command);
+    pty::prepare_helper_child(command);
 }
 
 /// Remember the transparent-huge-page (THP) policy this process was started
@@ -225,6 +225,13 @@ pub fn protect_inherited_child_descriptor(descriptor: i32) -> std::io::Result<()
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn hold_lifeline(descriptor: i32) -> std::io::Result<()> {
     pty::hold_lifeline(descriptor)
+}
+
+/// Allow only standard handles for a caller that sets its own child signal policy.
+/// The post-fork hook can be followed by explicit descriptor handoffs.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn inherit_only_standard_descriptors(command: &mut std::process::Command) {
+    pty::only_standard_descriptors(command);
 }
 
 /// Ensure a Linux child exits if its infraternal owner exits before the child.
