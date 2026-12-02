@@ -86,8 +86,8 @@ list that is only sometimes current is not a control.
    direct connection whose permission carries that `sign_in`. The shell keeps
    running (it does when a browser tab closes), so the person can sign in again
    and attach.
-5. **The node remembers the end.** It keeps a marker for `sign_in` for 20
-   minutes (longer than any permission can live) and refuses an admission that
+5. **The node remembers the end.** It keeps a marker for `sign_in` for 24 hours
+   (as built) and refuses an admission that
    carries it. That closes the 960 s window for new connections.
 
 ### When the node cannot be reached
@@ -115,6 +115,6 @@ terms, so both stay best effort while partitioned.
 ### Cost
 
 One extra payload field, one table, one control action, one node map from
-`sign_in` to connection handles (a few words per connection), and a marker file
-for 20 minutes. No extra round trip for a connection, and no work for a sign-out
+`sign_in` to connection handles (a few words per connection), and a marker
+for 24 hours. No extra round trip for a connection, and no work for a sign-out
 when the person has no direct connections.

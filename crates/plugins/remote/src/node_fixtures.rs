@@ -147,11 +147,11 @@ pub fn shaped_leaf(
         KeyUsageShape::Signature => {
             usage.critical();
         }
-        KeyUsageShape::NotCritical => {}
         KeyUsageShape::WithCertSign => {
             usage.critical().key_cert_sign();
         }
-        KeyUsageShape::Missing => {}
+        // Not critical, or left out below.
+        KeyUsageShape::NotCritical | KeyUsageShape::Missing => {}
     }
     if shape.key_usage != KeyUsageShape::Missing {
         cert.append_extension(usage.build().unwrap()).unwrap();

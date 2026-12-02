@@ -121,8 +121,7 @@ async fn the_periodic_pass_ends_what_lost_its_session_or_access() {
         |person, node| async move {
             match (person.as_str(), node) {
                 ("n", node) if node == node_a => Some(accounts(&["a"])),
-                ("n", _) => Some(accounts(&["a", "b"])),
-                ("w", _) => Some(accounts(&["a", "b"])),
+                ("n" | "w", _) => Some(accounts(&["a", "b"])),
                 ("u", _) => None,
                 _ => Some(accounts(&["a"])),
             }
@@ -139,7 +138,7 @@ async fn the_periodic_pass_ends_what_lost_its_session_or_access() {
     expected.sort();
     assert_eq!(sent, expected);
     // The expired sign-in's node was unreachable: its end waits for the retry.
-    assert!(permits.due(1_000).is_empty());
+    assert_eq!(permits.due(1_000), Vec::<(Uuid, Uuid)>::new());
     assert_eq!(permits.due(1_005), vec![(expired, node_a)]);
     // The narrowed sign-in lost node_a only; the others are intact.
     let mut held: Vec<_> = permits.held().into_iter().map(|h| h.sign_in).collect();

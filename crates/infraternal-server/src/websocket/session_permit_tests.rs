@@ -367,7 +367,7 @@ async fn a_logout_takes_the_nodes_that_hold_a_permission_of_the_sign_in() {
         "someone",
         "another-hash",
         fixture.host,
-        &Default::default(),
+        &infraternal_plugin_api::login_access::LoginGrant::default(),
     );
     // The record outlives the permission: it is kept for the sign-in's life.
     assert_eq!(permits.held().len(), 2);

@@ -236,29 +236,27 @@ pub(crate) async fn tick<A, AF, G, GF, S, SF>(
     let mut grants: HashMap<(String, Uuid), Option<LoginGrant>> = HashMap::new();
     let mut sessions: HashMap<String, bool> = HashMap::new();
     for held in permits.held() {
-        let session_alive = match sessions.get(&held.session_hash) {
-            Some(known) => *known,
-            None => {
-                // A read error counts as alive: nothing is cut on a failed read.
-                let known = alive(held.person.clone(), held.session_hash.clone())
-                    .await
-                    .unwrap_or(true);
-                sessions.insert(held.session_hash.clone(), known);
-                known
-            }
+        let session_alive = if let Some(known) = sessions.get(&held.session_hash) {
+            *known
+        } else {
+            // A read error counts as alive: nothing is cut on a failed read.
+            let known = alive(held.person.clone(), held.session_hash.clone())
+                .await
+                .unwrap_or(true);
+            sessions.insert(held.session_hash.clone(), known);
+            known
         };
         if !session_alive {
             permits.end(held.sign_in, now);
             continue;
         }
         let key = (held.person.clone(), held.node);
-        let current = match grants.get(&key) {
-            Some(known) => known.clone(),
-            None => {
-                let read = grant(held.person.clone(), held.node).await;
-                grants.insert(key, read.clone());
-                read
-            }
+        let current = if let Some(known) = grants.get(&key) {
+            known.clone()
+        } else {
+            let read = grant(held.person.clone(), held.node).await;
+            grants.insert(key, read.clone());
+            read
         };
         if current.is_some_and(|now_grant| !within(&held.grant, &now_grant)) {
             permits.end_node(held.sign_in, held.node, now);
