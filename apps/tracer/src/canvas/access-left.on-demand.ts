@@ -108,7 +108,7 @@ export interface AccessReportInbox {
 }
 
 /** Start the Inbox source: the first ask after the first paint, then on host changes, tab returns and a slow timer. */
-export function createAccessReportInbox(core: CoreScreen, service: AccessReportService, onHostsChange?: (listener: () => void) => () => void): AccessReportInbox {
+export function createAccessReportInbox(core: CoreScreen, service: AccessReportService, onHostsChange?: (listener: () => void) => () => void, pollWhileVisible = true): AccessReportInbox {
   let entries: AccessReportEntry[] = [];
   let known = new Set<string>();
   let loaded = false;
@@ -156,7 +156,7 @@ export function createAccessReportInbox(core: CoreScreen, service: AccessReportS
   first = window.setTimeout(() => { void refresh(); }, FIRST_MS);
   document.addEventListener("visibilitychange", onVisible);
   const offHosts = onHostsChange?.(() => { if (first === undefined) void refresh(); });
-  const poll = window.setInterval(() => { if (document.visibilityState === "visible") void refresh(); }, POLL_MS);
+  const poll = pollWhileVisible ? window.setInterval(onVisible, POLL_MS) : undefined;
   return {
     refresh,
     dispose() {

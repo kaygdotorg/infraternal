@@ -39,6 +39,7 @@ export interface ShellOptions {
   /** This resolves after the signed-in store has applied the initial saved view. */
   restored?: Promise<unknown>;
   windowEdges?(): "lines" | "cards";
+  refreshInbox?(): void;
 }
 
 /** The public entry points used by the palette and the phone dock. */
@@ -329,6 +330,13 @@ export function mountShell(options: ShellOptions): Shell {
     for (const listener of listeners) listener();
   };
 
+  /** Opening the sidebar can ask for fresh data without a background timer. */
+  const toggleSidebar = (): void => {
+    sidebarOpen = !sidebarOpen;
+    syncSidebar();
+    if (sidebarOpen) options.refreshInbox?.();
+  };
+
   const sidebar = createShellSidebar({
     shell: root, core, ...(options.person ? { person: options.person } : {}),
     select(id) {
@@ -338,7 +346,7 @@ export function mountShell(options: ShellOptions): Shell {
       writeAddress();
     },
     openSettings: () => { goAddress({ section: "settings" }); writeAddress(); },
-    toggle() { sidebarOpen = !sidebarOpen; syncSidebar(); },
+    toggle: toggleSidebar,
   });
   const strip = options.createStrip({
     window: (item) => slots.get(item.id)?.frame.root,
@@ -423,7 +431,7 @@ export function mountShell(options: ShellOptions): Shell {
       focus(next);
       return true;
     },
-    toggleSidebar() { sidebarOpen = !sidebarOpen; syncSidebar(); },
+    toggleSidebar,
     phone: () => narrow.matches,
     activeSection() { const place = layout.current().current; return "section" in place ? place.section : undefined; },
     sidebarOpen: () => sidebarOpen,

@@ -282,7 +282,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   let accessLeftDisposed = false;
   whenIdle(() => {
     void onDemand(() => import("./access-left.on-demand")).then((module) => {
-      if (!accessLeftDisposed) accessLeft = module.createAccessReportInbox(core, module.serverAccessReports(), (listener) => sessions.onChange(listener));
+      if (!accessLeftDisposed) accessLeft = module.createAccessReportInbox(core, module.serverAccessReports(), (listener) => sessions.onChange(listener), !options.showShell);
     }).catch(() => undefined);
   }, 1000);
   const disposeAccessLeft = (): void => { accessLeftDisposed = true; accessLeft?.dispose(); };
@@ -292,10 +292,12 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   let waitingDisposed = false;
   whenIdle(() => {
     void onDemand(() => import("./devices-waiting.on-demand")).then((module) => {
-      if (!waitingDisposed) waiting = module.createDevicesWaitingInbox(core, module.serverDevicesWaiting());
+      if (!waitingDisposed) waiting = module.createDevicesWaitingInbox(core, module.serverDevicesWaiting(), undefined, !options.showShell);
     }).catch(() => undefined);
   }, 1000);
   const disposeWaiting = (): void => { waitingDisposed = true; waiting?.dispose(); };
+  /** Refresh the experimental shell's inbox from user and transport events. */
+  const refreshInbox = (): void => { void accessLeft?.refresh(); void waiting?.refresh(); };
   let welcomedOnce = false;
   const offAuthorityWelcome = connection.onWelcome(() => {
     // A restart can lock the CA while this page retains its old unlocked state.
@@ -418,6 +420,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     const offShellWelcome = connection.onWelcome(() => {
       updateShellLink({ status: "connected", path: "Via coordinator" });
       startHosts();
+      refreshInbox();
     });
     let dropStyles: (() => void) | undefined;
     try {
@@ -431,7 +434,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
         ...(options.workspace ? { workspace: options.workspace } : {}),
         console: { sessions, inventory, authority, appWindows, setupHandoffs },
         addHosts: { core, sessions, setupPendingHostIds, setupHandoffs, removal },
-        settings: { settings, appWindows, startupHints, authority }, rows: productRows,
+        settings: { settings, appWindows, startupHints, authority }, rows: productRows, refreshInbox,
         connectionSource: {
           read: () => shellLink,
           subscribe(listener) { linkListeners.add(listener); return () => linkListeners.delete(listener); },

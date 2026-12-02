@@ -30,6 +30,7 @@ export interface ProductShellServices {
   readonly settings: SettingsPanelContext["adapters"];
   readonly rows: RowsSource;
   readonly workspace?: EncryptedWorkspaceBinding;
+  refreshInbox(): void;
 }
 
 /** Load shell styles in cascade order and release them when the owner leaves this frame. */
@@ -115,6 +116,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     core, registry, layout, ...(services.person ? { person: services.person } : {}),
     ...(restored ? { restored } : {}),
     windowEdges: () => windowEdges,
+    refreshInbox: services.refreshInbox,
     navigation: () => consoleNavigation(services.console),
     createStrip: (host) => mountShellStrip({
       ...host, layout,
