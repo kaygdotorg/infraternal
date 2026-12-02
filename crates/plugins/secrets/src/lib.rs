@@ -20,8 +20,6 @@ pub(crate) mod os_random;
 /// Static plugin descriptor, node-role agent implementation, and CLI action metadata.
 #[cfg(feature = "host")]
 pub mod plugin;
-/// Seeded random bytes for public identifiers only.
-pub(crate) mod public_ids;
 /// Ciphertext-only persistent storage for explicit Secrets nodes, with conditional writes and backup/restore.
 #[cfg(feature = "host")]
 pub mod store;

@@ -23,7 +23,7 @@ fn passkey_prf_unlocks_personal_vault() {
     let passkey_wrap =
         wrap_account_dek(&prf_secret, &dek, USER_ID, AccountWrapKind::Passkey).unwrap();
 
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let vault_key = VaultKey::from_bytes([0x33u8; 32]);
     let expected_binding = account_key_binding(&vault_key);
     let vault_wrap = wrap_vault_key(&dek, USER_ID, &vault_id, &vault_key).unwrap();
@@ -86,7 +86,7 @@ fn recovery_restores_same_vault_key_and_rejects_changed_key_binding() {
     let recovery_wrap =
         wrap_account_dek(&recovery_ikm, &dek, USER_ID, AccountWrapKind::Recovery).unwrap();
 
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let vault_key = VaultKey::from_bytes([0x94u8; 32]);
     let original_binding = account_key_binding(&vault_key);
 
@@ -145,8 +145,8 @@ fn recovery_restores_same_vault_key_and_rejects_changed_key_binding() {
 #[test]
 fn cross_user_and_cross_vault_key_wrap_is_rejected() {
     let dek = AccountDek::from_bytes([0x6au8; 32]);
-    let vault_a = VaultId::generate();
-    let vault_b = VaultId::generate();
+    let vault_a = VaultId::generate().expect("os random");
+    let vault_b = VaultId::generate().expect("os random");
     let vault_key = VaultKey::from_bytes([0x6bu8; 32]);
     let wrap_a = wrap_vault_key(&dek, USER_ID, &vault_a, &vault_key).unwrap();
 
@@ -191,7 +191,7 @@ fn cross_user_and_cross_vault_key_wrap_is_rejected() {
 fn device_seal_reopens_after_restart_and_keeps_account_and_device_boundaries() {
     let device_key = DeviceBoundKey::from_bytes([0x71u8; 32]);
     let dek = AccountDek::from_bytes([0x72u8; 32]);
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let vault_key = VaultKey::from_bytes([0x73u8; 32]);
     let binding = account_key_binding(&vault_key);
     let vault_wrap = wrap_vault_key(&dek, USER_ID, &vault_id, &vault_key).unwrap();
@@ -275,7 +275,7 @@ fn zero_secrets_in_server_payloads_debug_or_errors() {
     let dek = AccountDek::from_bytes(dek_raw);
     let vault_key = VaultKey::from_bytes(vault_raw);
     let device_key = DeviceBoundKey::from_bytes(device_raw);
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
 
     let passkey_wrap =
         wrap_account_dek(&prf_secret, &dek, USER_ID, AccountWrapKind::Passkey).unwrap();

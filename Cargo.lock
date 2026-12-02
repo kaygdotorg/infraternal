@@ -2604,7 +2604,6 @@ dependencies = [
  "infraternal-plugin-api",
  "infraternal-plugin-secrets",
  "keepass",
- "rand 0.10.4",
  "ring",
  "serde",
  "serde_json",

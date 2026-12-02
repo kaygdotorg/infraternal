@@ -21,9 +21,15 @@ use tempfile::TempDir;
 /// Applies the history limits to `db`, as a successful save does.
 fn apply_save_limits(db: &mut keepass::Database) {
     let key = VaultKey::from_bytes([0x31u8; 32]);
-    seal_kdbx_update(db, &VaultId::generate(), 0, &key, "req-limits")
-        .unwrap()
-        .adopt();
+    seal_kdbx_update(
+        db,
+        &VaultId::generate().expect("os random"),
+        0,
+        &key,
+        "req-limits",
+    )
+    .unwrap()
+    .adopt();
 }
 
 /// Fixed current timestamp in Unix seconds.
@@ -45,7 +51,7 @@ fn synthetic_link_edit_and_one_click_restore_in_single_conditional_writes() {
     );
     store.set_role_enabled(true);
 
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let vault_key = VaultKey::generate().expect("os random");
 
     // Generation 1: create KDBX 4.1 vault with one login entry.
@@ -852,7 +858,7 @@ impl SaveFixture {
             _dir: dir,
             authority,
             store,
-            vault_id: VaultId::generate(),
+            vault_id: VaultId::generate().expect("os random"),
             vault_key: VaultKey::generate().expect("os random"),
         }
     }

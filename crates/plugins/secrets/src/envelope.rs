@@ -98,10 +98,13 @@ pub struct VaultId(String);
 
 impl VaultId {
     /// Generates a fresh random opaque vault identifier.
-    #[must_use]
-    pub fn generate() -> Self {
-        let hex = crate::public_ids::PublicBytes::<16>::draw().hex();
-        Self(format!("{VAULT_ID_PREFIX}{hex}"))
+    ///
+    /// # Errors
+    ///
+    /// [`EnvelopeError::CryptoFailed`] if the operating system cannot supply random bytes.
+    pub fn generate() -> Result<Self, EnvelopeError> {
+        let hex = crate::os_random::hex::<16>().map_err(|_| EnvelopeError::CryptoFailed)?;
+        Ok(Self(format!("{VAULT_ID_PREFIX}{hex}")))
     }
 
     /// Parses and validates an opaque vault identifier string.

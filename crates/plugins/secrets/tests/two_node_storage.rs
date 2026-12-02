@@ -38,7 +38,7 @@ fn non_secrets_node_refuses_storage_and_creates_nothing() {
     let node_a = SecretsNodeStore::new("node-a", node_a_dir.clone(), auth.clone());
     assert!(!node_a.is_role_enabled());
 
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let vault_key = VaultKey::generate().expect("os random");
     let env = seal_vault_envelope(&vault_id, 1, &vault_key, "req-1", b"kdbx-v1-bytes").unwrap();
     let write_grant = auth
@@ -93,8 +93,8 @@ fn secrets_node_accepts_only_authorised_transfers() {
     let node_b = SecretsNodeStore::new("node-b", node_b_dir.clone(), auth.clone());
     node_b.set_role_enabled(true);
 
-    let vault_id = VaultId::generate();
-    let other_vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
+    let other_vault_id = VaultId::generate().expect("os random");
     let vault_key = VaultKey::generate().expect("os random");
     let env = seal_vault_envelope(&vault_id, 1, &vault_key, "req-init", b"secret-kdbx-v1").unwrap();
 
@@ -236,7 +236,7 @@ fn concurrent_writes_reject_stale_generation() {
     ));
     node_b.set_role_enabled(true);
 
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let vault_key = VaultKey::generate().expect("os random");
 
     // Commit generation 1
@@ -307,7 +307,7 @@ fn dropped_write_retry_and_client_tamper_or_rollback_detection() {
     let node_b = SecretsNodeStore::new("node-b", tmp.path().join("node-b"), auth.clone());
     node_b.set_role_enabled(true);
 
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let vault_key = VaultKey::generate().expect("os random");
     let other_key = VaultKey::generate().expect("os random");
 
@@ -402,7 +402,7 @@ fn dropped_write_retry_and_client_tamper_or_rollback_detection() {
     ));
 
     // Client verification rejects swapped vault ID
-    let wrong_vid = VaultId::generate();
+    let wrong_vid = VaultId::generate().expect("os random");
     assert!(matches!(
         verify_and_open_vault_envelope(&valid_dl2, &wrong_vid, 2, &vault_key),
         Err(EnvelopeError::VaultIdMismatch)
@@ -421,7 +421,7 @@ fn node_restore_from_encrypted_backup_preserves_ciphertext_and_blocks_downgrade(
     node_b_source.set_role_enabled(true);
     node_c_target.set_role_enabled(true);
 
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let vault_key = VaultKey::generate().expect("os random");
     let secret_payload = b"top-secret-kdbx-4.1-payload-gen-1";
 
@@ -506,8 +506,8 @@ fn restore_refuses_same_generation_conflict_duplicates_and_partial_commits() {
     let node = SecretsNodeStore::new("node-restore", tmp.path().join("restore"), auth.clone());
     node.set_role_enabled(true);
 
-    let vault_a = VaultId::generate();
-    let vault_b = VaultId::generate();
+    let vault_a = VaultId::generate().expect("os random");
+    let vault_b = VaultId::generate().expect("os random");
     let key_a = VaultKey::generate().expect("os random");
     let key_b = VaultKey::generate().expect("os random");
 
@@ -562,7 +562,7 @@ fn restore_refuses_same_generation_conflict_duplicates_and_partial_commits() {
 /// Write-grant-on-Read, and disabled-role backup export all fail closed (J1444 P2-9).
 #[test]
 fn core_envelope_id_bounds_and_grant_invariants_fail_closed() {
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let vault_key = VaultKey::generate().expect("os random");
 
     // 1. VaultId::parse rejects path traversal, slashes, uppercase hex, and wrong length.
@@ -674,7 +674,7 @@ fn plugin_descriptor_and_agent_component_enforce_explicit_role() {
     assert_eq!(status_val["role_enabled"], false);
 
     // Put chunk action is refused with Rejected while role is off
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let vault_key = VaultKey::generate().expect("os random");
     let grant = auth
         .issue(
@@ -793,7 +793,7 @@ fn staged_uploads_expire_enforce_per_actor_and_total_byte_caps_and_handle_interl
     store.set_role_enabled(true);
     let mut plugin = SecretsAgentPlugin::new(store);
 
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let vault_key = VaultKey::generate().expect("os random");
     let env_big = seal_vault_envelope(&vault_id, 1, &vault_key, "req-a0", &[0x5au8; 8192]).unwrap();
     let raw_big = serde_json::to_vec(&env_big).unwrap();
@@ -1242,8 +1242,8 @@ fn get_chunk_16mib_vault_is_linear_and_client_loop_rejects_malformed_replies() {
     };
 
     // P2-6: malformed chunk replies fail closed without looping or unbounded allocation.
-    let vault_id = VaultId::generate();
-    let other_vault = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
+    let other_vault = VaultId::generate().expect("os random");
     let empty_not_done = GetChunkResponse {
         vault_id: vault_id.clone(),
         generation: 1,
@@ -1339,7 +1339,7 @@ fn get_chunk_16mib_vault_is_linear_and_client_loop_rejects_malformed_replies() {
     let store_writer = SecretsNodeStore::new("node-c", cache_dir.path().join("c"), auth_c.clone());
     store_reader.set_role_enabled(true);
     store_writer.set_role_enabled(true);
-    let cache_vid = VaultId::generate();
+    let cache_vid = VaultId::generate().expect("os random");
     let cache_key = VaultKey::generate().expect("os random");
     let env_g1 =
         seal_vault_envelope(&cache_vid, 1, &cache_key, "req-g1", b"same-len-payload").unwrap();

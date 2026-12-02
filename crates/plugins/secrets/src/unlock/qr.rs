@@ -433,7 +433,8 @@ impl QrNewDevice {
             device_id: device_id.to_owned(),
             message: QrStart {
                 purpose: QrPurpose::VaultUnlock,
-                request_id: crate::public_ids::PublicBytes::<REQUEST_ID_BYTES>::draw().base64url(),
+                request_id: crate::os_random::base64url::<REQUEST_ID_BYTES>()
+                    .map_err(|_| UnlockError::CryptoFailed)?,
                 device_name: device_name.to_owned(),
                 public_key: B64.encode(public_key),
             },

@@ -566,7 +566,11 @@ impl VaultWriteStream {
         let root_dir = store.root_dir();
         store.ensure_vault_dir()?;
 
-        let suffix = crate::public_ids::PublicBytes::<8>::draw().hex();
+        let suffix = crate::os_random::hex::<8>().map_err(|_| {
+            StorageError::Io(std::io::Error::other(
+                "no random bytes for a temporary name",
+            ))
+        })?;
         let tmp_path = root_dir.join(format!(".stream.{}.{suffix}.tmp", vault_id.as_str()));
 
         let file = StreamFile::default();

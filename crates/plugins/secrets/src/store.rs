@@ -965,7 +965,9 @@ impl SecretsNodeStore {
     /// it. The result is that of [`Self::publish`].
     fn write_envelope_atomic(&self, envelope: &VaultEnvelope) -> Result<bool, StorageError> {
         self.ensure_vault_dir()?;
-        let suffix = crate::public_ids::PublicBytes::<8>::draw().hex();
+        let suffix = crate::os_random::hex::<8>().map_err(|_| {
+            StorageError::Io(io::Error::other("no random bytes for a temporary name"))
+        })?;
         let tmp_path = self.inner.root_dir.join(format!(
             ".{}.gen{}.{suffix}.tmp",
             envelope.vault_id.as_str(),
