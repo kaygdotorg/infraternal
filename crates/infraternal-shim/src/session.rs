@@ -907,8 +907,33 @@ mod input_ack_order_tests {
 
     /// Solo shim exit and PTY drain clear transient working status while
     /// keeping sticky done status on a subsequent `ProgramStatusRequest`.
+    ///
+    /// Runs in a dedicated child test process because `run_with_retention`
+    /// installs process-wide signal and child-reaping state that would
+    /// otherwise race with parallel unit tests that spawn child processes.
     #[test]
     fn j1710_solo_shim_exit_drain_clears_transient_status() {
+        const FIXTURE: &str = "INFRATERNAL_SOLO_SHIM_EXIT_DRAIN_FIXTURE";
+        if std::env::var_os(FIXTURE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::input_ack_order_tests::j1710_solo_shim_exit_drain_clears_transient_status",
+                    "--nocapture",
+                ])
+                .env(FIXTURE, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated solo-shim fixture failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
         let state = std::env::var_os("INFRATERNAL_TEST_STATE_ROOT")
             .map_or_else(std::env::temp_dir, PathBuf::from)
             .join(format!("j1710-m11-{}", std::process::id()));
