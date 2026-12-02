@@ -1,7 +1,7 @@
 //! Keeps public, attempt-bound recovery coordinates across CLI restarts.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use infraternal_plugin_ssh::install::Cleanup;
+use infraternal_plugin_ssh::{install::Cleanup, transport::DirectTarget};
 use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,6 +17,10 @@ use std::{
 pub(super) struct Receipt {
     /// Only the original host and journal may be touched during recovery.
     pub(super) cleanup: Cleanup,
+    /// Only the person who obtained the release reference can recover its decision.
+    pub(super) person_id: String,
+    /// Do not replay this journal against a different target, even under the same alias.
+    pub(super) ssh_target: DirectTarget,
     /// Save the real service policy and alias outcomes before asking for completion.
     pub(super) installed: Option<Installed>,
 }

@@ -512,22 +512,27 @@ impl Installation {
         version: &str,
         architecture: Architecture,
         origin: &str,
+        saved: &tokio::sync::watch::Sender<u64>,
     ) -> Result<[u8; 32], Failure> {
         let download = crate::release_check::direct_download(version, architecture)?;
         let body = format!(
             "trap 'status=$?; if command -v stop_release_download >/dev/null; then stop_release_download; fi; printf \"DOWNLOAD %s\\n\" \"$status\"' EXIT\ntrap 'exit 84' HUP INT TERM PIPE\n{PAYLOAD_CACHE}\nvalidate_cache\n{STAGE_TRANSACTION}\n{download}\n{PUBLISH_PAYLOAD_CACHE}",
         );
-        self.receive_download(&self.script(&body))
+        self.receive_download(&self.script(&body), saved)
             .await
             .map_err(|error| error.at(InstallStep::Upload).in_mode(self.mode))?;
         self.prepare_staged_join_key(origin).await
     }
 
     /// Only increasing, bounded saved-byte receipts can extend the SSH idle limit.
-    async fn receive_download(&self, script: &str) -> Result<(), Failure> {
+    async fn receive_download(
+        &self,
+        script: &str,
+        saved: &tokio::sync::watch::Sender<u64>,
+    ) -> Result<(), Failure> {
         let channel = self.session.stream(script).await?;
         let mut progress =
-            crate::transfer_progress::Progress::new(134_217_728 + 65_536 + 1024 + 128);
+            crate::transfer_progress::Progress::new(crate::direct_setup::MAX_STAGING_BYTES);
         loop {
             let line = channel.line(32).await?;
             if let Some(status) = line
@@ -545,6 +550,7 @@ impl Installation {
                 return Err(failure);
             }
             progress.accept(&line)?;
+            saved.send_replace(progress.consumed());
         }
     }
 

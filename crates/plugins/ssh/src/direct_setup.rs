@@ -12,6 +12,8 @@ pub const PATH: &str = "/v1/bootstrap/direct/ws";
 pub struct ReleaseReference {
     /// Server-assigned host identity, also used by the target's install journal.
     pub host_id: Uuid,
+    /// Signed-in person who owns this setup attempt.
+    pub person_id: String,
     /// Exact version, resolved on the target against pinned release keys.
     pub version: String,
 }
@@ -36,13 +38,26 @@ pub struct JoinRequest {
     pub key_digest: [u8; 32],
 }
 
+/// Maximum cumulative public bytes the target can save while staging a release.
+pub const MAX_STAGING_BYTES: u64 = 134_217_728 + 65_536 + 1024 + 128;
+
+/// Advances the coordinator's staging deadline after the target reports saved bytes.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagingProgress {
+    /// Cumulative validated download bytes from the current target transaction.
+    pub saved_bytes: u64,
+}
+
 /// Query a prior attempt without reissuing an invitation or obtaining credentials.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResumeRequest {
     /// Exact coordinator-assigned identity saved before any target write.
     pub host_id: Uuid,
-    /// Match the same owner and SSH destination recorded for this attempt.
+    /// Original person from the coordinator's release reference.
+    pub person_id: String,
+    /// Match the same SSH address recorded for this attempt.
     pub address: String,
 }
 
@@ -54,8 +69,12 @@ pub enum Completion {
     Complete,
     /// Keep the target journal while the server still owns provisional authority.
     Pending,
-    /// No live or provisional join remains for this attempt.
+    /// The matching join was retired.
     Retired,
+    /// The original person never registered an invitation for this host ID.
+    Unregistered,
+    /// The request does not match the signed-in person or recorded coordinates.
+    Unmatched,
 }
 
 /// Validate the public-only join request schema.

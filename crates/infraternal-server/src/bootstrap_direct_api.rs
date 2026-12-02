@@ -12,7 +12,10 @@ use axum::{
 };
 use infraternal_plugin_ssh::{
     bootstrap::{Authority, PreparedHostKey},
-    direct_setup::{Completion, JoinRequest, ReleaseReference, ResumeRequest, SetupTarget},
+    direct_setup::{
+        Completion, JoinRequest, MAX_STAGING_BYTES, ReleaseReference, ResumeRequest, SetupTarget,
+        StagingProgress,
+    },
     manifest::START,
     model::{Failure, InstallMode, Target, TargetAddress},
     probe::Check,
@@ -23,6 +26,8 @@ use uuid::Uuid;
 
 /// Bound the initial join request independently of any target download.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Permit several SSH idle windows for validation and key generation between receipts.
+const STAGING_IDLE: Duration = Duration::from_secs(90);
 /// After the invitation, the target must report service startup.
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -63,16 +68,20 @@ async fn run(api: &Api, identity: &AuthorizedKey, socket: &mut WebSocket) {
     else {
         return;
     };
-    let Ok(at) = api.action_guard.authorize_identity(identity, &START).await else {
-        return;
-    };
     let Ok(Ok(request)) = tokio::time::timeout(REQUEST_TIMEOUT, receive(socket)).await else {
         return;
     };
+    // The key and Owner seat can change while the upgraded socket waits for a request.
+    let Ok(at) = api.action_guard.authorize_identity(identity, &START).await else {
+        return;
+    };
     if let Ok(resume) = serde_json::from_str::<ResumeRequest>(&request) {
-        if let Ok(state) = completion(api, &authority, &resume).await {
+        if let Ok(Some(state)) = completion(api, identity, &resume).await {
             let _ = tokio::time::timeout(REQUEST_TIMEOUT, send(socket, &state)).await;
         }
+        return;
+    }
+    if !key_owner(api, identity).await {
         return;
     }
     let host = Uuid::new_v4();
@@ -137,22 +146,45 @@ async fn run(api: &Api, identity: &AuthorizedKey, socket: &mut WebSocket) {
 /// never grants permission to commit the target installation.
 async fn completion(
     api: &Api,
-    authority: &Authority,
+    identity: &AuthorizedKey,
     request: &ResumeRequest,
-) -> Result<Completion, sqlx::Error> {
-    let state = sqlx::query_as::<_, (bool, bool)>(
-        "SELECT h.revoked_at IS NOT NULL OR EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0) OR EXISTS(SELECT 1 FROM remote_host_removals r WHERE r.host_id=h.id), EXISTS(SELECT 1 FROM remote_bootstrap_retirement_intents i WHERE i.host_id=h.id) FROM remote_hosts h JOIN remote_host_bootstrap b ON b.host_id=h.id WHERE h.id=? AND h.owner_id=? AND b.address=?",
+) -> Result<Option<Completion>, crate::auth::Error> {
+    // Key liveness, the current Owner seat and the ledger share one snapshot.
+    let mut tx = infraternal_plugin_api::storage::begin_immediate(api.auth.pool()).await?;
+    let person = api
+        .auth
+        .api_authorize_key_hash_tx(&mut tx, &identity.key_id, "hosts:write", None)
+        .await?;
+    let owner = sqlx::query_scalar::<_, bool>(
+        "SELECT owner=1 FROM users WHERE id=? AND removed_at IS NULL",
     )
-    .bind(request.host_id.as_bytes().as_slice())
-    .bind(&authority.owner)
-    .bind(&request.address)
-    .fetch_optional(api.auth.pool())
+    .bind(&identity.person_id)
+    .fetch_optional(&mut *tx)
     .await?;
-    Ok(match state {
-        Some((false, false)) => Completion::Complete,
-        Some((false, true)) => Completion::Pending,
-        _ => Completion::Retired,
-    })
+    if person.as_ref() != Some(&identity.person_id) || owner != Some(true) {
+        tx.commit().await?;
+        return Ok(None);
+    }
+    if request.person_id != identity.person_id {
+        tx.commit().await?;
+        return Ok(Some(Completion::Unmatched));
+    }
+    let state = sqlx::query_as::<_, (bool, bool, bool)>(
+        "SELECT h.owner_id=? AND COALESCE(b.address=?,0), h.revoked_at IS NOT NULL OR EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0) OR EXISTS(SELECT 1 FROM remote_host_removals r WHERE r.host_id=h.id), EXISTS(SELECT 1 FROM remote_bootstrap_retirement_intents i WHERE i.host_id=h.id) FROM remote_hosts h LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id WHERE h.id=?",
+    )
+    .bind(&identity.person_id)
+    .bind(&request.address)
+    .bind(request.host_id.as_bytes().as_slice())
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(match state {
+        Some((true, false, false)) => Completion::Complete,
+        Some((true, false, true)) => Completion::Pending,
+        Some((true, true, _)) => Completion::Retired,
+        Some((false, _, _)) => Completion::Unmatched,
+        None => Completion::Unregistered,
+    }))
 }
 
 /// The invitation goes only to the authenticated CLI, which feeds it to the target's stdin.
@@ -205,12 +237,12 @@ async fn exchange(
         socket,
         &ReleaseReference {
             host_id: host,
+            person_id: authority.owner.clone(),
             version: version.to_owned(),
         },
     )
     .await?;
-    let key: JoinRequest = serde_json::from_str(&receive(socket).await?)
-        .map_err(|_| Failure::unsupported("The direct host join key is invalid."))?;
+    let key = staged_key(socket).await?;
     let join = backend
         .invitation_registered_with_key(
             authority,
@@ -256,6 +288,29 @@ async fn exchange(
         } => result?,
     }
     Ok(())
+}
+
+/// Each advancing download receipt starts one new idle window. Ping and chatter cannot extend it.
+async fn staged_key(socket: &mut WebSocket) -> Result<JoinRequest, Failure> {
+    let mut saved = 0;
+    loop {
+        let message = tokio::time::timeout(STAGING_IDLE, receive(socket))
+            .await
+            .map_err(|_| {
+                Failure::install("The target stopped reporting release download progress.")
+            })??;
+        if let Ok(key) = serde_json::from_str::<JoinRequest>(&message) {
+            return Ok(key);
+        }
+        let progress: StagingProgress = serde_json::from_str(&message)
+            .map_err(|_| Failure::unsupported("The direct host staging receipt is invalid."))?;
+        if progress.saved_bytes <= saved || progress.saved_bytes > MAX_STAGING_BYTES {
+            return Err(Failure::unsupported(
+                "The direct host staging receipt is invalid.",
+            ));
+        }
+        saved = progress.saved_bytes;
+    }
 }
 
 /// Receive a bounded text record. The WebSocket answers ping frames itself.

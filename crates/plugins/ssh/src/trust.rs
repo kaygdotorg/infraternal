@@ -28,6 +28,7 @@ use crate::{
     process::execute,
     transport::{ConfirmationAuthority, Credentials, Input, Operation, SshSession, SshTransport},
 };
+use nix::fcntl::{Flock, FlockArg};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -40,8 +41,20 @@ use std::{
 };
 use tokio::process::Command;
 
-/// Serializes every pin write and delete in this process, so a compare-and-replace is atomic.
-static PUBLICATION: Mutex<()> = Mutex::new(());
+/// Serialize publication and removal across all processes sharing the private pin directory.
+fn publication(root: &std::path::Path) -> Result<Flock<fs::File>, Failure> {
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(root)
+        .map_err(|_| unavailable())?;
+    let metadata = directory.metadata().map_err(|_| unavailable())?;
+    if metadata.mode() & 0o777 != 0o700 || metadata.uid() != nix::unistd::geteuid().as_raw() {
+        return Err(unavailable());
+    }
+    // Avoid blocking an async worker if a separate CLI was stopped mid-publication.
+    Flock::lock(directory, FlockArg::LockExclusiveNonblock).map_err(|_| unavailable())
+}
 
 /// Delete only an owned application pin; external SSH trust is never changed.
 ///
@@ -53,7 +66,6 @@ static PUBLICATION: Mutex<()> = Mutex::new(());
 /// # Errors
 /// Refuses unsafe ownership, malformed records and filesystem failures.
 pub fn forget_pin(root: &std::path::Path, lookup: &str) -> Result<(), Failure> {
-    let _publication = lock(&PUBLICATION);
     let path = root.join(format!(
         "{:x}.pub",
         base16ct::HexDisplay(&Sha256::digest(lookup.as_bytes()))
@@ -61,13 +73,7 @@ pub fn forget_pin(root: &std::path::Path, lookup: &str) -> Result<(), Failure> {
     if !root.try_exists().map_err(|_| unavailable())? {
         return Ok(());
     }
-    let metadata = fs::symlink_metadata(root).map_err(|_| unavailable())?;
-    if !metadata.is_dir()
-        || metadata.mode() & 0o777 != 0o700
-        || metadata.uid() != nix::unistd::geteuid().as_raw()
-    {
-        return Err(unavailable());
-    }
+    let directory = publication(root)?;
     let mut file = match OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW)
@@ -94,9 +100,7 @@ pub fn forget_pin(root: &std::path::Path, lookup: &str) -> Result<(), Failure> {
         return Err(unavailable());
     }
     fs::remove_file(path).map_err(|_| unavailable())?;
-    fs::File::open(root)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|_| unavailable())
+    directory.sync_all().map_err(|_| unavailable())
 }
 
 /// A first-contact key waiting for a person's confirmation.
@@ -129,6 +133,14 @@ struct Confirmed {
     record: String,
     /// When the observation was made. A repeat is answered only within the observation's own 120 seconds.
     observed: Instant,
+}
+
+/// The exact application pin approved by a single first-contact prompt.
+pub struct ConfirmedHostKey {
+    /// Effective connection and public trust policy at the time of approval.
+    policy: TrustPolicy,
+    /// Immutable public key material for the reconnect.
+    record: String,
 }
 
 /// Shares public pin/challenge custody across every automatic method and batch.
@@ -387,20 +399,23 @@ impl TrustedOpenSsh {
     /// a fingerprint equal to the observed key's, and a successful live
     /// `authority` check just before publishing. All refusals use one generic
     /// host-key error. The write is atomic (temporary file, sync, rename, sync
-    /// directory) and guarded by `PUBLICATION`.
+    /// directory) under a cross-process directory lock.
+    ///
+    /// # Errors
+    /// Refuses changed trust, stale observations and unavailable pin storage.
     ///
     /// Confirming is idempotent for a challenge that already succeeded: the same
     /// destination and fingerprint again, within the observation's 120 seconds,
     /// answers success without writing anything, after the live `authority` check and
     /// only while the pin it wrote is still the pin on disk (Forget, or another key since, refuses)
     /// (a repeat is no way around a revoked sign-in). Any other key stays refused.
-    async fn confirm(
+    pub async fn confirm(
         &self,
         destination: Destination,
         challenge: &str,
         fingerprint: &str,
         authority: &dyn ConfirmationAuthority,
-    ) -> Result<(), Failure> {
+    ) -> Result<ConfirmedHostKey, Failure> {
         let challenge = uuid::Uuid::parse_str(challenge).map_err(|_| denied())?;
         if !valid_fingerprint(fingerprint) {
             return Err(denied());
@@ -426,11 +441,11 @@ impl TrustedOpenSsh {
             authority.authorize().await?;
             // Say "trusted" only while the pin this challenge wrote is still the pin on disk: Forget,
             // or another key's confirmation since, means the key is not trusted any more.
-            let _publication = lock(&PUBLICATION);
+            let _publication = publication(&self.root)?;
             if self.recorded(&policy)?.as_deref() != Some(record.as_str()) {
                 return Err(denied());
             }
-            return Ok(());
+            return Ok(ConfirmedHostKey { policy, record });
         }
         let observation = lock(&self.pending).remove(&challenge).ok_or_else(denied)?;
         if observation.received.elapsed() >= Duration::from_secs(120)
@@ -460,9 +475,9 @@ impl TrustedOpenSsh {
         }
         authority.authorize().await?;
         self.private_root()?;
-        // Serialize compare-and-replace across this server's concurrent confirmations.
+        // Serialize compare-and-replace across all concurrent CLI and server processes.
         // A challenge can replace only the exact pin observed, never a later decision.
-        let _publication = lock(&PUBLICATION);
+        let publication = publication(&self.root)?;
         if self.recorded(&policy)? != observation.previous {
             return Err(denied());
         }
@@ -481,9 +496,7 @@ impl TrustedOpenSsh {
                 .and_then(|()| file.sync_all())
                 .map_err(|_| unavailable())?;
             fs::rename(&temporary, self.pin(&policy)).map_err(|_| unavailable())?;
-            fs::File::open(&self.root)
-                .and_then(|directory| directory.sync_all())
-                .map_err(|_| unavailable())
+            publication.sync_all().map_err(|_| unavailable())
         })();
         let _ = fs::remove_file(temporary);
         result?;
@@ -496,13 +509,116 @@ impl TrustedOpenSsh {
                 Confirmed {
                     destination: observation.destination,
                     fingerprint: fingerprint.to_owned(),
-                    policy,
-                    record,
+                    policy: policy.clone(),
+                    record: record.clone(),
                     observed: observation.received,
                 },
             );
         }
-        Ok(())
+        Ok(ConfirmedHostKey { policy, record })
+    }
+
+    /// Reconnect with the exact key approved in this process and a private copy for OpenSSH.
+    ///
+    /// # Errors
+    /// Refuses changed policy, replaced pins or failed SSH authentication.
+    pub async fn open_confirmed(
+        &self,
+        destination: Destination,
+        credentials: Credentials,
+        confirmed: &ConfirmedHostKey,
+    ) -> Result<Arc<dyn SshSession>, Failure> {
+        let configuration =
+            crate::openssh::effective_destination(&self.ssh.ssh, &destination).await?;
+        let policy = configuration.trust_policy().ok_or_else(denied)?;
+        if policy != confirmed.policy
+            || self.recorded(&policy)?.as_ref() != Some(&confirmed.record)
+            || self.configured_trust(&policy).await?
+        {
+            return Err(denied());
+        }
+        let key_type = confirmed
+            .record
+            .split_whitespace()
+            .nth(1)
+            .ok_or_else(unavailable)?;
+        let algorithms = policy.key_algorithms(key_type).ok_or_else(unavailable)?;
+        self.ssh
+            .open_direct_configuration(
+                configuration,
+                credentials,
+                Some((&confirmed.record, &algorithms)),
+            )
+            .await
+    }
+
+    /// Connect directly and record the authenticated key and TCP peer for a local receipt.
+    ///
+    /// # Errors
+    /// Refuses untrusted targets, unsupported configuration and failed authentication.
+    pub async fn open_direct(
+        &self,
+        destination: Destination,
+        credentials: Credentials,
+    ) -> Result<Arc<dyn SshSession>, Failure> {
+        self.open_trusted(destination, credentials, MeshEvidence::default(), true)
+            .await
+    }
+
+    /// Share strict SSH trust and challenge handling with the coordinator's SSH adapter.
+    async fn open_trusted(
+        &self,
+        destination: Destination,
+        credentials: Credentials,
+        mesh: MeshEvidence,
+        direct: bool,
+    ) -> Result<Arc<dyn SshSession>, Failure> {
+        let mut configuration =
+            crate::openssh::effective_destination(&self.ssh.ssh, &destination).await?;
+        let policy = configuration.trust_policy();
+        if let Some(policy) = &policy
+            && let Some(record) = self.recorded(policy)?
+        {
+            // External trust never silently loses to an application-owned pin.
+            // Replacements are limited to explicitly observed application pins.
+            if self.configured_trust(policy).await? {
+                return Err(denied());
+            }
+            let key_type = record.split_whitespace().nth(1).ok_or_else(unavailable)?;
+            let algorithms = policy.key_algorithms(key_type).ok_or_else(unavailable)?;
+            configuration.configure_pin(&self.pin(policy), &algorithms);
+        }
+        let result = if direct {
+            self.ssh
+                .open_direct_configuration(configuration, credentials, None)
+                .await
+        } else {
+            self.ssh
+                .open_configuration(configuration, credentials, mesh)
+                .await
+        };
+        match result {
+            Ok(session) => Ok(session),
+            Err(mut failure) => {
+                if failure.kind == FailureKind::HostKey
+                    && let Some(policy) = policy
+                {
+                    failure.set_host_key_challenge(self.observe(destination, policy).await?);
+                    // The shown fingerprint and type come from the same observation
+                    // consumed by confirmation, rather than a second scanner's order.
+                    failure.fingerprints.clear();
+                    if let Some(challenge) = failure.host_key_challenge()
+                        && let Some(observation) = lock(&self.pending).get(&challenge)
+                        && let Some((fingerprint, record)) = observation.keys.first()
+                    {
+                        failure.fingerprints.push(fingerprint.clone());
+                        failure.host_key_type = record.split_whitespace().nth(1).map(str::to_owned);
+                        failure.host_key_changed = observation.previous.is_some();
+                    }
+                }
+                Err(failure.at(crate::model::InstallStep::Connect))
+            }
+        }
     }
 }
 
@@ -518,50 +634,7 @@ impl SshTransport for TrustedOpenSsh {
         credentials: Credentials,
         mesh: MeshEvidence,
     ) -> Operation<'_, Arc<dyn SshSession>> {
-        Box::pin(async move {
-            let mut configuration =
-                crate::openssh::effective_destination(&self.ssh.ssh, &destination).await?;
-            let policy = configuration.trust_policy();
-            if let Some(policy) = &policy
-                && let Some(record) = self.recorded(policy)?
-            {
-                // External trust never silently loses to an application-owned pin.
-                // Replacements are limited to explicitly observed application pins.
-                if self.configured_trust(policy).await? {
-                    return Err(denied());
-                }
-                let key_type = record.split_whitespace().nth(1).ok_or_else(unavailable)?;
-                let algorithms = policy.key_algorithms(key_type).ok_or_else(unavailable)?;
-                configuration.configure_pin(&self.pin(policy), &algorithms);
-            }
-            match self
-                .ssh
-                .open_configuration(configuration, credentials, mesh)
-                .await
-            {
-                Ok(session) => Ok(session),
-                Err(mut failure) => {
-                    if failure.kind == FailureKind::HostKey
-                        && let Some(policy) = policy
-                    {
-                        failure.set_host_key_challenge(self.observe(destination, policy).await?);
-                        // The shown fingerprint and type come from the same observation
-                        // consumed by confirmation, rather than a second scanner's order.
-                        failure.fingerprints.clear();
-                        if let Some(challenge) = failure.host_key_challenge()
-                            && let Some(observation) = lock(&self.pending).get(&challenge)
-                            && let Some((fingerprint, record)) = observation.keys.first()
-                        {
-                            failure.fingerprints.push(fingerprint.clone());
-                            failure.host_key_type =
-                                record.split_whitespace().nth(1).map(str::to_owned);
-                            failure.host_key_changed = observation.previous.is_some();
-                        }
-                    }
-                    Err(failure.at(crate::model::InstallStep::Connect))
-                }
-            }
-        })
+        Box::pin(self.open_trusted(destination, credentials, mesh, false))
     }
     /// Pin the key observed for `challenge` if `fingerprint` matches it; see `confirm` for the checks.
     fn confirm_host_key<'a>(
@@ -571,7 +644,11 @@ impl SshTransport for TrustedOpenSsh {
         fingerprint: &'a str,
         authority: &'a dyn ConfirmationAuthority,
     ) -> Operation<'a, ()> {
-        Box::pin(self.confirm(destination, challenge, fingerprint, authority))
+        Box::pin(async move {
+            self.confirm(destination, challenge, fingerprint, authority)
+                .await
+                .map(|_| ())
+        })
     }
 }
 

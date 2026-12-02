@@ -8,7 +8,7 @@ use crate::{
     transport::Secret,
 };
 use nix::unistd::Pid;
-use std::os::unix::process::CommandExt;
+use std::{net::IpAddr, os::unix::process::CommandExt};
 use std::{
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -22,9 +22,11 @@ use tokio::{
     task::JoinHandle,
 };
 
+/// Bounded startup diagnostics are wiped as soon as the authenticated target is known.
 struct Diagnostics {
     method: crate::auth_evidence::MethodReceipt,
     bytes: Secret,
+    host: Option<PeerKey>,
     authenticated: bool,
     failed: bool,
     complete: bool,
@@ -51,6 +53,7 @@ impl Master {
         timeout: Duration,
         mesh: MeshEvidence,
         parent: &PromptParent,
+        direct: bool,
     ) -> Result<Self, Failure> {
         infraternal_shim::prepare_child(command.as_std_mut());
         command.as_std_mut().process_group(0);
@@ -71,6 +74,7 @@ impl Master {
         let diagnostics = Arc::new(Mutex::new(Diagnostics {
             method: crate::auth_evidence::MethodReceipt::default(),
             bytes: Secret::new(Vec::new()),
+            host: None,
             authenticated: false,
             failed: false,
             complete: false,
@@ -118,9 +122,19 @@ impl Master {
                         return Err(Failure::install("The SSH control socket is invalid."));
                     }
                     let mut state = lock(&master.diagnostics);
-                    state.authenticated = true;
-                    state.bytes = Secret::new(Vec::new());
-                    return Ok(());
+                    if direct {
+                        state.host = peer_key(state.bytes.expose());
+                    }
+                    if !direct || state.host.is_some() {
+                        state.authenticated = true;
+                        state.bytes = Secret::new(Vec::new());
+                        return Ok(());
+                    }
+                    if state.method.network().is_some() {
+                        return Err(Failure::unsupported(
+                            "This OpenSSH client did not report a verifiable direct target.",
+                        ));
+                    }
                 }
                 // Active connection startup only. No healthy/idle polling loop.
                 master.startup_pause(&progress).await;
@@ -172,12 +186,82 @@ impl Master {
         &self.socket
     }
 
+    /// Return only public host identity from the admitted connection.
+    pub(crate) fn peer_key(&self) -> Option<PeerKey> {
+        lock(&self.diagnostics).host.clone()
+    }
+
     /// Local protocol method only; provider identity never comes from diagnostics.
     #[must_use]
     pub fn network_authenticated(&self) -> bool {
         lock(&self.diagnostics).method.network() == Some(true)
     }
 }
+/// Public identity from the SSH client's own key exchange and final auth receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PeerKey {
+    /// Numeric peer of the admitted direct SSH connection.
+    pub(crate) peer: IpAddr,
+    /// Admitted TCP port.
+    pub(crate) port: u16,
+    /// Key fingerprint computed locally during SSH key exchange.
+    pub(crate) fingerprint: String,
+}
+
+/// Recognize only source-tagged OpenSSH diagnostics. The key receipt precedes
+/// user authentication and the final auth receipt records the actual TCP peer.
+/// The caller separately requires OpenSSH's authenticated control socket.
+fn peer_key(bytes: &[u8]) -> Option<PeerKey> {
+    let lines = || {
+        bytes
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| std::str::from_utf8(line).ok())
+    };
+    let fingerprint = lines()
+        .filter_map(|line| source_message(line, "sshconnect.c:verify_host_key():"))
+        .find_map(|line| {
+            let key = line
+                .strip_prefix("Server host key: ")
+                .or_else(|| line.strip_prefix("Server host certificate: "))?;
+            let fingerprint = key.split_ascii_whitespace().nth(1)?;
+            fingerprint.get(7..).filter(|encoded| {
+                fingerprint.starts_with("SHA256:")
+                    && encoded.len() == 43
+                    && encoded
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+            })?;
+            Some(fingerprint.to_owned())
+        })?;
+    let (peer, port) = lines()
+        .filter_map(|line| source_message(line, "sshconnect2.c:ssh_userauth2():"))
+        .filter_map(|line| {
+            let (address, method) = line
+                .strip_prefix("Authenticated to ")?
+                .rsplit_once(" using \"")?;
+            method.strip_suffix("\".")?;
+            let (_, peer) = address.rsplit_once(" ([")?;
+            let (ip, port) = peer.strip_suffix(')')?.split_once("]:")?;
+            Some((ip.parse::<IpAddr>().ok()?, port.parse::<u16>().ok()?))
+        })
+        .next_back()?;
+    Some(PeerKey {
+        peer,
+        port,
+        fingerprint,
+    })
+}
+
+/// Consume the fixed local source tag, line number and logging context.
+fn source_message<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
+    let (number, rest) = line.strip_prefix(tag)?.split_once(" (")?;
+    if number.is_empty() || number.len() > 10 || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let (_, message) = rest.split_once("): ")?;
+    Some(message)
+}
+
 impl Drop for Master {
     fn drop(&mut self) {
         self.group.retire();
@@ -227,4 +311,39 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Recovery needs both the negotiated key and the peer from a real auth receipt.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ignore unrelated diagnostics and detect peer or key changes across sessions.
+    #[test]
+    fn authenticated_target_changes_with_the_peer_or_the_negotiated_key() {
+        let log = concat!(
+            "sshconnect.c:verify_host_key():1243 (pid=10): Server host key: ssh-ed25519 ",
+            "SHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+            "sshconnect2.c:input_userauth_banner():481 (pid=10): Authenticated to fixture ([::2]:22) using \"none\".\n",
+            "sshconnect2.c:ssh_userauth2():410 (pid=10): Authenticated to fixture ([::1]:22) using \"publickey\".\n",
+        );
+        let original = peer_key(log.as_bytes());
+        assert!(original.is_some());
+        assert_ne!(
+            original,
+            peer_key(log.replace("[::1]:22", "[::1]:2222").as_bytes())
+        );
+        assert_ne!(
+            original,
+            peer_key(log.replace("SHA256:a", "SHA256:b").as_bytes())
+        );
+        assert!(
+            peer_key(
+                log.replace("ssh_userauth2", "input_userauth_banner")
+                    .as_bytes()
+            )
+            .is_none()
+        );
+        assert!(peer_key(log.replace("verify_host_key", "check_host_key").as_bytes()).is_none());
+    }
 }

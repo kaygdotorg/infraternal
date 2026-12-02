@@ -12,15 +12,16 @@ use futures_util::{SinkExt, StreamExt};
 use hyper::header::AUTHORIZATION;
 use infraternal_plugin_api::present::{OutputStyle, Tone};
 use infraternal_plugin_ssh::{
-    direct_setup::{Completion, JoinRequest, PATH, ReleaseReference, ResumeRequest, SetupTarget},
+    direct_setup::{
+        Completion, JoinRequest, PATH, ReleaseReference, ResumeRequest, SetupTarget,
+        StagingProgress,
+    },
     install::{Installation, JoinMaterial},
-    model::{Destination, Failure, FailureKind, InstallMode, MeshEvidence, Target, TargetAddress},
+    model::{Destination, Failure, FailureKind, InstallMode, Target, TargetAddress},
     openssh::OpenSsh,
     probe::{CHECK_SCRIPT, Check},
     release_check::HostTrust,
-    transport::{
-        ConfirmationAuthority, Credentials, Input, Operation, Secret, SshSession, SshTransport,
-    },
+    transport::{ConfirmationAuthority, Credentials, Input, Operation, Secret, SshSession},
     trust::TrustedOpenSsh,
 };
 use infraternal_shim::readiness::Registration;
@@ -112,8 +113,37 @@ async fn install(
     pending: &mut Option<Pending>,
 ) -> Result<Value, ActionFailure> {
     let destination = Destination::parse(address).map_err(ssh_failure)?;
+    let origin = server.origin().ascii_serialization();
+    let config = sign_in::credential_directory().map_err(|_| receipt_failure())?;
+    let file = AttemptFile::open(&config, &origin, address, root).map_err(|_| receipt_failure())?;
+    let previous = file.read().map_err(|_| receipt_failure())?;
+    let prior_decision = if let Some(previous) = &previous {
+        let decision = completion(server, api_key, address, previous).await?;
+        match decision {
+            Completion::Pending => {
+                return Err(ActionFailure::new(
+                    Exit::Partial,
+                    "The server is still resolving this host setup. Retry the same command.",
+                ));
+            }
+            Completion::Unmatched => return Err(account_failure()),
+            Completion::Unregistered if previous.installed.is_some() => {
+                return Err(account_failure());
+            }
+            _ => Some(decision),
+        }
+    } else {
+        None
+    };
     let ssh = local_transport()?;
-    let session = open(&ssh, destination, json_output).await?;
+    let session = open(&ssh, destination, json_output, previous.is_none()).await?;
+    let ssh_target = session.direct_target().ok_or_else(endpoint_failure)?;
+    if previous
+        .as_ref()
+        .is_some_and(|prior| prior.ssh_target != ssh_target)
+    {
+        return Err(endpoint_failure());
+    }
     let mut style = OutputStyle::for_progress(
         std::io::stdout().is_terminal(),
         std::io::stderr().is_terminal(),
@@ -136,36 +166,29 @@ async fn install(
     };
     facts.authorize_mode(mode).map_err(ssh_failure)?;
     let report = String::from_utf8(check.stdout).map_err(|_| protocol_failure())?;
-    let origin = server.origin().ascii_serialization();
-    let config = sign_in::credential_directory().map_err(|_| receipt_failure())?;
-    let file = AttemptFile::open(&config, &origin, address, root).map_err(|_| receipt_failure())?;
-    if let Some(previous) = file.read().map_err(|_| receipt_failure())? {
+    if let Some((previous, decision)) = previous.zip(prior_decision) {
         let host = previous.cleanup.host();
         let target = target_for(address, mode, host);
         let installation = Installation::resume_cleanup(session.clone(), &target, previous.cleanup)
             .map_err(ssh_failure)?;
-        match completion(server, api_key, address, host).await? {
+        match decision {
             Completion::Complete => {
                 let installed = previous.installed.ok_or_else(receipt_failure)?;
                 installation.commit_direct().await.map_err(ssh_failure)?;
                 file.clear().map_err(|_| receipt_failure())?;
                 return Ok(done(host, installed));
             }
-            Completion::Retired => {
+            Completion::Retired | Completion::Unregistered => {
                 installation.rollback().await.map_err(ssh_failure)?;
-                // Also handle a committed target whose coordinator subsequently retired it.
-                installation
-                    .uninstall_committed()
-                    .await
-                    .map_err(ssh_failure)?;
+                if matches!(decision, Completion::Retired) {
+                    installation
+                        .uninstall_committed()
+                        .await
+                        .map_err(ssh_failure)?;
+                }
                 file.clear().map_err(|_| receipt_failure())?;
             }
-            Completion::Pending => {
-                return Err(ActionFailure::new(
-                    Exit::Partial,
-                    "The server is still resolving this host setup. Retry the same command.",
-                ));
-            }
+            Completion::Pending | Completion::Unmatched => return Err(account_failure()),
         }
     }
 
@@ -192,6 +215,8 @@ async fn install(
             .map_err(ssh_failure)?;
     let mut receipt = Receipt {
         cleanup: installation.cleanup_coordinates(),
+        person_id: release.person_id,
+        ssh_target,
         installed: None,
     };
     file.write(&receipt).map_err(|_| receipt_failure())?;
@@ -202,11 +227,14 @@ async fn install(
     });
 
     let _phase = Progress::start("Verifying the target's download", style, Tone::Attention);
-    let key_digest = pending
-        .installation
-        .download_join_key(&release.version, facts.architecture, &origin)
-        .await
-        .map_err(ssh_failure)?;
+    let key_digest = stage(
+        &mut socket,
+        &pending.installation,
+        &release.version,
+        facts.architecture,
+        &origin,
+    )
+    .await?;
     let request =
         serde_json::to_string(&JoinRequest { key_digest }).map_err(|_| protocol_failure())?;
     send(&mut socket, request).await?;
@@ -261,6 +289,58 @@ async fn install(
     Ok(done(release.host_id, installed))
 }
 
+/// Forward only validated public byte counts, with no periodic wakeup during a stall.
+async fn stage(
+    socket: &mut SetupSocket,
+    installation: &Installation,
+    version: &str,
+    architecture: infraternal_plugin_ssh::probe::Architecture,
+    origin: &str,
+) -> Result<[u8; 32], ActionFailure> {
+    let (saved, mut progress) = tokio::sync::watch::channel(0_u64);
+    let download = installation.download_join_key(version, architecture, origin, &saved);
+    tokio::pin!(download);
+    let mut last_sent = None;
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut download => return result.map_err(ssh_failure),
+            response = event(socket) => {
+                response?;
+                return Err(protocol_failure());
+            }
+            updated = progress.changed() => {
+                updated.map_err(|_| protocol_failure())?;
+                let saved_bytes = *progress.borrow_and_update();
+                let now = tokio::time::Instant::now();
+                if last_sent.is_none_or(|sent| now - sent >= Duration::from_secs(5)) {
+                    let receipt = StagingProgress { saved_bytes };
+                    let message = serde_json::to_string(&receipt).map_err(|_| protocol_failure())?;
+                    tokio::time::timeout(REQUEST_TIMEOUT, send(socket, message))
+                        .await.map_err(|_| protocol_failure())??;
+                    last_sent = Some(now);
+                }
+            }
+        }
+    }
+}
+
+/// Preserve both the original target and the receipt when authority does not match.
+fn account_failure() -> ActionFailure {
+    ActionFailure::new(
+        Exit::Partial,
+        "The server could not match the saved setup to this account and host. Sign in as the original Owner and retry the same command.",
+    )
+}
+
+/// A matching coordinator row alone cannot authorize replay on a different SSH host.
+fn endpoint_failure() -> ActionFailure {
+    ActionFailure::new(
+        Exit::Partial,
+        "The authenticated SSH target could not be matched to the setup. Check the SSH address and host key before retrying.",
+    )
+}
+
 /// Both fresh setup and retry use the same exact target coordinates.
 fn target_for(address: &str, mode: InstallMode, host: uuid::Uuid) -> Target {
     Target {
@@ -277,11 +357,12 @@ async fn completion(
     server: &Url,
     api_key: &str,
     address: &str,
-    host_id: uuid::Uuid,
+    previous: &Receipt,
 ) -> Result<Completion, ActionFailure> {
     let mut socket = connect(server, api_key).await?;
     let request = ResumeRequest {
-        host_id,
+        host_id: previous.cleanup.host(),
+        person_id: previous.person_id.clone(),
         address: address.to_owned(),
     };
     send(
@@ -343,12 +424,14 @@ async fn open(
     ssh: &TrustedOpenSsh,
     destination: Destination,
     json_output: bool,
+    allow_confirmation: bool,
 ) -> Result<Arc<dyn SshSession>, ActionFailure> {
-    let mesh = MeshEvidence::default();
+    let mut confirmed = None;
     let mut result = ssh
-        .open(destination.clone(), Credentials::LocalAgent, mesh)
+        .open_direct(destination.clone(), Credentials::LocalAgent)
         .await;
-    if let Err(failure) = &result
+    if allow_confirmation
+        && let Err(failure) = &result
         && !failure.host_key_changed
         && let Some(challenge) = failure.host_key_challenge()
         && let Some(fingerprint) = failure.fingerprints.first()
@@ -371,17 +454,19 @@ async fn open(
                 "The SSH host key was not accepted.",
             ));
         }
-        ssh.confirm_host_key(
-            destination.clone(),
-            &challenge.to_string(),
-            fingerprint,
-            &LocalConfirmation,
-        )
-        .await
-        .map_err(ssh_failure)?;
+        let key = ssh
+            .confirm(
+                destination.clone(),
+                &challenge.to_string(),
+                fingerprint,
+                &LocalConfirmation,
+            )
+            .await
+            .map_err(ssh_failure)?;
         result = ssh
-            .open(destination.clone(), Credentials::LocalAgent, mesh)
+            .open_confirmed(destination.clone(), Credentials::LocalAgent, &key)
             .await;
+        confirmed = Some(key);
     }
     if let Err(failure) = &result
         && failure.kind == FailureKind::Auth
@@ -389,9 +474,12 @@ async fn open(
         let password = prompt_tty("SSH password: ", true, json_output).await.ok_or_else(|| {
             ActionFailure::new(Exit::NotAllowed, "SSH authentication failed. Load your key into your local SSH agent, or retry in a terminal to enter a password.")
         })?;
-        result = ssh
-            .open(destination, Credentials::Password(password), mesh)
-            .await;
+        let credential = Credentials::Password(password);
+        result = if let Some(key) = &confirmed {
+            ssh.open_confirmed(destination, credential, key).await
+        } else {
+            ssh.open_direct(destination, credential).await
+        };
     }
     result.map_err(ssh_failure)
 }
