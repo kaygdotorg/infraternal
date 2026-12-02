@@ -20,6 +20,23 @@ const APPROVAL_SECONDS: i64 = 60;
 const PATH: &str = "/v1/mesh/browser-extension";
 type HttpResult<T> = Result<T, StatusCode>;
 
+/// The runtime applies separate source admission to browser and proof requests.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtensionProfileRoute {
+    Browser,
+    Redeem,
+}
+
+/// Classify the whole profile route family so new handlers inherit admission.
+pub(crate) fn extension_profile_route(path: &str) -> Option<ExtensionProfileRoute> {
+    let action = path.strip_prefix(PATH)?.strip_prefix('/')?;
+    Some(if action == "redeem" {
+        ExtensionProfileRoute::Redeem
+    } else {
+        ExtensionProfileRoute::Browser
+    })
+}
+
 /// This first admission slice keeps grants within one server process. A restart drops all grants.
 #[derive(Default)]
 pub(super) struct Profiles(Mutex<Grants>);
@@ -282,14 +299,20 @@ async fn revoke(
 ) -> HttpResult<StatusCode> {
     let caller = web_session(&auth, &headers, now(&auth)?).await?;
     let mut grants = auth.extension_profiles.0.lock().unwrap();
-    if !grants
+    let key = grants
         .profiles
         .get(&body.id)
-        .is_some_and(|profile| profile.session.user == caller.user)
-    {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    grants.profiles.remove(&body.id);
+        .filter(|profile| profile.session.user == caller.user)
+        .map(|profile| profile.key)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    // Redeem takes its ticket under this same lock at commit. Requests
+    // that already verified the proof must still find a live approval.
+    grants
+        .approvals
+        .retain(|_, grant| grant.session.user != caller.user || grant.key != key);
+    grants
+        .profiles
+        .retain(|_, profile| profile.session.user != caller.user || profile.key != key);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -298,21 +321,38 @@ mod tests {
     use super::*;
     use axum::{
         body::{Body, to_bytes},
+        extract::ConnectInfo,
         http::Request,
         response::Response,
     };
     use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::net::SocketAddr;
     use tower::ServiceExt;
 
     const ORIGIN: &str = "https://auth.example.test";
     const NOW: i64 = 1_800_000_000;
 
     async fn post(app: &Router, action: &str, headers: &HeaderMap, body: &str) -> Response {
-        let mut request = Request::post(format!("{PATH}/{action}"))
+        send(app, &format!("{PATH}/{action}"), headers, body, true).await
+    }
+
+    async fn send(
+        app: &Router,
+        path: &str,
+        headers: &HeaderMap,
+        body: &str,
+        connected: bool,
+    ) -> Response {
+        let mut request = Request::post(path)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_owned()))
             .unwrap();
         request.headers_mut().extend(headers.clone());
+        if connected {
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5000))));
+        }
         app.clone().oneshot(request).await.unwrap()
     }
 
@@ -326,8 +366,7 @@ mod tests {
             .to_owned()
     }
 
-    #[tokio::test]
-    async fn profile_proof_is_one_use_and_sign_out_revokes_pending_and_active_profiles() {
+    async fn fixture() -> (Auth, String, HeaderMap, HeaderMap) {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -347,7 +386,6 @@ mod tests {
                 .bind(crypto::hash(value)).bind(expiry).bind(NOW).bind(seq)
                 .execute(&pool).await.unwrap();
         }
-        let app = http::router(auth.clone());
         let web_headers = |value: &str, seq| {
             let mut headers = HeaderMap::new();
             headers.insert(header::ORIGIN, ORIGIN.parse().unwrap());
@@ -361,6 +399,13 @@ mod tests {
         };
         let web = web_headers(&token, 1);
         let observer = web_headers(&other, 2);
+        (auth, token, web, observer)
+    }
+
+    #[tokio::test]
+    async fn profile_proof_is_one_use_and_sign_out_revokes_pending_and_active_profiles() {
+        let (auth, token, web, observer) = fixture().await;
+        let app = http::router(auth.clone());
         let key = Ed25519KeyPair::from_seed_unchecked(&[23; 32]).unwrap();
         let body = json!({"public_key": B64.encode(key.public_key().as_ref())}).to_string();
         let signed = |ticket: &str, signed_body: &str| {
@@ -419,6 +464,7 @@ mod tests {
             id
         );
 
+        let earlier = field(post(&app, "approve", &observer, &body).await, "ticket").await;
         assert_eq!(
             post(&app, "revoke", &observer, &id_body).await.status(),
             StatusCode::NO_CONTENT
@@ -426,6 +472,13 @@ mod tests {
         assert_eq!(
             post(&app, "status", &observer, &id_body).await.status(),
             StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            post(&app, "redeem", &signed(&earlier, &body), &body)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "an approval from another session of the same account survived unlink"
         );
         let again = field(post(&app, "approve", &web, &body).await, "ticket").await;
         let active_id = field(
@@ -446,6 +499,82 @@ mod tests {
         assert_eq!(
             post(&app, "status", &observer, &active_body).await.status(),
             StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn profile_routes_require_production_source_admission() {
+        let (auth, _, web, _) = fixture().await;
+        let app = crate::runtime::test_auth_admission_router(auth);
+        for action in ["approve", "status", "revoke", "redeem"] {
+            let path = format!("{PATH}/{action}");
+            assert_eq!(
+                send(&app, &path, &web, "{}", false).await.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{action} accepted without a trusted connection address"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn profile_and_cookie_free_redemption_limits_leave_other_auth_actions_admitted() {
+        let (auth, _, web, observer) = fixture().await;
+        let app = crate::runtime::test_auth_admission_router(auth);
+        let enrollment = json!({ "public_key": B64.encode([23_u8; 32]) }).to_string();
+        let unknown = json!({ "id": "p".repeat(43) }).to_string();
+        for _ in 0..10 {
+            assert_eq!(
+                post(&app, "redeem", &web, &enrollment).await.status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            post(&app, "redeem", &observer, &enrollment).await.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "changing the web session did not throttle the source's redemption lane"
+        );
+        assert_eq!(
+            post(&app, "approve", &web, &enrollment).await.status(),
+            StatusCode::OK
+        );
+        for _ in 1..60 {
+            assert_eq!(
+                post(&app, "status", &web, &unknown).await.status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        for (action, body) in [
+            ("approve", enrollment.as_str()),
+            ("status", unknown.as_str()),
+            ("revoke", unknown.as_str()),
+        ] {
+            assert_eq!(
+                post(&app, action, &web, body).await.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "{action} bypassed its session's profile limit"
+            );
+        }
+        assert_eq!(
+            post(&app, "approve", &observer, &enrollment).await.status(),
+            StatusCode::OK
+        );
+        let login = send(&app, "/auth/login-start", &HeaderMap::new(), "{}", true).await;
+        assert_eq!(login.status(), StatusCode::OK);
+        let start = send(
+            &app,
+            "/auth/device-start",
+            &web,
+            r#"{"device":"test laptop","scopes":["hosts:read"]}"#,
+            true,
+        )
+        .await;
+        let code = field(start, "user_code").await;
+        let approval = json!({ "code": code }).to_string();
+        assert_eq!(
+            send(&app, "/auth/device-inspect", &web, &approval, true)
+                .await
+                .status(),
+            StatusCode::OK
         );
     }
 }
