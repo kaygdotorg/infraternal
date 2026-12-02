@@ -362,6 +362,14 @@ enum Session {
 }
 
 impl Session {
+    /// Name this connection's transport for mesh diagnostics.
+    fn transport(&self) -> &'static str {
+        match self {
+            Self::Quic(_) => "quic",
+            Self::Tcp(_) => "websocket",
+        }
+    }
+
     /// Request the same link token on either carrier.
     async fn link(&self, token: Token) -> io::Result<()> {
         match self {
@@ -1664,6 +1672,16 @@ impl RelayPaths {
             .and_then(|shim| lock(&shim.state).active.map(|(index, _)| index))
     }
 
+    /// The carrier published to the peer's packet path, with its slot. Reading both
+    /// together avoids mixing a selected slot with a replacement connection.
+    #[must_use]
+    pub fn active_carrier(&self, peer: HostId) -> Option<(usize, &'static str)> {
+        let peers = read(&self.shared.peers);
+        let active = read(&peers.get(&peer)?.active);
+        let (live, _) = active.as_ref()?;
+        Some((live.index, live.client.transport()))
+    }
+
     /// The median end-to-end round trip of `peer`'s link on each relay, by relay index:
     /// `None` where it has no link or no answered probe yet. For diagnostics and fixtures.
     #[must_use]
@@ -1717,10 +1735,7 @@ impl RelayPaths {
 
     /// The transport connected at this slot.
     pub fn carrier(&self, index: usize) -> Option<&'static str> {
-        match &live(&self.shared, index)?.client {
-            Session::Quic(_) => Some("quic"),
-            Session::Tcp(_) => Some("websocket"),
-        }
+        Some(live(&self.shared, index)?.client.transport())
     }
 
     /// The relay's live transport, preferring the carrier currently serving a pair.
