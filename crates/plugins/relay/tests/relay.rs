@@ -283,12 +283,17 @@ async fn unlink_and_disconnect_end_the_link_for_the_other_end() {
     );
 }
 
+/// A linked host receives its observed UDP address. An invalid probe receives no reply.
 #[tokio::test]
 async fn probes_from_an_enrolled_connection_learn_their_source() {
     let mut ca = Authority::new();
     let relay = relay(&mut ca, everyone());
     let address = relay.local_addr().unwrap();
-    let (a, _an) = client(&mut ca, address, host(1)).await;
+    let (a, mut an) = client(&mut ca, address, host(1)).await;
+    let (b, mut bn) = client(&mut ca, address, host(2)).await;
+    // The client returns after writing its hello. The relay installs its probe key
+    // before it can reply to a link request.
+    linked(&a, &mut an, &b, &mut bn, token(1, 2)).await;
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let transaction = probe::transaction().unwrap();
     socket
@@ -316,7 +321,7 @@ async fn probes_from_an_enrolled_connection_learn_their_source() {
     );
     let stats = relay.stats();
     assert_eq!((stats.probes_answered, stats.probes_refused), (1, 1));
-    assert_eq!(stats.hosts, 1);
+    assert_eq!(stats.hosts, 2);
     relay.close().await;
 }
 

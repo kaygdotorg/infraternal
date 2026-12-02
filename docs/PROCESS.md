@@ -793,6 +793,12 @@ the tests that cover it (J266, 80581). Shared build inputs (workspace
 manifest, lockfile, toolchain) select all four areas. Other changes skip the
 row, which exits 77 and shows as `SKIP` in the gate table, never as `PASS`.
 
+For a release cut from dev, run `VERIFY_PRIVILEGED_ALL=1 scripts/verify fast`
+to run all four areas even when the diff is empty (#681). The row logs the
+comparison base and that all areas were requested. It fails if the host lacks
+the required mesh tools. Use the same setting with
+`scripts/verify-privileged` to run the privileged row on its own.
+
 **Which tests:** every ignored test in the area's packages whose reason asks
 for root or a disposable namespace, each alone in a fresh sandbox. The reason
 text selects them, so a new namespace test joins without editing a list.
