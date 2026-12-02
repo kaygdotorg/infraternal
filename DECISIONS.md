@@ -6092,3 +6092,28 @@ access (#341 B19).
        infraternal on the web? i don't see the point of having in built
        functinoality to open a new tab or a windwo?" This drops the Option-click
        new window on the web.
+
+429. **Community and Enterprise, the line (owner, 2026-12-02, #643; amends D32,
+     D216, D411):** the owner agreed to the recommended option unless a quote
+     says otherwise.
+     - **"All features" is wrong.** "that's incorrect, we must make money!" The
+       wording is now: Community is the full product for one person and small
+       teams of up to six, "with unlimited hosts and tags". Enterprise is
+       control, proof and continuity for organisations. The text does not name
+       a private repository.
+     - **The rule.** One person works fully for free. Controlling other people
+       is paid. What that includes is still being settled with the owner.
+     - **Six people** stays, "but we must make it hard to remove". How is open.
+     - **The `ee` build flag** goes. An open or restricted first rule set is an
+       ordinary setting.
+     - **Screens.** Paid licence expiry and organisation "doesn't make sense
+       here" and leave the public repo. Whether a licence line stays is open.
+     - **Roles.** Owner, Admin and Member are free. Custom roles are paid.
+     - **Remote screen and server browser.** Use is free; team control is paid
+       (recording, forced view-only, approvals; shared profiles, site lists,
+       central policy). The website gets "a clear matrix".
+     - **Scale.** Running your own relays is free; managing a fleet is paid.
+       All HA stays paid (D416).
+     - **Extension.** First use is the toolbar button. A link opens in the
+       server browser on the machine chosen once per site, then remembered
+       (extends D427).
