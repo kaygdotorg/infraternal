@@ -197,6 +197,30 @@ fn a_request_is_answered_once() {
     );
 }
 
+/// Checking a refusal changes nothing: the server audits between the check and
+/// the refusal, so a failed audit must leave the request as it was.
+#[test]
+fn checking_a_refusal_changes_nothing() {
+    let mut relay = UnlockRelay::default();
+    let (_, id, approval) = started(&mut relay, ACCOUNT, LAPTOP, NOW);
+    let checked = relay.check_refusal(phone(), &id, NOW).unwrap().cloned();
+    assert_eq!(checked.map(|record| record.request_id), Some(id.clone()));
+    assert_eq!(relay.take(laptop(), &id, NOW), Ok(None));
+    assert_eq!(relay.check_refusal(laptop(), &id, NOW), Ok(None));
+    assert_eq!(relay.take(laptop(), &id, NOW), Ok(None));
+    assert_eq!(relay.approve(phone(), &approval, NOW), Ok(()));
+    assert_eq!(
+        relay.check_refusal(phone(), &id, NOW).map(drop),
+        Err(RelayError::AlreadyAnswered)
+    );
+    assert_eq!(
+        relay
+            .check_refusal(caller("another-account", LAPTOP), &id, NOW)
+            .map(drop),
+        Err(RelayError::Unavailable)
+    );
+}
+
 /// The asking device cancels its own request, which then is gone.
 #[test]
 fn the_asking_device_cancels_its_request() {

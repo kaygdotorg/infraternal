@@ -350,21 +350,31 @@ impl SecretsUnlock {
         let session = auth.session(token, now).await?;
         let (service, auth) = (self.clone(), auth.clone());
         let request_id = request_id.to_owned();
+        let session_hash = hash(token);
         // Its own task: a refusal and its audit row finish even if the browser
         // goes away in the middle.
         finished(tokio::spawn(async move {
-            let refused = service
-                .0
-                .relay
-                .lock()
-                .await
+            // Held across the audit write, so the new device cannot learn of a
+            // refusal that is not yet recorded, and a failed write refuses nothing.
+            let mut relay = service.0.relay.lock().await;
+            let audited = relay
+                .check_refusal(caller(&session), &request_id, now)
+                .map_err(Error::SecretsUnlock)?
+                .cloned();
+            if let Some(request) = &audited {
+                let mut tx = infraternal_plugin_api::storage::begin_immediate(&auth.pool).await?;
+                require_live_session_tx(&mut tx, &session_hash, &session.user_id, now).await?;
+                audit(&mut tx, &session, "secrets.unlock.refuse", request, now).await?;
+                tx.commit().await?;
+            }
+            relay
                 .refuse(caller(&session), &request_id, now)
                 .map_err(Error::SecretsUnlock)?;
+            drop(relay);
             service.0.answered.send_replace(());
-            if let Some(request) = refused {
-                let mut tx = infraternal_plugin_api::storage::begin_immediate(&auth.pool).await?;
-                audit(&mut tx, &session, "secrets.unlock.refuse", &request, now).await?;
-                tx.commit().await?;
+            // The request has its answer: a ceremony left for it is dropped too.
+            if let Some(ended) = service.0.ceremonies.lock().await.remove(&request_id) {
+                auth.pending.lock().await.logins.remove(&ended.id);
             }
             Ok(json!({"ok":true}))
         }))
@@ -427,6 +437,12 @@ impl SecretsUnlock {
             shared: &self.0,
             request_id,
         })
+    }
+
+    /// How many approval ceremonies are open, for tests.
+    #[cfg(test)]
+    pub(super) async fn ceremonies_open(&self) -> usize {
+        self.0.ceremonies.lock().await.len()
     }
 
     /// How many requests have a device waiting, for tests.

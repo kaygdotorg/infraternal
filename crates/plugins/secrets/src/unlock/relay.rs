@@ -202,6 +202,26 @@ impl UnlockRelay {
         Ok(())
     }
 
+    /// What [`Self::refuse`] would do, changing nothing: the request another
+    /// device would refuse, which the server audits first, and `None` for a cancel
+    /// by the device that asked.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::refuse`].
+    pub fn check_refusal(
+        &mut self,
+        caller: RelayCaller<'_>,
+        request_id: &str,
+        now: i64,
+    ) -> Result<Option<&QrRequest>, RelayError> {
+        let entry = self.held(caller, request_id, now)?;
+        if entry.asked_by(caller) {
+            return Ok(None);
+        }
+        entry.answerable_by(caller)?;
+        Ok(Some(&entry.record))
+    }
+
     /// Refuses a request, or cancels it when the caller is the device that asked.
     /// Returns the request another device refused, and `None` for a cancel.
     ///

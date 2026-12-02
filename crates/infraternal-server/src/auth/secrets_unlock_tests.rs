@@ -688,6 +688,80 @@ async fn a_signed_out_phone_approves_nothing() {
     assert_eq!(audit_rows(&b.f.auth).await, Vec::new());
 }
 
+/// Starts a request on a service of its own, which a test can look into.
+async fn service_request(b: &Browsers) -> (SecretsUnlock, QrNewDevice, QrRequest) {
+    let service = SecretsUnlock::default();
+    let mut device = QrNewDevice::start(&b.f.user, &b.laptop_id, "Firefox", NOW).unwrap();
+    let reply = service
+        .start(&b.f.auth, &b.laptop, device.message(), SOURCE, NOW)
+        .await
+        .unwrap();
+    let record: QrRequest = serde_json::from_value(reply).unwrap();
+    device.accept_record(&record).unwrap();
+    (service, device, record)
+}
+
+/// The ID of the ceremony in `start`.
+fn ceremony_id(start: &Value) -> &str {
+    start["ceremony"].as_str().unwrap()
+}
+
+/// A refusal drops the ceremony that was open for the request, the same way.
+#[tokio::test]
+async fn a_refusal_drops_the_open_ceremony() {
+    let _guard = SERIAL.lock().await;
+    let b = browsers().await;
+    let (service, device, record) = service_request(&b).await;
+    let phone_id = session_label(&b.f.auth, &b.phone).await;
+    let digest = sealed(&b, &device, &record, &phone_id).digest();
+    let start = service
+        .approve_start(&b.f.auth, &b.phone, &record.request_id, &digest, NOW)
+        .await
+        .unwrap();
+    service
+        .refuse(&b.f.auth, &b.phone, &record.request_id, NOW)
+        .await
+        .unwrap();
+    assert_eq!(service.ceremonies_open().await, 0);
+    assert!(
+        !b.f.auth
+            .pending
+            .lock()
+            .await
+            .logins
+            .contains_key(ceremony_id(&start))
+    );
+}
+
+/// A refusal is recorded before the request changes: when the audit row cannot
+/// be written, the request stays open and the new device is told nothing.
+#[tokio::test]
+async fn a_refusal_that_cannot_be_recorded_refuses_nothing() {
+    let _guard = SERIAL.lock().await;
+    let b = browsers().await;
+    let (service, _, record) = service_request(&b).await;
+    // The audit table cannot take a row.
+    sqlx::query("CREATE TRIGGER no_unlock_audit BEFORE INSERT ON mesh_audit BEGIN SELECT RAISE(ABORT,'no'); END")
+        .execute(&b.f.auth.pool)
+        .await
+        .unwrap();
+    let phone = session_for(&b.f.auth, &b.f.user).await;
+    let refused = service
+        .refuse(&b.f.auth, &phone, &record.request_id, NOW)
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    sqlx::query("DROP TRIGGER no_unlock_audit")
+        .execute(&b.f.auth.pool)
+        .await
+        .unwrap();
+    // Still open: a request that was refused answers a read with "answered".
+    let read = service
+        .read(&b.f.auth, &phone, &record.request_id, NOW)
+        .await;
+    assert!(read.is_ok(), "{read:?}");
+    assert_eq!(audit_rows(&b.f.auth).await, Vec::new());
+}
+
 /// The tap is for one exact approval: another one, even for the same request, is
 /// refused and leaves the ceremony for the right one. A malformed digest starts
 /// no ceremony.
