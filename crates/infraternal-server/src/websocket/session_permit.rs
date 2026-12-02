@@ -214,6 +214,7 @@ pub(super) async fn permit(
                 account: shell_account.as_deref(),
                 grant: &login,
                 opens,
+                stream_until,
             },
             revision,
             issued_at,

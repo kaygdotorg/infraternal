@@ -320,8 +320,8 @@ async fn a_renewal_extends_only_the_connection_it_names_and_never_after_a_cut() 
     let mut named = admit(sign_in, Some(session), 2, stream(person)).unwrap();
     let mut other_person = admit(sign_in, Some(session), 2, stream(Uuid::new_v4())).unwrap();
     let wall = unix_now();
-    // Wrong generation, wrong account: nothing moves.
-    assert!(renew(sign_in, session, 3, person, Some("a"), wall + 3600));
+    // An older generation than the connection's, a wrong account: nothing moves.
+    assert!(renew(sign_in, session, 1, person, Some("a"), wall + 3600));
     assert!(renew(sign_in, session, 2, person, Some("b"), wall + 3600));
     assert!(renew(sign_in, session, 2, person, Some("a"), wall + 3600));
     assert_eq!(

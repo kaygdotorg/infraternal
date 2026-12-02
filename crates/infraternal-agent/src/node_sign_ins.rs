@@ -417,8 +417,8 @@ impl Denials {
         })
     }
 
-    /// Move the end of the open connections of `sign_in`, `session` and
-    /// `generation` held for `person` and `account` to `until` (Unix seconds,
+    /// Move the end of the open connections of `sign_in` and `session`, up to
+    /// `generation`, held for `person` and `account` to `until` (Unix seconds,
     /// the coordinator's word), never later than [`MAX_STREAM`] from now and
     /// never earlier than the end they already have. A generation a cut covers is
     /// refused: a renewal after a cut changes nothing. Returns whether the
@@ -438,11 +438,17 @@ impl Denials {
         }
         let ends_at = ends_at(unix_now(), boot_now(), until, u64::MAX);
         for open in &inner.streams {
+            // The renewal names the newest generation the coordinator holds; an
+            // older connection of the same terminal, person and account is the same
+            // access and is renewed with it, unless a cut covers its own generation.
+            // A permission that named no account (an attach) joins any account the
+            // coordinator verified for the shell.
             if open.sign_in == sign_in
                 && open.session == session
-                && open.generation == generation
+                && open.generation <= generation
                 && open.stream.person == Some(person)
-                && open.stream.account.as_deref() == account
+                && (open.stream.account.is_none() || open.stream.account.as_deref() == account)
+                && !inner.denied(sign_in, Some(session), open.generation)
             {
                 open.ends_at.send_if_modified(|current| {
                     let later = ends_at > *current;

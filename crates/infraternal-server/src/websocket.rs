@@ -291,6 +291,11 @@ impl WebSocketState {
             let ends = hosts.grant_keys().ends().clone();
             ends.bind(pool.clone());
             let wake = ends.clone();
+            let keys = hosts.grant_keys().clone();
+            ends.set_renewals(crate::node_sign_in::Renewals {
+                send: crate::node_sign_in::renewer(hosts.clone()),
+                cap: Arc::new(move || keys.certificate_end()),
+            });
             auth.on_sign_out(Arc::new(move || wake.poke()));
             tokio::spawn(ends.run(
                 crate::node_sign_in::sender(hosts.clone()),

@@ -55,6 +55,17 @@ impl GrantKeys {
         *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(Current { identity, roots });
     }
 
+    /// The end of the current grant key certificate (Unix seconds); no later than
+    /// this can be promised to a node. `0` when there is no key.
+    pub(crate) fn certificate_end(&self) -> u64 {
+        let current = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        current
+            .as_ref()
+            .and_then(|current| server_leaf::seconds(current.identity.certificate.not_after()).ok())
+            .and_then(|end| u64::try_from(end).ok())
+            .unwrap_or(0)
+    }
+
     /// Sign `permission`, first shortening its expiry to the grant key
     /// certificate's own end. `None` when there is no key a node would accept at
     /// the permission's issue time, or the permission would already be over.

@@ -609,6 +609,7 @@ async fn removing_a_login_rule_ends_the_direct_sessions_it_allowed() {
                 account: Some(account),
                 grant: &grant,
                 opens: true,
+                stream_until: 4_000_000_000,
             },
             revision,
             crate::node_sign_in::unix_now(),

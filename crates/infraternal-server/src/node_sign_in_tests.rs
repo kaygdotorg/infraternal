@@ -94,6 +94,7 @@ impl World {
                     account,
                     grant,
                     opens: true,
+                    stream_until: 4_000_000_000,
                 },
                 revision,
                 1_000,
@@ -342,6 +343,7 @@ async fn closed_terminals_and_abandoned_permissions_drop_their_rows_without_ends
                 account: None,
                 grant: &accounts(&["x"]),
                 opens: true,
+                stream_until: 4_000_000_000,
             },
             1,
             1_000 + ORPHAN_GRACE,
@@ -388,6 +390,7 @@ async fn at_capacity_a_new_permission_is_refused_and_nothing_is_dropped() {
         account: None,
         grant: &grant,
         opens: true,
+        stream_until: 4_000_000_000,
     };
     assert_eq!(
         world.ends.issue(&new, 1, 1_000, Some).await,
@@ -613,6 +616,7 @@ async fn a_permission_is_recorded_only_under_the_revision_its_grant_was_read() {
         account: Some("a"),
         grant: &grant,
         opens: false,
+        stream_until: 4_000_000_000,
     };
     let revision = world.ends.revision().await.unwrap();
     // The signer refuses: nothing changes, the older row stays.
@@ -747,8 +751,8 @@ async fn the_first_permission_wakes_an_idle_engine_to_arm_its_timer() {
     .expect("the permission woke the engine");
     assert_eq!(
         world.ends.next_wake().await,
-        Ok(Some(4_000_000_000)),
-        "the expiry is armed"
+        Ok(Some(4_000_000_000 - 86_400)),
+        "the renewal, a day before the end, is armed ahead of the expiry"
     );
     task.abort();
 }
@@ -964,4 +968,183 @@ async fn a_raised_cut_renews_its_give_up_time_and_attempts() {
             .unwrap();
     assert_eq!(give_up, i64::try_from(later + GIVE_UP_AFTER).unwrap());
     assert_eq!(attempts, 0);
+}
+
+/// A permission's row is due for renewal one day before its connections end.
+#[tokio::test]
+async fn a_row_is_due_for_renewal_a_day_before_its_end() {
+    let world = World::new().await;
+    world.sign_in("h", 4_000_000_000).await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world
+        .permit("h", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    let (until, due): (i64, i64) =
+        sqlx::query_as("SELECT stream_until, renew_at FROM node_authorizations")
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    assert_eq!(until, 4_000_000_000);
+    assert_eq!(due, 4_000_000_000 - 86_400);
+}
+
+/// While the person stays signed in, a due row is renewed to at most seven days
+/// from now, the sign-in's end and the key's end; the accepted end is stored and
+/// the next renewal follows it; a row with nothing later to give waits; a refusal
+/// is retried; a row replaced meanwhile is left alone (J1668 round 5).
+#[tokio::test]
+async fn a_signed_in_person_gets_the_end_of_an_open_connection_renewed() {
+    let world = World::new().await;
+    let now = 2_000_000;
+    let day = 86_400;
+    world
+        .sign_in("h", i64::try_from(now + 30 * day).unwrap())
+        .await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world
+        .permit("h", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    // The first permit's end is close: due now.
+    sqlx::query("UPDATE node_authorizations SET stream_until=?, renew_at=?")
+        .bind(i64::try_from(now + day / 2).unwrap())
+        .bind(i64::try_from(now).unwrap())
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let cap = now + 100 * day;
+    let due = world.ends.claim_renewals(now, 64, cap).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].until, now + 7 * day, "seven days from now at most");
+    assert_eq!(due[0].account.as_deref(), Some("a"));
+    // Hidden while out.
+    assert!(
+        world
+            .ends
+            .claim_renewals(now + 1, 64, cap)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // A refusal is retried later; an acceptance stores the end and schedules the next.
+    world.ends.renewed(&due[0], None, now).await.unwrap();
+    assert!(
+        world
+            .ends
+            .claim_renewals(now + 60, 64, cap)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let later = now + 3_700;
+    let again = world.ends.claim_renewals(later, 64, cap).await.unwrap();
+    assert_eq!(again.len(), 1);
+    world
+        .ends
+        .renewed(&again[0], Some(again[0].until), later)
+        .await
+        .unwrap();
+    let (until, renew_at): (i64, i64) =
+        sqlx::query_as("SELECT stream_until, renew_at FROM node_authorizations")
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    assert_eq!(until, i64::try_from(again[0].until).unwrap());
+    assert_eq!(renew_at, i64::try_from(again[0].until - day).unwrap());
+    // The key's end caps what is promised; a sign-in that ends sooner caps it too.
+    let capped = world
+        .ends
+        .claim_renewals(again[0].until - day, 64, again[0].until)
+        .await
+        .unwrap();
+    assert!(
+        capped.is_empty(),
+        "nothing later than the key's end can be given"
+    );
+}
+
+/// A renewal for a row that a newer generation replaced changes nothing.
+#[tokio::test]
+async fn a_renewal_does_not_touch_a_row_a_newer_generation_replaced() {
+    let world = World::new().await;
+    world.sign_in("h", 4_000_000_000).await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world
+        .permit("h", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    let now = 2_000_000;
+    sqlx::query("UPDATE node_authorizations SET stream_until=?, renew_at=?")
+        .bind(i64::try_from(now + 1_000).unwrap())
+        .bind(i64::try_from(now).unwrap())
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let due = world
+        .ends
+        .claim_renewals(now, 64, now + 30 * 86_400)
+        .await
+        .unwrap()
+        .remove(0);
+    world
+        .permit("h", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    world
+        .ends
+        .renewed(&due, Some(due.until), now)
+        .await
+        .unwrap();
+    let until: i64 = sqlx::query_scalar("SELECT stream_until FROM node_authorizations")
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+    assert_eq!(until, 4_000_000_000, "the newer permit's row is unchanged");
+}
+
+/// The running engine delivers a due renewal without a poll and stores what the
+/// node accepted.
+#[tokio::test]
+async fn the_engine_delivers_a_due_renewal() {
+    let world = World::new().await;
+    let now = unix_now();
+    world
+        .sign_in("h", i64::try_from(now + 30 * 86_400).unwrap())
+        .await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world
+        .permit("h", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    sqlx::query("UPDATE node_authorizations SET stream_until=?, renew_at=?")
+        .bind(i64::try_from(now + 3_600).unwrap())
+        .bind(i64::try_from(now).unwrap())
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let (told, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    world.ends.set_renewals(Renewals {
+        send: Arc::new(move |renewal| {
+            let told = told.clone();
+            Box::pin(async move {
+                let _ = told.send(renewal.clone());
+                Some(renewal.until)
+            })
+        }),
+        cap: Arc::new(|| u64::MAX),
+    });
+    let send: Sender = Arc::new(|_, _, _, _| Box::pin(async { true }));
+    let task = tokio::spawn(
+        world
+            .ends
+            .clone()
+            .run(send, reading(Some(accounts(&["a"])))),
+    );
+    let renewal = tokio::time::timeout(Duration::from_secs(10), heard.recv())
+        .await
+        .expect("renewed")
+        .unwrap();
+    assert_eq!(renewal.session, session);
+    assert!(renewal.until >= now + 6 * 86_400);
+    task.abort();
 }
