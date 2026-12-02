@@ -24,7 +24,7 @@ use crate::envelope::{
     VaultEnvelope, VaultId, VaultKey, account_key_binding, verify_and_open_vault_envelope,
 };
 use aes_gcm::{
-    Aes256Gcm, Key, Nonce,
+    Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
