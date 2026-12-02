@@ -233,6 +233,7 @@ for (const width of [1440, 393]) {
       await expect(toast).toBeVisible();
       await expect(toast).toHaveAttribute("data-tone", "error");
       await expect(toast.getByRole("button", { name: "Copy command", exact: true })).toBeVisible();
+      await page.screenshot({ animations: "disabled", path: tracerEvidencePath("refused-removal", `${width}.png`) });
     });
   });
 }
