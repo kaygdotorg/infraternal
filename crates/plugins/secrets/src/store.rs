@@ -11,7 +11,6 @@ use crate::{
     auth::{TransferAction, TransferAuthError, TransferAuthority, TransferGrant},
     envelope::{EnvelopeError, VaultEnvelope, VaultId, validate_envelope_structure},
 };
-use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -966,10 +965,7 @@ impl SecretsNodeStore {
     /// it. The result is that of [`Self::publish`].
     fn write_envelope_atomic(&self, envelope: &VaultEnvelope) -> Result<bool, StorageError> {
         self.ensure_vault_dir()?;
-        let mut suffix_bytes = [0u8; 8];
-        rand::rng().fill_bytes(&mut suffix_bytes);
-        let mut suffix_hex = [0u8; 16];
-        let suffix = base16ct::lower::encode_str(&suffix_bytes, &mut suffix_hex).unwrap_or("tmp");
+        let suffix = crate::public_ids::PublicBytes::<8>::draw().hex();
         let tmp_path = self.inner.root_dir.join(format!(
             ".{}.gen{}.{suffix}.tmp",
             envelope.vault_id.as_str(),

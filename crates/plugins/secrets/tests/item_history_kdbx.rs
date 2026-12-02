@@ -46,7 +46,7 @@ fn synthetic_link_edit_and_one_click_restore_in_single_conditional_writes() {
     store.set_role_enabled(true);
 
     let vault_id = VaultId::generate();
-    let vault_key = VaultKey::generate();
+    let vault_key = VaultKey::generate().expect("os random");
 
     // Generation 1: create KDBX 4.1 vault with one login entry.
     let mut db = new_kdbx_database();
@@ -275,8 +275,8 @@ fn synthetic_link_edit_and_one_click_restore_in_single_conditional_writes() {
 /// Proves malformed KDBX bytes and wrong vault keys fail closed cleanly with `KdbxError::OpenFailed`.
 #[test]
 fn malformed_kdbx_or_wrong_key_fails_closed() {
-    let key_a = VaultKey::generate();
-    let key_b = VaultKey::generate();
+    let key_a = VaultKey::generate().expect("os random");
+    let key_b = VaultKey::generate().expect("os random");
     let mut db = new_kdbx_database();
     let _ = add_login_entry(&mut db, "Mail", "https://mail.example", "robin", "pw-123").unwrap();
     let valid_bytes = save_kdbx_bytes(&db, &key_a).unwrap();
@@ -303,7 +303,7 @@ fn malformed_kdbx_or_wrong_key_fails_closed() {
 /// Measures KDBX 4.1 file size and save/open/restore latency across 0, 10, 50, and 100 item versions.
 #[test]
 fn measure_version_history_growth_and_latency() {
-    let vault_key = VaultKey::generate();
+    let vault_key = VaultKey::generate().expect("os random");
     let mut db = new_kdbx_database();
     let target_id = add_login_entry(
         &mut db,
@@ -853,7 +853,7 @@ impl SaveFixture {
             authority,
             store,
             vault_id: VaultId::generate(),
-            vault_key: VaultKey::generate(),
+            vault_key: VaultKey::generate().expect("os random"),
         }
     }
 
