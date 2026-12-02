@@ -881,3 +881,87 @@ async fn the_applied_revision_is_published_only_after_a_complete_pass() {
     assert_eq!(*applied.borrow(), world.ends.revision().await.unwrap());
     task.abort();
 }
+
+/// A restore that issues a fresh generation while the pass reads the grant is
+/// never judged by the older grant: the pass reads the rows first, so it cuts
+/// only the generation it saw, and the fresh row stays (J1668 round 5, P1).
+#[tokio::test]
+async fn a_restore_during_the_grant_read_is_not_cut_by_the_older_grant() {
+    let world = Arc::new(World::new().await);
+    world.sign_in("h", 4_000_000_000).await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    let old = world
+        .permit("h", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    world.rules_changed().await;
+    // The reader answers with the narrowed grant, but while it does, the rule is
+    // restored and the same sign-in is issued the next generation.
+    let during = Arc::clone(&world);
+    let reader: GrantReader = Arc::new(move |_, _| {
+        let world = Arc::clone(&during);
+        Box::pin(async move {
+            world.rules_changed().await;
+            world
+                .permit("h", session, host, Some("a"), &accounts(&["a"]))
+                .await;
+            Some(LoginGrant::default())
+        })
+    });
+    world.ends.reconcile(2_000, &reader).await.unwrap();
+    let cut = world.ends.claim_due(2_000, 64).await.unwrap();
+    assert_eq!(cut.len(), 1);
+    assert_eq!(
+        cut[0].through,
+        i64::try_from(old).unwrap(),
+        "only what was seen"
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT generation FROM node_authorizations")
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        i64::try_from(old).unwrap() + 1,
+        "the fresh row survives"
+    );
+}
+
+/// A newer cut gets its own delivery deadline and a fresh retry count; it does
+/// not inherit the first cut's shorter one (J1668 round 5, P1).
+#[tokio::test]
+async fn a_raised_cut_renews_its_give_up_time_and_attempts() {
+    let world = World::new().await;
+    world.sign_in("h", 4_000_000_000).await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world
+        .permit("h", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    world.rules_changed().await;
+    world
+        .ends
+        .reconcile(1_000, &reading(Some(LoginGrant::default())))
+        .await
+        .unwrap();
+    let first = world.ends.claim_due(1_000, 64).await.unwrap().remove(0);
+    world.ends.finish(&first, false, 1_000).await.unwrap();
+    world.rules_changed().await;
+    world
+        .permit("h", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    world.rules_changed().await;
+    let later = 1_000 + GIVE_UP_AFTER - 10;
+    world
+        .ends
+        .reconcile(later, &reading(Some(LoginGrant::default())))
+        .await
+        .unwrap();
+    let (give_up, attempts): (i64, i64) =
+        sqlx::query_as("SELECT give_up_at, attempts FROM node_ends")
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    assert_eq!(give_up, i64::try_from(later + GIVE_UP_AFTER).unwrap());
+    assert_eq!(attempts, 0);
+}

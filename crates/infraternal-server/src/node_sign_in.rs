@@ -463,7 +463,8 @@ impl NodeEnds {
             "INSERT INTO node_ends(sign_in,session,host,due_at,attempts,give_up_at,through) \
              SELECT DISTINCT a.sign_in,?2,a.host,?1,0,?3,9223372036854775807 FROM node_authorizations a WHERE ",
             dead!(),
-            " ON CONFLICT(sign_in,session,host) DO UPDATE SET through=excluded.through, due_at=?1"
+            " ON CONFLICT(sign_in,session,host) DO UPDATE SET through=excluded.through, due_at=?1, \
+             attempts=0, give_up_at=MAX(give_up_at, excluded.give_up_at)"
         ))
         .bind(at)
         .bind(WHOLE.as_slice())
@@ -543,20 +544,24 @@ impl NodeEnds {
             let Ok(node) = Uuid::from_slice(&host) else {
                 continue;
             };
+            // The rows are read FIRST and the grant after them: the grant is then at
+            // least as new as every row it judges. A restore that issues a newer
+            // generation after this snapshot is never judged by an older grant, and
+            // only the generations in the snapshot are cut (J1668 round 5).
+            let rows = sqlx::query(
+                "SELECT sign_in,session,account,generation FROM node_authorizations WHERE person=? AND host=?",
+            )
+            .bind(&person)
+            .bind(&host)
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ())?;
             // Read outside any transaction; an unreadable grant cuts nothing.
             let Some(grant) = grants(person.clone(), node).await else {
                 complete = false;
                 continue;
             };
             let mut tx = pool.begin().await.map_err(|_| ())?;
-            let rows = sqlx::query(
-                "SELECT sign_in,session,account,generation FROM node_authorizations WHERE person=? AND host=?",
-            )
-            .bind(&person)
-            .bind(&host)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|_| ())?;
             for row in rows {
                 let account: Option<String> = row.get("account");
                 if allows_account(&grant, account.as_deref()) {
@@ -568,7 +573,8 @@ impl NodeEnds {
                 sqlx::query(
                     "INSERT INTO node_ends(sign_in,session,host,due_at,attempts,give_up_at,through) \
                      VALUES (?,?,?,?,0,?,?) \
-                     ON CONFLICT(sign_in,session,host) DO UPDATE SET through=MAX(through, excluded.through), due_at=excluded.due_at",
+                     ON CONFLICT(sign_in,session,host) DO UPDATE SET through=MAX(through, excluded.through), due_at=excluded.due_at, \
+                     attempts=0, give_up_at=MAX(give_up_at, excluded.give_up_at)",
                 )
                 .bind(&sign_in)
                 .bind(&session)
