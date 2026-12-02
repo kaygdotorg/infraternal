@@ -46,6 +46,15 @@ const rowWarns = (page: Page, key: string): Promise<boolean> => page.evaluate((k
 test.describe("values say the state, and a concern says itself", () => {
   test.setTimeout(120_000);
 
+  test("Member and Admin roles appear on their own", async ({ page }) => {
+    await openCard(page);
+    for (const [id, role] of [["member", "Member"], ["admin", "Admin"]]) {
+      await scenario(page, id);
+      expect(await rowText(page, "Company")).toBe("");
+      expect(await rowText(page, "Role")).toBe(role);
+    }
+  });
+
   test("a healthy account: calm values, no amber, and no 'checked N days ago' line anywhere on the card", async ({ page }) => {
     await openCard(page);
     expect(await rowText(page, "Passkeys")).toBe("2");
@@ -85,7 +94,7 @@ test.describe("values say the state, and a concern says itself", () => {
 
   test("the Logs in as row draws each account once, however often the card is redrawn", async ({ page }) => {
     await openCard(page);
-    for (const id of ["recovery", "one-passkey", "community", "recovery-stale"]) await scenario(page, id);
+    for (const id of ["recovery", "one-passkey", "owner", "recovery-stale"]) await scenario(page, id);
     expect((await page.locator(".ac .ui-kv-part").allTextContents()).map((t) => t.replace(/\s+/g, " ").trim())).toEqual(["kayg 12", "root 2"]);
     await page.locator(".ac .ui-kv-row", { hasText: "Logs in as" }).locator(".ui-kv-value").click();
     await expect(page.locator(".ac-pane[data-open]")).toBeVisible();

@@ -31,8 +31,8 @@ export interface Person {
   email?: string | undefined;
   /** A picture the person uploaded, as a data URL; undefined = the initials. */
   picture?: string | undefined;
-  /** Present only in a team (EE, Q5). */
-  org?: { name: string; role: "Member" | "Admin" };
+  /** The role reported for this person, when known. */
+  role?: "Member" | "Admin";
   /** The sign-in health. Each is undefined while the server cannot say it; the row is then not drawn. */
   loginAs?: Login[] | undefined;
   passkeys?: number | undefined;

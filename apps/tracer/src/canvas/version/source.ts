@@ -1,6 +1,6 @@
 /**
  * Where the version area gets its facts (#216): the version this server runs, the version of every host's
- * infraternal agent, the licence, and the answer to "is anything newer?". The pill, the panel and the palette read
+ * infraternal agent and the answer to "is anything newer?". The pill, the panel and the palette read
  * only this interface, so the product, the test double (canvas/mock/version/double.ts) and the future live source differ
  * in where the numbers come from and never in how they are told.
  *
@@ -8,20 +8,6 @@
  * reported one); an unknown version is never shown as a number and never counts as behind.
  */
 import { onUpdatesSource, updatesSource } from "../updates/source";
-
-/** Server editions listed in D32. */
-export type Tier = "community" | "enterprise";
-
-/** Edition and renewal facts supplied to the version panel. */
-export interface Licence {
-  tier: Tier;
-  /** Who a paid licence is for. */
-  holder?: string;
-  /** Days from today until it ends; undefined = never (a one-time licence). Negative = ended that many days ago. */
-  days?: number;
-  /** What the person had before the licence ended, for the sentence "Enterprise licence ended". */
-  endedTier?: Tier;
-}
 
 /** One host and the version of its infraternal agent (`undefined`: not reported). */
 export interface HostVersion { name: string; version: string | undefined }
@@ -42,7 +28,6 @@ export interface VersionFacts {
   /** What the heading copies (the whole commit id when `version` is its short form). */
   copy: string;
   hosts: HostVersion[];
-  licence: Licence;
   /** The last answer the source has (a retained update state); `unknown` until something checked. */
   updates: { kind: "unknown" } | CheckResult;
   /** Where the release notes are, when the source knows. Without it the panel has no "What's new" row. */
@@ -99,7 +84,7 @@ function serverUpdate(): VersionFacts["updates"] {
 }
 
 /**
- * The product's source: the build's own id, the hosts by name (their versions unknown), the Community edition (the build has no `ee/` code),
+ * The product's source: the build's own id and the hosts by name (their versions unknown),
  * and, once the live Updates source is registered (`canvas/updates/live.ts`), this server's update state. Until then `check` says it cannot,
  * which the panel tells in plain words ("Couldn't check"), and there is no `proceed`. The host agents' update (S7) is not here yet.
  */
@@ -109,7 +94,6 @@ export function createProductVersionSource(input: ProductSourceInput): VersionSo
       version: input.version,
       copy: input.commit,
       hosts: input.hosts().map((name) => ({ name, version: undefined })),
-      licence: { tier: "community" },
       updates: serverUpdate(),
     }),
     async check() {

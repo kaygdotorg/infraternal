@@ -40,7 +40,7 @@ const EXAMPLE: Readonly<Record<string, GroupData>> = {
   "mesh.connections": { facts: [{ title: "Now", rows: [{ key: "Direct", value: "5" }, { key: "Through A Relay", value: "3" }, { key: "Offline", value: "1" }] }] },
   "machines.updates": { facts: [{ title: "Machines", rows: [{ key: "Channel", value: "stable" }, { key: "Last Checked", value: "2 hours ago" }, { key: "Behind", value: "1 machine" }] }] },
   "sharing.published-services": { facts: [{ title: "Reachable From Outside", rows: [{ key: "grafana", value: "monitor01:3000" }, { key: "docs", value: "build-01:8080" }] }] },
-  "about.licences": { facts: [{ title: "infraternal", rows: [{ key: "Licence", value: "AGPL-3.0-only" }, { key: "Commercial Features", value: "separate licence" }] }] },
+  "about.licences": { facts: [{ title: "infraternal", rows: [{ key: "Licence", value: "AGPL-3.0-only" }] }] },
 };
 
 /**
