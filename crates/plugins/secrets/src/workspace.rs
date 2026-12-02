@@ -42,8 +42,11 @@ pub struct Checkpoint {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope {
+    /// Positive revision authenticated with the account and parent.
     revision: u64,
+    /// Previous authenticated head, or absence for the first write.
     parent: Option<Checkpoint>,
+    /// Base64url salt, nonce, ciphertext and authentication tag.
     sealed: String,
 }
 
@@ -104,9 +107,12 @@ pub enum Error {
     /// An edit could not be applied to the authenticated layout.
     #[error("workspace edit could not be applied")]
     Edit,
-    /// The account has reached the bound on independent edit writers.
-    #[error("workspace has too many edit writers")]
-    WritersFull,
+    /// An attempted save may have committed before its receipt was retired.
+    #[error("workspace save confirmation was retired")]
+    ReceiptRetired,
+    /// The writer must archive its journal before starting from a recovered head.
+    #[error("workspace recovery is required")]
+    RecoveryRequired,
 }
 
 impl Envelope {

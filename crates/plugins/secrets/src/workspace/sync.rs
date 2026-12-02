@@ -1,74 +1,146 @@
-//! Reapply ordered edits to the latest authenticated workspace, including after
-//! an offline start or a lost save reply. The layout core defines each edit.
+//! Rebase ordered edits over authenticated coordinator state and retain an
+//! encrypted recovery journal when the coordinator has been restored.
 
 use super::{Checkpoint, Envelope, Error, MAX_REVISION, MAX_WORKSPACE_BYTES, WorkspaceKey, decode};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::collections::{BTreeMap, VecDeque};
+use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::{self, Write},
+};
 use zeroize::Zeroizing;
 
-/// Bound both stored receipts and client-side merge work.
+/// Maximum number of recent writer receipts in one snapshot.
 const MAX_WRITERS: usize = 128;
-/// Number of unconfirmed intents a device may hold.
+/// Number of unconfirmed intents a writer may hold.
 const MAX_PENDING: usize = 1024;
-/// Includes the base64 remote snapshot and the pending edits.
+/// Includes the base64 coordinator snapshot and all pending edits.
 const MAX_CACHE_BYTES: usize = 3 * MAX_WORKSPACE_BYTES;
 
-/// A persistent local writer ID. Its digits work as JSON object keys.
+/// Persistent random identity, serialized as decimal digits in the journal.
 type WriterId = u128;
 
-/// Encrypted payload. A receipt is the highest contiguous edit applied for a writer.
+/// An authenticated receipt confirms a contiguous sequence from one writer.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Receipt {
+    /// Highest applied sequence for this writer.
+    through: u64,
+    /// Revision that last wrote this receipt.
+    revision: u64,
+}
+
+/// Encrypted coordinator payload. Eviction records the revision through which
+/// a missing receipt can no longer prove an attempted write did not commit.
 #[derive(Serialize, Deserialize)]
 struct Document<T> {
     /// Layout and view owned by the caller.
     layout: T,
-    /// Kept with each new head so a lost reply cannot cause a second application.
-    receipts: BTreeMap<WriterId, u64>,
+    /// Bounded recent receipts, carried forward by every writer.
+    receipts: BTreeMap<WriterId, Receipt>,
+    /// Highest revision of any evicted receipt.
+    retired_through: u64,
 }
 
-/// Local sync state for one independent writer. The platform persists the
-/// encrypted journal atomically and gives each concurrent writer its own journal.
-pub struct Sync<I> {
-    /// Latest verified remote body. Loading and rendering require the account key.
-    head: Option<Envelope>,
-    /// Last authenticated remote identity, retained independently by the platform.
-    checkpoint: Option<Checkpoint>,
-    /// Persistent identity for retrying edits across restart.
-    writer: WriterId,
-    /// The first pending edit's sequence, or the next sequence when empty.
-    first: u64,
-    /// Edits stay pending until the decrypted head confirms their receipt.
-    pending: VecDeque<I>,
-}
-
-/// Encrypted representation of an offline start. Each cache belongs to one writer.
+/// Serializable journal shared by the owned reader and borrowed writer.
 #[derive(Serialize, Deserialize)]
-struct Cache<I> {
+struct Journal<H, P> {
     /// Latest authenticated snapshot.
-    head: Option<Envelope>,
+    head: H,
     /// Stable writer identity.
     writer: WriterId,
     /// Sequence of the first pending edit.
     first: u64,
     /// Ordered unconfirmed edits.
-    pending: VecDeque<I>,
+    pending: P,
+    /// Revision of the write that may still be in flight.
+    attempt: Option<u64>,
+    /// A denied rollback or an ambiguous retired receipt requires an explicit recovery.
+    blocked: bool,
+}
+
+/// A borrowed journal excluding a confirmed prefix of pending edits.
+struct Pending<'a, I> {
+    /// Pending edit queue.
+    edits: &'a VecDeque<I>,
+    /// Number of confirmed edits to omit.
+    consumed: usize,
+}
+
+impl<I: Serialize> Serialize for Pending<'_, I> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.edits.iter().skip(self.consumed))
+    }
+}
+
+/// Count serialized bytes up to the journal limit without copying the ciphertext.
+#[derive(Default)]
+struct JournalSize(usize);
+
+impl Write for JournalSize {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        if self.0 > MAX_CACHE_BYTES {
+            return Err(io::Error::other("workspace journal too large"));
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Local sync state. Give each concurrently active writer a separate journal.
+/// Keep that journal across reloads and persist it before sending a save.
+pub struct Sync<I> {
+    /// The current writer's durable state.
+    state: Journal<Option<Envelope>, VecDeque<I>>,
+    /// Last authenticated identity. Retain it independently of the journal.
+    checkpoint: Option<Checkpoint>,
+}
+
+/// Initial view after explicit recovery from a restored coordinator.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RestoreView {
+    /// Open the restored coordinator view. The archived local edits stay available.
+    Coordinator,
+    /// Open the archived view locally for review. The new sync still starts at the coordinator.
+    Local,
+}
+
+/// Provisional initial view after restore. The client can switch this preference here.
+pub const DEFAULT_RESTORE_VIEW: RestoreView = RestoreView::Coordinator;
+
+/// New sync state plus the old journal, which the caller saves before using it.
+pub struct Recovery<I, T> {
+    /// Sync anchored to the restored coordinator, with its own writer identity.
+    pub current: Sync<I>,
+    /// Encrypted archive of the previous head and all pending edits.
+    pub archived_journal: String,
+    /// Independent checkpoint for reopening the archived journal.
+    pub archived_checkpoint: Option<Checkpoint>,
+    /// View to open under the selected policy. It does not issue writes.
+    pub initial_view: T,
 }
 
 impl<I> Default for Sync<I> {
-    /// Start a writer with no authenticated remote head.
+    /// Create a new writer only when there is no existing journal for it.
     fn default() -> Self {
         Self {
-            head: None,
+            state: Journal {
+                head: None,
+                writer: rand::random(),
+                first: 1,
+                pending: VecDeque::new(),
+                attempt: None,
+                blocked: false,
+            },
             checkpoint: None,
-            writer: rand::random(),
-            first: 1,
-            pending: VecDeque::new(),
         }
     }
 }
 
 impl<I: Serialize + DeserializeOwned> Sync<I> {
-    /// Authenticate the persisted journal and verify its snapshot against an
-    /// independently retained checkpoint, if available.
+    /// Authenticate the journal and compare it with the separately retained checkpoint.
     ///
     /// # Errors
     /// Refuses malformed state, a foreign key or a superseded checkpoint.
@@ -79,78 +151,89 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
     ) -> Result<Self, Error> {
         let bytes = decode(sealed, MAX_CACHE_BYTES)?;
         let plaintext = key.decrypt(&key.aad(b"journal", 0, None), &bytes)?;
-        let cache: Cache<I> = serde_json::from_slice(&plaintext).map_err(|_| Error::Invalid)?;
-        let checkpoint = cache
+        let state: Journal<Option<Envelope>, VecDeque<I>> =
+            serde_json::from_slice(&plaintext).map_err(|_| Error::Invalid)?;
+        let checkpoint = state
             .head
             .as_ref()
             .map(|head| key.open(head).map(|(id, _)| id))
             .transpose()?;
-        verify_progress(minimum, checkpoint, cache.head.as_ref())?;
-        if cache.first == 0
-            || end(cache.first, cache.pending.len()).is_none()
-            || cache.pending.len() > MAX_PENDING
+        verify_progress(minimum, checkpoint, state.head.as_ref())?;
+        if state.first == 0
+            || end(state.first, state.pending.len()).is_none()
+            || state.pending.len() > MAX_PENDING
+            || state.attempt.is_some_and(|revision| {
+                state.pending.is_empty() || super::next_revision(checkpoint) != Ok(revision)
+            })
         {
             return Err(Error::Invalid);
         }
-        Ok(Self {
-            head: cache.head,
-            checkpoint,
-            writer: cache.writer,
-            first: cache.first,
-            pending: cache.pending,
-        })
+        Ok(Self { state, checkpoint })
     }
 
-    /// Seal the last authenticated head and all unconfirmed edits for offline use.
-    /// Persist this before sending a prepared write or replacing the local anchor.
+    /// Seal the current journal. The caller writes it atomically before sending
+    /// a prepared write or replacing the local checkpoint.
     ///
     /// # Errors
-    /// Refuses a journal above its size limit or a serialization/sealing failure.
+    /// Refuses a journal above its byte limit or a serialization/sealing failure.
     pub fn journal(&self, key: &WorkspaceKey<'_>) -> Result<String, Error> {
-        /// Borrow the cache contents without cloning the snapshot or any intents.
-        #[derive(Serialize)]
-        struct Journal<'a, I> {
-            head: &'a Option<Envelope>,
-            writer: WriterId,
-            first: u64,
-            pending: &'a VecDeque<I>,
-        }
-        let plaintext = Zeroizing::new(
-            serde_json::to_vec(&Journal {
-                head: &self.head,
-                writer: self.writer,
-                first: self.first,
-                pending: &self.pending,
-            })
-            .map_err(|_| Error::Invalid)?,
-        );
+        let plaintext =
+            Zeroizing::new(serde_json::to_vec(&self.state).map_err(|_| Error::Invalid)?);
         key.encrypt(&key.aad(b"journal", 0, None), &plaintext, MAX_CACHE_BYTES)
     }
 
-    /// Return the last authenticated remote head for platform checkpoint storage.
+    /// Last authenticated coordinator head, for separate checkpoint storage.
     #[must_use]
     pub const fn checkpoint(&self) -> Option<Checkpoint> {
         self.checkpoint
     }
 
-    /// Append one local edit in order. Save the journal before acknowledging it locally.
+    /// Iterate over durable, unconfirmed edits for explicit recovery review.
+    pub fn pending_edits(&self) -> impl ExactSizeIterator<Item = &I> {
+        self.state.pending.iter()
+    }
+
+    /// Append one edit only if the resulting journal can be persisted.
     ///
     /// # Errors
-    /// Refuses to exceed the pending intent or sequence limit.
+    /// Refuses an oversize edit, invalid serialization, or a full sequence.
     pub fn queue(&mut self, intent: I) -> Result<(), Error> {
-        if self.pending.len() == MAX_PENDING || end(self.first, self.pending.len() + 1).is_none() {
+        if self.state.pending.len() == MAX_PENDING
+            || end(self.state.first, self.state.pending.len() + 1).is_none()
+        {
             return Err(Error::TooLarge);
         }
-        self.pending.push_back(intent);
+        self.state.pending.push_back(intent);
+        if let Err(error) = check_size(&self.state) {
+            self.state.pending.pop_back();
+            return Err(error);
+        }
         Ok(())
     }
 
-    /// Accept the server's current snapshot, trimming only edits it confirms.
-    /// An empty head is valid only before this client has seen its first head.
+    /// Accept a verified head and consume only its confirmed edits. A missing
+    /// or contradictory parent stops further saves until explicit recovery.
     ///
     /// # Errors
-    /// Refuses invalid plaintext, authentication failure or a contradictory head.
+    /// Refuses unauthenticated or contradictory heads and unwritable journals.
     pub fn accept<T: DeserializeOwned>(
+        &mut self,
+        key: &WorkspaceKey<'_>,
+        envelope: Option<Envelope>,
+    ) -> Result<(), Error> {
+        if self.state.blocked {
+            return Err(Error::RecoveryRequired);
+        }
+        let result = self.accept_inner::<T>(key, envelope);
+        if matches!(result, Err(Error::Rollback | Error::ReceiptRetired)) {
+            // JSON true is no longer than false, so this also fits the current journal.
+            self.state.blocked = true;
+        }
+        result
+    }
+
+    /// Verify the proposed head before replacing any local checkpoint or edit.
+    fn accept_inner<T: DeserializeOwned>(
         &mut self,
         key: &WorkspaceKey<'_>,
         envelope: Option<Envelope>,
@@ -160,30 +243,61 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         };
         let (checkpoint, plaintext) = key.open(&envelope)?;
         verify_progress(self.checkpoint, Some(checkpoint), Some(&envelope))?;
-        let document: Document<T> = read_document(&plaintext)?;
-        let confirmed = document
-            .receipts
-            .get(&self.writer)
-            .copied()
-            .unwrap_or_default();
-        let next = confirmed + 1;
-        let end = end(self.first, self.pending.len()).ok_or(Error::Invalid)?;
-        if !(self.first..=end).contains(&next) {
-            return Err(Error::Rollback);
+        let document: Document<T> = read_document(&plaintext, checkpoint.revision)?;
+        let writer = self.state.writer;
+        let receipt = document.receipts.get(&writer);
+        let reached_attempt = self
+            .state
+            .attempt
+            .filter(|revision| *revision <= checkpoint.revision);
+        if receipt.is_none()
+            && reached_attempt.is_some_and(|attempt| attempt <= document.retired_through)
+        {
+            return Err(Error::ReceiptRetired);
         }
-        let consumed = usize::try_from(next - self.first).map_err(|_| Error::Invalid)?;
-        self.pending.drain(..consumed);
-        self.first = next;
-        self.head = Some(envelope);
+        let (writer, first, consumed) = if let Some(receipt) = receipt {
+            let next = receipt.through + 1;
+            let end = end(self.state.first, self.state.pending.len()).ok_or(Error::Invalid)?;
+            if !(self.state.first..=end).contains(&next) {
+                return Err(Error::Rollback);
+            }
+            let consumed = usize::try_from(next - self.state.first).map_err(|_| Error::Invalid)?;
+            (writer, next, consumed)
+        } else if self.state.first > 1 {
+            // A retired writer's confirmed sequence is gone. Its remaining
+            // edits can get a new identity once we know none were applied.
+            (rand::random(), 1, 0)
+        } else {
+            (writer, 1, 0)
+        };
+        let attempt = self
+            .state
+            .attempt
+            .filter(|revision| *revision > checkpoint.revision);
+        check_size(&Journal {
+            head: Some(&envelope),
+            writer,
+            first,
+            pending: Pending {
+                edits: &self.state.pending,
+                consumed,
+            },
+            attempt,
+            blocked: false,
+        })?;
+        self.state.pending.drain(..consumed);
+        self.state.first = first;
+        self.state.writer = writer;
+        self.state.attempt = attempt;
+        self.state.head = Some(envelope);
         self.checkpoint = Some(checkpoint);
         Ok(())
     }
 
-    /// Restore the local layout from the cached head and pending edits, with no
-    /// connection required. The caller provides the layout's edit semantics.
+    /// Open the cached layout and reapply local intents with no network.
     ///
     /// # Errors
-    /// Refuses invalid stored data or an edit that the caller could not apply.
+    /// Refuses invalid data or an edit the layout reducer could not apply.
     pub fn offline<T: Default + DeserializeOwned>(
         &self,
         key: &WorkspaceKey<'_>,
@@ -192,50 +306,119 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         self.rebase(key, apply).map(|document| document.layout)
     }
 
-    /// Prepare a CAS write, or return `None` if there are no edits. On conflict,
-    /// accept the latest snapshot and prepare again. The save reply by itself
-    /// never consumes edits. The caller can retry the exact prepared envelope.
+    /// Prepare the next save and record its possible commit revision. Persist
+    /// the updated journal before transmission. An ACK alone consumes no edits.
     ///
     /// # Errors
-    /// Refuses invalid data, exhausted writer receipts, or oversized snapshots.
+    /// Refuses invalid data, an oversized result, or a writer awaiting recovery.
     pub fn prepare<T: Default + Serialize + DeserializeOwned>(
-        &self,
+        &mut self,
         key: &WorkspaceKey<'_>,
         apply: impl FnMut(&mut T, &I) -> Result<(), Error>,
     ) -> Result<Option<Envelope>, Error> {
-        if self.pending.is_empty() {
+        if self.state.blocked {
+            return Err(Error::RecoveryRequired);
+        }
+        if self.state.pending.is_empty() {
             return Ok(None);
         }
+        let revision = super::next_revision(self.checkpoint)?;
         let mut document = self.rebase(key, apply)?;
-        if document.receipts.len() == MAX_WRITERS && !document.receipts.contains_key(&self.writer) {
-            return Err(Error::WritersFull);
-        }
-        let receipt = end(self.first, self.pending.len()).ok_or(Error::Invalid)? - 1;
-        document.receipts.insert(self.writer, receipt);
+        let through = end(self.state.first, self.state.pending.len()).ok_or(Error::Invalid)? - 1;
+        record_receipt(
+            &mut document,
+            self.state.writer,
+            Receipt { through, revision },
+        );
         let plaintext = Zeroizing::new(serde_json::to_vec(&document).map_err(|_| Error::Invalid)?);
-        key.seal(self.checkpoint, &plaintext).map(Some)
+        let envelope = key.seal(self.checkpoint, &plaintext)?;
+        let previous = self.state.attempt.replace(revision);
+        if let Err(error) = check_size(&self.state) {
+            self.state.attempt = previous;
+            return Err(error);
+        }
+        Ok(Some(envelope))
     }
 
-    /// Apply local edits in order to the last authenticated layout.
+    /// Recover explicitly after a restore or receipt eviction. Persist the
+    /// encrypted archive before replacing the writer's journal. Review its
+    /// edits before requeueing them, since the restored view may contain some.
+    ///
+    /// # Errors
+    /// Refuses an unsolicited reset or unauthenticated coordinator state.
+    pub fn recover<T: Default + DeserializeOwned>(
+        &self,
+        key: &WorkspaceKey<'_>,
+        coordinator: Option<Envelope>,
+        view: RestoreView,
+        apply: impl FnMut(&mut T, &I) -> Result<(), Error>,
+    ) -> Result<Recovery<I, T>, Error> {
+        if !self.state.blocked {
+            return Err(Error::Invalid);
+        }
+        let mut current = Self::default();
+        current.accept::<T>(key, coordinator)?;
+        let initial_view = match view {
+            RestoreView::Coordinator => current.offline(key, apply)?,
+            RestoreView::Local => self.offline(key, apply)?,
+        };
+        Ok(Recovery {
+            current,
+            archived_journal: self.journal(key)?,
+            archived_checkpoint: self.checkpoint,
+            initial_view,
+        })
+    }
+
+    /// Apply caller-owned edits to the last authenticated layout.
     fn rebase<T: Default + DeserializeOwned>(
         &self,
         key: &WorkspaceKey<'_>,
         mut apply: impl FnMut(&mut T, &I) -> Result<(), Error>,
     ) -> Result<Document<T>, Error> {
-        let mut document = if let Some(head) = &self.head {
-            let (_, plaintext) = key.open(head)?;
-            read_document(&plaintext)?
+        let mut document = if let Some(head) = &self.state.head {
+            let (id, plaintext) = key.open(head)?;
+            read_document(&plaintext, id.revision)?
         } else {
             Document {
                 layout: T::default(),
                 receipts: BTreeMap::new(),
+                retired_through: 0,
             }
         };
-        for intent in &self.pending {
+        for intent in &self.state.pending {
             apply(&mut document.layout, intent)?;
         }
         Ok(document)
     }
+}
+
+/// Confirm that the exact journal representation fits before mutating durable state.
+fn check_size(state: &impl Serialize) -> Result<(), Error> {
+    let mut size = JournalSize::default();
+    serde_json::to_writer(&mut size, state).map_err(|_| {
+        if size.0 > MAX_CACHE_BYTES {
+            Error::TooLarge
+        } else {
+            Error::Invalid
+        }
+    })
+}
+
+/// Retire the least recently written receipt. Its revision remains a durable
+/// ambiguity boundary for a delayed sender with an outstanding write.
+fn record_receipt<T>(document: &mut Document<T>, writer: WriterId, receipt: Receipt) {
+    if document.receipts.len() == MAX_WRITERS
+        && !document.receipts.contains_key(&writer)
+        && let Some((&oldest, retired)) = document
+            .receipts
+            .iter()
+            .min_by_key(|(_, item)| item.revision)
+    {
+        document.retired_through = document.retired_through.max(retired.revision);
+        document.receipts.remove(&oldest);
+    }
+    document.receipts.insert(writer, receipt);
 }
 
 /// The exclusive upper end of a contiguous local intent sequence.
@@ -246,22 +429,24 @@ fn end(first: u64, len: usize) -> Option<u64> {
 }
 
 /// Parse authenticated layout data and enforce the receipt bounds.
-fn read_document<T: DeserializeOwned>(plaintext: &[u8]) -> Result<Document<T>, Error> {
+fn read_document<T: DeserializeOwned>(
+    plaintext: &[u8],
+    revision: u64,
+) -> Result<Document<T>, Error> {
     let document: Document<T> = serde_json::from_slice(plaintext).map_err(|_| Error::Invalid)?;
     if document.receipts.len() > MAX_WRITERS
-        || document
-            .receipts
-            .values()
-            .any(|value| !(1..=MAX_REVISION).contains(value))
+        || document.retired_through > revision
+        || document.receipts.values().any(|r| {
+            !(1..=MAX_REVISION).contains(&r.through) || !(1..=revision).contains(&r.revision)
+        })
     {
         return Err(Error::Invalid);
     }
     Ok(document)
 }
 
-/// Detect a rollback, replacement at a known revision, or divergent immediate successor.
-/// A client that missed revisions may accept a newer authenticated checkpoint. It needs
-/// an independent history witness to prove ancestry across a gap.
+/// Detect missing, replayed or replaced known heads. A client that missed
+/// revisions would need an independent history witness to prove ancestry.
 fn verify_progress(
     minimum: Option<Checkpoint>,
     received: Option<Checkpoint>,
@@ -304,8 +489,8 @@ mod tests {
         let mut a = Sync::default();
         let mut b = Sync::default();
         a.queue(1).unwrap();
-        let journal = a.journal(&key).unwrap();
         let a1 = a.prepare(&key, append).unwrap().unwrap();
+        let journal = a.journal(&key).unwrap();
         let mut a: Sync<u32> = Sync::restore(&key, &journal, a.checkpoint()).unwrap();
 
         b.queue(2).unwrap();
@@ -321,7 +506,7 @@ mod tests {
         let minimum = a.checkpoint();
         a.queue(3).unwrap();
         let journal = a.journal(&key).unwrap();
-        let restarted: Sync<u32> = Sync::restore(&key, &journal, minimum).unwrap();
+        let mut restarted: Sync<u32> = Sync::restore(&key, &journal, minimum).unwrap();
         assert_eq!(restarted.offline(&key, append).unwrap(), [1, 2, 3]);
         assert_eq!(
             restarted.prepare(&key, append).unwrap().unwrap().parent(),
@@ -342,16 +527,22 @@ mod tests {
         let a1 = a.prepare(&key, append).unwrap().unwrap();
         a.accept::<Vec<u32>>(&key, Some(a1.clone())).unwrap();
         let old_journal = a.journal(&key).unwrap();
-        assert_eq!(a.accept::<Vec<u32>>(&key, None), Err(Error::Rollback));
+        let mut missing: Sync<u32> = Sync::restore(&key, &old_journal, a.checkpoint()).unwrap();
+        assert_eq!(missing.accept::<Vec<u32>>(&key, None), Err(Error::Rollback));
+        let mut forked: Sync<u32> = Sync::restore(&key, &old_journal, a.checkpoint()).unwrap();
         assert_eq!(
-            a.accept::<Vec<u32>>(&key, Some(b1.clone())),
+            forked.accept::<Vec<u32>>(&key, Some(b1.clone())),
             Err(Error::Rollback)
         );
 
         b.accept::<Vec<u32>>(&key, Some(b1)).unwrap();
         b.queue(3).unwrap();
         let b2 = b.prepare(&key, append).unwrap().unwrap();
-        assert_eq!(a.accept::<Vec<u32>>(&key, Some(b2)), Err(Error::Rollback));
+        let mut forked: Sync<u32> = Sync::restore(&key, &old_journal, a.checkpoint()).unwrap();
+        assert_eq!(
+            forked.accept::<Vec<u32>>(&key, Some(b2)),
+            Err(Error::Rollback)
+        );
         a.queue(4).unwrap();
         let a2 = a.prepare(&key, append).unwrap().unwrap();
         a.accept::<Vec<u32>>(&key, Some(a2)).unwrap();
@@ -360,6 +551,126 @@ mod tests {
             Sync::<u32>::restore(&key, &old_journal, a.checkpoint()),
             Err(Error::Rollback)
         ));
+    }
+
+    /// Closing old writers must not fill the workspace or replay a delayed edit.
+    #[test]
+    fn retired_writers_make_room_and_ambiguous_retries_keep_the_journal() {
+        let dek = AccountDek::generate();
+        let key = WorkspaceKey::new("alice", &dek).unwrap();
+        let mut delayed = Sync::default();
+        delayed.queue(1).unwrap();
+        let mut head = delayed.prepare(&key, append).unwrap().unwrap();
+        let journal = delayed.journal(&key).unwrap();
+        let mut returning: Sync<u32> = Sync::restore(&key, &journal, None).unwrap();
+        returning
+            .accept::<Vec<u32>>(&key, Some(head.clone()))
+            .unwrap();
+        for intent in 2..=140 {
+            let mut writer = Sync::default();
+            writer.accept::<Vec<u32>>(&key, Some(head)).unwrap();
+            writer.queue(intent).unwrap();
+            head = writer.prepare(&key, append).unwrap().unwrap();
+        }
+
+        let mut delayed: Sync<u32> = Sync::restore(&key, &journal, None).unwrap();
+        assert_eq!(
+            delayed.accept::<Vec<u32>>(&key, Some(head.clone())),
+            Err(Error::ReceiptRetired)
+        );
+        assert!(matches!(
+            delayed.prepare(&key, append),
+            Err(Error::RecoveryRequired)
+        ));
+        assert_eq!(delayed.offline(&key, append).unwrap(), [1]);
+        let recovered = delayed
+            .recover(&key, Some(head.clone()), DEFAULT_RESTORE_VIEW, append)
+            .unwrap();
+        assert_eq!(recovered.initial_view, (1..=140).collect::<Vec<_>>());
+
+        // This returning writer already saw its own receipt, so it can continue.
+        returning.accept::<Vec<u32>>(&key, Some(head)).unwrap();
+        returning.queue(141).unwrap();
+        let head = returning.prepare(&key, append).unwrap().unwrap();
+        returning.accept::<Vec<u32>>(&key, Some(head)).unwrap();
+        assert_eq!(
+            returning.offline(&key, append).unwrap(),
+            (1..=141).collect::<Vec<_>>()
+        );
+    }
+
+    /// An older coordinator cannot make the client retry its missing parent.
+    #[test]
+    fn restored_coordinator_opens_with_the_old_journal_available_for_recovery() {
+        let dek = AccountDek::generate();
+        let key = WorkspaceKey::new("alice", &dek).unwrap();
+        let mut writer = Sync::default();
+        writer.queue(1).unwrap();
+        let backup = writer.prepare(&key, append).unwrap().unwrap();
+        writer
+            .accept::<Vec<u32>>(&key, Some(backup.clone()))
+            .unwrap();
+        writer.queue(2).unwrap();
+        let second = writer.prepare(&key, append).unwrap().unwrap();
+        writer.accept::<Vec<u32>>(&key, Some(second)).unwrap();
+        writer.queue(3).unwrap();
+        assert_eq!(
+            writer.accept::<Vec<u32>>(&key, Some(backup.clone())),
+            Err(Error::Rollback)
+        );
+        let journal = writer.journal(&key).unwrap();
+        let mut restored: Sync<u32> = Sync::restore(&key, &journal, writer.checkpoint()).unwrap();
+        assert!(matches!(
+            restored.prepare(&key, append),
+            Err(Error::RecoveryRequired)
+        ));
+
+        let mut recovery = restored
+            .recover(&key, Some(backup.clone()), DEFAULT_RESTORE_VIEW, append)
+            .unwrap();
+        assert_eq!(recovery.initial_view, [1]);
+        let archived: Sync<u32> = Sync::restore(
+            &key,
+            &recovery.archived_journal,
+            recovery.archived_checkpoint,
+        )
+        .unwrap();
+        assert_eq!(archived.offline(&key, append).unwrap(), [1, 2, 3]);
+        assert_eq!(archived.pending_edits().copied().collect::<Vec<_>>(), [3]);
+
+        recovery.current.queue(4).unwrap();
+        let next = recovery.current.prepare(&key, append).unwrap().unwrap();
+        assert_eq!(next.parent(), Some(backup.checkpoint().unwrap()));
+    }
+
+    /// Preserve the last readable journal when an edit or incoming head exceeds its capacity.
+    #[test]
+    fn size_refusal_preserves_pending_edits_and_the_checkpoint() {
+        let dek = AccountDek::generate();
+        let key = WorkspaceKey::new("alice", &dek).unwrap();
+        let mut writer = Sync::default();
+        writer.queue("q".repeat(100 * 1024)).unwrap();
+        let last = writer.journal(&key).unwrap();
+        assert_eq!(
+            writer.queue("x".repeat(MAX_CACHE_BYTES)),
+            Err(Error::TooLarge)
+        );
+        let remote = Document {
+            layout: "r".repeat(40 * 1024),
+            receipts: BTreeMap::new(),
+            retired_through: 0,
+        };
+        let envelope = key
+            .seal(None, &serde_json::to_vec(&remote).unwrap())
+            .unwrap();
+        assert_eq!(
+            writer.accept::<String>(&key, Some(envelope)),
+            Err(Error::TooLarge)
+        );
+        let prior: Sync<String> = Sync::restore(&key, &last, None).unwrap();
+        assert_eq!(writer.checkpoint(), prior.checkpoint());
+        assert_eq!(writer.state.pending, prior.state.pending);
+        assert!(writer.journal(&key).is_ok());
     }
 
     /// Verify account scope, authenticated revisions, randomized encryption, and input limits.
