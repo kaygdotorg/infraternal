@@ -388,7 +388,7 @@ async fn system_enrollment_restore_refuses_removing_or_unconfirmed_cleanup_host(
     .execute(&pool)
     .await
     .unwrap();
-    for host in [host_cleanup, host_removal] {
+    for (idx, host) in [host_cleanup, host_removal].into_iter().enumerate() {
         sqlx::query(
             "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved,login_restore_pending) \
              VALUES (?,?,'rootful',0,100,1,1)",
@@ -398,11 +398,13 @@ async fn system_enrollment_restore_refuses_removing_or_unconfirmed_cleanup_host(
         .execute(&pool)
         .await
         .unwrap();
+        let digest = [u8::try_from(idx + 1).unwrap(); 32];
         sqlx::query(
             "INSERT INTO remote_join_tokens(host_id,mode,digest,issued_at,expires_at,consumed_at) \
-             VALUES (?,'rootful',zeroblob(32),100,1000,101)",
+             VALUES (?,'rootful',?,100,1000,101)",
         )
         .bind(host.as_bytes().as_slice())
+        .bind(digest.as_slice())
         .execute(&pool)
         .await
         .unwrap();

@@ -1745,11 +1745,9 @@ async fn removing_enrolled_device_ends_mesh_and_linked_console_sign_in() {
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO mesh_nodes(id,owner_id,host_id,public_key,address,created_at) \
-         VALUES(?1,?2,?3,'device-key','100.64.0.21',1)",
+        "INSERT INTO mesh_nodes(id,name,public_key,dataplane_host) VALUES (1,'kayg-iphone',?,?)",
     )
-    .bind(Uuid::new_v4().to_string())
-    .bind(&f.user)
+    .bind([9_u8; 32].as_slice())
     .bind(device.to_string())
     .execute(&f.auth.pool)
     .await
