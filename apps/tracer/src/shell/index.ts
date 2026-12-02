@@ -125,7 +125,7 @@ interface Slot { item: ShellWindow; frame: WindowFrame; offTitle: () => void }
 const sameTarget = (a: WindowTarget, b: WindowTarget): boolean => a.section === b.section && a.kind === b.kind && a.ref === b.ref;
 
 /** Gives a section's stable route name its sidebar label. */
-export const sectionLabel = (section: string): string => section.replace(/(^|-)([a-z])/g, (_, boundary: string, letter: string) => `${boundary ? " " : ""}${letter.toUpperCase()}`);
+export const sectionLabel = (section: string): string => section === "app-windows" ? "Screen sharing" : section.replace(/(^|-)([a-z])/g, (_, boundary: string, letter: string) => `${boundary ? " " : ""}${letter.toUpperCase()}`);
 
 /** The words of a place without windows, and the way to open its first one. */
 function createEmptyPage(open: () => void): { root: HTMLElement; update(shown: boolean, workspace: boolean): void } {
