@@ -30,7 +30,7 @@ struct InfraternalApp: App {
     var body: some Scene {
         WindowGroup {
             TabView {
-                NativeConsole(server: model.server)
+                NativeConsole(server: model.server, hostId: model.kept?.hostId)
                     .tabItem { Label("Console", systemImage: "terminal") }
                 ContentView(model: model)
                     .tabItem { Label("Mesh", systemImage: "network") }
@@ -269,14 +269,15 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
 #endif
 
     /// Records that the extension keeps a join under the current VPN profile.
-    private func rememberJoin() {
+    private func rememberJoin(hostId: String? = nil) {
         guard let profile = Self.profileID(of: manager),
               let configuration = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
         else { return }
         let join = KeptJoin(
             server: configuration["server"] as? String ?? server,
             deviceName: configuration["hostname"] as? String ?? deviceName,
-            profile: profile
+            profile: profile,
+            hostId: hostId ?? kept?.hostId
         )
         join.save(to: .standard)
         kept = join
@@ -411,6 +412,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             let (tunnel, wasRunning) = try await startExtension(deviceName: deviceName)
             if !wasRunning { startedHere = tunnel }
             let facts = try await sendProviderMessage(tunnel, command: "enrolment")
+            let enrolledHostId = (try? JSONDecoder().decode([String: String].self, from: facts))?["host_id"]
             if let bytes = try? await sendProviderMessage(tunnel, command: "memory"),
                let reading = try? JSONDecoder().decode(JoinResult.self, from: bytes),
                !reading.memorySamples.isEmpty {
@@ -454,9 +456,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             guard payload.status == "Connected" else {
                 throw JoinFlowError.provider(payload.failure ?? "The server connection did not open.")
             }
-            rememberJoin()
-            tunnelUp = true
-            status = "Signed in · no peer path yet"
+            rememberJoin(hostId: enrolledHostId)
             detail = "The server accepted this device."
             logger.notice("J1312_JOIN elapsed_ms=\(payload.joinElapsedMilliseconds ?? 0, privacy: .public)")
             busy = false

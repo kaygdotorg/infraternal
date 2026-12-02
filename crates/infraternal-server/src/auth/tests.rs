@@ -3260,6 +3260,7 @@ async fn native_passkey_code_cannot_act_as_a_cookie_or_cross_verifiers() {
     let redeem = |verifier| Redeem {
         code: code.to_string(),
         verifier,
+        host_id: None,
     };
     assert!(f.auth.native_redeem(redeem(random()), NOW).await.is_err());
     assert!(
@@ -3322,6 +3323,122 @@ async fn assert_native_console_revocation(f: &Fixture, token: &str) {
     assert_eq!(*revocations.borrow_and_update(), Some(hash(token)));
     assert!(f.auth.session(token, NOW).await.is_err());
     assert!(f.auth.session(&f.session, NOW).await.is_ok());
+}
+
+/// Security test gaps from J1709: deleted passkey before redeem, browser-session refusal in
+/// `native-revoke`, and `native-sessions` `before` cursor plus expired-row exclusion.
+#[tokio::test]
+async fn native_sign_in_security_invariants() {
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    f.auth.set_test_http_time(NOW);
+    let app = router(f.auth.clone());
+    let cookie = format!("__Host-infraternal={}", f.session);
+
+    // 1. native-revoke must refuse an ordinary browser session (native_console=0).
+    let browser_seq: i64 =
+        sqlx::query_scalar("SELECT login_sequence FROM sessions WHERE token_hash=?")
+            .bind(hash(&f.session))
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    let (status, _, _) = http_post_json_with_cookie(
+        &app,
+        "native-revoke",
+        json!({"id": browser_seq.to_string()}),
+        &cookie,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+    assert!(f.auth.session(&f.session, NOW).await.is_ok());
+
+    // 2. native-sessions honors `before` cursor and excludes expired rows.
+    let first_tok = random();
+    let second_tok = random();
+    let expired_tok = random();
+    sqlx::query(
+        "INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked,native_console) \
+         VALUES (?1,?4,'First',?5,0,1,1),(?2,?4,'Second',?5,0,1,1),(?3,?4,'Expired',?6,0,1,1)",
+    )
+    .bind(hash(&first_tok))
+    .bind(hash(&second_tok))
+    .bind(hash(&expired_tok))
+    .bind(&f.user)
+    .bind(NOW + 300)
+    .bind(NOW - 1)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    let (status, _, all) =
+        http_post_json_with_cookie(&app, "native-sessions", json!({}), &cookie).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let all = all.as_array().unwrap();
+    assert_eq!(all.len(), 2, "expired Console row must be excluded");
+    assert_eq!(all[0]["name"], "Second");
+    assert_eq!(all[1]["name"], "First");
+    let before_id = all[0]["id"].as_str().unwrap();
+    let (status, _, older) = http_post_json_with_cookie(
+        &app,
+        "native-sessions",
+        json!({"before": before_id}),
+        &cookie,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let older = older.as_array().unwrap();
+    assert_eq!(older.len(), 1);
+    assert_eq!(older[0]["name"], "First");
+
+    // 3. Deleting the passkey between native_authorize and native_redeem refuses redemption.
+    let verifier = random();
+    let challenge = hash(&verifier);
+    let action = TapAction::NativeSignIn {
+        challenge: challenge.clone(),
+    };
+    let start = f
+        .auth
+        .discoverable_login_start_from(NOW, None, Some(&action))
+        .await
+        .unwrap();
+    let mut proof = f.software.login(&start, ORIGIN, true);
+    proof["response"]["userHandle"] =
+        json!(B64.encode(Uuid::parse_str(&f.user).unwrap().as_bytes()));
+    let browser = f
+        .auth
+        .pending_login_finish(str_field(&start, "ceremony"), proof, "Native app", NOW)
+        .await
+        .unwrap();
+    let code = f
+        .auth
+        .native_authorize(
+            &browser,
+            Authorize {
+                pending_transaction: super::sessions::pending_transaction(&browser),
+                challenge,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM passkeys WHERE user_id=?")
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    assert!(
+        f.auth
+            .native_redeem(
+                Redeem {
+                    code: code.to_string(),
+                    verifier,
+                    host_id: None,
+                },
+                NOW,
+            )
+            .await
+            .is_err(),
+        "deleting the passkey before redeem must refuse activation"
+    );
 }
 /// Independent audit: browser-bound ceremonies cannot be redeemed in another cookie context.
 #[tokio::test]

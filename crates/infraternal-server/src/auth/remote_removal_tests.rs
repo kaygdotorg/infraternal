@@ -1680,3 +1680,163 @@ async fn removing_a_device_retires_it_at_once_with_nothing_to_uninstall() {
         "a review is single use"
     );
 }
+
+/// Complete one native Console passkey handoff linked to an optional enrolled host/device.
+async fn redeem_native_console(f: &mut Fixture, host_id: Option<Uuid>) -> Result<Zeroizing<String>> {
+    let verifier = random();
+    let challenge = hash(&verifier);
+    let action = TapAction::NativeSignIn {
+        challenge: challenge.clone(),
+    };
+    let start = f
+        .auth
+        .discoverable_login_start_from(NOW, None, Some(&action))
+        .await
+        .unwrap();
+    let mut proof = f.software.login(&start, ORIGIN, true);
+    proof["response"]["userHandle"] =
+        json!(B64.encode(Uuid::parse_str(&f.user).unwrap().as_bytes()));
+    let browser = f
+        .auth
+        .pending_login_finish(str_field(&start, "ceremony"), proof, "Native app", NOW)
+        .await
+        .unwrap();
+    let code = f
+        .auth
+        .native_authorize(
+            &browser,
+            Authorize {
+                pending_transaction: super::sessions::pending_transaction(&browser),
+                challenge,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    f.auth
+        .native_redeem(
+            Redeem {
+                code: code.to_string(),
+                verifier,
+                host_id: host_id.map(|id| id.to_string()),
+            },
+            NOW,
+        )
+        .await
+}
+
+/// D427: removing an enrolled iPhone (`mode='device'`) ends both mesh access and its linked
+/// Console sign-in in one transaction, audits the revocation, and closes live links.
+#[tokio::test]
+async fn removing_enrolled_device_ends_mesh_and_linked_console_sign_in() {
+    let mut f = fixture().await;
+    let device = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved,hostname) \
+         VALUES(?,?,'device',NULL,1,1,'kayg-iphone')",
+    )
+    .bind(device.as_bytes().as_slice())
+    .bind(&f.user)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO mesh_nodes(id,owner_id,host_id,public_key,address,created_at) \
+         VALUES(?1,?2,?3,'device-key','100.64.0.21',1)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&f.user)
+    .bind(device.to_string())
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+
+    // Another person's host or a malformed host_id cannot be linked.
+    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('other','other',0,'unused','other','Other')")
+        .execute(&f.auth.pool).await.unwrap();
+    let other_host = Uuid::new_v4();
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'other','device',NULL,1)")
+        .bind(other_host.as_bytes().as_slice())
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    assert!(redeem_native_console(&mut f, Some(other_host)).await.is_err());
+
+    let console_token = redeem_native_console(&mut f, Some(device)).await.unwrap();
+    assert_eq!(f.auth.session(&console_token, NOW).await.unwrap().user_id, f.user);
+
+    let mut revocations = f.auth.revocation_events(&f.user);
+    let service = removal(&f);
+    let start = service.start(&f.session, device, true, NOW).await.unwrap();
+    let review = str_field(&start, "review");
+    let result = service
+        .finish_host(&f.session, device, review, NOW)
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "removed");
+    assert!(!live(&f, device).await);
+
+    // The linked Console sign-in is gone and live links receive its revocation event.
+    assert!(f.auth.session(&console_token, NOW).await.is_err());
+    assert!(f.auth.session(&f.session, NOW).await.is_ok());
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(*revocations.borrow_and_update(), Some(hash(&console_token)));
+
+    // D154 audit recorded the linked Console revocation in the same transaction.
+    let audit: Vec<(String, String)> = sqlx::query_as(
+        "SELECT user_id,detail_json FROM mesh_audit WHERE action='auth.native.revoke'",
+    )
+    .fetch_all(&f.auth.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].0, f.user);
+    let detail: serde_json::Value = serde_json::from_str(&audit[0].1).unwrap();
+    assert_eq!(detail["host_id"], device.to_string());
+    assert_eq!(detail["reason"], "device_removed");
+
+    // A removed device cannot mint a new linked Console sign-in.
+    assert!(redeem_native_console(&mut f, Some(device)).await.is_err());
+}
+
+/// D427: removing an enrolled Mac (`mode='rootful'`) immediately ends all linked Console
+/// sign-ins in the same transaction, even while host cleanup is still pending.
+#[tokio::test]
+async fn removing_enrolled_mac_ends_linked_console_sign_ins_immediately() {
+    let mut f = fixture().await;
+    let mac = owned_host(&f).await;
+    let first = redeem_native_console(&mut f, Some(mac)).await.unwrap();
+    let second = redeem_native_console(&mut f, Some(mac)).await.unwrap();
+    assert!(f.auth.session(&first, NOW).await.is_ok());
+    assert!(f.auth.session(&second, NOW).await.is_ok());
+
+    let mut revocations = f.auth.revocation_events(&f.user);
+    let service = removal(&f);
+    let start = service.start(&f.session, mac, true, NOW).await.unwrap();
+    let review = str_field(&start, "review");
+    let result = service
+        .finish_host(&f.session, mac, review, NOW)
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "pending");
+
+    // Both linked Console sessions ended immediately; the browser session survived.
+    assert!(f.auth.session(&first, NOW).await.is_err());
+    assert!(f.auth.session(&second, NOW).await.is_err());
+    assert!(f.auth.session(&f.session, NOW).await.is_ok());
+    // Multiple revoked sessions publish a broad account wake (None) so every live link checks SQL.
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(*revocations.borrow_and_update(), None);
+
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mesh_audit WHERE action='auth.native.revoke' AND user_id=?",
+    )
+    .bind(&f.user)
+    .fetch_one(&f.auth.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 2);
+
+    // A host with a pending removal cannot mint a new linked Console sign-in.
+    assert!(redeem_native_console(&mut f, Some(mac)).await.is_err());
+}

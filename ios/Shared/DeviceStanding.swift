@@ -91,6 +91,16 @@ struct KeptJoin: Codable, Equatable {
     /// The VPN profile the extension ties its saved join to. Another profile, as
     /// after the VPN was removed in Settings, cannot resume it.
     let profile: String
+    /// The enrolled device UUID on the server, used to link Console sign-ins (D427).
+    let hostId: String?
+
+    /// Creates a kept-join record, optionally carrying the enrolled device UUID.
+    init(server: String, deviceName: String, profile: String, hostId: String? = nil) {
+        self.server = server
+        self.deviceName = deviceName
+        self.profile = profile
+        self.hostId = hostId
+    }
 
     /// The defaults key the record is stored under.
     static let key = "kept-join"

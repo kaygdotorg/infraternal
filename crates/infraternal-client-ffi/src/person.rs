@@ -35,6 +35,8 @@ pub struct PersonSignIn {
     verifier: Zeroizing<String>,
     /// Public challenge serving also as the callback state.
     challenge: String,
+    /// Enrolled host or device UUID on this machine, when joined to the mesh (D427).
+    host_id: Option<String>,
 }
 
 /// The selected person's identity, confirmed by the server on refresh.
@@ -79,18 +81,28 @@ pub struct PersonSession {
 impl PersonSignIn {
     /// Start sign-in for an HTTPS origin using a fresh 256-bit verifier.
     ///
+    /// Pass `host_id` when this Mac or iPhone is already enrolled on the mesh so
+    /// removing the device also ends this Console sign-in (D427).
+    ///
     /// # Errors
-    /// Rejects an invalid HTTPS origin.
+    /// Rejects an invalid HTTPS origin or malformed host UUID.
     #[uniffi::constructor]
-    pub fn new(origin: String) -> Result<Arc<Self>, ClientError> {
+    pub fn new(origin: String, host_id: Option<String>) -> Result<Arc<Self>, ClientError> {
         let origin =
             infraternal_sign_in::server_url(&origin).map_err(|_| ClientError::InvalidInput)?;
+        let host_id = host_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(|id| uuid::Uuid::parse_str(id).map(|u| u.to_string()))
+            .transpose()
+            .map_err(|_| ClientError::InvalidInput)?;
         let verifier = Zeroizing::new(URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>()));
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         Ok(Arc::new(Self {
             origin,
             verifier,
             challenge,
+            host_id,
         }))
     }
 
@@ -128,12 +140,11 @@ impl PersonSignIn {
             }
         }
         let code = code.filter(|_| state.is_some()).ok_or_else(invalid)?;
-        post(
-            &self.origin,
-            "native-redeem",
-            &serde_json::json!({"code":code,"verifier":self.verifier.as_str()}),
-            None,
-        )
+        let mut body = serde_json::json!({"code":code,"verifier":self.verifier.as_str()});
+        if let Some(host_id) = &self.host_id {
+            body["host_id"] = serde_json::json!(host_id);
+        }
+        post(&self.origin, "native-redeem", &body, None)
     }
 
     /// Accept the redeemed credential, pinned to the original sign-in origin.
@@ -325,8 +336,11 @@ mod tests {
     /// A callback from another attempt never acquires this verifier or its origin.
     #[test]
     fn callback_is_bound_to_one_attempt() {
-        let sign_in = PersonSignIn::new("https://node.example:8443".into()).unwrap();
-        let other = PersonSignIn::new("https://other.example".into()).unwrap();
+        let host = "00000000-0000-0000-0000-000000000002";
+        assert!(PersonSignIn::new("https://node.example:8443".into(), Some("not-a-uuid".into())).is_err());
+        let sign_in =
+            PersonSignIn::new("https://node.example:8443".into(), Some(host.into())).unwrap();
+        let other = PersonSignIn::new("https://other.example".into(), None).unwrap();
         let code = URL_SAFE_NO_PAD.encode([7_u8; 32]);
         let callback = format!(
             "{CALLBACK_SCHEME}://sign-in?code={code}&state={}",
@@ -340,6 +354,8 @@ mod tests {
         );
         let login = sign_in.redeem_request(callback).unwrap();
         assert_eq!(login.url, "https://node.example:8443/auth/native-redeem");
+        let parsed: serde_json::Value = serde_json::from_slice(&login.body).unwrap();
+        assert_eq!(parsed["host_id"], host);
         assert!(
             !sign_in
                 .authorization_url()

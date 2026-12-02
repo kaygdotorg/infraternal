@@ -99,7 +99,7 @@ private struct MainView: View {
             switch model.section {
             case .console:
                 #if INFRATERNAL_NATIVE_CONSOLE
-                NativeConsole(server: model.server)
+                NativeConsole(server: model.server, hostId: model.status?.host)
                 #else
                 CanvasArea(server: model.server, openInBrowser: model.openInBrowser)
                 #endif

@@ -173,6 +173,8 @@ final class NativeConsoleModel: NSObject, ObservableObject {
 
     /// Pinned session capability. It is only persisted through Keychain.
     private var person: PersonSession?
+    /// Enrolled host or device UUID on this machine, when joined to the mesh (D427).
+    var hostId: String?
     /// One mux state machine for this signed-in account.
     private var terminal = TerminalClient()
     /// Authentication and socket I/O.
@@ -196,9 +198,10 @@ final class NativeConsoleModel: NSObject, ObservableObject {
     /// Only a stable connection replenishes the automatic retry budget.
     private var connectedAt: ContinuousClock.Instant?
 
-    /// Prefill the machine's server when it is already known.
-    init(origin: String) {
+    /// Prefill the machine's server and enrolled host identifier when already known.
+    init(origin: String, hostId: String? = nil) {
         self.origin = origin
+        self.hostId = hostId
         super.init()
     }
 
@@ -230,8 +233,13 @@ final class NativeConsoleModel: NSObject, ObservableObject {
         }
         for await available in paths {
             guard !Task.isCancelled, pathMonitorID == id else { return }
+            let wasAvailable = pathAvailable
             pathAvailable = available
-            retryConnection()
+            // Only wake or retry on offline->online or when manual retry is armed;
+            // never tear down an already connected socket on a routine path update.
+            if available && (!wasAvailable || canRetry) && !connected {
+                retryConnection()
+            }
         }
     }
 
@@ -274,7 +282,11 @@ final class NativeConsoleModel: NSObject, ObservableObject {
                 try await verify(person)
                 try Task.checkCancellation()
                 if selected == nil, let key = selectionKey, let saved = UserDefaults.standard.string(forKey: key) {
-                    apply(try terminal.select(session: saved))
+                    do {
+                        apply(try terminal.select(session: saved))
+                    } catch TerminalError.InvalidFrame {
+                        UserDefaults.standard.removeObject(forKey: key)
+                    }
                 }
                 try await pump(person)
             } catch ClientError.ServerReply(let status) where status == 401 {
@@ -305,7 +317,7 @@ final class NativeConsoleModel: NSObject, ObservableObject {
         status = ""
         defer { busy = false }
         do {
-            let attempt = try PersonSignIn(origin: origin)
+            let attempt = try PersonSignIn(origin: origin, hostId: hostId)
             let callback = try await authenticate(attempt)
             let session = try attempt.finish(response: await network.post(attempt.redeemRequest(callback: callback)))
             do {
@@ -342,6 +354,9 @@ final class NativeConsoleModel: NSObject, ObservableObject {
             clearSession()
         } catch {
             status = "Couldn’t sign out. Check your connection and try again."
+            if !connected {
+                canRetry = true
+            }
         }
     }
 
@@ -552,9 +567,13 @@ struct NativeConsole: View {
     /// The system deactivates the app while a web sheet is open.
     @Environment(\.scenePhase) private var phase
 
-    /// Seed the sign-in address from the enclosing app, if one is configured.
-    init(server: String = "") {
-        _model = StateObject(wrappedValue: NativeConsoleModel(origin: server))
+    /// Enrolled host or device UUID on this machine, when joined to the mesh (D427).
+    private let hostId: String?
+
+    /// Seed the sign-in address and enrolled device identifier from the enclosing app.
+    init(server: String = "", hostId: String? = nil) {
+        self.hostId = hostId
+        _model = StateObject(wrappedValue: NativeConsoleModel(origin: server, hostId: hostId))
     }
 
     /// Show passkey sign-in, then the live session controls and terminal.
@@ -603,6 +622,9 @@ struct NativeConsole: View {
             }
         }
         .padding()
+        .onChange(of: hostId) { _, updated in
+            model.hostId = updated
+        }
         .task(id: phase == .active ? model.revision : -1) {
             if phase == .active { await model.watch() }
         }
