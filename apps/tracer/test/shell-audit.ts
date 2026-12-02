@@ -167,9 +167,9 @@ const ROWS: Row[] = [
   { name: "access-add-review", query: "state=access-add-review", missing: "a later step of the same form; its parts are measured at step 1" },
   { name: "access-add-duplicate", query: "state=access-add-duplicate", missing: NO_SERVER },
   { name: "access-add-overlap", query: "state=access-add-overlap", missing: NO_SERVER },
-  { name: "access-keys-expanded", query: "state=access-keys-expanded", hash: "#/settings/access/api-keys/key_8f12" },
-  { name: "access-keys-empty", query: "state=access-keys-empty", hash: "#/settings/access/api-keys?empty" },
-  { name: "access-keys-error", query: "state=access-keys-error", hash: "#/settings/access/api-keys?error" },
+  { name: "access-keys-expanded", query: "state=access-keys-expanded", hash: "#/settings/access", async port(page) { await page.locator(".sh-key-leaf").first().click(); } },
+  { name: "access-keys-empty", query: "state=access-keys-empty", hash: "#/settings/access" },
+  { name: "access-keys-error", query: "state=access-keys-error", hash: "#/settings/access" },
   { name: "people", query: "state=people", hash: "#/settings/people" },
   ...["transfer-choose", "transfer-waiting", "transfer-recipient", "transfer-ca-prep"].map((name): Row => ({ name, query: `state=${name}`, missing: "the product transfers ownership outside the shell" })),
   { name: "phone-access-settings", query: "state=access-settings", hash: "#/settings/access", phone: true },
@@ -224,7 +224,7 @@ async function openPort(page: Page, row: Row): Promise<void> {
   await page.request.post(`${PORT}/__mock/reset`);
   await page.request.post(`${PORT}/__mock/mesh`, { data: { grants: [{ id: "g1", from: "build-01", to: "nix-cache" }] } });
   const key = { id: "key_8f12", device: "Build runner", scopes: ["mesh:read"], expires_at: 2_000_000_000, active: true };
-  await page.route("**/auth/api-list", (route) => row.hash?.endsWith("?error") ? route.fulfill({ status: 500, json: {} }) : route.fulfill({ json: row.hash?.endsWith("?empty") ? [] : [key] }));
+  await page.route("**/auth/api-list", (route) => row.name.endsWith("keys-error") ? route.fulfill({ status: 500, json: {} }) : route.fulfill({ json: row.name.endsWith("keys-empty") ? [] : [key] }));
   await page.route("**/auth/action-approval-review", (route) => route.fulfill({ json: { user_id: "fixture-owner", requester: "owner", device: "Build runner", reported_surface: "CLI", observed_source: null, user_code: "AAAA-AAAA", expires: 2_000_000_000, action: { kind: "role", username: "operator", role: "admin", effect: "Can manage machines." } } }));
   await page.route("**/auth/action-approve-start", (route) => route.fulfill({ json: { ceremony: "fixture", user_id: "fixture-owner", options: { publicKey: {} } } }));
   await page.route(/\/auth\/action-approval-refuse$/, (route) => route.fulfill({ json: { state: "refused" } }));

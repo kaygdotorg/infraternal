@@ -12,7 +12,7 @@ import { createListSearch } from "../list-search";
 import type { MountedView, ViewContext, WindowRegistry, WindowTarget } from "../registry";
 import type { AccessActions } from "./access-api";
 import { registerAddRule } from "./add-rule";
-import { registerApiKeys } from "./api-keys";
+import { mountKeyGroup, registerApiKeys } from "./api-keys";
 import { suffixRoute } from "../route";
 import { mountRuleDetails } from "./rule-details";
 import { registerStarterRule } from "./starter-rule";
@@ -89,8 +89,6 @@ function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, c
   const add = el("button", "ui-btn ui-btn-primary sh-access-add-btn", "Add rule");
   add.type = "button";
   add.addEventListener("click", () => context.open(addRuleTarget(route), matchMedia("(pointer: coarse)").matches ? "current" : "beside"), { signal });
-  const keys = el("a", "ui-btn ui-btn-quiet", "API keys");
-  keys.href = context.link({ section: "settings", kind: "api-keys", ref: "" }) ?? "";
   const status = el("p");
   status.setAttribute("role", "status");
   const open = (ref: string, state?: string): void => {
@@ -113,9 +111,8 @@ function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, c
   });
   const tools = el("div", "sh-access-toolbar");
   tools.append(filter, add);
-  if (route.section === "settings") tools.append(keys);
-  body.append(tools);
-  body.append(status, list.root);
+  body.append(tools, status, list.root);
+  const keys = route.section === "settings" && !target.ref ? mountKeyGroup(context, body) : undefined;
   let sourceVersion: number | undefined;
   let baseMessage = "";
   /** The search and network state use the same announcement without replacing the input. */
@@ -168,5 +165,5 @@ function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, c
   }, { signal, passive: true });
   const off = mesh.onChange(update);
   update();
-  return { focus: list.focus, dispose: () => { off(); search.dispose(); list.dispose(); } };
+  return { focus: list.focus, dispose: () => { off(); keys?.dispose(); search.dispose(); list.dispose(); } };
 }
