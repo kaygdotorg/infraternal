@@ -57,7 +57,7 @@ impl Reassembler {
     }
     /// Begins a fresh assembly after the authenticated native acceptance.
     #[must_use]
-    pub const fn for_attachment(session: SessionId, attachment: [u8; 16]) -> Self {
+    pub fn for_attachment(session: SessionId, attachment: [u8; 16]) -> Self {
         Self {
             attachment: Some(attachment),
             ..Self::new(session)
