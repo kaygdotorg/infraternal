@@ -46,8 +46,8 @@ const WASM_TAG_MESSAGE = 1;
 /** Domain prefix signed by the browser's Ed25519 key on each relay connection challenge. */
 const CHALLENGE_DOMAIN = new TextEncoder().encode("infraternal.browser.relay.challenge.v1");
 
-/** WireGuard timer tick cadence while the tunnel is open. */
-const TIMER_INTERVAL_MS = 250;
+/** WireGuard timer tick cadence while the tab is visible (10 s keeps idle wakeups minimal, D422). */
+const TIMER_INTERVAL_MS = 10_000;
 
 /** Handshake timeout covering relay admission, link notice, and WireGuard Noise exchange. */
 const CONNECT_TIMEOUT_MS = 10_000;
@@ -74,6 +74,12 @@ export interface MeshPeerMetrics {
   handshakeMs: number;
   /** Committed WebAssembly linear memory size in bytes. */
   wasmMemoryBytes: number;
+  /** Number of WireGuard timer ticks fired while this socket has been alive. */
+  timerTicks: number;
+  /** Number of WebSocket binary frames sent to the relay. */
+  wsFramesTx: number;
+  /** Number of WebSocket binary frames received from the relay. */
+  wsFramesRx: number;
 }
 
 let wasmModulePromise: Promise<InitOutput> | undefined;
@@ -192,6 +198,10 @@ export class MeshPeerSocket {
   private timerId = 0;
   private rxBuf: Uint8Array<ArrayBuffer> = new Uint8Array(0);
   private closed = false;
+  private sleeping = false;
+  private timerTicks = 0;
+  private wsFramesTx = 0;
+  private wsFramesRx = 0;
 
   /** Construct a live socket after relay admission, pair linking, and WireGuard handshake succeed. */
   constructor(
@@ -204,17 +214,21 @@ export class MeshPeerSocket {
     initialPending: Uint8Array<ArrayBuffer>,
   ) {
     this.relayWs.onmessage = (event: MessageEvent<ArrayBuffer>) => {
-      if (this.closed || !(event.data instanceof ArrayBuffer)) return;
+      if (this.closed || this.sleeping || !(event.data instanceof ArrayBuffer)) return;
+      this.wsFramesRx += 1;
       this.ingestRelayBytes(new Uint8Array(event.data));
     };
     this.relayWs.onclose = (event: CloseEvent) => {
+      if (this.sleeping) return;
       this.finishClose(event.code, event.reason);
     };
     this.relayWs.onerror = (event: Event) => {
+      if (this.sleeping) return;
       this.onerror?.(event);
     };
     this.timerId = window.setInterval(() => {
-      if (this.closed) return;
+      if (this.closed || this.sleeping) return;
+      this.timerTicks += 1;
       try {
         const packet = this.peer.poll_timer();
         if (packet.length > 0) this.sendWgDatagram(packet);
@@ -233,17 +247,56 @@ export class MeshPeerSocket {
     return this.relayWs.bufferedAmount;
   }
 
-  /** Return non-secret handshake timings and live WASM linear memory usage. */
+  /** Return non-secret handshake timings, frame counts, and live WASM linear memory usage. */
   metrics(): MeshPeerMetrics {
     return {
       ...this.initialMetrics,
       wasmMemoryBytes: this.wasm.memory.buffer.byteLength,
+      timerTicks: this.timerTicks,
+      wsFramesTx: this.wsFramesTx,
+      wsFramesRx: this.wsFramesRx,
     };
+  }
+
+  /**
+   * Put the peer to sleep while the tab is hidden (D422): stop all WireGuard keepalive/rekey
+   * timers, close the relay WebSocket, and free WASM peer objects without firing `onclose`.
+   */
+  sleep(): void {
+    if (this.closed || this.sleeping) return;
+    this.sleeping = true;
+    this.readyState = MeshPeerSocket.CLOSED;
+    window.clearInterval(this.timerId);
+    this.timerId = 0;
+    this.rxBuf = new Uint8Array(0);
+    try {
+      this.relayWs.close(1000, "tab hidden");
+    } catch {
+      // Ignore close errors during sleep.
+    }
+    try {
+      this.peer.free();
+    } catch {
+      // Already freed.
+    }
+    try {
+      this.localKey.free();
+    } catch {
+      // Already freed.
+    }
+  }
+
+  /** Trigger `onclose` on a sleeping socket when the tab returns so `MuxConnection` reconnects immediately. */
+  notifyWakeClose(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.readyState = MeshPeerSocket.CLOSED;
+    this.onclose?.(new CloseEvent("close", { code: 1000, reason: "tab resumed" }));
   }
 
   /** Encrypt one leg-A wire message via GotaTun and forward every WireGuard datagram over the relay. */
   send(data: ArrayBufferLike | ArrayBufferView | string): void {
-    if (this.closed) return;
+    if (this.closed || this.sleeping) return;
     let bytes: Uint8Array;
     if (typeof data === "string") {
       bytes = new TextEncoder().encode(data);
@@ -277,11 +330,12 @@ export class MeshPeerSocket {
 
   /** Wrap one WireGuard datagram with the 4-byte relay `linkId` and send as a relay Datagram frame. */
   private sendWgDatagram(wgFrame: Uint8Array): void {
-    if (this.closed || this.relayWs.readyState !== WebSocket.OPEN) return;
+    if (this.closed || this.sleeping || this.relayWs.readyState !== WebSocket.OPEN) return;
     const payload = new Uint8Array(4 + wgFrame.length);
     const view = new DataView(payload.buffer);
     view.setUint32(0, this.linkId, false);
     payload.set(wgFrame, 4);
+    this.wsFramesTx += 1;
     this.relayWs.send(encodeRelayFrame(FRAME_DATAGRAM, payload));
   }
 

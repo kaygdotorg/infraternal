@@ -561,7 +561,26 @@ async fn handle_mesh_frame(
                 );
                 return true;
             }
-            if *opened_session != Some(*session_id) {
+            let owns_session = if *opened_session == Some(*session_id) {
+                true
+            } else if let Ok(now) = unix_seconds()
+                && state.auth.session(session_token, now).await.is_ok()
+            {
+                // Allow re-attaching an existing local session owned by this user (e.g. after waking a hidden tab, D422).
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT 1 FROM terminal_sessions WHERE id = ?1 AND user_id = ?2 AND remote_host_id IS NULL LIMIT 1",
+                )
+                .bind(session_id.as_slice())
+                .bind(user_id)
+                .fetch_optional(&state.pool)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            } else {
+                false
+            };
+            if !owns_session {
                 send_wire_frame(
                     local_peer,
                     link_id,
@@ -575,6 +594,7 @@ async fn handle_mesh_frame(
                 );
                 return true;
             }
+            *opened_session = Some(*session_id);
             let leg_b_stream = state.allocate_leg_b_stream();
             match state
                 .agent

@@ -72,6 +72,14 @@ export function createLiveDetails(options: {
       const gone = target.kind === "host" && !facts && offline.has(cacheKey);
       // Mesh status belongs to this server host; never show it for a different added host's window.
       const mesh = server ? meshStatusSnapshot : undefined;
+      const browserMesh = (window as { __infraternalBrowserMeshPeer?: { path: "mesh" | "server" | "sleeping" } }).__infraternalBrowserMeshPeer;
+      const serverReach = browserMesh?.path === "mesh"
+        ? "Mesh peer (WireGuard via relay)"
+        : browserMesh?.path === "sleeping"
+          ? "Mesh peer (sleeping while hidden)"
+          : browserMesh?.path === "server"
+            ? "Through this server (mesh fallback)"
+            : "Directly, over this connection";
       return detailsFacts({
         extended: readExtendedInfo(),
         // A readable host whose facts have not come back yet (and is not known to be offline) holds its rows' places.
@@ -81,7 +89,7 @@ export function createLiveDetails(options: {
           ...(user ? { user } : {}),
           ...(facts ? { os: hostPlatformFromOs(facts.os) } : !server && rec.model.os ? { os: rec.model.os } : {}),
           // The page's own hostname is the server's address; an added host is reached by the address it was added with.
-          ...(server ? { address: location.hostname, reach: "Directly, over this connection" } : { ...(rec.model.address ? { address: rec.model.address } : {}), reach: "Through this server" }),
+          ...(server ? { address: location.hostname, reach: serverReach } : { ...(rec.model.address ? { address: rec.model.address } : {}), reach: "Through this server" }),
           ...(facts ? { facts } : server ? {} : { unavailable: gone ? "offline" as const : "pending" as const }),
         },
         ...(mesh ? { mesh } : {}),
