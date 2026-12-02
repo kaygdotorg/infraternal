@@ -375,12 +375,12 @@ impl Catalogue {
                 break;
             }
             work += cost;
-            let matched = if query.words.is_empty() {
+            let found = if query.words.is_empty() {
                 row.visible
             } else {
                 index::matches_row(row.fields, query)
             };
-            matches += usize::from(matched);
+            matches += usize::from(found);
             next += 1;
         }
         (matches, next)
