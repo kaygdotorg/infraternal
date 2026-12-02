@@ -4,7 +4,8 @@ import { createGroupedList, type ListItem } from "../../../../../packages/ui/src
 import { ICONS } from "../../../../../packages/ui/src/icons";
 import { el } from "../../canvas/dom";
 import { endName, grantLabel, type MeshSource } from "../../canvas/mesh/source";
-import { paletteSearchDocument, paletteSearchMatches, paletteSearchWords } from "../../palette-search";
+import { createSearchIndex } from "../../search";
+import { createListSearch } from "../list-search";
 import type { MountedView, ViewContext, WindowRegistry, WindowTarget } from "../registry";
 import type { AccessActions } from "./access-api";
 import { registerAddRule } from "./add-rule";
@@ -87,6 +88,11 @@ function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, c
     label: "Access rules", stage: context.stage,
     onSelect: (id, source) => { if (source === "pointer" && matchMedia("(pointer: coarse)").matches) open(id); },
     onOpen: open, onExit: (direction) => { if (direction === "right" && list.selected) open(list.selected); },
+    onType: (key) => {
+      if (!search.type(key)) return false;
+      filter.value = search.query;
+      return true;
+    },
     actions: (id) => [
       { id: "details", label: "Show details", icon: ICONS.next, run: () => open(id) },
       ...(id !== "starter" && canEdit() ? [{ id: "remove", label: "Remove rule…", icon: ICONS.close, danger: true, run: () => open(id, "remove") }] : []),
@@ -98,44 +104,56 @@ function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, c
   body.append(tools);
   body.append(status, list.root);
   let sourceVersion: number | undefined;
-  let indexed: { item: ListItem; doc: ReturnType<typeof paletteSearchDocument> }[] = [];
-  let missingNode = false;
-  /** Rebuild the index only when Mesh publishes a different source version. */
+  let baseMessage = "";
+  /** The search and network state use the same announcement without replacing the input. */
+  const showStatus = (message: string): void => {
+    status.textContent = message;
+    status.hidden = !message;
+  };
+  const search = createListSearch(createSearchIndex, list, (query, message) => {
+    showStatus(query ? (message === "No matching items." ? "No rules match this search." : message) : baseMessage);
+  });
+  /** Reuse the live rule corpus until the Mesh source publishes a new version. */
   const update = (): void => {
     const state = mesh.status();
     const data = mesh.data();
     const visible = state === "ready" && mesh.canView();
-    if (!visible || sourceVersion !== data.version) {
-      sourceVersion = visible ? data.version : undefined;
-      const node = target.ref ? [...data.nodes.values()].find((item) => String(item.id) === target.ref) : undefined;
-      missingNode = Boolean(target.ref && !node);
-      const endpointMatches = (endpoint: string): boolean => node !== undefined
-        && (endpoint === node.name || node.tags.some((tag) => endpoint === `tag:${tag}`));
-      indexed = !visible || missingNode ? [] : mesh.grants()
-        .filter((grant) => !node || endpointMatches(grant.from) || endpointMatches(grant.to))
-        .map((grant) => {
-          const name = grantLabel(grant);
-          const sentence = `${endName(grant.from)} can reach ${endName(grant.to)}${grant.both ? " in both directions" : ""}`;
-          return { item: { id: grant.id, title: name, detail: sentence, icon: ICONS.lock }, doc: paletteSearchDocument(`${name} ${sentence}`) };
-        });
-    }
-    const words = paletteSearchWords(filter.value);
-    const starter: ListItem | undefined = visible && !missingNode && data.starterOpen !== undefined ? {
-      id: "starter", title: "Starter rule", detail: data.starterOpen ? "Mesh members can reach one another" : "Explicit rules grant access", icon: ICONS.lock,
-    } : undefined;
-    const items = indexed.filter(({ doc }) => paletteSearchMatches(doc, words)).map(({ item }) => item);
-    if (starter && paletteSearchMatches(paletteSearchDocument(`${starter.title} ${starter.detail}`), words)) items.unshift(starter);
+    const node = target.ref ? [...data.nodes.values()].find((item) => String(item.id) === target.ref) : undefined;
+    const missingNode = Boolean(target.ref && !node);
     filter.hidden = !visible || missingNode;
     add.hidden = !visible || !canEdit() || data.starterOpen === undefined;
-    status.textContent = state === "loading" ? "Loading access rules…"
-      : state === "error" ? "Couldn’t load access rules. Open Mesh to try again."
-        : !visible || missingNode ? "Access rules are unavailable here."
-          : !items.length ? (words.length ? "No rules match this search." : "No access rules yet.") : "";
-    status.hidden = status.textContent === "";
-    list.set(items.length ? [{ id: "rules", items }] : [], items.some(({ id }) => id === list.selected) ? list.selected : items[0]?.id ?? "");
+    if (filter.hidden) {
+      sourceVersion = undefined;
+      filter.value = "";
+      search.setQuery("");
+      search.set([]);
+      baseMessage = state === "loading" ? "Loading access rules…"
+        : state === "error" ? "Couldn’t load access rules. Open Mesh to try again." : "Access rules are unavailable here.";
+      showStatus(baseMessage);
+      return;
+    }
+    if (sourceVersion === data.version) return;
+    sourceVersion = data.version;
+    const endpointMatches = (endpoint: string): boolean => node !== undefined
+      && (endpoint === node.name || node.tags.some((tag) => endpoint === `tag:${tag}`));
+    const items: ListItem[] = mesh.grants()
+      .filter((grant) => !node || endpointMatches(grant.from) || endpointMatches(grant.to))
+      .map((grant) => ({
+        id: grant.id, title: grantLabel(grant), icon: ICONS.lock,
+        detail: `${endName(grant.from)} can reach ${endName(grant.to)}${grant.both ? " in both directions" : ""}`,
+      }));
+    if (data.starterOpen !== undefined) items.unshift({
+      id: "starter", title: "Starter rule", detail: data.starterOpen ? "Mesh members can reach one another" : "Explicit rules grant access", icon: ICONS.lock,
+    });
+    baseMessage = items.length ? "" : "No access rules yet.";
+    if (!filter.value) showStatus(baseMessage);
+    search.set(items.length ? [{ id: "rules", items }] : []);
   };
-  filter.addEventListener("input", update, { signal });
+  filter.addEventListener("input", () => search.setQuery(filter.value), { signal });
+  body.addEventListener("scroll", () => {
+    if (body.scrollHeight - body.scrollTop - body.clientHeight < 96) search.more();
+  }, { signal, passive: true });
   const off = mesh.onChange(update);
   update();
-  return { focus: list.focus, dispose: () => { off(); list.dispose(); } };
+  return { focus: list.focus, dispose: () => { off(); search.dispose(); list.dispose(); } };
 }

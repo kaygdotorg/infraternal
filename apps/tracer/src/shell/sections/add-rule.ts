@@ -6,7 +6,8 @@ import { createImpactReview, type ImpactReview } from "../../../../../packages/u
 import { ICONS } from "../../../../../packages/ui/src/icons";
 import { el } from "../../canvas/dom";
 import { derivedGrantName, type MeshSource } from "../../canvas/mesh/source";
-import { paletteSearchDocument, paletteSearchMatches, paletteSearchWords } from "../../palette-search";
+import { createSearchIndex } from "../../search";
+import { createListSearch } from "../list-search";
 import type { ViewContext, WindowRegistry, WindowTarget } from "../registry";
 import { suffixRoute } from "../route";
 import { addRule, previewRule, ruleRefusal, type AccessActions, type RuleCursor, type RuleDraft, type RuleEndpoint } from "./access-api";
@@ -80,13 +81,22 @@ function mountAdd(context: ViewContext, mesh: MeshSource, actions: AccessActions
   content.style.gap = "var(--sh-space-8)";
   body.append(content, status);
   let picker: GroupedList | undefined;
+  let pickerSearch: ReturnType<typeof createListSearch> | undefined;
   let review: ImpactReview | undefined;
   let rendered = false;
   const go = (next: Step): void => context.replaceTarget(stepTarget(next));
   const cancel = (): void => { forget(); context.replaceTarget(listTarget); };
 
   /** Clear the old pane and release its input listeners. */
-  const clear = (): void => { picker?.dispose(); review?.dispose(); picker = undefined; review = undefined; content.replaceChildren(); };
+  const clear = (): void => {
+    pickerSearch?.dispose();
+    picker?.dispose();
+    review?.dispose();
+    pickerSearch = undefined;
+    picker = undefined;
+    review = undefined;
+    content.replaceChildren();
+  };
 
   /** Move forward or back using the standard action pair. */
   const move = (previous: Step | undefined, next: Step, label = "Continue"): HTMLButtonElement => {
@@ -104,7 +114,7 @@ function mountAdd(context: ViewContext, mesh: MeshSource, actions: AccessActions
     filter.placeholder = "Filter machines, tags and networks";
     filter.setAttribute("aria-label", filter.placeholder);
     content.append(filter);
-    const select = (id: string): void => { draft[part] = id; update(); };
+    const select = (id: string): void => { draft[part] = id; forward.disabled = false; };
     const list = createGroupedList({
       label: "Mesh endpoints", stage: context.stage,
       onSelect: select, onOpen: (id) => { select(id); go(next); },
@@ -112,18 +122,19 @@ function mountAdd(context: ViewContext, mesh: MeshSource, actions: AccessActions
     picker = list;
     content.append(list.root);
     const forward = move(part === "from" ? undefined : "action", next);
-    const docs = items.map((item) => ({ item, doc: paletteSearchDocument(`${item.chip.name} ${item.chip.kind}`) }));
-    const update = (): void => {
-      const words = paletteSearchWords(filter.value);
-      const shown = docs.filter(({ doc }) => paletteSearchMatches(doc, words)).map(({ item }) => ({
-        id: item.id, title: item.chip.name, detail: item.chip.kind === "tag" ? "Tag" : item.chip.kind === "route" ? "Network" : "Machine", icon: ICONS.lock,
-      }));
-      list.set(shown.length ? [{ id: "choices", items: shown }] : [], draft[part] ?? "");
-      forward.disabled = !items.some((item) => item.id === draft[part]);
-      status.textContent = shown.length ? "" : (words.length ? "No choices match this search." : "No choices are available here.");
-    };
-    filter.addEventListener("input", update, { signal });
-    update();
+    forward.disabled = !items.some((item) => item.id === draft[part]);
+    list.select(draft[part] ?? "");
+    const search = createListSearch(createSearchIndex, list, (_query, message) => {
+      status.textContent = message || (items.length ? "" : "No choices are available here.");
+    });
+    pickerSearch = search;
+    search.set([{ id: "choices", items: items.map((item) => ({
+      id: item.id, title: item.chip.name,
+      detail: item.chip.kind === "tag" ? "Tag" : item.chip.kind === "route" ? "Network" : "Machine", icon: ICONS.lock,
+    })) }]);
+    if (!items.length) status.textContent = "No choices are available here.";
+    filter.addEventListener("input", () => search.setQuery(filter.value), { signal });
+
   };
 
   /** Ask for the exact rule name and direction, preserving answers when going back. */
@@ -256,6 +267,9 @@ function mountAdd(context: ViewContext, mesh: MeshSource, actions: AccessActions
       ...(draft.port ? { ports: { Ports: [{ protocol: draft.protocol, number: Number(draft.port) }] } } : {}),
     });
   };
+  body.addEventListener("scroll", () => {
+    if (body.scrollHeight - body.scrollTop - body.clientHeight < 96) pickerSearch?.more();
+  }, { signal, passive: true });
   const off = mesh.onChange(update);
   update();
   return { dispose: () => { off(); clear(); } };
