@@ -2064,9 +2064,8 @@ mod shim_environment_tests {
         let status_err = program_status(path.clone(), id).await.unwrap_err();
         assert_eq!(status_err.kind(), io::ErrorKind::Unsupported);
 
-        let label_err = match watch_session_label(path.clone(), id).await {
-            Ok(_) => panic!("old shim accepted SESSION_LABEL"),
-            Err(err) => err,
+        let Err(label_err) = watch_session_label(path.clone(), id).await else {
+            panic!("old shim accepted SESSION_LABEL");
         };
         assert_eq!(label_err.kind(), io::ErrorKind::Unsupported);
 
