@@ -228,11 +228,15 @@ async fn issue_lease(
     let pair_token = Token(random());
     let browser_ipv4 = state.allocate_browser_ipv4();
 
-    let Ok((payload, signed_lease)) =
-        state
-            .issuer
-            .issue(browser_peer_id, wg_pub, sign_pub, BROWSER_LEASE_TTL_SECS)
-    else {
+    let Ok((payload, signed_lease)) = state.issuer.issue(
+        [0_u8; 16],
+        server_bridge_id,
+        pair_token.0,
+        browser_peer_id,
+        wg_pub,
+        sign_pub,
+        BROWSER_LEASE_TTL_SECS,
+    ) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
 
@@ -301,11 +305,18 @@ async fn upgrade_relay(
         .on_upgrade(move |socket| async move {
             let mut stream = WsByteStream::new(socket, PRE_AUTH_READ_BUDGET);
             let budget_lifted = stream.budget_lifted_flag();
+            let (_revoked_tx, revoked_rx) = tokio::sync::watch::channel(false);
             let result = state
                 .relay
-                .serve_browser(&mut stream, source_ip, &state.verifier, move || {
-                    budget_lifted.store(true, Ordering::Release);
-                })
+                .serve_browser(
+                    &mut stream,
+                    source_ip,
+                    &state.verifier,
+                    revoked_rx,
+                    move || {
+                        budget_lifted.store(true, Ordering::Release);
+                    },
+                )
                 .await;
             if result.is_err() {
                 stream.close_policy("lease refused").await;

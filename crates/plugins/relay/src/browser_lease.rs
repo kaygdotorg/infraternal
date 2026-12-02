@@ -100,6 +100,12 @@ pub struct BrowserLeasePayload {
     pub deployment_id: [u8; 16],
     /// Relay audience name this lease authorizes connecting to.
     pub relay_audience: String,
+    /// Authenticated account identifier this browser session belongs to.
+    pub account_id: [u8; 16],
+    /// Authorized target node identifier the browser may connect to.
+    pub target_host_id: HostId,
+    /// Single authorized opaque relay pair token this lease may link.
+    pub pair_token: [u8; 16],
     /// Unique relay peer identifier allocated for this browser session.
     pub peer_id: HostId,
     /// Browser's 32-byte `WireGuard` X25519 public key.
@@ -125,11 +131,15 @@ impl BrowserLeasePayload {
             return Err(LeaseError::Malformed);
         }
         let audience_len = u16::try_from(audience.len()).map_err(|_| LeaseError::Malformed)?;
-        let mut out = Vec::with_capacity(1 + 16 + 2 + audience.len() + 16 + 32 + 32 + 16 + 8 + 8);
+        let mut out =
+            Vec::with_capacity(1 + 16 + 2 + audience.len() + 16 + 16 + 16 + 16 + 32 + 32 + 16 + 16);
         out.push(LEASE_VERSION);
         out.extend_from_slice(&self.deployment_id);
         out.extend_from_slice(&audience_len.to_be_bytes());
         out.extend_from_slice(audience);
+        out.extend_from_slice(&self.account_id);
+        out.extend_from_slice(&self.target_host_id.0);
+        out.extend_from_slice(&self.pair_token);
         out.extend_from_slice(&self.peer_id.0);
         out.extend_from_slice(&self.wg_public_key);
         out.extend_from_slice(&self.sign_public_key);
@@ -153,7 +163,7 @@ impl BrowserLeasePayload {
         if audience_len == 0 || audience_len > MAX_AUDIENCE_LEN {
             return Err(LeaseError::Malformed);
         }
-        let fixed_after_audience = 16 + 32 + 32 + 16 + 8 + 8;
+        let fixed_after_audience = 16 + 16 + 16 + 16 + 32 + 32 + 16 + 8 + 8;
         let expected_len = 19 + audience_len + fixed_after_audience;
         if bytes.len() != expected_len {
             return Err(LeaseError::Malformed);
@@ -163,27 +173,36 @@ impl BrowserLeasePayload {
             .map_err(|_| LeaseError::Malformed)?
             .to_owned();
         let tail = &bytes[audience_end..];
+        let mut account_id = [0_u8; 16];
+        account_id.copy_from_slice(&tail[0..16]);
+        let mut target_host_id = [0_u8; 16];
+        target_host_id.copy_from_slice(&tail[16..32]);
+        let mut pair_token = [0_u8; 16];
+        pair_token.copy_from_slice(&tail[32..48]);
         let mut peer_id = [0_u8; 16];
-        peer_id.copy_from_slice(&tail[0..16]);
+        peer_id.copy_from_slice(&tail[48..64]);
         let mut wg_public_key = [0_u8; 32];
-        wg_public_key.copy_from_slice(&tail[16..48]);
+        wg_public_key.copy_from_slice(&tail[64..96]);
         let mut sign_public_key = [0_u8; 32];
-        sign_public_key.copy_from_slice(&tail[48..80]);
+        sign_public_key.copy_from_slice(&tail[96..128]);
         let mut lease_id = [0_u8; 16];
-        lease_id.copy_from_slice(&tail[80..96]);
+        lease_id.copy_from_slice(&tail[128..144]);
         let issued_at = i64::from_be_bytes(
-            tail[96..104]
+            tail[144..152]
                 .try_into()
                 .map_err(|_| LeaseError::Malformed)?,
         );
         let expires_at = i64::from_be_bytes(
-            tail[104..112]
+            tail[152..160]
                 .try_into()
                 .map_err(|_| LeaseError::Malformed)?,
         );
         Ok(Self {
             deployment_id,
             relay_audience,
+            account_id,
+            target_host_id: HostId(target_host_id),
+            pair_token,
             peer_id: HostId(peer_id),
             wg_public_key,
             sign_public_key,
@@ -256,7 +275,8 @@ impl BrowserLeaseIssuer {
         )
     }
 
-    /// Sign a fresh browser relay lease with a random `lease_id` and `ttl_secs` lifetime.
+    /// Sign a fresh browser relay lease with a random `lease_id` and `ttl_secs` lifetime, bound to
+    /// one authenticated `account_id`, one authorized `target_host_id`, and one `pair_token`.
     ///
     /// Returns both the decoded [`BrowserLeasePayload`] and its wire-encoded signed bytes
     /// (`[u16 BE payload_len][payload][64B signature]`).
@@ -264,8 +284,12 @@ impl BrowserLeaseIssuer {
     /// # Errors
     /// Returns [`LeaseError::Malformed`] if `ttl_secs` is outside `1..=MAX_LEASE_TTL_SECS` or
     /// the payload cannot be encoded.
+    #[allow(clippy::too_many_arguments)]
     pub fn issue(
         &self,
+        account_id: [u8; 16],
+        target_host_id: HostId,
+        pair_token: [u8; 16],
         peer_id: HostId,
         wg_public_key: [u8; 32],
         sign_public_key: [u8; 32],
@@ -282,6 +306,9 @@ impl BrowserLeaseIssuer {
         let payload = BrowserLeasePayload {
             deployment_id: self.deployment_id,
             relay_audience: self.relay_audience.clone(),
+            account_id,
+            target_host_id,
+            pair_token,
             peer_id,
             wg_public_key,
             sign_public_key,
@@ -487,7 +514,15 @@ mod tests {
         let verifier = issuer.verifier();
         let (signer, sign_pub) = browser_signer();
         let (payload, signed) = issuer
-            .issue(HostId([1; 16]), [2; 32], sign_pub, 60)
+            .issue(
+                [0xaa; 16],
+                HostId([0xbb; 16]),
+                [0xcc; 16],
+                HostId([1; 16]),
+                [2; 32],
+                sign_pub,
+                60,
+            )
             .unwrap();
 
         let c1 = random_challenge().unwrap();
@@ -512,7 +547,15 @@ mod tests {
         let (signer, sign_pub) = browser_signer();
         let (other_signer, _) = browser_signer();
         let (payload, mut signed) = issuer
-            .issue(HostId([3; 16]), [4; 32], sign_pub, 60)
+            .issue(
+                [0xaa; 16],
+                HostId([0xbb; 16]),
+                [0xcc; 16],
+                HostId([3; 16]),
+                [4; 32],
+                sign_pub,
+                60,
+            )
             .unwrap();
         let challenge = random_challenge().unwrap();
         let sig = sign_challenge(&signer, &challenge, &payload.lease_id);

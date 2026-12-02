@@ -774,6 +774,76 @@ impl Shared {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Forward one datagram with async backpressure when the peer leg is a bounded stream carrier.
+    ///
+    /// Reserving the stream channel permit before holding any queue budget ensures multi-segment
+    /// bursts (up to 4 MiB) apply backpressure to the sender instead of silently dropping fragments
+    /// once the 64-slot stream queue fills.
+    async fn forward_async(&self, connection: ConnectionId, datagram: bytes::Bytes) -> bool {
+        let Some((id, _)) = wire::split(&datagram) else {
+            self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        let lookup = {
+            let table = self.read();
+            table.links.get(&id).and_then(|link| {
+                let [(first_host, first), (second_host, second)] = &link.ends;
+                let (source, target) = if first.stable_id() == connection {
+                    (*first_host, second)
+                } else if second.stable_id() == connection {
+                    (*second_host, first)
+                } else {
+                    return None;
+                };
+                let host_budget = table.hosts.get(&source)?.datagrams.clone();
+                Some((host_budget, target.clone(), link.datagrams.clone()))
+            })
+        };
+        let Some((host_budget, target, pair_budget)) = lookup else {
+            self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        let forwarded = match target {
+            Connection::Quic(conn) => {
+                queue_forward_datagram(&self.datagrams, &host_budget, &pair_budget, datagram)
+                    .is_some_and(|frame| conn.send_datagram(frame).is_ok())
+            }
+            Connection::Stream {
+                datagrams, close, ..
+            } => {
+                let mut closing = close.subscribe();
+                let permit = tokio::select! {
+                    reserved = datagrams.reserve() => match reserved {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                            return false;
+                        }
+                    },
+                    _ = closing.wait_for(|closed| *closed) => {
+                        self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                        return false;
+                    }
+                };
+                if let Some(frame) =
+                    queue_forward_datagram(&self.datagrams, &host_budget, &pair_budget, datagram)
+                {
+                    permit.send(frame);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        let counter = if forwarded {
+            &self.counters.forwarded
+        } else {
+            &self.counters.dropped
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        forwarded
+    }
+
     fn answer(&self, payload: &[u8], source: SocketAddr) -> Option<[u8; probe::LEN]> {
         let session = probe::session(payload)?;
         let probes = self
@@ -1287,17 +1357,21 @@ impl StreamAcceptor {
     /// coordinator-signed lease and a fresh connection-bound Ed25519 challenge (D163, #580).
     ///
     /// Calls `on_admitted` as soon as the peer is registered in the relay table so the HTTPS
-    /// entrance can lift its pre-auth read cap and release its source slot.
+    /// entrance can lift its pre-auth read cap and release its source slot. Enforces that the
+    /// browser only links or unlinks the exact `pair_token` bound in its verified lease, applies
+    /// async backpressure on forwarded ciphertext, and terminates immediately if `revoked` flips to
+    /// `true` (sign-out, account removal, or permission removal).
     ///
     /// # Errors
     /// Returns [`crate::browser_lease::LeaseError`] when the lease is unsigned, malformed,
-    /// expired, replayed, or fails the challenge proof. Transport I/O and capacity refusals
-    /// return `Ok(())` after closing the carrier.
+    /// expired, replayed, or fails the challenge proof. Transport I/O, revocation, and capacity
+    /// refusals return `Ok(())` after closing the carrier.
     pub async fn serve_browser(
         &self,
         carrier: &mut (impl AsyncRead + AsyncWrite + Unpin),
         source: IpAddr,
         verifier: &crate::browser_lease::BrowserLeaseVerifier,
+        mut revoked: watch::Receiver<bool>,
         on_admitted: impl FnOnce(),
     ) -> Result<(), crate::browser_lease::LeaseError> {
         use crate::browser_lease::{
@@ -1305,6 +1379,9 @@ impl StreamAcceptor {
             MAX_SIGNED_LEASE_BYTES, random_challenge,
         };
 
+        if *revoked.borrow() {
+            return Err(LeaseError::ScopeMismatch);
+        }
         let shared = &self.0;
         let Some(permit) = shared.pre_auth.try_acquire(source) else {
             return Ok(());
@@ -1353,9 +1430,10 @@ impl StreamAcceptor {
             Ok(Err(error)) => return Err(error),
             Err(_) => return Err(LeaseError::Expired),
         };
-        if !(shared.admission)(payload.peer_id) {
+        if *revoked.borrow() || !(shared.admission)(payload.peer_id) {
             return Err(LeaseError::ScopeMismatch);
         }
+        let bound_token = Token(payload.pair_token);
 
         let (notices, queue) = mpsc::channel(stream::CONTROL_QUEUE);
         let (datagrams, outgoing) = mpsc::channel(stream::DATAGRAM_QUEUE);
@@ -1390,11 +1468,21 @@ impl StreamAcceptor {
                             let Some(request) = Request::decode(bytes[0], &bytes[1..]) else {
                                 break;
                             };
+                            let token_matches = match request {
+                                Request::Link(token) | Request::Unlink(token) => {
+                                    token == bound_token
+                                }
+                            };
+                            if !token_matches {
+                                break;
+                            }
                             if !shared.request(payload.peer_id, stable_id, request) {
                                 break;
                             }
                         }
-                        Frame::Datagram(bytes) => shared.forward(stable_id, bytes),
+                        Frame::Datagram(bytes) => {
+                            let _ = shared.forward_async(stable_id, bytes).await;
+                        }
                     }
                 }
             };
@@ -1407,6 +1495,7 @@ impl StreamAcceptor {
         tokio::select! {
             _ = io => {}
             _ = closing.changed() => {}
+            _ = revoked.wait_for(|is_revoked| *is_revoked) => {}
         }
         Ok(())
     }
@@ -1473,6 +1562,16 @@ impl LocalRelayPeer {
         frame.extend_from_slice(&link_id.0.to_be_bytes());
         frame.extend_from_slice(ciphertext);
         self.shared.forward(self.id, bytes::Bytes::from(frame));
+    }
+
+    /// Forward one `WireGuard` ciphertext datagram with async backpressure to stream peers.
+    pub async fn send_datagram_async(&self, link_id: LinkId, ciphertext: &[u8]) -> bool {
+        let mut frame = Vec::with_capacity(wire::HEADER + ciphertext.len());
+        frame.extend_from_slice(&link_id.0.to_be_bytes());
+        frame.extend_from_slice(ciphertext);
+        self.shared
+            .forward_async(self.id, bytes::Bytes::from(frame))
+            .await
     }
 
     /// Wait for the next control notice (`Linked` / `Unlinked`), or `None` if closed.
@@ -1706,5 +1805,286 @@ mod pre_auth_limit_tests {
             .try_acquire(first_ip)
             .expect("dropping a permit releases its source and global slots");
         drop((second, replacement));
+    }
+}
+
+/// Tests for browser relay backpressure, pair-token enforcement, and live revocation (#580).
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod browser_relay_tests {
+    use super::*;
+    use crate::browser_lease::{
+        BrowserLeaseIssuer, HANDSHAKE_ADMITTED, HANDSHAKE_CHALLENGE, HANDSHAKE_RESPONSE,
+        challenge_signing_input,
+    };
+    use ring::{
+        rand::SystemRandom,
+        signature::{Ed25519KeyPair, KeyPair},
+    };
+
+    /// Complete the browser-side challenge/response handshake over `client` and link `token`.
+    async fn admit_and_link(
+        client: &mut tokio::io::DuplexStream,
+        signed_lease: &[u8],
+        lease_id: &[u8; 16],
+        signer: &Ed25519KeyPair,
+        token: Token,
+    ) -> LinkId {
+        let mut challenge_msg = [0_u8; 33];
+        client.read_exact(&mut challenge_msg).await.unwrap();
+        assert_eq!(challenge_msg[0], HANDSHAKE_CHALLENGE);
+        let mut challenge = [0_u8; 32];
+        challenge.copy_from_slice(&challenge_msg[1..]);
+
+        let sig_input = challenge_signing_input(&challenge, lease_id);
+        let sig = signer.sign(&sig_input);
+        let lease_len = u16::try_from(signed_lease.len()).unwrap();
+        let mut response = Vec::with_capacity(3 + signed_lease.len() + 64);
+        response.push(HANDSHAKE_RESPONSE);
+        response.extend_from_slice(&lease_len.to_be_bytes());
+        response.extend_from_slice(signed_lease);
+        response.extend_from_slice(sig.as_ref());
+        client.write_all(&response).await.unwrap();
+        client.flush().await.unwrap();
+
+        let mut admitted = [0_u8; 1];
+        client.read_exact(&mut admitted).await.unwrap();
+        assert_eq!(admitted[0], HANDSHAKE_ADMITTED);
+
+        let mut link_req = [0_u8; 17];
+        Request::Link(token).encode(&mut link_req);
+        Frame::write_control(client, &link_req).await.unwrap();
+        client.flush().await.unwrap();
+
+        match Frame::read(client).await.unwrap() {
+            Frame::Control(bytes) => match Notice::decode(bytes[0], &bytes[1..]).unwrap() {
+                Notice::Linked { id, token: got } => {
+                    assert_eq!(got, token);
+                    id
+                }
+                Notice::Unlinked(_) => panic!("expected Linked notice"),
+            },
+            Frame::Datagram(_) => panic!("expected control notice"),
+        }
+    }
+
+    /// Generate an ephemeral browser Ed25519 key pair for relay challenge signing.
+    fn browser_keypair() -> (Ed25519KeyPair, [u8; 32]) {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = pair.public_key().as_ref().try_into().unwrap();
+        (pair, public_key)
+    }
+
+    /// Verify >64 fragments (twice the stream queue depth) deliver 100% with zero drops via async
+    /// backpressure instead of silently dropping fragments 65+.
+    #[tokio::test]
+    async fn browser_relay_backpressure_delivers_over_queue_depth_without_drops() {
+        let acceptor = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
+        let issuer = BrowserLeaseIssuer::generate([1; 16], "relay.test".to_owned()).unwrap();
+        let verifier = Arc::new(issuer.verifier());
+        let (signer, sign_pub) = browser_keypair();
+        let pair_token = [0x42; 16];
+        let (payload, signed) = issuer
+            .issue(
+                [0x11; 16],
+                HostId([0x22; 16]),
+                pair_token,
+                HostId([0x33; 16]),
+                [0x44; 32],
+                sign_pub,
+                60,
+            )
+            .unwrap();
+
+        let mut node_peer = acceptor.attach_local_peer(HostId([0x22; 16])).unwrap();
+        assert!(node_peer.link(Token(pair_token)));
+
+        let (mut client, mut server_carrier) = tokio::io::duplex(4 * 1024);
+        let (_revoked_tx, revoked_rx) = watch::channel(false);
+        let server_acceptor = acceptor.clone();
+        let server_verifier = verifier.clone();
+        let server_task = tokio::spawn(async move {
+            server_acceptor
+                .serve_browser(
+                    &mut server_carrier,
+                    "192.0.2.10".parse().unwrap(),
+                    &server_verifier,
+                    revoked_rx,
+                    || {},
+                )
+                .await
+        });
+
+        let link_id = admit_and_link(
+            &mut client,
+            &signed,
+            &payload.lease_id,
+            &signer,
+            Token(pair_token),
+        )
+        .await;
+        assert!(matches!(
+            node_peer.recv_notice().await,
+            Some(Notice::Linked { id, .. }) if id == link_id
+        ));
+
+        let total_frames = stream::DATAGRAM_QUEUE * 3;
+        let sender_task = tokio::spawn(async move {
+            for seq in 0..total_frames {
+                let mut ciphertext = vec![0_u8; 512];
+                let tag = u32::try_from(seq).unwrap().to_be_bytes();
+                ciphertext[..4].copy_from_slice(&tag);
+                assert!(
+                    node_peer.send_datagram_async(link_id, &ciphertext).await,
+                    "frame {seq} must forward via backpressure without dropping"
+                );
+            }
+            node_peer
+        });
+
+        for seq in 0..total_frames {
+            match Frame::read(&mut client).await.unwrap() {
+                Frame::Datagram(bytes) => {
+                    let (got_id, body) = wire::split(&bytes).unwrap();
+                    assert_eq!(got_id, link_id);
+                    assert_eq!(body.len(), 512);
+                    assert_eq!(&body[..4], &u32::try_from(seq).unwrap().to_be_bytes());
+                }
+                Frame::Control(_) => panic!("unexpected control frame at seq {seq}"),
+            }
+        }
+
+        let _node_peer = sender_task.await.unwrap();
+        assert_eq!(acceptor.stats().dropped, 0);
+        drop(client);
+        server_task.await.unwrap().unwrap();
+    }
+
+    /// Verify live revocation terminates an already-admitted browser relay stream immediately.
+    #[tokio::test]
+    async fn browser_relay_live_revocation_closes_admitted_stream() {
+        let acceptor = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
+        let issuer = BrowserLeaseIssuer::generate([2; 16], "relay.test".to_owned()).unwrap();
+        let verifier = Arc::new(issuer.verifier());
+        let (signer, sign_pub) = browser_keypair();
+        let pair_token = [0x55; 16];
+        let (payload, signed) = issuer
+            .issue(
+                [0x12; 16],
+                HostId([0x23; 16]),
+                pair_token,
+                HostId([0x34; 16]),
+                [0x45; 32],
+                sign_pub,
+                60,
+            )
+            .unwrap();
+
+        let mut node_peer = acceptor.attach_local_peer(HostId([0x23; 16])).unwrap();
+        assert!(node_peer.link(Token(pair_token)));
+
+        let (mut client, mut server_carrier) = tokio::io::duplex(4 * 1024);
+        let (revoked_tx, revoked_rx) = watch::channel(false);
+        let server_acceptor = acceptor.clone();
+        let server_verifier = verifier.clone();
+        let server_task = tokio::spawn(async move {
+            server_acceptor
+                .serve_browser(
+                    &mut server_carrier,
+                    "192.0.2.11".parse().unwrap(),
+                    &server_verifier,
+                    revoked_rx,
+                    || {},
+                )
+                .await
+        });
+
+        let _link_id = admit_and_link(
+            &mut client,
+            &signed,
+            &payload.lease_id,
+            &signer,
+            Token(pair_token),
+        )
+        .await;
+        assert_eq!(acceptor.stats().hosts, 2);
+
+        // Revoke the session while the relay stream is live.
+        revoked_tx.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("revoked stream must exit promptly")
+            .unwrap()
+            .unwrap();
+        assert_eq!(acceptor.stats().hosts, 1);
+    }
+
+    /// Verify a browser peer cannot link a pair token different from the one signed into its lease.
+    #[tokio::test]
+    async fn browser_relay_refuses_mismatched_pair_token() {
+        let acceptor = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
+        let issuer = BrowserLeaseIssuer::generate([3; 16], "relay.test".to_owned()).unwrap();
+        let verifier = Arc::new(issuer.verifier());
+        let (signer, sign_pub) = browser_keypair();
+        let bound_token = [0x66; 16];
+        let wrong_token = [0x77; 16];
+        let (payload, signed) = issuer
+            .issue(
+                [0x13; 16],
+                HostId([0x24; 16]),
+                bound_token,
+                HostId([0x35; 16]),
+                [0x46; 32],
+                sign_pub,
+                60,
+            )
+            .unwrap();
+
+        let (mut client, mut server_carrier) = tokio::io::duplex(4 * 1024);
+        let (_revoked_tx, revoked_rx) = watch::channel(false);
+        let server_acceptor = acceptor.clone();
+        let server_verifier = verifier.clone();
+        let server_task = tokio::spawn(async move {
+            server_acceptor
+                .serve_browser(
+                    &mut server_carrier,
+                    "192.0.2.12".parse().unwrap(),
+                    &server_verifier,
+                    revoked_rx,
+                    || {},
+                )
+                .await
+        });
+
+        let mut challenge_msg = [0_u8; 33];
+        client.read_exact(&mut challenge_msg).await.unwrap();
+        let mut challenge = [0_u8; 32];
+        challenge.copy_from_slice(&challenge_msg[1..]);
+        let sig = signer.sign(&challenge_signing_input(&challenge, &payload.lease_id));
+        let lease_len = u16::try_from(signed.len()).unwrap();
+        let mut response = Vec::with_capacity(3 + signed.len() + 64);
+        response.push(HANDSHAKE_RESPONSE);
+        response.extend_from_slice(&lease_len.to_be_bytes());
+        response.extend_from_slice(&signed);
+        response.extend_from_slice(sig.as_ref());
+        client.write_all(&response).await.unwrap();
+        client.flush().await.unwrap();
+        let mut admitted = [0_u8; 1];
+        client.read_exact(&mut admitted).await.unwrap();
+        assert_eq!(admitted[0], HANDSHAKE_ADMITTED);
+
+        // Requesting a different pair token must close the stream without forming a link.
+        let mut bad_link = [0_u8; 17];
+        Request::Link(Token(wrong_token)).encode(&mut bad_link);
+        Frame::write_control(&mut client, &bad_link).await.unwrap();
+        client.flush().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("mismatched pair token must terminate stream")
+            .unwrap()
+            .unwrap();
+        assert_eq!(acceptor.stats().links, 0);
     }
 }
