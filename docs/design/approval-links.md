@@ -229,11 +229,10 @@ separate window action on this head. Its tap policy is an owner question.
   recovery. Ask separately about a distinct remote wipe action, if one
   becomes available. Recommend a named exact tap for irreversible data wipe
   only after a decision.
-- **Remote root and login identity.** Should D339 approval cover promotion
-  of an existing user-mode host as well as a first remote root install?
-  Recommend asking for one per-target owner tap if the owner decides to
-  extend the list. Retain local OS approval. Keep D319 as a separate narrow proof for a direct connection
-  with doubtful identity.
+- **Remote root and login identity.** J1615 binds the exact target for
+  a first remote root install under D339. J1576 owns the later promotion
+  action under D430 and will use the same request store. Keep D319 as a
+  separate identity proof for a direct connection with doubtful identity.
 - **Receipt after a server restart.** An external action can finish while
   the server is restarting or returning the result. The orchestrator
   confirmed that non-secret receipts survive until request expiry plus
@@ -322,10 +321,11 @@ Use the real handlers for representative integration checks.
    correlation, and the request cap. For a remote runner, correlate the
    receipt with its operation identity and cover a lost terminal event.
 
-D427 still needs a concrete inventory of standalone wipe operations.
+The pinned action registry has no standalone hosted data-wipe action.
 D410 calls release rollback an ordinary admin action. Keep its existing
-data-loss review and ask whether the owner intends D427 to include it.
-Enroll-mode promotion stays a separate owner question under D339.
+data-loss review and ask whether D427 should cover that rollback.
+J1576 adds the promotion and admin-window duration actions after J1615.
+Both actions use the same typed challenge and approval store.
 
 ### Host deletion cut-over inventory
 
