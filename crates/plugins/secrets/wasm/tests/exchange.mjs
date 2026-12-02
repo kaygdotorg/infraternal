@@ -8,7 +8,7 @@
  * Usage: node exchange.mjs <out-dir of scripts/build-secrets-wasm>
  */
 
-import { createCipheriv, createECDH, createHash, createHmac, hkdfSync, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createECDH, createHash, createHmac, hkdfSync, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -227,6 +227,65 @@ function expectForgotten(when, secrets) {
         "account key": accountKey,
         "QR secret": secret,
         "QR secret text": Buffer.from(secretText),
+        "shared secret": shared,
+        "extracted key": extracted,
+        "sealing key": sealingKey,
+    });
+}
+// The recovery key's 32 bytes open the account's recovery wrap in the module,
+// against a vector made outside the Rust core; Node is the new device that checks the key.
+{
+    const vector = JSON.parse(readFileSync(new URL("../../../../../contracts/vectors/secrets/recovery-wrap-v1.json", import.meta.url)));
+    const recoveryKey = Buffer.from(vector.recovery_key_hex, "hex");
+    const accountKey = Buffer.from(vector.account_key_hex, "hex");
+    const wrappingKey = Buffer.from(vector.recovery.wrapping_key_hex, "hex");
+    const recoveryWrap = JSON.stringify(vector.recovery.wrap);
+    expect(vector.user_id === ACCOUNT, "the vector is for the test account");
+    // Refused, and the session stays locked: another kind, another key, a short key, a damaged wrap.
+    for (const [what, call] of [
+        ["a passkey-kind wrap", (s) => s.unlockWithRecovery(Uint8Array.from(recoveryKey), JSON.stringify(vector.passkey.wrap))],
+        ["another recovery key", (s) => s.unlockWithRecovery(Uint8Array.from(randomBytes(32)), recoveryWrap)],
+        ["a 31-byte key", (s) => s.unlockWithRecovery(Uint8Array.from(recoveryKey.subarray(1)), recoveryWrap)],
+        ["a damaged wrap", (s) => s.unlockWithRecovery(Uint8Array.from(recoveryKey), recoveryWrap.replace('"ciphertext":"t', '"ciphertext":"u'))],
+    ]) {
+        const stranger = new Session(ACCOUNT, "laptop");
+        refused(() => call(stranger), what);
+        expect(stranger.lockState() !== "unlocked", `${what} leaves the session locked`);
+        stranger.free();
+    }
+    const other = new Session("0195c0a0-2222-7000-8000-000000000002", "laptop");
+    refused(() => other.unlockWithRecovery(Uint8Array.from(recoveryKey), recoveryWrap), "a wrap of another account");
+    other.free();
+    // The opened key is the vector's: the module hands it to a new device by QR, and Node reads it.
+    const device = createECDH("prime256v1");
+    const newKey = device.generateKeys();
+    const requestId = b64(randomBytes(32));
+    const secret = randomBytes(32);
+    const hash = b64(createHash("sha256").update("infraternal/secrets/qr/v1/new-device-key\0").update(newKey).digest());
+    const code = `${ORIGIN}/unlock#v=1&r=${requestId}&h=${hash}&s=${b64(secret)}`;
+    const record = JSON.stringify(recordOf({ purpose: "vault-unlock", request_id: requestId, device_name: "Node", public_key: b64(newKey) }));
+    const phone = new Session(ACCOUNT, "phone");
+    phone.unlockWithRecovery(Uint8Array.from(recoveryKey), recoveryWrap);
+    expect(phone.lockState() === "unlocked", "the recovery key unlocks the module");
+    phone.scanQr(code, ORIGIN);
+    phone.reviewQr(record, now());
+    const approval = JSON.parse(phone.approveQr(now()));
+    const phoneKey = Buffer.from(approval.public_key, "base64url");
+    const shared = device.computeSecret(phoneKey);
+    const { info, extracted, sealingKey } = derived(shared, secret, newKey, phoneKey, requestId);
+    const decipher = createDecipheriv("aes-256-gcm", sealingKey, Buffer.from(approval.nonce, "base64url"));
+    decipher.setAAD(Buffer.from(`${info}|${JSON.parse(record).expires_at}`));
+    const sealed = Buffer.from(approval.ciphertext, "base64url");
+    decipher.setAuthTag(sealed.subarray(32));
+    const opened = Buffer.concat([decipher.update(sealed.subarray(0, 32)), decipher.final()]);
+    expect(opened.equals(accountKey), "the key the module opened from the recovery wrap is the vector's account key");
+    phone.lock();
+    phone.free();
+    expectForgotten("recovery unlock after lock and free", {
+        "account key": accountKey,
+        "recovery key": recoveryKey,
+        "recovery wrapping key": wrappingKey,
+        "QR secret": secret,
         "shared secret": shared,
         "extracted key": extracted,
         "sealing key": sealingKey,
