@@ -267,9 +267,11 @@ test(`${N} real sessions: what scales with the session count`, async () => {
       await page.waitForTimeout(260);
     }
   }
-  const cookie = (await page.context().cookies()).map((c) => `${c.name}=${c.value}`).join("; ");
-  const sessions = [...new Set(server.bridges.flatMap((b) => [...b.attached.values()].flat()))];
-  printing = sessions; cookies = cookie; // every session is stopped at the end (cheap, and no shell is left behind)
+  // Fixture disposal cleans up idle PTYs. Only a run that started producers needs to interrupt them first.
+  if (printers > 0) {
+    cookies = (await page.context().cookies()).map((c) => `${c.name}=${c.value}`).join("; ");
+    printing = [...new Set(server.bridges.flatMap((b) => [...b.attached.values()].flat()))];
+  }
   await page.waitForTimeout(3000);
   if (process.env.REAL_SCALE_CSS) await page.addStyleTag({ content: process.env.REAL_SCALE_CSS }); // an experiment: take a look away and see what the zoom stops costing
   const cdp = await page.context().newCDPSession(page);
