@@ -9,6 +9,10 @@
 //! (`node_coordination::parse_candidates`, `Store::record_candidates`, `presence::Tracker`,
 //! `presence::publish_reflexive`), so the proof relays bytes and the product decides.
 
+use infraternal_plugin_mesh::api as mesh_approval_fixture_api;
+#[path = "../fixtures/member_approval.rs"]
+mod member_approval;
+
 use infraternal_plugin_mesh::{
     api::MeshService,
     configuration,
@@ -258,13 +262,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("simulated peer removal exceeds current inventory".into());
             }
             for node_id in extra_member_ids.drain(..usize::try_from(count)?) {
-                service
-                    .execute(
-                        "owner",
-                        "mesh.node.delete",
-                        &serde_json::to_vec(&json!({"node_id":node_id}))?,
-                        now,
-                    )
+                member_approval::remove_member(&service, "owner", node_id, now)
                     .await
                     .map_err(|_| "simulated peer removal refused")?;
             }

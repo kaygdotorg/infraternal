@@ -2,6 +2,10 @@
 #![cfg(all(feature = "agent", feature = "server", target_os = "linux"))]
 #![allow(clippy::unwrap_used)]
 
+use infraternal_plugin_mesh::api as mesh_approval_fixture_api;
+#[path = "../fixtures/member_approval.rs"]
+mod member_approval;
+
 use infraternal_plugin_mesh::{
     api::MeshService, configuration, firewall::Firewall, node::Node, policy::model::PublicKey,
 };
@@ -45,13 +49,7 @@ async fn reenroll(fallback: bool) {
     for chunk in configuration::chunks(None, &old).unwrap() {
         node.chunk(chunk).unwrap();
     }
-    service
-        .execute(
-            "owner",
-            "mesh.node.delete",
-            &serde_json::to_vec(&json!({"node_id":old_id.0})).unwrap(),
-            1_800_000_000,
-        )
+    member_approval::remove_member(&service, "owner", old_id.0, 1_800_000_000)
         .await
         .unwrap();
     assert!(

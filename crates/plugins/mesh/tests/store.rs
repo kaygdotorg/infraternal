@@ -1,6 +1,10 @@
 //! Public allocation, restart and removed-host regressions against the production SQLite schema [165,166,216].
 #![cfg(feature = "server")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+use infraternal_plugin_mesh::api as mesh_approval_fixture_api;
+#[path = "../fixtures/member_approval.rs"]
+mod member_approval;
+
 use infraternal_plugin_mesh::{
     api::{MeshApiError, MeshCursor, MeshService},
     dataplane::DefaultPolicy,
@@ -248,9 +252,7 @@ async fn removed_host_cannot_restore_membership_without_authorized_enrollment() 
     let old = store.config(node).await.unwrap();
     sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
     let service = MeshService::new(pool.clone());
-    let input = serde_json::to_vec(&serde_json::json!({"node_id":node.0})).unwrap();
-    service
-        .execute("owner", "mesh.node.delete", &input, 1_800_000_000)
+    member_approval::remove_member(&service, "owner", node.0, 1_800_000_000)
         .await
         .unwrap();
     assert!(
@@ -339,12 +341,9 @@ async fn required_server_membership_cannot_be_deleted() {
     let store = Store::new(pool.clone());
     let (server, _) = store.attach("server", key(1), None, true).await.unwrap();
     sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
-    let input = serde_json::to_vec(&serde_json::json!({"node_id":server.0})).unwrap();
     let service = MeshService::new(pool.clone());
     assert!(matches!(
-        service
-            .execute("owner", "mesh.node.delete", &input, 1_800_000_000)
-            .await,
+        member_approval::remove_member(&service, "owner", server.0, 1_800_000_000).await,
         Err(MeshApiError::Denied)
     ));
     assert!(store.config(server).await.is_ok());
