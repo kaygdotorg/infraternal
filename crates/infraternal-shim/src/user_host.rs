@@ -926,6 +926,7 @@ impl Session {
         for (i, flags) in peers.iter().copied().enumerate() {
             let retained = self.peer_bytes();
             let p = &mut self.peers[i];
+            let before = p.buffer_bytes();
             let mut disconnect = flags.intersects(PollFlags::POLLERR | PollFlags::POLLNVAL);
             // Settle already spends the bounded write budget before and after
             // this step; writable readiness only schedules that continuation.
@@ -954,7 +955,16 @@ impl Session {
                             oldest.is_some(),
                             &mut self.next_deferred,
                         ) {
-                            Ok((false, used)) => p.trailing.extend_from_slice(&bytes[used..n]),
+                            Ok((false, used)) => {
+                                p.trailing.extend_from_slice(&bytes[used..n]);
+                                // A program-status snapshot can exceed the 2 * CHUNK read
+                                // headroom; disconnect rather than retain above PEER_BYTES.
+                                if p.caps == PROGRAM_STATUS
+                                    && retained - before + p.buffer_bytes() > PEER_BYTES
+                                {
+                                    disconnect = true;
+                                }
+                            }
                             _ => disconnect = true,
                         }
                     }

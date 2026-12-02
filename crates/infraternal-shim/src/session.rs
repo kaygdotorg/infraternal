@@ -279,11 +279,11 @@ fn release_size_of_departed_typist<'a>(
 }
 
 impl Peer {
-    /// An in-flight status reply must reach the peer before exit retirement.
-    /// The same one-shot deadline bounds status and output delivery.
+    /// An in-flight status or label reply must reach the peer before exit retirement.
+    /// The same one-shot deadline bounds status, label, and output delivery.
     fn blocks_exit(&self) -> bool {
         (self.cursor.is_some() && (!self.exited_sent || !self.pending.is_empty()))
-            || (self.caps == PROGRAM_STATUS && !self.pending.is_empty())
+            || (matches!(self.caps, PROGRAM_STATUS | SESSION_LABEL) && !self.pending.is_empty())
     }
 
     /// Heap bytes retained for this peer's wire buffers and label watch state,

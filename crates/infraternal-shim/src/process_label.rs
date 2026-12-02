@@ -35,7 +35,7 @@ impl LabelSampler {
     }
 
     /// The home that startup handed to this sampler.
-    #[cfg(all(test, feature = "host-login"))]
+    #[cfg(all(test, feature = "host-login", target_os = "linux"))]
     pub(crate) fn home(&self) -> &Path {
         &self.home
     }
