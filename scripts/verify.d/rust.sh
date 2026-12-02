@@ -560,6 +560,19 @@ rust_test_workspace() {
     return "$status"
 }
 
+# Start separate test processes so the strict mask never affects other gate rows (#612).
+rust_test_strict_umask() (
+    umask 0077
+    cargo test --locked -p infraternal-plugin-desktop --lib cross_user::tests::base_folder_is_private_and_never_repaired -- --exact &&
+        cargo test --locked -p infraternal-plugin-release --lib latest::tests::startup_reclaims_only_owned_inactive_private_metadata -- --exact
+)
+
+# The reporter's fixtures must also work for a runner with a private default mask (#612).
+test_nightly_browser_reporter() (
+    umask 0077
+    python3 scripts/test-nightly-browser-suite.py
+)
+
 # Runs the Rust gate. Mode "final" (scripts/verify fast) is the full gate. Mode
 # "iterate" (scripts/verify iterate) runs every check except the static
 # release builds and what only they can check (linkage, D244 key heap, D243
@@ -617,7 +630,8 @@ rust_verify_fast() {
         rust_run_gate_skippable "privileged integration" verify_privileged
         rust_run_gate "probe release exclusion" python3 scripts/test-runtime-probe-gating.py
         rust_run_gate "nightly fuzz reporter" python3 scripts/test-nightly-fuzz.py
-        rust_run_gate "nightly browser suite reporter" python3 scripts/test-nightly-browser-suite.py
+        rust_run_gate "strict umask fixtures" rust_test_strict_umask
+        rust_run_gate "nightly browser suite reporter" test_nightly_browser_reporter
         # The nightly `up` join proof on compute01 (#580): its decisions and root-script invariants, no host.
         rust_run_gate "nightly up-approval run" python3 scripts/test-nightly-up-approval.py
         rust_run_gate "static builds" rust_static_build_check
