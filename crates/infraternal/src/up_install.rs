@@ -48,6 +48,10 @@ mod journal;
 #[path = "up_uninstall.rs"]
 pub(crate) mod uninstall;
 
+/// The same removal, asked for by the server (#715).
+#[path = "up_remote_uninstall.rs"]
+pub(crate) mod remote_uninstall;
+
 /// Proof that the read-only [`preflight`] accepted a namespace.
 ///
 /// [`Install::begin_accepted`] takes it instead of running that pass a second
@@ -58,6 +62,40 @@ pub(super) struct Accepted {
     root: PathBuf,
     /// The owner the pass expected for the installation.
     owner: u32,
+}
+
+/// Whether the install journal holds records, which any account can see from its size.
+///
+/// The records are private to root, so an ordinary account cannot tell a finished install
+/// from one that was cut off before its commit, even with the service running. Both go to
+/// the privileged preflight before anything asks for an approval (#714): it refuses a
+/// finished install and lets `up` recover an unfinished one. An empty or absent journal
+/// means nothing is installed.
+pub(super) fn has_install_records(root: &Path) -> io::Result<bool> {
+    Ok(existing(&root.join(journal::NAME))?
+        .is_some_and(|metadata| metadata.is_file() && metadata.len() > 0))
+}
+
+/// Leave the install under the private `root` as an abrupt stop before its commit does.
+#[cfg(test)]
+pub(super) fn cut_off_before_commit(root: &Path) {
+    let manager = root.join("systemctl");
+    crate::test_executable::write(&manager, "#!/bin/sh\n", 0o700);
+    let source = root.join("test-binary");
+    fs::write(&source, b"fixture executable").expect("fixture source");
+    let owner = nix::unistd::geteuid().as_raw();
+    // The service never answers "active", so the installer never commits.
+    let mut install = Install::begin(root, owner, &manager).expect("fixture install");
+    let image = install
+        .stage_image(&source)
+        .expect("staged fixture")
+        .copy()
+        .expect("copied fixture");
+    install
+        .activate_copied_in(image, None)
+        .expect_err("the service never answers active");
+    // No rollback and no commit; only the journal lock goes away.
+    install.committed = true;
 }
 
 /// Check every installation destination and its ancestry before the first write.
@@ -96,7 +134,7 @@ fn check_preflight(
 ) -> io::Result<()> {
     if recovery.committed {
         return Err(refused(
-            "A completed infraternal installation is recorded on this host. Manage the existing service; inspect /.infraternal-up.journal as root before preparing a fresh host.",
+            "This machine already has a finished infraternal up install. To join again, run infraternal uninstall --system, then run infraternal up. Nothing was changed.",
         ));
     }
     validate_recovery(root, recovery)?;
@@ -827,13 +865,16 @@ impl Install {
     }
 
     /// Publish the copied binary, alias and unit, committing only after the service's active check.
-    pub(super) fn activate_copied(self, image: VerifiedImage) -> io::Result<()> {
+    ///
+    /// The installer stays with the caller: after an error it still owns the enrollment, so
+    /// the caller can remove the server's record before dropping it rolls the files back (#713).
+    pub(super) fn activate_copied(&mut self, image: VerifiedImage) -> io::Result<()> {
         let proc = (self.root == Path::new("/")).then_some(Path::new("/proc"));
         self.activate_copied_in(image, proc)
     }
 
     /// Activate in the installer's process and network namespaces when a proc tree is present.
-    fn activate_copied_in(mut self, image: VerifiedImage, proc: Option<&Path>) -> io::Result<()> {
+    fn activate_copied_in(&mut self, image: VerifiedImage, proc: Option<&Path>) -> io::Result<()> {
         self.check_interruption()?;
         #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
         if self.host_firewall_policy.is_some() {
@@ -897,24 +938,118 @@ impl Install {
         self.check_interruption()?;
         #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
         if self.host_firewall_installed {
-            run_systemctl(&self.systemctl, &["enable", HOST_FIREWALL_SERVICE], None)?;
+            self.start_step(
+                &["enable", HOST_FIREWALL_SERVICE],
+                None,
+                HOST_FIREWALL_SERVICE,
+            )?;
             self.check_interruption()?;
-            run_systemctl(&self.systemctl, &["restart", HOST_FIREWALL_SERVICE], None)?;
+            self.start_step(
+                &["restart", HOST_FIREWALL_SERVICE],
+                None,
+                HOST_FIREWALL_SERVICE,
+            )?;
             self.check_interruption()?;
         }
-        run_systemctl(&self.systemctl, &["enable", "--now", SERVICE_NAME], None)?;
+        self.start_step(&["enable", "--now", SERVICE_NAME], None, SERVICE_NAME)?;
         self.check_interruption()?;
-        run_systemctl(
-            &self.systemctl,
-            &["is-active", SERVICE_NAME],
-            Some("active"),
-        )?;
+        self.start_step(&["is-active", SERVICE_NAME], Some("active"), SERVICE_NAME)?;
         self.check_interruption()?;
         self.journal.commit()?;
         self.committed = true;
         self.remove_replaced_backups();
         Ok(())
     }
+}
+
+/// The most journal lines shown for a unit that did not start, and the longest of them.
+const FAILURE_LOG_LINES: usize = 8;
+/// Bound one shown journal line, so a runaway message cannot fill the terminal.
+const FAILURE_LOG_LINE: usize = 400;
+
+impl Install {
+    /// Run one service-manager step that starts `unit`; on failure, say what the unit
+    /// reported instead of a bare refusal (#713).
+    fn start_step(&self, arguments: &[&str], expected: Option<&str>, unit: &str) -> io::Result<()> {
+        run_systemctl(&self.systemctl, arguments, expected)
+            .map_err(|_| io::Error::other(unit_failure(&self.systemctl, self.owner, unit)))
+    }
+}
+
+/// The unit's own result and last log lines, read before rollback removes it.
+///
+/// The journal reader is the one installed beside the trusted service manager. Only our two
+/// units are asked about; their logs hold no enrollment input. Control characters are
+/// dropped because the text goes to the owner's terminal.
+fn unit_failure(systemctl: &Path, owner: u32, unit: &str) -> String {
+    use std::fmt::Write as _;
+    let read = |program: &Path, arguments: &[&str]| {
+        std::process::Command::new(program)
+            .args(arguments)
+            .env_clear()
+            .env("PATH", super::HELPER_PATH)
+            .env("LC_ALL", "C")
+            .output()
+            .ok()
+            .map(|output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .map(|line| {
+                        line.chars()
+                            .filter(|character| !character.is_control())
+                            .take(FAILURE_LOG_LINE)
+                            .collect::<String>()
+                    })
+                    .filter(|line| !line.is_empty())
+                    .take(FAILURE_LOG_LINES)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    let result = read(
+        systemctl,
+        &[
+            "show",
+            "--property=Result",
+            "--property=ExecMainStatus",
+            unit,
+        ],
+    );
+    let mut report = format!("{unit} did not start");
+    // Writing to a `String` cannot fail, so these results are ignored.
+    if !result.is_empty() {
+        let _ = write!(report, " ({})", result.join(", "));
+    }
+    report.push('.');
+    let lines =
+        crate::trusted_program::trusted_program(&[systemctl.with_file_name("journalctl")], owner)
+            .map(|journal| {
+                let count = FAILURE_LOG_LINES.to_string();
+                read(
+                    &journal,
+                    &[
+                        "--unit",
+                        unit,
+                        "--boot",
+                        "--lines",
+                        &count,
+                        "--no-pager",
+                        "--output",
+                        "cat",
+                    ],
+                )
+            })
+            .unwrap_or_default();
+    if lines.is_empty() {
+        let _ = write!(report, " Read its log with: journalctl -u {unit}");
+    } else {
+        report.push_str(" Its last log lines:");
+        for line in lines {
+            report.push_str("\n  ");
+            report.push_str(&line);
+        }
+    }
+    report
 }
 
 /// Read the hand unit without following a replacement symlink or allocating an unbounded file.
@@ -1209,6 +1344,7 @@ mod tests {
             }
 
             let error = install.activate_copied_in(image, Some(&proc)).unwrap_err();
+            drop(install);
             assert!(error.to_string().contains(if mesh {
                 "host mesh interface"
             } else {
@@ -1347,6 +1483,60 @@ mod tests {
             .filter(|name| name.to_string_lossy().ends_with(".pending"))
             .collect::<Vec<_>>();
         assert!(left.is_empty(), "staging files left behind: {left:?}");
+    }
+
+    /// #714: finished and unfinished installs both have records, so root decides for each;
+    /// a running service proves nothing, because the commit comes after it starts. An
+    /// install stopped abruptly before its commit passes the root preflight and recovers.
+    #[test]
+    fn an_install_stopped_before_its_commit_is_left_to_the_root_check() {
+        let fixture = super::j218_review::Fixture::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        let records = || super::has_install_records(&fixture.0).unwrap();
+        assert!(!records(), "a fresh host");
+        fs::write(fixture.0.join(".infraternal-up.journal"), "").unwrap();
+        assert!(!records(), "a rolled-back install");
+        // The installer creates its own private journal.
+        fs::remove_file(fixture.0.join(".infraternal-up.journal")).unwrap();
+        super::cut_off_before_commit(&fixture.0);
+        assert!(
+            !super::journal::inspect(&fixture.0, owner)
+                .unwrap()
+                .committed
+        );
+        assert!(records(), "an unfinished install is checked by root");
+        super::preflight(&fixture.0, owner).unwrap();
+    }
+
+    /// #713: a service that does not start is reported with the unit's result and log, not
+    /// with a bare refusal, and the unfinished install is removed.
+    #[cfg(feature = "plugin-mesh")]
+    #[test]
+    fn a_unit_that_does_not_start_reports_its_own_reason() {
+        let fixture = super::j218_review::Fixture::new();
+        let manager = fixture.0.join("systemctl");
+        crate::test_executable::write(
+            &manager,
+            "#!/bin/sh\ncase \"$*\" in\n 'restart infraternal-firewall.service') exit 1 ;;\n 'show --property=Result --property=ExecMainStatus infraternal-firewall.service') printf 'ExecMainStatus=1\\nResult=exit-code\\n' ;;\n 'is-active infraternal-agent.service') echo active ;;\nesac\n",
+            0o700,
+        );
+        crate::test_executable::write(
+            &fixture.0.join("journalctl"),
+            "#!/bin/sh\nprintf 'infraternal host firewall apply failed: \\033nft executable was not found\\n'\n",
+            0o700,
+        );
+        let source = fixture.0.join("test-binary");
+        fs::write(&source, b"fixture executable").unwrap();
+        let install = Install::begin(&fixture.0, nix::unistd::geteuid().as_raw(), &manager)
+            .unwrap()
+            .with_host_firewall_policy(Policy::default())
+            .unwrap();
+        let error = install.activate(&source).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "infraternal-firewall.service did not start (ExecMainStatus=1, Result=exit-code). Its last log lines:\n  infraternal host firewall apply failed: nft executable was not found"
+        );
+        assert!(!fixture.0.join("var/lib/infraternal/agent").exists());
     }
 
     /// Global output selection can precede either long-running host mode.

@@ -925,6 +925,21 @@ async fn run_trial(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                     TRIAL_OPEN.send_replace(false);
+                    // Prune older downloaded releases only after the trial has committed
+                    // and terminals are open, in its own blocking task under the updates
+                    // lock so slow deletions never delay the update (#580, D414).
+                    let (prune_data, to_version, from_version) = (
+                        data.clone(),
+                        trial.to_version.clone(),
+                        trial.from_version.clone(),
+                    );
+                    tokio::task::spawn_blocking(move || {
+                        let _ = infraternal_plugin_release::retention::prune_server_locked(
+                            &prune_data,
+                            &to_version,
+                            Some(&from_version),
+                        );
+                    });
                     true
                 }
                 Ok(Err(reason)) => {

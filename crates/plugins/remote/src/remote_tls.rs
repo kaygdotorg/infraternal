@@ -469,8 +469,41 @@ async fn dial_socket(address: SocketAddr) -> io::Result<tokio::net::TcpStream> {
     let socket = connected(tokio::net::TcpStream::connect(address)).await?;
     socket.set_nodelay(true)?;
     #[cfg(feature = "agent")]
-    bound_silence(&socket)?;
+    bound_silence(&socket);
     Ok(socket)
+}
+
+/// Ensures refused TCP keepalive / user-timeout options are logged at most once
+/// per process (J1519 P3).
+#[cfg(feature = "agent")]
+static SILENCE_OPTION_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Record a refused `setsockopt` call at most once using `logged`, without
+/// failing the caller's dial (J1519 P3).
+#[cfg(feature = "agent")]
+fn record_silence_option(
+    option: &'static str,
+    result: Result<(), nix::errno::Errno>,
+    logged: &std::sync::atomic::AtomicBool,
+    log: impl FnOnce(String),
+) {
+    if let Err(errno) = result
+        && !logged.swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        log(format!(
+            "Infraternal agent could not set {option} ({errno}); continuing dial without that TCP silence bound"
+        ));
+    }
+}
+
+/// Apply one TCP silence socket option, logging the first refusal once to
+/// standard error and continuing the dial (J1519 P3).
+#[cfg(feature = "agent")]
+fn apply_silence_option(option: &'static str, result: Result<(), nix::errno::Errno>) {
+    record_silence_option(option, result, &SILENCE_OPTION_LOGGED, |line| {
+        eprintln!("{line}");
+    });
 }
 
 /// Bound how long an outgoing TCP link may stay silent, for every link to the server.
@@ -480,26 +513,42 @@ async fn dial_socket(address: SocketAddr) -> io::Result<tokio::net::TcpStream> {
 /// most. That ends a link whose own address went away, as after a network change: the
 /// kernel then sends nothing and reports no error, and without a limit the link lasts
 /// until its retry limit, about a quarter of an hour (#580).
-/// # Errors
-/// Reports a socket that refuses an option.
+///
+/// If the kernel refuses any individual socket option (for example `TCP_USER_TIMEOUT`
+/// or keepalive options in a restricted environment), the refusal is logged once to
+/// standard error and the dial continues so connectivity is never blocked (J1519 P3).
 #[cfg(feature = "agent")]
-pub fn bound_silence(socket: &tokio::net::TcpStream) -> io::Result<()> {
+pub fn bound_silence(socket: &tokio::net::TcpStream) {
     use nix::sys::socket::{setsockopt, sockopt};
-    setsockopt(socket, sockopt::KeepAlive, &true)?;
+    apply_silence_option(
+        "SO_KEEPALIVE",
+        setsockopt(socket, sockopt::KeepAlive, &true),
+    );
     #[cfg(target_os = "linux")]
     {
-        setsockopt(socket, sockopt::TcpKeepIdle, &30)?;
+        apply_silence_option(
+            "TCP_KEEPIDLE",
+            setsockopt(socket, sockopt::TcpKeepIdle, &30),
+        );
         // Keepalive alone only covers idle sockets: a queued write needs its own bound.
-        setsockopt(socket, sockopt::TcpUserTimeout, &60_000)?;
+        apply_silence_option(
+            "TCP_USER_TIMEOUT",
+            setsockopt(socket, sockopt::TcpUserTimeout, &60_000),
+        );
     }
     #[cfg(target_os = "macos")]
-    setsockopt(socket, sockopt::TcpKeepAlive, &30)?;
+    apply_silence_option(
+        "TCP_KEEPALIVE",
+        setsockopt(socket, sockopt::TcpKeepAlive, &30),
+    );
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        setsockopt(socket, sockopt::TcpKeepInterval, &10)?;
-        setsockopt(socket, sockopt::TcpKeepCount, &3)?;
+        apply_silence_option(
+            "TCP_KEEPINTVL",
+            setsockopt(socket, sockopt::TcpKeepInterval, &10),
+        );
+        apply_silence_option("TCP_KEEPCNT", setsockopt(socket, sockopt::TcpKeepCount, &3));
     }
-    Ok(())
 }
 
 /// Authenticate a server-side accepted socket before handing it to host admission.
@@ -523,13 +572,173 @@ pub async fn accept(socket: tokio::net::TcpStream, config: &SslAcceptor) -> io::
 /// # Errors
 /// Refuses failed mutual verification or a handshake deadline.
 pub async fn accept_over(socket: Carrier, config: &SslAcceptor) -> io::Result<Connection> {
-    let ssl = openssl::ssl::Ssl::new(config.context()).map_err(|_| denied())?;
-    let mut stream = tokio_openssl::SslStream::new(ssl, socket).map_err(|_| denied())?;
-    tokio::time::timeout(HANDSHAKE, std::pin::Pin::new(&mut stream).accept())
+    accept_over_explained(socket, config)
         .await
-        .map_err(|_| denied())?
-        .map_err(|_| denied())?;
-    finish(stream, false)
+        .map(|(connection, _)| connection)
+        .map_err(|(error, _)| error)
+}
+
+/// A client certificate as a server saw it, in the two forms an operator can search for.
+///
+/// Both come from an unauthenticated peer when the handshake was refused; they are only
+/// hexadecimal digits, so they are safe to print.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PresentedCertificate {
+    /// SHA-256 of the leaf's DER bytes, as the server's authority ledger stores it.
+    pub fingerprint: [u8; 32],
+    /// The leaf's serial number in hexadecimal.
+    pub serial: String,
+}
+
+/// Why the server's side of the mutual TLS handshake refused a peer (#719).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RefusalReason {
+    /// The peer sent no client certificate.
+    NoCertificate,
+    /// The certificate's validity has ended.
+    Expired,
+    /// The certificate's validity has not started.
+    NotYetValid,
+    /// No trusted authority of this server signed the certificate.
+    UnknownAuthority,
+    /// The certificate failed another check; the text is OpenSSL's fixed description.
+    Rejected(&'static str),
+    /// The handshake ended before a certificate could be judged.
+    Incomplete,
+}
+
+/// What a server can say about a handshake it refused.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Refusal {
+    /// The leaf the peer presented, when it presented one.
+    pub certificate: Option<PresentedCertificate>,
+    /// The first check that failed.
+    pub reason: RefusalReason,
+}
+
+/// OpenSSL's `X509_V_ERR_CERT_NOT_YET_VALID`.
+const NOT_YET_VALID: i32 = 9;
+/// OpenSSL's `X509_V_ERR_CERT_HAS_EXPIRED`.
+const HAS_EXPIRED: i32 = 10;
+/// OpenSSL's verification results that mean no trusted authority signed the leaf: a missing
+/// or self-signed issuer, or a signature our authority's key does not verify.
+const UNTRUSTED_ISSUER: [i32; 6] = [2, 7, 18, 19, 20, 21];
+
+/// The two printable names of a presented leaf.
+fn presented(certificate: &openssl::x509::X509Ref) -> Option<PresentedCertificate> {
+    Some(PresentedCertificate {
+        fingerprint: certificate
+            .digest(openssl::hash::MessageDigest::sha256())
+            .ok()?
+            .as_ref()
+            .try_into()
+            .ok()?,
+        serial: certificate
+            .serial_number()
+            .to_bn()
+            .ok()?
+            .to_hex_str()
+            .ok()?
+            .to_string(),
+    })
+}
+
+/// [`accept_over`], also saying which certificate the peer presented and, on a refusal, why.
+///
+/// The verify callback only records what OpenSSL decided and returns that decision
+/// unchanged, so the checks are exactly those of [`accept_over`].
+///
+/// # Errors
+/// As [`accept_over`], with the [`Refusal`] beside the error.
+pub async fn accept_over_explained(
+    socket: Carrier,
+    config: &SslAcceptor,
+) -> Result<(Connection, PresentedCertificate), (io::Error, Refusal)> {
+    use std::sync::{Arc, Mutex};
+    let incomplete = || {
+        (
+            denied(),
+            Refusal {
+                certificate: None,
+                reason: RefusalReason::Incomplete,
+            },
+        )
+    };
+    let mut ssl = openssl::ssl::Ssl::new(config.context()).map_err(|_| incomplete())?;
+    let failed = Arc::new(Mutex::new(None::<Refusal>));
+    let record = failed.clone();
+    let mode = ssl.verify_mode();
+    ssl.set_verify_callback(mode, move |accepted, context| {
+        if !accepted && let Ok(mut failed) = record.lock() {
+            let error = context.error();
+            failed.get_or_insert_with(|| Refusal {
+                certificate: context
+                    .chain()
+                    .and_then(|chain| chain.get(0))
+                    .or_else(|| context.current_cert())
+                    .and_then(presented),
+                reason: match error.as_raw() {
+                    NOT_YET_VALID => RefusalReason::NotYetValid,
+                    HAS_EXPIRED => RefusalReason::Expired,
+                    code if UNTRUSTED_ISSUER.contains(&code) => RefusalReason::UnknownAuthority,
+                    _ => RefusalReason::Rejected(error.error_string()),
+                },
+            });
+        }
+        accepted
+    });
+    let mut stream = tokio_openssl::SslStream::new(ssl, socket).map_err(|_| incomplete())?;
+    let handshake = tokio::time::timeout(HANDSHAKE, std::pin::Pin::new(&mut stream).accept()).await;
+    let no_certificate = matches!(&handshake, Ok(Err(error)) if error.ssl_error().is_some_and(|stack| {
+        stack.errors().iter().any(|error| {
+            error
+                .reason()
+                .is_some_and(|reason| reason.contains("did not return a certificate"))
+        })
+    }));
+    let refusal = || {
+        failed
+            .lock()
+            .ok()
+            .and_then(|failed| failed.clone())
+            .unwrap_or_else(|| Refusal {
+                certificate: stream
+                    .ssl()
+                    .peer_certificate()
+                    .as_deref()
+                    .and_then(presented),
+                reason: if no_certificate {
+                    RefusalReason::NoCertificate
+                } else {
+                    RefusalReason::Incomplete
+                },
+            })
+    };
+    if !matches!(handshake, Ok(Ok(()))) {
+        return Err((denied(), refusal()));
+    }
+    // A listener that also offers recovery completes a handshake without a certificate;
+    // `finish` refuses it below.
+    let Some(certificate) = stream
+        .ssl()
+        .peer_certificate()
+        .as_deref()
+        .and_then(presented)
+    else {
+        let mut refused = refusal();
+        refused.reason = RefusalReason::NoCertificate;
+        return Err((denied(), refused));
+    };
+    match finish(stream, false) {
+        Ok(connection) => Ok((connection, certificate)),
+        Err(error) => Err((
+            error,
+            Refusal {
+                certificate: Some(certificate),
+                reason: RefusalReason::Rejected("the peer did not select the agent protocol"),
+            },
+        )),
+    }
 }
 
 /// Accept either unchanged mTLS host transport or the certificate-free recovery ALPN.
@@ -613,7 +822,8 @@ pub(crate) fn channel(stream: Stream) -> TcpTls {
     }
 }
 
-/// TLS fixtures and the tests of how a failed dial is reported.
+/// Disposable certificates for transport tests, and the transport's own tests, including
+/// how a failed dial is reported.
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests {
     #[cfg(test)]
@@ -733,6 +943,85 @@ pub mod tests {
             getsockopt(&socket, sockopt::TcpUserTimeout).unwrap(),
             60_000
         );
+    }
+
+    /// #719: a refused peer is described by its certificate and the failed check, and the
+    /// description never changes who is admitted.
+    #[tokio::test]
+    async fn a_refused_peer_is_described_by_its_certificate_and_reason() {
+        let ca = root();
+        let other = root();
+        let acceptor =
+            server_config(&leaf(&ca, true), std::slice::from_ref(&ca.certificate)).unwrap();
+        let admitted = leaf(&ca, false);
+        let stranger = leaf(&other, false);
+        let mut expired = leaf(&ca, false);
+        expired.certificate = {
+            let mut builder = X509::builder().unwrap();
+            builder.set_version(2).unwrap();
+            builder
+                .set_serial_number(&BigNum::from_u32(7).unwrap().to_asn1_integer().unwrap())
+                .unwrap();
+            builder
+                .set_subject_name(expired.certificate.subject_name())
+                .unwrap();
+            builder
+                .set_issuer_name(ca.certificate.subject_name())
+                .unwrap();
+            builder.set_pubkey(&expired.key).unwrap();
+            builder
+                .set_not_before(&Asn1Time::from_unix(1_000_000).unwrap())
+                .unwrap();
+            builder
+                .set_not_after(&Asn1Time::from_unix(2_000_000).unwrap())
+                .unwrap();
+            let mut usage = ExtendedKeyUsage::new();
+            usage.client_auth();
+            builder.append_extension(usage.build().unwrap()).unwrap();
+            builder.sign(&ca.key, MessageDigest::null()).unwrap();
+            builder.build()
+        };
+        for (identity, reason, serial) in [
+            (&admitted, None, "03"),
+            (&stranger, Some(RefusalReason::UnknownAuthority), "03"),
+            (&expired, Some(RefusalReason::Expired), "07"),
+        ] {
+            let (near, far) = tokio::io::duplex(16 * 1024);
+            // The client trusts the server's authority whatever signed its own leaf.
+            let client = client_config(identity, std::slice::from_ref(&ca.certificate)).unwrap();
+            let (accepted, _dialed) = tokio::join!(
+                accept_over_explained(Carrier::Tunnel(Box::new(near)), &acceptor),
+                dial_over(Carrier::Tunnel(Box::new(far)), "localhost", &client),
+            );
+            let fingerprint: [u8; 32] = identity
+                .certificate
+                .digest(MessageDigest::sha256())
+                .unwrap()
+                .as_ref()
+                .try_into()
+                .unwrap();
+            let expected = PresentedCertificate {
+                fingerprint,
+                serial: serial.to_owned(),
+            };
+            match (accepted, reason) {
+                (Ok((connection, certificate)), None) => {
+                    assert_eq!(connection.peer_fingerprint, fingerprint);
+                    assert_eq!(certificate, expected);
+                }
+                (Err((error, refusal)), Some(reason)) => {
+                    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                    assert_eq!(
+                        refusal,
+                        Refusal {
+                            certificate: Some(expected),
+                            reason,
+                        }
+                    );
+                }
+                (accepted, reason) => panic!("expected {reason:?}, accepted: {}", accepted.is_ok()),
+            }
+        }
     }
 
     /// J1495-7: a TCP dial that nobody answers ends as a timeout, never as a refusal of
@@ -1043,5 +1332,34 @@ pub mod tests {
         // The server must refuse, regardless of when that alert reaches the dialer.
         assert!(task.await.unwrap().is_err());
         drop(connection);
+    }
+
+    /// J1519 P3: a refused `TCP_USER_TIMEOUT` or keepalive `setsockopt` logs
+    /// once and never fails the dial.
+    #[cfg(feature = "agent")]
+    #[test]
+    fn refused_silence_option_logs_once_and_does_not_fail_dial() {
+        let logged = std::sync::atomic::AtomicBool::new(false);
+        let mut lines = Vec::new();
+        record_silence_option("SO_KEEPALIVE", Ok(()), &logged, |line| lines.push(line));
+        assert_eq!(lines, Vec::<String>::new());
+
+        record_silence_option(
+            "TCP_USER_TIMEOUT",
+            Err(nix::errno::Errno::ENOPROTOOPT),
+            &logged,
+            |line| lines.push(line),
+        );
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("TCP_USER_TIMEOUT"));
+
+        // Subsequent refusals do not spam stderr.
+        record_silence_option(
+            "TCP_KEEPIDLE",
+            Err(nix::errno::Errno::EPERM),
+            &logged,
+            |line| lines.push(line),
+        );
+        assert_eq!(lines.len(), 1);
     }
 }

@@ -109,6 +109,8 @@ impl Revocation {
 }
 
 impl Revocations {
+    /// Test hook: hold a publication between its commit and its announcement, so a test
+    /// can act in between.
     #[cfg(test)]
     pub(crate) async fn after_commit(&self) {
         let pause = self.publication_pause.lock().unwrap().take();
@@ -116,6 +118,11 @@ impl Revocations {
             pause.committed.notify_one();
             pause.release.notified().await;
         }
+    }
+
+    /// Whether `host` holds a live ordinary or device link registration right now (#717).
+    pub(crate) fn linked(&self, host: Uuid) -> bool {
+        !self.live_of(host).is_empty()
     }
 
     /// Every live signal of `host`, host epochs and device links alike.
@@ -435,6 +442,14 @@ impl AuthorityGuard {
         if let Ok(authority) = Self::admit(store.clone(), fingerprint).await {
             return Ok(authority);
         }
+        // A refusal is `PermissionDenied`; a ledger that could not be read keeps its own
+        // kind, so the refusal log can tell them apart (#719).
+        let unread = |error| match error {
+            crate::enrollment::EnrollmentError::Storage(_) => {
+                io::Error::other("the enrollment ledger could not be read")
+            }
+            crate::enrollment::EnrollmentError::Denied => denied(),
+        };
         let elapsed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?;
@@ -445,7 +460,7 @@ impl AuthorityGuard {
         let (identity, person) = store
             .admit_cleanup(&fingerprint, now)
             .await
-            .map_err(|_| denied())?;
+            .map_err(unread)?;
         let signal = store.1.register_cleanup(identity.host)?;
         let live = store
             .admit_cleanup(&fingerprint, now)

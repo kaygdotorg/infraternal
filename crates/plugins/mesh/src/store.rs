@@ -2387,13 +2387,16 @@ impl Store {
         .await
         .map_err(|error| storage_sql_error(error))?
         .flatten();
+        // A member is a machine: a row that no host owns stays in the inventory, where it can
+        // be seen and removed, but it gets no address and enters no peer list (#722). Rules
+        // that name it stay dormant, like rules that name a deleted node.
         #[cfg(feature = "mesh-dns")]
         let nodes_query = sqlx::query(
-            "SELECT id,name,name_source,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history,publish_assigned FROM mesh_nodes ORDER BY id",
+            "SELECT id,name,name_source,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history,publish_assigned FROM mesh_nodes WHERE dataplane_host IS NOT NULL ORDER BY id",
         );
         #[cfg(not(feature = "mesh-dns"))]
         let nodes_query = sqlx::query(
-            "SELECT id,name,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history,publish_assigned FROM mesh_nodes ORDER BY id",
+            "SELECT id,name,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history,publish_assigned FROM mesh_nodes WHERE dataplane_host IS NOT NULL ORDER BY id",
         );
         let rows = nodes_query
             .fetch_all(&mut *tx)

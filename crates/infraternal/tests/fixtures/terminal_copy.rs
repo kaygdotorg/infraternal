@@ -61,7 +61,7 @@ fn every_command_has_plain_and_terminal_refusal_text() {
         args.push("--bad-option=private-test-value");
         let full = format!("infraternal {}", path.join(" "));
         let follow_up = format!("See the available options with {full} --help.");
-        let plain = format!("Unknown option --bad-option.\n\n- {follow_up}\n");
+        let plain = format!("Unknown option --bad-option.\n\n-> {follow_up}\n");
         let output = command(&args).output().expect("run with redirected output");
         assert_eq!(output.status.code(), Some(2), "{full}");
         assert!(output.stdout.is_empty(), "{full}");
@@ -69,8 +69,7 @@ fn every_command_has_plain_and_terminal_refusal_text() {
 
         let (status, text) = terminal(command(&args));
         assert_eq!(status, 2, "{full}");
-        let expected = format!("✕ Unknown option --bad-option.\n\n• {follow_up}\n");
-        assert_eq!(text, expected, "{full}");
+        assert_eq!(text, plain, "{full}");
 
         args.push("--json");
         let output = command(&args).output().expect("run with JSON");

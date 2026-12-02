@@ -1,11 +1,12 @@
 //! Independent filtered-subscription check for owners and global roles [D164, D187, #108].
 use super::*;
 
+/// A change outside a filtered view does not resend that view.
 #[tokio::test]
 async fn review_global_viewers_do_not_refresh_unrelated_filtered_inventory() {
     let fixture = Fixture::new().await;
     let service = &fixture.service;
-    let unrelated = enroll(service, "other-host", 4).await;
+    let unrelated = enroll(service, &fixture.pool, "other-host", 4).await;
     for name in ["prod", "private"] {
         call(service, OWNER, "mesh.tag.create", json!({"name":name}), NOW)
             .await

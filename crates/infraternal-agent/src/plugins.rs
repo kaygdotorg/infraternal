@@ -85,7 +85,14 @@ pub(crate) fn registry_at(
     state: Option<&std::path::Path>,
     installation: Option<&Installation>,
 ) -> Result<PluginRegistry, PluginError> {
-    registry_at_with_mesh_state(mode, state, None, installation)
+    registry_at_with_mesh_state(
+        mode,
+        state,
+        None,
+        installation,
+        #[cfg(feature = "remote")]
+        None,
+    )
 }
 
 /// Create a registry whose embedded Mesh node may keep state apart from sessions.
@@ -112,6 +119,9 @@ pub(crate) fn registry_at_with_mesh_state(
     state: Option<&std::path::Path>,
     mesh_state: Option<&std::path::Path>,
     installation: Option<&Installation>,
+    #[cfg(feature = "remote")] network_changes: Option<
+        &infraternal_plugin_api::network_change::NetworkChanges,
+    >,
 ) -> Result<PluginRegistry, PluginError> {
     #[cfg(any(
         feature = "plugin-host-facts",
@@ -143,10 +153,18 @@ pub(crate) fn registry_at_with_mesh_state(
     #[cfg(not(feature = "plugin-host-facts"))]
     let _ = mode;
     #[cfg(all(feature = "mesh", target_os = "linux"))]
-    let mesh_plugin = mesh_state.or(state).map_or_else(
-        infraternal_plugin_mesh::node_actions::MeshNodePlugin::default,
-        infraternal_plugin_mesh::node_actions::MeshNodePlugin::new,
-    );
+    let mesh_plugin = {
+        let plugin = mesh_state.or(state).map_or_else(
+            infraternal_plugin_mesh::node_actions::MeshNodePlugin::default,
+            infraternal_plugin_mesh::node_actions::MeshNodePlugin::new,
+        );
+        #[cfg(feature = "remote")]
+        let plugin = match network_changes {
+            Some(changes) => plugin.with_network_changes(changes.clone()),
+            None => plugin,
+        };
+        plugin
+    };
     #[cfg(feature = "proxy")]
     let proxy_plugin = proxy_plugin_at(state)?;
     #[cfg(all(feature = "mesh", target_os = "linux"))]
@@ -188,6 +206,13 @@ pub(crate) fn registry_at_with_mesh_state(
         ) {
             registry.register(Box::new(plugin))?;
         }
+    }
+    #[cfg(all(feature = "remote", target_os = "linux"))]
+    if mode == ExecutionMode::Remote
+        && installation.is_none()
+        && let Some(plugin) = INSTALL_REMOVAL.get().and_then(|factory| factory())
+    {
+        registry.register(plugin)?;
     }
     #[cfg(all(feature = "remote", feature = "mesh", target_os = "macos"))]
     if mode == ExecutionMode::Remote
@@ -273,6 +298,8 @@ pub(crate) fn registry_at_with_mesh_state(
         registry.register(Box::new(darwin_mesh_plugin(
             mesh_state.or(state),
             installation,
+            #[cfg(feature = "remote")]
+            network_changes.cloned(),
         )?))?;
     } else {
         match infraternal_plugin_mesh::macos_helper::registration_for_current_user() {
@@ -287,6 +314,8 @@ pub(crate) fn registry_at_with_mesh_state(
                 registry.register(Box::new(darwin_mesh_plugin(
                     mesh_state.or(state),
                     installation,
+                    #[cfg(feature = "remote")]
+                    network_changes.cloned(),
                 )?))?;
             }
             // A helper is installed but its registration cannot be checked: say so, instead
@@ -305,6 +334,11 @@ pub(crate) fn registry_at_with_mesh_state(
     let _ = state;
     #[cfg(not(all(feature = "mesh", any(target_os = "linux", target_os = "macos"))))]
     let _ = mesh_state;
+    #[cfg(all(
+        feature = "remote",
+        not(all(feature = "mesh", any(target_os = "linux", target_os = "macos")))
+    ))]
+    let _ = network_changes;
     Ok(registry)
 }
 
@@ -315,8 +349,16 @@ pub(crate) fn registry_at_with_mesh_state(
 fn darwin_mesh_plugin(
     state: Option<&std::path::Path>,
     enrolment: Option<&Installation>,
+    #[cfg(feature = "remote")] network_changes: Option<
+        infraternal_plugin_api::network_change::NetworkChanges,
+    >,
 ) -> Result<infraternal_plugin_mesh::node_actions::MeshNodePlugin, PluginError> {
+    #[cfg(feature = "remote")]
+    if let Some(changes) = network_changes.as_ref() {
+        infraternal_plugin_mesh::node_actions::set_macos_network_changes(changes.clone());
+    }
     eprintln!("Infraternal Mesh daemon restoring local node");
+    infraternal_plugin_api::startup::mark(infraternal_plugin_api::startup::Step::MeshRestore);
     let node = state
         .map_or_else(
             || Ok(infraternal_plugin_mesh::node::Node::default()),
@@ -329,16 +371,23 @@ fn darwin_mesh_plugin(
             );
             PluginError::Rejected
         })?;
+    infraternal_plugin_api::startup::mark(infraternal_plugin_api::startup::Step::MeshRestored);
     eprintln!(
         "Infraternal Mesh daemon restore complete active={}",
         node.active()
     );
-    Ok(match state {
+    let plugin = match state {
         Some(state) => {
             infraternal_plugin_mesh::node_actions::MeshNodePlugin::from_node_at(node, state)
         }
         None => infraternal_plugin_mesh::node_actions::MeshNodePlugin::from_node(node),
-    })
+    };
+    #[cfg(feature = "remote")]
+    let plugin = match network_changes {
+        Some(changes) => plugin.with_network_changes(changes),
+        None => plugin,
+    };
+    Ok(plugin)
 }
 
 /// Node-state-backed proxy plugin, or the stateless one used by registry tests.
@@ -417,6 +466,22 @@ pub async fn stop_components(bound: std::time::Duration) {
         }
     })
     .await;
+}
+
+/// Builds the handler that removes this process's own installation, when the binary that
+/// made the installation recognises it (#715). SSH installs and Macs register theirs here
+/// in the registry itself; an `infraternal up` install is known only to the binary.
+#[cfg(all(feature = "remote", target_os = "linux"))]
+pub type InstallRemovalFactory = fn() -> Option<Box<dyn infraternal_plugin_api::AgentPlugin>>;
+
+/// The factory the binary installed for this process, if any.
+#[cfg(all(feature = "remote", target_os = "linux"))]
+static INSTALL_REMOVAL: std::sync::OnceLock<InstallRemovalFactory> = std::sync::OnceLock::new();
+
+/// Install the removal handler factory. Only the first call takes effect.
+#[cfg(all(feature = "remote", target_os = "linux"))]
+pub fn set_install_removal(factory: InstallRemovalFactory) {
+    let _ = INSTALL_REMOVAL.set(factory);
 }
 
 /// Install the mesh service factory. Only the first call takes effect.
@@ -574,6 +639,8 @@ mod proxy_registry_tests {
     }
 }
 
+/// The facts the publication proxy takes from an accepted mesh configuration: this node's
+/// name and address, and which peers it admits over TCP (#266, #281).
 #[cfg(all(feature = "proxy", feature = "mesh", target_os = "linux"))]
 fn proxy_mesh_context(
     config: &infraternal_plugin_mesh::dataplane::Config,
@@ -610,6 +677,55 @@ fn proxy_mesh_context(
         all_tcp_sources,
         tcp_sources_by_port,
     )
+}
+
+#[cfg(all(test, feature = "remote", target_os = "linux"))]
+mod install_removal_registry_tests {
+    //! The handler the binary offers answers the server's uninstall on a remote host (#715).
+    use super::{ExecutionMode, registry_at, set_install_removal};
+    use infraternal_plugin_api::{AgentPlugin, PluginDescriptor, PluginError};
+
+    thread_local! {
+        /// Whether the factory answers on this thread, so other tests see none.
+        static OFFERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Stands in for the binary's removal handler and says that it was reached.
+    struct Probe;
+
+    impl AgentPlugin for Probe {
+        fn descriptor(&self) -> &'static PluginDescriptor {
+            &infraternal_plugin_remote::NODE_DESCRIPTOR
+        }
+
+        fn call(&mut self, _: &str, _: &[u8]) -> Result<Vec<u8>, PluginError> {
+            Ok(b"probe".to_vec())
+        }
+    }
+
+    /// #715: only a remote host's registry takes the handler, and only when one is offered.
+    #[test]
+    fn a_remote_registry_takes_the_binarys_removal_handler() {
+        set_install_removal(|| {
+            OFFERED
+                .get()
+                .then(|| Box::new(Probe) as Box<dyn AgentPlugin>)
+        });
+        let ask = |mode| {
+            registry_at(mode, None, None)
+                .expect("build plugin registry")
+                .call_with_reply("remote.host.uninstall", b"{}")
+                .map(|reply| reply.json)
+        };
+        assert_eq!(ask(ExecutionMode::Remote), Err(PluginError::UnknownAction));
+        OFFERED.set(true);
+        assert_eq!(ask(ExecutionMode::Remote), Ok(b"probe".to_vec()));
+        // The node inside a server never takes this machine's removal.
+        assert_eq!(
+            ask(ExecutionMode::Embedded),
+            Err(PluginError::UnknownAction)
+        );
+    }
 }
 
 #[cfg(all(test, feature = "proxy", feature = "mesh", target_os = "linux"))]

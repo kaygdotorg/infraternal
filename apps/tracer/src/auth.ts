@@ -1,5 +1,6 @@
 /** Implements the same-origin passkey ceremonies and browser-only key wrapping contract. */
 import { onDemand } from "./on-demand";
+import { announceSignedInAgain } from "./session-lifetime";
 
 const KEY_CONTEXT = "infraternal/keywrap/v1";
 const encoder = new TextEncoder();
@@ -594,6 +595,8 @@ async function unlockWithPasskey(
       const session = await post<AuthSession>("unlock-session", {});
       userId = canonicalUuid(session?.user_id, "session user id");
       if (expectedUser && userId !== expectedUser) throw new AuthError("Choose a passkey for the account you are adding to.");
+      // Told before the new session is switched on, so a reconnect that lands in between already belongs to it (#706).
+      if (session.session_incarnation) announceSignedInAgain({ userId, incarnation: session.session_incarnation });
       const stored = await post<StoredWrap[]>("wraps", {});
       const keyId = base64url(copyBytes(assertion.rawId, "rawId"));
       const entry = stored.find((entry) => entry.kind === "passkey" && entry.key_id === keyId);

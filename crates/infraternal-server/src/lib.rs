@@ -149,6 +149,9 @@ mod remote_guard;
 pub mod remote_http;
 #[cfg(feature = "remote")]
 mod remote_inventory;
+/// Describes refused agent links for the log, at a bounded rate (#719).
+#[cfg(feature = "remote")]
+mod remote_link_refusals;
 #[cfg(feature = "remote")]
 pub use infraternal_plugin_remote::inventory::decode_list as decode_host_inventory;
 /// The grant key that signs node permissions (D416, #580).

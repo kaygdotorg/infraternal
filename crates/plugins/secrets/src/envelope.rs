@@ -310,6 +310,9 @@ pub fn validate_envelope_structure(envelope: &VaultEnvelope) -> Result<Vec<u8>, 
 /// # Errors
 /// Returns an [`EnvelopeError`] if `generation` is zero, `request_id` is
 /// invalid, `payload` exceeds the size ceiling, or encryption fails.
+// Its callers are the host's vault writers (and tests), so a build without them
+// leaves it out.
+#[cfg(any(feature = "host", test))]
 pub(crate) fn seal_vault_envelope(
     vault_id: &VaultId,
     generation: u64,

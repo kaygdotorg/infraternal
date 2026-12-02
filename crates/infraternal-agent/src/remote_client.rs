@@ -216,11 +216,13 @@ fn mesh_enrolment_for(
     ))
 }
 
-/// Reuse the service across reconnects, carrying the enrollment into Linux Mesh startup.
+/// Reuse the service across reconnects, carrying the enrollment and shared
+/// network-change bus into Mesh startup.
 async fn ensure_service(
     service: &Mutex<Option<crate::plugin_control::Service>>,
     state: &std::path::Path,
     installation: Option<&crate::plugins::Installation>,
+    network_changes: infraternal_plugin_api::network_change::NetworkChanges,
     #[cfg(target_os = "linux")] lifetime: &Mutex<Option<std::sync::Arc<std::fs::File>>>,
     #[cfg(all(feature = "mesh", target_os = "linux"))] identity: &RemoteIdentity,
     #[cfg(any(test, feature = "native-streams"))] supplied: Option<crate::plugin_control::Registry>,
@@ -251,16 +253,18 @@ async fn ensure_service(
                     &mut *lifetime.lock().await,
                     #[cfg(all(feature = "mesh", target_os = "linux"))]
                     mesh_enrolment_for(identity)?,
+                    network_changes,
                 )
                 .await,
             )?;
             #[cfg(not(target_os = "linux"))]
             let service = trace_attempt(
                 "plugin-service-start",
-                crate::plugin_control::Service::start(
+                crate::plugin_control::Service::start_with_network_changes(
                     state,
                     crate::plugins::ExecutionMode::Remote,
                     installation,
+                    network_changes,
                 )
                 .await,
             )?;
@@ -363,10 +367,15 @@ async fn run_inner(
     // (D416). It ends with this function.
     #[cfg(target_os = "linux")]
     let direct = Mutex::new(None::<crate::node_service::Running>);
+    // Watch host address, route and link changes in this network namespace so
+    // stale server links drop immediately instead of waiting for transport timers (#580).
+    let network_changes = infraternal_plugin_api::network_change::NetworkChanges::new();
+    let _network_watcher = crate::network_watch::start(network_changes.clone());
     // The retry loop owns large QUIC/TLS state; keep that frame off the caller's stack.
     Box::pin(supervisor::run(|connected| {
         let service = &service;
         let startup_notes = &startup_notes;
+        let network_changes = network_changes.clone();
         #[cfg(target_os = "linux")]
         let lifetime = &lifetime;
         #[cfg(target_os = "linux")]
@@ -421,6 +430,7 @@ async fn run_inner(
                 service,
                 &state,
                 installation,
+                network_changes.clone(),
                 #[cfg(target_os = "linux")]
                 lifetime,
                 #[cfg(all(feature = "mesh", target_os = "linux"))]
@@ -444,6 +454,7 @@ async fn run_inner(
                         renewal,
                         plugins,
                         connected,
+                        network_changes,
                         Some(observer),
                     ))
                     .await,
@@ -452,7 +463,12 @@ async fn run_inner(
             let result = trace_attempt(
                 "server-path",
                 Box::pin(server_path::run(
-                    identity, state, renewal, plugins, connected,
+                    identity,
+                    state,
+                    renewal,
+                    plugins,
+                    connected,
+                    network_changes,
                 ))
                 .await,
             );

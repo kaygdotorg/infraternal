@@ -24,12 +24,17 @@ use openssl::{
 use std::{
     io,
     pin::Pin,
-    task::{Context, Poll, ready},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Waker, ready},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
+    sync::watch,
     time::{Instant, Interval, MissedTickBehavior},
 };
 use tokio_openssl::SslStream;
@@ -84,6 +89,89 @@ pub enum PreflightFailure {
     Link,
 }
 
+/// On-demand liveness probe attached to a live [`WebSocketCarrier`] (#580).
+///
+/// Causes no periodic idle wakeups: a caller invokes [`Self::ping_within`] only
+/// after a host network-change event. That queues one WebSocket `Ping` frame on
+/// the carrier, wakes the carrier's read task to flush it, and waits up to the
+/// caller's deadline for a `Pong` or any inbound binary frame from the server.
+#[derive(Clone, Default)]
+pub struct WebSocketProbe {
+    inner: Arc<ProbeState>,
+}
+
+/// Shared state between a [`WebSocketProbe`] and its [`WebSocketCarrier`].
+struct ProbeState {
+    /// Set when a caller requests one immediate WebSocket `Ping`.
+    ping_requested: AtomicBool,
+    /// Monotonic counter incremented when the carrier reads a `Pong` or `Binary` frame.
+    ///
+    /// Stored in a `watch` channel so an answer arriving between snapshot and
+    /// await can never be lost across worker threads.
+    answered: watch::Sender<u64>,
+    /// Waker of the carrier's `poll_read` task so a probe flushes even while idle.
+    reader_waker: Mutex<Option<Waker>>,
+}
+
+impl Default for ProbeState {
+    fn default() -> Self {
+        let (answered, _) = watch::channel(0);
+        Self {
+            ping_requested: AtomicBool::new(false),
+            answered,
+            reader_waker: Mutex::new(None),
+        }
+    }
+}
+
+impl WebSocketProbe {
+    /// Send one WebSocket `Ping` on the carrier and return `true` if a `Pong` or
+    /// any server data frame arrives within `deadline`.
+    pub async fn ping_within(&self, deadline: Duration) -> bool {
+        let mut rx = self.inner.answered.subscribe();
+        let before = *rx.borrow_and_update();
+        // Subscribe and snapshot `before` before waking the carrier so a fast
+        // Pong arriving on another thread is stored in `watch` and never lost.
+        self.inner.ping_requested.store(true, Ordering::Release);
+        if let Some(waker) = self
+            .inner
+            .reader_waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            waker.wake();
+        }
+        tokio::time::timeout(deadline, rx.wait_for(|&count| count != before))
+            .await
+            .is_ok_and(|res| res.is_ok())
+    }
+
+    /// Record the carrier's current read waker so a future probe can wake it.
+    fn register_waker(&self, waker: &Waker) {
+        let mut slot = self
+            .inner
+            .reader_waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !slot.as_ref().is_some_and(|saved| saved.will_wake(waker)) {
+            *slot = Some(waker.clone());
+        }
+    }
+
+    /// Take a pending probe ping request, if any.
+    fn take_ping_request(&self) -> bool {
+        self.inner.ping_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// Record that the server answered (a `Pong` or any `Binary` frame arrived).
+    fn record_answer(&self) {
+        self.inner.answered.send_modify(|count| {
+            *count = count.wrapping_add(1);
+        });
+    }
+}
+
 /// A WebSocket used as an ordered byte stream: every write becomes one binary
 /// message, and reads return the bytes of the binary messages in order.
 ///
@@ -100,6 +188,8 @@ pub struct WebSocketCarrier<T> {
     pending: Bytes,
     /// Ticks every [`KEEPALIVE`] while reads wait.
     keepalive: Option<Interval>,
+    /// Optional on-demand network-change liveness probe (#580).
+    probe: Option<WebSocketProbe>,
     /// A keepalive ping is due but the socket could not take it yet.
     ping_due: bool,
     /// A ping was queued from the read side and still has to be flushed.
@@ -120,12 +210,20 @@ impl<T> WebSocketCarrier<T> {
         carrier
     }
 
+    /// Attach an on-demand liveness probe to this carrier (#580).
+    #[must_use]
+    pub fn with_probe(mut self, probe: WebSocketProbe) -> Self {
+        self.probe = Some(probe);
+        self
+    }
+
     /// Carry bytes and answer WebSocket pings without scheduling any local keepalive.
     pub fn without_keepalive(socket: WebSocketStream<T>) -> Self {
         Self {
             socket,
             pending: Bytes::new(),
             keepalive: None,
+            probe: None,
             ping_due: false,
             ping_unflushed: false,
             finished: false,
@@ -153,6 +251,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WebSocketCarrier<T> {
     /// Queue and flush a keepalive ping when its timer is due. Never blocks
     /// the read: a socket that cannot take the ping yet keeps it due.
     fn poll_keepalive(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if self
+            .probe
+            .as_ref()
+            .is_some_and(WebSocketProbe::take_ping_request)
+        {
+            self.ping_due = true;
+        }
         if self
             .keepalive
             .as_mut()
@@ -198,11 +303,24 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for WebSocketCarrier<T> {
             if this.finished || buf.remaining() == 0 {
                 return Poll::Ready(Ok(()));
             }
+            if let Some(probe) = &this.probe {
+                probe.register_waker(cx.waker());
+            }
             this.poll_keepalive(cx)?;
             match ready!(Pin::new(&mut this.socket).poll_next(cx)) {
-                Some(Ok(Message::Binary(data))) => this.pending = data,
-                // Answered (pings) or expected (pongs) by the WebSocket layer.
-                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                Some(Ok(Message::Binary(data))) => {
+                    if let Some(probe) = &this.probe {
+                        probe.record_answer();
+                    }
+                    this.pending = data;
+                }
+                Some(Ok(Message::Pong(_))) => {
+                    if let Some(probe) = &this.probe {
+                        probe.record_answer();
+                    }
+                }
+                // Answered (pings) by the WebSocket layer.
+                Some(Ok(Message::Ping(_) | Message::Frame(_))) => {}
                 Some(Ok(Message::Close(_))) | None => this.finished = true,
                 Some(Ok(Message::Text(_))) => {
                     return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
@@ -335,6 +453,28 @@ pub async fn connect(
     https_system_roots: bool,
     server: &ServerTrust<'_>,
 ) -> io::Result<TcpTls> {
+    let (channel, _) = connect_probed(
+        public_origin,
+        identity,
+        https_root,
+        https_system_roots,
+        server,
+    )
+    .await?;
+    Ok(channel)
+}
+
+/// Same as [`connect`], also returning a [`WebSocketProbe`] for on-demand
+/// network-change liveness checks without periodic idle wakeups (#580).
+/// # Errors
+/// Returns the same errors as [`connect`].
+pub async fn connect_probed(
+    public_origin: &str,
+    identity: &Identity,
+    https_root: Option<&X509>,
+    https_system_roots: bool,
+    server: &ServerTrust<'_>,
+) -> io::Result<(TcpTls, WebSocketProbe)> {
     let socket = upgraded(public_origin, WS_PATH, https_root, https_system_roots)
         .await
         .map_err(preflight_io)?;
@@ -344,8 +484,11 @@ pub async fn connect(
             "Check that this machine's saved enrollment is readable and belongs to this account.",
         )
     })?;
+    let probe = WebSocketProbe::default();
     let connection = remote_tls::dial_over(
-        WebSocketCarrier::new(socket).into_carrier(),
+        WebSocketCarrier::new(socket)
+            .with_probe(probe.clone())
+            .into_carrier(),
         server.server_name,
         &config,
     )
@@ -368,7 +511,7 @@ pub async fn connect(
             "The server offered an older certificate. Ask the server administrator to check the server's certificate and clock.",
         )
     })?;
-    Ok(connection.channel)
+    Ok((connection.channel, probe))
 }
 
 /// Prove that the target can complete the app's WebSocket route and that a
@@ -449,6 +592,7 @@ async fn upgraded(
     let (mut url, host, port) =
         origin(public_origin).map_err(|_| PreflightFailure::InvalidOrigin)?;
     let connector = https_connector(root, system_roots).map_err(|_| PreflightFailure::Tls)?;
+    infraternal_plugin_api::startup::mark(infraternal_plugin_api::startup::Step::ServerDial);
     // The address reached last stands in while the resolver cannot say, as right after a
     // wake (#580).
     // A URL writes an IPv6 literal in brackets; the lookup takes it without.
@@ -483,7 +627,7 @@ async fn upgraded(
     stream
         .set_nodelay(true)
         .map_err(|_| PreflightFailure::Connect)?;
-    remote_tls::bound_silence(&stream).map_err(|_| PreflightFailure::Connect)?;
+    remote_tls::bound_silence(&stream);
     let ssl = connector
         .configure()
         .map_err(|_| PreflightFailure::Tls)?
@@ -784,5 +928,50 @@ mod tests {
         };
         server.send(Message::Binary(vec![7].into())).await.unwrap();
         assert_eq!(reader.await.unwrap().unwrap(), 7);
+    }
+
+    /// On-demand probe sends one WebSocket Ping with no periodic timer and
+    /// succeeds when the peer answers Pong; fails at deadline when silent (#580).
+    #[tokio::test]
+    async fn probe_ping_answers_on_pong_and_times_out_when_silent() {
+        let (client, mut server) = pair().await;
+        let probe = WebSocketProbe::default();
+        let mut client = WebSocketCarrier::without_keepalive(client).with_probe(probe.clone());
+        let reader = tokio::spawn(async move {
+            let mut byte = [0; 1];
+            let _ = client.read(&mut byte).await;
+        });
+        let responder = tokio::spawn(async move {
+            if let Some(Ok(Message::Ping(payload))) = server.next().await {
+                let _ = server.send(Message::Pong(payload)).await;
+            }
+            server
+        });
+        assert!(probe.ping_within(Duration::from_secs(1)).await);
+        let _server = responder.await.unwrap();
+        // Now the server is silent (never reads or answers): probe times out.
+        assert!(!probe.ping_within(Duration::from_millis(80)).await);
+        reader.abort();
+    }
+
+    /// J1552 P1-1: a Pong recorded concurrently on another worker thread must
+    /// never be lost between snapshot and await in `WebSocketProbe::ping_within`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn probe_ping_never_loses_concurrent_pong_on_multi_thread_runtime() {
+        let probe = WebSocketProbe::default();
+        for _ in 0..200 {
+            let responder_probe = probe.clone();
+            let responder = tokio::spawn(async move {
+                while !responder_probe.take_ping_request() {
+                    tokio::task::yield_now().await;
+                }
+                responder_probe.record_answer();
+            });
+            assert!(
+                probe.ping_within(Duration::from_millis(200)).await,
+                "concurrent Pong must wake ping_within without lost-wakeup timeout"
+            );
+            responder.await.unwrap();
+        }
     }
 }

@@ -50,6 +50,9 @@ mod login_records;
 pub mod logins;
 #[cfg(all(feature = "remote", any(test, feature = "native-streams")))]
 mod native_dispatch;
+/// Host network-change watcher (Linux netlink and macOS routing socket) (#580).
+#[cfg(feature = "remote")]
+mod network_watch;
 pub mod plugin_control;
 pub mod plugins;
 /// The rootless infraternal agent's control actions for its own root upgrade (D376).

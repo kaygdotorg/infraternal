@@ -370,6 +370,15 @@ fn recording_worker_with_replace_hook(
                 | WorkerCommand::SetRelayRouteMtu { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
+                #[cfg(feature = "relay")]
+                WorkerCommand::RecheckDirect { answered, .. } => {
+                    let _ = answered.send(false);
+                }
+                #[cfg(feature = "relay")]
+                WorkerCommand::Recoveries { reply } => drop(reply),
+                WorkerCommand::RecoveryReport(reply) => {
+                    let _ = reply.send(infraternal_mesh_node::recovery::Report::default());
+                }
                 WorkerCommand::Stop(reply) => {
                     let _ = reply.send(Ok(()));
                     break;

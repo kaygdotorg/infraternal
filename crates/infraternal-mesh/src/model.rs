@@ -229,6 +229,10 @@ pub enum MeshError {
     /// The node is already rotating its key.
     #[error("key rotation already in progress")]
     RotationInProgress,
+    /// A DNS suffix is a name space of the public DNS ([`is_public_suffix`]), so no mesh may
+    /// answer for it.
+    #[error("a public domain cannot be the mesh DNS suffix")]
+    PublicSuffix,
     /// The server node is part of every mesh and cannot be removed.
     #[error("the server cannot be removed")]
     RemoveServer,
@@ -256,17 +260,50 @@ pub enum MeshError {
     NetworkEndpoint,
 }
 
+/// Second-level labels under which country-code domains register names for the public
+/// (`co.uk`, `com.au`, `net.in`). Under a two-letter top label each of these is a registry,
+/// so nobody owns it as a whole.
+const COUNTRY_REGISTRY_LABELS: [&str; 11] = [
+    "ac", "co", "com", "edu", "gob", "gov", "mil", "ne", "net", "or", "org",
+];
+
+/// Whether `suffix` is a name space of the public DNS as a whole, which a mesh must never
+/// answer for (#723). A node routes every name under its mesh suffix to the mesh resolver, so
+/// such a suffix would capture public names.
+///
+/// Three kinds are public:
+/// - one label other than `internal`: every top-level domain is one label, and `internal` is
+///   the label reserved for private networks (D165);
+/// - the `arpa` tree (reverse lookups), except `home.arpa`, which is reserved for home networks;
+/// - a country-code registry name such as `co.uk` ([`COUNTRY_REGISTRY_LABELS`]).
+///
+/// A normal registered domain passes: only its owner knows whether it is theirs (D165 lets the
+/// suffix be any domain of theirs). The registry list is deliberately short and does not try to
+/// cover every public suffix.
+#[must_use]
+pub fn is_public_suffix(suffix: &str) -> bool {
+    let Some((first, rest)) = suffix.split_once('.') else {
+        return suffix != "internal";
+    };
+    if suffix.rsplit('.').next() == Some("arpa") {
+        return suffix != "home.arpa" && !suffix.ends_with(".home.arpa");
+    }
+    rest.len() == 2 && !rest.contains('.') && COUNTRY_REGISTRY_LABELS.contains(&first)
+}
+
 /// Checks a mesh host name (`host` is `true`) or DNS suffix (`host` is `false`).
 ///
 /// A value is made of labels separated by dots. Each label is 1 to 63
 /// characters of lowercase ASCII letters, digits and hyphens, and neither
 /// starts nor ends with a hyphen. The whole value is at most 253 bytes. A host
 /// name is a single label, so it may not contain a dot. A suffix may have
-/// several labels, such as `mesh.example`.
+/// several labels, such as `mesh.example`, and must not be public
+/// ([`is_public_suffix`]).
 ///
 /// # Errors
-/// Returns `InvalidName` for anything that breaks these rules, including
-/// uppercase letters and non-ASCII characters.
+/// Returns `InvalidName` for anything that breaks the label rules, including
+/// uppercase letters and non-ASCII characters, and `PublicSuffix` for a well
+/// formed suffix that belongs to the public DNS.
 pub fn validate_dns(value: &str, host: bool) -> Result<(), MeshError> {
     if value.is_empty() || value.len() > 253 || (host && value.contains('.')) {
         return Err(MeshError::InvalidName);
@@ -282,6 +319,9 @@ pub fn validate_dns(value: &str, host: bool) -> Result<(), MeshError> {
         {
             return Err(MeshError::InvalidName);
         }
+    }
+    if !host && is_public_suffix(value) {
+        return Err(MeshError::PublicSuffix);
     }
     Ok(())
 }

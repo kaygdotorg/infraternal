@@ -1783,3 +1783,119 @@ fn server_leaf_file_persists_the_floor_for_its_own_enrollment_only() {
     std::fs::write(directory.0.join(ServerLeafFile::NAME), b"not a floor\n").unwrap();
     assert_eq!(file.load(), None);
 }
+
+/// Answer one HTTPS request to `localhost` with 204 and hand back what it said.
+#[cfg(all(machine_up, target_os = "linux"))]
+fn one_request_server(
+    key: &PKey<openssl::pkey::Private>,
+) -> (
+    String,
+    X509,
+    std::thread::JoinHandle<Option<String>>,
+    std::sync::mpsc::Sender<()>,
+) {
+    use openssl::ssl::{SslAcceptor, SslMethod};
+    use std::io::{Read, Write};
+
+    let mut certificate = X509::builder().unwrap();
+    certificate.set_version(2).unwrap();
+    let mut name = openssl::x509::X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", "localhost").unwrap();
+    let name = name.build();
+    certificate.set_subject_name(&name).unwrap();
+    certificate.set_issuer_name(&name).unwrap();
+    certificate.set_pubkey(key).unwrap();
+    certificate
+        .set_not_before(&openssl::asn1::Asn1Time::from_unix(1_700_000_000).unwrap())
+        .unwrap();
+    certificate
+        .set_not_after(&openssl::asn1::Asn1Time::from_unix(2_000_000_000).unwrap())
+        .unwrap();
+    let alternative = openssl::x509::extension::SubjectAlternativeName::new()
+        .dns("localhost")
+        .build(&certificate.x509v3_context(None, None))
+        .unwrap();
+    certificate.append_extension(alternative).unwrap();
+    certificate.sign(key, MessageDigest::null()).unwrap();
+    let certificate = certificate.build();
+
+    let mut acceptor = SslAcceptor::mozilla_modern_v5(SslMethod::tls_server()).unwrap();
+    acceptor.set_private_key(key).unwrap();
+    acceptor.set_certificate(&certificate).unwrap();
+    let acceptor = acceptor.build();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let origin = format!(
+        "https://localhost:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let (stop, stopped) = std::sync::mpsc::channel();
+    let served = std::thread::spawn(move || {
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if stopped.try_recv().is_ok() {
+                        return None;
+                    }
+                    // sleep: polls the listener so the test can stop a server nobody dials.
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        };
+        socket.set_nonblocking(false).ok()?;
+        socket.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        let mut stream = acceptor.accept(socket).ok()?;
+        let mut request = Vec::new();
+        let mut chunk = [0; 2048];
+        // The body is one small JSON object, so its closing brace ends the request.
+        while !(request.ends_with(b"}") && request.windows(4).any(|part| part == b"\r\n\r\n")) {
+            let read = stream.read(&mut chunk).ok().filter(|read| *read > 0)?;
+            request.extend_from_slice(&chunk[..read]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")
+            .ok()?;
+        let _ = stream.shutdown();
+        String::from_utf8(request).ok()
+    });
+    (origin, certificate, served, stop)
+}
+
+/// #713: a join whose service never started asks the server to drop its record, as a
+/// command that asks again (#717). A join that finished asks nothing.
+#[cfg(all(machine_up, target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_join_asks_the_server_to_drop_its_record() {
+    for failed in [false, true] {
+        let directory = Directory::new();
+        let data = directory.0.join("data");
+        let key = PKey::generate_ed25519().unwrap();
+        let (origin, https, served, stop) = one_request_server(&key);
+        let der = B64.encode(https.to_der().unwrap());
+        let mut stored = bootstrap_identity(nix::unistd::Uid::effective().as_raw());
+        stored.public_origin = Some(origin);
+        stored.https_der = Some(der.clone());
+        stored.ca_der = der.clone();
+        stored.certificate_der = der;
+        stored.key_der = Zeroizing::new(B64.encode(key.private_key_to_pkcs8().unwrap()));
+        publish(&data, &serde_json::to_vec(&stored).unwrap()).unwrap();
+        let finished = if failed { Err("service") } else { Ok(()) };
+        let settled = crate::up::settle_join(finished, &data, stored.host_id).await;
+        assert_eq!(settled, finished);
+        stop.send(()).ok();
+        let request = served.join().unwrap();
+        if !failed {
+            assert_eq!(request, None, "a finished join keeps its record");
+            continue;
+        }
+        let request = request.expect("the server was asked");
+        assert!(
+            request.starts_with("POST /remote/local-retirement HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(request.contains("prefer: respond-async\r\n"), "{request}");
+        assert!(request.contains("\"unfinished\":true"), "{request}");
+    }
+}

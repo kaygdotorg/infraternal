@@ -90,6 +90,15 @@ impl Backend for ReadyBackend {
 }
 struct RefusedPayload;
 impl PayloadSource for RefusedPayload {
+    /// This stub's programs are fixtures with no release signature.
+    fn trust(
+        &self,
+    ) -> infraternal_plugin_ssh::transport::Operation<
+        '_,
+        infraternal_plugin_ssh::release_check::HostTrust,
+    > {
+        Box::pin(async { Ok(infraternal_plugin_ssh::release_check::HostTrust::Unsigned) })
+    }
     fn get(&self, arch: infraternal_plugin_ssh::probe::Architecture) -> Operation<'_, PathBuf> {
         Box::pin(async move {
             assert!(matches!(
@@ -159,6 +168,15 @@ async fn verification_failure_names_step_and_stops_before_upload() {
 
 struct StalledPayload;
 impl PayloadSource for StalledPayload {
+    /// This stub's programs are fixtures with no release signature.
+    fn trust(
+        &self,
+    ) -> infraternal_plugin_ssh::transport::Operation<
+        '_,
+        infraternal_plugin_ssh::release_check::HostTrust,
+    > {
+        Box::pin(async { Ok(infraternal_plugin_ssh::release_check::HostTrust::Unsigned) })
+    }
     fn get(&self, _: infraternal_plugin_ssh::probe::Architecture) -> Operation<'_, PathBuf> {
         Box::pin(std::future::pending())
     }
@@ -170,6 +188,15 @@ struct ProgressingPayload {
     bytes: tokio::sync::watch::Sender<u64>,
 }
 impl PayloadSource for ProgressingPayload {
+    /// This stub's programs are fixtures with no release signature.
+    fn trust(
+        &self,
+    ) -> infraternal_plugin_ssh::transport::Operation<
+        '_,
+        infraternal_plugin_ssh::release_check::HostTrust,
+    > {
+        Box::pin(async { Ok(infraternal_plugin_ssh::release_check::HostTrust::Unsigned) })
+    }
     fn progress(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
         Some(self.bytes.subscribe())
     }
