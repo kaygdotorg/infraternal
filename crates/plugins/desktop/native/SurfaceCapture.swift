@@ -412,6 +412,12 @@ final class SurfaceCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    /// Waits for any in-flight picture from before parking. Call from the
+    /// IPC reader before its resume reply, so the main run loop stays free.
+    func fenceParkedPictures() {
+        if mailbox.withLock({ !viewing && !stopped }) { encodingQueue.sync {} }
+    }
+
     /// Stops the capture and encoder. Returns `true` only for the call that actually retired it, so
     /// exactly one caller reports a terminal error. Safe to call repeatedly and from any thread.
     @discardableResult func stop() -> Bool {

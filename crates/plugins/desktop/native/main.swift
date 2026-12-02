@@ -330,10 +330,10 @@ private final class Session {
         case 11:
             guard geometry != nil || screen != nil, let active = body["active"] as? Bool else { throw HelperFailure.invalid }
             geometry?.setViewerActive(active)
-            surface?.setViewerActive(active)
             if active {
                 if geometry != nil { startFollowingWindow() }
             } else {
+                surface?.setViewerActive(false)
                 timer?.invalidate(); timer = nil
             }
             return (68,["state":"on","viewer":active])
@@ -390,10 +390,16 @@ DispatchQueue.global(qos:.userInteractive).async {
                 } else {
                     var reply: (UInt8,[String: Any])?
                     var failure: Error?
+                    var resumingSurface: SurfaceCapture?
                     var dispatched: UInt64 = 0
                     DispatchQueue.main.sync {
                         if received != 0 { dispatched = nanos(mach_absolute_time()) }
-                        do { reply = try session.command(kind,body) } catch { failure = error }
+                        do {
+                            reply = try session.command(kind,body)
+                            if kind == 11, body["active"] as? Bool == true {
+                                resumingSurface = session.surface
+                            }
+                        } catch { failure = error }
                     }
                     if received != 0 {
                         // One content-free write keeps concurrent capture receipts intact.
@@ -402,7 +408,9 @@ DispatchQueue.global(qos:.userInteractive).async {
                     }
                     if let failure { throw failure }
                     guard let reply else { throw HelperFailure.unavailable }
+                    resumingSurface?.fenceParkedPictures()
                     try sendPacket(reply.0,try json(reply.1))
+                    resumingSurface?.setViewerActive(true)
                     // Start the asynchronous stream only after its solicited geometry
                     // reply. Unsolicited video must never satisfy a Start exchange.
                     DispatchQueue.main.sync {

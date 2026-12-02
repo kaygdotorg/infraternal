@@ -615,6 +615,48 @@ mod startup_recovery_tests {
 
     static NEXT: AtomicU64 = AtomicU64::new(1);
 
+    /// An IDR queued before the park reply must not be the picture on resume.
+    #[test]
+    fn first_resumed_surface_picture_crosses_the_resume_boundary() {
+        let root = std::env::temp_dir().join(format!(
+            "surface-resume-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).expect("create private fixture directory");
+        let path = root.join("native");
+        std::os::unix::fs::symlink(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/surface-first-picture.py"),
+            &path,
+        )
+        .expect("link companion");
+        let mut native = Native::spawn_surface(&path).expect("start companion");
+        native.call(Kind::Start, b"{}").expect("create capture");
+        let receive = |native: &mut Native| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Some(frame) = native.surface_video().expect("read surface picture") {
+                    return frame;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "surface picture was not delivered"
+                );
+            }
+        };
+        receive(&mut native);
+        set_surface_viewer(&mut native, false).expect("park viewer");
+        set_surface_viewer(&mut native, true).expect("resume viewer");
+        let resumed = receive(&mut native);
+        drop(native);
+        fs::remove_dir_all(root).expect("remove private fixture directory");
+        assert_eq!(
+            resumed.get(..8),
+            Some(3_u64.to_be_bytes().as_slice()),
+            "the first resumed IDR was encoded before the park boundary",
+        );
+    }
+
     /// Repairs a missing startup keyframe before forwarding native video.
     #[test]
     fn delta_before_startup_keyframe_requests_repair_before_delivery() {
@@ -791,15 +833,7 @@ fn produce_surface(
     while !stop.load(Ordering::Acquire) {
         let active = viewing.active();
         if active != native_viewing {
-            let body = if active {
-                br#"{"active":true}"#.as_slice()
-            } else {
-                br#"{"active":false}"#.as_slice()
-            };
-            let (kind, _) = native.call(Kind::Viewer, body)?;
-            if kind != Kind::State {
-                return Err(io::Error::other("Desktop viewer change was refused."));
-            }
+            set_surface_viewer(&mut native, active)?;
             native_viewing = active;
             recovery = SurfaceRecovery::new();
         }
@@ -853,6 +887,23 @@ fn produce_surface(
             recovery.request();
         }
     }
+    Ok(())
+}
+
+/// Sends the viewer transition to the private capture companion.
+fn set_surface_viewer(native: &mut Native, active: bool) -> io::Result<()> {
+    let body = if active {
+        br#"{"active":true}"#.as_slice()
+    } else {
+        br#"{"active":false}"#.as_slice()
+    };
+    let (kind, _) = native.call(Kind::Viewer, body)?;
+    if kind != Kind::State {
+        return Err(io::Error::other("Desktop viewer change was refused."));
+    }
+    // The resume reply follows all parked output and precedes the new IDR.
+    // Frames found while reading the reply belong to the previous viewer.
+    native.discard_surface_video();
     Ok(())
 }
 
