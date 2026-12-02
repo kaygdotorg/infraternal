@@ -6,12 +6,35 @@
 //! keeps that person's durable intent unconfirmed and retries. Unrelated people
 //! remain permitted. Accepted work survives caller cancellation and retries until
 //! durable. Idle registries retain no worker, descriptors or retry timer.
+//!
+//! A failed person waits before the next attempt, longer each time up to a cap, and
+//! only that person waits: the worker takes the next person whose wait is over, and
+//! sleeps until the earliest wait ends (or a new person arrives) when none is ready.
 use super::{Manager, Path, PathBuf, io};
+use std::time::{Duration, Instant};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, LazyLock, Mutex, Weak},
 };
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
+
+/// First wait after a failed attempt; each further failure doubles it.
+const FIRST_RETRY: Duration = Duration::from_millis(100);
+/// Longest wait between attempts for one person.
+const LONGEST_RETRY: Duration = Duration::from_secs(30);
+/// Failed attempts after which the revocation is reported as unresolved (once).
+const UNRESOLVED_AFTER: u32 = 6;
+
+/// The wait after `failures` failed attempts: 100 ms, doubling, capped at 30 s.
+fn retry_delay(failures: u32) -> Duration {
+    FIRST_RETRY
+        .saturating_mul(
+            1_u32
+                .checked_shl(failures.saturating_sub(1))
+                .unwrap_or(u32::MAX),
+        )
+        .min(LONGEST_RETRY)
+}
 
 /// Bound security intent metadata independently of the ordinary disk queue.
 pub(super) const CAPACITY: usize = 18;
@@ -42,9 +65,42 @@ struct State {
     queue: VecDeque<uuid::Uuid>,
     /// Submission starts exactly one owner before yielding to the runtime.
     running: bool,
-    /// People whose unprovable login was already reported in the log, so a
-    /// retry every 100 ms does not repeat it.
+    /// People whose unresolved revocation was already reported in the log, so a
+    /// retry does not repeat it.
     reported: std::collections::HashSet<uuid::Uuid>,
+    /// Failed attempts so far and the earliest next attempt, for people that failed.
+    retries: HashMap<uuid::Uuid, (u32, Instant)>,
+}
+
+/// What the worker does next.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    /// Revoke this person now.
+    Run(uuid::Uuid),
+    /// Everyone queued is waiting; look again at this time.
+    Wait(Instant),
+    /// Nothing is queued.
+    Idle,
+}
+
+impl State {
+    /// Take the first queued person whose wait is over, so one person's backoff never delays another.
+    fn next(&mut self, now: Instant) -> Step {
+        let mut earliest: Option<Instant> = None;
+        let mut ready = None;
+        for (index, person) in self.queue.iter().enumerate() {
+            let due = self.retries.get(person).map_or(now, |(_, at)| *at);
+            if due <= now {
+                ready = Some(index);
+                break;
+            }
+            earliest = Some(earliest.map_or(due, |current| current.min(due)));
+        }
+        if let Some(person) = ready.and_then(|index| self.queue.remove(index)) {
+            return Step::Run(person);
+        }
+        earliest.map_or(Step::Idle, Step::Wait)
+    }
 }
 
 /// One configured state root, never a root supplied by a remote request.
@@ -53,6 +109,8 @@ struct Registry {
     root: PathBuf,
     /// Short synchronous sections publish denial before any await.
     state: Mutex<State>,
+    /// Wakes a worker that is waiting for backoff when another person arrives.
+    wake: Notify,
 }
 
 /// Weak entries avoid retaining finished test or retired configuration roots.
@@ -96,6 +154,7 @@ pub(super) async fn submit(
             let registry = Arc::new(Registry {
                 root: root.to_owned(),
                 state: Mutex::default(),
+                wake: Notify::new(),
             });
             registries.insert(root.to_owned(), Arc::downgrade(&registry));
             registry
@@ -133,6 +192,8 @@ pub(super) async fn submit(
     if start {
         // Detach only the single bounded owner; leaving a receipt cannot cancel refusal.
         drop(tokio::spawn(run(registry)));
+    } else {
+        registry.wake.notify_one();
     }
     loop {
         let result = receipt.borrow_and_update().clone();
@@ -148,25 +209,37 @@ pub(super) async fn submit(
 /// every receipt has been dropped or all finite callers have exhausted retries.
 async fn run(registry: Arc<Registry>) {
     loop {
-        let work = {
+        let step = {
             let mut state = registry
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(person) = state.queue.pop_front() {
-                state
-                    .pending
-                    .get(&person)
-                    .cloned()
-                    .map(|intent| (person, intent))
-            } else {
+            let step = state.next(Instant::now());
+            if step == Step::Idle {
                 state.running = false;
-                None
             }
+            step
         };
-        let Some((person, intent)) = work else {
-            return;
+        let person = match step {
+            Step::Idle => return,
+            Step::Wait(until) => {
+                // The only timer: it ends at the earliest retry, or when a new person arrives.
+                tokio::select! {
+                    () = tokio::time::sleep_until(until.into()) => {}
+                    () = registry.wake.notified() => {}
+                }
+                continue;
+            }
+            Step::Run(person) => person,
         };
+        let intent = {
+            let state = registry
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.pending.get(&person).cloned()
+        };
+        let Some(intent) = intent else { continue };
         let result = super::revoke_once(
             &registry.root,
             intent.manager,
@@ -175,7 +248,6 @@ async fn run(registry: Arc<Registry>) {
             intent.report,
         )
         .await;
-        let failed = result.is_err();
         // Remove a completed intent before waking callers: an immediate explicit
         // restoration must observe completed cleanup. Disk is already durable.
         {
@@ -183,28 +255,32 @@ async fn run(registry: Arc<Registry>) {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if failed {
+            if let Err(error) = &result {
+                let failures = state.retries.get(&person).map_or(0, |(count, _)| *count) + 1;
+                state
+                    .retries
+                    .insert(person, (failures, Instant::now() + retry_delay(failures)));
                 state.queue.push_back(person);
-                if result.as_ref().is_err_and(super::UnprovableLogin::of)
-                    && state.reported.insert(person)
-                {
+                let unprovable = super::UnprovableLogin::of(error);
+                if (unprovable || failures >= UNRESOLVED_AFTER) && state.reported.insert(person) {
+                    // The person stays denied; the host's administrator may need to act.
                     eprintln!(
-                        "Revoking host access for person {}: {}",
+                        "Revoking host access for person {} is unresolved after {failures} \
+                         attempt{}: {error}. The person stays denied; retrying at most every {} s.",
                         person.simple(),
-                        super::UnprovableLogin
+                        if failures == 1 { "" } else { "s" },
+                        LONGEST_RETRY.as_secs(),
                     );
                 }
             } else {
                 state.pending.remove(&person);
                 state.reported.remove(&person);
+                state.retries.remove(&person);
             }
         }
         intent.reply.send_replace(Some(
             result.map_err(|error| (error.kind(), error.to_string())),
         ));
-        if failed {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
     }
 }
 
@@ -219,4 +295,36 @@ pub(super) fn retained(root: &Path) -> usize {
             let state = registry.state.lock().unwrap();
             state.pending.len()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wait doubles from 100 ms and stops growing at 30 s.
+    #[test]
+    fn retry_delay_doubles_and_is_capped() {
+        assert_eq!(retry_delay(1), Duration::from_millis(100));
+        assert_eq!(retry_delay(2), Duration::from_millis(200));
+        assert_eq!(retry_delay(9), Duration::from_millis(25_600));
+        assert_eq!(retry_delay(10), LONGEST_RETRY);
+        assert_eq!(retry_delay(1_000), LONGEST_RETRY);
+    }
+
+    /// A person that keeps failing neither delays a new person nor causes a wakeup before its wait ends.
+    #[test]
+    fn a_person_in_backoff_never_delays_another_and_sleeps_until_due() {
+        let now = Instant::now();
+        let (stuck, fresh) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let mut state = State::default();
+        let due = now + retry_delay(10);
+        state.retries.insert(stuck, (10, due));
+        state.queue.push_back(stuck);
+        assert_eq!(state.next(now), Step::Wait(due));
+        state.queue.push_back(fresh);
+        assert_eq!(state.next(now), Step::Run(fresh));
+        assert_eq!(state.next(now), Step::Wait(due));
+        assert_eq!(state.next(due), Step::Run(stuck));
+        assert_eq!(state.next(due), Step::Idle);
+    }
 }
