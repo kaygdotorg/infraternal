@@ -431,6 +431,8 @@ export class TerminalClient {
   private parserReplies: string[] | undefined;
   private parserReplyLength = 0;
   private renderIdleTimer = 0;
+  /** Monotonic deadline of the latest activity, including output queued behind a write. */
+  private renderIdleUntil = 0;
   /** Set by writes and consumed by the next renderer pass; link parsing itself waits for an idle callback. */
   private linkRowsArmed = false;
   private linkBufferType: string | undefined;
@@ -3299,10 +3301,17 @@ export class TerminalClient {
   /** Keeps Ghostty drawing only through active input/output and its settling window. */
   private wakeTerminal(): void {
     if (this.closed || this.suspended || this.frozen || this.pageHidesOutput()) return;
-    window.clearTimeout(this.renderIdleTimer);
-    this.renderIdleTimer = window.setTimeout(() => this.pauseTerminal(), RENDER_IDLE_MS);
+    this.renderIdleUntil = performance.now() + RENDER_IDLE_MS;
+    if (this.renderIdleTimer === 0) this.renderIdleTimer = window.setTimeout(this.onRenderIdle, RENDER_IDLE_MS);
     this.ghostty.startRenderLoop();
   }
+
+  /** Rearms after more activity without canceling and creating a timer for every output frame. */
+  private readonly onRenderIdle = (): void => {
+    const remaining = Math.ceil(this.renderIdleUntil - performance.now());
+    if (remaining > 0) this.renderIdleTimer = window.setTimeout(this.onRenderIdle, remaining);
+    else this.pauseTerminal();
+  };
 
   /** Parks Ghostty's private render loop and steady cursor after the settling window. */
   private pauseTerminal(): void {
