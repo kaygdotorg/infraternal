@@ -1,32 +1,41 @@
 # Sign-out on direct connections, and how long a grant key lives (design note)
 
-**Job:** J1527 · **Issue:** #580 · **Status:** design note for the owner. Nothing
-here is built. It answers two review points of J1565 on
+**Job:** J1527 · **Issue:** #580 · **Status:** design note for the owner. Part 1
+is a report: the certificate stays at 7 days. Part 2 is built provisionally
+(contract §7). It answers two review points of J1565 on
 `contracts/node-service.md`.
 
 ## Part 1. A shorter grant key (report, no build)
 
 ### What the window is today
 
-A grant key certificate lives 7 days, starts 1 day early (clock differences) and
-is renewed at half life while the CA is unlocked (3.5 days). A node checks the
-certificate that comes inside each permission against the CA it pins, so there
-is no list to keep current and no way to revoke one key. A stolen grant key
-signs permissions for any person on any node until its `notAfter`: up to 6 days
-after the theft. The theft needs the server's 0600 key file, which is the server
-already compromised; the key file is the part a locked CA (D168) does not
-protect.
+A grant key certificate is valid 7 days from `notBefore`, which is set up to one
+day early (clock differences), and it is renewed at half life (3.5 days) while
+the CA is unlocked. `notAfter` is normally 6 days after issue and never more
+than 7: the backdate is cut short when the issuing certificate or the previous
+grant key starts later than a day ago. A node checks the certificate that comes
+inside each permission against the CA it pins, so there is no list to keep
+current and no way to revoke one key. A stolen grant key signs permissions for
+any person on any node until `notAfter`: up to 6 days after the theft normally,
+7 at most, plus the node's 60 seconds of clock difference. The theft needs the
+server's 0600 key file, which is the server already compromised; the key file
+is the part a locked CA (D168) does not protect.
 
 ### A 24 hour certificate, renewed at half life (12 h)
 
 | What | 7 days (today) | 24 hours, renewal at 12 h |
 |---|---|---|
-| Window after a theft | up to 6 days | up to 24 h |
+| Window after a theft | normally 6 days, 7 at most | up to 24 h, minus the backdate it keeps |
 | New direct sessions while the CA stays locked | up to 3.5 days after the last renewal | up to 12 h |
 | Admitted connections when the coordinator is away | unchanged: expiry limits admission only | unchanged |
 | Node code and wire format | none | none: the node already checks the embedded certificate at admission time |
 | Renewal work | one Ed25519 signature every 3.5 days | one every 12 h; negligible |
-| Backdating (clock differences) | 1 day | keep 1 day; it does not affect the window after a theft because `notAfter` is what limits it |
+
+The backdate must be computed from the lifetime. With 24 hours of validity and
+the present 24 hour backdate, `notAfter` would equal the issue time and the key
+would be expired at once. A 24 hour key needs a short backdate (the clock
+difference the nodes allow, 60 seconds, plus a margin), and then the window
+after a theft is about 24 hours.
 
 The cost is the second row. When the server restarts and nobody unlocks the CA
 for more than 12 hours, `session.permit` has no valid key, and clients use the
@@ -36,14 +45,16 @@ minutes) still gets in. What stops is only the start of **new** direct sessions
 in that gap. That fits D416: the direct path is an addition, and the server path
 remains the fallback.
 
-One thing must change with a shorter key: a permission must never outlive the
-certificate that signed it, or a node would refuse a permission that looks
-valid. The signer already caps a permission at the sign-in session; it must
-also cap it at the certificate's `notAfter`. That is one `min` in the signer.
+The signer already caps a permission at the certificate's `notAfter`, so a
+permission never outlives the key that signed it.
 
-**Recommendation:** 24 hours, renewed at 12 hours, 1 day backdate. A revocation
-list is not an option: a node that cannot reach the coordinator could never learn
-of it, and a list that is only sometimes current is not a control.
+**Decision taken for now (J1590): keep 7 days.** The CA may stay locked for
+longer than 12 hours, and the gap then stops new direct sessions. The contract
+states the real window. **Recommendation to the owner:** a shorter certificate
+is the control for the theft window; if the owner wants it, take 24 hours with
+a backdate of two minutes and renewal at 12 hours. A revocation list is not an
+option: a node that cannot reach the coordinator could never learn of it, and a
+list that is only sometimes current is not a control.
 
 ## Part 2. Sign-out ends direct connections (smallest design)
 
@@ -52,7 +63,7 @@ of it, and a list that is only sometimes current is not a control.
 | Event | Server path | Direct path today |
 |---|---|---|
 | Sign-out, connection already open | closed at once | open until the shell ends or either side drops |
-| Sign-out, new connection with a permission already issued | refused at once | accepted for up to 960 s (900 s + 60 s skew) |
+| Sign-out, new connection with a permission already issued | refused at once | accepted for up to 960 s by the node's clock (900 s + 60 s skew), 1,020 s of real time when its clock is 60 s slow |
 
 ### Smallest change
 
@@ -61,9 +72,11 @@ of it, and a list that is only sometimes current is not a control.
    token_hash)`. It names the sign-in without letting a node learn the token.
    Slice 2 is not deployed, so the payload can still change (`deny_unknown_fields`
    refuses it on older nodes).
-2. **The server remembers where it signed.** A small table, `node_permits
-   (sign_in, host, expires_at)`, one row for each permit issued, deleted once its
-   expiry plus the skew has passed. It tells the server which nodes to tell.
+2. **The server remembers where it signed, for the sign-in's life.** As built,
+   the memory is the server process's (a map from `sign_in` to the nodes and the
+   login grant each was issued for). A permission's expiry does not delete it:
+   an admitted connection outlives its permission, so the record lasts until
+   the sign-in ends. A table that survives a restart is the step after.
 3. **The server pushes one call.** When a sign-in ends (sign-out, expiry or
    removal of the person), the server sends `node.sign_in.end {"sign_in": "<hex>"}`
    on each of those hosts' existing control channel, the same path and the same
@@ -80,9 +93,8 @@ of it, and a list that is only sometimes current is not a control.
 ### When the node cannot be reached
 
 - The push is best effort and idempotent. The server keeps the undelivered
-  `node.sign_in.end` for each host in the same table and sends it when the host's
-  link comes back. It drops the row when delivered or when the host is removed.
-  Memory is one row for each sign-in and host that is out of reach.
+  `node.sign_in.end` for each host and retries it (5 s, 30 s, 5 min, then every
+  30 min, for 24 h). Memory is one entry for each sign-in and host out of reach.
 - **Bound while partitioned from the server:**
   - New connection with a permission already issued: at most 960 s after the
     sign-out (its own expiry), as today.

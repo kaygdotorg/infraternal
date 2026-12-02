@@ -27,9 +27,17 @@ Words: the **grant key** signs. A **permission** is the signed statement. A
   extended key usage `1.3.6.1.5.5.7.3.36` (document signing, RFC 9336) and
   nothing else, and exactly one subject alternative name:
   `URI:urn:infraternal:grant-key`.
-- Valid 7 days. `notBefore` is set one day early for clock differences. The
-  coordinator issues a new one at half life, and on every CA unlock. It never
-  signs a certificate while the CA is locked.
+- Valid 7 days from `notBefore`, which is set up to one day early for clock
+  differences. The coordinator issues a new one at half life, and on every CA
+  unlock. It never signs a certificate while the CA is locked. So `notAfter` is
+  normally 6 days after issue and never more than 7 days after it: the
+  backdate is shortened where the issuing certificate or the previous grant
+  key starts later than a day ago. A stolen grant key therefore signs for up to
+  6 days normally, 7 days at most, plus the node's 60 seconds of clock
+  difference. There is no revocation list. A shorter certificate (24 hours)
+  was weighed and not chosen: the CA may stay locked for longer than 12 hours
+  after a server restart, and then no new direct session could start; see
+  `docs/design/node-sign-out-and-grant-key-lifetime.md`.
 - The coordinator keeps the key in a private file (mode 0600), so a locked CA
   (D168) does not stop new permissions. A restart leaves at least 3 days.
 - No other certificate the CA signs carries this name. A node accepts a
@@ -73,7 +81,11 @@ grant kinds.
 
 - `scopes` is never empty. Each service says what it needs.
 - Times are Unix seconds. `expires_at - issued_at` is at most 900. A node
-  allows 60 seconds of clock difference at both ends.
+  allows 60 seconds of clock difference at both ends. A permission can
+  therefore be admitted up to 960 seconds after it was issued by the node's
+  clock, and up to 1,020 seconds of real time when the node's clock is 60
+  seconds slow. The coordinator also never signs a permission that ends after
+  the grant key's `notAfter`.
 - Expiry limits **admission only**. An admitted connection continues until its
   service ends it, the person's access is revoked on the node, or the
   connection drops (D416: nothing that works stops when the coordinator is
@@ -211,16 +223,33 @@ usable meanwhile, and each item can be changed without touching the rest.
 - **Sign-out closes direct connections.** A permission names the sign-in it was
   issued under (`sign_in`: the first 16 bytes of a domain-separated SHA-256 of
   the stored sign-in hash, never the token). The coordinator remembers which
-  nodes it gave a permission under each sign-in. When a logout ends that
-  sign-in it sends `node.sign_in.end {"sign_in": uuid}` once to each of them, on
-  the node's existing control channel (the trusted server stream, like
-  `terminal.login.revoke`). The node closes every connection admitted under the
-  sign-in; the shell keeps running. It keeps the sign-in on a list for 24
-  hours and refuses any permission that names it. The push is best effort and
-  is not retried. A server restart forgets whom to tell. A node it cannot reach
-  keeps its open connections, and new ones are admitted until their permission
-  expires (at most 960 seconds). The list is in the node's memory. Other ways a
-  sign-in ends (expiry, removal of the person) do not push.
+  nodes it gave a permission under each sign-in, for as long as the sign-in
+  lives, not only until the permission expires: an admitted connection outlives
+  its permission. When the sign-in ends it sends `node.sign_in.end
+  {"sign_in": uuid}` to each of them, on the node's existing control channel
+  (the trusted server stream, like `terminal.login.revoke`). A sign-in ends by
+  logout, by expiry or removal of the person (the coordinator checks every
+  5 seconds that the session still exists), or when the person's login access
+  on that node lost something the permission was issued for (next item). The
+  node closes every connection admitted under the sign-in; the shell keeps
+  running. It keeps the sign-in on a list for 24 hours and refuses any
+  permission that names it. An undelivered end is retried after 5 seconds,
+  30 seconds, 5 minutes and then every 30 minutes, for 24 hours, then dropped.
+  A server restart forgets whom to tell. A node the coordinator cannot reach
+  keeps its open connections until the end arrives, and new ones are admitted
+  until their permission expires (at most 960 seconds by the node's clock). The
+  node's list is in its memory.
+- **A narrowed login rule cuts an admitted session (D242).** The coordinator
+  remembers the login grant each permission was issued for. Every 5 seconds it
+  reads the person's grant on each node again; if the person can no longer
+  become an account they could before (a rule removed, "names match people"
+  turned off, an ownership change), it sends the same `node.sign_in.end` to
+  that node only. The connections close and the shells keep running; the
+  person's permissions for that node are refused and the person signs in again
+  to get a new one, which is refused where access is gone. A grant that only
+  widens cuts nothing. A grant that cannot be read cuts nothing. This is the
+  same rule the server path applies to new logins; the server path does not cut
+  an open terminal on a rule change today, so this is stricter than it.
 - **Permissions last 15 minutes and the client renews them silently.** The
   limit of section 2 stays. A client asks `session.permit` again before its
   permission expires, over the signed-in socket it already holds. Nothing is
