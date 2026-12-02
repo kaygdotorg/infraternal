@@ -63,7 +63,9 @@ interface WindowDefinition {
   readonly kind: string;
   readonly title: string;
   readonly icon: string; // Trusted shared icon markup.
-  readonly route: WindowRoute;
+  readonly route?: WindowRoute;
+  readonly persist?: boolean;
+  readonly navigation?: () => string | undefined;
   mount(context: ViewContext): MountedView | Promise<MountedView>;
 }
 
@@ -74,6 +76,7 @@ interface WindowRoute {
 
 interface MountedView {
   setActive?(active: boolean): void;
+  setVisible?(visible: boolean): void;
   focus?(): void;
   dispose(): void;
 }
@@ -82,18 +85,23 @@ interface ViewContext {
   readonly id: string;
   readonly target: WindowTarget;
   readonly body: HTMLElement;
+  readonly stage: HTMLElement;
   readonly signal: AbortSignal;
   setTitle(title: string, parent?: string): void;
   setHeading(heading?: string): void;
   focus(): void;
+  close(): void;
+  replaceTarget(target: WindowTarget): void;
   open(target: WindowTarget, where?: "current" | "beside" | "separate"): void;
-  link(target: WindowTarget): string;
+  link(target: WindowTarget): string | undefined;
   setCapture(active: boolean): void;
 }
 
 interface WindowRegistry {
   register(definition: WindowDefinition): void;
   get(target: WindowTarget): WindowDefinition | undefined;
+  inSection(section: SectionId): readonly WindowDefinition[];
+  sections(): readonly SectionId[];
 }
 ```
 
@@ -113,6 +121,10 @@ changing target, changing arrangement or ending the signed-in UI aborts
 the signal and disposes the instance. A late async mount is disposed as
 soon as it resolves. Disposal releases the view and its listeners. A
 terminal session ends only through its existing explicit close action.
+A route-less window opens provisionally. It stays out of the saved view
+and the address. Once the service gives it a stable target,
+`replaceTarget` promotes it and retains its mounted body. A window with a
+route and `persist: false` can be linked during the resource's lifetime.
 The shell releases capture if the captured window loses focus. The view
 owns terminal input and existing transport hooks.
 
@@ -128,7 +140,7 @@ mount. Access comes from the same live service as the view.
 | Target | Address |
 | --- | --- |
 | Console inventory | `#/console` |
-| Terminal session | `#/console/terminal/<session-id>` |
+| Terminal session | `#/console/terminal/<host-id%2Fsession-id>` |
 | App or screen | `#/app-windows/app/<id>` or `#/app-windows/screen/<id>` |
 | Mesh nodes or a node | `#/mesh` or `#/mesh/nodes/<node-id>` |
 | Access rules or a rule | `#/mesh/access-rules` or `#/mesh/access-rules/<rule-id>` |
