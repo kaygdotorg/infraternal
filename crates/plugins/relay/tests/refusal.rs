@@ -22,11 +22,13 @@ const NAME: &str = "relay.mesh.test";
 struct Log(Arc<Mutex<Vec<u8>>>);
 
 impl io::Write for Log {
+    /// Add the formatter's bytes to the shared test buffer.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
+    /// Bytes are already visible in memory after a write.
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
