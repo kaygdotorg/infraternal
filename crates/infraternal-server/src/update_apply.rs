@@ -221,6 +221,37 @@ impl ServerApplier {
             artifact,
         }
     }
+
+    /// Prepare the manual undo under the update lock. Check authority before changing
+    /// files and again before publishing the pointer. Call this from a blocking task.
+    ///
+    /// # Errors
+    /// A public reason if the target changed, authority ended, or preparation failed.
+    pub(crate) fn prepare_rollback(
+        &self,
+        admission: &dyn infraternal_plugin_api::authority::Admission,
+        target: &str,
+    ) -> Result<Undo, &'static str> {
+        let running = std::fs::File::open("/proc/self/exe")
+            .map_err(|_| "the running image could not be read")?;
+        let own = apply::digest(&running)?;
+        let runtime = tokio::runtime::Handle::current();
+        apply::begin_manual_rollback(
+            &self.data,
+            self.artifact,
+            infraternal_plugin_api::VERSION,
+            &own,
+            |previous| {
+                if previous != target {
+                    return Err(infraternal_plugin_release::service::OTHER_VERSION);
+                }
+                let grant = infraternal_plugin_api::authority::ServerAdmin;
+                runtime
+                    .block_on(admission.recheck(&grant))
+                    .map_err(<&str>::from)
+            },
+        )
+    }
 }
 
 impl infraternal_plugin_release::applier::UpdateApplier for ServerApplier {
@@ -255,6 +286,8 @@ impl infraternal_plugin_release::applier::UpdateApplier for ServerApplier {
     /// [`SwitchRequest::Undo`]). No passkey is needed because the CA frame travels with the exec.
     fn rollback(
         &self,
+        admission: Arc<dyn infraternal_plugin_api::authority::Admission>,
+        version: Option<String>,
     ) -> infraternal_plugin_api::Operation<
         '_,
         Result<infraternal_plugin_release::applier::Started, &'static str>,
@@ -266,18 +299,11 @@ impl infraternal_plugin_release::applier::UpdateApplier for ServerApplier {
                 self.artifact,
             )
             .ok_or("there is no earlier version to go back to")?;
-            let (data, artifact) = (self.data.clone(), self.artifact);
+            let applier = Self::new(&self.data, self.artifact);
+            let target = version.unwrap_or_else(|| plan.to_version.clone());
             let undo = tokio::task::spawn_blocking(move || {
-                let running = std::fs::File::open("/proc/self/exe")
-                    .map_err(|_| "the running image could not be read")?;
-                let own = apply::digest(&running)?;
-                let undo = apply::begin_manual_rollback(
-                    &data,
-                    artifact,
-                    infraternal_plugin_api::VERSION,
-                    &own,
-                )?;
-                restore_cli_link(&data, artifact);
+                let undo = applier.prepare_rollback(admission.as_ref(), &target)?;
+                restore_cli_link(&applier.data, applier.artifact);
                 Ok::<_, &'static str>(undo)
             })
             .await

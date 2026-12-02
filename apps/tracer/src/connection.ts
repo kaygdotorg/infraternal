@@ -30,6 +30,9 @@ import {
 
 export const CONTROL_STREAM = 0;
 
+/** The server asks for a new passkey tap when the browser's admin window has closed. */
+export const CONFIRM_AGAIN = "confirm with your passkey again";
+
 /**
  * The server answered an action with a refusal: it does not exist here, the person may not run it, or it could not
  * be done. `reason` is the server's short, generic word for it (`forbidden`, `conflict`, `not found`, ...) when it

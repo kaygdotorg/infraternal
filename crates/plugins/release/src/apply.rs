@@ -718,7 +718,9 @@ pub fn rollback_plan(data: &Path, current: &str, artifact: &str) -> Option<Rollb
 /// The boot pointer moves to the previous release first (a hard link of its image under `releases/`, so a
 /// later update replacing `previous/` cannot leave `current` dangling): a cold start after the undo must run
 /// the version the owner chose. `own_sha256` is the SHA-256 of the running image. A refused exec is undone
-/// with [`cancel_manual_rollback`].
+/// with [`cancel_manual_rollback`]. `authorize` checks the actual target and current caller
+/// with the update lock held after hashing and again before moving the boot pointer,
+/// so authority lost while copying the previous web build stops the rollback.
 /// # Errors
 /// Nothing to go back to, a switch in flight, or the marker or pointer could not be saved.
 pub fn begin_manual_rollback(
@@ -726,6 +728,7 @@ pub fn begin_manual_rollback(
     artifact: &str,
     current: &str,
     own_sha256: &str,
+    mut authorize: impl FnMut(&str) -> Result<(), &'static str>,
 ) -> Result<Undo, &'static str> {
     let updates = data.join("updates");
     let lock = Locked::open(&updates)?;
@@ -737,6 +740,7 @@ pub fn begin_manual_rollback(
         .ok_or("there is no earlier version to go back to")?;
     let image = updates.join("previous").join(artifact);
     let sha256 = digest(&open_private(&image)?)?;
+    authorize(&previous.version)?;
     let saved = "the earlier version could not be prepared";
     // The pointer: releases/<previous>/<image> is a hard link of the kept image.
     let releases = updates.join("releases");
@@ -751,6 +755,7 @@ pub fn begin_manual_rollback(
         crate::web::mirror(&kept_web, &folder.join(crate::web::FOLDER))?;
     }
     sync(&folder).map_err(|()| saved)?;
+    authorize(&previous.version)?;
     point_current(&lock, &previous.version)?;
     let pending = Pending {
         phase: Phase::Rollback,

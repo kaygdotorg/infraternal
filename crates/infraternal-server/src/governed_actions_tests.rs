@@ -121,7 +121,14 @@ impl ReleaseEngine for HeldEngine {
 /// An applier that records which release it was handed instead of switching the process. Its
 /// second field makes a roll back fail.
 #[derive(Default)]
-struct Recorder(Mutex<Vec<String>>, AtomicBool);
+struct Recorder(Mutex<Vec<String>>, AtomicBool, Mutex<Option<RollbackPause>>);
+
+/// Signals when preparation reaches the commit check, then waits for the test to resume.
+type RollbackPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+    crate::update_apply::ServerApplier,
+);
 
 impl Recorder {
     /// Everything handed to the applier so far.
@@ -141,12 +148,29 @@ impl UpdateApplier for Recorder {
             })
         })
     }
-    fn rollback(&self) -> Operation<'_, Result<Started, &'static str>> {
-        if self.1.load(Ordering::Relaxed) {
-            return Box::pin(async { Err(ROLLBACK_FAULT) });
-        }
-        self.0.lock().unwrap().push("rollback".into());
-        Box::pin(async {
+    fn rollback(
+        &self,
+        admission: Arc<dyn infraternal_plugin_api::authority::Admission>,
+        _version: Option<String>,
+    ) -> Operation<'_, Result<Started, &'static str>> {
+        Box::pin(async move {
+            if self.1.load(Ordering::Relaxed) {
+                return Err(ROLLBACK_FAULT);
+            }
+            let pause = self.2.lock().unwrap().take();
+            if let Some((ready, resume, applier)) = pause {
+                ready.send(()).unwrap();
+                resume.await.unwrap();
+                let held = admission.clone();
+                tokio::task::spawn_blocking(move || applier.prepare_rollback(held.as_ref(), OLDER))
+                    .await
+                    .unwrap()?;
+            } else {
+                admission
+                    .recheck(&infraternal_plugin_api::authority::ServerAdmin)
+                    .await?;
+            }
+            self.0.lock().unwrap().push("rollback".into());
             Ok(Started {
                 to: OLDER.into(),
                 lost_since: Some(1_700_000_000),
@@ -1782,4 +1806,82 @@ async fn the_mac_release_check_passes_the_one_authority_check() {
         assert!(!ok, "removed: {action} {answer}");
         assert_eq!(answer["error"], "not permitted", "removed: {action}");
     }
+}
+
+/// A key revoked during rollback preparation cannot commit the rollback.
+#[tokio::test]
+async fn a_revoked_key_cannot_commit_a_prepared_rollback() {
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+
+    let server = server().await;
+    let held = server.held("owner").await;
+    let updates = server.data.join("updates");
+    let previous = updates.join("previous");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&previous)
+        .unwrap();
+    for (name, content) in [
+        (SERVER_IMAGE, b"previous image".to_vec()),
+        (
+            infraternal_plugin_release::apply::DATABASE,
+            b"fixture copy".to_vec(),
+        ),
+        (
+            infraternal_plugin_release::apply::FROM,
+            json!({"version": OLDER, "path": "/fixture/infraternal"})
+                .to_string()
+                .into_bytes(),
+        ),
+    ] {
+        use std::io::Write as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(previous.join(name))
+            .unwrap()
+            .write_all(&content)
+            .unwrap();
+    }
+    let applier = crate::update_apply::ServerApplier::new(&server.data, SERVER_IMAGE);
+    assert_eq!(applier.rollback_plan().unwrap().to, OLDER);
+    let (ready, prepared) = tokio::sync::oneshot::channel();
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    *server.channel.applied.2.lock().unwrap() = Some((ready, paused, applier));
+
+    let action = server.run(
+        "api",
+        &held,
+        "release.update.rollback",
+        json!({"version": OLDER}),
+    );
+    let revoke = async {
+        prepared.await.unwrap();
+        sqlx::query("UPDATE api_keys SET dead=1")
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        resume.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(action, revoke);
+
+    assert_eq!(result, Err("not permitted".to_owned()));
+    assert!(server.channel.applied.seen().is_empty());
+    assert!(!updates.join("current").exists());
+    assert!(
+        !updates
+            .join(infraternal_plugin_release::apply::PENDING)
+            .exists()
+    );
+    assert_eq!(
+        server.changes("api").await,
+        [row(
+            "release.update.rollback",
+            OLDER,
+            "denied",
+            "not_permitted"
+        )]
+    );
 }

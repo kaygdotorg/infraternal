@@ -114,12 +114,12 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    /// The fixed sentence a caller sees. A refused grant and a closed admin window read the same,
-    /// as the web canvas has always shown them; the audit tells them apart.
+    /// The fixed reply a caller sees. Only a missing proof asks the browser to renew its tap.
     #[must_use]
     pub const fn message(self) -> &'static str {
         match self {
-            Self::NotPermitted | Self::ProofRequired => "not permitted",
+            Self::NotPermitted => "not permitted",
+            Self::ProofRequired => crate::CONFIRM_AGAIN,
             Self::Unavailable => "action unavailable",
         }
     }

@@ -10,12 +10,12 @@
  *    an update restarts the server, so the socket drops and events sent meanwhile are not replayed.
  *  - Work in progress (`checking`, `applying`) is this page's own: the server answers a check when it finishes (up to minutes) and an apply
  *    when the switch has started, so the page shows the work from its own flag and lets the next status end it.
- *  - Calls that change something need the owner or an administrator with a passkey tap in the last 15 minutes. A refusal asks for the passkey once, reconnects so
- *    the socket carries it, and tries again; a second refusal is said in a sentence, and the window shows it (never a toast).
+ *  - Calls that change something need the owner or an administrator with a recent passkey tap. When the server requests proof, sign in once, reconnect, and retry.
  *
  * The source is registered only once the first `status` was answered: a person who is neither the owner nor an administrator is refused
  * it, and then the window keeps its "Not available yet" line.
  */
+import { ActionRefused, CONFIRM_AGAIN } from "../../connection";
 import { setUpdatesSource, ROLLBACK_HOURS, type Channel, type UpdateFacts, type UpdateHistoryEntry, type UpdateState, type UpdatesSource } from "./source";
 import { lostSince } from "./words";
 
@@ -99,9 +99,11 @@ export async function connectUpdates(link: UpdatesLink): Promise<UpdatesSource &
   }, () => { void refresh().catch(() => undefined); });
   history = historyOf(((await link.call("release.update.history", {}).catch(() => ({ entries: [] }))) as { entries?: unknown }).entries);
 
-  /** Runs a call that changes something: on a refusal, asks for the passkey once and tries again; a second refusal is final. */
+  /** Runs a call that changes something: on a proof request, asks for the passkey once and tries again; a second refusal is final. */
   const write = async (id: string, input: Record<string, unknown>): Promise<Record<string, unknown>> => {
-    try { return await link.call(id, input); } catch { /* most often a sign-in older than 15 minutes: confirm once, below */ }
+    try { return await link.call(id, input); } catch (error) {
+      if (!(error instanceof ActionRefused) || error.reason !== CONFIRM_AGAIN) throw new Error(sentence(error));
+    }
     try { await link.confirmAndReconnect(); return await link.call(id, input); } catch (error) { throw new Error(sentence(error)); }
   };
 

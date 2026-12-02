@@ -1,5 +1,6 @@
 /** Tests of the live Updates source against a scripted server: what the state means, the history, refusals and the passkey retry. */
 import { describe, expect, test } from "bun:test";
+import { ActionRefused } from "../../connection";
 import { connectUpdates, historyOf, stateOf, type UpdatesLink } from "./live";
 
 /** A fixed time (seconds) the scripted statuses are measured from. */
@@ -14,7 +15,7 @@ function link(answers: Record<string, () => Record<string, unknown>>, refuseFirs
   const l: UpdatesLink = {
     async call(id, input) {
       calls.push([id, input]);
-      if (refused.delete(id)) throw new Error("not permitted");
+      if (refused.delete(id)) throw new ActionRefused(undefined, "confirm with your passkey again");
       const answer = answers[id];
       if (!answer) throw new Error(`no answer for ${id}`);
       return answer();
@@ -67,7 +68,7 @@ describe("the live source", () => {
     await expect(connectUpdates(l.l)).rejects.toThrow();
   });
 
-  test("a topic event repaints; a call that is refused asks for the passkey once and tries again", async () => {
+  test("a topic event repaints; a call that needs renewed proof asks for the passkey once and tries again", async () => {
     let state = status()();
     const l = link({ "release.update.status": () => state, "release.update.history": () => ({ entries: [] }), "release.update.settings": () => state }, ["release.update.settings"]);
     const source = await connectUpdates(l.l);
@@ -82,11 +83,30 @@ describe("the live source", () => {
     expect(l.calls.filter(([id]) => id === "release.update.settings")).toEqual([["release.update.settings", { quiet_minutes: 30 }], ["release.update.settings", { quiet_minutes: 30 }]]);
   });
 
-  test("a second refusal is said in a sentence and Update now shows no work left behind", async () => {
-    const l = link({ "release.update.status": status({ staged: "0.5.0" }), "release.update.history": () => ({ entries: [] }) }, ["release.update.apply"]);
-    const source = await connectUpdates({ ...l.l, call: async (id, input) => { if (id === "release.update.apply") throw new Error("Confirm with your passkey first."); return l.l.call(id, input); } });
-    await expect(source.apply()).rejects.toThrow("Confirm with your passkey first.");
+  test("a second proof refusal ends the retry and clears the local apply state", async () => {
+    const l = link({ "release.update.status": status({ staged: "0.5.0" }), "release.update.history": () => ({ entries: [] }) });
+    const source = await connectUpdates({ ...l.l, call: async (id, input) => {
+      if (id === "release.update.apply") throw new ActionRefused(undefined, "confirm with your passkey again");
+      return l.l.call(id, input);
+    } });
+    await expect(source.apply()).rejects.toThrow("confirm with your passkey again");
+    expect(l.confirmed()).toBe(1);
     expect(source.facts().state).toEqual({ kind: "ready", version: "0.5.0" });
+  });
+
+  test.each([
+    new ActionRefused(undefined, "not permitted"),
+    new ActionRefused(undefined, "action unavailable"),
+    new Error("connection closed"),
+    new Error("confirm with your passkey again"),
+  ])("a refusal or transport error without a server proof request does not prompt: %s", async (error) => {
+    const l = link({ "release.update.status": status(), "release.update.history": () => ({ entries: [] }) });
+    const source = await connectUpdates({ ...l.l, call: async (id, input) => {
+      if (id === "release.update.settings") throw error;
+      return l.l.call(id, input);
+    } });
+    await expect(source.setQuietMinutes(30)).rejects.toThrow(error instanceof ActionRefused ? error.reason : error.message);
+    expect(l.confirmed()).toBe(0);
   });
 
   test("automatic updates are on unless the server says off; the switch sends the settings action and reads the state again", async () => {

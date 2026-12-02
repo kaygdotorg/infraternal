@@ -249,6 +249,12 @@ impl Gate {
         }
     }
 
+    /// Window shared by browser admission and every commit recheck. J1576 supplies the
+    /// running Auth's configured duration here when it lands.
+    const fn admin_window_seconds() -> i64 {
+        ADMIN_WINDOW_SECONDS
+    }
+
     /// The check itself, inside the caller's writer transaction. Returns the account the call
     /// acts for.
     async fn verify(
@@ -285,10 +291,15 @@ impl Gate {
                 match action.proof() {
                     Proof::Live => {}
                     Proof::AdminWindow => {
-                        let fresh =
-                            fresh_session_tx(tx, token_hash, person, now, ADMIN_WINDOW_SECONDS)
-                                .await
-                                .map_err(unavailable)?;
+                        let fresh = fresh_session_tx(
+                            tx,
+                            token_hash,
+                            person,
+                            now,
+                            Self::admin_window_seconds(),
+                        )
+                        .await
+                        .map_err(unavailable)?;
                         if !fresh {
                             return Err(Refusal::ProofRequired);
                         }

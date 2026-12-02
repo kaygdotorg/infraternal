@@ -845,12 +845,17 @@ impl infraternal_plugin_release::applier::UpdateApplier for Recorder {
     }
     fn rollback(
         &self,
+        admission: Arc<dyn infraternal_plugin_api::authority::Admission>,
+        _version: Option<String>,
     ) -> infraternal_plugin_api::Operation<
         '_,
         Result<infraternal_plugin_release::applier::Started, &'static str>,
     > {
-        self.0.lock().unwrap().push("rollback".into());
-        Box::pin(async {
+        Box::pin(async move {
+            admission
+                .recheck(&infraternal_plugin_api::authority::ServerAdmin)
+                .await?;
+            self.0.lock().unwrap().push("rollback".into());
             Ok(infraternal_plugin_release::applier::Started {
                 to: OLD.into(),
                 lost_since: Some(1_700_000_000),
@@ -925,7 +930,11 @@ async fn owner_controls_need_a_fresh_owner_and_reach_the_applier() {
         ("release.update.settings", "{\"quiet_minutes\":30}".into()),
     ] {
         let input: &'static [u8] = Box::leak(input.into_bytes().into_boxed_slice());
-        assert_eq!(call(action, input).await, Err("not permitted"), "{action}");
+        assert_eq!(
+            call(action, input).await,
+            Err(infraternal_plugin_api::CONFIRM_AGAIN),
+            "{action}"
+        );
     }
     assert!(recorder.0.lock().unwrap().is_empty());
     sqlx::query("UPDATE sessions SET fresh=unixepoch()")

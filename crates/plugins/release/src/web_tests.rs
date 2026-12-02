@@ -414,7 +414,7 @@ fn an_update_installs_its_web_build_and_a_roll_back_brings_the_previous_one_back
     )
     .unwrap();
     drop(from);
-    crate::apply::begin_manual_rollback(&data, IMAGE, B, &"bb".repeat(32)).unwrap();
+    crate::apply::begin_manual_rollback(&data, IMAGE, B, &"bb".repeat(32), |_| Ok(())).unwrap();
     assert_eq!(
         std::fs::read(updates.join("current/web/index.html")).unwrap(),
         b"web-a",

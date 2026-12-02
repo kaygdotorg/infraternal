@@ -273,9 +273,10 @@ impl ReleaseService {
                 .bind(&setting.channel).bind(&setting.channel).execute(&mut *tx).await.map_err(|_| "release unavailable")?;
             // Writes may trigger authority changes. Recheck owner/freshness after the write, where rollback still protects the setting.
             if let Some(host) = host {
-                let owner: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
+                let live_admin: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM sessions JOIN users ON users.id=sessions.user_id WHERE sessions.token_hash=? AND users.id=? AND (users.owner=1 OR users.admin=1) AND sessions.unlocked=1 AND sessions.expires>unixepoch())",
                 )
+                .bind(host.token_hash())
                 .bind(host.user_id())
                 .fetch_one(&mut *tx)
                 .await
@@ -284,18 +285,20 @@ impl ReleaseService {
                     .fetch_one(&mut *tx)
                     .await
                     .map_err(|_| "release unavailable")?;
-                if !owner
-                    || !infraternal_plugin_api::fresh_session_tx(
-                        &mut tx,
-                        host.token_hash(),
-                        host.user_id(),
-                        now,
-                        infraternal_plugin_api::ADMIN_WINDOW_SECONDS,
-                    )
-                    .await
-                    .map_err(|_| "release unavailable")?
-                {
+                if !live_admin {
                     return Err("not permitted");
+                }
+                if !infraternal_plugin_api::fresh_session_tx(
+                    &mut tx,
+                    host.token_hash(),
+                    host.user_id(),
+                    now,
+                    infraternal_plugin_api::ADMIN_WINDOW_SECONDS,
+                )
+                .await
+                .map_err(|_| "release unavailable")?
+                {
+                    return Err(infraternal_plugin_api::CONFIRM_AGAIN);
                 }
             }
             tx.commit().await.map_err(|_| "release unavailable")?;
@@ -440,7 +443,7 @@ impl ReleaseService {
         if action == UPDATE_ROLLBACK.id {
             let Versioned { version } = parse_versioned(input).map_err(|_| "invalid input")?;
             self.confirm_rollback(version.as_deref(), admission.surface())?;
-            let started = self.applier.rollback().await?;
+            let started = self.applier.rollback(admission.clone(), version).await?;
             admission.name_target(started.to.clone());
             return to_json(started);
         }
@@ -680,7 +683,7 @@ pub async fn quiet_minutes(pool: &SqlitePool) -> u32 {
 const NAME_THE_VERSION: &str =
     "name the version to go back to as confirmation; the update status shows it";
 /// Why a roll back naming another version than the plan's is refused.
-const OTHER_VERSION: &str = "a roll back would restore a different version";
+pub const OTHER_VERSION: &str = "a roll back would restore a different version";
 
 /// The status reason when the saved channel is neither stable nor edge.
 const NO_CHANNEL: &str = "no valid release channel is set; choose stable or edge";

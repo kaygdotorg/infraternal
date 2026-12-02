@@ -413,7 +413,7 @@ async fn authority_is_rechecked_after_the_setting_write_before_commit() {
                 Some(&Host)
             )
             .await,
-        Err("not permitted")
+        Err(infraternal_plugin_api::CONFIRM_AGAIN)
     );
     assert_eq!(
         service.call(CHANNEL_GET.id, b"{}", None).await.unwrap()["channel"],

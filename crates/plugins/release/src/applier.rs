@@ -10,8 +10,9 @@
 //! sentence and reports nothing to roll back. The owner controls therefore ship without being
 //! able to change anything, which is the safe default.
 use crate::update::Confirmed;
-use infraternal_plugin_api::Operation;
+use infraternal_plugin_api::{Operation, authority::Admission};
 use serde::Serialize;
+use std::sync::Arc;
 
 /// Why apply and rollback refuse while S4 is not part of this build.
 pub const NOT_BUILT: &str = "applying updates is not available in this build yet";
@@ -48,11 +49,15 @@ pub trait UpdateApplier: Send + Sync {
     /// A fixed public sentence saying why nothing was started.
     fn apply(&self, release: Confirmed) -> Operation<'_, Result<Started, &'static str>>;
 
-    /// Go back to the previous version with the pre-update database copy (D295). It needs no
-    /// passkey: the CA frame travels with the warm restart.
+    /// Go back to the previous version with the pre-update database copy (D295).
+    /// Recheck `admission` and any named version after preparation, before changing rollback state.
     /// # Errors
     /// A fixed public sentence saying why nothing was started (for example, nothing to go back to).
-    fn rollback(&self) -> Operation<'_, Result<Started, &'static str>>;
+    fn rollback(
+        &self,
+        admission: Arc<dyn Admission>,
+        version: Option<String>,
+    ) -> Operation<'_, Result<Started, &'static str>>;
 
     /// What [`UpdateApplier::rollback`] would do now, or `None` when there is nothing to go back to.
     fn rollback_plan(&self) -> Option<RollbackPlan>;
@@ -65,7 +70,11 @@ impl UpdateApplier for Unavailable {
     fn apply(&self, _release: Confirmed) -> Operation<'_, Result<Started, &'static str>> {
         Box::pin(async { Err(NOT_BUILT) })
     }
-    fn rollback(&self) -> Operation<'_, Result<Started, &'static str>> {
+    fn rollback(
+        &self,
+        _admission: Arc<dyn Admission>,
+        _version: Option<String>,
+    ) -> Operation<'_, Result<Started, &'static str>> {
         Box::pin(async { Err(NOT_BUILT) })
     }
     fn rollback_plan(&self) -> Option<RollbackPlan> {

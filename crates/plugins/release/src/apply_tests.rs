@@ -698,7 +698,7 @@ fn a_manual_rollback_goes_through_the_same_undo_as_a_failed_trial() {
         None,
         "the kept version is the running one"
     );
-    let undo = begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32)).unwrap();
+    let undo = begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32), |_| Ok(())).unwrap();
     assert_eq!(undo.path, Path::new("/opt/a/infraternal"));
     assert_eq!(undo.sha256, apply_digest(b"image-a"));
     assert!(in_flight(&data.0));
@@ -732,12 +732,36 @@ fn a_manual_rollback_goes_through_the_same_undo_as_a_failed_trial() {
     );
 }
 
+/// Lost authority during rollback preparation leaves the boot pointer and marker alone.
+#[test]
+fn manual_rollback_rechecks_after_preparing_the_release() {
+    let data = Data::new();
+    committed(&data);
+    let mut checks = 0;
+    let undo = begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32), |previous| {
+        assert_eq!(previous, A);
+        checks += 1;
+        if checks == 1 {
+            Ok(())
+        } else {
+            Err("not permitted")
+        }
+    });
+    assert_eq!(undo, Err("not permitted"));
+    assert_eq!(checks, 2);
+    assert!(!in_flight(&data.0));
+    assert_eq!(
+        std::fs::read_link(data.updates().join("current")).unwrap(),
+        Path::new("releases").join(B)
+    );
+}
+
 /// A refused exec puts everything back: no marker, the boot pointer on the running version, the database untouched.
 #[test]
 fn a_refused_manual_rollback_leaves_the_running_release_in_place() {
     let data = Data::new();
     committed(&data);
-    begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32)).unwrap();
+    begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32), |_| Ok(())).unwrap();
     cancel_manual_rollback(&data.0, B).unwrap();
     assert!(!in_flight(&data.0));
     assert_eq!(
@@ -755,7 +779,7 @@ fn a_refused_manual_rollback_leaves_the_running_release_in_place() {
 fn there_is_nothing_to_roll_back_to_without_a_kept_release() {
     let data = Data::new();
     assert_eq!(rollback_plan(&data.0, B, IMAGE), None);
-    assert!(begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32)).is_err());
+    assert!(begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32), |_| Ok(())).is_err());
     assert!(!in_flight(&data.0));
     committed(&data);
     std::fs::remove_file(data.updates().join("previous").join(FROM)).unwrap();
