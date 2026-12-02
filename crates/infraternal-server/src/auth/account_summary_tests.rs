@@ -78,12 +78,12 @@ async fn request(
 #[tokio::test]
 async fn summary_counts_only_the_session_account_and_has_an_exact_nonsecret_shape() {
     let (auth, pool) = fixture().await;
-    for (user, count, recovery) in [("one", 1, true), ("two", 2, false)] {
+    for (user, count, recovery, role) in [("one", 1, true, "owner"), ("two", 2, false, "member")] {
         let (status, payload) = request(&auth, Some(user), ORIGIN, "{}").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             payload,
-            json!({"user_id":user,"session_incarnation":super::super::session_incarnation(&session_token(user)),"passkeys":count,"recovery_set_up":recovery})
+            json!({"user_id":user,"session_incarnation":super::super::session_incarnation(&session_token(user)),"role":role,"passkeys":count,"recovery_set_up":recovery})
         );
     }
     sqlx::query("DELETE FROM passkeys WHERE user_id='one'")
@@ -97,6 +97,12 @@ async fn summary_counts_only_the_session_account_and_has_an_exact_nonsecret_shap
     let (_, payload) = request(&auth, Some("one"), ORIGIN, "{}").await;
     assert_eq!(payload["passkeys"], 0);
     assert_eq!(payload["recovery_set_up"], false);
+    sqlx::query("UPDATE users SET admin=1 WHERE id='two'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, promoted) = request(&auth, Some("two"), ORIGIN, "{}").await;
+    assert_eq!(promoted["role"], "admin");
 }
 
 /// Require a current, unlocked session from the configured origin before returning the account summary.

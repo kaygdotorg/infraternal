@@ -8,7 +8,7 @@
  * concern in its own value when there is one (words.ts).
  */
 import type { HostPlatform } from "../../../../../packages/ui/src/host-icons";
-import type { GivenRole } from "../people/model";
+import type { Role } from "../people/model";
 
 /** One machine an account can log in to. `tags` are the tags it carries, in order: they colour it (TASTE: named things are chips). */
 export interface LoginHost { name: string; platform: HostPlatform; tags: string[] }
@@ -33,7 +33,7 @@ export interface Person {
   /** A picture the person uploaded, as a data URL; undefined = the initials. */
   picture?: string | undefined;
   /** The role reported for this person, when known. */
-  role?: GivenRole;
+  role?: Role;
   /** The sign-in health. Each is undefined while the server cannot say it; the row is then not drawn. */
   loginAs?: Login[] | undefined;
   passkeys?: number | undefined;
@@ -72,6 +72,7 @@ export function identityModel(identity: { name: string; username: string }, user
         // A shared cookie may have changed since this screen mounted. Never apply another lifetime's facts.
         const incarnation = lifetime?.();
         if (summary.user_id !== userId || (incarnation && summary.session_incarnation !== incarnation)) return;
+        person.role = summary.role;
         person.passkeys = summary.passkeys;
         person.recovery = { setUp: summary.recovery_set_up };
         for (const listener of listeners) listener();
