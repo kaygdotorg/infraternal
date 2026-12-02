@@ -56,6 +56,23 @@ export interface TerminalAttachment {
   dispose(): void;
 }
 
+/** Count local views of each shell so closing one copy cannot mark a still-shown session detached. */
+const displayed = new WeakMap<SessionInventory, Map<string, number>>();
+
+/** Records a confirmed attachment and returns its one membership release. */
+function trackAttachment(inventory: SessionInventory, host: string, id: string): () => void {
+  const existing = displayed.get(inventory);
+  const views = existing ?? new Map<string, number>();
+  if (!existing) displayed.set(inventory, views);
+  views.set(id, (views.get(id) ?? 0) + 1);
+  inventory.attach(host, id);
+  return () => {
+    const remaining = (views.get(id) ?? 1) - 1;
+    if (remaining) views.set(id, remaining);
+    else { views.delete(id); inventory.detach(host, id); }
+  };
+}
+
 /** Mounts one attachment. Disposing it leaves the shell running and drops its renderer, transport and subscriptions. */
 export function mountTerminal(services: TerminalServices, view: TerminalMount): TerminalAttachment | undefined {
   const { sessions, inventory } = services;
@@ -76,6 +93,8 @@ export function mountTerminal(services: TerminalServices, view: TerminalMount): 
   let next: (() => void) | undefined;
   let shownReason: string | undefined;
   let adopted = view.sessionId;
+  let releaseMembership: (() => void) | undefined;
+  let disposed = false;
   button.addEventListener("click", () => next?.());
   notice.append(hint, button);
 
@@ -117,11 +136,15 @@ export function mountTerminal(services: TerminalServices, view: TerminalMount): 
           adopted = model.sessionId;
           view.adopt?.(model.sessionId);
         }
-        inventory.attach(model.host, model.sessionId, model.session ? { name: model.session, pinned: model.sessionPinned === true } : undefined);
+        releaseMembership ??= trackAttachment(inventory, model.host, model.sessionId);
       }
       paint();
     },
-    connectionChanged() { if (binding.connected) message(undefined); else paintStatus(); },
+    connectionChanged() {
+      if (!binding.connected) { paintStatus(); return; }
+      if (model.sessionId) releaseMembership ??= trackAttachment(inventory, model.host, model.sessionId);
+      message(undefined);
+    },
     exited(status) {
       if (shouldCloseWindowAfterExit(status, view.setupPending?.() ?? false)) view.close();
       else if (status < 0) message("This session stopped unexpectedly.");
@@ -132,5 +155,15 @@ export function mountTerminal(services: TerminalServices, view: TerminalMount): 
   const off = inventory.onChange(paint);
   binding.mount(view.body);
   paint();
-  return { binding, dispose() { off(); binding.dispose(); notice.remove(); } };
+  return {
+    binding,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      off();
+      releaseMembership?.();
+      binding.dispose();
+      notice.remove();
+    },
+  };
 }

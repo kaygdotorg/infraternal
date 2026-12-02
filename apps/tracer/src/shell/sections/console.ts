@@ -92,7 +92,7 @@ function mountInventory(context: ViewContext, { sessions, inventory, authority }
     const hosts = consoleHosts({ sessions, inventory });
     const next = new Map<string, ConsoleRow>();
     const groups: ListGroup[] = hosts.map(({ host, label, records }) => {
-      const note = hostNote({ adapters: authority ? { sessions, authority } : { sessions } }, host);
+      const note = hostNote({ adapters: authority ? { authority } : {} }, host);
       const items: ListItem[] = [];
       const add = (row: ConsoleRow): void => { next.set(row.item.id, row); items.push(row.item); };
       if (note === "locked" && authority) {
