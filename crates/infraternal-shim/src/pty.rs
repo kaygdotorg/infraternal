@@ -2569,6 +2569,7 @@ pub(super) fn signal_process_descriptor(
     Ok(())
 }
 
+/// Exercise signal, descriptor and spawn-error policy across a real exec.
 #[cfg(test)]
 mod child_signal_tests {
     use super::*;
