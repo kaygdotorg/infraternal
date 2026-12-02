@@ -371,18 +371,17 @@ fn darwin_mesh_plugin(
     );
     #[cfg(not(feature = "remote"))]
     let network_changes = None;
-    Ok(match state {
-        Some(state) => infraternal_plugin_mesh::node_actions::MeshNodePlugin::from_node_at(
+    Ok(if let Some(state) = state {
+        infraternal_plugin_mesh::node_actions::MeshNodePlugin::from_node_at(
             node,
             state,
             network_changes,
-        ),
-        None => {
-            let plugin = infraternal_plugin_mesh::node_actions::MeshNodePlugin::from_node(node);
-            match network_changes {
-                Some(changes) => plugin.with_network_changes(changes),
-                None => plugin,
-            }
+        )
+    } else {
+        let plugin = infraternal_plugin_mesh::node_actions::MeshNodePlugin::from_node(node);
+        match network_changes {
+            Some(changes) => plugin.with_network_changes(changes),
+            None => plugin,
         }
     })
 }
