@@ -1191,6 +1191,25 @@ impl<H: NodeHost> Node<H> {
         self.state.worker.as_ref()?.direct_probes()
     }
 
+    /// How long the first peer took to answer after the start, the latest wake and the
+    /// latest network change; `None` while no worker runs.
+    #[must_use]
+    pub fn recovery_report(&self) -> Option<crate::recovery::Report> {
+        self.state.worker.as_ref()?.recovery_report().ok()
+    }
+
+    /// Watch the rounds this node runs after a wake or a network change (#580).
+    /// # Errors
+    /// Reports a stopped worker.
+    #[cfg(feature = "relay")]
+    pub fn recoveries(&self) -> io::Result<tokio::sync::watch::Receiver<crate::recovery::Round>> {
+        self.state
+            .worker
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .recoveries()
+    }
+
     /// Initiate a fresh handshake on the current direct endpoint after a network move.
     /// # Errors
     /// Reports a stopped worker.
