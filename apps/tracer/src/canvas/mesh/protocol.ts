@@ -74,6 +74,8 @@ export interface WireGrant {
 export interface WireAccess { view: boolean; manageGrants: boolean }
 export interface Snapshot {
   rev: number;
+  /** The visible D425 starter, when the server includes it in the inventory. */
+  starterOpen?: boolean;
   /** PROPOSED. Absent from the server today: then the person may view, and may not edit. */
   access: WireAccess;
   nodes: WireNode[];
@@ -172,11 +174,15 @@ function parseEndpoint(v: unknown, nameOf: ReadonlyMap<number, string>): string 
   return undefined; // a user endpoint (stage 2) or one the person may not see
 }
 
+/** Keep the existing canvas and shell rule references aligned with the numeric server ID. */
+export function networkGrantId(id: number): string { return `g${id}`; }
+
+/** Decode a visible grant and translate endpoint IDs to the inventory's labels. */
 function parseGrant(v: unknown, nameOf: ReadonlyMap<number, string>): WireGrant | undefined {
   if (!isObject(v) || !text(v.name) || !isObject(v.arrow) || !count(v.arrow.id)) return undefined;
   const from = parseEndpoint(v.arrow.from, nameOf), to = parseEndpoint(v.arrow.to, nameOf);
   if (!from || !to) return undefined;
-  return { id: `g${v.arrow.id}`, name: v.name, from, to, both: v.arrow.both_ways === true, via: optText(v.via) };
+  return { id: networkGrantId(v.arrow.id), name: v.name, from, to, both: v.arrow.both_ways === true, via: optText(v.via) };
 }
 
 /** Reads a `mesh.list` result. Returns nothing when it is not one (the canvas then shows its error state). */
@@ -203,7 +209,10 @@ export function parseSnapshot(v: unknown): Snapshot | undefined {
     if (p) grants.push(p);
   }
   const access = v.access === undefined ? { view: true, manageGrants: false } : parseAccess(v.access);
-  return access ? { rev: v.revision, access, nodes, tags, grants } : undefined;
+  const starter = v.starter_rule;
+  if (starter !== undefined && (!isObject(starter) || starter.kind !== "starter" || typeof starter.open !== "boolean")) return undefined;
+  const starterOpen = isObject(starter) && typeof starter.open === "boolean" ? starter.open : undefined;
+  return access ? { rev: v.revision, access, nodes, tags, grants, ...(starterOpen === undefined ? {} : { starterOpen }) } : undefined;
 }
 
 export type MeshEvent =
