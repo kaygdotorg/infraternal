@@ -9,6 +9,9 @@
  * resize with no reconnect must keep streaming. Each case logs a timing receipt: AttachTerm to the replay fence, and to
  * the last repaint. Screenshots go under the tracer evidence directory for review at 393 px and 1440 px.
  */
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test, type Page } from "playwright/test";
 import { WebSocketFrameDecoder } from "../../../packages/protocol/src/codec";
 import { installFrameSampler } from "./frame-sampler";
@@ -20,6 +23,8 @@ import { tracerEvidencePath } from "../test/evidence-path";
 /** What one terminal WebSocket carried, in order, with the browser-side arrival time of each event. */
 interface Connection {
   order: string[];
+  /** The pixel size each Resize carried, as `WxH`, in the same order as the `resize:` steps. */
+  pixels: string[];
   attachAt?: number;
   fenceAt?: number;
   lastRepaintAt?: number;
@@ -32,14 +37,14 @@ function observe(page: Page): Connection[] {
   const connections: Connection[] = [];
   page.on("websocket", (socket) => {
     if (!socket.url().endsWith("/v1/ws")) return;
-    const connection: Connection = { order: [], snapshots: 0, approximate: 0 };
+    const connection: Connection = { order: [], pixels: [], snapshots: 0, approximate: 0 };
     connections.push(connection);
     const up = new WebSocketFrameDecoder(), down = new WebSocketFrameDecoder();
     socket.on("framesent", ({ payload }) => {
       if (typeof payload === "string") return;
       up.feed(new Uint8Array(payload), (_stream, frame) => {
         if (frame.type === "AttachTerm") { connection.attachAt ??= performance.now(); connection.order.push("attach"); }
-        if (frame.type === "Resize") connection.order.push(`resize:${frame.cols}x${frame.rows}`);
+        if (frame.type === "Resize") { connection.order.push(`resize:${frame.cols}x${frame.rows}`); connection.pixels.push(`${frame.pxW}x${frame.pxH}`); }
       });
     });
     socket.on("framereceived", ({ payload }) => {
@@ -162,6 +167,107 @@ test("a tall terminal fits within the host grid and keeps its sibling live", asy
     await expect(live).toHaveCount(2);
     expect(connections).toHaveLength(1);
   } finally {
+    await context.close();
+    await server.dispose();
+  }
+});
+
+/** Asks the shell for its size by writing it to a file this test reads: the program's own answer, as `colsxrows`. */
+async function programSize(page: Page, host: import("playwright/test").Locator, dir: string, name: string): Promise<string> {
+  const file = join(dir, name);
+  await host.click();
+  await page.keyboard.type(`stty size > ${file}\n`);
+  let seen = "";
+  await expect.poll(async () => {
+    const match = /^(\d+) (\d+)\s*$/.exec(await readFile(file, "utf8").catch(() => ""));
+    seen = match ? `${match[2]}x${match[1]}` : "";
+    return seen;
+  }, { message: "the shell answers stty size", timeout: 15_000 }).not.toBe("");
+  return seen;
+}
+
+/** The ceilings are 500 columns, 300 rows and 16,384 pixels a side; the pixels are those of the capped grid, and a reconnect sends them again unchanged (#580). */
+test("an oversized terminal sends bounded cells and grid pixels, and a reconnect sends the same size", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const server = await startRealServer();
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, ignoreHTTPSErrors: true });
+  const answers = await mkdtemp(join(tmpdir(), "rf"));
+  try {
+    const page = watchLayout(await context.newPage());
+    const connections = observe(page);
+    await enrol(page, server);
+    const host = page.locator('.cl[data-view="console"] .ui-window[data-active] .terminal-host');
+    await expect(host.locator("textarea")).toHaveCount(1);
+    await host.evaluate((element) => { element.style.minWidth = "12000px"; element.style.minHeight = "9000px"; });
+    await expect.poll(() => sizes(connections[0]!).at(-1), { message: "both axes are capped" }).toBe("resize:500x300");
+    const sent = connections[0]!.pixels.at(-1)!;
+    const [pxW, pxH] = sent.split("x").map(Number) as [number, number];
+    // The pixels are those of the capped grid: a plausible cell size, and below the wire ceiling although the host is wider and taller.
+    expect(pxW).toBeLessThanOrEqual(16_384);
+    expect(pxH).toBeLessThanOrEqual(16_384);
+    expect(pxW / 500, "cell width").toBeGreaterThan(4);
+    expect(pxW / 500, "cell width, not the 12,000 px host divided by the columns").toBeLessThan(16);
+    expect(pxH / 300, "cell height").toBeGreaterThan(8);
+    expect(pxH / 300, "cell height, not the 9,000 px host divided by the rows").toBeLessThan(28);
+    expect(await programSize(page, host, answers, "capped"), "the program sees the capped grid").toBe("500x300");
+    // A host that grows while the grid stays at its ceiling changes nothing the program sees, so no frame is sent.
+    const before = sizes(connections[0]!).length;
+    await host.evaluate((element) => { element.style.minHeight = "12000px"; });
+    // sleep: a resize frame for a size the program already has would arrive within a few frames; the count must stay put.
+    await page.waitForTimeout(1_500);
+    expect(sizes(connections[0]!).length, "an unchanged grid sends no Resize").toBe(before);
+    // A dropped socket comes back with the cached size, once.
+    const opened = connections.length;
+    await server.interruptBrowserRoutes(600);
+    // An upgrade that fails during the drop also shows up as a socket, with no frames: take the first one that carries the reattach.
+    await expect.poll(() => connections.slice(opened).some((connection) => sizes(connection).length > 0), { timeout: 30_000 }).toBe(true);
+    const again = connections.slice(opened).find((connection) => sizes(connection).length > 0)!;
+    // sleep: any second Resize after the reattach would follow within a settle period.
+    await page.waitForTimeout(1_500);
+    expect(sizes(again), "one Resize after the reattach, the cached grid").toEqual(["resize:500x300"]);
+    expect(again.pixels, "the same pixels").toEqual([sent]);
+    expect(await programSize(page, host, answers, "reconnected"), "the program still sees the capped grid").toBe("500x300");
+  } finally {
+    await rm(answers, { recursive: true, force: true });
+    await context.close();
+    await server.dispose();
+  }
+});
+
+/** D74: with two browsers on one session, the last typist's size is the program's size, and handing over or idling adds no Resize frames. */
+test("two browsers share one session: the last typist's grid reaches the program, and idle adds no Resize", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const server = await startRealServer();
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, ignoreHTTPSErrors: true });
+  const answers = await mkdtemp(join(tmpdir(), "rf"));
+  try {
+    const wide = watchLayout(await context.newPage());
+    const wideSockets = observe(wide);
+    await enrol(wide, server);
+    const wideHost = wide.locator('.cl[data-view="console"] .ui-window[data-active] .terminal-host');
+    await expect(wideHost.locator("textarea")).toHaveCount(1);
+    const wideGrid = async () => `${await wideHost.getAttribute("data-cols")}x${await wideHost.getAttribute("data-rows")}`;
+    const narrow = await context.newPage();
+    const narrowSockets = observe(narrow);
+    await narrow.setViewportSize({ width: 393, height: 852 });
+    await narrow.goto(wide.url());
+    const narrowHost = narrow.locator('.cl[data-view="console"] .terminal-host').first();
+    await expect(narrowHost.locator("textarea")).toHaveCount(1);
+    const narrowGrid = async () => `${await narrowHost.getAttribute("data-cols")}x${await narrowHost.getAttribute("data-rows")}`;
+    expect(await wideGrid(), "the two browsers draw different grids").not.toBe(await narrowGrid());
+    // The narrow browser types last: its grid is the program's.
+    expect(await programSize(narrow, narrowHost, answers, "narrow-1")).toBe(await narrowGrid());
+    // Hand over: the wide browser types, and its grid is now the program's.
+    const handed = { wide: wideSockets.flatMap((c) => sizes(c)).length, narrow: narrowSockets.flatMap((c) => sizes(c)).length };
+    expect(await programSize(wide, wideHost, answers, "wide-1")).toBe(await wideGrid());
+    // Idle: no browser sends a Resize while nothing changes.
+    const idleFrom = { wide: wideSockets.flatMap((c) => sizes(c)).length, narrow: narrowSockets.flatMap((c) => sizes(c)).length };
+    // sleep: two seconds without any size change is the window in which a stray Resize would show up.
+    await wide.waitForTimeout(2_000);
+    expect({ wide: wideSockets.flatMap((c) => sizes(c)).length, narrow: narrowSockets.flatMap((c) => sizes(c)).length }, "idle adds no Resize").toEqual(idleFrom);
+    console.log("D74_RESIZE_COUNTS", JSON.stringify({ afterNarrowTyped: handed, afterHandoff: idleFrom }));
+  } finally {
+    await rm(answers, { recursive: true, force: true });
     await context.close();
     await server.dispose();
   }
