@@ -9,7 +9,7 @@
  *     bun x playwright test -c playwright.real.config.ts real/scale.spec.ts
  *
  * It runs only with `REAL_SCALE=1` (it opens 54 PTYs and takes minutes). `REAL_SCALE_N` changes the session count.
- * Set `REAL_SCALE_OPEN=window` to open independent windows with the New Window button for a capacity run.
+ * Set `REAL_SCALE_OPEN=window` to use the New Window actions for a capacity run.
  * Times are CPU (thread time), not wall time, so a busy host moves them far less than frame intervals; the browser
  * is started with a software GPU so raster and compositing stay in-process and the numbers compare run to run.
  */
@@ -37,6 +37,8 @@ const WALK_BACK = MAC ? "Meta+BracketLeft" : "Control+Shift+BracketLeft";
 const N = Number(process.env.REAL_SCALE_N ?? 54);
 /** New Window exercises terminal capacity without depending on the active split target or its geometry. */
 const OPEN_WINDOWS = process.env.REAL_SCALE_OPEN === "window";
+/** Above the saved layout's 64-column limit, put two full-size windows in each column. */
+const STACK_WINDOWS = OPEN_WINDOWS && N > 64;
 const LABEL = process.env.REAL_SCALE_LABEL ?? "run";
 test.skip(!ENABLED, "set REAL_SCALE=1 to run the many-session benchmark");
 test.describe.configure({ mode: "serial" });
@@ -241,8 +243,10 @@ test(`${N} real sessions: what scales with the session count`, async () => {
   const split = (d: string) => page.evaluate((dir) => window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action: `canvas:split:${dir}`, source: "pointer" } })), d);
   for (let i = 0; i < N * 3 && (await windows(page).count()) < N; i++) {
     const before = await windows(page).count();
-    if (OPEN_WINDOWS) await page.locator(".tab-add").evaluate((button) => (button as HTMLButtonElement).click());
-    else await split(i % 4 === 3 ? "right" : "down");
+    if (OPEN_WINDOWS) {
+      const selector = STACK_WINDOWS && before % 2 === 1 ? '[data-cv="new-window-below"]' : ".tab-add";
+      await page.locator(selector).evaluate((button) => (button as HTMLButtonElement).click());
+    } else await split(i % 4 === 3 ? "right" : "down");
     await expect.poll(() => windows(page).count(), { timeout: 20_000 }).toBeGreaterThan(before);
     await page.waitForTimeout(150);
   }
