@@ -406,9 +406,17 @@ fn hosted_server_actions() -> Vec<ActionDefinition> {
 fn secrets_plugin() -> PluginDefinition {
     let plugin = infraternal_plugin_secrets::cli_plugin();
     #[cfg(all(feature = "remote", feature = "plugin-server"))]
-    let plugin = extend_secrets_plugin(plugin, proxy_commands());
+    let plugin = extend_secrets_plugin(plugin, proxy_commands()).with_group(
+        "secrets proxy",
+        "Assign or remove the credential proxy role.",
+    );
     #[cfg(target_os = "linux")]
-    let plugin = extend_secrets_plugin(plugin, proxy_local_commands());
+    let plugin = extend_secrets_plugin(plugin, proxy_local_commands())
+        .with_group("secrets key", "Manage keys held by this credential proxy.")
+        .with_group(
+            "secrets program",
+            "Set up a program to use a credential proxy.",
+        );
     plugin
 }
 
@@ -495,7 +503,10 @@ fn proxy_local_commands() -> Vec<ActionDefinition> {
             JsonSchema::object(
                 vec![
                     ("name".to_owned(), JsonSchema::string("Local key name.")),
-                    ("mode".to_owned(), JsonSchema::string("listed or deny-all.")),
+                    (
+                        "mode".to_owned(),
+                        JsonSchema::string("Set the key to listed or deny-all."),
+                    ),
                 ],
                 vec!["name".to_owned(), "mode".to_owned()],
             ),
