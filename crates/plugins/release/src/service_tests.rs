@@ -139,7 +139,7 @@ async fn the_release_worker_can_serve_status_and_cancel_a_pending_mac_lookup() {
 /// An answer from the old channel cannot reach the install card after a channel change.
 #[tokio::test]
 async fn changing_channel_invalidates_the_mac_lookup() {
-    let (service, _, _folder, pool) = fixture().await;
+    let (service, _, _folder, _) = fixture().await;
     let lookup = Arc::new(HeldMacLookup::default());
     let service = ReleaseService::new(service.storage, lookup.clone());
     let (result, ()) = tokio::join!(
