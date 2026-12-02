@@ -10,7 +10,7 @@ pub(super) const MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Yield to the holder between large reads even while the socket stays readable.
 const POLL_BYTES: usize = 256 * 1024;
 /// Raw payload and the maximum framing overhead of one framebuffer update.
-const MAX_PACKET_BYTES: usize =
+pub(super) const MAX_PACKET_BYTES: usize =
     MAX_PIXELS * 4 + MAX_RECTANGLES as usize * 16 + 4 + payload::ZLIB_OVERHEAD;
 
 /// The field whose boundary the reader will reach next.

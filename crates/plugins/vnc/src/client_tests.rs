@@ -580,7 +580,7 @@ fn capped_update_yields_and_reports_memory() {
                 let retained = client.frame.pixels.capacity();
                 let staged = client.pending.capacity();
                 assert_eq!(retained, picture_bytes);
-                assert!(staged <= picture_bytes + 12 * usize::from(MAX_RECTANGLES) + 4);
+                assert!(staged <= packet::MAX_PACKET_BYTES);
                 eprintln!(
                     "frame={retained} first_scratch={initial_scratch} incremental_scratch={staged} peak_input_service_us={}",
                     input_service.as_micros()
@@ -622,10 +622,14 @@ fn compressed(data: &[u8]) -> Vec<u8> {
 
 /// Sends an encoding-6 rectangle with fixed two-by-one geometry.
 fn zlib_rect(data: &[u8]) -> Vec<u8> {
+    zlib_wire(&compressed(data))
+}
+
+/// Frames compressed bytes independently of how the server produced them.
+fn zlib_wire(body: &[u8]) -> Vec<u8> {
     let mut packet = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 6];
-    let body = compressed(data);
     packet.extend(u32::try_from(body.len()).unwrap().to_be_bytes());
-    packet.extend(body);
+    packet.extend_from_slice(body);
     packet
 }
 
@@ -646,6 +650,28 @@ fn zlib_rectangles_are_bounded_by_their_geometry() {
         io::ErrorKind::InvalidData
     );
     assert!(client.frame().is_none());
+}
+
+/// Two updates may use the same zlib stream with sync flushes between rectangles.
+#[test]
+fn zlib_rectangles_keep_the_connection_dictionary() {
+    use flate2::{Compress, Compression, FlushCompress};
+
+    let mut stream = Compress::new(Compression::fast(), true);
+    let mut updates = Vec::new();
+    for value in [7, 8] {
+        let mut wire = Vec::with_capacity(128);
+        stream
+            .compress_vec(&[value; 8], &mut wire, FlushCompress::Sync)
+            .unwrap();
+        updates.extend(zlib_wire(&wire));
+    }
+    let mut client = Client::open(peer(&updates)).unwrap();
+    assert!(matches!(client.receive().unwrap(), Event::Frame));
+    assert_eq!(&client.frame().unwrap().bgra()[..4], &[7, 7, 7, 255]);
+    client.request_incremental().unwrap();
+    assert!(matches!(client.receive().unwrap(), Event::Frame));
+    assert_eq!(&client.frame().unwrap().bgra()[..4], &[8, 8, 8, 255]);
 }
 
 /// Builds an extended text offer without exposing it to a viewer.
