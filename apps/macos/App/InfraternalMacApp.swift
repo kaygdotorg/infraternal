@@ -58,7 +58,11 @@ private struct RootView: View {
                     }
                     .sheet(isPresented: $showConsole) {
                         VStack {
-                            NativeConsole(server: model.serverField)
+                            NativeConsole(
+                                server: model.serverField,
+                                hostId: model.status?.host,
+                                enrolled: model.status == nil || model.status?.install != "none"
+                            )
                             Button("Close") { showConsole = false }.padding(.bottom)
                         }.frame(minWidth: 640, minHeight: 440)
                     }
@@ -99,7 +103,7 @@ private struct MainView: View {
             switch model.section {
             case .console:
                 #if INFRATERNAL_NATIVE_CONSOLE
-                NativeConsole(server: model.server, hostId: model.status?.host)
+                NativeConsole(server: model.server, hostId: model.status?.host, enrolled: true)
                 #else
                 CanvasArea(server: model.server, openInBrowser: model.openInBrowser)
                 #endif

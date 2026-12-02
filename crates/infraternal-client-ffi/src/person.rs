@@ -65,6 +65,9 @@ struct StoredPerson<'a> {
     origin: &'a str,
     /// The server's versioned cookie pair.
     cookie: &'a str,
+    /// Enrolled host or device UUID linked to this Console sign-in, if any (D427).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_id: Option<&'a str>,
 }
 
 /// A live app session. The cookie is sent only to this server's origin.
@@ -74,6 +77,8 @@ pub struct PersonSession {
     origin: Url,
     /// Accepted by the existing browser HTTP and WebSocket admission.
     cookie: Zeroizing<String>,
+    /// Enrolled host or device UUID this session was linked to at sign-in (D427).
+    host_id: Option<String>,
 }
 
 #[uniffi::export]
@@ -149,11 +154,14 @@ impl PersonSignIn {
 
     /// Accept the redeemed credential, pinned to the original sign-in origin.
     ///
+    /// Current contract limit (J1722 P2-1): `host_id` is checked for active same-account
+    /// ownership on the server and is not yet proved with an enrollment-key signature.
+    ///
     /// # Errors
     /// Rejects a refused exchange or an invalid session cookie.
     pub fn finish(&self, response: HttpResponse) -> Result<Arc<PersonSession>, ClientError> {
         let response: Credential = decode_response(&response)?;
-        PersonSession::register(self.origin.clone(), response.cookie)
+        PersonSession::register(self.origin.clone(), response.cookie, self.host_id.clone())
     }
 }
 
@@ -174,7 +182,12 @@ impl PersonSession {
         }
         let origin = infraternal_sign_in::server_url(stored.origin)
             .map_err(|_| ClientError::InvalidInput)?;
-        Self::register(origin, stored.cookie.to_owned())
+        let host_id = stored
+            .host_id
+            .map(|id| uuid::Uuid::parse_str(id).map(|u| u.to_string()))
+            .transpose()
+            .map_err(|_| ClientError::InvalidInput)?;
+        Self::register(origin, stored.cookie.to_owned(), host_id)
     }
 
     /// Serialized credential for the app-only Keychain item.
@@ -186,8 +199,14 @@ impl PersonSession {
             version: 1,
             origin: self.origin.as_str(),
             cookie: &self.cookie,
+            host_id: self.host_id.as_deref(),
         })
         .map_err(|_| ClientError::InvalidInput)
+    }
+
+    /// Enrolled host or device UUID this session was linked to, if any (D427).
+    pub fn host_id(&self) -> Option<String> {
+        self.host_id.clone()
     }
 
     /// Canonical origin shown in the account picker.
@@ -242,7 +261,11 @@ impl PersonSession {
 
 impl PersonSession {
     /// Rejects a remote cookie that cannot be represented safely in one header.
-    fn register(origin: Url, cookie: String) -> Result<Arc<Self>, ClientError> {
+    fn register(
+        origin: Url,
+        cookie: String,
+        host_id: Option<String>,
+    ) -> Result<Arc<Self>, ClientError> {
         let cookie = Zeroizing::new(cookie);
         let (name, token) = cookie.split_once('=').ok_or(ClientError::InvalidInput)?;
         let (seq, expires) = name
@@ -252,7 +275,11 @@ impl PersonSession {
         if !capability(token) || !positive_decimal(seq) || !positive_decimal(expires) {
             return Err(ClientError::InvalidInput);
         }
-        Ok(Arc::new(Self { origin, cookie }))
+        Ok(Arc::new(Self {
+            origin,
+            cookie,
+            host_id,
+        }))
     }
 
     /// Builds the identical authenticated headers for HTTPS and WSS.
@@ -370,10 +397,13 @@ mod tests {
         let origin = Url::parse("https://node.example:8443").unwrap();
         let cookie = format!("{COOKIE_PREFIX}1-2={}", URL_SAFE_NO_PAD.encode([5_u8; 32]));
         assert!(
-            PersonSession::register(origin.clone(), format!("{cookie}; injectable=1")).is_err()
+            PersonSession::register(origin.clone(), format!("{cookie}; injectable=1"), None).is_err()
         );
-        let session = PersonSession::register(origin, cookie.clone()).unwrap();
+        let host = "00000000-0000-0000-0000-000000000002".to_owned();
+        let session =
+            PersonSession::register(origin, cookie.clone(), Some(host.clone())).unwrap();
         let restored = PersonSession::restore(session.keychain_record().unwrap()).unwrap();
+        assert_eq!(restored.host_id().as_deref(), Some(host.as_str()));
         assert_eq!(
             restored.refresh_request().unwrap().headers["Cookie"],
             cookie

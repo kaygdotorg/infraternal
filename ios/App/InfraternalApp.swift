@@ -30,7 +30,11 @@ struct InfraternalApp: App {
     var body: some Scene {
         WindowGroup {
             TabView {
-                NativeConsole(server: model.server, hostId: model.kept?.hostId)
+                NativeConsole(
+                    server: model.server,
+                    hostId: model.kept?.hostId ?? model.report?.hostId,
+                    enrolled: model.kept != nil || model.report?.keepsJoin == true
+                )
                     .tabItem { Label("Console", systemImage: "terminal") }
                 ContentView(model: model)
                     .tabItem { Label("Mesh", systemImage: "network") }
@@ -202,10 +206,13 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                 report = MeshReport(
                     keepsJoin: latest.keepsJoin,
                     signedIn: latest.signedIn,
-                    peers: latest.peers ?? report?.peers
+                    peers: latest.peers ?? report?.peers,
+                    hostId: latest.hostId ?? report?.hostId
                 )
                 // A join the app lost track of, as after an update, is still kept.
-                if latest.keepsJoin && kept == nil { rememberJoin() }
+                if latest.keepsJoin && (kept == nil || (kept?.hostId == nil && latest.hostId != nil)) {
+                    rememberJoin(hostId: latest.hostId)
+                }
             }
             try? await Task.sleep(for: .seconds(2))
         }
@@ -365,7 +372,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                 } else if end == .savedEnrolmentUnreadable, self.kept == nil {
                     // The extension holds a join this app lost track of. Show it,
                     // so the person can connect or forget it.
-                    self.rememberJoin()
+                    self.rememberJoin(hostId: self.report?.hostId)
                 }
                 self.status = "Disconnected"
                 self.detail = end.message
@@ -457,6 +464,8 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                 throw JoinFlowError.provider(payload.failure ?? "The server connection did not open.")
             }
             rememberJoin(hostId: enrolledHostId)
+            tunnelUp = true
+            status = "Signed in · no peer path yet"
             detail = "The server accepted this device."
             logger.notice("J1312_JOIN elapsed_ms=\(payload.joinElapsedMilliseconds ?? 0, privacy: .public)")
             busy = false
@@ -474,7 +483,9 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             }
             if keptByExtension {
                 // The extension already holds a join: show it instead of replacing it.
-                rememberJoin()
+                let existingHostId = (try? await sendProviderMessage(tunnel, command: "report"))
+                    .flatMap { try? JSONDecoder().decode(MeshReport.self, from: $0) }?.hostId
+                rememberJoin(hostId: existingHostId ?? report?.hostId)
                 tunnelUp = true
                 status = "VPN on"
                 detail = "This device is already joined."

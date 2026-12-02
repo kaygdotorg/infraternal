@@ -339,7 +339,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Answer the app's question about the server link and the mesh peers. Asking
     /// the engine can wait for its worker, so it happens off the message queue.
     private func answerReport(_ completionHandler: @escaping (Data?) -> Void) {
-        let (mesh, signedIn) = sessionLock.withLock { (meshSession, control?.isReady ?? false) }
+        let (mesh, signedIn, profile) = sessionLock.withLock { (meshSession, control?.isReady ?? false, self.profile) }
+        let hostId: String? = {
+            guard !profile.isEmpty,
+                  let saved = try? vault.load(profile: profile),
+                  let json = try? JSONSerialization.jsonObject(with: Data(saved.enrolment.utf8)) as? [String: Any]
+            else { return nil }
+            return json["host_id"] as? String
+        }()
         Task.detached {
             let peers = mesh?.peerPaths()?.map { path in
                 PeerLine(
@@ -352,7 +359,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 )
             }
             completionHandler(try? JSONEncoder().encode(
-                MeshReport(keepsJoin: mesh != nil, signedIn: signedIn, peers: peers)
+                MeshReport(keepsJoin: mesh != nil, signedIn: signedIn, peers: peers, hostId: hostId)
             ))
         }
     }
