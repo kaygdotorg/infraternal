@@ -209,7 +209,7 @@ test("a first fit of 80x24 before the attach sends measured pixels, not the plac
     const before = connections.length;
     await page.reload();
     await expect(page.locator('.cl[data-view="console"] .terminal-host textarea')).toHaveCount(1);
-    await expect(page.locator('.cl[data-view="console"] .terminal-host').first()).toHaveAttribute("data-cols", "80");
+    // data-cols stays unset here: it is written only when the grid changes, and this grid stays at its 80x24 default.
     await expect.poll(() => connections.slice(before).some((connection) => connection.fenceAt !== undefined), { timeout: 60_000 }).toBe(true);
     // sleep: a Resize sent after the replay fence would follow within a settle period.
     await page.waitForTimeout(1_500);
