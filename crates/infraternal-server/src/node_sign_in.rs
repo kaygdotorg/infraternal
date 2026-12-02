@@ -105,6 +105,7 @@ struct State {
 pub(crate) struct NodePermits(Mutex<State>);
 
 impl NodePermits {
+    /// The state, usable even after a panic elsewhere (the data stays consistent).
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -158,6 +159,7 @@ impl NodePermits {
         }
     }
 
+    /// Put an end on the delivery list unless it is already there.
     fn queue(state: &mut State, sign_in: Uuid, node: Uuid, now: u64) {
         if state.pending.len() < MAX_PENDING {
             state.pending.entry((sign_in, node)).or_insert(Pending {
