@@ -5,7 +5,6 @@ import { glassTint, mix, type Ansi, type Theme } from "../../../../../packages/u
 import { gradientsFor, isPaperPreset, paperBackdropBounds, shaderBackdropBounds } from "./gradients";
 import { ANY_BACKDROP, rgbToHex } from "../../../../../packages/ui/src/glass-contrast";
 import { PICTURE_ID } from "./backgrounds";
-import { loadedPictureRange, pictureFit, picturesEnabled } from "./pictures";
 
 /** The two glass materials and the terminal palette repaired against the window. */
 export interface GradientGlass {
@@ -17,6 +16,15 @@ export interface GradientGlass {
 
 /** Reuses answers when the same look is drawn in Settings and on the canvas. */
 const materials = new Map<string, GradientGlass>();
+
+/** Only the mounted shell provides picture data. The canvas never loads its browser-local store. */
+let pictureLook: ((theme: Theme, tint: number) => GradientGlass | undefined) | undefined;
+
+/** Binds the opt-in picture solver for the lifetime of one shell. */
+export function bindPictureLook(solve: NonNullable<typeof pictureLook>): () => void {
+  pictureLook = solve;
+  return () => { if (pictureLook === solve) pictureLook = undefined; };
+}
 
 /** Backdrop bounds depend on colors and background only, even as the tint slider moves. */
 const ranges = new WeakMap<Theme, Map<string, BackdropRange>>();
@@ -74,7 +82,7 @@ function solveWindow(theme: Theme, nominal: number, range: BackdropRange): Glass
  */
 export function gradientGlass(theme: Theme, gradient: string, tint: number): GradientGlass | undefined {
   if (tint === 100) return undefined;
-  if (gradient === PICTURE_ID) return picturesEnabled() ? pictureGlass(theme, tint, loadedPictureRange(), pictureFit() === "fit") : undefined;
+  if (gradient === PICTURE_ID) return pictureLook?.(theme, tint);
   const key = `${theme.name}|${gradient}|${tint}`;
   const saved = materials.get(key);
   if (saved) return saved;
