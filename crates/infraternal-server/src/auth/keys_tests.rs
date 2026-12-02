@@ -769,6 +769,9 @@ async fn key_inventory_pages_filter_retained_rows_and_prune_old_activity() {
     .execute(&f.auth.pool)
     .await
     .unwrap();
+    // The prune reads from the oldest row and stops at the first recent one, so the fixture's own
+    // recent sign-up rows would shield the old row below; production keeps old rows in front.
+    sqlx::query("DELETE FROM mesh_audit").execute(&f.auth.pool).await.unwrap();
     sqlx::query(
         "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
          VALUES (?,'keys.revoke','old',0,?,'{}'),(?,'keys.revoke','recent',0,?,'{}'),
