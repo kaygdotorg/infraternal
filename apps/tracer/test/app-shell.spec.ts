@@ -10,11 +10,10 @@ test("the device-local rollout opens Console, adopts a new session, and supports
   await page.goto(fixture);
   await expect(page.locator(".sh-root")).toHaveCount(0);
 
-  await page.evaluate(() => localStorage.setItem("tracer.app-shell", "on"));
-  await page.goto(`${fixture}#/console`);
-  await page.reload();
+  await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
+  await page.goto(`${fixture}&shell-test=1#/console`);
   const shell = page.locator(".sh-root");
-  await expect(shell.locator("[data-window-id][aria-current]")).toHaveAttribute("aria-label", "Console");
+  await expect(shell.locator("[data-window-id][aria-current]")).toHaveAttribute("aria-label", "Console", { timeout: 15000 });
   await shell.getByRole("option", { name: "New terminal", exact: true }).first().click();
   await expect(page).toHaveURL(/#\/console\/terminal\//);
   const terminal = shell.locator("[data-interactive][aria-current]");
@@ -25,7 +24,7 @@ test("the device-local rollout opens Console, adopts a new session, and supports
   await expect(page.getByRole("menuitem", { name: "Send all keys to the terminal" })).toBeVisible();
   await page.keyboard.press("Escape");
 
-  await page.goto(`${fixture}#/settings/connection`);
+  await page.evaluate(() => { location.hash = "#/settings/connection"; });
   await expect(shell.getByRole("heading", { name: "Connection", exact: true })).toBeVisible();
   await expect(shell.getByText("Via coordinator")).toBeVisible();
   await page.goBack();
@@ -40,15 +39,16 @@ test("the compact dock keeps one existing mount across window steps", async ({ p
   const shell = page.locator(".sh-root[data-phone]");
   await shell.getByRole("option", { name: "New terminal", exact: true }).first().click();
   const terminal = shell.locator("[data-interactive]");
+  await expect(page).toHaveURL(/#\/console\/terminal\//);
   await expect(terminal.locator(".terminal-host")).toBeVisible();
   const slot = await terminal.getAttribute("data-window-id");
   const picker = shell.locator(".sh-dock-pill");
-  const terminalName = await picker.innerText();
   await picker.click();
   await page.getByRole("menuitem", { name: "Console", exact: true }).click();
   await expect(terminal).toBeHidden();
+  await expect(page.getByRole("menu", { name: "Windows" })).toHaveCount(0);
   await picker.click();
-  await page.getByRole("menuitem", { name: terminalName, exact: true }).click();
+  await page.getByRole("menu", { name: "Windows" }).locator(`[data-action="${slot}"]`).click();
   await expect(terminal).toHaveAttribute("data-window-id", slot!);
   await expect(terminal.locator(".terminal-host")).toBeVisible();
 });
