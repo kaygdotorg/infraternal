@@ -321,6 +321,7 @@ rust_check_macos_compile() {
         --features infraternal-plugin-mesh/agent --lib --tests -- -D warnings || failed=1
     "${clippy[@]}" --package infraternal-agent --features mesh,desktop --lib --tests -- -D warnings || failed=1
     "${clippy[@]}" --package infraternal-plugin-desktop --features desktop --lib --bins --tests -- -D warnings || failed=1
+    "${clippy[@]}" --package infraternal-plugin-vnc --lib --tests -- -D warnings || failed=1
     # Cargo defaults are a supported Mac build too. Keep this arm64 check here
     # because the shipping feature sets above do not compile that combination.
     default_check_started=$SECONDS
@@ -390,7 +391,9 @@ rust_check_windows_compile() {
         --package infraternal-protocol --features infraternal-protocol/desktop \
         --package infraternal-canvas-model \
         --package infraternal-sign-in \
-        --package infraternal-plugin-desktop
+        --package infraternal-plugin-desktop || return
+    cargo check --locked --target x86_64-pc-windows-msvc \
+        --package infraternal-plugin-vnc --lib --tests
 }
 
 # The "iOS dependency guard" row (#580, T3). `cargo tree` for aarch64-apple-ios
