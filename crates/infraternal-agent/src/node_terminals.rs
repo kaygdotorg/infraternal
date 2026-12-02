@@ -192,6 +192,18 @@ impl Terminals {
         Ok(())
     }
 
+    /// Refuse unless the shell of `session` is running on this host and has not ended.
+    fn require_live(&self, session: Uuid) -> io::Result<()> {
+        let socket = sessions::rendezvous(&self.state, session.into_bytes());
+        if !socket.try_exists()? {
+            return Err(refused("there is no such terminal on this host"));
+        }
+        if ended(&socket)? {
+            return Err(refused("the session has ended"));
+        }
+        Ok(())
+    }
+
     /// Serve one admitted terminal connection until it detaches.
     async fn run(&self, admitted: Admitted) -> io::Result<()> {
         let Subject::Person(person) = admitted.permission.subject else {
@@ -201,7 +213,19 @@ impl Terminals {
             return Err(refused("the permission does not allow viewing"));
         }
         let session = match &admitted.permission.grant {
-            Grant::TerminalAttach { session } => *session,
+            Grant::TerminalAttach { session } => {
+                // An attach needs a shell that is alive and not ended; the
+                // coordinator signed the permission only for its owner.
+                self.require_live(*session)?;
+                *session
+            }
+            Grant::TerminalOpen { session, .. } if admitted.resumed => {
+                // A permission that expired may only reconnect to the shell it
+                // opened. It never creates one, so an expired open cannot start a
+                // shell that was never started or that has ended.
+                self.require_live(*session)?;
+                *session
+            }
             Grant::TerminalOpen {
                 session,
                 account,

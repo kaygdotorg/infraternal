@@ -443,8 +443,17 @@ async fn a_permission_attaches_only_its_own_session() {
         },
         &[Scope::Read, Scope::Write],
     );
+    // The service refuses before it answers: there is no such shell on this node.
+    assert!(
+        fixture
+            .admit(&elsewhere, &fixture.client, fixture.session)
+            .await
+            .is_err()
+    );
+    assert!(fixture.asked.try_recv().is_err());
+    // A permission for the live shell cannot attach to another session id.
     let mut client = fixture
-        .admit(&elsewhere, &fixture.client, fixture.session)
+        .admit(&fixture.attach_permit(), &fixture.client, Uuid::new_v4())
         .await
         .unwrap();
     closed(&mut client).await;
@@ -915,15 +924,17 @@ async fn an_expired_open_permission_never_creates_a_shell() {
         &fixture.ca,
         node_permission::GRANT_KEY_USAGE_OID,
         &[node_permission::GRANT_KEY_URI],
-        -7_200,
-        -3_600,
+        -3_500,
+        -1_000,
     );
     for (what, grant_key_expired) in [("permission time", false), ("grant key time", true)] {
         let issued = if grant_key_expired {
-            now() - 4_000
+            now() - 2_000
         } else {
             long_ago
         };
+        // Short enough to end before the expired grant key does.
+        let lifetime = if grant_key_expired { 300 } else { 600 };
         let signer = if grant_key_expired {
             &expired_key
         } else {
@@ -931,7 +942,7 @@ async fn an_expired_open_permission_never_creates_a_shell() {
         };
         // The node admitted it while it was current, so it may be resumed.
         let absent = Uuid::new_v4();
-        let permission = open_permission(&fixture, absent, issued, 600);
+        let permission = open_permission(&fixture, absent, issued, lifetime);
         fixture.service.resumable.admitted(&permission);
         let signed = node_permission::sign(&permission, &signer.certificate, &signer.key).unwrap();
         assert!(
@@ -947,7 +958,7 @@ async fn an_expired_open_permission_never_creates_a_shell() {
             "{what}: no shell was created"
         );
         // With the shell alive, the same kind of permission resumes it, still without an open.
-        let permission = open_permission(&fixture, fixture.session, issued, 600);
+        let permission = open_permission(&fixture, fixture.session, issued, lifetime);
         fixture.service.resumable.admitted(&permission);
         let signed = node_permission::sign(&permission, &signer.certificate, &signer.key).unwrap();
         fixture

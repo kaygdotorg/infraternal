@@ -108,11 +108,18 @@ pub struct Admitted {
     pub connection: Connection,
     /// The frame reader, which may already hold frames sent with the admission.
     pub receive: Receive,
+    /// Whether this admission resumed a permission that had expired: the service
+    /// must then find the shell alive and must never create one.
+    pub resumed: bool,
+    /// Where an accepted admission is remembered, so it can be resumed later.
+    resumable: Arc<crate::node_sign_ins::Resumable>,
 }
 
 impl Admitted {
     /// Answer the admission with the service's `reply`. Call it once, before any
-    /// service frame.
+    /// service frame, and only after the service's own checks passed: this is
+    /// the moment the node remembers the permission as resumable (so a
+    /// permission a service refused is never resumed).
     ///
     /// # Errors
     /// Reports an unencodable reply or a closed connection.
@@ -128,7 +135,11 @@ impl Admitted {
             &mut bytes,
         )
         .map_err(io::Error::other)?;
-        self.connection.write(&bytes).await
+        self.connection.write(&bytes).await?;
+        if !self.resumed {
+            self.resumable.admitted(&self.permission);
+        }
+        Ok(())
     }
 }
 
@@ -258,7 +269,7 @@ pub struct NodeService {
     /// Refusals so far, to sample the log.
     refusals: AtomicU64,
     /// The permissions admitted, which a client may resume after they expire.
-    resumable: crate::node_sign_ins::Resumable,
+    resumable: Arc<crate::node_sign_ins::Resumable>,
 }
 
 /// One admitted connection counted against its subject until dropped.
@@ -318,7 +329,7 @@ impl NodeService {
             subjects: Arc::default(),
             tls: Mutex::new(None),
             refusals: AtomicU64::new(0),
-            resumable: crate::node_sign_ins::Resumable::default(),
+            resumable: Arc::default(),
         })
     }
 
@@ -514,15 +525,14 @@ impl NodeService {
             crate::logins::refused(&self.node.state, person)
                 .map_err(|_| "this person's access to the node is revoked")?;
         }
-        if !resumed {
-            self.resumable.admitted(&permission);
-        }
         connection.budget.store(usize::MAX, Ordering::Relaxed);
         Ok(Admitted {
             permission,
             request: admit.request,
             connection,
             receive,
+            resumed,
+            resumable: Arc::clone(&self.resumable),
         })
     }
 
