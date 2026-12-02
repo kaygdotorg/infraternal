@@ -2,10 +2,9 @@
 /** Applies display preferences for the app shell's lifetime. */
 import { isAccent } from "../../../../packages/ui/src/accent-picker";
 import { fontById, loadFont, uiFontStack } from "../../../../packages/ui/src/fonts";
-import { readLocal } from "../../../../packages/ui/src/local-pref";
 import { contrast, repair } from "../../../../packages/ui/src/theme-audit";
 import { THEMES } from "../../../../packages/ui/src/themes";
-import { themeStore } from "../canvas/themes/controller";
+import { DEFAULT_SHELL_APPEARANCE, lookBridge, themeStore } from "../canvas/themes/controller";
 
 /** Shared row slots whose text can be a number with optional units. */
 const NUMBER_SLOTS = ".ui-grouped-trailing, .ui-kv-text, .ui-inbox-count, .ui-slider-value";
@@ -14,14 +13,11 @@ const NUMERIC_VALUE = /^(?:(?:Today|Yesterday)\s+)?:?\d[\d.,:/]*\s?(?:%|°|ms|s|
 
 /** Shell typography roles and their approved defaults. Terminal fonts live in the account theme. */
 export const ROLES = [
-  { id: "interface", label: "Interface", property: "--font-ui", standard: "maple-mono-nf" },
+  { id: "interface", label: "Interface", property: "--font-ui", standard: DEFAULT_SHELL_APPEARANCE.interface },
   { id: "terminal", label: "Terminal", property: "", standard: "maple-mono-nf" },
-  { id: "headings", label: "Headings", property: "--sh-heading-font", standard: "victor-mono" },
-  { id: "numbers", label: "Numbers", property: "--sh-number-font", standard: "departure-mono" },
+  { id: "headings", label: "Headings", property: "--sh-heading-font", standard: DEFAULT_SHELL_APPEARANCE.headings },
+  { id: "numbers", label: "Numbers", property: "--sh-number-font", standard: DEFAULT_SHELL_APPEARANCE.numbers },
 ] as const;
-
-/** Device-specific preferences are kept apart from the shared terminal theme. */
-export const appearanceKey = (id: string): string => `tracer.shell.appearance.${id}`;
 
 /** Marks numeric values when shared rows change. The observer only visits changed nodes. */
 function watchNumbers(stage: HTMLElement): () => void {
@@ -53,9 +49,10 @@ export function mountShellAppearance(stage: HTMLElement): () => void {
   const rootStyle = document.documentElement.style;
   const fontStyles = ROLES.flatMap(({ property }) => property ? [[property, rootStyle.getPropertyValue(property)] as const] : []);
   const store = themeStore();
+  const look = lookBridge();
   /** Repairs the selected accent over the shell's plain surface. Its glass surfaces use the theme solver. */
   const applyAccent = (): void => {
-    const accent = readLocal(appearanceKey("accent")) ?? "";
+    const accent = look?.shellAppearance().accent ?? DEFAULT_SHELL_APPEARANCE.accent;
     const theme = THEMES[store?.selected().colors ?? "ink"] ?? THEMES.ink!;
     if (isAccent(accent)) {
       const colour = repair(accent, theme.bg, 4.5);
@@ -72,8 +69,8 @@ export function mountShellAppearance(stage: HTMLElement): () => void {
   /** Applies a saved font using the same stack and font loader as the product. */
   const apply = (): void => {
     for (const { id, property, standard } of ROLES) {
-      if (!property) continue;
-      const font = fontById(readLocal(appearanceKey(id))) ?? fontById(standard)!;
+      if (id === "terminal") continue;
+      const font = fontById(look?.shellAppearance()[id]) ?? fontById(standard)!;
       void loadFont(font).catch(() => undefined);
       rootStyle.setProperty(property, uiFontStack(font));
     }
@@ -82,9 +79,9 @@ export function mountShellAppearance(stage: HTMLElement): () => void {
   const stopNumbers = watchNumbers(stage);
   apply();
   const offTheme = store?.onChange(applyAccent);
-  stage.addEventListener("tracer:shell-appearance", apply);
+  const offAppearance = look?.onShellAppearance(apply);
   return () => {
-    stage.removeEventListener("tracer:shell-appearance", apply);
+    offAppearance?.();
     offTheme?.();
     stopNumbers();
     for (const [property, value] of fontStyles) {
