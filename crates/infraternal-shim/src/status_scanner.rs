@@ -176,10 +176,10 @@ mod tests {
         scanner.process(b"\x1b]7501;state=done:extra=", no_query);
         scanner.process(&[b'x'; MAX_SEQUENCE], no_query);
         scanner.process(b"\x07", no_query);
-        assert!(scanner.records.records().is_empty());
+        assert_eq!(scanner.records.records(), []);
         scanner.process(b"\x1b]7501;state=done\x07\x1b[!p", no_query);
         assert_eq!(scanner.records.records().len(), 1);
         scanner.process(b"\x1bPq\x1bc", no_query);
-        assert!(scanner.records.records().is_empty());
+        assert_eq!(scanner.records.records(), []);
     }
 }
