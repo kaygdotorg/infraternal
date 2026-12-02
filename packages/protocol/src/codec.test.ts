@@ -50,6 +50,23 @@ describe("wire protocol golden vectors", () => {
     expect(reusable.subarray(3, 3 + written)).toEqual(original);
   });
 
+  test("complete muxed messages never read the empty fragment buffer", () => {
+    const decoder = new WebSocketFrameDecoder();
+    Object.defineProperty(decoder, "buffer", {
+      get() { throw new Error("no fragment buffer read is needed"); },
+    });
+    const messages = [encodeMuxedFrame(1, { type: "Credit", bytes: 42 }), new Uint8Array(),
+      encodeMuxedFrame(2, { type: "Credit", bytes: 7 })];
+    const values: number[][] = [];
+    for (const message of messages) {
+      decoder.feed(message, (stream, frame) => {
+        if (frame.type === "Credit") values.push([stream, frame.bytes]);
+      });
+    }
+    expect(values).toEqual([[1, 42], [2, 7]]);
+    expect(decoder.bufferedLength).toBe(0);
+  });
+
   test("decodes muxed messages split across WebSocket messages", () => {
     const first = encodeMuxedFrame(3, {
       type: "Input",

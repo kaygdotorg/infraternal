@@ -431,6 +431,8 @@ export class TerminalClient {
   private parserReplies: string[] | undefined;
   private parserReplyLength = 0;
   private renderIdleTimer = 0;
+  /** One bound callback for all deadlines and rearms of this terminal. */
+  private readonly renderIdleCallback = this.onRenderIdle.bind(this);
   /** Monotonic deadline of the latest activity, including output queued behind a write. */
   private renderIdleUntil = 0;
   /** Set by writes and consumed by the next renderer pass; link parsing itself waits for an idle callback. */
@@ -3302,16 +3304,16 @@ export class TerminalClient {
   private wakeTerminal(): void {
     if (this.closed || this.suspended || this.frozen || this.pageHidesOutput()) return;
     this.renderIdleUntil = performance.now() + RENDER_IDLE_MS;
-    if (this.renderIdleTimer === 0) this.renderIdleTimer = window.setTimeout(this.onRenderIdle, RENDER_IDLE_MS);
+    if (this.renderIdleTimer === 0) this.renderIdleTimer = window.setTimeout(this.renderIdleCallback, RENDER_IDLE_MS);
     this.ghostty.startRenderLoop();
   }
 
   /** Rearms after more activity without canceling and creating a timer for every output frame. */
-  private readonly onRenderIdle = (): void => {
+  private onRenderIdle(): void {
     const remaining = Math.ceil(this.renderIdleUntil - performance.now());
-    if (remaining > 0) this.renderIdleTimer = window.setTimeout(this.onRenderIdle, remaining);
+    if (remaining > 0) this.renderIdleTimer = window.setTimeout(this.renderIdleCallback, remaining);
     else this.pauseTerminal();
-  };
+  }
 
   /** Parks Ghostty's private render loop and steady cursor after the settling window. */
   private pauseTerminal(): void {
