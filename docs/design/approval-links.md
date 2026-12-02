@@ -84,7 +84,7 @@ action's row above.
 | Add a passkey; rotate recovery key | Each, exact D336 tap. The browser also derives and wraps key material. | — | — | — | — | — | Link to the existing browser flow. Keep derived material in the component that owns it. |
 | Security settings, API key inactivity lifetime | Each in `TapAction::SecuritySettings` | — | — | — | — | — | Missing request adapter. |
 | Delete own account; turn off security checks | Each by D333 | — | — | — | — | — | No shared action or complete management route found on the pin. Do not add a new operation in this slice. |
-| Root promotion for an enrolled user-mode host | Window in the promotion route, followed by target-side authorization | Local privileged setup is separate | — | — | — | — | D339 covers remote root install. Confirm whether promotion is the same action for proof before exposing it. |
+| Root promotion for an enrolled user-mode host | Window in the promotion route, followed by target-side authorization | Local privileged setup is separate | — | — | — | — | D339 covers root installs as written. Promotion keeps its window pending an owner decision. |
 | Direct login with doubtful identity | Each by D319 | OS-direct login has its own transport | No general approval-link path traced | — | — | — | Carry the exact account, host and identity evidence for the D319 flow. |
 
 ### Evidence and adjacent heads
@@ -172,7 +172,12 @@ server owns the proof and its consumption; the requester sees the result.
    or key identity and live scope used at start. Keep the bounded receipt
    until its retention cutoff so a lost response can be retried. Reject
    access when either authority is removed. Record expiry on access or
-   the existing activity-driven prune. Reuse device change notifications
+   the existing activity-driven prune. Non-secret receipts survive restart
+   until request expiry plus the retry window. If a restart loses a pending
+   request, return “Ask again.” Use the existing audit row as the durable
+   receipt where its action writer can finish the row in the same
+   transaction. Bind receipt lookup to the same actor and action scope.
+   Reuse device change notifications
    where useful. Request creation, approval, removal and caller activity
    wake the path. There is no idle worker scanning requests.
 5. Use one response shape for HTTP, CLI, MCP and native. It carries
@@ -187,6 +192,22 @@ server owns the proof and its consumption; the requester sees the result.
    Include a failed or lost result response in the checks. Exercise the
    approval page on test in desktop and Mobile Safari after the mockup
    approval.
+
+### Proposed fix for scoped root SSH admission
+
+Apply the request at the authenticated bootstrap boundary before queueing
+remote root work. Start one D339 request for one resolved target and its
+root install intent. Keep the original requester's scoped identity. The
+owner approves the stored target and intent with the existing passkey
+ceremony. A resumed caller can collect the receipt and continue only
+under the same live key and current host grant. The bootstrap runner
+also verifies the consumed request against the target before privileged
+work. Keep explicit root consent and the target's OS privilege checks.
+
+Exercise pending approval without runner admission, changed target,
+revoked key and replay after a lost reply. Use the existing runner's
+stable attempt identity for completion and retry. Root promotion is a
+separate window action on this head. Its tap policy is an owner question.
 
 ## Owner questions
 
@@ -212,12 +233,13 @@ server owns the proof and its consumption; the requester sees the result.
   only after a decision.
 - **Remote root and login identity.** Should D339 approval cover promotion
   of an existing user-mode host as well as a first remote root install?
-  Recommend treating both as one per-target owner tap and retaining local
-  OS approval. Keep D319 as a separate narrow proof for a direct connection
+  Recommend asking for one per-target owner tap if the owner decides to
+  extend the list. Retain local OS approval. Keep D319 as a separate narrow proof for a direct connection
   with doubtful identity.
 - **Receipt after a server restart.** An external action can finish while
-  the server is restarting or returning the result. Recommend persisting
-  bounded, non-secret receipts and reusing each handler's operation ID.
-  For a receipt containing a secret, use its existing specialized delivery
-  and retention rules. Confirm the retention for successful results and
-  whether the approver may explicitly refuse instead of closing the page.
+  the server is restarting or returning the result. The orchestrator
+  confirmed that non-secret receipts survive until request expiry plus
+  a retry window. Recommend 10 minutes for that window, matching the
+  root-install request lifetime. Keep specialized secret delivery.
+  Confirm the retry window length and whether the approver may explicitly
+  refuse from the page.
