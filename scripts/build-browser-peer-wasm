@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Build crates/infraternal-browser-peer to WebAssembly using the pinned GotaTun revision
+# and its minimal wasm32 clock/entropy patch, then write the web loader and optimized WASM
+# into packages/browser-peer/pkg/.
+set -euo pipefail
+umask 022
+
+repo_root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+gotatun_rev="e662387100ac49bced8561a4b283d5c40cb26bcf"
+out_dir="$repo_root/packages/browser-peer/pkg"
+
+: "${CARGO_TARGET_DIR:?set a private CARGO_TARGET_DIR before building}"
+
+temp_dir=$(mktemp -d "${TMPDIR:-$HOME/.t}/bpw.XXXX")
+trap 'rm -rf -- "$temp_dir"' EXIT
+
+# Locate the pinned GotaTun checkout in Cargo's git cache, or fetch it into temp_dir.
+gotatun_src=""
+cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+for candidate in "$cargo_home"/git/checkouts/gotatun-*/"$gotatun_rev" "$cargo_home"/git/checkouts/gotatun-*/"${gotatun_rev:0:7}"; do
+  if [ -d "$candidate/gotatun" ]; then
+    gotatun_src="$candidate"
+    break
+  fi
+done
+
+patched_gotatun="$temp_dir/gotatun"
+if [ -n "$gotatun_src" ]; then
+  cp -a "$gotatun_src" "$patched_gotatun"
+else
+  git clone --no-checkout --filter=blob:none https://github.com/kaygdotorg/gotatun.git "$patched_gotatun"
+  git -C "$patched_gotatun" checkout -q "$gotatun_rev"
+fi
+
+git -C "$patched_gotatun" apply "$repo_root/crates/infraternal-browser-peer/gotatun-wasm.patch"
+
+# Nix's wrapped clang injects x86/arm64 flags rejected on wasm32; prefer unwrapped clang when present.
+if [ -z "${CC_wasm32_unknown_unknown:-}" ]; then
+  for candidate in /nix/store/*-clang-[0-9]*/bin/clang; do
+    if [ -x "$candidate" ]; then
+      export CC_wasm32_unknown_unknown="$candidate"
+      break
+    fi
+  done
+fi
+
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS='--cfg getrandom_backend="wasm_js"'
+export CARGO_INCREMENTAL=0
+
+cargo build \
+  --manifest-path "$repo_root/Cargo.toml" \
+  --package infraternal-browser-peer \
+  --lib \
+  --release \
+  --target wasm32-unknown-unknown \
+  --config "patch.\"https://github.com/kaygdotorg/gotatun\".gotatun.path=\"$patched_gotatun/gotatun\"" \
+  -j 3
+
+mkdir -p "$out_dir"
+wasm-bindgen \
+  --target web \
+  --out-dir "$out_dir" \
+  "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/infraternal_browser_peer.wasm"
+
+mv "$out_dir/infraternal_browser_peer_bg.wasm" "$temp_dir/unoptimized.wasm"
+wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int "$temp_dir/unoptimized.wasm" -o "$out_dir/infraternal_browser_peer_bg.wasm"
+rm -f "$out_dir/.gitignore" "$out_dir/infraternal_browser_peer_bg.wasm.d.ts"
+
+wc -c "$out_dir/infraternal_browser_peer.js" "$out_dir/infraternal_browser_peer_bg.wasm" "$temp_dir/unoptimized.wasm"

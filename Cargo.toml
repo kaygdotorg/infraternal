@@ -23,6 +23,7 @@ members = [
     "crates/infraternal-sign-in",
     "crates/infraternal-tunnel-ffi",
     "crates/infraternal-client-ffi",
+    "crates/infraternal-browser-peer",
     "crates/plugins/ssh",
     "crates/plugins/relay",
     "crates/plugins/proxy",
@@ -43,6 +44,7 @@ license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 infraternal-canvas-model = { version = "0.1.0", path = "crates/infraternal-canvas-model" }
+infraternal-browser-peer = { version = "0.1.0", path = "crates/infraternal-browser-peer" }
 infraternal-link = { version = "0.1.0", path = "crates/infraternal-link" }
 infraternal-plugin-api = { version = "0.1.0", path = "crates/infraternal-plugin-api" }
 argon2 = "0.6"

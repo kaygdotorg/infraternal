@@ -1653,9 +1653,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 5.3.0",
  "wasip2",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1714,7 +1716,6 @@ dependencies = [
 [[package]]
 name = "gotatun"
 version = "0.10.3"
-source = "git+https://github.com/kaygdotorg/gotatun?rev=e662387100ac49bced8561a4b283d5c40cb26bcf#e662387100ac49bced8561a4b283d5c40cb26bcf"
 dependencies = [
  "aead 0.5.2",
  "base64 0.22.1",
@@ -1729,6 +1730,8 @@ dependencies = [
  "eyre",
  "foldhash",
  "futures",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
  "gotatun-crypto",
  "gotatun-packet",
  "hmac 0.12.1",
@@ -1748,6 +1751,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "typed-builder",
+ "web-time",
  "windows-sys 0.61.2",
  "x25519-dalek",
  "zerocopy",
@@ -1756,7 +1760,6 @@ dependencies = [
 [[package]]
 name = "gotatun-crypto"
 version = "0.1.0"
-source = "git+https://github.com/kaygdotorg/gotatun?rev=e662387100ac49bced8561a4b283d5c40cb26bcf#e662387100ac49bced8561a4b283d5c40cb26bcf"
 dependencies = [
  "ring",
  "x25519-dalek",
@@ -1765,7 +1768,6 @@ dependencies = [
 [[package]]
 name = "gotatun-packet"
 version = "0.1.0"
-source = "git+https://github.com/kaygdotorg/gotatun?rev=e662387100ac49bced8561a4b283d5c40cb26bcf#e662387100ac49bced8561a4b283d5c40cb26bcf"
 dependencies = [
  "bitfield-struct",
  "bytes",
@@ -2280,6 +2282,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "infraternal-browser-peer"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "gotatun",
+ "rand_core 0.6.4",
+ "ring",
+ "thiserror 2.0.21",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "infraternal-canvas-model"
 version = "0.1.0"
 dependencies = [
@@ -2665,6 +2679,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "infraternal-agent",
+ "infraternal-browser-peer",
  "infraternal-db",
  "infraternal-link",
  "infraternal-plugin-api",

@@ -1,0 +1,679 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Browser mesh peer packet core built on the pinned `GotaTun` WireGuard engine (D163, #580).
+//!
+//! This crate drives `gotatun::noise::Tunn` with no native TUN device or socket runtime so the
+//! same packet core runs both in WebAssembly inside a browser tab and natively on the server
+//! bridge that terminates a browser peer's tunnel.
+//!
+//! ## Wire layout inside the WireGuard tunnel
+//!
+//! Every decrypted tunnel payload is a valid IPv4/UDP packet addressed between the assigned mesh
+//! addresses (`local_ipv4` and `remote_ipv4`) on [`TUNNEL_PORT`]. Carrying a real IPv4 header lets
+//! `Packet::try_into_ipvx` trim WireGuard transport padding accurately and keeps the tunnel ready
+//! for a future browser IP stack.
+//!
+//! Inside each UDP payload sits an 8-byte segment header so arbitrarily sized `infraternal-protocol`
+//! leg-A mux messages (up to [`MAX_MESSAGE_BYTES`]) traverse the conservative relay datagram MTU
+//! cleanly:
+//!
+//! - byte `0`: flags (`0x01` = first segment, `0x02` = last segment)
+//! - byte `1`: reserved (must be `0`)
+//! - bytes `2..6`: big-endian 32-bit segment sequence number
+//! - bytes `6..8`: big-endian 16-bit segment payload length (`<= MAX_SEGMENT_PAYLOAD`)
+//! - bytes `8..`: segment payload bytes
+//!
+//! ## Key handling
+//!
+//! [`LocalKey`] keeps the per-session X25519 private key inside Rust/WASM memory and exposes only
+//! its 32-byte public key. Private key bytes are never logged or exported across the WASM
+//! boundary.
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use bytes::BytesMut;
+use gotatun::{
+    noise::{Tunn, TunnResult, index_table::IndexTable, rate_limiter::RateLimiter},
+    packet::{Packet, WgKind},
+    tun::MtuWatcher,
+    x25519::{PublicKey, StaticSecret},
+};
+use thiserror::Error;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::prelude::*;
+
+/// UDP port carried inside the IPv4 tunnel packets for browser-peer leg-A framing.
+pub const TUNNEL_PORT: u16 = 51_821;
+
+/// Conservative inner MTU that fits WireGuard and relay framing inside `SEND_DATAGRAM_MAX` (1152 B).
+pub const TUNNEL_MTU: u16 = 1_100;
+
+/// IPv4 header length with no options.
+const IPV4_HEADER_LEN: usize = 20;
+
+/// UDP header length.
+const UDP_HEADER_LEN: usize = 8;
+
+/// Segment framing header length inside the UDP payload.
+const SEGMENT_HEADER_LEN: usize = 8;
+
+/// Maximum application payload carried in a single WireGuard packet.
+pub const MAX_SEGMENT_PAYLOAD: usize = 1_024;
+
+/// Maximum reassembled leg-A message size accepted from a peer (256 KiB).
+pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+
+/// Segment flag marking the first chunk of a message.
+const FLAG_FIRST: u8 = 0x01;
+
+/// Segment flag marking the final chunk of a message.
+const FLAG_LAST: u8 = 0x02;
+
+/// Output tag in the flat WASM receive buffer for an outbound WireGuard datagram.
+pub const WASM_TAG_NETWORK: u8 = 0;
+
+/// Output tag in the flat WASM receive buffer for a complete decrypted application message.
+pub const WASM_TAG_MESSAGE: u8 = 1;
+
+/// Errors returned by [`LocalKey`] and [`BrowserPeer`].
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PeerError {
+    /// A public key slice was not 32 bytes long.
+    #[error("public key must be 32 bytes")]
+    InvalidKeyLength,
+    /// An IPv4 address slice was not 4 bytes long.
+    #[error("IPv4 address must be 4 bytes")]
+    InvalidIpv4Length,
+    /// An outbound or inbound message exceeded [`MAX_MESSAGE_BYTES`].
+    #[error("message exceeds maximum size of {MAX_MESSAGE_BYTES} bytes")]
+    MessageTooLarge,
+    /// The WireGuard handshake has not established a session yet, or refused the packet.
+    #[error("WireGuard tunnel rejected packet: {0}")]
+    Tunnel(String),
+    /// An inbound datagram was not a valid WireGuard packet.
+    #[error("malformed WireGuard datagram")]
+    MalformedDatagram,
+    /// A decrypted IPv4/UDP segment failed structural or address validation.
+    #[error("malformed tunnel segment")]
+    MalformedSegment,
+}
+
+/// Output produced by [`BrowserPeer::receive_datagram_events`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum PeerEvent {
+    /// An encrypted WireGuard control or data datagram that must be sent to the relay.
+    SendToRelay(Vec<u8>),
+    /// A complete, reassembled application message decrypted from the peer.
+    Message(Vec<u8>),
+}
+
+/// Per-session X25519 key pair held inside the packet core with no private-key export.
+///
+/// The private key lives only in memory for the current session and is cleared on drop by
+/// `StaticSecret`. Call [`LocalKey::public_bytes`] to obtain the 32-byte public key for lease
+/// requests and peer configuration.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub struct LocalKey {
+    secret: StaticSecret,
+}
+
+impl LocalKey {
+    /// Generate a fresh X25519 key pair from the platform's cryptographic random source.
+    #[must_use]
+    pub fn generate_native() -> Self {
+        Self {
+            secret: StaticSecret::random_from_rng(rand_core::OsRng),
+        }
+    }
+
+    /// Return the 32-byte X25519 public key corresponding to this local key.
+    #[must_use]
+    pub fn public_key_array(&self) -> [u8; 32] {
+        PublicKey::from(&self.secret).to_bytes()
+    }
+
+    /// Create a [`BrowserPeer`] tunnel bound to `remote_public_key` and the assigned mesh IPv4 pair.
+    ///
+    /// # Errors
+    /// Returns [`PeerError::InvalidKeyLength`] if `remote_public_key` is not 32 bytes or
+    /// [`PeerError::InvalidIpv4Length`] if either IPv4 slice is not 4 bytes.
+    pub fn connect(
+        &self,
+        remote_public_key: &[u8],
+        local_ipv4: &[u8],
+        remote_ipv4: &[u8],
+    ) -> Result<BrowserPeer, PeerError> {
+        let remote_bytes: [u8; 32] = remote_public_key
+            .try_into()
+            .map_err(|_| PeerError::InvalidKeyLength)?;
+        let local_ip: [u8; 4] = local_ipv4
+            .try_into()
+            .map_err(|_| PeerError::InvalidIpv4Length)?;
+        let remote_ip: [u8; 4] = remote_ipv4
+            .try_into()
+            .map_err(|_| PeerError::InvalidIpv4Length)?;
+
+        let private = self.secret.clone();
+        let local_public = PublicKey::from(&private);
+        let remote = PublicKey::from(remote_bytes);
+        let limiter = Arc::new(RateLimiter::new(&local_public, u64::MAX));
+        let tunnel = Tunn::new(
+            private,
+            remote,
+            None,
+            None,
+            IndexTable::from_os_rng(),
+            limiter,
+        );
+        Ok(BrowserPeer {
+            tunnel,
+            mtu: MtuWatcher::new(TUNNEL_MTU),
+            local_ip,
+            remote_ip,
+            next_send_seq: 0,
+            reassembly: Reassembler::new(),
+        })
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+impl LocalKey {
+    /// Generate a fresh per-session X25519 key pair using the browser's CSPRNG.
+    #[wasm_bindgen(constructor)]
+    pub fn generate() -> Self {
+        Self::generate_native()
+    }
+
+    /// Return the 32-byte X25519 public key to send to the server when requesting a relay lease.
+    pub fn public_bytes(&self) -> Vec<u8> {
+        self.public_key_array().to_vec()
+    }
+
+    /// Create a [`BrowserPeer`] configured with the remote peer's 32-byte public key and mesh IPv4 pair.
+    ///
+    /// # Errors
+    /// Returns a JavaScript error string when any key or address slice has the wrong length.
+    pub fn peer(
+        &self,
+        remote_public_key: &[u8],
+        local_ipv4: &[u8],
+        remote_ipv4: &[u8],
+    ) -> Result<BrowserPeer, JsValue> {
+        self.connect(remote_public_key, local_ipv4, remote_ipv4)
+            .map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+}
+
+/// One encrypted WireGuard peer tunnel with bounded IPv4/UDP message framing.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub struct BrowserPeer {
+    tunnel: Tunn,
+    mtu: MtuWatcher,
+    local_ip: [u8; 4],
+    remote_ip: [u8; 4],
+    next_send_seq: u32,
+    reassembly: Reassembler,
+}
+
+impl BrowserPeer {
+    /// Build a WireGuard handshake initiation datagram to start the Noise session.
+    ///
+    /// # Errors
+    /// Returns [`PeerError::Tunnel`] if `GotaTun` refuses to format an initiation packet.
+    pub fn initiate_native(&mut self) -> Result<Vec<u8>, PeerError> {
+        self.tunnel
+            .format_handshake_initiation(false)
+            .map(|packet| wire_bytes(WgKind::HandshakeInit(packet)))
+            .ok_or_else(|| PeerError::Tunnel("handshake initiation unavailable".to_owned()))
+    }
+
+    /// Advance WireGuard timers (keepalives, handshake retries, session expiry) and return any
+    /// datagram that must be sent to the relay.
+    pub fn poll_timer_native(&mut self) -> Option<Vec<u8>> {
+        match self.tunnel.update_timers() {
+            Ok(Some(packet)) => Some(wire_bytes(packet)),
+            Ok(None) | Err(_) => None,
+        }
+    }
+
+    /// Segment `payload` into IPv4/UDP packets and encrypt each into a WireGuard datagram.
+    ///
+    /// Empty payloads are encoded as a single empty segment so callers can send zero-length
+    /// frames if needed. Messages larger than [`MAX_MESSAGE_BYTES`] are rejected before
+    /// allocation.
+    ///
+    /// # Errors
+    /// Returns [`PeerError::MessageTooLarge`] if `payload.len() > MAX_MESSAGE_BYTES` or
+    /// [`PeerError::Tunnel`] if `GotaTun` cannot encapsulate a packet.
+    pub fn send_message_frames(&mut self, payload: &[u8]) -> Result<Vec<Vec<u8>>, PeerError> {
+        if payload.len() > MAX_MESSAGE_BYTES {
+            return Err(PeerError::MessageTooLarge);
+        }
+        let chunk_count = if payload.is_empty() {
+            1
+        } else {
+            payload.len().div_ceil(MAX_SEGMENT_PAYLOAD)
+        };
+        let mut out = Vec::with_capacity(chunk_count);
+        for index in 0..chunk_count {
+            let start = index * MAX_SEGMENT_PAYLOAD;
+            let end = (start + MAX_SEGMENT_PAYLOAD).min(payload.len());
+            let chunk = &payload[start..end];
+            let mut flags = 0_u8;
+            if index == 0 {
+                flags |= FLAG_FIRST;
+            }
+            if index + 1 == chunk_count {
+                flags |= FLAG_LAST;
+            }
+            let seq = self.next_send_seq;
+            self.next_send_seq = self.next_send_seq.wrapping_add(1);
+            let ipv4 = build_ipv4_udp_segment(self.local_ip, self.remote_ip, flags, seq, chunk)?;
+            let packet = Packet::from_bytes(BytesMut::from(ipv4.as_slice()));
+            if let Some(wg) = self.tunnel.handle_outgoing_packet(packet, Some(&mut self.mtu)) {
+                out.push(wire_bytes(wg));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Feed one WireGuard datagram received from the relay and collect all resulting events.
+    ///
+    /// When a handshake response completes, this method also drains any WireGuard packets that
+    /// `GotaTun` queued while waiting for the session key.
+    ///
+    /// # Errors
+    /// Returns [`PeerError::MalformedDatagram`] if `frame` is not a valid WireGuard packet,
+    /// [`PeerError::Tunnel`] if decryption or handshake verification fails, or
+    /// [`PeerError::MalformedSegment`] if a decrypted tunnel packet violates the IPv4/UDP framing.
+    pub fn receive_datagram_events(&mut self, frame: &[u8]) -> Result<Vec<PeerEvent>, PeerError> {
+        let packet = Packet::from_bytes(BytesMut::from(frame))
+            .try_into_wg()
+            .map_err(|_| PeerError::MalformedDatagram)?;
+        let mut events = Vec::new();
+        match self.tunnel.handle_incoming_packet(packet) {
+            TunnResult::WriteToNetwork(wg) => {
+                events.push(PeerEvent::SendToRelay(wire_bytes(wg)));
+                // Drain any packets queued behind the handshake completion.
+                for queued in self.tunnel.get_queued_packets(&mut self.mtu) {
+                    events.push(PeerEvent::SendToRelay(wire_bytes(queued)));
+                }
+            }
+            TunnResult::WriteToTunnel(packet) if !packet.is_empty() => {
+                let ipv4 = packet
+                    .try_into_ipvx()
+                    .map_err(|_| PeerError::MalformedSegment)?
+                    .left()
+                    .ok_or(PeerError::MalformedSegment)?;
+                if let Some(message) =
+                    parse_ipv4_udp_segment(ipv4.into_bytes().as_ref(), self.remote_ip, self.local_ip, &mut self.reassembly)?
+                {
+                    events.push(PeerEvent::Message(message));
+                }
+            }
+            TunnResult::Done | TunnResult::WriteToTunnel(_) => {}
+            TunnResult::Err(error) => return Err(PeerError::Tunnel(format!("{error:?}"))),
+        }
+        Ok(events)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+impl BrowserPeer {
+    /// Create the initial WireGuard handshake initiation datagram.
+    ///
+    /// # Errors
+    /// Returns a JavaScript error string if the handshake packet cannot be created.
+    pub fn initiate(&mut self) -> Result<Vec<u8>, JsValue> {
+        self.initiate_native()
+            .map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
+    /// Poll WireGuard timers and return a datagram to send to the relay, or an empty buffer.
+    pub fn poll_timer(&mut self) -> Vec<u8> {
+        self.poll_timer_native().unwrap_or_default()
+    }
+
+    /// Encrypt one application message into length-prefixed WireGuard datagrams (`[u16 BE len][bytes]...`).
+    ///
+    /// # Errors
+    /// Returns a JavaScript error string if the message exceeds the size limit or encryption fails.
+    pub fn send_message(&mut self, payload: &[u8]) -> Result<Vec<u8>, JsValue> {
+        let frames = self
+            .send_message_frames(payload)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let total: usize = frames.iter().map(|frame| 2 + frame.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        for frame in frames {
+            let len = u16::try_from(frame.len())
+                .map_err(|_| JsValue::from_str("encrypted datagram exceeds u16 length"))?;
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&frame);
+        }
+        Ok(out)
+    }
+
+    /// Process one incoming WireGuard datagram and return tagged events:
+    /// - `[0][u16 BE len][wg_datagram]` for outbound relay datagrams
+    /// - `[1][u32 BE len][app_message]` for complete decrypted application messages
+    ///
+    /// # Errors
+    /// Returns a JavaScript error string if the datagram or inner segment is invalid.
+    pub fn receive_datagram(&mut self, frame: &[u8]) -> Result<Vec<u8>, JsValue> {
+        let events = self
+            .receive_datagram_events(frame)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let mut out = Vec::new();
+        for event in events {
+            match event {
+                PeerEvent::SendToRelay(bytes) => {
+                    let len = u16::try_from(bytes.len())
+                        .map_err(|_| JsValue::from_str("relay datagram exceeds u16 length"))?;
+                    out.push(WASM_TAG_NETWORK);
+                    out.extend_from_slice(&len.to_be_bytes());
+                    out.extend_from_slice(&bytes);
+                }
+                PeerEvent::Message(bytes) => {
+                    let len = u32::try_from(bytes.len())
+                        .map_err(|_| JsValue::from_str("message exceeds u32 length"))?;
+                    out.push(WASM_TAG_MESSAGE);
+                    out.extend_from_slice(&len.to_be_bytes());
+                    out.extend_from_slice(&bytes);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Bounded in-order reassembly buffer for segmented application messages.
+struct Reassembler {
+    buffer: Vec<u8>,
+    expected_seq: Option<u32>,
+    active: bool,
+}
+
+impl Reassembler {
+    /// Create an empty reassembler ready for the first segment.
+    const fn new() -> Self {
+        Self {
+            buffer: Vec::new(),
+            expected_seq: None,
+            active: false,
+        }
+    }
+
+    /// Append one validated segment and return the complete message when `FLAG_LAST` is set.
+    fn push(&mut self, flags: u8, seq: u32, payload: &[u8]) -> Result<Option<Vec<u8>>, PeerError> {
+        let is_first = (flags & FLAG_FIRST) != 0;
+        let is_last = (flags & FLAG_LAST) != 0;
+        if flags & !(FLAG_FIRST | FLAG_LAST) != 0 {
+            self.reset();
+            return Err(PeerError::MalformedSegment);
+        }
+
+        if is_first {
+            self.buffer.clear();
+            self.active = true;
+            self.expected_seq = Some(seq.wrapping_add(1));
+        } else {
+            if !self.active || self.expected_seq != Some(seq) {
+                self.reset();
+                return Err(PeerError::MalformedSegment);
+            }
+            self.expected_seq = Some(seq.wrapping_add(1));
+        }
+
+        if self.buffer.len().saturating_add(payload.len()) > MAX_MESSAGE_BYTES {
+            self.reset();
+            return Err(PeerError::MessageTooLarge);
+        }
+        self.buffer.extend_from_slice(payload);
+
+        if is_last {
+            self.active = false;
+            self.expected_seq = None;
+            return Ok(Some(std::mem::take(&mut self.buffer)));
+        }
+        Ok(None)
+    }
+
+    /// Clear any partial message after a framing error.
+    fn reset(&mut self) {
+        self.buffer.clear();
+        self.active = false;
+        self.expected_seq = None;
+    }
+}
+
+/// Encode one segment inside an IPv4/UDP packet with a valid IPv4 header checksum.
+fn build_ipv4_udp_segment(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    flags: u8,
+    seq: u32,
+    payload: &[u8],
+) -> Result<Vec<u8>, PeerError> {
+    if payload.len() > MAX_SEGMENT_PAYLOAD {
+        return Err(PeerError::MessageTooLarge);
+    }
+    let udp_len = UDP_HEADER_LEN + SEGMENT_HEADER_LEN + payload.len();
+    let total_len = IPV4_HEADER_LEN + udp_len;
+    let total_len_u16 = u16::try_from(total_len).map_err(|_| PeerError::MessageTooLarge)?;
+    let udp_len_u16 = u16::try_from(udp_len).map_err(|_| PeerError::MessageTooLarge)?;
+    let payload_len_u16 = u16::try_from(payload.len()).map_err(|_| PeerError::MessageTooLarge)?;
+
+    let mut frame = vec![0_u8; total_len];
+    // IPv4 header (20 bytes, IHL=5, protocol=17 UDP, TTL=64).
+    frame[0] = 0x45;
+    frame[2..4].copy_from_slice(&total_len_u16.to_be_bytes());
+    frame[8] = 64;
+    frame[9] = 17;
+    frame[12..16].copy_from_slice(&src_ip);
+    frame[16..20].copy_from_slice(&dst_ip);
+    let checksum = ipv4_header_checksum(&frame[..IPV4_HEADER_LEN]);
+    frame[10..12].copy_from_slice(&checksum.to_be_bytes());
+
+    // UDP header (8 bytes; checksum 0 is valid in IPv4 UDP and WireGuard authenticates the packet).
+    let port = TUNNEL_PORT.to_be_bytes();
+    frame[20..22].copy_from_slice(&port);
+    frame[22..24].copy_from_slice(&port);
+    frame[24..26].copy_from_slice(&udp_len_u16.to_be_bytes());
+
+    // 8-byte segment header.
+    frame[28] = flags;
+    frame[29] = 0;
+    frame[30..34].copy_from_slice(&seq.to_be_bytes());
+    frame[34..36].copy_from_slice(&payload_len_u16.to_be_bytes());
+    frame[36..].copy_from_slice(payload);
+    Ok(frame)
+}
+
+/// Validate an incoming IPv4/UDP tunnel packet and feed its segment to `reassembly`.
+fn parse_ipv4_udp_segment(
+    packet: &[u8],
+    expected_src: [u8; 4],
+    expected_dst: [u8; 4],
+    reassembly: &mut Reassembler,
+) -> Result<Option<Vec<u8>>, PeerError> {
+    if packet.len() < IPV4_HEADER_LEN + UDP_HEADER_LEN + SEGMENT_HEADER_LEN {
+        return Err(PeerError::MalformedSegment);
+    }
+    let version = packet[0] >> 4;
+    let ihl = usize::from(packet[0] & 0x0f) * 4;
+    if version != 4 || ihl != IPV4_HEADER_LEN || packet[9] != 17 {
+        return Err(PeerError::MalformedSegment);
+    }
+    let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    if total_len < IPV4_HEADER_LEN + UDP_HEADER_LEN + SEGMENT_HEADER_LEN || total_len > packet.len()
+    {
+        return Err(PeerError::MalformedSegment);
+    }
+    if packet[12..16] != expected_src || packet[16..20] != expected_dst {
+        return Err(PeerError::MalformedSegment);
+    }
+    let src_port = u16::from_be_bytes([packet[20], packet[21]]);
+    let dst_port = u16::from_be_bytes([packet[22], packet[23]]);
+    let udp_len = usize::from(u16::from_be_bytes([packet[24], packet[25]]));
+    if src_port != TUNNEL_PORT
+        || dst_port != TUNNEL_PORT
+        || udp_len < UDP_HEADER_LEN + SEGMENT_HEADER_LEN
+        || IPV4_HEADER_LEN + udp_len > total_len
+    {
+        return Err(PeerError::MalformedSegment);
+    }
+
+    let seg = &packet[IPV4_HEADER_LEN + UDP_HEADER_LEN..IPV4_HEADER_LEN + udp_len];
+    let flags = seg[0];
+    let reserved = seg[1];
+    if reserved != 0 {
+        return Err(PeerError::MalformedSegment);
+    }
+    let seq = u32::from_be_bytes([seg[2], seg[3], seg[4], seg[5]]);
+    let payload_len = usize::from(u16::from_be_bytes([seg[6], seg[7]]));
+    if payload_len > MAX_SEGMENT_PAYLOAD || SEGMENT_HEADER_LEN + payload_len != seg.len() {
+        return Err(PeerError::MalformedSegment);
+    }
+    reassembly.push(flags, seq, &seg[SEGMENT_HEADER_LEN..])
+}
+
+/// Compute the standard RFC 791 one's-complement checksum for a 20-byte IPv4 header.
+fn ipv4_header_checksum(header: &[u8]) -> u16 {
+    let mut sum = 0_u32;
+    let mut index = 0;
+    while index + 1 < header.len() {
+        let word = u16::from_be_bytes([header[index], header[index + 1]]);
+        sum += u32::from(word);
+        index += 2;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    u16::try_from(sum).map_or(0, |word| !word)
+}
+
+/// Copy one typed WireGuard datagram into a contiguous byte vector for relay framing.
+fn wire_bytes(packet: WgKind) -> Vec<u8> {
+    match packet {
+        WgKind::HandshakeInit(packet) => packet.into_bytes().as_ref().to_vec(),
+        WgKind::HandshakeResp(packet) => packet.into_bytes().as_ref().to_vec(),
+        WgKind::CookieReply(packet) => packet.into_bytes().as_ref().to_vec(),
+        WgKind::Data(packet) => packet.into_bytes().as_ref().to_vec(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// Drive a full Noise handshake between two peers and return them ready for data traffic.
+    fn handshake_pair() -> (BrowserPeer, BrowserPeer) {
+        let browser_key = LocalKey::generate_native();
+        let server_key = LocalKey::generate_native();
+        let browser_ip = [10, 254, 1, 2];
+        let server_ip = [10, 254, 0, 1];
+        let mut browser = browser_key
+            .connect(&server_key.public_key_array(), &browser_ip, &server_ip)
+            .expect("browser peer");
+        let mut server = server_key
+            .connect(&browser_key.public_key_array(), &server_ip, &browser_ip)
+            .expect("server peer");
+
+        let init = browser.initiate_native().expect("init");
+        let server_events = server.receive_datagram_events(&init).expect("server recv init");
+        assert_eq!(server_events.len(), 1);
+        let PeerEvent::SendToRelay(resp) = &server_events[0] else {
+            panic!("expected handshake response");
+        };
+        let browser_events = browser
+            .receive_datagram_events(resp)
+            .expect("browser recv resp");
+        assert!(!browser_events.is_empty());
+        for event in browser_events {
+            if let PeerEvent::SendToRelay(keepalive) = event {
+                let ack = server
+                    .receive_datagram_events(&keepalive)
+                    .expect("server recv keepalive");
+                assert!(ack.is_empty());
+            }
+        }
+        (browser, server)
+    }
+
+    #[test]
+    fn small_and_multi_segment_messages_round_trip_over_wireguard() {
+        let (mut browser, mut server) = handshake_pair();
+
+        // Small single-segment message.
+        let small = b"hello terminal over wireguard";
+        let frames = browser.send_message_frames(small).expect("send small");
+        assert_eq!(frames.len(), 1);
+        let events = server
+            .receive_datagram_events(&frames[0])
+            .expect("recv small");
+        assert_eq!(events, vec![PeerEvent::Message(small.to_vec())]);
+
+        // Multi-segment message larger than several MTUs (simulating a 20 KiB VT snapshot).
+        let large: Vec<u8> = (0..20_000_u32)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let frames = server.send_message_frames(&large).expect("send large");
+        assert!(frames.len() >= 20);
+        let mut delivered = Vec::new();
+        for frame in frames {
+            delivered.extend(
+                browser
+                    .receive_datagram_events(&frame)
+                    .expect("recv segment"),
+            );
+        }
+        assert_eq!(delivered, vec![PeerEvent::Message(large)]);
+    }
+
+    #[test]
+    fn oversized_and_malformed_inputs_are_rejected() {
+        let (mut browser, mut server) = handshake_pair();
+        let oversized = vec![0_u8; MAX_MESSAGE_BYTES + 1];
+        assert_eq!(
+            browser.send_message_frames(&oversized),
+            Err(PeerError::MessageTooLarge)
+        );
+        assert_eq!(
+            server.receive_datagram_events(&[1, 2, 3]),
+            Err(PeerError::MalformedDatagram)
+        );
+
+        // Wrong source IP inside a crafted IPv4 packet is rejected by parse_ipv4_udp_segment.
+        let bad_ip = build_ipv4_udp_segment(
+            [10, 254, 9, 9],
+            [10, 254, 0, 1],
+            FLAG_FIRST | FLAG_LAST,
+            0,
+            b"x",
+        )
+        .expect("build");
+        let mut reassembly = Reassembler::new();
+        assert_eq!(
+            parse_ipv4_udp_segment(&bad_ip, [10, 254, 1, 2], [10, 254, 0, 1], &mut reassembly),
+            Err(PeerError::MalformedSegment)
+        );
+    }
+
+    #[test]
+    fn key_and_address_lengths_are_validated() {
+        let key = LocalKey::generate_native();
+        assert_eq!(
+            key.connect(&[0; 31], &[10, 0, 0, 1], &[10, 0, 0, 2])
+                .err(),
+            Some(PeerError::InvalidKeyLength)
+        );
+        assert_eq!(
+            key.connect(&[0; 32], &[10, 0, 0], &[10, 0, 0, 2]).err(),
+            Some(PeerError::InvalidIpv4Length)
+        );
+    }
+}
