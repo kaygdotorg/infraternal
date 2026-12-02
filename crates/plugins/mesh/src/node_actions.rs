@@ -125,6 +125,14 @@ pub struct MeshNodePlugin {
     configure_failed: bool,
     server_link: infraternal_plugin_api::server_path::ServerLink,
     configuration_observer: Option<ConfigurationObserver>,
+    /// Told each published view after the owner is released; it may call back into
+    /// this plugin (see [`MeshNodePlugin::with_configuration_follower`]).
+    configuration_follower: Option<ConfigurationObserver>,
+    /// Counts ordered publications, so a follower never delivers a view that a
+    /// newer publication replaced.
+    published: std::sync::atomic::AtomicU64,
+    /// Serializes the followers' delivery and the staleness check before it.
+    follow_gate: Mutex<()>,
     proxy_containment: Option<ProxyContainmentProbe>,
     /// The relay role and relay paths (D402); enabled on Linux and macOS nodes built with relays.
     #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
@@ -212,6 +220,9 @@ impl MeshNodePlugin {
             configure_failed: false,
             server_link: infraternal_plugin_api::server_path::ServerLink::default(),
             configuration_observer: None,
+            configuration_follower: None,
+            published: std::sync::atomic::AtomicU64::new(0),
+            follow_gate: Mutex::new(()),
             proxy_containment: None,
             network_changes: None,
             dump: None,
@@ -232,6 +243,9 @@ impl MeshNodePlugin {
             configure_failed: false,
             server_link: infraternal_plugin_api::server_path::ServerLink::default(),
             configuration_observer: None,
+            configuration_follower: None,
+            published: std::sync::atomic::AtomicU64::new(0),
+            follow_gate: Mutex::new(()),
             proxy_containment: None,
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays: None,
@@ -274,6 +288,9 @@ impl MeshNodePlugin {
             configure_failed: false,
             server_link: infraternal_plugin_api::server_path::ServerLink::default(),
             configuration_observer: None,
+            configuration_follower: None,
+            published: std::sync::atomic::AtomicU64::new(0),
+            follow_gate: Mutex::new(()),
             proxy_containment: None,
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays,
@@ -318,6 +335,45 @@ impl MeshNodePlugin {
         self
     }
 
+    /// Notify a sibling that may call back into Mesh, after the view is published.
+    ///
+    /// The observer above runs while the owner may be held, so it must only hand the
+    /// view to a channel. A follower runs with no Mesh lock held, so it may enter the
+    /// proxy, which in turn asks Mesh for its ingress exception. It runs once for each
+    /// published view and never with a view a newer publication replaced.
+    #[must_use]
+    pub fn with_configuration_follower(mut self, follower: ConfigurationObserver) -> Self {
+        self.configuration_follower = Some(follower);
+        self
+    }
+
+    /// Note that a view was published, under the lock that ordered it; the number
+    /// goes to [`Self::follow`].
+    fn publishing(&self) -> u64 {
+        self.published.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Deliver `config` to the follower, unless a newer view was published since
+    /// publication `generation`. Called with no Mesh lock held.
+    fn follow(
+        &self,
+        generation: u64,
+        config: Option<Config>,
+        userspace_filter: bool,
+    ) -> std::io::Result<()> {
+        let Some(follower) = &self.configuration_follower else {
+            return Ok(());
+        };
+        let _gate = self
+            .follow_gate
+            .lock()
+            .map_err(|_| std::io::Error::other("Mesh follower unavailable"))?;
+        if self.published.load(Ordering::Acquire) != generation {
+            return Ok(());
+        }
+        follower(config, userspace_filter)
+    }
+
     /// Report the proxy's process containment in `mesh.status`, because the proxy's Mesh
     /// listener is part of what this node exposes to its peers.
     #[must_use]
@@ -355,6 +411,9 @@ impl Default for MeshNodePlugin {
             configure_failed: false,
             server_link: infraternal_plugin_api::server_path::ServerLink::default(),
             configuration_observer: None,
+            configuration_follower: None,
+            published: std::sync::atomic::AtomicU64::new(0),
+            follow_gate: Mutex::new(()),
             proxy_containment: None,
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays: None,
@@ -500,7 +559,9 @@ impl AgentPlugin for MeshNodePlugin {
         let restoring = owner.node.is_none();
         let node = owner.node().ok()?;
         let running = node.enabled() && node.active();
-        let restored = (restoring && self.configuration_observer.is_some()).then(|| {
+        let restored = (restoring
+            && (self.configuration_observer.is_some() || self.configuration_follower.is_some()))
+        .then(|| {
             (
                 running.then(|| node.config().cloned()).flatten(),
                 access_enforcement(node) == "userspace",
@@ -520,13 +581,21 @@ impl AgentPlugin for MeshNodePlugin {
         // `mesh.down` waits for this, so its newer view is published after the
         // restored one and never overwritten by it. The observer only hands the
         // view to a watch channel and takes no plugin lock.
-        if let Some((config, userspace_filter)) = restored
+        let generation = restored.as_ref().map(|_| self.publishing());
+        if let Some((config, userspace_filter)) = &restored
             && let Some(observer) = &self.configuration_observer
-            && let Err(error) = observer(config, userspace_filter)
+            && let Err(error) = observer(config.clone(), *userspace_filter)
         {
             eprintln!("Mesh node: the restored configuration could not be published ({error})");
         }
         drop(owner);
+        // The followers may enter Mesh again (the proxy asks for its ingress
+        // exception), so they run only once the owner is free.
+        if let (Some((config, userspace_filter)), Some(generation)) = (restored, generation)
+            && let Err(error) = self.follow(generation, config, userspace_filter)
+        {
+            eprintln!("Mesh node: the restored configuration could not be followed ({error})");
+        }
         server
     }
     fn set_server_link(&mut self, link: &infraternal_plugin_api::server_path::ServerLink) {
@@ -911,10 +980,14 @@ impl AgentPlugin for MeshNodePlugin {
         {
             relays.configured(config.as_ref(), started, relay_counters.as_ref());
         }
-        if let Some((config, userspace_filter)) = observed_config
-            && let Some(observer) = &self.configuration_observer
-        {
-            observer(config, userspace_filter).map_err(|error| node_action_error(&error))?;
+        if let Some((config, userspace_filter)) = observed_config {
+            let generation = self.publishing();
+            if let Some(observer) = &self.configuration_observer {
+                observer(config.clone(), userspace_filter)
+                    .map_err(|error| node_action_error(&error))?;
+            }
+            self.follow(generation, config, userspace_filter)
+                .map_err(|error| node_action_error(&error))?;
         }
         serde_json::to_vec(&result).map_err(|_| PluginError::Rejected)
     }
@@ -1209,11 +1282,15 @@ impl infraternal_plugin_api::ComponentPlugin for MeshNodePlugin {
                     access_enforcement(node) == "userspace",
                 )
             };
+            let generation = self.publishing();
+            let refused = |error: std::io::Error| {
+                node_action_message(&error, "Mesh publication routes could not be updated.")
+            };
             if let Some(observer) = &self.configuration_observer {
-                observer(config, userspace_filter).map_err(|error| {
-                    node_action_message(&error, "Mesh publication routes could not be updated.")
-                })?;
+                observer(config.clone(), userspace_filter).map_err(refused)?;
             }
+            self.follow(generation, config, userspace_filter)
+                .map_err(refused)?;
             self.changed.store(true, Ordering::Release);
             Ok(())
         })

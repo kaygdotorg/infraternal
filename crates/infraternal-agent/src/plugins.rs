@@ -580,6 +580,9 @@ fn connect_proxy_and_mesh(
     proxy_controller
         .set_mesh_ingress_observer(mesh_plugin.proxy_ingress_observer())
         .map_err(|_| PluginError::Rejected)?;
+    // The service view is only handed to a channel, so it is published in order
+    // while Mesh holds its owner. The proxy may ask Mesh for its ingress exception
+    // while it applies a view, so it follows once Mesh has released the owner.
     Ok(mesh_plugin
         .with_configuration_observer(std::sync::Arc::new(move |config, userspace_filter| {
             if let Some(service) = &service {
@@ -589,6 +592,9 @@ fn connect_proxy_and_mesh(
                         .map(|config| mesh_view(config, userspace_filter)),
                 );
             }
+            Ok(())
+        }))
+        .with_configuration_follower(std::sync::Arc::new(move |config, _| {
             let context = config
                 .as_ref()
                 .and_then(|config| proxy_mesh_context(config).ok());
