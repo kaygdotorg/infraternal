@@ -18,7 +18,9 @@ private enum PersonKeychain {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "org.infraternal.person-session",
             kSecAttrAccount as String: Bundle.main.bundleIdentifier ?? "infraternal",
-            kSecAttrSynchronizable as String: false
+            kSecAttrSynchronizable as String: false,
+            // Only the signed app's default application-identifier group can read this.
+            kSecUseDataProtectionKeychain as String: true,
         ]
     }
 
@@ -36,15 +38,14 @@ private enum PersonKeychain {
 
     /// Add the credential or atomically replace the previous value.
     static func save(_ data: Data) throws {
-        let value = [kSecValueData as String: data]
+        let value: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        ]
         let updated = SecItemUpdate(query as CFDictionary, value as CFDictionary)
         if updated == errSecSuccess { return }
         guard updated == errSecItemNotFound else { throw ConsoleFailure.keychain }
-        var item = query
-        item[kSecValueData as String] = data
-        #if os(iOS)
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        #endif
+        let item = query.merging(value) { _, new in new }
         guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw ConsoleFailure.keychain }
     }
 

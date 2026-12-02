@@ -11,6 +11,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,7 @@ PASSWORD = "stand-in-certificate-password"
 CERTIFICATE = b"stand-in-p12-bytes"
 NOTARY_KEY = "stand-in-notary-key-bytes"
 TEAM = "STANDINTEAM"
+APP_ID = "FAKETEAM01.kayg.infraternal.mac"
 SIGNER = "Stand-in Signer Name"
 LOGIN = "/Users/someone/Library/Keychains/login.keychain-db"
 # Tools the script calls by absolute path that the stand-ins replace.
@@ -36,7 +38,7 @@ REAL = ("/usr/bin/tr", "/usr/bin/grep", "/usr/bin/sed", "/usr/bin/env", "/bin/ca
 
 # One program standing in for every Apple tool, told which one by its first argument.
 STAND_IN = r'''
-import hashlib, json, os, shutil, signal, sys
+import hashlib, json, os, plistlib, shutil, signal, sys
 from pathlib import Path
 
 state = Path(os.environ["STAND_IN_STATE"])
@@ -68,6 +70,8 @@ if tool == "security":
         listed.write_text("\n".join(arguments[4:]))
     elif arguments[0] == "delete-keychain":
         Path(arguments[1]).unlink()
+    elif arguments[:3] == ["cms", "-D", "-i"]:
+        sys.stdout.buffer.write(Path(arguments[3]).read_bytes())
 elif tool == "codesign":
     if "-dv" in arguments:
         print("TeamIdentifier=" + os.environ["TEAM"], file=sys.stderr)
@@ -75,6 +79,12 @@ elif tool == "codesign":
         # As on macOS 26: the keychain must be on the search list while it signs.
         if arguments[arguments.index("--keychain") + 1] not in keychains():
             sys.exit("no identity found")
+        if Path(arguments[-1]).name == "Infraternal.app":
+            entitlement = Path(arguments[arguments.index("--entitlements") + 1])
+            if plistlib.loads(entitlement.read_bytes()) != {"com.apple.application-identifier": os.environ["APP_ID"]}:
+                sys.exit("wrong Console entitlements")
+            if not (Path(arguments[-1]) / "Contents/embedded.provisionprofile").is_file():
+                sys.exit("missing Console profile")
         if fail == "sign":
             sys.exit("signing failed: " + os.environ["SIGNER"])
         if fail == "terminate":
@@ -137,13 +147,28 @@ class SignStaged(unittest.TestCase):
             self.assertNotIn(tool + " ", body)
         self.script = self.folder / "macos-sign-staged"
         self.script.write_text(text)
+        helpers = self.folder / "macos-console-entitlements"
+        helpers.write_text(
+            SCRIPT.with_name(helpers.name).read_text()
+            .replace("/usr/bin/security", str(tools / "security"))
+            .replace("/usr/bin/python3", sys.executable)
+            .replace("/usr/bin/install", shutil.which("install"))
+        )
+        helpers.chmod(0o755)
         self.stage = self.folder / "stage"
         helper = self.stage / "components/InfraternalCaptureHelper.app/Contents/MacOS"
         helper.mkdir(parents=True)
         (helper / "InfraternalCaptureHelper").write_text("capture app")
         for name in ("infraternal", "infraternal-desktop-helper"):
             (self.stage / "components" / name).write_text(name)
-        (self.stage / "image/Infraternal.app/Contents/Helpers").mkdir(parents=True)
+        contents = self.stage / "image/Infraternal.app/Contents"
+        (contents / "Helpers").mkdir(parents=True)
+        (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "kayg.infraternal.mac"}))
+        self.profile = self.folder / "app.provisionprofile"
+        self.profile.write_bytes(plistlib.dumps({
+            "TeamIdentifier": [TEAM],
+            "Entitlements": {"com.apple.application-identifier": APP_ID},
+        }))
         (self.stage / "BUILD").write_text("1.2.3\nabcdef123456\n")
         self.asc = self.folder / "asc"
         self.asc.mkdir()
@@ -162,6 +187,7 @@ class SignStaged(unittest.TestCase):
             "PATH": self.path, "HOME": str(self.home), "TMPDIR": str(self.temporary),
             "INFRATERNAL_MAC_LOCK_HELD": "1", "STAND_IN_STATE": str(self.state),
             "STAND_IN_FAIL": fail, "TEAM": TEAM, "SIGNER": SIGNER,
+            "APP_ID": APP_ID, "INFRATERNAL_MAC_APP_PROFILE": str(self.profile),
         }
         return subprocess.run(
             ["bash", str(self.script), str(self.stage), str(self.output),
@@ -210,6 +236,17 @@ class SignStaged(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assert_left_nothing()
         self.assert_no_secret_shown(run)
+
+    def test_a_profile_for_another_app_cannot_sign_the_console(self):
+        """Do not publish an app whose default Keychain group comes from the wrong profile."""
+        profile = plistlib.loads(self.profile.read_bytes())
+        profile["Entitlements"]["com.apple.application-identifier"] = "FAKETEAM01.kayg.unrelated"
+        self.profile.write_bytes(plistlib.dumps(profile))
+        run = self.sign()
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("matching Developer ID app provisioning profile", run.stderr)
+        self.assertFalse(self.output.exists())
+        self.assert_left_nothing()
 
     def test_a_refused_notarization_publishes_nothing(self):
         """A status other than Accepted ends the run."""

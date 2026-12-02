@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Validate the signed profile and write the Mac Console's private Keychain entitlement (#580).
+set -euo pipefail
+profile="$1"
+app="$2"
+team="$3"
+entitlements="$4"
+fail() { printf 'the Mac Console needs a matching Developer ID app provisioning profile\n' >&2; exit 1; }
+[[ "$profile" = /* && -f "$profile" && -r "$profile" ]] || fail
+/usr/bin/security cms -D -i "$profile" 2>/dev/null |
+    /usr/bin/python3 -I -c '
+import plistlib, re, sys
+app, team, output = sys.argv[1:]
+try:
+    profile = plistlib.load(sys.stdin.buffer)
+    with open(app + "/Contents/Info.plist", "rb") as file:
+        bundle = plistlib.load(file)["CFBundleIdentifier"]
+    app_id = profile["Entitlements"]["com.apple.application-identifier"]
+    if team not in profile["TeamIdentifier"] or not re.fullmatch(r"[A-Z0-9]{10}\." + re.escape(bundle), app_id):
+        sys.exit(1)
+    with open(output, "wb") as file:
+        plistlib.dump({"com.apple.application-identifier": app_id}, file)
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+' "$app" "$team" "$entitlements" || fail
+/usr/bin/install -m 0644 "$profile" "$app/Contents/embedded.provisionprofile"
