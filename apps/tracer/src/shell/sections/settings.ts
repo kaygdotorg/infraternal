@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/** The signed-in shell's Settings pages and their palette destinations. */
+import { createGroupedList, type ListGroup } from "../../../../../packages/ui/src/grouped-list";
+import { ICONS } from "../../../../../packages/ui/src/icons";
+import { createInsetGroup } from "../../../../../packages/ui/src/inset-group";
+import { createSettingRow } from "../../../../../packages/ui/src/setting-row";
+import { heading as settingsHeading } from "../../../../../packages/ui/src/settings-panels";
+import { onRoutesSource } from "../../canvas/mesh/networks";
+import { SETTINGS_MAP } from "../../canvas/settings-rows/catalog";
+import { ICON_OF, spots, type Spot } from "../../canvas/settings-rows/model";
+import type { RowsSource } from "../../canvas/settings-rows/source";
+import { onUpdatesSource } from "../../canvas/updates/source";
+import type { SettingsPanelContext } from "../../canvas/views/settings-body.on-demand";
+import type { PaletteEntry } from "../../core-screen";
+import { onDemand } from "../../on-demand";
+import { createSearchIndex } from "../../search";
+import { createListSearch } from "../list-search";
+import { appShellEnabled, setAppShellEnabled } from "../preferences";
+import type { MountedView, ViewContext, WindowPlacement, WindowRegistry, WindowTarget } from "../registry";
+import { suffixRoute } from "../route";
+import { mountFrameMeter } from "../settings-meter";
+
+/** The existing signed-in Settings services and the shell's opener. */
+export interface SettingsDependencies extends SettingsPanelContext {
+  readonly rows: RowsSource;
+  open(target: WindowTarget, where?: WindowPlacement): void;
+  refreshNavigation?(): void;
+  /** The shell owns the material used at the edges of its windows. */
+  readonly windowEdges?: { get(): "lines" | "cards"; set(value: "lines" | "cards"): void };
+  /** Present only when the shell can configure its phone tab list. */
+  readonly phoneBar?: {
+    readonly choices: readonly { id: string; title: string }[];
+    readonly defaults: readonly string[];
+    get(): readonly string[];
+    set(tabs: readonly string[]): void;
+    onChange?(refresh: () => void): () => void;
+  };
+}
+
+/** Settings pages owned by this section. Access and People use the Mesh registration. */
+const owned = ({ group }: Spot): boolean => group.id !== "access" && !group.people;
+
+/** One definition per settings page, so the sidebar and the layout address the same live item. */
+const kindFor = ({ comp, group }: Spot): string => `${comp.id}-${group.id}`;
+
+/** Page slugs follow the mockup, with shared product groups under their existing component. */
+function pathFor({ comp, group }: Spot): readonly string[] {
+  if (comp.id === "appearance" || group.id === "typing") return [group.id];
+  if (comp.id === "about" && group.id === "version") return ["about"];
+  return [comp.id, group.id];
+}
+
+/** Opens a setting row at the end of its page address. */
+function targetFor(spot: Spot, row = ""): WindowTarget {
+  return { section: "settings", kind: kindFor(spot), ref: row };
+}
+
+/** Starts a page body, including its own information heading. */
+function heading(body: HTMLElement, title: string): void {
+  const node = document.createElement("h1");
+  node.className = "sh-h1";
+  node.textContent = title;
+  body.append(node);
+}
+
+/** Stable group links within the live Themes page. */
+const THEME_GROUPS = new Set(["ui-size", "colour", "backgrounds", "windows", "accent", "fonts"]);
+
+/** Updates the existing frame pill on scroll when a new section passes under the title. */
+function followHeading(context: ViewContext): void {
+  let current: string | undefined;
+  context.body.addEventListener("scroll", () => {
+    const { body } = context;
+    const top = body.getBoundingClientRect().top;
+    const edge = Math.max(top, body.querySelector("h1")?.getBoundingClientRect().bottom ?? top) + 8;
+    const atEnd = body.scrollTop + body.clientHeight >= body.scrollHeight - 2;
+    let next: string | undefined;
+    if (body.scrollTop > 8) for (const node of body.querySelectorAll<HTMLElement>(".ui-ts-title, .ui-kv-group")) {
+      if (!node.getClientRects().length) continue;
+      if (atEnd || node.getBoundingClientRect().top <= edge) next = node.textContent ?? undefined;
+    }
+    if (current === next) return;
+    current = next;
+    context.setHeading(next);
+  }, { passive: true, signal: context.signal });
+}
+
+/** Lets the shell choose window edges through a shared setting row. */
+function mountWindowEdges(body: HTMLElement, edges: NonNullable<SettingsDependencies["windowEdges"]>): () => void {
+  const group = createInsetGroup();
+  group.root.prepend(settingsHeading("Windows"));
+  const row = createSettingRow({
+    id: "window-edges", title: "Window edges", explain: "", layout: "inline", value: edges.get(),
+    spec: { kind: "choice", default: "lines", options: [{ id: "lines", label: "Lines" }, { id: "cards", label: "Cards" }] },
+    onSave: (value) => edges.set(value === "cards" ? "cards" : "lines"),
+  });
+  row.root.classList.add("ui-list-tint");
+  group.card.append(row.root);
+  body.append(group.root);
+  return () => { row.dispose(); group.root.remove(); };
+}
+
+/** Offers only sections this phone bar can open. The last four choices fit beside Settings. */
+function mountPhoneTabs(body: HTMLElement, bar: NonNullable<SettingsDependencies["phoneBar"]>): () => void {
+  const group = createInsetGroup();
+  group.root.prepend(settingsHeading("In the tab bar"));
+  const rows = bar.choices.map(({ id, title }) => {
+    const row = createSettingRow({
+      id: `tab-${id}`, title, explain: "", layout: "inline", value: bar.get().includes(id),
+      spec: { kind: "switch", default: bar.defaults.includes(id) },
+      onSave(on) {
+        const others = bar.get().filter((tab) => tab !== id);
+        bar.set(on === true ? [...others, id].slice(-4) : others);
+        sync();
+      },
+    });
+    row.root.classList.add("ui-list-tint");
+    group.card.append(row.root);
+    return { id, row };
+  });
+  /** A fifth selection removes the oldest one in every open Tab bar window. */
+  const sync = (): void => {
+    const tabs = bar.get();
+    for (const { id, row } of rows) row.set(tabs.includes(id));
+  };
+  const off = bar.onChange?.(sync);
+  body.append(group.root);
+  return () => { off?.(); for (const { row } of rows) row.dispose(); group.root.remove(); };
+}
+
+/** Mounts supported Settings targets and publishes the same targets to the command palette. */
+export function registerSettings(registry: WindowRegistry, deps: SettingsDependencies): () => void {
+  /** Reads live visibility from the product source, including account and server capability changes. */
+  const available = (): Spot[] => spots(deps.rows.map()).filter(owned);
+  let stopMeter: (() => void) | undefined;
+  const meterListeners = new Set<() => void>();
+  const tabBarTarget = { section: "settings", kind: "tab-bar", ref: "" };
+
+  /** Gives loading and empty states a short, plain reason. */
+  const status = (body: HTMLElement, message: string): HTMLElement => {
+    const node = document.createElement("p");
+    node.className = "cl-settings-later";
+    node.setAttribute("role", "status");
+    node.textContent = message;
+    body.append(node);
+    return node;
+  };
+
+  /** Builds the pages index with the shared grouped list and its D425 filter. */
+  const overview = (context: ViewContext): MountedView => {
+    heading(context.body, "Settings");
+    const definitions = new Map<string, WindowTarget>();
+    const developer = { section: "settings", kind: "developer", ref: "" };
+    /** Opens the selected item in the shell. */
+    const open = (id: string): void => {
+      const target = definitions.get(id);
+      if (target) context.open(target);
+    };
+    const list = createGroupedList({
+      label: "Settings pages", stage: context.stage,
+      onSelect(id, source) { if (source === "pointer" && matchMedia("(pointer: coarse)").matches) open(id); },
+      onOpen: open,
+      onExit: (direction) => { if (direction === "right") open(list.selected); },
+      onType: (key) => filter.type(key),
+    });
+    const notice = status(context.body, "");
+    notice.hidden = true;
+    const filter = createListSearch(createSearchIndex, list, (query, message) => {
+      notice.textContent = message || query;
+      notice.hidden = !notice.textContent;
+    });
+    /** Rebuilds the live navigation only when the product catalog changes. */
+    const paint = (): void => {
+      definitions.clear();
+      const groups: ListGroup[] = deps.rows.map().flatMap((comp) => {
+        const items = comp.groups.flatMap((group) => {
+          const spot = { comp, group };
+          if (!owned(spot)) return [];
+          const id = kindFor(spot);
+          definitions.set(id, targetFor(spot));
+          return [{ id, title: group.title, icon: ICON_OF[comp.icon] }];
+        });
+        return items.length ? [{ id: comp.id, heading: comp.title, items }] : [];
+      });
+      definitions.set("developer", developer);
+      groups.push({ id: "developer", items: [{ id: "developer", title: "Developer", icon: ICONS.gear }] });
+      if (deps.phoneBar) {
+        definitions.set("tab-bar", tabBarTarget);
+        groups.push({ id: "tab-bar", items: [{ id: "tab-bar", title: "Tab bar", icon: ICONS.gear }] });
+      }
+      filter.set(groups);
+    };
+    context.body.append(list.root);
+    context.body.addEventListener("scroll", () => {
+      const body = context.body;
+      if (body.scrollHeight - body.scrollTop - body.clientHeight <= 64) filter.more();
+    }, { passive: true, signal: context.signal });
+    const offRoutes = onRoutesSource(paint);
+    const offUpdates = onUpdatesSource(paint);
+    paint();
+    return { focus: () => list.focus(), dispose() { offRoutes(); offUpdates(); filter.dispose(); list.dispose(); } };
+  };
+
+  registry.register({
+    section: "settings", kind: "overview", title: "Settings", icon: ICONS.gear,
+    route: suffixRoute([]), navigation: () => "", mount: overview,
+  });
+  if (deps.phoneBar) {
+    const bar = deps.phoneBar;
+    registry.register({
+      section: tabBarTarget.section, kind: tabBarTarget.kind, title: "Tab bar", icon: ICONS.gear,
+      route: suffixRoute(["tab-bar"]), navigation: () => "",
+      mount(context) {
+        heading(context.body, "Tab bar");
+        return { dispose: mountPhoneTabs(context.body, bar) };
+      },
+    });
+  }
+  registry.register({
+    section: "settings", kind: "developer", title: "Developer", icon: ICONS.gear,
+    route: suffixRoute(["developer"]), navigation: () => "",
+    mount(context) {
+      heading(context.body, "Developer");
+      const group = createInsetGroup("Meters");
+      const shell = createInsetGroup();
+      const shellSwitch = createSettingRow({
+        id: "app-shell", title: "App shell", explain: "Use the app shell on this device.", layout: "inline", value: appShellEnabled(),
+        spec: { kind: "switch", default: false },
+        onSave: (on) => setAppShellEnabled(on === true),
+      });
+      const row = createSettingRow({
+        id: "frame-rate-meter", title: "Frame rate meter", explain: "", layout: "inline", value: Boolean(stopMeter),
+        spec: { kind: "switch", default: false },
+        onSave(on) {
+          stopMeter?.();
+          stopMeter = on === true ? mountFrameMeter(context.stage) : undefined;
+          for (const update of meterListeners) update();
+        },
+      });
+      row.root.classList.add("ui-list-tint");
+      shellSwitch.root.classList.add("ui-list-tint");
+      group.card.append(row.root);
+      shell.card.append(shellSwitch.root);
+      if (shellSwitch.note) shell.root.append(shellSwitch.note);
+      context.body.append(shell.root, group.root);
+      /** Matches the meter state when another Developer window changes it. */
+      const sync = (): void => { row.set(Boolean(stopMeter)); };
+      meterListeners.add(sync);
+      return { dispose() { meterListeners.delete(sync); shellSwitch.dispose(); row.dispose(); } };
+    },
+  });
+
+  for (const spot of spots(SETTINGS_MAP).filter(owned)) {
+    const { comp, group } = spot;
+    const kind = kindFor(spot);
+    const route = suffixRoute(pathFor(spot), "optional");
+    /** Checks the current capability before allowing a route or its setting row. */
+    const isAvailable = (): boolean => available().some((item) => kindFor(item) === kind);
+    registry.register({
+      section: "settings", kind, title: group.title, icon: ICON_OF[comp.icon],
+      navigation: () => isAvailable() ? "" : undefined,
+      route: {
+        format: route.format,
+        parse(parts) {
+          if (!isAvailable()) return undefined;
+          const row = route.parse(parts);
+          if (!row) return row;
+          if (group.themes && THEME_GROUPS.has(row)) return row;
+          return group.settings?.includes(row) && deps.adapters.settings.backing?.(row) ? row : undefined;
+        },
+      },
+      async mount(context) {
+        heading(context.body, group.title);
+        context.setTitle(group.title, comp.title);
+        if (!isAvailable()) {
+          status(context.body, "This setting is unavailable.");
+          return { dispose() {} };
+        }
+        const loading = status(context.body, "Loading settings…");
+        try {
+          const [body, themes] = await Promise.all([
+            onDemand(() => import("../../canvas/settings-rows/body.on-demand")),
+            group.themes ? onDemand(() => import("../settings-appearance.on-demand")) : undefined,
+          ]);
+          if (context.signal.aborted) return { dispose() {} };
+          loading.remove();
+          const stop = body.renderGroup(deps, context.body, context.id, spot, () => context.body.isConnected, themes && ((pane) => themes.mountShellThemeEditor(pane, context.stage)));
+          const edges = group.id === "layout" && deps.windowEdges ? mountWindowEdges(context.body, deps.windowEdges) : undefined;
+          followHeading(context);
+          const frame = context.target.ref ? requestAnimationFrame(() => {
+            if (context.signal.aborted) return;
+            const ref = context.target.ref;
+            if (group.themes) {
+              const anchor = context.body.querySelector(`[data-settings-anchor="${CSS.escape(ref)}"]`);
+              anchor?.scrollIntoView({ block: "start", behavior: "instant" });
+            } else body.revealSetting(context.id, ref);
+          }) : 0;
+          return { dispose() { cancelAnimationFrame(frame); edges?.(); stop(); } };
+        } catch {
+          loading.textContent = "Couldn't load these settings. Reopen the page to try again.";
+          return { dispose() {} };
+        }
+      },
+    });
+  }
+
+  /** Adds one navigable palette result, using stable content identity for all three placements. */
+  const entry = (label: string, icon: string, target: WindowTarget, hint: string): PaletteEntry => ({
+    group: "Settings", glyph: "", icon, label, hint, action: `shell:settings:${target.kind}:${target.ref}`,
+    open: (where) => deps.open(target, where),
+  });
+  const stopProvider = deps.core.addPaletteProvider(() => {
+    const live = available();
+    const rows = deps.rows.outline?.entries() ?? [];
+    return [
+      ...live.map((spot) => entry(spot.group.title, ICON_OF[spot.comp.icon], targetFor(spot), spot.comp.title)),
+      ...rows.flatMap((row) => {
+        const [page, group, id] = row.action.slice("canvas:settings:".length).split(".");
+        if (!id) return [];
+        const spot = live.find((item) => item.comp.id === page && item.group.id === group);
+        return spot ? [entry(row.label, row.icon, targetFor(spot, id), row.hint)] : [];
+      }),
+      entry("Developer", ICONS.gear, { section: "settings", kind: "developer", ref: "" }, "Frame rate meter"),
+      ...(deps.phoneBar ? [entry("Tab bar", ICONS.gear, tabBarTarget, "Phone navigation")] : []),
+    ];
+  });
+  /** Refreshes an open palette from the same source as the Settings overview. */
+  const refresh = (): void => { deps.core.refreshPalette(); deps.refreshNavigation?.(); };
+  const offEntries = deps.rows.outline?.onEntries?.(refresh);
+  const offRoutes = onRoutesSource(refresh);
+  const offUpdates = onUpdatesSource(refresh);
+  const stopIndex = deps.core.usePaletteIndex(createSearchIndex);
+  return () => {
+    stopProvider();
+    stopIndex();
+    offEntries?.();
+    offRoutes();
+    offUpdates();
+    stopMeter?.();
+    meterListeners.clear();
+  };
+}

@@ -18,6 +18,9 @@ export interface GradientGlass {
 /** Reuses answers when the same look is drawn in Settings and on the canvas. */
 const materials = new Map<string, GradientGlass>();
 
+/** Backdrop bounds depend on colors and background only, even as the tint slider moves. */
+const ranges = new WeakMap<Theme, Map<string, BackdropRange>>();
+
 /** Bounds all sRGB mixtures of the stops under blur. Include the scheme background for cards that overlap a window. */
 function bounds(stops: string[]): BackdropRange {
   const colours = stops.map(hexToRgb);
@@ -25,6 +28,21 @@ function bounds(stops: string[]): BackdropRange {
     pick(...colours.map(([r]) => r)), pick(...colours.map(([, g]) => g)), pick(...colours.map(([, , b]) => b)),
   ];
   return { dark: corner(Math.min), light: corner(Math.max) };
+}
+
+/** Computes a backdrop range once per scheme and built-in background. */
+function rangeOf(theme: Theme, gradient: string): BackdropRange | undefined {
+  let cache = ranges.get(theme);
+  const previous = cache?.get(gradient);
+  if (previous) return previous;
+  const image = gradientsFor(theme).find((row) => row.id === gradient)?.css;
+  if (!image) return undefined;
+  const range = isShaderBackground(gradient)
+    ? shaderBackdropBounds(theme, gradient)
+    : bounds([theme.bg, ...(image.match(/#[a-f0-9]{6}(?![a-f0-9])/gi) ?? [])]);
+  if (!cache) { cache = new Map(); ranges.set(theme, cache); }
+  cache.set(gradient, range);
+  return range;
 }
 
 /** The colours a terminal can use as foreground over its transparent window. */
@@ -59,11 +77,8 @@ export function gradientGlass(theme: Theme, gradient: string, tint: number): Gra
   const key = `${theme.name}|${gradient}|${tint}`;
   const saved = materials.get(key);
   if (saved) return saved;
-  const css = gradientsFor(theme).find((row) => row.id === gradient)?.css;
-  if (!css) return undefined;
-  const range = isShaderBackground(gradient)
-    ? shaderBackdropBounds(theme, gradient)
-    : bounds([theme.bg, ...(css.match(/#[a-f0-9]{6}(?![a-f0-9])/gi) ?? [])]);
+  const range = rangeOf(theme, gradient);
+  if (!range) return undefined;
   const limits = { range, maxAlpha: GLASS_CEILING, maxShift: MAX_SHIFT, maxDrift: MAX_DRIFT };
   const nominal = tint / 100;
   const window = solveWindow(theme, nominal, range);
