@@ -138,8 +138,9 @@ const STANDBY_PROBE_TIMEOUT: Duration = Duration::from_millis(650);
 const MAX_SPARED_PROBES: u8 = 3;
 /// Avoid letting a failed handshake wait through QUIC's longer idle timeout during quick recovery.
 const CONNECT_RECENT: Duration = Duration::from_millis(750);
-/// Recheck Quinn's live application-payload limit for path-MTU changes.
-const RELAY_MTU_POLL: Duration = Duration::from_secs(1);
+/// Least time between two checks of Quinn's live application-payload limit. Traffic starts
+/// them, so an idle relay link checks nothing (D81).
+const RELAY_MTU_CHECK: Duration = Duration::from_secs(1);
 /// How long a new link may still change before the session start (`settle`).
 const SETTLE: Duration = Duration::from_millis(25);
 /// Least time between two probe rounds of one pair. Rounds ride on the pair's traffic, so
@@ -470,6 +471,44 @@ struct Live {
     links: RwLock<HashMap<LinkId, HostId>>,
     /// Relayed datagrams and notices received, for a carrier with no transport counts.
     arrived: AtomicU64,
+    /// Milliseconds since [`Shared::epoch`] before which traffic starts no size check.
+    next_mtu_check_ms: AtomicU64,
+    /// Wakes [`watch_relay_mtu`] for a size check.
+    mtu_check: tokio::sync::Notify,
+}
+
+impl Live {
+    /// A connected session on relay slot `index`, with no links yet.
+    fn new(index: usize, client: Session) -> Self {
+        Self {
+            index,
+            client,
+            links: RwLock::default(),
+            arrived: AtomicU64::new(0),
+            next_mtu_check_ms: AtomicU64::new(0),
+            mtu_check: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Traffic used this connection at `now`: check its size limit if none was checked within
+    /// [`RELAY_MTU_CHECK`]. Between checks this is one atomic read.
+    fn note_traffic(&self, now: Duration) {
+        let now_ms = millis(now);
+        let due = self.next_mtu_check_ms.load(Ordering::Relaxed);
+        if now_ms >= due
+            && self
+                .next_mtu_check_ms
+                .compare_exchange(
+                    due,
+                    now_ms.saturating_add(millis(RELAY_MTU_CHECK)),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            self.mtu_check.notify_one();
+        }
+    }
 }
 
 /// Allocate a distinct identity for each pair registration across relay path replacements.
@@ -2296,6 +2335,7 @@ async fn outbound(shared: Arc<Shared>, peer: Arc<Peer>) {
                 // Only the pair's data starts a round: an idle pair's engine keepalives, which
                 // also pass here, must not wake the probes (D81).
                 if carries_data {
+                    live.note_traffic(shared.now());
                     probe_round(&shared, &peer);
                 }
             }
@@ -2382,7 +2422,9 @@ async fn inbound(shared: Arc<Shared>, live: Arc<Live>) {
             continue;
         };
         // Any datagram for this pair proves the link still delivers, probes included.
-        peer.record_received(live.index, shared.now());
+        let now = shared.now();
+        peer.record_received(live.index, now);
+        live.note_traffic(now);
         if let Some((kind, token)) = parse_probe(payload) {
             if kind == PING {
                 // Answer on the same link, so the round trip is this relay's both ways.
@@ -3134,24 +3176,26 @@ async fn update_peer_route_mtu(peer: &Arc<Peer>, generation: u64, mtu: Option<u1
     .is_ok_and(|result| result.is_ok())
 }
 
-/// Poll a live connection for path-MTU changes and refresh every peer using that connection.
-async fn watch_relay_mtu(shared: Arc<Shared>, live: Arc<Live>) {
+/// Refresh the route of every peer on this connection when its path MTU changed. It looks only
+/// when [`Live::note_traffic`] asks, and holds no timer. A new link takes the limit of that
+/// moment in `publish`, and an oversized send refreshes its own peer at once (`outbound`).
+async fn watch_relay_mtu(shared: &Shared, live: &Arc<Live>) {
     let Session::Quic(client) = &live.client else {
-        return;
+        return pending().await;
     };
-    let connection = client.connection().clone();
-    let mut ticker = tokio::time::interval(RELAY_MTU_POLL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let connection = client.connection();
     let mut tracker = RelayMtuTracker::default();
     loop {
-        ticker.tick().await;
+        live.mtu_check.notified().await;
+        #[cfg(test)]
+        shared.carry.mtu_timer_ticks.fetch_add(1, Ordering::Relaxed);
         let Some(mtu) = tracker.update(connection.max_datagram_size()) else {
             continue;
         };
         let peers: Vec<_> = read(&shared.peers)
             .values()
             .filter_map(|peer| {
-                route_generation_for_live(&shared, peer, &live)
+                route_generation_for_live(shared, peer, live)
                     .map(|generation| (peer.clone(), generation))
             })
             .collect();
@@ -3420,16 +3464,10 @@ async fn serve(
     underlay: &mut Option<watch::Receiver<bool>>,
     replaced: impl std::future::Future<Output = ()>,
 ) -> bool {
-    let live = Arc::new(Live {
-        index,
-        client,
-        links: RwLock::new(HashMap::new()),
-        arrived: AtomicU64::new(0),
-    });
+    let live = Arc::new(Live::new(index, client));
     *write(&shared.live[index]) = Some(live.clone());
     emit(shared, Event::RelayUp { relay: index });
     let reader = tokio::spawn(inbound(shared.clone(), live.clone()));
-    let mtu_watcher = tokio::spawn(watch_relay_mtu(shared.clone(), live.clone()));
     let peers: Vec<Arc<Peer>> = read(&shared.peers).values().cloned().collect();
     for peer in &peers {
         request_everywhere(shared, peer).await;
@@ -3439,10 +3477,12 @@ async fn serve(
         () = underlay_changed(underlay) => true,
         () = replaced => true,
         () = receive_notices(shared, &live, notices) => false,
+        // Never ends by itself. As part of this future it stops with the connection, also
+        // when the driver itself is aborted.
+        () = watch_relay_mtu(shared, &live) => false,
     };
     live.client.close();
     reader.abort();
-    mtu_watcher.abort();
     *write(&shared.live[index]) = None;
     emit(shared, Event::RelayDown { relay: index });
     let peers: Vec<Arc<Peer>> = read(&shared.peers).values().cloned().collect();
@@ -4392,12 +4432,7 @@ mod review_j375_tests {
         )
         .await
         .unwrap();
-        let live = Arc::new(Live {
-            index: 0,
-            client: Session::Quic(Box::new(client)),
-            links: RwLock::default(),
-            arrived: AtomicU64::new(0),
-        });
+        let live = Arc::new(Live::new(0, Session::Quic(Box::new(client))));
         let maximum = live.client.max_datagram_size();
         assert_eq!(maximum, Some(1434));
         let budget = Arc::new(AtomicU16::new(1392));
@@ -4658,12 +4693,7 @@ mod relay_identity_refresh_tests {
         )
         .await
         .unwrap();
-        let live = Arc::new(Live {
-            index: 0,
-            client: Session::Quic(Box::new(client)),
-            links: RwLock::new(HashMap::new()),
-            arrived: AtomicU64::new(0),
-        });
+        let live = Arc::new(Live::new(0, Session::Quic(Box::new(client))));
         *write(&shim.active) = Some((live, infraternal_plugin_relay::wire::LinkId(1)));
         paths.release(host).await;
         assert!(

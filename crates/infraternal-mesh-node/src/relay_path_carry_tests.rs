@@ -601,12 +601,7 @@ async fn many_peers_fixture(
     )
     .await
     .unwrap();
-    let live = Arc::new(Live {
-        index: 0,
-        client: Session::Quic(Box::new(client)),
-        links: RwLock::new(HashMap::new()),
-        arrived: AtomicU64::new(0),
-    });
+    let live = Arc::new(Live::new(0, Session::Quic(Box::new(client))));
     let engine = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let shared_socket = Arc::new(ShimSocket::bind(engine.local_addr().unwrap().port()).unwrap());
     let total = Arc::new(AtomicUsize::new(0));
@@ -1108,4 +1103,35 @@ async fn ten_peers_settling_within_100ms_all_rehandshake_within_one_second() {
     watcher.abort();
     endpoint.close(0_u32.into(), b"done");
     relay.close().await;
+}
+
+/// An idle relay link wakes no size check. Traffic starts one, at most once a second, and the
+/// check ends with its connection when the paths stop (#580, D81).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_size_check_follows_traffic_and_ends_with_its_connection() {
+    let mut pair = RelayedPair::start_quic(false).await;
+    let checks = |shared: &Shared| shared.carry.mtu_timer_ticks.load(Ordering::Relaxed);
+    let shared = pair.ends[0].paths.shared.clone();
+    // sleep: an idle span that the old one-second poll would show up in.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(checks(&shared), 0, "an idle link must not check its size");
+    pair.stream(Duration::from_millis(1_500), |_| false).await;
+    let seen = checks(&shared);
+    assert!(
+        (1..=3).contains(&seen),
+        "1.5 s of traffic made {seen} checks"
+    );
+
+    let carrier = live(&shared, 0).unwrap();
+    pair.close().await;
+    let weak = Arc::downgrade(&carrier);
+    drop(carrier);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while weak.strong_count() > 0 {
+            // sleep: let the aborted tasks drop what they hold.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("nothing may keep a closed connection alive"));
 }

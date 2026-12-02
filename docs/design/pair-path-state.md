@@ -74,6 +74,12 @@ Any other answer points the engine at the address again and asks once more, unti
 `DIRECT_PROOF_WAIT` ends. A later endpoint write by the worker, or a caller that stops waiting,
 ends the proof.
 
+## Wakes on a relay carrier
+
+| Work | Woken by | Idle cost |
+|---|---|---|
+| Path-MTU check (`watch_relay_mtu`) | A relayed packet of a pair, at most once per second | none |
+
 ## Invariants
 
 1. **No permanent ban.** Every failed-proof back-off expires at `now >= until` (30 s to 10 min) on every OS, even when no network-change event arrives.

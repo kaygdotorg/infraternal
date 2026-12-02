@@ -96,6 +96,9 @@ impl SlotBudget {
 pub(super) struct Budget {
     slots: Mutex<Vec<SlotBudget>>,
     notify: Notify,
+    /// How often the size watchers of these paths woke, for the idle-cost tests.
+    #[cfg(test)]
+    pub(super) mtu_timer_ticks: std::sync::atomic::AtomicU64,
 }
 
 impl Budget {
@@ -104,6 +107,8 @@ impl Budget {
         Self {
             slots: Mutex::new((0..relays).map(|_| SlotBudget::default()).collect()),
             notify: Notify::new(),
+            #[cfg(test)]
+            mtu_timer_ticks: 0.into(),
         }
     }
 
