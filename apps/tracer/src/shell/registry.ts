@@ -15,7 +15,7 @@ export interface WindowTarget {
 }
 
 /** Where to place a target opened from a view or palette. */
-export type WindowPlacement = "current" | "beside" | "separate";
+export type WindowPlacement = "current" | "beside" | "below" | "split-right" | "split-down" | "separate";
 
 /** Maps a reference to the unescaped route suffix in its section. */
 export interface WindowRoute {
@@ -31,7 +31,11 @@ export interface ViewContext {
   readonly stage: HTMLElement;
   readonly pill: HTMLButtonElement;
   readonly signal: AbortSignal;
-  setTitle(title: string, parent?: string): void;
+  /** Names the window. `parent` is a dimmed breadcrumb before the name and `session` a dimmed part after it. */
+  setTitle(title: string, parent?: string, session?: string): void;
+  /** Gives the page its own H1. Without this, the H1 is the window's name. */
+  setPageHeading(heading: string): void;
+  /** Ends the pill with the heading that passes under the header, until it is cleared. */
   setHeading(heading?: string): void;
   setIcon(icon: string): void;
   setStatus(status: WindowStatus): void;
@@ -63,6 +67,10 @@ export interface WindowDefinition {
   readonly persist?: boolean;
   /** A terminal or remote desktop fills the body and owns its own scroll surface. */
   readonly interactive?: boolean;
+  /** The view draws its own H1 (a document), so the frame shows none. */
+  readonly ownHeading?: boolean;
+  /** What a split of this window opens. Without this, the split shows the same target again. */
+  readonly splitTarget?: (ref: string) => WindowTarget;
   /** Supplies a navigation entry for a supported live target. */
   readonly navigation?: () => string | undefined;
   mount(context: ViewContext): MountedView | Promise<MountedView>;

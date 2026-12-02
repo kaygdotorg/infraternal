@@ -3,7 +3,7 @@
 import type { AnchoredPopover } from "../../../../packages/ui/src/anchored-popover";
 import { attachEdge } from "../../../../packages/ui/src/edge";
 import { ICONS } from "../../../../packages/ui/src/icons";
-import { createToolbarCapsule } from "../../../../packages/ui/src/toolbar-capsule";
+import { createToolbarCapsule, type CapsuleAction } from "../../../../packages/ui/src/toolbar-capsule";
 import { createWindowCard } from "../../../../packages/ui/src/window-card";
 import type { WindowMenuItem } from "../../../../packages/ui/src/window-menu.on-demand";
 import type { MountedView, ViewContext, WindowDefinition } from "./registry";
@@ -14,6 +14,10 @@ export interface FrameActions {
   activate(): void;
   actionMenu(): WindowMenuItem[];
   maximise(): void;
+  close(): void;
+  split(direction: "right" | "down"): void;
+  /** Opens a full-size window beside or below, where a split divides this one. */
+  place(direction: "right" | "down"): void;
   failed(): void;
   metadataChanged(): void;
 }
@@ -22,11 +26,17 @@ export interface FrameActions {
 export interface WindowFrame {
   readonly root: HTMLElement;
   readonly title: string;
+  /** The dimmed part after the name: a terminal's session. */
+  readonly detail: string | undefined;
   readonly icon: string;
+  /** What the window offers for the thing it shows, as its header capsule does. */
+  readonly actions: readonly CapsuleAction[];
   readonly captures: boolean;
   focus(): void;
   capture(active: boolean): void;
   present(active: boolean, visible: boolean): void;
+  /** Shows whether the window covers the app: the maximise button then restores it. */
+  setMaximised(on: boolean): void;
   dispose(): void;
 }
 
@@ -34,31 +44,52 @@ export interface WindowFrame {
 export function createWindowFrame(
   stage: HTMLElement,
   definition: WindowDefinition,
-  context: Omit<ViewContext, "body" | "stage" | "pill" | "signal" | "setTitle" | "setHeading" | "setIcon" | "setStatus" | "setActions">,
+  context: Omit<ViewContext, "body" | "stage" | "pill" | "signal" | "setTitle" | "setPageHeading" | "setHeading" | "setIcon" | "setStatus" | "setActions">,
   actions: FrameActions,
 ): WindowFrame {
   const life = new AbortController();
   const { signal } = life;
-  const card = createWindowCard({ id: context.id, title: { host: definition.title }, icon: definition.icon, status: "none", lockable: false });
+  const card = createWindowCard({ id: context.id, title: { host: definition.title }, icon: definition.icon, status: "none", lockable: false,
+    actions: [
+      { id: "split-right", label: "Split right", icon: ICONS.splitRight, onSelect: () => actions.split("right"), alt: { label: "New window right", morph: "right", onSelect: () => actions.place("right") } },
+      { id: "split-down", label: "Split down", icon: ICONS.splitDown, onSelect: () => actions.split("down"), alt: { label: "New window below", morph: "down", onSelect: () => actions.place("down") } },
+      { id: "maximise", label: "Maximise", icon: ICONS.expand, onSelect: () => actions.maximise() },
+      { id: "close", label: "Close", icon: ICONS.close, onSelect: () => actions.close() },
+    ] });
+  card.root.dataset.flat = "";
   const pill = createTitlePill(card, definition.title);
-  const toolbar = createToolbarCapsule("Window actions");
-  card.header.append(toolbar.root);
+  const toolbar = createToolbarCapsule("Item actions");
+  card.header.insertBefore(toolbar.root, card.header.querySelector(".ui-window-actions"));
+  const page = document.createElement("div");
+  page.className = "sh-body";
+  page.dataset.kind = definition.interactive ? "live" : definition.kind;
+  const heading = document.createElement("h1");
+  heading.className = "sh-h1";
+  heading.textContent = definition.title;
+  heading.hidden = definition.ownHeading === true;
   const body = document.createElement("div");
   body.className = definition.interactive ? "sh-live-body" : "sh-content";
   body.tabIndex = definition.interactive ? -1 : 0;
   card.root.toggleAttribute("data-interactive", Boolean(definition.interactive));
-  card.body.append(body);
-  const edge = definition.interactive ? undefined : attachEdge(body, {
-    side: "top",
-    shield: true,
-    fadeOnly: true,
-    inset: () => card.header.offsetHeight,
-    size: () => Number.parseFloat(getComputedStyle(document.documentElement).fontSize) * (card.header.offsetHeight ? 2 : 3),
-    run: () => Number.parseFloat(getComputedStyle(document.documentElement).fontSize) * (card.header.offsetHeight ? 2 : 3),
-  });
-  if (edge) edge.root.classList.add("sh-header-edge");
+  page.append(heading, body);
+  card.body.append(page);
+  // Content passes under the header and the title, and on a phone under the bars, through the shared progressive blur.
+  // A terminal has no edge: its first line starts under the header and what scrolls away is clipped there.
+  const rem = (name: string): number => Number.parseFloat(getComputedStyle(body).getPropertyValue(name)) * Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 0;
+  const run = (): number => rem("--sh-edge-run");
+  /** How much of the end something covers: the end padding, when that is more than the page's own inset. */
+  const under = (): number => { const end = Number.parseFloat(getComputedStyle(body).paddingBottom) || 0; return end > rem("--sh-inset") + 1 ? end : 0; };
+  const titleEnd = (): number => heading.offsetHeight ? heading.offsetTop + heading.offsetHeight : card.header.offsetHeight;
+  const edges = definition.interactive ? [] : [
+    attachEdge(body, { side: "top", shield: true, run, size: () => titleEnd() ? titleEnd() + run() : 0 }),
+    attachEdge(body, { side: "bottom", shield: true, run, size: () => { const covered = under(); return covered ? covered + run() : 0; } }),
+  ];
+  stage.addEventListener("sh:edges", () => { for (const edge of edges) edge.update(); }, { signal });
 
   let title = definition.title;
+  let detail: string | undefined;
+  let ownTitle = true;
+  let itemActions: readonly CapsuleAction[] = [];
   let icon = definition.icon;
   let mounted: MountedView | undefined;
   let active = false;
@@ -67,6 +98,23 @@ export function createWindowFrame(
   let menu: AnchoredPopover | undefined;
   let menuLoading = false;
   let focusPending = false;
+
+  /** The item's actions, with the keyboard switch first where the view can take every key. */
+  const shownActions = (): CapsuleAction[] => [
+    ...(mounted?.setCapture ? [{
+      id: "all-keys", icon: ICONS.keyboard, pressed: capture,
+      label: context.target.section === "console" ? "Send all keys to the terminal" : "Send all keys to this window",
+      run: () => context.setCapture(!capture),
+    }] : []),
+    ...itemActions,
+  ];
+  /** Redraws the capsule and leaves the keys on the same button. */
+  function paintActions(): void {
+    const held = toolbar.root.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.action : undefined;
+    toolbar.set(shownActions());
+    if (held) toolbar.root.querySelector<HTMLElement>(`[data-action="${held}"]`)?.focus({ preventScroll: true });
+    actions.metadataChanged();
+  }
 
   /** Shows the title's actions at the same anchor for pointer and keyboard. */
   const openMenu = (event: MouseEvent): void => {
@@ -95,11 +143,18 @@ export function createWindowFrame(
   card.root.addEventListener("pointerdown", actions.activate, { signal });
   const viewContext: ViewContext = {
     ...context, stage, body, pill: card.pill, signal,
-    setTitle(next, parent) { title = next; pill.setTitle(next, parent); actions.metadataChanged(); },
+    setTitle(next, parent, session) {
+      title = next;
+      detail = session;
+      pill.setTitle(next, parent, session);
+      if (ownTitle) heading.textContent = session ?? next;
+      actions.metadataChanged();
+    },
+    setPageHeading(next) { ownTitle = false; heading.textContent = next; },
     setHeading: pill.setHeading,
     setIcon(next) { icon = next; card.setIcon(next); actions.metadataChanged(); },
     setStatus: card.setStatus,
-    setActions: toolbar.set,
+    setActions(next) { itemActions = next; paintActions(); },
   };
 
   /** Schedules mount after the frame has its position. Teardown also covers late async results. */
@@ -109,6 +164,7 @@ export function createWindowFrame(
       if (!view) return;
       if (signal.aborted) { view.dispose(); return; }
       mounted = view;
+      if (view.setCapture) paintActions();
       view.setVisible?.(visible);
       view.setActive?.(active);
       if (focusPending && active && visible) view.focus?.();
@@ -118,6 +174,8 @@ export function createWindowFrame(
   return {
     root: card.root,
     get title() { return title; },
+    get detail() { return detail; },
+    get actions() { return shownActions(); },
     get icon() { return icon; },
     get captures() { return typeof mounted?.setCapture === "function"; },
     focus() {
@@ -130,6 +188,7 @@ export function createWindowFrame(
       capture = next;
       card.root.toggleAttribute("data-keyboard-capture", next);
       mounted?.setCapture?.(next);
+      paintActions();
     },
     present(nextActive, nextVisible) {
       card.root.hidden = !nextVisible;
@@ -143,11 +202,19 @@ export function createWindowFrame(
       active = nextActive;
       visible = nextVisible;
     },
+    setMaximised(on) {
+      if (card.root.hasAttribute("data-maximised") === on) return;
+      card.root.toggleAttribute("data-maximised", on);
+      const button = card.header.querySelector<HTMLElement>('[data-action="maximise"]')!;
+      button.dataset.tip = on ? "Restore" : "Maximise";
+      button.setAttribute("aria-label", button.dataset.tip);
+      button.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${on ? ICONS.restore : ICONS.expand}</svg>`;
+    },
     dispose() {
       life.abort();
       menu?.close("keyboard");
       pill.dispose();
-      edge?.dispose();
+      for (const edge of edges) edge.dispose();
       mounted?.dispose();
       card.dispose();
     },

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Reconciles registered live views into the signed-in shell. */
 import type { CapsuleTab } from "../../../../packages/ui/src/capsule-tabs";
+import type { CapsuleAction } from "../../../../packages/ui/src/toolbar-capsule";
 import type { BranchSection } from "../../../../packages/ui/src/branched";
 import { writeClipboard } from "../../../../packages/ui/src/copy-feedback";
 import { ICONS } from "../../../../packages/ui/src/icons";
@@ -54,7 +55,9 @@ export interface Shell {
   toggleSidebar(): void;
   phone(): boolean;
   focused(): string | null;
-  windows(): Array<{ id: string; name: string; icon: string }>;
+  windows(): Array<{ id: string; name: string; detail?: string; icon: string }>;
+  /** The item actions of the focused window. */
+  actions(): readonly CapsuleAction[];
   activeSection(): string | undefined;
   sidebarOpen(): boolean;
   back(): boolean;
@@ -139,6 +142,14 @@ export function mountShell(options: ShellOptions): Shell {
   const sectionsForNavigation = (): CapsuleTab[] => registry.sections()
     .filter((section) => registry.inSection(section).some((definition) => definition.navigation?.() !== undefined))
     .map((id) => ({ id, label: sectionLabel(id), icon: viewIcon(id) }));
+
+  /** Opens what a window's split shows, next to that window. */
+  const openNear = (id: string, where: WindowPlacement): void => {
+    const target = slots.get(id)?.item.target;
+    if (!target) return;
+    edit({ type: "focus", id });
+    open(registry.get(target)?.splitTarget?.(target.ref) ?? target, where);
+  };
 
   /** Builds the sidebar from available registrations. A hidden page contributes no row. */
   const refreshNavigation = (): void => {
@@ -251,6 +262,9 @@ export function mountShell(options: ShellOptions): Shell {
   const frameActions = (id: string) => ({
     activate() { if (edit({ type: "focus", id })) writeAddress(true); },
     maximise: () => maximise(id),
+    close: () => close(id),
+    split: (direction: "right" | "down") => openNear(id, direction === "right" ? "split-right" : "split-down"),
+    place: (direction: "right" | "down") => openNear(id, direction === "right" ? "beside" : "below"),
     metadataChanged: () => { for (const listener of listeners) listener(); },
     failed: () => { core.toast.show({ message: "Couldn't open this window.", tone: "error" }); },
     actionMenu() {
@@ -313,6 +327,7 @@ export function mountShell(options: ShellOptions): Shell {
     for (const [id, slot] of slots) if (id !== arrangement.focus) slot.frame.present(false, !document.hidden && !narrow.matches && (!covering || covering === id));
     const focused = arrangement.focus ? slots.get(arrangement.focus) : undefined;
     focused?.frame.present(!document.hidden && !overlayActive, !document.hidden && (!covering || covering === arrangement.focus));
+    for (const [id, slot] of slots) slot.frame.setMaximised(covering === id);
     area.toggleAttribute("data-covering", Boolean(covering));
     strip.update();
     refreshNavigation();
@@ -457,8 +472,12 @@ export function mountShell(options: ShellOptions): Shell {
     },
     windows: () => layout.active().columns.flatMap(({ windows }) => windows.flatMap(({ id }) => {
       const frame = slots.get(id)?.frame;
-      return frame ? [{ id, name: frame.title, icon: frame.icon }] : [];
+      return frame ? [{ id, name: frame.title, ...(frame.detail ? { detail: frame.detail } : {}), icon: frame.icon }] : [];
     })),
+    actions() {
+      const id = layout.active().focus;
+      return id ? slots.get(id)?.frame.actions ?? [] : [];
+    },
     onChange(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     dispose() {
       lifetime.abort();

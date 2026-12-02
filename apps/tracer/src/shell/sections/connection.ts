@@ -26,11 +26,8 @@ export function registerConnection(registry: WindowRegistry, source: ConnectionS
     navigation: () => "",
     route: suffixRoute(["connection"]),
     mount({ body }) {
-      const heading = document.createElement("h1");
-      heading.className = "sh-h1";
-      heading.textContent = "Connection";
       const list = createKeyValueList("Connection");
-      body.append(heading, list.root);
+      body.append(list.root);
       /** One update per delivered link event. */
       const draw = (): void => {
         const { status, path, roundTrip } = source.read();

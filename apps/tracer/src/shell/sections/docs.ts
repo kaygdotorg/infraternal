@@ -16,7 +16,7 @@ function pageTarget(page: string, heading = ""): WindowTarget {
 /** Registers the documentation index, its pages and heading links. */
 export function registerDocs(registry: WindowRegistry, toast: ToastController): void {
   registry.register({
-    section: "docs", kind: "page", title: "Docs", icon: lineIcon(viewIcon("docs")), navigation: () => "",
+    section: "docs", kind: "page", title: "Docs", ownHeading: true, icon: lineIcon(viewIcon("docs")), navigation: () => "",
     route: {
       format(ref) {
         const [page, heading] = ref.split("#");

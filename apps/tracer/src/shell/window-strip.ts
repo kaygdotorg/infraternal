@@ -195,6 +195,7 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     }, sizing?.resize);
     const previousCover = !covering.hidden;
     covering.hidden = !frame.covering;
+    track.toggleAttribute("data-lone", layout.columns.length === 1 && layout.columns[0]!.windows.length === 1);
     track.style.width = `${frame.surface.width + frame.overflow}px`;
     const usedColumns = new Set<string>();
     const usedHandles = new Set<string>();
@@ -209,6 +210,7 @@ export function mountShellStrip(host: StripHost): ShellStrip {
       }
       if (element !== nextElement) track.insertBefore(element, nextElement);
       nextElement = element.nextElementSibling;
+      element.toggleAttribute("data-first", index === 0);
       const box = frame.columns[index];
       element.hidden = !box;
       if (box) position(element, box.rect);

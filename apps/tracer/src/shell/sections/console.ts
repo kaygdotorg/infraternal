@@ -39,6 +39,7 @@ export function registerConsole(registry: WindowRegistry, services: ConsoleServi
     section: "console", kind: "terminal",
     title: "Terminal", icon: lineIcon(ICON.terminal), route: terminalRoute,
     interactive: true,
+    splitTarget: (ref) => { const at = terminalIdentity(ref); return at ? newTerminalTarget(at.hostId) : consoleTarget; },
     mount: (context) => mountTerminalWindow(context, services),
   });
   registry.register({
@@ -158,7 +159,7 @@ function mountTerminalWindow(context: ViewContext, services: ConsoleServices): M
       body: context.body,
       hostId,
       ...(target ? { sessionId: target.sessionId } : {}),
-      setTitle: (name, host) => context.setTitle(name, host),
+      setTitle: (name, host) => context.setTitle(host, undefined, name),
       setStatus: (status) => context.setStatus(status),
       setupPending: setup.pending,
       adopt: (sessionId) => context.replaceTarget(terminalTarget(hostId, sessionId)),
@@ -167,10 +168,6 @@ function mountTerminalWindow(context: ViewContext, services: ConsoleServices): M
     });
     attachment?.binding.setActive(active);
     attachment?.binding.setVisible(visible);
-    context.setActions([{
-      id: "new-terminal", label: "Open a new terminal beside this one", icon: ICONS.newRight,
-      run: () => context.open(newTerminalTarget(hostId), "beside"),
-    }]);
   };
   const off = services.sessions.onChange(connect);
   connect();

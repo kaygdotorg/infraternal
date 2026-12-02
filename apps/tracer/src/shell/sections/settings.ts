@@ -62,14 +62,6 @@ function targetFor(spot: Spot, row = ""): WindowTarget {
   return { section: "settings", kind: kindFor(spot), ref: row };
 }
 
-/** Starts a page body, including its own information heading. */
-function heading(body: HTMLElement, title: string): void {
-  const node = document.createElement("h1");
-  node.className = "sh-h1";
-  node.textContent = title;
-  body.append(node);
-}
-
 /** Stable group links within the live Themes page. */
 const THEME_GROUPS = new Map([
   ["ui-size", "UI size"], ["colour", "Colour"], ["backgrounds", "Backgrounds"],
@@ -82,7 +74,7 @@ function followHeading(context: ViewContext): void {
   context.body.addEventListener("scroll", () => {
     const { body } = context;
     const top = body.getBoundingClientRect().top;
-    const edge = Math.max(top, body.querySelector("h1")?.getBoundingClientRect().bottom ?? top) + 8;
+    const edge = Math.max(top, body.parentElement?.querySelector(":scope > h1")?.getBoundingClientRect().bottom ?? top) + 8;
     const atEnd = body.scrollTop + body.clientHeight >= body.scrollHeight - 2;
     let next: string | undefined;
     if (body.scrollTop > 8) for (const node of body.querySelectorAll<HTMLElement>(".ui-ts-title, .ui-kv-group")) {
@@ -160,7 +152,6 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
 
   /** Builds the pages index with the shared grouped list and its D425 filter. */
   const overview = (context: ViewContext): MountedView => {
-    heading(context.body, "Settings");
     const definitions = new Map<string, WindowTarget>();
     const developer = { section: "settings", kind: "developer", ref: "" };
     /** Opens the selected item in the shell. */
@@ -224,7 +215,6 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
       section: tabBarTarget.section, kind: tabBarTarget.kind, title: "Tab bar", icon: ICONS.gear,
       route: suffixRoute(["tab-bar"]), navigation: () => "",
       mount(context) {
-        heading(context.body, "Tab bar");
         return { dispose: mountPhoneTabs(context.body, bar) };
       },
     });
@@ -233,7 +223,6 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
     section: "settings", kind: "developer", title: "Developer", icon: ICONS.gear,
     route: suffixRoute(["developer"]), navigation: () => "",
     mount(context) {
-      heading(context.body, "Developer");
       const group = createInsetGroup("Meters");
       const shell = createInsetGroup();
       const shellSwitch = createSettingRow({
@@ -298,7 +287,6 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         },
       },
       async mount(context) {
-        heading(context.body, title);
         context.setTitle(title, comp.title);
         if (!isAvailable()) {
           status(context.body, "This setting is unavailable.");
