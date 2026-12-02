@@ -34,6 +34,8 @@ enum ProofMode {
     Gated(Arc<(Mutex<Option<bool>>, Condvar)>),
     /// Direct move itself fails before a proof starts (P2-7).
     Error,
+    /// The engine drops the proof before it finishes (`None`), superseding it without back-off.
+    Superseded,
 }
 
 /// Where each end was told to move its engine's endpoint for the peer, and how its
@@ -56,8 +58,9 @@ impl EndpointUpdater for Moves {
             let mode = mode.clone();
             let proof: DirectProof = Box::pin(async move {
                 match mode {
-                    ProofMode::None | ProofMode::Error => true,
-                    ProofMode::Immediate(proven) => proven,
+                    ProofMode::None | ProofMode::Error => Some(true),
+                    ProofMode::Immediate(proven) => Some(proven),
+                    ProofMode::Superseded => None,
                     ProofMode::Gated(gate) => tokio::task::spawn_blocking(move || {
                         let (state, wake) = &*gate;
                         let mut guard = state
@@ -68,10 +71,10 @@ impl EndpointUpdater for Moves {
                                 .wait(guard)
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
-                        guard.unwrap_or(false)
+                        Some(guard.unwrap_or(false))
                     })
                     .await
-                    .unwrap_or(false),
+                    .unwrap_or(Some(false)),
                 }
             });
             Ok(proof)
@@ -884,5 +887,70 @@ async fn leaving_direct_without_a_relay_link_ends_the_running_proof() {
         lock(&peer1.proof).is_none(),
         "network_changed without a relay link left the proof running"
     );
+    pair.close().await;
+}
+
+/// Leaving direct through `redirect` (removing the active address) when no relay link is up
+/// must still abort the running proof task (#580, J1716 variant 9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redirect_leaving_direct_without_a_relay_link_ends_the_running_proof() {
+    let gate = Arc::new((Mutex::new(None), Condvar::new()));
+    let _opener = OpenOnDrop(gate.clone());
+    let mut pair = Restarted::start(ProofMode::Gated(gate), Listed::Other).await;
+    let both = |ends: &[Running]| ends.iter().all(|end| end.direct);
+    pair.stream(Duration::from_secs(40), both).await;
+    assert!(both(&pair.ends), "both ends moved to direct");
+
+    let peer0 = pair.pair(0);
+    let host0 = HostId([2; 16]);
+    {
+        let mut state = lock(&peer0.state);
+        for slot in &mut state.links {
+            *slot = None;
+        }
+        state.active = None;
+        assert!(lock(&peer0.proof).is_some(), "proof task must be running");
+    }
+
+    let mut replacement = pair.ends[0].peer.clone();
+    replacement.endpoint = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+    replacement.candidates.clear();
+    let mut moves = pair.ends[0].moves.clone();
+    pair.ends[0]
+        .paths
+        .redirect(&mut moves, host0, &replacement)
+        .await
+        .unwrap();
+    assert!(
+        lock(&peer0.proof).is_none(),
+        "redirect without a relay link left the proof running"
+    );
+    pair.close().await;
+}
+
+/// A superseded proof (`None`) leaves direct and settles back to relay without backing off
+/// the direct address (#580, J1716).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_superseded_proof_returns_to_relay_without_backoff() {
+    let mut pair = Restarted::start(ProofMode::Superseded, Listed::Other).await;
+    let tried = |end: &Running| {
+        lock(&end.moves.0)
+            .iter()
+            .filter(|to| **to == end.other)
+            .count()
+    };
+    let settled = |ends: &[Running]| ends.iter().all(|end| tried(end) > 0 && !end.direct);
+    pair.stream(Duration::from_secs(40), settled).await;
+    assert!(settled(&pair.ends), "both ends returned to relay");
+    for (index, end) in pair.ends.iter().enumerate() {
+        assert!(
+            !lock(&pair.pair(index).state)
+                .direct
+                .as_ref()
+                .unwrap()
+                .is_backed_off(end.other, end.paths.shared.now()),
+            "a superseded proof must not back off the address"
+        );
+    }
     pair.close().await;
 }

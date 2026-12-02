@@ -862,6 +862,20 @@ impl PeerState {
         outcome
     }
 
+    /// Handle a direct proof that the engine dropped before it finished, without backing off
+    /// the address (#580, J1716).
+    fn supersede_direct_proof(&mut self, token: ProofToken) -> ProofOutcome {
+        let Some(direct) = self.direct.as_mut() else {
+            return ProofOutcome::Stale;
+        };
+        let outcome = direct.supersede_proof(token);
+        if matches!(outcome, ProofOutcome::Superseded { left_direct: true }) {
+            self.selector.start(None);
+            self.decided = false;
+        }
+        outcome
+    }
+
     /// Replace the peer's direct addresses without restarting its relay. Returns `true`
     /// if the pair left the direct path and needs `settle`.
     ///
@@ -1443,9 +1457,11 @@ type UseDirect = Arc<dyn Fn() -> io::Result<Option<DirectProof>> + Send + Sync>;
 /// Every direct address of a peer paired with the callback that moves the engine there.
 type DirectMoves = Vec<(SocketAddr, UseDirect)>;
 
-/// Waits for the handshake started over a new direct path; `false` when none completed within
-/// [`crate::pair_path::DIRECT_PROOF_WAIT`]. Dropping it ends the engine's work for it.
-pub type DirectProof = Pin<Box<dyn Future<Output = bool> + Send>>;
+/// Waits for the handshake started over a new direct path: `Some(true)` if the peer answered
+/// there, `Some(false)` if none completed within [`crate::pair_path::DIRECT_PROOF_WAIT`], or
+/// `None` if the engine superseded the proof before it finished (no back-off; #580, J1716).
+/// Dropping it ends the engine's work for it.
+pub type DirectProof = Pin<Box<dyn Future<Output = Option<bool>> + Send>>;
 
 /// Moves a peer to the direct address it was made for and starts a handshake there.
 pub type DirectMove = Arc<dyn Fn() -> io::Result<DirectProof> + Send + Sync>;
@@ -3171,7 +3187,7 @@ fn await_proof(shared: &Arc<Shared>, peer: &Arc<Peer>, token: ProofToken, proof:
     // Held over the spawn, so the task cannot finish before its handle is stored.
     let mut slot = lock(&waiting.proof);
     let task = tokio::spawn(async move {
-        let succeeded = proof.await;
+        let result = proof.await;
         // The result is taken: a publication that follows must not end this task mid-settle.
         {
             let mut slot = lock(&peer.proof);
@@ -3182,10 +3198,21 @@ fn await_proof(shared: &Arc<Shared>, peer: &Arc<Peer>, token: ProofToken, proof:
                 slot.take();
             }
         }
-        let outcome = lock(&peer.state).finish_direct_proof(token, succeeded, shared.now());
-        if matches!(outcome, ProofOutcome::Rejected { left_direct: true }) {
-            tracing::warn!("A direct path answered probes but no handshake; back to the relay");
-            settle(&shared, &peer).await;
+        let outcome = match result {
+            Some(succeeded) => {
+                lock(&peer.state).finish_direct_proof(token, succeeded, shared.now())
+            }
+            None => lock(&peer.state).supersede_direct_proof(token),
+        };
+        match outcome {
+            ProofOutcome::Rejected { left_direct: true } => {
+                tracing::warn!("A direct path answered probes but no handshake; back to the relay");
+                settle(&shared, &peer).await;
+            }
+            ProofOutcome::Superseded { left_direct: true } => {
+                settle(&shared, &peer).await;
+            }
+            _ => {}
         }
     });
     *slot = Some(task.abort_handle());

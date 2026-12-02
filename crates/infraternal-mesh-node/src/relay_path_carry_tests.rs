@@ -692,7 +692,7 @@ async fn direct_move_wins_over_queued_relay_rehandshake() {
         let moves = moves.clone();
         Arc::new(move || {
             moves.fetch_add(1, Ordering::SeqCst);
-            Ok(Some(Box::pin(async { true })))
+            Ok(Some(Box::pin(async { Some(true) })))
         })
     }));
     let turn = peer.publishing.lock().await;
@@ -796,7 +796,7 @@ async fn release_ends_every_engine_write_of_the_old_registration() {
         },
         Box::pin(async move {
             let _watching = watching;
-            pending::<bool>().await
+            pending::<Option<bool>>().await
         }),
     );
     let (entered, running) = tokio::sync::oneshot::channel();

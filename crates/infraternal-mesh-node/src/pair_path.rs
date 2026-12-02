@@ -63,6 +63,13 @@ pub enum ProofOutcome {
         /// `true` when the pair was on this direct address and must now settle onto a relay.
         left_direct: bool,
     },
+    /// The engine ended the proof before it finished (for example because a walk or snapshot
+    /// moved the peer). The pair leaves direct if still on this address without backing it
+    /// off (#580, J1716).
+    Superseded {
+        /// `true` when the pair was on this direct address and must now settle onto a relay.
+        left_direct: bool,
+    },
 }
 
 /// Per-address exponential back-off entry for addresses that answered probes but failed
@@ -336,6 +343,26 @@ impl PairDirectState {
         ProofOutcome::Rejected { left_direct }
     }
 
+    /// Handle a proof that the engine dropped before it finished (for example because a
+    /// candidate walk or snapshot apply moved the peer; #580, J1716).
+    ///
+    /// A stale epoch is ignored. Otherwise, if `token.address` is still the current direct
+    /// endpoint, the pair leaves direct and clears stale probe state without adding a
+    /// back-off for the address.
+    pub fn supersede_proof(&mut self, token: ProofToken) -> ProofOutcome {
+        if token.epoch != self.epoch {
+            return ProofOutcome::Stale;
+        }
+        if direct_probe::canonical(self.endpoint) != direct_probe::canonical(token.address) {
+            return ProofOutcome::Superseded { left_direct: false };
+        }
+        self.samples = Samples::default();
+        self.answered = false;
+        self.heard = None;
+        let left_direct = self.leave_direct();
+        ProofOutcome::Superseded { left_direct }
+    }
+
     /// Handle a network change: advance the proof epoch so in-flight proofs from the old
     /// network are ignored, and clear all address back-offs so every direct address is
     /// tried immediately on the new network.
@@ -590,5 +617,24 @@ mod tests {
             "stale heard timestamp delayed candidate adoption on the new network"
         );
         assert_eq!(state.endpoint(), candidate);
+    }
+
+    /// A proof superseded by the engine leaves direct without backing off the address
+    /// (#580, J1716).
+    #[test]
+    fn superseded_proof_leaves_direct_without_backoff() {
+        let primary = addr(5022);
+        let mut state = PairDirectState::new(primary, false);
+        let now = Duration::from_secs(10);
+        let token = state.enter_direct();
+        assert_eq!(
+            state.supersede_proof(token),
+            ProofOutcome::Superseded { left_direct: true }
+        );
+        assert!(!state.on_direct());
+        assert!(!state.is_backed_off(primary, now));
+        assert_eq!(state.probe_targets(now), vec![primary]);
+        // A stale token is ignored.
+        assert_eq!(state.supersede_proof(token), ProofOutcome::Stale);
     }
 }
