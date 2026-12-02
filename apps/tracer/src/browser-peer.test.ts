@@ -30,7 +30,7 @@ describe("per-terminal browser mesh route labels and wake guard (#580)", () => {
     expect(attempt.signal.aborted).toBe(true);
 
     // Late socket arrives after invalidation -> must close immediately and be rejected.
-    const closed: Array<{ code?: number; reason?: string }> = [];
+    const closed: Array<{ code: number | undefined; reason: string | undefined }> = [];
     const lateSocket = {
       close(code?: number, reason?: string) {
         closed.push({ code, reason });
