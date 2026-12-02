@@ -32,8 +32,6 @@
   border: 1px solid var(--sh-line);
   border-radius: var(--sh-radius-window);
 }
-/* A terminal draws the theme's colour itself in Solid: a veil under it would show as a lighter frame around its text. */
-:root[data-window-level="solid"] .sh-main[data-style="cards"] .sh-column > .ui-window[data-interactive] { box-shadow: none; }
 .sh-main[data-style="cards"] .sh-column > .ui-window[data-active] {
   border-color: color-mix(in oklab, var(--accent) 55%, transparent);
 }
