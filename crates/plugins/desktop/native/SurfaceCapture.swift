@@ -412,8 +412,8 @@ final class SurfaceCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    /// Waits for any in-flight picture from before parking. Call from the
-    /// IPC reader before its resume reply, so the main run loop stays free.
+    /// Waits for any in-flight picture from before parking. The IPC reader
+    /// fences output before either lifecycle reply and leaves the main loop free.
     func fenceParkedPictures() {
         if mailbox.withLock({ !viewing && !stopped }) { encodingQueue.sync {} }
     }

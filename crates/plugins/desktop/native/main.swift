@@ -362,6 +362,34 @@ private final class Session {
 /// The AppKit application, in `accessory` mode: no Dock icon and no menu bar.
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+
+/// Transfers the ScreenCaptureKit start result to the private IPC reader.
+/// The semaphore orders the single write before the reader takes the result.
+private final class SurfaceStartReceipt {
+    private let ready = DispatchSemaphore(value: 0)
+    private var result: Result<Void, Error>?
+
+    /// Opens the stream while leaving AppKit free to run.
+    func start(_ surface: SurfaceCapture) {
+        Task {
+            do {
+                try await surface.start()
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+            ready.signal()
+        }
+    }
+
+    /// Called by the IPC reader before it publishes its Start reply.
+    func wait() throws {
+        ready.wait()
+        guard let result else { throw HelperFailure.unavailable }
+        try result.get()
+    }
+}
+
 /// The one session. The reader loop below runs on a background thread and exits the app when the
 /// connection closes.
 private let session = Session()
@@ -390,14 +418,21 @@ DispatchQueue.global(qos:.userInteractive).async {
                 } else {
                     var reply: (UInt8,[String: Any])?
                     var failure: Error?
-                    var resumingSurface: SurfaceCapture?
+                    var transitioningSurface: SurfaceCapture?
+                    var startingSurface: SurfaceCapture?
+                    let resuming = kind == 11 && body["active"] as? Bool == true
                     var dispatched: UInt64 = 0
                     DispatchQueue.main.sync {
                         if received != 0 { dispatched = nanos(mach_absolute_time()) }
                         do {
                             reply = try session.command(kind,body)
-                            if kind == 11, body["active"] as? Bool == true {
-                                resumingSurface = session.surface
+                            if kind == 11 {
+                                transitioningSurface = session.surface
+                            }
+                            if session.surfacePending, let surface = session.surface {
+                                session.surfacePending = false
+                                surface.setViewerActive(false)
+                                startingSurface = surface
                             }
                         } catch { failure = error }
                     }
@@ -408,33 +443,24 @@ DispatchQueue.global(qos:.userInteractive).async {
                     }
                     if let failure { throw failure }
                     guard let reply else { throw HelperFailure.unavailable }
-                    resumingSurface?.fenceParkedPictures()
-                    try sendPacket(reply.0,try json(reply.1))
-                    resumingSurface?.setViewerActive(true)
-                    // Start the asynchronous stream only after its solicited geometry
-                    // reply. Unsolicited video must never satisfy a Start exchange.
-                    DispatchQueue.main.sync {
-                        if session.surfacePending, let surface = session.surface {
-                            session.surfacePending = false
-                            Task {
-                                do { try await surface.start() }
-                                catch {
-                                    if surface.stop() {
-                                        if !CGPreflightScreenCaptureAccess() {
-                                            _ = CGRequestScreenCaptureAccess()
-                                            try? sendPacket(69,try json([
-                                                "error":"The desktop operation is unavailable.",
-                                                "state":"permission_missing",
-                                                "permission":DesktopPermission.screenRecording.rawValue
-                                            ]))
-                                        } else {
-                                            try? sendPacket(69,Data("{\"error\":\"The desktop operation is unavailable.\"}".utf8))
-                                        }
-                                    }
-                                }
+                    if let startingSurface {
+                        let receipt = SurfaceStartReceipt()
+                        receipt.start(startingSurface)
+                        do {
+                            try receipt.wait()
+                        } catch {
+                            DispatchQueue.main.sync { _ = session.stop() }
+                            if !CGPreflightScreenCaptureAccess() {
+                                _ = CGRequestScreenCaptureAccess()
+                                throw HelperFailure.permission(DesktopPermission.screenRecording.rawValue)
                             }
+                            throw error
                         }
                     }
+                    transitioningSurface?.fenceParkedPictures()
+                    try sendPacket(reply.0,try json(reply.1))
+                    startingSurface?.setViewerActive(true)
+                    if resuming { transitioningSurface?.setViewerActive(true) }
                 }
             } catch {
                 if kind == 4, let failure = error as? HelperFailure,

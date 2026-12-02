@@ -56,12 +56,14 @@ Monotonic timestamps mark the owned-pixel capture request in the native host clo
 | 69 | helper → daemon | Fixed public error JSON |
 | 70 | helper → daemon | Encoded frame (binary) |
 
-On relay detach, the node releases held input and sends Viewer with
-`active:false`. The helper keeps capture warm, parks geometry and encoding
-work, and withdraws window resize authority. On resume the private capture
-companion writes its State reply after parked output and before it encodes
-the new keyframe. The reader discards video read ahead at the boundary.
-Only a fresh viewer Size can grant native resize authority again.
+On relay detach, the node closes input and joins the old sender. It drains
+accepted commands, releases held input, then sends Viewer with
+`active:false`. The helper keeps capture warm. It replies only once the
+producer observes park, geometry and resize authority are withdrawn, old
+native output has drained, and the helper queue is sealed. Resume starts a
+fresh generation and replies before releasing its first eligible picture.
+The relay requests a new keyframe after its acceptance. Only a fresh viewer
+Size can grant native resize authority again.
 
 Scroll deltas `dx` and `dy` are signed 32-bit integers, matching the public
 wire and native event API. Coordinates and modifier bits retain their bounds.

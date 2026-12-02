@@ -105,8 +105,6 @@ struct Worker {
     /// replaces an older one.
     pending: Arc<Mutex<Option<(Size, Rect)>>>,
     stop: Arc<AtomicBool>,
-    /// Parks producer work while no viewer can consume pictures.
-    viewing: Arc<Viewing>,
     /// The viewer needs a keyframe.
     force_keyframe: Arc<AtomicBool>,
     /// The viewer's connection is backed up, so the encoder should back off.
@@ -148,8 +146,6 @@ impl Worker {
         let update = Arc::clone(&pending);
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&stop);
-        let viewing = Arc::new(Viewing::new());
-        let viewer = Arc::clone(&viewing);
         let force_keyframe = Arc::new(AtomicBool::new(false));
         let force = Arc::clone(&force_keyframe);
         let congested = Arc::new(Congestion::default());
@@ -169,7 +165,6 @@ impl Worker {
                     Production {
                         pending: &update,
                         stop: &cancelled,
-                        viewing: &viewer,
                         force_keyframe: &force,
                         congested: &pressure,
                         frames: &sender,
@@ -184,7 +179,6 @@ impl Worker {
                     Production {
                         pending: &update,
                         stop: &cancelled,
-                        viewing: &viewer,
                         force_keyframe: &force,
                         congested: &pressure,
                         frames: &sender,
@@ -202,7 +196,6 @@ impl Worker {
                     Production {
                         pending: &update,
                         stop: &cancelled,
-                        viewing: &viewer,
                         force_keyframe: &force,
                         congested: &pressure,
                         frames: &sender,
@@ -213,18 +206,19 @@ impl Worker {
             sender.finish(result);
             wake.notify();
         });
-        Ok(Self {
+        let worker = Self {
             size,
             rect,
             pending,
             stop,
-            viewing,
             force_keyframe,
             congested,
             screen,
             frames,
             thread: Some(thread),
-        })
+        };
+        worker.frames.wait_for(ProducerPhase::Running(1))?;
+        Ok(worker)
     }
     /// Records a new size and area and leaves them for the capture thread to apply.
     fn update(&mut self, size: Size, rect: Rect) {
@@ -238,54 +232,13 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        self.viewing.changed.notify();
+        self.frames.retire();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
 
-/// Passes viewer presence from the control loop to the capture producer.
-/// The producer waits on the change signal only while the viewer is absent.
-struct Viewing {
-    active: AtomicBool,
-    changed: Wake,
-}
-
-impl Viewing {
-    /// Capture starts with its first viewer present.
-    fn new() -> Self {
-        Self {
-            active: AtomicBool::new(true),
-            changed: Wake::default(),
-        }
-    }
-
-    /// Reports whether frames and geometry work have a consumer.
-    fn active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
-    }
-
-    /// Wakes the idle producer when the viewer returns.
-    fn set(&self, active: bool) {
-        self.active.store(active, Ordering::Release);
-        self.changed.notify();
-    }
-
-    /// Waits for a viewer or retirement without waking at a polling interval.
-    fn wait(&self, stop: &AtomicBool) -> io::Result<bool> {
-        loop {
-            let generation = self.changed.generation()?;
-            if stop.load(Ordering::Acquire) {
-                return Ok(false);
-            }
-            if self.active() {
-                return Ok(true);
-            }
-            self.changed.wait(generation, None)?;
-        }
-    }
-}
 // Both capture paths share coalesced control flags and one bounded frame slot.
 // These borrows stay inside the owning worker thread; retirement joins it.
 /// What a pending congestion signal knows about the viewer's link.
@@ -342,7 +295,6 @@ struct Production<'a> {
     pending: &'a Mutex<Option<(Size, Rect)>>,
     stop: &'a Arc<AtomicBool>,
     /// The producer parks without closing its capture while the viewer is away.
-    viewing: &'a Viewing,
     force_keyframe: &'a AtomicBool,
     congested: &'a Congestion,
     frames: &'a Frames,
@@ -360,12 +312,35 @@ struct Production<'a> {
 /// frame has been taken.
 #[derive(Default)]
 struct Frames {
-    /// The waiting frames and the end result, behind one short-held lock.
+    /// The producer phase, queue and end result share the publication lock.
     state: Mutex<FramesState>,
+    /// Wakes the producer for transitions and the owner for their receipts.
+    changed: Condvar,
 }
+
+/// The producer begins each unit of work with one generation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ProducerPhase {
+    /// Waits for the native Start reply.
+    #[default]
+    Starting,
+    /// Permits new work and publication for this generation.
+    Running(u64),
+    /// Stops admitting frames before waiting for the private pipe to drain.
+    Parking(u64),
+    /// No producer work remains and the previous queue has been sealed.
+    Parked(u64),
+    /// Waits for the native resume reply for a fresh generation.
+    Resuming(u64),
+    /// Ends admission permanently, including while cleanup is in progress.
+    Retired,
+}
+
 /// The inside of [`Frames`].
 #[derive(Default)]
 struct FramesState {
+    /// Links queue publication and private lifecycle receipts.
+    phase: ProducerPhase,
     /// Encoded frame bodies waiting for the socket, oldest first.
     backlog: Backlog<Vec<u8>>,
     /// Set once by the capture thread as it ends: `Ok` for a normal stop,
@@ -382,25 +357,152 @@ enum Taken {
     Ended(io::Error),
 }
 impl Frames {
-    /// Discards pictures made for the old viewer and keeps any recorded end.
-    fn discard(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.backlog = Backlog::default();
+    /// A private ready reply makes the initial generation available.
+    fn producer_ready(&self) -> io::Result<()> {
+        self.ack(ProducerPhase::Starting, ProducerPhase::Running(1))
+    }
+
+    /// Waits for the specific startup or lifecycle receipt.
+    fn wait_for(&self, expected: ProducerPhase) -> io::Result<()> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Desktop producer unavailable."))?;
+        let (mut state, _) = self
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(3), |state| {
+                state.phase != expected && state.phase != ProducerPhase::Retired
+            })
+            .map_err(|_| io::Error::other("Desktop producer unavailable."))?;
+        if state.phase == expected {
+            return Ok(());
+        }
+        if let Some(Err(error)) = state.ended.take() {
+            return Err(error);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Desktop producer did not acknowledge the transition.",
+        ))
+    }
+
+    /// Requests a serialized transition and waits for producer and pipe receipts.
+    fn set_viewer(&self, active: bool) -> io::Result<()> {
+        let expected = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| io::Error::other("Desktop producer unavailable."))?;
+            match (state.phase, active) {
+                (ProducerPhase::Running(generation), false) => {
+                    state.phase = ProducerPhase::Parking(generation);
+                    ProducerPhase::Parked(generation)
+                }
+                (ProducerPhase::Parked(generation), true) => {
+                    let next = generation
+                        .checked_add(1)
+                        .ok_or_else(|| io::Error::other("Desktop generation exhausted."))?;
+                    state.phase = ProducerPhase::Resuming(next);
+                    ProducerPhase::Running(next)
+                }
+                (ProducerPhase::Running(_), true) | (ProducerPhase::Parked(_), false) => {
+                    return Ok(());
+                }
+                _ => return Err(io::Error::other("Desktop producer unavailable.")),
+            }
+        };
+        self.changed.notify_all();
+        self.wait_for(expected)
+    }
+
+    /// Services private transitions between units of producer work.
+    /// The private call drains output preceding its reply before we seal the queue.
+    fn producer_work(
+        &self,
+        mut private_viewer: impl FnMut(bool) -> io::Result<()>,
+    ) -> io::Result<Option<u64>> {
+        loop {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| io::Error::other("Desktop producer unavailable."))?;
+            let state = self
+                .changed
+                .wait_while(state, |state| {
+                    matches!(state.phase, ProducerPhase::Parked(_))
+                })
+                .map_err(|_| io::Error::other("Desktop producer unavailable."))?;
+            let phase = state.phase;
+            drop(state);
+            match phase {
+                ProducerPhase::Running(generation) => return Ok(Some(generation)),
+                ProducerPhase::Retired => return Ok(None),
+                ProducerPhase::Parking(generation) => {
+                    private_viewer(false)?;
+                    self.ack(phase, ProducerPhase::Parked(generation))?;
+                }
+                ProducerPhase::Resuming(generation) => {
+                    private_viewer(true)?;
+                    self.ack(phase, ProducerPhase::Running(generation))?;
+                }
+                _ => return Err(io::Error::other("Desktop producer unavailable.")),
+            }
         }
     }
+
+    /// Checks the exact transition and seals output under the publication lock.
+    fn ack(&self, pending: ProducerPhase, next: ProducerPhase) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Desktop producer unavailable."))?;
+        if state.phase != pending {
+            return Err(io::Error::other(
+                "Desktop producer transition no longer current.",
+            ));
+        }
+        state.backlog = Backlog::default();
+        state.phase = next;
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// Reports whether geometry and video have an active consumer.
+    fn active(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| matches!(state.phase, ProducerPhase::Running(_)))
+    }
+
+    /// Closes admission immediately and wakes any parked producer for cleanup.
+    fn retire(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.phase = ProducerPhase::Retired;
+            state.backlog = Backlog::default();
+            self.changed.notify_all();
+        }
+    }
+
     /// Offers one encoded frame body, queued now. See [`Backlog::push`]: on
     /// anything but `Queued` the caller must ask for a keyframe.
-    fn push(&self, body: Vec<u8>) -> Admission {
+    fn push(&self, generation: u64, body: Vec<u8>) -> Admission {
         self.state
             .lock()
             .map_or(Admission::Overflowed, |mut state| {
-                state.backlog.push(body, Instant::now())
+                if state.phase == ProducerPhase::Running(generation) {
+                    state.backlog.push(body, Instant::now())
+                } else {
+                    Admission::Sealed
+                }
             })
     }
     /// Records how the capture thread ended. Only the first result counts.
     fn finish(&self, result: io::Result<()>) {
         if let Ok(mut state) = self.state.lock() {
+            state.phase = ProducerPhase::Retired;
+            state.backlog = Backlog::default();
             state.ended.get_or_insert(result);
+            self.changed.notify_all();
         }
     }
     /// Takes the oldest waiting frame; once none waits, reports the end of
@@ -502,7 +604,6 @@ fn produce(
     let Production {
         pending,
         stop,
-        viewing,
         force_keyframe,
         congested,
         frames,
@@ -516,7 +617,13 @@ fn produce(
     let mut next_frame = Instant::now();
     let mut needs_keyframe = true;
     let mut fingerprint = None;
-    while viewing.wait(stop)? {
+    frames.producer_ready()?;
+    let mut previous_generation = 0;
+    while let Some(generation) = frames.producer_work(|_| Ok(()))? {
+        if generation != previous_generation {
+            needs_keyframe = true;
+            previous_generation = generation;
+        }
         if let Some(rate) = congested.take() {
             let _ = encoder.call(Kind::Congested, &Congestion::body(rate))?;
         }
@@ -593,7 +700,7 @@ fn produce(
         // age bound. Never wait on a slow reader here. After a drop the next
         // delivered frame must be an IDR: a P-frame that references an
         // undelivered frame would corrupt decoding.
-        if frames.push(body) == Admission::Queued {
+        if frames.push(generation, body) == Admission::Queued {
             needs_keyframe = false;
             wake.notify();
         } else {
@@ -605,6 +712,53 @@ fn produce(
         next_frame = begin;
     }
     capture.stop()
+}
+
+#[cfg(test)]
+mod producer_lifecycle_tests {
+    //! A private pipe receipt gates queue seal and generation changes [D416].
+    use super::*;
+
+    /// A held producer fence must block park and reject frames from its old generation.
+    #[test]
+    fn park_waits_for_private_fence_and_resume_rejects_the_old_generation() {
+        let frames = Arc::new(Frames::default());
+        frames.producer_ready().unwrap();
+        let picture = || vec![0, 0, 0, 0, 0, 0, 0, 0, 1, 0x65];
+        assert_eq!(frames.push(1, picture()), Admission::Queued);
+        let (entered, fence) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let parked = frames.clone();
+        let owner = thread::spawn(move || parked.set_viewer(false));
+        let producing = frames.clone();
+        let producer = thread::spawn(move || {
+            // Take the first work until the owner has requested park.
+            let mut state = producing.state.lock().unwrap();
+            state = producing
+                .changed
+                .wait_while(state, |state| state.phase == ProducerPhase::Running(1))
+                .unwrap();
+            drop(state);
+            producing.producer_work(|active| {
+                if !active {
+                    entered.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+                Ok(())
+            })
+        });
+        fence.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!owner.is_finished());
+        assert_eq!(frames.push(1, picture()), Admission::Sealed);
+        release.send(()).unwrap();
+        owner.join().unwrap().unwrap();
+        assert!(matches!(frames.take(), Taken::Empty));
+
+        frames.set_viewer(true).unwrap();
+        assert_eq!(producer.join().unwrap().unwrap(), Some(2));
+        assert_eq!(frames.push(1, picture()), Admission::Sealed);
+        assert_eq!(frames.push(2, picture()), Admission::Queued);
+    }
 }
 
 #[cfg(test)]
@@ -720,7 +874,6 @@ mod startup_recovery_tests {
                 Production {
                     pending: &worker_pending,
                     stop: &worker_stop,
-                    viewing: &Viewing::new(),
                     force_keyframe: &worker_force,
                     congested: &worker_congested,
                     frames: &frames,
@@ -748,6 +901,7 @@ mod startup_recovery_tests {
         };
 
         stop.store(true, Ordering::Release);
+        received.retire();
         let _ = worker.join();
         let requests =
             fs::read_to_string(format!("{}.requests", native_path.display())).unwrap_or_default();
@@ -810,7 +964,6 @@ fn produce_surface(
     let Production {
         pending,
         stop,
-        viewing,
         force_keyframe,
         congested,
         frames,
@@ -821,7 +974,10 @@ fn produce_surface(
         native.cancel_on(Arc::clone(stop));
         let mut request = serde_json::to_value(start)?;
         request["capture_rect"] = serde_json::to_value(rect)?;
-        let (kind, _) = native.call(Kind::Start, &serde_json::to_vec(&request)?)?;
+        let (kind, body) = native.call(Kind::Start, &serde_json::to_vec(&request)?)?;
+        if kind == Kind::Error {
+            return Err(io::Error::other(crate::native::TypedRefusal(body)));
+        }
         if kind != Kind::Geometry {
             return Err(io::Error::other("Desktop surface capture unavailable."));
         }
@@ -829,19 +985,14 @@ fn produce_surface(
     };
     let mut native = open(&start, rect)?;
     let mut recovery = SurfaceRecovery::new();
-    let mut native_viewing = true;
-    while !stop.load(Ordering::Acquire) {
-        let active = viewing.active();
-        if active != native_viewing {
-            set_surface_viewer(&mut native, active)?;
-            native_viewing = active;
+    frames.producer_ready()?;
+    let mut previous_generation = 0;
+    while let Some(generation) =
+        frames.producer_work(|active| set_surface_viewer(&mut native, active))?
+    {
+        if generation != previous_generation {
             recovery = SurfaceRecovery::new();
-        }
-        if !native_viewing {
-            if !viewing.wait(stop)? {
-                break;
-            }
-            continue;
+            previous_generation = generation;
         }
         if let Some(rate) = congested.take() {
             let _ = native.call(Kind::Congested, &Congestion::body(rate))?;
@@ -878,10 +1029,7 @@ fn produce_surface(
         }
         // A backlog past its age bound has dropped what waited; only an IDR can
         // follow (the recovery refuses deltas until then).
-        if !viewing.active() {
-            continue;
-        }
-        if frames.push(body) == Admission::Queued {
+        if frames.push(generation, body) == Admission::Queued {
             wake.notify();
         } else {
             recovery.request();
@@ -897,11 +1045,12 @@ fn set_surface_viewer(native: &mut Native, active: bool) -> io::Result<()> {
     } else {
         br#"{"active":false}"#.as_slice()
     };
-    let (kind, _) = native.call(Kind::Viewer, body)?;
-    if kind != Kind::State {
+    let (kind, response) = native.call(Kind::Viewer, body)?;
+    let response: serde_json::Value = serde_json::from_slice(&response)?;
+    if kind != Kind::State || response["viewer"].as_bool() != Some(active) {
         return Err(io::Error::other("Desktop viewer change was refused."));
     }
-    // The resume reply follows all parked output and precedes the new IDR.
+    // Both replies follow all output from the previous producer generation.
     // Frames found while reading the reply belong to the previous viewer.
     native.discard_surface_video();
     Ok(())
@@ -1011,12 +1160,16 @@ fn run(
                     }
                     if kind == Kind::Start && reply == Kind::Geometry {
                         let start: Start = serde_json::from_slice(&payload)?;
-                        stream = Some(Worker::start(
+                        let worker = Worker::start(
                             &start,
                             actual(&body)?,
                             native_path.to_owned(),
                             Arc::clone(wake),
-                        )?);
+                        );
+                        stream = Some(match worker {
+                            Ok(worker) => worker,
+                            Err(error) => return surface_failure(socket, native, error),
+                        });
                     } else if kind == Kind::Resize
                         && reply == Kind::Geometry
                         && let Some(stream) = &mut stream
@@ -1027,11 +1180,9 @@ fn run(
                         && let Some(stream) = &stream
                     {
                         let active = serde_json::from_slice::<protocol::Activity>(&payload)?.active;
-                        stream.viewing.set(active);
+                        stream.frames.set_viewer(active)?;
                         if active {
                             reconcile = Instant::now();
-                        } else {
-                            stream.frames.discard();
                         }
                     }
                     protocol::write(socket, reply, &body)?;
@@ -1045,7 +1196,7 @@ fn run(
                 }
                 continue;
             };
-            let viewing = stream.viewing.active();
+            let viewing = stream.frames.active();
             if viewing && Instant::now() >= reconcile {
                 crate::measurement::record("helper_reconcile_begin", 0, 0, 0);
                 let (kind, geometry) = native.call(Kind::Status, b"{}")?;
