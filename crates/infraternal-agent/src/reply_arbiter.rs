@@ -49,7 +49,8 @@ pub(crate) fn direct_reply(session: [u8; 16], query_seq: u64, bytes: &[u8]) -> b
 }
 
 /// Watches one session's output while a direct viewer is attached to it.
-/// Dropping the last one releases the session's query positions.
+/// Dropping the last one releases the session's output positions; its reply
+/// claims stay until their own deadline, so the next viewer cannot repeat a reply.
 #[cfg(all(feature = "remote", target_os = "linux"))]
 pub(crate) struct DirectViewer {
     session: [u8; 16],
@@ -81,7 +82,7 @@ impl Drop for DirectViewer {
         });
         if left == Some(0) {
             table.viewers.remove(&self.session);
-            table.queries.retire(self.session);
+            table.queries.release(self.session, Instant::now());
         }
     }
 }

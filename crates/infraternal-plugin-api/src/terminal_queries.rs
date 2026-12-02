@@ -50,6 +50,19 @@ impl Registry {
     pub fn retire(&mut self, session: [u8; 16]) {
         self.sessions.remove(&session);
     }
+    /// The last direct viewer of `session` left: forget its output, but keep each
+    /// reply claim until its own deadline, so a viewer that attaches next cannot
+    /// answer a query that was already answered. A session with no live claim is
+    /// dropped.
+    pub fn release(&mut self, session: [u8; 16], now: Instant) {
+        if let Some(state) = self.sessions.get_mut(&session) {
+            state.output.clear();
+            state.claimed.retain(|claim| now < claim.expires);
+            if state.claimed.is_empty() {
+                self.sessions.remove(&session);
+            }
+        }
+    }
     /// Each authoritative host census releases ended sessions even when no
     /// viewer was attached to receive their ordered terminal.exited notice.
     pub fn reconcile(&mut self, host: Option<[u8; 16]>, live: &[[u8; 16]]) {
@@ -145,6 +158,27 @@ impl Registry {
     /// coordinator's, and say whether it is the first one for this position.
     /// A session this table does not watch has no other viewer to repeat it.
     pub fn claim_admitted(&mut self, session: [u8; 16], seq: u64, now: Instant) -> bool {
+        if !self.sessions.contains_key(&session) {
+            // No viewer here watches the session yet; the reply is still noted, so
+            // a direct viewer that starts within its window cannot repeat it. When
+            // the table is full of live state the reply passes unrecorded (it was
+            // already admitted by the other arbiter).
+            if self.sessions.len() == SESSIONS {
+                self.sessions.retain(|_, state| {
+                    !state.output.is_empty()
+                        || state.claimed.iter().any(|claim| now < claim.expires)
+                });
+            }
+            if self.sessions.len() < SESSIONS {
+                let mut state = Session::default();
+                state.claimed.push_back(Claim {
+                    seq,
+                    expires: now + WINDOW,
+                });
+                self.sessions.insert(session, state);
+            }
+            return true;
+        }
         let Some(state) = self.sessions.get_mut(&session) else {
             return true;
         };
@@ -335,10 +369,13 @@ mod two_arbiter_tests {
     fn either_order_lets_exactly_one_reply_through() {
         let now = Instant::now();
         let mut state = Registry::default();
-        // Nothing watched here: the other arbiter's decision stands.
+        // Nothing watched here: the other arbiter's decision stands, and is noted.
         assert!(state.claim_admitted([1; 16], 0, now));
         state.observe([1; 16], None, 0, b"\x1b[6n\x1b[6n", now);
-        assert!(state.claim_admitted([1; 16], 0, now));
+        assert!(
+            !state.claim_admitted([1; 16], 0, now),
+            "a second one is a repeat"
+        );
         assert!(state.claim([1; 16], 0, b"\x1b[1;1R", now).is_none());
         assert!(state.claim([1; 16], 4, b"\x1b[1;1R", now).is_some());
         assert!(!state.claim_admitted([1; 16], 4, now));

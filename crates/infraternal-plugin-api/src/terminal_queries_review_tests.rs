@@ -78,3 +78,43 @@ fn all_session_tables_remain_bounded_at_the_registry_limit() {
         assert_eq!(state.claimed.len(), POSITIONS);
     }
 }
+
+/// A reply the coordinator admitted before any direct viewer watched the session
+/// still blocks a direct reply to the same query once one does (D307, J1668).
+#[test]
+fn a_coordinator_reply_sent_before_direct_viewing_blocks_a_later_direct_reply() {
+    let mut registry = Registry::default();
+    let now = Instant::now();
+    let session = [3; 16];
+    assert!(
+        registry.claim_admitted(session, 100, now),
+        "the first reply passes"
+    );
+    registry.output(session, 100, b"\x1b[6n", now);
+    assert!(
+        !registry.accept(session, 100, b"direct viewer", now),
+        "the position already has its reply"
+    );
+    assert!(!registry.claim_admitted(session, 100, now), "and not twice");
+}
+
+/// A claim lives until its own reply deadline whatever the viewers do: the last
+/// viewer leaving does not reopen an answered query for the next one.
+#[test]
+fn a_claim_outlives_a_change_of_direct_viewers_until_its_deadline() {
+    let mut registry = Registry::default();
+    let now = Instant::now();
+    let session = [4; 16];
+    registry.output(session, 0, b"\x1b[6n", now);
+    assert!(registry.accept(session, 0, b"first viewer", now));
+    // The only viewer leaves and another attaches; the output is replayed to it.
+    registry.release(session, now);
+    registry.output(session, 0, b"\x1b[6n", now);
+    assert!(
+        !registry.accept(session, 0, b"second viewer", now),
+        "the answered query is not answered again"
+    );
+    // Once the deadline passes nothing is retained for the session.
+    registry.release(session, now + WINDOW + Duration::from_millis(1));
+    assert!(registry.sessions.is_empty());
+}
