@@ -7,7 +7,9 @@ use std::io::{self, Read, Write};
 /// The two session choices that may be shown after successful account login.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MacSessionChoice {
-    /// Ask to share the Mac's display. The Mac can still require local approval.
+    /// Ask the person at the Mac to approve sharing its display.
+    RequestShare,
+    /// Join the display when the Mac offers direct sharing.
     ShareDisplay,
     /// Open a session for the authenticated account.
     LoginSession,
@@ -16,7 +18,9 @@ pub enum MacSessionChoice {
 /// Choices offered by the Mac. The console account label stays inside the exchange.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MacSessionOffer {
-    /// The server permits asking for or joining the Mac's display.
+    /// The server permits a request that can prompt for local approval.
+    pub request_share: bool,
+    /// The server permits joining the Mac's display directly.
     pub share_display: bool,
     /// The server permits a separate session for the authenticated account.
     pub login_session: bool,
@@ -43,8 +47,11 @@ pub(super) fn select_after_init(
         .map_err(|_| invalid("Mac desktop label length is out of range"))?;
     let mut label = vec![0; length];
     stream.read_exact(&mut label)?;
-    if label.len() < EXTENDED_NAME_BYTES || label[0] != 0 || label[5] & SESSION_CHOICE == 0 {
+    if label.len() < 6 || label[0] != 0 || label[5] & SESSION_CHOICE == 0 {
         return Ok(false);
+    }
+    if label.len() < EXTENDED_NAME_BYTES {
+        return Err(invalid("The Mac session choice marker is truncated"));
     }
     answer_offer(stream, choose)?;
     Ok(true)
@@ -63,16 +70,18 @@ fn answer_offer(
     }
     let allowed = packet[5];
     let offer = MacSessionOffer {
-        share_display: allowed & 3 != 0,
+        request_share: allowed & 1 != 0,
+        share_display: allowed & 2 != 0,
         login_session: allowed & 4 != 0,
     };
-    if !offer.share_display && !offer.login_session {
+    if !offer.request_share && !offer.share_display && !offer.login_session {
         return Err(invalid(
             "The Mac offered no supported Screen Sharing session",
         ));
     }
     let command = match choose(offer) {
-        Some(MacSessionChoice::ShareDisplay) if offer.share_display => u8::from(allowed & 2 != 0),
+        Some(MacSessionChoice::RequestShare) if offer.request_share => 0,
+        Some(MacSessionChoice::ShareDisplay) if offer.share_display => 1,
         Some(MacSessionChoice::LoginSession) if offer.login_session => 2,
         _ => {
             return Err(io::Error::new(

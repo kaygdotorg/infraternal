@@ -536,6 +536,43 @@ fn resize_survives_a_full_output_queue() {
     assert_eq!(client.frame().unwrap().size(), (1, 1));
 }
 
+/// Resizing discards queued pointer coordinates from the previous framebuffer.
+#[test]
+fn resize_fences_stale_pointer_packets() {
+    let resize = [0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 255, 255, 255, 33];
+    let mut client = open_allowed(peer(&resize)).unwrap();
+    let start = client.io.output.len();
+    client.io.write_budget = Some(0);
+    client.pointer(1, 0, 1).unwrap();
+    assert!(matches!(client.receive().unwrap(), Event::Resize));
+    assert_eq!(
+        client.pointer(0, 0, 0).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    client.io.write_budget = None;
+    client.flush_output().unwrap();
+    assert_eq!(&client.io.output[start..], &[3, 0, 0, 0, 0, 0, 0, 1, 0, 1]);
+}
+
+/// A held key release must arm a finite deadline when the target stops taking writes.
+#[test]
+fn blocked_held_release_arms_a_deadline() {
+    let frame = [
+        0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 1, 2, 3, 0, 4, 5, 6, 0,
+    ];
+    let mut client = open_allowed(peer(&frame)).unwrap();
+    assert!(matches!(client.receive().unwrap(), Event::Frame));
+    client.key(65, true).unwrap();
+    client.io.write_budget = Some(0);
+    client.detach().unwrap();
+    let deadline = client.receive_deadline().unwrap();
+    assert_eq!(
+        client.receive_at(|| deadline).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert!(!client.has_pending_output());
+}
+
 /// A large update yields between reads and a first full rectangle needs no pixel scratch.
 #[test]
 fn capped_update_yields_and_reports_memory() {
@@ -878,9 +915,10 @@ fn mac_login_does_not_retry_a_refused_share() {
             &mut peer,
             || Ok(fixture_mac_credentials()),
             |offer| {
-                assert!(offer.share_display);
+                assert!(offer.request_share);
+                assert!(!offer.share_display);
                 assert!(!offer.login_session);
-                Some(MacSessionChoice::ShareDisplay)
+                Some(MacSessionChoice::RequestShare)
             }
         )
         .unwrap_err()
@@ -915,6 +953,24 @@ fn mac_login_rejects_invalid_or_cancelled_choices_before_writing() {
         );
         assert_eq!(peer.output.len(), 270);
     }
+}
+
+/// A short extended name that declares session choice cannot bypass that choice.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn mac_login_rejects_a_truncated_choice_marker() {
+    let mut peer = mac_choice_peer(&[]);
+    let input = peer.input.get_mut();
+    let size = input.len() - 26;
+    input[size..size + 4].copy_from_slice(&6_u32.to_be_bytes());
+    input.truncate(size + 10);
+    let result = super::apple::login(
+        &mut peer,
+        || Ok(fixture_mac_credentials()),
+        |_| panic!("truncated extension must not ask for selection"),
+    );
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(peer.output.len(), 270);
 }
 
 /// Unavailable Apple account login refuses before asking for stored credentials.
@@ -973,41 +1029,6 @@ fn standard_console_rejects_the_apple_banner() {
         matches!(Client::open(&mut stream), Err(error) if error.kind() == io::ErrorKind::InvalidData)
     );
     assert_eq!(stream.output, [] as [u8; 0]);
-}
-
-/// The account probe checks the carrier before it asks for credentials or writes a greeting.
-#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
-#[test]
-fn mac_login_rejects_wrong_carrier_before_credential_fetch() {
-    use std::fs::{self, DirBuilder};
-    use std::os::unix::{fs::DirBuilderExt as _, net::UnixListener};
-
-    let directory = std::env::temp_dir()
-        .canonicalize()
-        .unwrap()
-        .join(format!("vnc-carrier-{}", std::process::id()));
-    DirBuilder::new().mode(0o700).create(&directory).unwrap();
-    let path = directory.join("console");
-    let listener = UnixListener::bind(&path).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let mut fetches = 0;
-    let result = Client::probe_mac_login(
-        &path,
-        nix::unistd::geteuid().as_raw(),
-        std::process::id() + 1,
-        || {
-            fetches += 1;
-            Err(io::Error::other("fixture supplied no credentials"))
-        },
-        |_| panic!("selector must not be called"),
-    );
-    let (mut peer, _) = listener.accept().unwrap();
-    let mut bytes = Vec::new();
-    peer.read_to_end(&mut bytes).unwrap();
-    fs::remove_dir_all(directory).unwrap();
-    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-    assert_eq!(fetches, 0);
-    assert_eq!(bytes, [] as [u8; 0]);
 }
 
 /// Uses Latin-1 for base clipboard messages and keeps contents out of debug output.

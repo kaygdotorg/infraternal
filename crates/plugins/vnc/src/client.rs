@@ -36,6 +36,22 @@ mod apple;
 #[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
 pub use apple::{MacLogin, MacSessionChoice, MacSessionOffer};
 
+/// Pinned transport for the opt-in remote Mac account probe.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+#[path = "client/mac_carrier.rs"]
+mod mac_carrier;
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+pub use mac_carrier::{MacHostPin, MacSshTarget, probe_mac_login};
+
+/// Credential rebinding for an interrupted Mac connection.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+#[path = "client/mac_redial.rs"]
+mod mac_redial;
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+pub use mac_redial::{
+    MacRedialAuthority, MacSavedCredential, MacSessionBinding, MacUnlockApproval, probe_mac_redial,
+};
+
 /// Admission for the named local console process.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "client/local.rs"]
@@ -206,8 +222,12 @@ pub struct Client<S> {
     access: Access,
     /// Absolute deadline for startup or a resize refresh.
     full_deadline: Option<Instant>,
+    /// Absolute deadline for a holder-generated input release.
+    release_deadline: Option<Instant>,
     /// True once a completed refresh can serve a snapshot.
     ready: bool,
+    /// Pointer input waits for the first complete frame in the new coordinates.
+    pointer_fenced: bool,
     /// True after a successful framebuffer request and before its reply.
     requested: bool,
     /// True after an I/O or protocol error, which can leave the stream mid-message.
@@ -250,7 +270,9 @@ impl<S: Read + Write> Client<S> {
             close_transport: |_| {},
             access: Access::default(),
             full_deadline: Some(deadline),
+            release_deadline: None,
             ready: false,
+            pointer_fenced: false,
             requested: false,
             failed: false,
         };
@@ -289,18 +311,23 @@ impl<S: Read + Write> Client<S> {
         self.receive_at(Instant::now)
     }
 
-    /// The earliest deadline for a full refresh or a started reply.
+    /// The earliest deadline for a full refresh, a started reply or input release.
     #[must_use]
     pub fn receive_deadline(&self) -> Option<Instant> {
-        match (self.full_deadline, self.pending.deadline()) {
-            (Some(full), Some(message)) => Some(full.min(message)),
-            (full, message) => full.or(message),
-        }
+        [
+            self.full_deadline,
+            self.pending.deadline(),
+            self.release_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Polls with a monotonic clock supplied by the caller or test.
     fn receive_at(&mut self, now: impl Fn() -> Instant) -> io::Result<Event> {
         self.check_live()?;
+        self.check_release_deadline(now())?;
         if let Err(error) = self.pending.poll(
             &mut self.io,
             &mut self.frame,
@@ -320,6 +347,7 @@ impl<S: Read + Write> Client<S> {
         let result = if pending.direct_frame() {
             self.requested = false;
             self.ready = true;
+            self.pointer_fenced = false;
             self.full_deadline = None;
             Ok(Event::Frame)
         } else {
@@ -356,6 +384,7 @@ impl<S: Read + Write> Client<S> {
             self.retire();
             return Err(error);
         }
+        self.arm_release_deadline(Instant::now());
         self.flush_pending()
     }
 
@@ -384,6 +413,9 @@ impl<S: Read + Write> Client<S> {
     /// Refuses a viewer without control, invalid coordinates or a failed stream.
     pub fn pointer(&mut self, x: u16, y: u16, buttons: u8) -> io::Result<()> {
         require(self.access.control)?;
+        if self.pointer_fenced {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         if x >= self.frame.size.0 || y >= self.frame.size.1 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -463,7 +495,11 @@ impl<S: Read + Write> Client<S> {
     /// the connection.
     pub fn flush_output(&mut self) -> io::Result<()> {
         self.check_live()?;
+        self.check_release_deadline(Instant::now())?;
         let result = self.output.flush(&mut self.io, &mut self.requested);
+        if self.release_deadline.is_some() && !self.output.has_releases() {
+            self.release_deadline = None;
+        }
         if result
             .as_ref()
             .is_err_and(|error| error.kind() != io::ErrorKind::WouldBlock)
@@ -473,6 +509,29 @@ impl<S: Read + Write> Client<S> {
         result
     }
 
+    /// Starts one release budget. Later revocation or resize never extends it.
+    fn arm_release_deadline(&mut self, now: Instant) {
+        if self.output.has_releases() {
+            self.release_deadline
+                .get_or_insert(now + packet::MESSAGE_TIMEOUT);
+        }
+    }
+
+    /// Retires a connection that could not deliver its holder-generated release.
+    fn check_release_deadline(&mut self, now: Instant) -> io::Result<()> {
+        if self
+            .release_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.retire();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "RFB input release expired",
+            ));
+        }
+        Ok(())
+    }
+
     /// Drops pending data and closes the transport before any further writes.
     fn retire(&mut self) {
         self.failed = true;
@@ -480,6 +539,7 @@ impl<S: Read + Write> Client<S> {
         self.output = Output::default();
         self.pending.reset();
         self.full_deadline = None;
+        self.release_deadline = None;
         (self.close_transport)(&self.io);
     }
 
@@ -566,6 +626,9 @@ impl<S: Read + Write> Client<S> {
                 }
                 DESKTOP_SIZE => {
                     self.frame.resize(width, height)?;
+                    self.output.fence_pointer(self.frame.size)?;
+                    self.arm_release_deadline(now);
+                    self.pointer_fenced = true;
                     self.full_deadline
                         .get_or_insert(now + packet::MESSAGE_TIMEOUT);
                     self.ready = false;
@@ -589,6 +652,7 @@ impl<S: Read + Write> Client<S> {
             return Err(invalid("RFB full refresh did not cover the framebuffer"));
         }
         self.ready = true;
+        self.pointer_fenced = false;
         self.full_deadline = None;
         Ok(Event::Frame)
     }

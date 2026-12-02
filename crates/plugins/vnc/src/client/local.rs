@@ -60,30 +60,6 @@ impl Client<LocalConsole> {
         };
         Ok(client)
     }
-    /// Tests Mac account login through a private, authenticated forwarding endpoint.
-    ///
-    /// The holder must verify the Mac on the enclosing transport before calling
-    /// this method. The local check confirms only which process owns that endpoint.
-    /// The closure obtains credentials after the local endpoint and protocol checks.
-    /// If the Mac offers a session choice, the selector picks an offered option
-    /// or cancels with `None`. It must return within the probe's startup budget.
-    /// The probe closes after the session grant and keeps only redacted geometry.
-    ///
-    /// # Errors
-    /// Refuses unverified endpoints, expired startup, and failed login or session choice.
-    #[cfg(feature = "apple-login")]
-    pub fn probe_mac_login(
-        path: &Path,
-        owner_uid: u32,
-        console_pid: u32,
-        credentials: impl FnOnce()
-            -> io::Result<(zeroize::Zeroizing<String>, zeroize::Zeroizing<String>)>,
-        choose: impl FnOnce(super::MacSessionOffer) -> Option<super::MacSessionChoice>,
-    ) -> io::Result<super::MacLogin> {
-        let deadline = Instant::now() + MESSAGE_TIMEOUT;
-        let mut transport = verified_local(path, owner_uid, console_pid, deadline)?;
-        super::apple::login(&mut transport, credentials, choose)
-    }
 }
 
 impl AsFd for Client<LocalConsole> {
@@ -159,7 +135,7 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
 }
 
 /// Waits for readiness, recomputing the remaining budget after every interruption.
-fn wait_for(stream: &UnixStream, flags: PollFlags, deadline: Instant) -> io::Result<()> {
+pub(super) fn wait_for(stream: &impl AsFd, flags: PollFlags, deadline: Instant) -> io::Result<()> {
     let mut watched = [PollFd::new(stream.as_fd(), flags)];
     loop {
         let timeout = PollTimeout::try_from(remaining(deadline)?.max(Duration::from_millis(1)))
