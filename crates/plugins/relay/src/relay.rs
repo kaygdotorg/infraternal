@@ -1853,8 +1853,10 @@ mod browser_relay_tests {
         assert_eq!(admitted[0], HANDSHAKE_ADMITTED);
 
         let link_req = Request::Link(token).encode();
-        Frame::write_control(client, &link_req).await.unwrap();
-        client.flush().await.unwrap();
+        Frame::Control(bytes::Bytes::copy_from_slice(&link_req))
+            .write(client)
+            .await
+            .unwrap();
 
         match Frame::read(client).await.unwrap() {
             Frame::Control(bytes) => match Notice::decode(bytes[0], &bytes[1..]).unwrap() {
@@ -1862,7 +1864,7 @@ mod browser_relay_tests {
                     assert_eq!(got, token);
                     id
                 }
-                Notice::Unlinked(_) => panic!("expected Linked notice"),
+                Notice::Unlinked { .. } => panic!("expected Linked notice"),
             },
             Frame::Datagram(_) => panic!("expected control notice"),
         }
@@ -1885,7 +1887,7 @@ mod browser_relay_tests {
         let verifier = Arc::new(issuer.verifier());
         let (signer, sign_pub) = browser_keypair();
         let pair_token = [0x42; 16];
-        let (payload, signed) = issuer
+        let (payload, lease_wire) = issuer
             .issue(
                 [0x11; 16],
                 HostId([0x22; 16]),
@@ -1918,7 +1920,7 @@ mod browser_relay_tests {
 
         let link_id = admit_and_link(
             &mut client,
-            &signed,
+            &lease_wire,
             &payload.lease_id,
             &signer,
             Token(pair_token),
@@ -1969,7 +1971,7 @@ mod browser_relay_tests {
         let verifier = Arc::new(issuer.verifier());
         let (signer, sign_pub) = browser_keypair();
         let pair_token = [0x55; 16];
-        let (payload, signed) = issuer
+        let (payload, lease_wire) = issuer
             .issue(
                 [0x12; 16],
                 HostId([0x23; 16]),
@@ -1981,7 +1983,7 @@ mod browser_relay_tests {
             )
             .unwrap();
 
-        let mut node_peer = acceptor.attach_local_peer(HostId([0x23; 16])).unwrap();
+        let node_peer = acceptor.attach_local_peer(HostId([0x23; 16])).unwrap();
         assert!(node_peer.link(Token(pair_token)));
 
         let (mut client, mut server_carrier) = tokio::io::duplex(4 * 1024);
@@ -2002,7 +2004,7 @@ mod browser_relay_tests {
 
         let _link_id = admit_and_link(
             &mut client,
-            &signed,
+            &lease_wire,
             &payload.lease_id,
             &signer,
             Token(pair_token),
@@ -2029,7 +2031,7 @@ mod browser_relay_tests {
         let (signer, sign_pub) = browser_keypair();
         let bound_token = [0x66; 16];
         let wrong_token = [0x77; 16];
-        let (payload, signed) = issuer
+        let (payload, lease_wire) = issuer
             .issue(
                 [0x13; 16],
                 HostId([0x24; 16]),
@@ -2062,11 +2064,11 @@ mod browser_relay_tests {
         let mut challenge = [0_u8; 32];
         challenge.copy_from_slice(&challenge_msg[1..]);
         let sig = signer.sign(&challenge_signing_input(&challenge, &payload.lease_id));
-        let lease_len = u16::try_from(signed.len()).unwrap();
-        let mut response = Vec::with_capacity(3 + signed.len() + 64);
+        let lease_len = u16::try_from(lease_wire.len()).unwrap();
+        let mut response = Vec::with_capacity(3 + lease_wire.len() + 64);
         response.push(HANDSHAKE_RESPONSE);
         response.extend_from_slice(&lease_len.to_be_bytes());
-        response.extend_from_slice(&signed);
+        response.extend_from_slice(&lease_wire);
         response.extend_from_slice(sig.as_ref());
         client.write_all(&response).await.unwrap();
         client.flush().await.unwrap();
@@ -2076,8 +2078,10 @@ mod browser_relay_tests {
 
         // Requesting a different pair token must close the stream without forming a link.
         let bad_link = Request::Link(Token(wrong_token)).encode();
-        Frame::write_control(&mut client, &bad_link).await.unwrap();
-        client.flush().await.unwrap();
+        Frame::Control(bytes::Bytes::copy_from_slice(&bad_link))
+            .write(&mut client)
+            .await
+            .unwrap();
 
         tokio::time::timeout(Duration::from_secs(2), server_task)
             .await

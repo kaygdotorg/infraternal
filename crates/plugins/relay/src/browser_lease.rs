@@ -513,7 +513,7 @@ mod tests {
         let issuer = BrowserLeaseIssuer::generate([7; 16], "relay.test".to_owned()).unwrap();
         let verifier = issuer.verifier();
         let (signer, sign_pub) = browser_signer();
-        let (payload, signed) = issuer
+        let (payload, lease_wire) = issuer
             .issue(
                 [0xaa; 16],
                 HostId([0xbb; 16]),
@@ -527,14 +527,14 @@ mod tests {
 
         let c1 = random_challenge().unwrap();
         let s1 = sign_challenge(&signer, &c1, &payload.lease_id);
-        let verified = verifier.verify(&signed, &c1, &s1).unwrap();
-        assert_eq!(verified, payload);
+        let admitted = verifier.verify(&lease_wire, &c1, &s1).unwrap();
+        assert_eq!(admitted, payload);
 
         // Replaying the exact same lease with a new challenge is refused.
         let c2 = random_challenge().unwrap();
         let s2 = sign_challenge(&signer, &c2, &payload.lease_id);
         assert_eq!(
-            verifier.verify(&signed, &c2, &s2),
+            verifier.verify(&lease_wire, &c2, &s2),
             Err(LeaseError::Replayed)
         );
     }
@@ -546,7 +546,7 @@ mod tests {
         let verifier = issuer.verifier();
         let (signer, sign_pub) = browser_signer();
         let (other_signer, _) = browser_signer();
-        let (payload, mut signed) = issuer
+        let (payload, mut lease_wire) = issuer
             .issue(
                 [0xaa; 16],
                 HostId([0xbb; 16]),
@@ -561,7 +561,7 @@ mod tests {
         let sig = sign_challenge(&signer, &challenge, &payload.lease_id);
 
         // Unsigned / zeroed signature is refused.
-        let mut unsigned = signed.clone();
+        let mut unsigned = lease_wire.clone();
         let sig_start = unsigned.len() - 64;
         unsigned[sig_start..].fill(0);
         assert_eq!(
@@ -570,23 +570,23 @@ mod tests {
         );
 
         // Tampered payload byte is refused.
-        signed[4] ^= 0xff;
+        lease_wire[4] ^= 0xff;
         assert_eq!(
-            verifier.verify(&signed, &challenge, &sig),
+            verifier.verify(&lease_wire, &challenge, &sig),
             Err(LeaseError::InvalidSignature)
         );
-        signed[4] ^= 0xff;
+        lease_wire[4] ^= 0xff;
 
         // Wrong challenge signer is refused.
         let wrong_sig = sign_challenge(&other_signer, &challenge, &payload.lease_id);
         assert_eq!(
-            verifier.verify(&signed, &challenge, &wrong_sig),
+            verifier.verify(&lease_wire, &challenge, &wrong_sig),
             Err(LeaseError::InvalidChallengeProof)
         );
 
         // Expired lease is refused.
         assert_eq!(
-            verifier.verify_at(&signed, &challenge, &sig, payload.expires_at + 1),
+            verifier.verify_at(&lease_wire, &challenge, &sig, payload.expires_at + 1),
             Err(LeaseError::Expired)
         );
 
@@ -594,7 +594,7 @@ mod tests {
         let other_verifier =
             BrowserLeaseVerifier::new(issuer.public_key(), [9; 16], "other.test".to_owned());
         assert_eq!(
-            other_verifier.verify(&signed, &challenge, &sig),
+            other_verifier.verify(&lease_wire, &challenge, &sig),
             Err(LeaseError::ScopeMismatch)
         );
     }
