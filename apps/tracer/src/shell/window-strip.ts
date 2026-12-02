@@ -2,7 +2,7 @@
 import { EASE_OUT } from "../../../../packages/ui/src/motion";
 import { createSplitHandle, type SplitHandle } from "../../../../packages/ui/src/split-handle";
 import { createFlip } from "../canvas/layout/flip";
-import { samePlace, type LayoutOperation, type ShellDivider, type ShellLayout, type ShellPlace, type ShellTarget, type ShellWindow } from "./layout";
+import { samePlace, type LayoutOperation, type ShellArrangement, type ShellDivider, type ShellLayout, type ShellPlace, type ShellTarget, type ShellWindow } from "./layout";
 import { nearestColumn, previewStrip, projectStrip, stepColumn, type StripDrop, type StripFrame, type StripRect, type StripResize } from "./layout-geometry";
 
 /** The composition root supplies its real frames and workspace targets. */
@@ -61,6 +61,20 @@ function parent(node: HTMLElement, container: HTMLElement): void {
   if (node.parentElement !== container) container.append(node);
 }
 
+/** A split adds a window and divides a previous column width or row share. */
+function divides(previous: ShellArrangement, next: ShellArrangement): boolean {
+  const count = (layout: ShellArrangement): number => layout.columns.reduce((sum, column) => sum + column.windows.length, 0);
+  if (count(next) !== count(previous) + 1) return false;
+  const columns = new Map(next.columns.map((column) => [column.id, column]));
+  return previous.columns.some((column) => {
+    const updated = columns.get(column.id);
+    if (!updated) return false;
+    if (updated.width < column.width) return true;
+    const shares = new Map(updated.windows.map(({ id, share }) => [id, share]));
+    return column.windows.some(({ id, share }) => (shares.get(id) ?? share) < share);
+  });
+}
+
 /** Mount the native scrolling strip and connect its finite gestures to the layout. */
 export function mountShellStrip(host: StripHost): ShellStrip {
   const root = document.createElement("div");
@@ -80,6 +94,7 @@ export function mountShellStrip(host: StripHost): ShellStrip {
   const flip = createFlip(() => 1, () => undefined);
   let frame: StripFrame;
   let lastPlace: ShellPlace | undefined;
+  let lastLayout: ShellArrangement | undefined;
   let sizing: { place: ShellPlace; box: DividerBox; resize?: StripResize } | undefined;
   let scrollTimer: ReturnType<typeof setTimeout> | undefined;
   let cancelDrag: (() => void) | undefined;
@@ -165,6 +180,10 @@ export function mountShellStrip(host: StripHost): ShellStrip {
       cancelDrag?.();
       sizing = undefined;
     }
+    const animate = !placeChanged && !sizing && !host.compact() && !reduced.matches
+      && lastLayout && lastLayout !== layout && divides(lastLayout, layout)
+      ? flip.measure(track.querySelectorAll<HTMLElement>(".sh-window-column > .ui-window")) : undefined;
+    lastLayout = layout;
     const gap = host.gap();
     frame = projectStrip(layout, {
       width: root.clientWidth, height: root.clientHeight, gap, inset: host.inset(),
@@ -226,12 +245,13 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     for (const [id, element] of columns) if (!usedColumns.has(id)) { element.remove(); columns.delete(id); }
     for (const [key, drawn] of handles) if (!usedHandles.has(key)) { drawn.handle.dispose(); handles.delete(key); }
     if (!frame.covering && (placeChanged || previousCover || root.scrollLeft > frame.overflow)) root.scrollLeft = frame.scroll;
+    if (animate) flip.play(animate, true, { visualDuration: 0.2 });
   }
 
   /** Move to the nearest distinct stop. Native horizontal tracks keep their own wheel. */
   function wheel(event: WheelEvent): void {
     if (!frame?.overflow || (!event.shiftKey && !event.altKey) || !event.deltaY) return;
-    if (event.target instanceof Element && event.target.closest("[data-captures-keys][data-input-lock]")) return;
+    if (event.target instanceof Element && event.target.closest("[data-keyboard-capture], [data-input-lock]")) return;
     const column = stepColumn(frame, root.scrollLeft, event.deltaY > 0);
     if (!column) return;
     event.preventDefault();
