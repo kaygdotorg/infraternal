@@ -3,6 +3,7 @@
 
 use infraternal_canvas_model::shell::{
     Content, Destination, Divider, Edit, Operation, Place, Section, Split, View,
+    geometry::{DropTarget, Frame, Pointer, Viewport},
     merge::{Intent, Stamp, merge},
 };
 use uuid::Uuid;
@@ -130,6 +131,65 @@ fn concurrent_workspace_adds_preserve_dependent_split() {
     assert!(layout.window(id(2)).is_some());
     let window = layout.window(id(3)).unwrap();
     assert_eq!(window.content, logs);
+}
+
+/// A hit on the third visible row of a scrolled stack must target that row.
+#[test]
+fn scrolled_stack_drop_target_matches_visible_row() {
+    let mut view = View::default();
+    view.apply(insert(
+        1,
+        Destination::End,
+        item(Section::Console, "terminal", "A"),
+    ));
+    view.apply(insert(
+        2,
+        Destination::Below(id(1)),
+        item(Section::Console, "terminal", "B"),
+    ));
+    view.apply(insert(
+        3,
+        Destination::Below(id(2)),
+        item(Section::Console, "terminal", "C"),
+    ));
+    let mut frame = Frame::default();
+    frame.place(
+        view.active_layout(),
+        Viewport {
+            width: 300.0,
+            height: 100.0,
+            gap: 0.0,
+            inset: 0.0,
+            min_width: 0.0,
+            min_height: 70.0,
+            compact: false,
+        },
+    );
+    let pointer = Pointer {
+        x: 150.0,
+        y: 55.0,
+        scroll: 0.0,
+        stack_scroll: 90.0,
+        moving: None,
+        maximise_edge: 0.0,
+        workspace: None,
+    };
+    let preview = frame.preview(pointer).unwrap();
+    assert_eq!(
+        preview.target,
+        DropTarget::Layout(Destination::Above(id(3)))
+    );
+    assert!((preview.rect.y - 50.0).abs() < 1e-9);
+    assert_eq!(
+        frame
+            .preview(Pointer {
+                stack_scroll: 0.0,
+                ..pointer
+            })
+            .unwrap()
+            .target,
+        DropTarget::Layout(Destination::Below(id(1))),
+    );
 }
 
 /// Closing an anchored column repairs the scroll anchor to the next column.

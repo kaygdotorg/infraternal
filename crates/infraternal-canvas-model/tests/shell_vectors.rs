@@ -293,6 +293,7 @@ fn drag_and_resize_leave_the_saved_view_untouched_until_commit() {
         x: 750.0,
         y: 300.0,
         scroll: 0.0,
+        stack_scroll: 0.0,
         moving: Some(id(1)),
         maximise_edge: 24.0,
         workspace: None,

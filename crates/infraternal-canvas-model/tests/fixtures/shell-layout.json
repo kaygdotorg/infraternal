@@ -116,5 +116,19 @@
         "scroll": 0
       }
     }
+  },
+  {
+    "name": "vertical stack scroll translates hits and highlights",
+    "edits": [
+      {"arrange": {"place": {"section": "console"}, "operation": {"insert": {"id": "00000000-0000-0000-0000-000000000001", "column": "00000000-0000-0000-0000-00000000000b", "content": {"section": "console", "kind": "terminal", "reference": "shell/1"}, "destination": "end"}}}},
+      {"arrange": {"place": {"section": "console"}, "operation": {"insert": {"id": "00000000-0000-0000-0000-000000000002", "column": "00000000-0000-0000-0000-00000000000c", "content": {"section": "console", "kind": "terminal", "reference": "shell/2"}, "destination": {"below": "00000000-0000-0000-0000-000000000001"}}}}},
+      {"arrange": {"place": {"section": "console"}, "operation": {"insert": {"id": "00000000-0000-0000-0000-000000000003", "column": "00000000-0000-0000-0000-00000000000d", "content": {"section": "console", "kind": "terminal", "reference": "shell/3"}, "destination": {"below": "00000000-0000-0000-0000-000000000002"}}}}}
+    ],
+    "viewport": {"width": 300, "height": 100, "gap": 0, "inset": 0, "min_width": 0, "min_height": 70, "compact": false},
+    "pointers": [{"input": {"x": 150, "y": 55, "scroll": 0, "stack_scroll": 90, "maximise_edge": 0}, "expected": {"target": {"layout": {"above": "00000000-0000-0000-0000-000000000003"}}, "rect": {"x": 0, "y": 50, "width": 300, "height": 35}}}],
+    "expected": {
+      "view": {"current": {"section": "console"}, "sections": {"console": {"columns": [{"id": "00000000-0000-0000-0000-00000000000b", "width": 0.4, "windows": [{"id": "00000000-0000-0000-0000-000000000001", "content": {"section": "console", "kind": "terminal", "reference": "shell/1"}, "share": 1}, {"id": "00000000-0000-0000-0000-000000000002", "content": {"section": "console", "kind": "terminal", "reference": "shell/2"}, "share": 1}, {"id": "00000000-0000-0000-0000-000000000003", "content": {"section": "console", "kind": "terminal", "reference": "shell/3"}, "share": 1}]}], "focus": "00000000-0000-0000-0000-000000000003", "maximised": null, "scroll": null}}, "workspaces": {}},
+      "frame": {"columns": [{"id": "00000000-0000-0000-0000-00000000000b", "x": 0, "width": 300, "snap": 0}], "windows": [{"id": "00000000-0000-0000-0000-000000000001", "column": "00000000-0000-0000-0000-00000000000b", "rect": {"x": 0, "y": 0, "width": 300, "height": 70}}, {"id": "00000000-0000-0000-0000-000000000002", "column": "00000000-0000-0000-0000-00000000000b", "rect": {"x": 0, "y": 70, "width": 300, "height": 70}}, {"id": "00000000-0000-0000-0000-000000000003", "column": "00000000-0000-0000-0000-00000000000b", "rect": {"x": 0, "y": 140, "width": 300, "height": 70}}], "overflow": 0, "scroll": 0}
+    }
   }
 ]

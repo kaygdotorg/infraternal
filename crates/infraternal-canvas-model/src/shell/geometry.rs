@@ -146,6 +146,9 @@ pub struct Pointer {
     pub y: f64,
     /// Current scroll offset during the gesture.
     pub scroll: f64,
+    /// Vertical offset of the stack under the pointer, in logical pixels.
+    #[serde(default)]
+    pub stack_scroll: f64,
     /// Moved window if the drag started in the layout.
     pub moving: Option<Uuid>,
     /// Height of the top-edge maximise zone in logical pixels.
@@ -460,6 +463,7 @@ impl Frame {
             x,
             y,
             scroll,
+            stack_scroll,
             moving,
             maximise_edge,
             workspace,
@@ -495,14 +499,21 @@ impl Frame {
             if !(0.22..=0.78).contains(&position) {
                 return self.column_preview(index + usize::from(position > 0.5), moving, scroll);
             }
-            let window = self.windows[column.first..column.first + column.count]
+            let stack = &self.windows[column.first..column.first + column.count];
+            let bottom = self.surface.height - self.inset;
+            let overflow = stack.last().map_or(0.0, |window| {
+                (window.rect.y + window.rect.height - bottom).max(0.0)
+            });
+            let stack_scroll = pixels(stack_scroll).min(overflow);
+            let window = stack
                 .iter()
-                .find(|window| window.rect.contains(track_x, y))?;
+                .find(|window| window.rect.contains(track_x, y + stack_scroll))?;
             if moving == Some(window.id) {
                 return None;
             }
             let mut rect = window.rect;
             rect.x -= scroll;
+            rect.y -= stack_scroll;
             let vertical = (y - rect.y) / rect.height;
             let destination = if vertical < 0.3 {
                 rect.height /= 2.0;
