@@ -825,7 +825,7 @@ async fn outcome_for_device(
     service: &SecretsUnlock,
     request: &QrRequest,
     now: i64,
-) -> Option<RelayOutcome> {
+) -> Result<Option<RelayOutcome>, RelayError> {
     let laptop = b.f.auth.session(&b.laptop, NOW).await.unwrap();
     let caller = RelayCaller {
         account_id: &laptop.user_id,
@@ -835,7 +835,6 @@ async fn outcome_for_device(
         .hold_relay()
         .await
         .take(caller, &request.request_id, now)
-        .unwrap()
 }
 
 /// The last wait of an approval is the writer's own: after its checks and its
@@ -859,10 +858,11 @@ async fn an_approval_audited_after_the_deadline_is_rolled_back() {
         "{result:?}"
     );
     assert_eq!(audit_rows(&b.f.auth).await, Vec::new());
-    // The request is still unanswered, as of a time inside its life.
-    assert_eq!(
-        outcome_for_device(&b, &service, &record, NOW + 10).await,
-        None
+    // The device gets no answer: the request ended, and an ended request has none.
+    let outcome = outcome_for_device(&b, &service, &record, NOW + 10).await;
+    assert!(
+        matches!(outcome, Err(RelayError::Unavailable)),
+        "{outcome:?}"
     );
 }
 
@@ -887,10 +887,11 @@ async fn an_approval_audited_inside_the_deadline_is_recorded_and_answered() {
     .await
     .unwrap();
     assert_eq!(recorded, vec![NOW + 59]);
-    assert!(matches!(
-        outcome_for_device(&b, &service, &record, NOW + 59).await,
-        Some(RelayOutcome::Approved(_))
-    ));
+    let outcome = outcome_for_device(&b, &service, &record, NOW + 59).await;
+    assert!(
+        matches!(outcome, Ok(Some(RelayOutcome::Approved(_)))),
+        "{outcome:?}"
+    );
 }
 
 /// Starts a request on a service of its own, which a test can look into.
