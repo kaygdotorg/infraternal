@@ -27,8 +27,18 @@ const LONG: &str = match std::str::from_utf8(&BYTES) {
     Err(_) => panic!("constant UTF8"),
 };
 /// Reject hosted SSH admission, or provide facts without a working terminal.
-struct Rejected(AtomicUsize, &'static str, bool);
+/// The fourth field counts every preflight or registration request that reached the backend.
+struct Rejected(AtomicUsize, &'static str, bool, AtomicUsize);
 impl Backend for Rejected {
+    fn preflight_existing_host<'a>(
+        &'a self,
+        _: &'a Authority,
+        _: &'a Target,
+        _: Option<String>,
+    ) -> Operation<'a, ()> {
+        self.3.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
     fn resolve<'a>(
         &'a self,
         authority: &'a Authority,
@@ -63,6 +73,7 @@ impl Backend for Rejected {
         register: &'a mut (dyn FnMut(uuid::Uuid) -> Result<(), Failure> + Send),
     ) -> Operation<'a, JoinMaterial> {
         Box::pin(async move {
+            self.3.fetch_add(1, Ordering::SeqCst);
             assert!(self.2);
             register(binding.host)?;
             Ok(JoinMaterial {
@@ -782,11 +793,11 @@ async fn direct_setup_root_returns_the_approval_challenge_and_registers_nothing(
     assert_eq!(event["code"], "approval_needed");
     assert_eq!(event["action_id"], "ssh.start");
     assert_eq!(backend.0.load(Ordering::SeqCst), 0, "no backend call");
-    let hosts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hosts")
-        .fetch_one(&pool)
-        .await
-        .unwrap_or(0);
-    assert_eq!(hosts, 0, "no host record");
+    assert_eq!(
+        backend.3.load(Ordering::SeqCst),
+        0,
+        "no preflight and no registration reached the backend"
+    );
     server.abort();
 }
 
@@ -1209,6 +1220,7 @@ async fn fixture_with_direct(
             "Read-only admission fixture rejected the host."
         },
         direct,
+        AtomicUsize::new(0),
     ));
     let runner = Bootstrap::new(
         Arc::new(NoSsh),

@@ -716,3 +716,81 @@ pub(super) fn interrupted(command: &str, json_output: bool) -> ! {
     }
     infraternal_shim::exit_by_signal(nix::sys::signal::Signal::SIGINT)
 }
+
+#[cfg(test)]
+mod tests {
+    //! `open` must hold a retry to the saved target. A stand-in `ssh` answers only `-G` from the
+    //! real client and leaves a marker file when anything starts a connection.
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use infraternal_plugin_ssh::{model::Destination, openssh::OpenSsh, trust::TrustedOpenSsh};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    /// The target a first run saved, for an address that no longer matches `fixture.invalid`.
+    fn saved(host: &str) -> DirectTarget {
+        serde_json::from_value(json!({
+            "user": "user", "host": host, "port": 22,
+            "peer": "127.0.0.1", "fingerprint": format!("SHA256:{}", "a".repeat(43)),
+        }))
+        .unwrap()
+    }
+
+    /// A private root with a stand-in `ssh`. Returns the trust store and the root.
+    fn rig() -> (TrustedOpenSsh, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "o-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let config = root.join("config");
+        std::fs::write(
+            &config,
+            "Host *\n GlobalKnownHostsFile /dev/null\n UserKnownHostsFile /dev/null\n IdentityFile none\n",
+        )
+        .unwrap();
+        let ssh = root.join("ssh");
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = -G ] && exec /usr/bin/ssh -F '{}' \"$@\"; done\n: > '{}/spawned'\necho 'Host key verification failed.' >&2\nexit 255\n",
+                config.display(),
+                root.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let trust = TrustedOpenSsh::new(
+            OpenSsh {
+                ssh,
+                ssh_agent: "unused".into(),
+                ssh_add: "unused".into(),
+                ssh_keyscan: "unused".into(),
+                ssh_keygen: "/usr/bin/ssh-keygen".into(),
+                askpass_binary: "unused".into(),
+                tcp_connector: None,
+                scratch: root.clone(),
+                command_timeout: Duration::from_secs(5),
+            },
+            root.join("pins"),
+        );
+        (trust, root)
+    }
+
+    /// A retry whose alias now selects another host stops before any SSH connection starts.
+    #[tokio::test]
+    async fn a_retry_to_a_changed_target_starts_no_connection() {
+        let (trust, root) = rig();
+        let destination = Destination::parse("user@fixture.invalid").unwrap();
+        let expected = saved("original.invalid");
+        let refused = open(&trust, destination.clone(), true, Some(&expected)).await;
+        assert!(refused.is_err(), "a changed target must refuse");
+        assert!(!root.join("spawned").exists(), "no connection may start");
+        // Control: a first run (no saved target) does start one, so the marker works.
+        let _ = open(&trust, destination, true, None).await;
+        assert!(root.join("spawned").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
