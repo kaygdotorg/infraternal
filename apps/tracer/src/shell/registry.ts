@@ -14,8 +14,8 @@ export interface WindowTarget {
   readonly ref: string;
 }
 
-/** Where to place a target opened from a view or palette. */
-export type WindowPlacement = "current" | "beside" | "below" | "split-right" | "split-down";
+/** Where to place a target opened from a view or palette. `follow` shows a list's choice in the one window beside the list. */
+export type WindowPlacement = "current" | "beside" | "below" | "split-right" | "split-down" | "follow";
 
 /** Maps a reference to the unescaped route suffix in its section. */
 export interface WindowRoute {
@@ -66,6 +66,8 @@ export interface WindowDefinition {
   readonly route?: WindowRoute;
   /** Places this page among the others of its section in the sidebar: lower first, 50 when left out. */
   readonly order?: number;
+  /** The list whose choice this shows: its row opens the list as well, with this beside it. */
+  readonly list?: string;
   /** The page a wide screen opens for the section's own name. Without one, the section's root page opens. */
   readonly landing?: boolean;
   /** A page that only a phone offers (its tab bar's own choices). */

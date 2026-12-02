@@ -340,7 +340,14 @@ export function mountShell(options: ShellOptions): Shell {
     layout.commit({ type: "open", place: "section" in address ? { section: address.section } : { workspace: address.workspace } });
     if ("section" in address) {
       const target = address.target ?? landing(address.section);
-      if (target && (address.target || !layout.active().columns.length)) open(target, "current");
+      const list = target && !narrow.matches ? registry.get(target)?.list : undefined;
+      if (target && list) {
+        const lists = layout.active().columns.flatMap((column) => column.windows).find((item) => item.target.kind === list);
+        if (lists) edit({ type: "focus", id: lists.id }); else open({ section: target.section, kind: list, ref: "" });
+        follow(target);
+        const child = layout.active().columns.flatMap((column) => column.windows).find((item) => sameTarget(item.target, target));
+        if (child) focus(child.id);
+      } else if (target && (address.target || !layout.active().columns.length)) open(target, "current");
     } else if (address.slot) {
       focus(address.slot);
     }
@@ -355,11 +362,34 @@ export function mountShell(options: ShellOptions): Shell {
     if (where === "current" && "section" in place && target.section !== place.section) {
       layout.commit({ type: "open", place: { section: target.section } });
     }
+    if (where === "follow") { follow(target); return; }
     if (!definition.route) layout.provisional(target, where);
     else layout.open(target, where, { persist: definition.persist !== false });
     writeAddress();
     const focused = layout.active().focus;
     if (focused) focus(focused);
+  };
+
+  /**
+   * Shows a list's choice. A wide screen keeps the list and shows the choice in one window beside it, and the list keeps
+   * the keys, so the arrows go on through it. A phone shows one page, so there the choice takes the page.
+   */
+  const follow = (target: WindowTarget): void => {
+    if (narrow.matches) { open(target); return; }
+    const from = layout.active().focus;
+    const shown = layout.active().columns.flatMap((column) => column.windows).find((item) => item.target.section === target.section && item.target.kind === target.kind);
+    if (shown && sameTarget(shown.target, target)) return;
+    if (shown) { edit({ type: "focus", id: shown.id }); layout.open(target, "current"); }
+    else {
+      layout.open(target, "beside");
+      const { columns } = layout.active();
+      const at = columns.findIndex((column) => column.windows.some((item) => item.id === from));
+      const list = columns[at], child = columns[at + 1];
+      // A new pair starts with the list as the narrower side.
+      if (list && child) layout.commit({ type: "arrange", place: layout.current().current, operation: { type: "resize", divider: { type: "columns", first: list.id, second: child.id }, first: 0.3, second: 0.5 } });
+    }
+    if (from) edit({ type: "focus", id: from });
+    writeAddress(true);
   };
 
   /** Keeps the current origin, path and query when sharing a stable target. */

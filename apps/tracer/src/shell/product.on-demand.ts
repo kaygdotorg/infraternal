@@ -66,7 +66,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const [
     { mountShellAppearance }, { mountShellBackdrop },
     { addHostTarget, registerAddHosts }, { consoleNavigation, registerConsole },
-    { registerMesh }, { mountQuickTerminal }, { registerSettings }, { mountShellPhone }, { mountShellStrip },
+    { meshNavigation, registerMesh }, { mountQuickTerminal }, { registerSettings }, { mountShellPhone }, { mountShellStrip },
   ] = await Promise.all([
     import("./appearance"), import("./backdrop.on-demand"),
     import("./sections/add-host"), import("./sections/console"),
@@ -128,7 +128,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       commands, layout, stage: core.stage, canSave: () => canSave,
       say: (message) => { core.toast.show({ message, tone: "ok" }); },
     }),
-    navigation: () => consoleNavigation(services.console),
+    navigation: () => [...consoleNavigation(services.console), ...meshNavigation(mesh)],
     createStrip: (host) => mountShellStrip({
       ...host, layout,
       gap: () => windowEdges === "cards" ? cssPixels(core.stage, "--sh-window-gap", 12) : 0,
