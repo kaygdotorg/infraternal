@@ -57,6 +57,13 @@ verify_diff_docs() {
         python3 scripts/verify.d/diff-practices.py docs "${VERIFY_QUICK_BASE:-origin/dev}"
 }
 
+# The standalone mesh harnesses have their own workspaces and lockfiles (#748).
+verify_nightly_fuzz() {
+    cargo check --locked --manifest-path crates/plugins/mesh/fuzz/Cargo.toml &&
+        cargo check --locked --manifest-path crates/infraternal-mesh/fuzz/Cargo.toml &&
+        python3 scripts/test-nightly-fuzz.py
+}
+
 # Root-only paths complement browser/passkey coverage on the test server (D351).
 verify_privileged() {
     python3 scripts/test-verify-privileged.py || return
@@ -619,7 +626,7 @@ rust_verify_fast() {
     if [[ "$mode" == final ]]; then
         rust_run_gate_skippable "privileged integration" verify_privileged
         rust_run_gate "probe release exclusion" python3 scripts/test-runtime-probe-gating.py
-        rust_run_gate "nightly fuzz reporter" python3 scripts/test-nightly-fuzz.py
+        rust_run_gate "nightly fuzz reporter" verify_nightly_fuzz
         rust_run_gate "nightly browser suite reporter" python3 scripts/test-nightly-browser-suite.py
         # The nightly `up` join proof on compute01 (#580): its decisions and root-script invariants, no host.
         rust_run_gate "nightly up-approval run" python3 scripts/test-nightly-up-approval.py
