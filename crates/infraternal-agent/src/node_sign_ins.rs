@@ -34,9 +34,13 @@ use std::{
 use tokio::sync::watch;
 use uuid::Uuid;
 
-/// How long a denial stays: longer than a permission lives, so a permission
-/// issued before the end is never admitted after it.
-pub const ENDED_FOR: Duration = Duration::from_hours(24);
+/// How long a denial stays: longer than any connection can run ([`STREAM_BOUND`]),
+/// so a permission issued before the end is never admitted after it.
+pub const ENDED_FOR: Duration = Duration::from_hours(24 * 8);
+/// How long an admitted connection may run without the coordinator's word: the
+/// pass of D432. When it passes the node closes the connection itself, so a cut
+/// the coordinator never delivered still holds. Shorter than [`ENDED_FOR`].
+pub const STREAM_BOUND: Duration = Duration::from_hours(24 * 7);
 /// How long an admitted permission may be resumed after it expired.
 pub const RESUME_FOR: Duration = Duration::from_hours(24);
 /// The most admitted permissions kept for resuming; the oldest go first.
@@ -58,22 +62,59 @@ fn unix_now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
+/// The generation that stands for "every generation": a whole sign-in's end.
+pub const ALL: u64 = u64::MAX;
+
 /// One stored denial.
 #[derive(Serialize, Deserialize)]
 struct Stored {
     sign_in: Uuid,
     session: Uuid,
+    /// Every generation up to and including this one is denied.
+    #[serde(default = "all")]
+    through: u64,
+    learned: u64,
+}
+
+/// The default of a denial stored without a generation: all of them.
+const fn all() -> u64 {
+    ALL
+}
+
+/// What is known of one denial.
+#[derive(Clone, Copy)]
+struct Denial {
+    /// Every generation up to and including this one is denied.
+    through: u64,
+    /// The Unix second the node learned of it.
     learned: u64,
 }
 
 /// The denials of one node process and, optionally, the file that keeps them.
 struct Inner {
-    /// Denials and the Unix second the node learned of each.
-    ended: HashMap<Key, u64>,
-    /// One signal for each watched denial key; `true` means ended.
-    live: HashMap<Key, watch::Sender<bool>>,
+    /// Denials by sign-in and terminal.
+    ended: HashMap<Key, Denial>,
+    /// One signal for each watched key, carrying the highest generation cut so far
+    /// (`None` before any cut).
+    live: HashMap<Key, watch::Sender<Option<u64>>>,
     /// Where the list is kept, when it is kept.
     file: Option<PathBuf>,
+}
+
+impl Inner {
+    /// Whether `generation` of `sign_in`'s `session` is denied, as part of the
+    /// whole sign-in or for the terminal alone.
+    fn denied(&self, sign_in: Uuid, session: Option<Uuid>, generation: u64) -> bool {
+        let now = unix_now();
+        let covers = |wanted: Key| {
+            self.ended.get(&wanted).is_some_and(|denial| {
+                now.saturating_sub(denial.learned) < ENDED_FOR.as_secs()
+                    && denial.through >= generation
+            })
+        };
+        covers(key(sign_in, None))
+            || session.is_some_and(|session| covers(key(sign_in, Some(session))))
+    }
 }
 
 /// The denials a node enforces. See the module docs.
@@ -123,10 +164,14 @@ impl Denials {
         let now = unix_now();
         for entry in stored {
             if now.saturating_sub(entry.learned) < ENDED_FOR.as_secs() {
-                inner
+                let denial = inner
                     .ended
                     .entry((entry.sign_in, entry.session))
-                    .or_insert(entry.learned);
+                    .or_insert(Denial {
+                        through: entry.through,
+                        learned: entry.learned,
+                    });
+                denial.through = denial.through.max(entry.through);
             }
         }
         inner.file = Some(file);
@@ -150,24 +195,31 @@ impl Denials {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Deny `sign_in` (or one `session` of it) from now on and close its
-    /// connections. Returns `Ok` only once the denial is durable; safe to repeat.
+    /// Deny every generation up to and including `through` of `sign_in` (or of
+    /// one `session` of it) from now on and close the connections of those
+    /// generations. [`ALL`] denies everything, as a sign-out does. Returns `Ok`
+    /// only once the denial is durable; safe to repeat, and a lower `through`
+    /// never weakens a higher one.
     ///
     /// # Errors
     /// An error means the coordinator must not treat the end as delivered: the
     /// denial may be enforced in memory but is not stored (or the list is full,
     /// and then nothing new is enforced).
-    pub fn end(&self, sign_in: Uuid, session: Option<Uuid>) -> std::io::Result<()> {
+    pub fn end(&self, sign_in: Uuid, session: Option<Uuid>, through: u64) -> std::io::Result<()> {
         let mut inner = self.lock();
         let now = unix_now();
         inner
             .ended
-            .retain(|_, learned| now.saturating_sub(*learned) < ENDED_FOR.as_secs());
+            .retain(|_, denial| now.saturating_sub(denial.learned) < ENDED_FOR.as_secs());
         let wanted = key(sign_in, session);
         if !inner.ended.contains_key(&wanted) && inner.ended.len() >= Self::CAPACITY {
             return Err(std::io::Error::from(std::io::ErrorKind::StorageFull));
         }
-        inner.ended.entry(wanted).or_insert(now);
+        let denial = inner.ended.entry(wanted).or_insert(Denial {
+            through,
+            learned: now,
+        });
+        denial.through = denial.through.max(through);
         // Enforce first, then make it durable: a failed write never weakens the denial.
         let woken: Vec<Key> = inner
             .live
@@ -178,8 +230,10 @@ impl Denials {
             .copied()
             .collect();
         for live in woken {
-            if let Some(signal) = inner.live.remove(&live) {
-                signal.send_replace(true);
+            if let Some(signal) = inner.live.get(&live) {
+                signal.send_modify(|highest| {
+                    *highest = Some(highest.map_or(through, |h| h.max(through)))
+                });
             }
         }
         let Some(file) = inner.file.clone() else {
@@ -188,10 +242,11 @@ impl Denials {
         let stored: Vec<Stored> = inner
             .ended
             .iter()
-            .map(|((sign_in, session), learned)| Stored {
+            .map(|((sign_in, session), denial)| Stored {
                 sign_in: *sign_in,
                 session: *session,
-                learned: *learned,
+                through: denial.through,
+                learned: denial.learned,
             })
             .collect();
         drop(inner);
@@ -201,58 +256,63 @@ impl Denials {
         )
     }
 
-    /// Whether `sign_in` ended, as a whole or for `session`.
+    /// Whether `generation` of `sign_in`'s `session` is denied.
     #[must_use]
-    pub fn ended(&self, sign_in: Uuid, session: Option<Uuid>) -> bool {
-        let inner = self.lock();
-        let live = |wanted: Key| {
-            inner
-                .ended
-                .get(&wanted)
-                .is_some_and(|learned| unix_now().saturating_sub(*learned) < ENDED_FOR.as_secs())
-        };
-        live(key(sign_in, None)) || session.is_some_and(|session| live(key(sign_in, Some(session))))
+    pub fn ended(&self, sign_in: Uuid, session: Option<Uuid>, generation: u64) -> bool {
+        self.lock().denied(sign_in, session, generation)
     }
 
-    /// Watch `sign_in` (and `session` of it) for an end: `None` when it already
-    /// ended, otherwise a watcher that resolves when it does.
+    /// Admit `generation` of `sign_in`'s `session`: `None` when it is denied,
+    /// otherwise a watcher that resolves when a later end covers it. The check and
+    /// the registration happen under one lock, so an end that is committed after the
+    /// check can never miss the new connection.
     #[must_use]
-    pub fn watch(&self, sign_in: Uuid, session: Option<Uuid>) -> Option<Watch> {
-        if self.ended(sign_in, session) {
+    pub fn admit(&self, sign_in: Uuid, session: Option<Uuid>, generation: u64) -> Option<Watch> {
+        let mut inner = self.lock();
+        if inner.denied(sign_in, session, generation) {
             return None;
         }
-        let mut inner = self.lock();
         inner.live.retain(|_, signal| signal.receiver_count() > 0);
         let mut subscribe = |wanted: Key| {
             inner
                 .live
                 .entry(wanted)
-                .or_insert_with(|| watch::Sender::new(false))
+                .or_insert_with(|| watch::Sender::new(None))
                 .subscribe()
         };
         let whole = subscribe(key(sign_in, None));
         let one = session.map(|session| subscribe(key(sign_in, Some(session))));
-        Some(Watch { whole, one })
+        Some(Watch {
+            whole,
+            one,
+            generation,
+        })
     }
 }
 
-/// A watcher of one sign-in and, optionally, one terminal of it.
+/// A watcher of one admitted connection: the sign-in, one terminal of it, and the
+/// connection's generation.
 pub struct Watch {
-    /// Signals the end of the whole sign-in.
-    whole: watch::Receiver<bool>,
-    /// Signals the end of one terminal of it.
-    one: Option<watch::Receiver<bool>>,
+    /// Carries the highest generation cut for the whole sign-in.
+    whole: watch::Receiver<Option<u64>>,
+    /// The same for one terminal of it.
+    one: Option<watch::Receiver<Option<u64>>>,
+    /// The connection's generation.
+    generation: u64,
 }
 
 impl Watch {
-    /// Resolve when the sign-in, or the watched terminal, ends.
+    /// Resolve when a cut covers this connection's generation.
     pub async fn ended(&mut self) {
-        let whole = self.whole.wait_for(|ended| *ended);
+        let generation = self.generation;
+        let whole = self
+            .whole
+            .wait_for(|through| through.is_some_and(|through| through >= generation));
         match &mut self.one {
             Some(one) => {
                 tokio::select! {
                     _ = whole => {}
-                    _ = one.wait_for(|ended| *ended) => {}
+                    _ = one.wait_for(|through| through.is_some_and(|through| through >= generation)) => {}
                 }
             }
             None => {
@@ -291,24 +351,24 @@ pub fn attach(directory: &Path) -> std::io::Result<()> {
     DENIALS.attach(directory)
 }
 
-/// Deny `sign_in` (or one `session` of it) from now on. See [`Denials::end`].
+/// Deny generations up to `through` of `sign_in` (or of one `session`). See [`Denials::end`].
 ///
 /// # Errors
 /// An error means "do not acknowledge".
-pub fn end(sign_in: Uuid, session: Option<Uuid>) -> std::io::Result<()> {
-    DENIALS.end(sign_in, session)
+pub fn end(sign_in: Uuid, session: Option<Uuid>, through: u64) -> std::io::Result<()> {
+    DENIALS.end(sign_in, session, through)
 }
 
-/// Whether `sign_in` has ended, as a whole or for `session`.
+/// Whether `generation` of `sign_in`'s `session` is denied.
 #[must_use]
-pub fn ended(sign_in: Uuid, session: Option<Uuid>) -> bool {
-    DENIALS.ended(sign_in, session)
+pub fn ended(sign_in: Uuid, session: Option<Uuid>, generation: u64) -> bool {
+    DENIALS.ended(sign_in, session, generation)
 }
 
-/// Watch `sign_in` and `session` of it for an end; `None` when already ended.
+/// Admit `generation` and watch it for a cut; `None` when it is denied. See [`Denials::admit`].
 #[must_use]
-pub fn watch(sign_in: Uuid, session: Option<Uuid>) -> Option<Watch> {
-    DENIALS.watch(sign_in, session)
+pub fn admit(sign_in: Uuid, session: Option<Uuid>, generation: u64) -> Option<Watch> {
+    DENIALS.admit(sign_in, session, generation)
 }
 
 /// The terminal a grant names.
@@ -362,10 +422,13 @@ impl Resumable {
     /// less than [`RESUME_FOR`] ago, and its sign-in has not ended.
     #[must_use]
     pub fn may_resume(&self, permission: &Permission) -> bool {
-        if permission
-            .sign_in
-            .is_some_and(|sign_in| ended(sign_in, Some(session_of(&permission.grant))))
-        {
+        if permission.sign_in.is_some_and(|sign_in| {
+            ended(
+                sign_in,
+                Some(session_of(&permission.grant)),
+                permission.generation,
+            )
+        }) {
             return false;
         }
         self.admitted

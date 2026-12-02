@@ -28,11 +28,11 @@ fn permission(sign_in: Option<Uuid>) -> Permission {
 async fn an_ended_sign_in_wakes_its_watchers_and_is_remembered() {
     let sign_in = Uuid::new_v4();
     let (kept, ended_session) = (Uuid::new_v4(), Uuid::new_v4());
-    let mut whole = watch(sign_in, Some(kept)).expect("a live sign-in");
-    let mut one = watch(sign_in, Some(ended_session)).expect("a live terminal");
-    assert!(!ended(sign_in, None));
+    let mut whole = admit(sign_in, Some(kept), 1).expect("a live sign-in");
+    let mut one = admit(sign_in, Some(ended_session), 1).expect("a live terminal");
+    assert!(!ended(sign_in, None, 1));
     // One terminal of the sign-in ends: only its watcher wakes.
-    end(sign_in, Some(ended_session)).unwrap();
+    end(sign_in, Some(ended_session), ALL).unwrap();
     tokio::time::timeout(Duration::from_secs(5), one.ended())
         .await
         .expect("the ended terminal's watcher woke");
@@ -42,23 +42,23 @@ async fn an_ended_sign_in_wakes_its_watchers_and_is_remembered() {
             .is_err(),
         "the other terminal of the sign-in keeps running"
     );
-    assert!(ended(sign_in, Some(ended_session)));
-    assert!(!ended(sign_in, Some(kept)));
+    assert!(ended(sign_in, Some(ended_session), 1));
+    assert!(!ended(sign_in, Some(kept), 1));
     // The whole sign-in ends: the remaining watcher wakes.
-    end(sign_in, None).unwrap();
+    end(sign_in, None, ALL).unwrap();
     tokio::time::timeout(Duration::from_secs(5), whole.ended())
         .await
         .expect("the sign-in's watcher woke");
-    assert!(ended(sign_in, Some(kept)));
-    end(sign_in, None).unwrap();
+    assert!(ended(sign_in, Some(kept), 1));
+    end(sign_in, None, ALL).unwrap();
     assert!(
-        watch(sign_in, Some(kept)).is_none(),
+        admit(sign_in, Some(kept), 1).is_none(),
         "nothing watches an ended sign-in"
     );
     // Another sign-in is unaffected.
     let other = Uuid::new_v4();
-    assert!(!ended(other, None));
-    assert!(watch(other, None).is_some());
+    assert!(!ended(other, None, 1));
+    assert!(admit(other, None, 1).is_some());
 }
 
 /// Only an admitted permission resumes, only with its own key, and not once its
@@ -78,7 +78,7 @@ fn only_an_admitted_permission_resumes_until_its_sign_in_ends() {
         !resumable.may_resume(&permission(Some(sign_in))),
         "another id"
     );
-    end(sign_in, None).unwrap();
+    end(sign_in, None, ALL).unwrap();
     assert!(!resumable.may_resume(&admitted), "signed out");
     // A permission that names no sign-in resumes until the list forgets it.
     let free = permission(None);
@@ -109,21 +109,21 @@ fn an_acknowledged_end_survives_a_restart() {
         Uuid::new_v4(),
     );
     let before = Denials::open(&directory).unwrap();
-    before.end(whole, None).unwrap();
-    before.end(one, Some(session)).unwrap();
+    before.end(whole, None, ALL).unwrap();
+    before.end(one, Some(session), ALL).unwrap();
     drop(before);
     let after = Denials::open(&directory).unwrap();
-    assert!(after.ended(whole, None));
+    assert!(after.ended(whole, None, 1));
     assert!(
-        after.ended(whole, Some(other)),
+        after.ended(whole, Some(other), 1),
         "a whole sign-in covers every terminal"
     );
-    assert!(after.ended(one, Some(session)));
+    assert!(after.ended(one, Some(session), 1));
     assert!(
-        !after.ended(one, Some(other)),
+        !after.ended(one, Some(other), 1),
         "only that terminal of the sign-in"
     );
-    assert!(!after.ended(one, None));
+    assert!(!after.ended(one, None, 1));
     // The file is private.
     let mode = std::os::unix::fs::PermissionsExt::mode(
         &std::fs::metadata(directory.join(Denials::FILE))
@@ -141,22 +141,87 @@ fn an_end_that_cannot_be_stored_is_not_acknowledged_and_nothing_is_evicted() {
     let directory = scratch("full");
     let denials = Denials::open(&directory).unwrap();
     let first = Uuid::new_v4();
-    denials.end(first, None).unwrap();
+    denials.end(first, None, ALL).unwrap();
     // The directory vanishes: the end is enforced but not acknowledged.
     std::fs::remove_dir_all(&directory).unwrap();
     let lost = Uuid::new_v4();
     assert!(
-        denials.end(lost, None).is_err(),
+        denials.end(lost, None, ALL).is_err(),
         "not durable, not acknowledged"
     );
-    assert!(denials.ended(lost, None), "but enforced at once");
+    assert!(denials.ended(lost, None, 1), "but enforced at once");
     // At capacity a new end is refused and the old ones stay.
     let full = Denials::in_memory();
     for _ in 0..Denials::CAPACITY {
-        full.end(Uuid::new_v4(), None).unwrap();
+        full.end(Uuid::new_v4(), None, ALL).unwrap();
     }
     let extra = Uuid::new_v4();
-    assert!(full.end(extra, None).is_err());
-    assert!(!full.ended(extra, None));
+    assert!(full.end(extra, None, ALL).is_err());
+    assert!(!full.ended(extra, None, 1));
     assert_eq!(full.len(), Denials::CAPACITY, "nothing was evicted");
+}
+
+/// A cut is "through generation N": it closes and refuses N and below, and a
+/// higher generation issued after a restore is admitted and never reached by it,
+/// whether the cut arrives before or after (J1668 round 4).
+#[tokio::test]
+async fn a_cut_through_a_generation_leaves_a_higher_generation_alone() {
+    let denials = Denials::in_memory();
+    let (sign_in, session) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut old = denials
+        .admit(sign_in, Some(session), 1)
+        .expect("generation 1");
+    denials.end(sign_in, Some(session), 1).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), old.ended())
+        .await
+        .expect("the cut closes generation 1");
+    assert!(
+        denials.admit(sign_in, Some(session), 1).is_none(),
+        "1 is refused"
+    );
+    // The restored rule issues generation 2 under the same sign-in.
+    let mut restored = denials
+        .admit(sign_in, Some(session), 2)
+        .expect("generation 2");
+    // A delayed repeat of the old cut changes nothing for it.
+    denials.end(sign_in, Some(session), 1).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), restored.ended())
+            .await
+            .is_err(),
+        "the delayed cut does not reach generation 2"
+    );
+    assert!(!denials.ended(sign_in, Some(session), 2));
+    // A cut never weakens: a lower one after a higher one keeps the higher.
+    denials.end(sign_in, Some(session), 5).unwrap();
+    denials.end(sign_in, Some(session), 3).unwrap();
+    assert!(denials.ended(sign_in, Some(session), 5));
+    // A whole-sign-in end still covers every generation.
+    denials.end(sign_in, None, ALL).unwrap();
+    assert!(denials.ended(sign_in, Some(session), 99));
+}
+
+/// The denial check and the registration are one step: an end committed at any
+/// point either refuses the admission or wakes the watcher it registered.
+#[tokio::test]
+async fn an_end_never_falls_between_the_check_and_the_registration() {
+    for _ in 0..200 {
+        let denials = std::sync::Arc::new(Denials::in_memory());
+        let (sign_in, session) = (Uuid::new_v4(), Uuid::new_v4());
+        let ender = {
+            let denials = std::sync::Arc::clone(&denials);
+            std::thread::spawn(move || denials.end(sign_in, Some(session), 1).unwrap())
+        };
+        match denials.admit(sign_in, Some(session), 1) {
+            None => {}
+            Some(mut watcher) => {
+                ender.join().unwrap();
+                tokio::time::timeout(Duration::from_secs(5), watcher.ended())
+                    .await
+                    .expect("an admitted connection is woken by the end");
+                continue;
+            }
+        }
+        ender.join().unwrap();
+    }
 }

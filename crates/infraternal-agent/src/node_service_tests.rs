@@ -809,7 +809,7 @@ async fn a_sign_out_closes_its_connections_and_refuses_its_permissions() {
         )
         .await
         .unwrap();
-    crate::node_sign_ins::end(signed_out, None).unwrap();
+    crate::node_sign_ins::end(signed_out, None, crate::node_sign_ins::ALL).unwrap();
     closed(&mut leaving).await;
     // The same permission is refused afterwards, and the other sign-in still works.
     assert!(
@@ -853,7 +853,7 @@ async fn an_admitted_permission_resumes_after_it_expired_and_no_other_does() {
     let sign_in = Uuid::new_v4();
     let under = fixture.permit_between(long_ago, 600, Some(sign_in));
     fixture.service.resumable.admitted(&under);
-    crate::node_sign_ins::end(sign_in, None).unwrap();
+    crate::node_sign_ins::end(sign_in, None, crate::node_sign_ins::ALL).unwrap();
     assert!(
         fixture
             .admit(&fixture.sign(&under), &fixture.client, fixture.session)
@@ -971,4 +971,21 @@ async fn an_expired_open_permission_never_creates_a_shell() {
             "{what}: resume never opens"
         );
     }
+}
+
+/// With no word from the coordinator, an admitted connection ends when its local
+/// bound does (D432): a cut that never reached the node still holds.
+#[tokio::test]
+async fn an_admitted_connection_ends_at_its_local_bound_without_the_coordinator() {
+    let fixture = Fixture::new().await;
+    fixture.service.set_stream_bound(Duration::from_millis(300));
+    let mut client = fixture
+        .admit(
+            &fixture.sign(&fixture.permit_between(now(), 60, Some(Uuid::new_v4()))),
+            &fixture.client,
+            fixture.session,
+        )
+        .await
+        .unwrap();
+    closed(&mut client).await;
 }

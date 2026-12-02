@@ -1815,7 +1815,7 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                                 renewals.spawn_blocking(move || (call_id, renewal.action(&action, &input)));
                             }
                         }
-                        // `node.sign_in.end {"sign_in": "<uuid>", "session": "<uuid>"?}`:
+                        // `node.sign_in.end {"sign_in": "<uuid>", "session": "<uuid>"?, "through": <u64>?}`:
                         // the trusted server says a sign-in, or one terminal of it,
                         // ended. The node closes the direct connections admitted under
                         // it and refuses later admissions that name it (the shells keep
@@ -1833,11 +1833,17 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                                 sign_in: uuid::Uuid,
                                 #[serde(default)]
                                 session: Option<uuid::Uuid>,
+                                /// Every generation up to this one is cut; absent cuts all.
+                                #[serde(default = "all_generations")]
+                                through: u64,
+                            }
+                            const fn all_generations() -> u64 {
+                                crate::node_sign_ins::ALL
                             }
                             // Acknowledged only once the denial is durable (node_sign_ins).
                             let ok = input_json.len() <= infraternal_plugin_api::channel::MAX_CONTROL_JSON
                                 && serde_json::from_slice::<SignInEnd>(input_json).is_ok_and(|input| {
-                                    crate::node_sign_ins::end(input.sign_in, input.session).is_ok()
+                                    crate::node_sign_ins::end(input.sign_in, input.session, input.through).is_ok()
                                 });
                             reply(&control, Message::Result(stream, call_id, ok, b"{}".to_vec()))?;
                         }

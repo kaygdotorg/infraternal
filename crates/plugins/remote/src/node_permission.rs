@@ -131,6 +131,18 @@ pub struct Permission {
     /// connection admitted under it and refuses new ones. Provisional (J1527).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<Uuid>,
+    /// The ordered authorization generation of this terminal under that sign-in:
+    /// a number the coordinator raises with every permission it records for the
+    /// terminal. A cut says "through generation N": it closes and refuses every
+    /// generation at most N and leaves higher ones alone, so a restored rule can
+    /// issue N+1 under the same sign-in while a delayed cut for N cannot reach it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub generation: u64,
+}
+
+/// Whether `value` is zero (the absent generation of a permission without one).
+const fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl Permission {
@@ -156,6 +168,7 @@ impl Permission {
             issued_at,
             expires_at,
             sign_in: None,
+            generation: 0,
         }
     }
 
@@ -163,6 +176,13 @@ impl Permission {
     #[must_use]
     pub fn under_sign_in(mut self, sign_in: Uuid) -> Self {
         self.sign_in = Some(sign_in);
+        self
+    }
+
+    /// The same permission, at authorization generation `generation`.
+    #[must_use]
+    pub const fn at_generation(mut self, generation: u64) -> Self {
+        self.generation = generation;
         self
     }
 

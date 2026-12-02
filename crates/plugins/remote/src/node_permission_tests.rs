@@ -433,7 +433,19 @@ fn the_payload_shape_is_the_contract() {
         issued_at: 10,
         expires_at: 20,
         sign_in: None,
+        generation: 0,
     };
+    // The generation is part of the signed payload only when the coordinator set one.
+    assert!(
+        serde_json::to_value(&permission)
+            .unwrap()
+            .get("generation")
+            .is_none()
+    );
+    assert_eq!(
+        serde_json::to_value(permission.clone().at_generation(3)).unwrap()["generation"],
+        3
+    );
     let signed_in = permission.clone().under_sign_in(Uuid::from_bytes([5; 16]));
     assert_eq!(
         serde_json::to_value(&signed_in).unwrap()["sign_in"],
