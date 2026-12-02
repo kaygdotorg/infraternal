@@ -333,7 +333,8 @@ impl Peer {
             pty.session_label
                 .report(&pty.master, config.uid, config.command.is_empty())
         };
-        if watch.label != label {
+        if watch.label.as_ref() != label {
+            let label = label.cloned();
             watch.label.clone_from(&label);
             self.queue(&Frame::SessionLabel(label))?;
         }
@@ -1799,6 +1800,7 @@ fn handle<'a>(
             } else {
                 pty.session_label
                     .report(&pty.master, config.uid, config.command.is_empty())
+                    .cloned()
             };
             p.label_watch = Some(Box::new(LabelWatch {
                 head: ring.head(),

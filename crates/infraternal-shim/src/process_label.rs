@@ -29,10 +29,10 @@ impl LabelSampler {
         master: &File,
         uid: u32,
         login_shell: bool,
-    ) -> Option<SessionLabel> {
+    ) -> Option<&SessionLabel> {
         let now = Instant::now();
         self.refresh(now, || read(master, uid, login_shell));
-        self.value.clone()
+        self.value.as_ref()
     }
 
     /// Throttle before doing any OS work, including a lookup with no result.
