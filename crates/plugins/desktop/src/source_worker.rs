@@ -178,9 +178,10 @@ impl DeliveryBoundary {
 
     /// Reads the sender's decision even when its wakeup has not been received.
     fn delivered(&self) -> bool {
-        self.first
-            .lock()
-            .is_ok_and(|first| matches!(*first, FirstPicture::Written(_)))
+        self.first.lock().is_ok_and(|first| match *first {
+            FirstPicture::Written(stamp) => self.deadline.is_none_or(|limit| stamp < limit),
+            _ => false,
+        })
     }
 
     /// Resolves expiry with the same lock used by the final write poll.

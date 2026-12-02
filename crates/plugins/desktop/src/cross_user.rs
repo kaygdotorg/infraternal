@@ -284,25 +284,23 @@ impl ConsoleWatch {
         })
     }
 
-    /// Polls the event queue under the same lock used to admit output.
-    /// Reading only the currently sampled UID would miss a switch away and back.
-    fn permits(&self, lost: &mut bool) -> bool {
-        #[cfg(target_os = "macos")]
-        if !*lost && let Some(events) = &self.events {
-            *lost = events.changed();
-        }
-        !*lost
-    }
-
     /// Checks continuity before resuming, publishing or accepting a new command.
     pub(crate) fn current(&self) -> bool {
         self.with_current(|| ()).is_some()
     }
 
-    /// Serializes a synchronous admission decision with the console event.
+    /// Polls the event queue under the same lock used to admit output.
+    /// Sampling only the current UID would miss a switch away and back.
     pub(crate) fn with_current<T>(&self, operation: impl FnOnce() -> T) -> Option<T> {
+        #[cfg(target_os = "macos")]
         let mut lost = self.lost.lock().ok()?;
-        self.permits(&mut lost).then(operation)
+        #[cfg(not(target_os = "macos"))]
+        let lost = self.lost.lock().ok()?;
+        #[cfg(target_os = "macos")]
+        if !*lost && let Some(events) = &self.events {
+            *lost = events.changed();
+        }
+        (!*lost).then(operation)
     }
 
     /// Resolves once the console changes or the watch cannot prove continuity.
