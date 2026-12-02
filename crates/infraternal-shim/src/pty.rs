@@ -743,9 +743,15 @@ impl Pty {
         };
         #[cfg(target_os = "linux")]
         let mut command = linux_command(&user, slave, readiness, program, child_thp)?;
-        let child = command.spawn()?;
+        let mut child = command.spawn()?;
         let master = File::from(terminal.master);
-        fcntl(&master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(errno)?;
+        // An error from this builder promises that no child is left running: the shim seals a
+        // failed start as an exit and releases the person's attribution on that promise.
+        if let Err(error) = fcntl(&master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(errno(error));
+        }
         Ok(Self {
             master,
             child: crate::child::OwnedChild::Local(child),
