@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** The optional Quick Terminal drawer follows the signed-in shell while its terminal stays on the host. */
 import { writeClipboard } from "../../../../../packages/ui/src/copy-feedback";
-import { createFollowTerminal, type FollowSession } from "../../../../../packages/ui/src/follow-terminal";
+import { createFollowTerminal, type FollowSession, type FollowVariant } from "../../../../../packages/ui/src/follow-terminal";
 import { hostIconMarkup } from "../../../../../packages/ui/src/host-icons";
 import { readLocal, writeLocal } from "../../../../../packages/ui/src/local-pref";
 import { bindCombo, platformCombo } from "../../../../../packages/ui/src/shortcuts";
@@ -11,6 +11,8 @@ import { consoleHosts, mountTerminal, type TerminalAttachment, type TerminalServ
 
 /** The preference lives on this browser. It is off on first use. */
 const PREF = "infraternal.quick-terminal";
+/** The preview shapes remain local choices while the owner compares them. */
+const SHAPE = "infraternal.quick-terminal-shape";
 /** Reports preference changes to the mounted shell. */
 const CHANGE = "infraternal:quick-terminal";
 
@@ -20,6 +22,19 @@ export function quickTerminalEnabled(): boolean { return readLocal(PREF) === "1"
 /** Updates the Developer switch and the current shell. */
 export function setQuickTerminalEnabled(on: boolean): void {
   writeLocal(PREF, on ? "1" : "0");
+  window.dispatchEvent(new Event(CHANGE));
+}
+
+/** Gives the drawer its saved shape, defaulting to the side drawer. */
+export function quickTerminalShape(): FollowVariant {
+  const value = readLocal(SHAPE);
+  return value === "visor" || value === "pip" ? value : "drawer";
+}
+
+/** Applies one of the three preview shapes without changing the session. */
+export function setQuickTerminalShape(shape: string): void {
+  if (shape !== "drawer" && shape !== "visor" && shape !== "pip") return;
+  writeLocal(SHAPE, shape);
   window.dispatchEvent(new Event(CHANGE));
 }
 
@@ -86,6 +101,7 @@ export function mountQuickTerminal(host: QuickTerminalHost, services: TerminalSe
   const change = (): void => {
     enabled = quickTerminalEnabled();
     if (!enabled) release();
+    else drawer?.setVariant(quickTerminalShape());
     refresh();
   };
   window.addEventListener(CHANGE, change);
@@ -146,7 +162,7 @@ export function mountQuickTerminal(host: QuickTerminalHost, services: TerminalSe
         void writeClipboard(new URL(href, location.href).href).then((copied) =>
           host.report(copied ? "Terminal link copied." : "Could not copy the terminal link.", !copied));
       },
-    }, "drawer");
+    }, quickTerminalShape());
     host.stage.append(widget.root);
     return widget;
   };
