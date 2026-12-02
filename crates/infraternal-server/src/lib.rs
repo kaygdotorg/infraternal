@@ -116,6 +116,9 @@ pub mod identity_key;
 /// Server-scheduled host identity key rotation (#285).
 #[cfg(feature = "remote")]
 mod identity_rotation;
+/// Browser mesh peer lease issuance, relay admission, and single-terminal bridge (D163, #580).
+#[cfg(feature = "mesh")]
+pub mod browser_mesh;
 #[cfg(all(test, feature = "mesh"))]
 mod mesh_api_tests;
 pub mod plugins;
