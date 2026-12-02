@@ -555,7 +555,7 @@ impl Updater {
         if !enabled {
             return refuse(UPDATES_OFF);
         }
-        let lock = Locked::wait(&self.directory).await?;
+        let lock = Arc::new(Locked::wait(&self.directory).await?);
         still_permitted(caller.as_deref()).await?;
         let mut state = status_of(&self.directory, &self.current);
         let mut stage = StageChange::Keep;
@@ -611,7 +611,7 @@ impl Updater {
     /// The body of [`Updater::check`], run while holding the folder lock: sweep leftovers, fetch and guard the release, check space, download, verify and publish.
     async fn check_locked(
         &self,
-        lock: &Locked,
+        lock: &Arc<Locked>,
         channel: &str,
         target: Option<&str>,
         admission: Admission,
@@ -707,7 +707,7 @@ impl Updater {
         if !lists(&signed_list(&download.path)?, &self.artifact) {
             return Err(Stop::Fault(NO_SERVER_IMAGE));
         }
-        self.ensure_free_space(caller).await?;
+        self.ensure_free_space(lock, caller).await?;
         self.engine
             .download(
                 &format!("{}/releases/{version}/{}", self.origin, self.artifact),
@@ -755,20 +755,26 @@ impl Updater {
     /// releases first if the disk is too full (#580, D414, P3-8).
     ///
     /// Runs pruning on the blocking pool so it never stalls the async runtime (P2).
-    /// Caller holds the `updates/` folder lock.
-    async fn ensure_free_space(&self, caller: Option<&Arc<dyn Caller>>) -> Result<(), Stop> {
+    /// The worker keeps the update lock even if the caller stops waiting for it.
+    async fn ensure_free_space(
+        &self,
+        lock: &Arc<Locked>,
+        caller: Option<&Arc<dyn Caller>>,
+    ) -> Result<(), Stop> {
         if free_space(&self.directory)? >= self.required_space {
             return Ok(());
         }
         if let Some(data) = self.directory.parent().map(Path::to_owned) {
             let current = self.current.clone();
             let caller = caller.cloned();
+            let lock = Arc::clone(lock);
             let runtime = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
                 runtime
                     .block_on(still_permitted(caller.as_deref()))
                     .map_err(Stop::Ended)?;
                 let _ = crate::retention::prune_server(&data, &current, None);
+                drop(lock);
                 Ok::<_, Stop>(())
             })
             .await
