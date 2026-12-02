@@ -14,6 +14,7 @@ infraternal-plugin-canvas = { version = "0.1.0", path = "../crates/plugins/canva
 infraternal-plugin-remote = { version = "0.1.0", path = "../crates/plugins/remote", default-features = false, features = ["agent", "test-support"] }
 infraternal-plugin-release = { version = "0.1.0", path = "../crates/plugins/release", default-features = false }
 infraternal-plugin-desktop = { version = "0.1.0", path = "../crates/plugins/desktop", features = ["source", "server"] }
+infraternal-plugin-vnc = { version = "0.1.0", path = "../crates/plugins/vnc", features = ["test-support"] }
 serde_json.workspace = true
 infraternal-plugin-ssh = { version = "0.1.0", path = "../crates/plugins/ssh", features = ["session-bridge"] }
 infraternal-agent = { version = "0.1.0", path = "../crates/infraternal-agent", default-features = false, features = ["remote", "parser-checks"] }
@@ -358,6 +359,13 @@ bench = false
 [[bin]]
 name = "secrets_qr_parse"
 path = "fuzz_targets/secrets_qr_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vnc_wire_decode"
+path = "fuzz_targets/vnc_wire_decode.rs"
 test = false
 doc = false
 bench = false
