@@ -92,6 +92,7 @@ export interface ProductCanvasOptions {
   person?: { name: string; username: string };
 }
 
+/** The active signed-in surface, its live services and its teardown. */
 export interface ProductCanvas {
   readonly canvas?: CanvasController;
   readonly sessions: LiveSessions;

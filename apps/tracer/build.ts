@@ -103,7 +103,7 @@ const entryName = names.get("main.js")!;
 // The bundler's lists name the entry `main.js`; follow the rename so the chunk classes and the preload hints are about real files.
 /** The bundler's outputs with the entry under its hashed name. */
 const outputs = Object.fromEntries(Object.entries((build as unknown as { metafile: { outputs: Record<string, MetaOutput> } }).metafile.outputs).map(([path, out]) => [path.replace(/^\.\/main\.js$/, `./${entryName}`).replace(/^main\.js$/, entryName), out]));
-// The budget gate reads this: which chunks the first screen needs and which load later (D188).
+/** The transfer gate reads this list of first-screen and deferred chunks (D188). */
 const classes = classifyChunks(outputs);
 // The generated binding is loaded by name from the worker after its first request.
 classes.onDemand.push("search/infraternal_search.js");
