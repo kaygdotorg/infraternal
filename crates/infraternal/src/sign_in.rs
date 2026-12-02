@@ -38,7 +38,11 @@ mod tests {
             assert!(hint.contains(scope), "{scope} is missing from: {hint}");
         }
         let named = hint.matches(':').count() - 1;
-        assert_eq!(named, infraternal_sign_in::ADDITIONAL_SCOPES.len(), "{hint}");
+        assert_eq!(
+            named,
+            infraternal_sign_in::ADDITIONAL_SCOPES.len(),
+            "{hint}"
+        );
     }
 
     #[test]
@@ -1092,10 +1096,11 @@ fn exit_for_failure(failure: Failure) -> Exit {
 /// The sentence that names every scope a sign-in can add, read from the one list the server and
 /// the browser's approval page also use, so it cannot fall behind them.
 fn scope_hint() -> String {
-    infraternal_sign_in::ADDITIONAL_SCOPES.split_last().map_or_else(
-        String::new,
-        |(last, rest)| format!("Choose a supported scope: {} or {last}.", rest.join(", ")),
-    )
+    infraternal_sign_in::ADDITIONAL_SCOPES
+        .split_last()
+        .map_or_else(String::new, |(last, rest)| {
+            format!("Choose a supported scope: {} or {last}.", rest.join(", "))
+        })
 }
 
 /// Give sign-in failures a recovery step and preserve the machine result.

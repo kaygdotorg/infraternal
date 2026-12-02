@@ -262,7 +262,11 @@ async fn a_removed_account_is_refused_with_its_session_and_key_left_behind() {
     .await;
     for gate in [&browser, &cli] {
         for action in [READ, CHANGE] {
-            admit_anyone(gate, action).await.unwrap().finish(Ok(())).await;
+            admit_anyone(gate, action)
+                .await
+                .unwrap()
+                .finish(Ok(()))
+                .await;
         }
     }
     sqlx::query("UPDATE users SET removed_at=unixepoch() WHERE id='member'")
