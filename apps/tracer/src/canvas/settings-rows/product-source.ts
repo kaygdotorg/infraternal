@@ -11,6 +11,7 @@
  * multiplexer-offer; and the lists behind Updates, Access, Connections, Published Services and the Devices window.
  */
 import type { SettingsSource } from "../views/settings-body.on-demand";
+import { appShellEnabled, setAppShellEnabled } from "../../shell/preferences";
 import { onDemand } from "../../on-demand";
 import { createRowsSource } from "./source";
 import { appWindowsBacking, type FeatureLink } from "./server-features";
@@ -32,6 +33,12 @@ const keyLifetime: NonNullable<ReturnType<NonNullable<SettingsSource["backing"]>
   },
 };
 
+/** A device-local rollout preference with a full signed-in surface reload. */
+const appShell = {
+  read: async () => appShellEnabled(),
+  write: async (value: unknown) => setAppShellEnabled(value === true),
+};
+
 /** The licences are facts of the product itself, not of a server. */
 const data: NonNullable<SettingsSource["data"]> = (component, group) => component === "about" && group === "licences"
   ? { facts: [{ title: "infraternal", rows: [{ key: "Licence", value: "AGPL-3.0-only" }, { key: "Commercial Features", value: "separate licence" }] }] }
@@ -41,9 +48,9 @@ const data: NonNullable<SettingsSource["data"]> = (component, group) => componen
  * The rows of Settings with what the product can store. `admin` is whether the viewer sees the administrator rows; `features`
  * reaches the server's feature switches (App Windows) over the canvas connection, and without it those rows show no control.
  */
-export const createProductRows = (admin: () => boolean, features?: FeatureLink, people = false) => {
+export const createProductRows = (admin: () => boolean, features?: FeatureLink, people = false, showShellSwitch = true) => {
   const appWindows = features ? appWindowsBacking(features) : undefined;
-  const backing: NonNullable<SettingsSource["backing"]> = (id) => id === "app-key" ? keyLifetime : id === "app-windows" ? appWindows : undefined;
+  const backing: NonNullable<SettingsSource["backing"]> = (id) => id === "app-key" ? keyLifetime : id === "app-windows" ? appWindows : id === "app-shell" && showShellSwitch ? appShell : undefined;
   return createRowsSource({ admin, backing, data, ...(people ? { people: renderPeople } : {}) });
 };
 

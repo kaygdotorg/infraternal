@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Reconciles registered live views into the signed-in shell. */
+import type { CapsuleTab } from "../../../../packages/ui/src/capsule-tabs";
 import type { BranchSection } from "../../../../packages/ui/src/branched";
 import { writeClipboard } from "../../../../packages/ui/src/copy-feedback";
 import { ICONS } from "../../../../packages/ui/src/icons";
@@ -8,10 +9,11 @@ import { bindCombo, platformCombo } from "../../../../packages/ui/src/shortcuts"
 import { viewIcon } from "../canvas/views/icons";
 import type { CoreScreen } from "../core-screen";
 import { createWindowFrame, type WindowFrame } from "./frame";
-import type { FrameWindow, ShellLayoutPort, ShellPlace } from "./layout-port";
+import type { ShellLayout, ShellPlace, ShellWindow } from "./layout";
 import type { WindowPlacement, WindowRegistry, WindowTarget } from "./registry";
 import { formatAddress, parseAddress, type ShellAddress } from "./route";
 import { createShellSidebar } from "./sidebar";
+import type { ShellStrip } from "./window-strip";
 
 /** A registered entry displayed in navigation and Search. */
 export interface NavigationTarget {
@@ -22,29 +24,21 @@ export interface NavigationTarget {
 
 /** Callbacks the layout strip uses to place the shell's existing frames. */
 export interface ShellStripHost {
-  window(item: FrameWindow): HTMLElement | undefined;
+  window(item: ShellWindow): HTMLElement | undefined;
   compact(): boolean;
-}
-
-/** The strip positions existing DOM and owns drag and divider gestures. */
-export interface ShellStrip {
-  readonly root: HTMLElement;
-  update(): void;
-  reveal(id: string, smooth?: boolean): void;
-  bindTitle(element: HTMLElement, id: string): () => void;
-  dispose(): void;
 }
 
 /** Hooks for the layout, sidebar and phone frame. */
 export interface ShellOptions {
   core: CoreScreen;
   registry: WindowRegistry;
-  layout: ShellLayoutPort;
+  layout: ShellLayout;
   person?: { name: string; username: string };
   navigation?(): readonly NavigationTarget[];
   createStrip(host: ShellStripHost): ShellStrip;
   /** This resolves after the signed-in store has applied the initial saved view. */
   restored?: Promise<unknown>;
+  windowEdges?(): "lines" | "cards";
 }
 
 /** The public entry points used by the palette and the phone dock. */
@@ -62,6 +56,9 @@ export interface Shell {
   windows(): Array<{ id: string; name: string; icon: string }>;
   activeSection(): string | undefined;
   sidebarOpen(): boolean;
+  sections(): readonly CapsuleTab[];
+  setOverlayActive(active: boolean): void;
+  refresh(): void;
   shown(): HTMLElement | undefined;
   refreshNavigation(): void;
   onChange(listener: () => void): () => void;
@@ -69,13 +66,13 @@ export interface Shell {
 }
 
 /** A live frame paired with its most recent layout target and its title gesture cleanup. */
-interface Slot { item: FrameWindow; frame: WindowFrame; offTitle: () => void }
+interface Slot { item: ShellWindow; frame: WindowFrame; offTitle: () => void }
 
 /** Compares route identity without depending on object identity across stored snapshots. */
 const sameTarget = (a: WindowTarget, b: WindowTarget): boolean => a.section === b.section && a.kind === b.kind && a.ref === b.ref;
 
 /** Gives a section's stable route name its sidebar label. */
-const sectionLabel = (section: string): string => section.replace(/(^|-)([a-z])/g, (_, boundary: string, letter: string) => `${boundary ? " " : ""}${letter.toUpperCase()}`);
+export const sectionLabel = (section: string): string => section.replace(/(^|-)([a-z])/g, (_, boundary: string, letter: string) => `${boundary ? " " : ""}${letter.toUpperCase()}`);
 
 /** Mounts a single account-owned shell and releases its resources on sign-out or remount. */
 export function mountShell(options: ShellOptions): Shell {
@@ -92,6 +89,7 @@ export function mountShell(options: ShellOptions): Shell {
   let sidebarOpen = !narrow.matches;
   let capture: string | undefined;
   let launched = false;
+  let overlayActive = false;
   let applyingRoute = false;
   let lastAddress = location.hash;
   let arrangementKey = "";
@@ -107,7 +105,8 @@ export function mountShell(options: ShellOptions): Shell {
     const focused = arrangement.columns.flatMap((column) => column.windows).find((win) => win.id === arrangement.focus);
     if (focused?.provisional) return;
     const hash = formatAddress(registry, "section" in place && focused?.target.section === place.section
-      ? { section: place.section, target: focused.target } : place);
+      ? { section: place.section, target: focused.target }
+      : "workspace" in place && focused ? { workspace: place.workspace, slot: focused.id } : place);
     if (!hash || hash === location.hash) return;
     if (replace) history.replaceState(history.state, "", hash);
     else history.pushState(history.state, "", hash);
@@ -129,6 +128,11 @@ export function mountShell(options: ShellOptions): Shell {
     core.lockToolbarRow(id ? "keys" : undefined);
   };
 
+  /** Only sections with a live navigation entry appear in the sidebar or dock. */
+  const sectionsForNavigation = (): CapsuleTab[] => registry.sections()
+    .filter((section) => registry.inSection(section).some((definition) => definition.navigation?.() !== undefined))
+    .map((id) => ({ id, label: sectionLabel(id), icon: viewIcon(id) }));
+
   /** Builds the sidebar from available registrations. A hidden page contributes no row. */
   const refreshNavigation = (): void => {
     destinations.clear();
@@ -147,7 +151,7 @@ export function mountShell(options: ShellOptions): Shell {
     });
     const supplied = options.navigation?.() ?? [];
     let activeRow = "workspace" in active ? `workspace:${active.workspace}` : `section:${active.section}`;
-    for (const section of registry.sections()) {
+    for (const { id: section } of sectionsForNavigation()) {
       if (narrow.matches && "section" in active && active.section !== section) continue;
       const candidates = [...supplied.filter((row) => row.target.section === section)];
       for (const definition of registry.inSection(section)) {
@@ -161,7 +165,7 @@ export function mountShell(options: ShellOptions): Shell {
         const hash = formatAddress(registry, { section, target: candidate.target });
         if (!hash || hash === `#/${section}` || destinations.has(hash)) continue;
         destinations.set(hash, { section, target: candidate.target });
-        leaves.push({ id: hash, label: candidate.label, line: viewIcon(section) });
+        leaves.push({ id: hash, label: candidate.label, line: candidate.icon && !candidate.icon.startsWith("<svg") ? candidate.icon : viewIcon(section) });
         if ("section" in active && active.section === section && target && sameTarget(target, candidate.target)) activeRow = hash;
       }
       sections.push({ id: section, label: sectionLabel(section), line: viewIcon(section), open: "section" in active && active.section === section, leaves });
@@ -173,11 +177,13 @@ export function mountShell(options: ShellOptions): Shell {
   const goAddress = (address: ShellAddress): boolean => {
     if ("workspace" in address && !Object.hasOwn(layout.current().workspaces, address.workspace)) return false;
     if ("section" in address && registry.inSection(address.section).length === 0) return false;
-    layout.commit({ type: "open", place: "section" in address ? { section: address.section } : address });
+    layout.commit({ type: "open", place: "section" in address ? { section: address.section } : { workspace: address.workspace } });
     if ("section" in address) {
       const initial = address.target ?? parseAddress(registry, formatAddress(registry, address) ?? "");
       const target = initial && "target" in initial ? initial.target : address.target;
       if (target && (address.target || !layout.active().columns.length)) open(target, "current");
+    } else if (address.slot) {
+      focus(address.slot);
     }
     return true;
   };
@@ -190,6 +196,10 @@ export function mountShell(options: ShellOptions): Shell {
       const url = link(target);
       if (url) window.open(url, "_blank", "noopener");
       return;
+    }
+    const place = layout.current().current;
+    if (where === "current" && "section" in place && target.section !== place.section) {
+      layout.commit({ type: "open", place: { section: target.section } });
     }
     if (!definition.route) layout.provisional(target, where);
     else layout.open(target, where, { persist: definition.persist !== false });
@@ -290,10 +300,11 @@ export function mountShell(options: ShellOptions): Shell {
       slots.set(item.id, { item, frame, offTitle: strip.bindTitle(pill, item.id) });
     }
     // Deactivate the old terminal before the new one takes the common input tray.
+    area.dataset.style = options.windowEdges?.() ?? "lines";
     const covering = arrangement.maximised;
     for (const [id, slot] of slots) if (id !== arrangement.focus) slot.frame.present(false, !document.hidden && !narrow.matches && (!covering || covering === id));
     const focused = arrangement.focus ? slots.get(arrangement.focus) : undefined;
-    focused?.frame.present(!document.hidden, !document.hidden && (!covering || covering === arrangement.focus));
+    focused?.frame.present(!document.hidden && !overlayActive, !document.hidden && (!covering || covering === arrangement.focus));
     area.toggleAttribute("data-covering", Boolean(covering));
     strip.update();
     refreshNavigation();
@@ -408,6 +419,15 @@ export function mountShell(options: ShellOptions): Shell {
     phone: () => narrow.matches,
     activeSection() { const place = layout.current().current; return "section" in place ? place.section : undefined; },
     sidebarOpen: () => sidebarOpen,
+    sections: sectionsForNavigation,
+    refresh: render,
+    setOverlayActive(active) {
+      overlayActive = active;
+      if (active) setCapture();
+      render();
+      const id = layout.active().focus;
+      if (!active && id) slots.get(id)?.frame.focus();
+    },
     focused: () => layout.active().focus,
     shown() {
       const id = layout.active().focus;

@@ -31,3 +31,11 @@ test("reserved or malformed paths never match a generic window", () => {
   expect(parseAddress(views, "#/workspaces/work")).toEqual({ workspace: "work" });
   expect(formatAddress(views, { section: "console", target: { section: "console", kind: "new-terminal", ref: "host" } })).toBeUndefined();
 });
+
+test("a workspace can open to a stable window slot", () => {
+  const views = registry();
+  const address = { workspace: "work", slot: "win" };
+  const hash = formatAddress(views, address);
+  expect(hash).toBe("#/workspaces/work/window/win");
+  expect(parseAddress(views, hash!)).toEqual(address);
+});

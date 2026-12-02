@@ -31,7 +31,7 @@ export interface PhoneHost {
   sidebarOpen(): boolean;
   back?(): boolean;
   canGoBack?(): boolean;
-  quickTerminal?(): void;
+  quickTerminal?: (() => void) | undefined;
   actions?(): readonly CapsuleAction[];
   resized?(px: number): void;
 }

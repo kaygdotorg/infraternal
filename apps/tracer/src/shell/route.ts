@@ -3,7 +3,7 @@
 import type { WindowRegistry, WindowRoute, WindowTarget } from "./registry";
 
 /** An address can name a section, a window within a section, or a saved workspace. */
-export type ShellAddress = { section: string; target?: WindowTarget } | { workspace: string };
+export type ShellAddress = { section: string; target?: WindowTarget } | { workspace: string; slot?: string };
 
 /** Matches an exact static suffix and optionally one stable resource ID. */
 export function suffixRoute(prefix: readonly string[], ref: "none" | "required" | "optional" = "none"): WindowRoute {
@@ -20,7 +20,10 @@ export function suffixRoute(prefix: readonly string[], ref: "none" | "required" 
 
 /** Writes an address using one encoding pass per segment. Undefined marks an unavailable or transient target. */
 export function formatAddress(registry: WindowRegistry, address: ShellAddress): string | undefined {
-  if ("workspace" in address) return `#/workspaces/${encodeURIComponent(address.workspace)}`;
+  if ("workspace" in address) {
+    const base = `#/workspaces/${encodeURIComponent(address.workspace)}`;
+    return address.slot ? `${base}/window/${encodeURIComponent(address.slot)}` : base;
+  }
   const base = `#/${encodeURIComponent(address.section)}`;
   if (!address.target) return base;
   const route = registry.get(address.target)?.route;
@@ -38,7 +41,12 @@ export function parseAddress(registry: WindowRegistry, hash: string): ShellAddre
   catch { return undefined; }
   const [section, ...suffix] = parts;
   if (!section || suffix.some((part) => !part)) return undefined;
-  if (section === "workspaces") return suffix.length === 1 && suffix[0] ? { workspace: suffix[0] } : undefined;
+  if (section === "workspaces") {
+    const [workspace, window, slot] = suffix;
+    if (suffix.length === 1 && workspace) return { workspace };
+    if (suffix.length === 3 && workspace && window === "window" && slot) return { workspace, slot };
+    return undefined;
+  }
   const definitions = registry.inSection(section);
   if (definitions.length === 0) return undefined;
   let target: WindowTarget | undefined;

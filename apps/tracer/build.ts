@@ -62,6 +62,7 @@ await Promise.all([
   cp("canvas.css", `${dist}/canvas.css`),
   cp("shell.css", `${dist}/shell.css`),
   cp("shell-tokens.css", `${dist}/shell-tokens.css`),
+  cp("shell-workspaces.css", `${dist}/shell-workspaces.css`),
   cp("../../packages/ui/shell.css", `${dist}/ui-shell.css`),
   cp("clusters.css", `${dist}/clusters.css`),
   cp("mesh.css", `${dist}/mesh.css`),

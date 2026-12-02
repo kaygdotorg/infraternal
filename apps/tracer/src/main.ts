@@ -23,6 +23,7 @@ import { recoveryUiEnabled } from "./recovery-ui";
 import type { HumanTrace, PerformanceProbe, ProbeTraceSample } from "./perf-probe.on-demand";
 import { onDemand } from "./on-demand";
 import { deferredStylesReady } from "./deferred-styles";
+import { appShellEnabled } from "./shell/preferences";
 import { loadPhoneContext } from "./canvas/toolbar/phone-context-loader";
 // Ghostty and its WASM are fetched only once an authenticated user reaches the terminal.
 import type { TerminalClient } from "./terminal";
@@ -593,12 +594,13 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   // The canvas is the product screen. The test double's plain page and the latency probe keep the single
   // terminal screen: the terminal specs and the probe drive that one terminal.
   const useCanvas = (!mockMode || productTestMode) && !probeMode;
+  const showShell = useCanvas && appShellEnabled();
   const scrollbackLimit = mockMode ? testScrollbackLimit(query.get("scrollback")) : undefined;
   let screen: import("./core-screen").CoreScreen | undefined;
   // Start every signed-in module, the terminal engine and the deferred canvas styles in parallel instead of chaining them (#573).
   const coreScreenPromise = import("./core-screen");
   const productCanvasPromise = useCanvas ? import("./canvas/product") : undefined;
-  const phoneContextPromise = useCanvas || (clustersMode && query.get("contextbar") === "1") ? loadPhoneContext() : undefined;
+  const phoneContextPromise = (useCanvas && !showShell) || (clustersMode && query.get("contextbar") === "1") ? loadPhoneContext() : undefined;
   const terminalPromise = import("./terminal");
   void terminalPromise.then(({ TerminalClient }) => TerminalClient.warmEngine()).catch(() => undefined);
   const font = initialFont(activeUserId);
@@ -683,6 +685,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
         : undefined;
       if (generation !== sessionGeneration) return;
       const mounted = await mountProductCanvas(screen, {
+        showShell,
         ...(phoneContext ? { phoneContext } : {}),
         host: { name: hostName },
         accountId: activeUserId ?? "account",

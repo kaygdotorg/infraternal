@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/** Composes the signed-in shell from the same live services used by the product canvas. */
+import { readLocal, writeLocal } from "../../../../packages/ui/src/local-pref";
+import type { CoreScreen, PaletteEntry } from "../core-screen";
+import type { MuxConnection } from "../connection";
+import { createSearchIndex } from "../search";
+import type { SettingsPanelContext } from "../canvas/views/settings-body.on-demand";
+import type { RowsSource } from "../canvas/settings-rows/source";
+import type { MeshSource } from "../canvas/mesh/source";
+import { mountShellAppearance } from "./appearance";
+import { mountShellBackdrop } from "./backdrop.on-demand";
+import { mountShell, type Shell } from "./index";
+import { createShellLayout, mountShellStrip } from "./layout";
+import { mountShellPhone } from "./phone";
+import { createWindowRegistry } from "./registry";
+import { addHostTarget, registerAddHosts, type AddHostServices } from "./sections/add-host";
+import { registerConnection, type ConnectionSource } from "./sections/connection";
+import { consoleNavigation, registerConsole, type ConsoleServices } from "./sections/console";
+import { registerMesh } from "./sections/mesh";
+import { mountQuickTerminal, type QuickTerminalController } from "./sections/quick-terminal";
+import { registerSettings } from "./sections/settings";
+import { bindWorkspaceTransport, type EncryptedWorkspaceBinding } from "./workspaces";
+
+/** Account-owned product dependencies. Both surfaces use one socket and session inventory. */
+export interface ProductShellServices {
+  readonly core: CoreScreen;
+  readonly person?: { name: string; username: string };
+  readonly connection: MuxConnection;
+  readonly connectionSource: ConnectionSource;
+  readonly console: ConsoleServices;
+  readonly addHosts: AddHostServices;
+  readonly mesh: MeshSource;
+  readonly peopleAdmin: boolean;
+  readonly settings: SettingsPanelContext["adapters"];
+  readonly rows: RowsSource;
+  readonly workspace?: EncryptedWorkspaceBinding;
+}
+
+/** Load shell styles in cascade order and release them when the owner leaves this frame. */
+export async function loadShellStyles(): Promise<() => void> {
+  const files = ["shell-tokens.css", "ui-shell.css", "shell.css", "shell-workspaces.css"];
+  const entries = files.map((name) => {
+    const link = Object.assign(document.createElement("link"), { rel: "stylesheet", href: `./${name}` });
+    const ready = new Promise<void>((resolve, reject) => {
+      link.addEventListener("load", () => resolve(), { once: true });
+      link.addEventListener("error", () => reject(new Error(`Couldn't load ${name}.`)), { once: true });
+    });
+    document.head.append(link);
+    return { link, ready };
+  });
+  /** Only this mount's sheets are removed, leaving the common product styling in place. */
+  const dispose = (): void => { for (const { link } of entries) link.remove(); };
+  try { await Promise.all(entries.map(({ ready }) => ready)); }
+  catch (error) { dispose(); throw error; }
+  return dispose;
+}
+
+/** Resolves rem tokens on the same UI scale that the live frame uses. */
+function cssPixels(element: HTMLElement, name: string, fallback: number): number {
+  const raw = getComputedStyle(element).getPropertyValue(name).trim();
+  const value = Number.parseFloat(raw);
+  if (!Number.isFinite(value)) return fallback;
+  return raw.endsWith("rem") ? value * Number.parseFloat(getComputedStyle(document.documentElement).fontSize) : value;
+}
+
+/** Creates the frame, registers live views and retains only event-driven subscriptions. */
+export function mountProductShell(services: ProductShellServices): Shell {
+  const { core, connection, mesh } = services;
+  const registry = createWindowRegistry();
+  const layout = createShellLayout();
+  let shell: Shell | undefined;
+  let quick: QuickTerminalController | undefined;
+  let windowEdges: "lines" | "cards" = readLocal("tracer.shell.edges") === "cards" ? "cards" : "lines";
+  let settleWorkspace: (() => void) | undefined;
+  const restored = services.workspace ? new Promise<void>((resolve) => { settleWorkspace = resolve; }) : undefined;
+  const stopWorkspace = services.workspace ? bindWorkspaceTransport(layout, connection, services.workspace, (status, message) => {
+    if (status !== "loading") settleWorkspace?.();
+    if (message) core.toast.show({ message, tone: "error" });
+  }) : undefined;
+  registerConsole(registry, services.console);
+  registerMesh(registry, { core, mesh, actions: connection, peopleAdmin: services.peopleAdmin });
+  registerAddHosts(registry, services.addHosts);
+  const stopSettings = registerSettings(registry, {
+    core, toast: core.toast, adapters: services.settings, rows: services.rows, createSearchIndex,
+    open: (target, where) => shell?.open(target, where),
+    refreshNavigation: () => shell?.refreshNavigation(),
+    windowEdges: {
+      get: () => windowEdges,
+      set(value) { windowEdges = value; writeLocal("tracer.shell.edges", value); shell?.refresh(); },
+    },
+  });
+  registerConnection(registry, services.connectionSource);
+
+  const mounted = mountShell({
+    core, registry, layout, ...(services.person ? { person: services.person } : {}),
+    ...(restored ? { restored } : {}),
+    windowEdges: () => windowEdges,
+    navigation: () => consoleNavigation(services.console),
+    createStrip: (host) => mountShellStrip({
+      ...host, layout,
+      gap: () => windowEdges === "cards" ? cssPixels(core.stage, "--sh-window-gap", 12) : 0,
+      inset: () => windowEdges === "cards" ? cssPixels(core.stage, "--sh-window-gap", 12) : 0,
+      minWidth: (item) => registry.get(item.target)?.interactive
+        ? cssPixels(core.stage, "--sh-min-terminal", 400) : cssPixels(core.stage, "--sh-min-details", 320),
+      minHeight: () => cssPixels(core.stage, "--sh-min-window-height", 140),
+      refuse: (message) => { core.toast.show({ message, tone: "error" }); },
+    }),
+  });
+  shell = mounted;
+  const stopAppearance = mountShellAppearance(core.stage);
+  const stopBackdrop = mountShellBackdrop(core.stage);
+  const phone = mountShellPhone({
+    ...mounted,
+    isTerminal: (target) => Boolean(target.closest(".terminal-host")),
+    search: () => core.showPalette(),
+    get quickTerminal() { return quick?.available() ? () => quick?.toggle("pointer") : undefined; },
+    resized: (px) => mounted.root.style.setProperty("--sh-dock-height", `${px}px`),
+  });
+  mounted.root.append(phone.root);
+  const stopPhone = mounted.onChange(() => phone.update());
+  /** The phone and palette read the latest navigation model only after a data event. */
+  const refreshNavigation = (): void => { mounted.refreshNavigation(); phone.update(); core.refreshPalette(); };
+  quick = mountQuickTerminal({
+    stage: mounted.root, phone: mounted.phone, open: mounted.open, link: mounted.link,
+    report: (message, error) => { core.toast.show({ message, ...(error ? { tone: "error" } : {}) }); },
+    setOverlayActive: mounted.setOverlayActive, refreshNavigation,
+  }, services.console);
+  const offNavigation = [
+    services.console.sessions.onChange(refreshNavigation),
+    services.console.inventory.onChange(refreshNavigation),
+    mesh.onChange(refreshNavigation),
+    services.console.appWindows?.onChange(refreshNavigation),
+  ];
+  const offPalette = core.addPaletteProvider((): PaletteEntry[] => [
+    ...consoleNavigation(services.console).map(({ label, target, icon }) => ({
+      group: "Console", title: label, label, hint: "", glyph: "›",
+      ...(icon ? { icon } : {}),
+      open: (where: import("./registry").WindowPlacement) => mounted.open(target, where),
+    })),
+    { group: "Machines", title: "Add hosts", label: "Add hosts", hint: "", glyph: "+", open: (where) => mounted.open(addHostTarget, where) },
+    ...(quick?.available() ? [{ group: "Console", title: "Quick Terminal", label: "Quick Terminal", hint: "", glyph: "›", open: () => quick?.toggle("keyboard") }] : []),
+  ]);
+  phone.update();
+
+  return {
+    ...mounted,
+    dispose() {
+      offPalette();
+      for (const off of offNavigation) off?.();
+      stopPhone();
+      phone.dispose();
+      quick?.dispose();
+      stopSettings();
+      stopWorkspace?.();
+      stopBackdrop();
+      stopAppearance();
+      mounted.dispose();
+      shell = undefined;
+    },
+  };
+}
