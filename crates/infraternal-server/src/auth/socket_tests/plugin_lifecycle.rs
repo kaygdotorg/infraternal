@@ -615,6 +615,33 @@ fn mesh_destructive_metadata_matches_frozen_confirmation_requirements() {
     );
 }
 
+/// A Mesh write either runs inside the admin window or is on this short list of writes that need
+/// no new tap, so a new action cannot slip past the passkey rule unnoticed (#733).
+/// `mesh.node.enroll` adds a machine, not a rule; keys without a host are tracked in #722.
+#[test]
+fn mesh_writes_without_the_admin_window_are_a_closed_list() {
+    let mut open: Vec<_> = infraternal_plugin_mesh::descriptor::ACTIONS
+        .iter()
+        .filter(|action| {
+            action.effect != infraternal_plugin_api::Effect::Read
+                && !infraternal_plugin_mesh::descriptor::needs_admin_window(action)
+        })
+        .map(|action| action.id)
+        .collect();
+    open.sort_unstable();
+    assert_eq!(
+        open,
+        vec![
+            "mesh.node.enroll",
+            "mesh.node.observe",
+            "mesh.node.rename",
+            "mesh.route.decline",
+            "mesh.tag.create",
+            "mesh.tag.rename",
+        ]
+    );
+}
+
 /// Subscription snapshots may precede the result of a call on the shared control stream.
 #[tokio::test]
 async fn plugin_exchange_correlates_results_after_subscription_events() {
