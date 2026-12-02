@@ -617,16 +617,21 @@ fn mesh_destructive_metadata_matches_frozen_confirmation_requirements() {
     );
 }
 
-/// Keep the Mesh writes with neither an admin window nor an exact tap on a closed list (#733).
-/// Enrolling a machine needs no rule change. Keys without a host are tracked in #722.
+/// Keep the Mesh-local writes with no passkey policy on a closed list (#733).
+/// Governed Publish writes use their own policy and have separate adapter tests.
 #[test]
 fn mesh_writes_without_passkey_policy_are_a_closed_list() {
-    let mut open: Vec<_> = infraternal_plugin_mesh::descriptor::ACTIONS
+    use infraternal_plugin_mesh::descriptor::{ACTIONS, PUBLISH_ACTIONS, needs_admin_window};
+
+    let mut open: Vec<_> = ACTIONS
         .iter()
         .filter(|action| {
             action.effect != infraternal_plugin_api::Effect::Read
                 && !action.fresh_passkey
-                && !infraternal_plugin_mesh::descriptor::needs_admin_window(action)
+                && !needs_admin_window(action)
+                && !PUBLISH_ACTIONS
+                    .iter()
+                    .any(|publish| publish.id == action.id)
         })
         .map(|action| action.id)
         .collect();
