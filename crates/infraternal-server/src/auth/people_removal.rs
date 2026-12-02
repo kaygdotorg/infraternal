@@ -300,9 +300,12 @@ impl Delivery {
         let Some(job) = next else { return Ok(()) };
         let report = self.report(&job).await?;
         if let Some(report) = report {
-            sqlx::query("UPDATE people_login_cleanup SET report=? WHERE person=? AND host=? AND report IS NULL")
+            let written = sqlx::query("UPDATE people_login_cleanup SET report=? WHERE person=? AND host=? AND report IS NULL")
                 .bind(serde_json::to_string(&report)?).bind(job.person).bind(job.host)
                 .execute(&self.store.0).await?;
+            if written.rows_affected() > 0 {
+                self.store.3.publish();
+            }
         }
         Ok(())
     }

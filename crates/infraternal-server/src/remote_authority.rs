@@ -445,6 +445,7 @@ impl EnrollmentStore {
             .bind(person.to_string())
             .fetch_one(&mut *transaction)
             .await?;
+        let mut stored_report = false;
         if pending {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -474,6 +475,7 @@ impl EnrollmentStore {
                 let rootless = mode.as_deref() != Some("rootful");
                 let report = report.clone().decided(rootless);
                 crate::access_report::store(&mut transaction, host, person, &report, now).await?;
+                stored_report = true;
             }
         }
         if pending && answer.is_none() {
@@ -500,7 +502,7 @@ impl EnrollmentStore {
         sqlx::query("DELETE FROM remote_host_bootstrap WHERE host_id=? AND EXISTS(SELECT 1 FROM remote_host_removals r WHERE r.host_id=remote_host_bootstrap.host_id) AND EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=remote_host_bootstrap.host_id AND q.person_id=? AND q.confirmed=1)")
             .bind(host.as_bytes().as_slice()).bind(person.to_string())
             .execute(&mut *transaction).await?;
-        transaction.commit().await?;
+        self.3.commit(transaction, stored_report).await?;
         self.1.tombstoned(host);
         self.publish_revoked_authority().await;
         self.2.publish();

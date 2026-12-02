@@ -278,7 +278,15 @@ impl Removal {
         if !session.owner {
             return Err(crate::auth::Error::Denied);
         }
-        Ok(crate::access_report::dismiss(&self.pool, &session.user_id, host, person, now).await?)
+        Ok(crate::access_report::dismiss(
+            &self.pool,
+            &self.auth.access_reports_events,
+            &session.user_id,
+            host,
+            person,
+            now,
+        )
+        .await?)
     }
 
     /// Remove the host a review from this session's dry run named. A review for another host

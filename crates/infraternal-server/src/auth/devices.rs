@@ -475,7 +475,11 @@ impl Auth {
         .bind(approval.lifetime)
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
+        let device_waiting = approval.kind == "join_machine"
+            && join_mode(approval.request).as_deref() == Some("device");
+        self.waiting_devices_events
+            .commit(tx, device_waiting)
+            .await?;
         for (network, _) in SOURCE_CAPS.networks(source) {
             sources.0.entry(network).or_default().push(expires);
         }
@@ -718,7 +722,12 @@ impl Auth {
             now,
         )
         .await?;
-        tx.commit().await?;
+        self.waiting_devices_events
+            .commit(
+                tx,
+                kind == "join_machine" && mode.as_deref() == Some("device"),
+            )
+            .await?;
         if kind == "join_machine" {
             self.join_approval_changes.publish(&poll_hash, None);
         }
@@ -743,7 +752,7 @@ impl Auth {
         let code_hash = target.code_hash();
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT device,scopes,kind,request_json,lifetime FROM approvals \
+            "SELECT device,scopes,kind,request_json,lifetime,inspect_attempts FROM approvals \
              WHERE code_hash=? AND expires>? \
              AND (kind='sign_in' OR (kind='join_machine' AND user_id IS NULL \
              AND inspect_attempts<?))",
@@ -803,7 +812,12 @@ impl Auth {
             }
             _ => return Err(Error::Invalid),
         };
-        tx.commit().await?;
+        let removed_from_waiting = kind == "join_machine"
+            && join_mode(request_json.as_deref()).as_deref() == Some("device")
+            && row.get::<i64, _>("inspect_attempts") == JOIN_INSPECTIONS - 1;
+        self.waiting_devices_events
+            .commit(tx, removed_from_waiting)
+            .await?;
         Ok(value)
     }
 
