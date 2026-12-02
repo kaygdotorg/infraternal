@@ -420,6 +420,8 @@ pub async fn program_status(
 ///
 /// Read `Frame::SessionLabel` on the returned peer with `Reader`. This connection
 /// cannot affect terminal geometry, output credit or typing ownership.
+/// Only the session owner can receive these OS-derived labels. Callers must
+/// check ownership before subscribing on someone's behalf.
 ///
 /// # Errors
 /// Returns authentication, handshake or write errors.

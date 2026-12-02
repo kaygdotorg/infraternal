@@ -9,8 +9,10 @@ use base64::{
 };
 use serde::{Deserialize, Serialize};
 
-/// The minimum record capacity required by the protocol, bounded per PTY.
+/// The record count limit per PTY, also subject to the retained byte budget.
 pub const MAX_RECORDS: usize = 64;
+/// Retained records and the scanner's capture buffer together use at most 64 KiB.
+const RECORD_BYTES: usize = 64 * 1024 - MAX_SEQUENCE;
 /// Includes OSC introducer, command, separator and terminator.
 pub const MAX_SEQUENCE: usize = 4096;
 /// A fixed reply cannot disclose terminal records or program-controlled text.
@@ -37,6 +39,14 @@ pub struct Record {
     pub msg: Option<String>,
 }
 impl Record {
+    /// Include allocated string capacity (base64 decoding may reserve spare bytes).
+    fn text_bytes(&self) -> usize {
+        self.id.capacity()
+            + self.app.as_ref().map_or(0, String::capacity)
+            + self.title.as_ref().map_or(0, String::capacity)
+            + self.msg.as_ref().map_or(0, String::capacity)
+    }
+
     /// Validate decoded metadata using the same limits as terminal reports.
     #[must_use]
     pub fn valid(&self) -> bool {
@@ -240,6 +250,7 @@ pub fn parse(body: &[u8], sequence_len: usize) -> Option<Report> {
 #[derive(Default)]
 pub struct Records {
     records: Vec<Record>,
+    text_bytes: usize,
 }
 impl Records {
     /// Borrow the current bounded records without allocating a snapshot.
@@ -259,28 +270,69 @@ impl Records {
             .collect()
     }
 
-    /// Apply only validated input; repeated updates move their id to the tail.
+    /// Count the retained heap, including empty slots in the record vector.
+    #[cfg(all(feature = "process-per-user", target_os = "linux"))]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.records.capacity() * std::mem::size_of::<Record>() + self.text_bytes
+    }
+
+    /// Apply only validated input. Replace a matching id and evict oldest first
+    /// under byte or slot pressure, so a new valid report always gets a slot.
     pub fn apply(&mut self, report: Report) {
         match report {
             Report::Query => (),
-            Report::Clear(id) => self.records.retain(|r| !descendant(&r.id, &id)),
+            Report::Clear(id) => self.retain(|r| !descendant(&r.id, &id)),
             Report::Replace(record) => {
-                self.records.retain(|r| r.id != record.id);
-                if self.records.len() == MAX_RECORDS {
-                    self.records.remove(0);
+                self.retain(|r| r.id != record.id);
+                let bytes = record.text_bytes();
+                // Charge all possible row slots even while the vector is small.
+                // This also leaves room for growth without a second eviction pass.
+                let text_cap = RECORD_BYTES - MAX_RECORDS * std::mem::size_of::<Record>();
+                if bytes > text_cap {
+                    return;
+                }
+                let overflow =
+                    self.text_bytes + bytes > text_cap || self.records.len() == MAX_RECORDS;
+                if overflow {
+                    let mut evicted = 0;
+                    while self.text_bytes + bytes > text_cap
+                        || self.records.len() - evicted == MAX_RECORDS
+                    {
+                        self.text_bytes -= self.records[evicted].text_bytes();
+                        evicted += 1;
+                    }
+                    self.records.drain(..evicted);
+                }
+                if self.records.len() == self.records.capacity() {
+                    let capacity = (self.records.capacity() * 2).clamp(4, MAX_RECORDS);
+                    self.records.reserve_exact(capacity - self.records.len());
                 }
                 self.records.push(record);
+                self.text_bytes += bytes;
             }
         }
     }
+
+    /// Keep the heap ledger in step with deletions, including repeated updates.
+    fn retain(&mut self, mut keep: impl FnMut(&Record) -> bool) {
+        self.records.retain(|record| {
+            let retained = keep(record);
+            if !retained {
+                self.text_bytes -= record.text_bytes();
+            }
+            retained
+        });
+    }
+
     /// RIS removes all records. DECSTR and screen switches do not call this.
     pub fn reset(&mut self) {
-        self.apply(Report::Clear(String::new()));
+        self.records.clear();
+        self.text_bytes = 0;
     }
+
     /// Prompt and owned-process exit retire transient states, retaining results.
     pub fn prompt_or_exit(&mut self) {
-        self.records
-            .retain(|r| !matches!(r.state, State::Working | State::Blocked));
+        self.retain(|r| !matches!(r.state, State::Working | State::Blocked));
     }
     /// App inheritance is resolved at read time so later ancestor updates apply.
     #[must_use]

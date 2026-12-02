@@ -186,3 +186,22 @@ fn decoded_metadata_obeys_report_invariants() {
     record.id = "a//b".into();
     assert!(!record.valid());
 }
+
+/// Dense records remain within the aggregate retained-memory budget.
+#[test]
+fn j1692_dense_reports_are_bounded() {
+    let mut store = Records::default();
+    let message = STANDARD.encode([b'x'; 2048]);
+    for id in 0..MAX_RECORDS {
+        let body = format!("state=done:id={id}:msg={message}");
+        store.apply(parse(body.as_bytes(), body.len() + 8).unwrap());
+    }
+    let heap = store.records.capacity() * std::mem::size_of::<Record>()
+        + store
+            .records()
+            .iter()
+            .map(|record| record.id.capacity() + record.msg.as_ref().unwrap().capacity())
+            .sum::<usize>();
+    assert!(heap <= 64 * 1024, "retained {heap} bytes");
+    assert_eq!(store.records().last().unwrap().id, "63");
+}

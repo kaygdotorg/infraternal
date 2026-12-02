@@ -4,11 +4,11 @@
 use crate::frame::SessionLabel;
 use nix::{
     sys::termios::tcgetsid,
-    unistd::{Pid, Uid, User, getsid, tcgetpgrp},
+    unistd::{Pid, getsid, tcgetpgrp},
 };
 use std::{
     fs::File,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -16,6 +16,8 @@ use std::{
 /// The report request is the only caller, so quiet PTYs schedule no work.
 #[derive(Default)]
 pub(crate) struct LabelSampler {
+    /// Account home resolved once at PTY startup, before either pump runs.
+    home: PathBuf,
     /// Last attempted operating-system lookup, even if it failed.
     at: Option<Instant>,
     /// Last report, replaced when the foreground process disappears.
@@ -23,40 +25,48 @@ pub(crate) struct LabelSampler {
 }
 
 impl LabelSampler {
+    /// Start with the startup account's home directory.
+    pub(crate) fn new(home: PathBuf) -> Self {
+        Self {
+            home,
+            ..Self::default()
+        }
+    }
+
     /// Read the current short labels within the sampling budget.
-    pub(crate) fn report(
-        &mut self,
-        master: &File,
-        uid: u32,
-        login_shell: bool,
-    ) -> Option<&SessionLabel> {
+    pub(crate) fn report(&mut self, master: &File, login_shell: bool) -> Option<&SessionLabel> {
         let now = Instant::now();
-        self.refresh(now, || read(master, uid, login_shell));
+        self.refresh(now, |home| read(master, home, login_shell));
         self.value.as_ref()
     }
 
+    /// Account path plus cached label storage for the shared host ledger.
+    #[cfg(all(feature = "process-per-user", target_os = "linux"))]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.home.capacity() + self.value.as_ref().map_or(0, SessionLabel::allocated_bytes)
+    }
+
     /// Throttle before doing any OS work, including a lookup with no result.
-    fn refresh(&mut self, now: Instant, lookup: impl FnOnce() -> Option<SessionLabel>) {
+    fn refresh(&mut self, now: Instant, lookup: impl FnOnce(&Path) -> Option<SessionLabel>) {
         if self
             .at
             .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1))
         {
             self.at = Some(now);
-            self.value = lookup();
+            self.value = lookup(&self.home);
         }
     }
 }
 
 /// Confirm the process belongs to this PTY's session before and after inspecting it.
-fn read(master: &File, uid: u32, login_shell: bool) -> Option<SessionLabel> {
+fn read(master: &File, home: &Path, login_shell: bool) -> Option<SessionLabel> {
     let session = tcgetsid(master).ok()?;
     let group = tcgetpgrp(master).ok()?;
     if group.as_raw() <= 0 || getsid(Some(group)).ok()? != session {
         return None;
     }
 
-    let user = User::from_uid(Uid::from_raw(uid)).ok()??;
-    let label = platform::read(group, login_shell && group == session, &user.dir)?;
+    let label = platform::read(group, login_shell && group == session, home)?;
 
     (tcgetpgrp(master).ok()? == group && getsid(Some(group)).ok()? == session).then_some(label)
 }
@@ -212,11 +222,11 @@ mod tests {
     fn status_label_budget_includes_failed_attempts() {
         let mut sampler = LabelSampler::default();
         let start = Instant::now();
-        sampler.refresh(start, || None);
-        sampler.refresh(start + Duration::from_millis(999), || {
+        sampler.refresh(start, |_| None);
+        sampler.refresh(start + Duration::from_millis(999), |_| {
             panic!("looked up too soon")
         });
-        sampler.refresh(start + Duration::from_secs(1), || {
+        sampler.refresh(start + Duration::from_secs(1), |_| {
             Some(SessionLabel {
                 program: None,
                 folder: "/".into(),

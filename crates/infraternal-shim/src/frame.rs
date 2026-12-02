@@ -57,6 +57,12 @@ pub struct SessionLabel {
 }
 
 impl SessionLabel {
+    /// Heap retained by the two short labels.
+    #[cfg(all(feature = "process-per-user", target_os = "linux"))]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.folder.capacity() + self.program.as_ref().map_or(0, String::capacity)
+    }
+
     /// Prefer the person's chosen name, then the foreground program, then the folder.
     #[must_use]
     pub fn name<'a>(&'a self, chosen: Option<&'a str>) -> &'a str {

@@ -102,11 +102,15 @@ pub(crate) fn adopt(
         }
         Err(error) => return Err(error),
     }
+    let user = User::from_uid(Uid::from_raw(uid))
+        .map_err(io::Error::from)?
+        .ok_or_else(|| io::Error::other("target uid has no login account"))?;
     Ok(crate::pty::Pty {
         master,
         child: crate::child::OwnedChild::login(peer),
         program_status: crate::status_scanner::StatusScanner::default(),
-        session_label: crate::process_label::LabelSampler::default(),
+        session_label: crate::process_label::LabelSampler::new(user.dir),
+        capability_reply: None,
     })
 }
 

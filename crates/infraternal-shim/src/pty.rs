@@ -180,6 +180,8 @@ pub struct Pty {
     pub(crate) program_status: crate::status_scanner::StatusScanner,
     /// The shared sampling budget for all readers of this PTY's live labels.
     pub(crate) session_label: crate::process_label::LabelSampler,
+    /// At most one fixed capability reply, tied to the foreground group.
+    pub(crate) capability_reply: Option<nix::unistd::Pid>,
 }
 
 /// Publish a staged directory without replacing even an empty destination.
@@ -754,7 +756,8 @@ impl Pty {
             master,
             child: crate::child::OwnedChild::Local(child),
             program_status: crate::status_scanner::StatusScanner::default(),
-            session_label: crate::process_label::LabelSampler::default(),
+            session_label: crate::process_label::LabelSampler::new(user.dir),
+            capability_reply: None,
         })
     }
 
@@ -806,7 +809,8 @@ impl Pty {
             master,
             child,
             program_status: crate::status_scanner::StatusScanner::default(),
-            session_label: crate::process_label::LabelSampler::default(),
+            session_label: crate::process_label::LabelSampler::new(user.dir),
+            capability_reply: None,
         })
     }
     pub fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> io::Result<()> {

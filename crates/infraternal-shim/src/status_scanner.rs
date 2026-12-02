@@ -17,8 +17,6 @@ enum Scan {
     OscEscape,
     /// Consume an unreadable string, including OSC-like bytes inside it.
     Opaque,
-    /// An opaque string ends on ST. RIS can also cancel it.
-    OpaqueEscape,
 }
 
 /// One bounded record store per live PTY. An ordinary output run allocates nothing.
@@ -35,6 +33,12 @@ pub(crate) struct StatusScanner {
 }
 
 impl StatusScanner {
+    /// Retained status memory, including the OSC capture buffer.
+    #[cfg(all(feature = "process-per-user", target_os = "linux"))]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.bytes.capacity() + self.records.allocated_bytes()
+    }
+
     /// Scan one live chunk. Each complete query asks the caller to queue a fixed reply.
     pub(crate) fn process(&mut self, mut bytes: &[u8], mut query: impl FnMut()) {
         while !bytes.is_empty() {
@@ -61,14 +65,10 @@ impl StatusScanner {
         match self.scan {
             Scan::Ground => self.scan = Scan::Escape,
             Scan::Escape => self.escape(byte),
-            Scan::Opaque if byte == 0x1b => self.scan = Scan::OpaqueEscape,
+            // Just as in the terminal, ESC ends an opaque string and is
+            // itself the start of a new escape, even if its next byte is not ST.
+            Scan::Opaque if byte == 0x1b => self.scan = Scan::Escape,
             Scan::Opaque => {}
-            Scan::OpaqueEscape => match byte {
-                b'\\' => self.scan = Scan::Ground,
-                b'c' => self.reset(),
-                0x1b => {}
-                _ => self.scan = Scan::Opaque,
-            },
             Scan::Osc => match byte {
                 7 => return self.complete(3),
                 0x1b => self.scan = Scan::OscEscape,
@@ -78,7 +78,11 @@ impl StatusScanner {
             Scan::OscEscape if byte == b'\\' => return self.complete(4),
             Scan::OscEscape => {
                 self.bytes.clear();
-                self.escape(byte);
+                if byte == 7 {
+                    self.scan = Scan::Ground;
+                } else {
+                    self.escape(byte);
+                }
             }
         }
         false
@@ -105,6 +109,10 @@ impl StatusScanner {
         if self.bytes.len() >= MAX_SEQUENCE - 3 {
             self.discarded = true;
             return;
+        }
+        if self.bytes.len() == self.bytes.capacity() {
+            let capacity = (self.bytes.capacity() * 2).clamp(8, MAX_SEQUENCE);
+            self.bytes.reserve_exact(capacity - self.bytes.len());
         }
         self.bytes.push(byte);
         if self.bytes.len() <= 5
@@ -155,7 +163,7 @@ mod tests {
     /// Every byte split has the same effects as a whole PTY chunk.
     #[test]
     fn status_scanner_retains_only_complete_reports() {
-        let input = b"plain\x1b]7501;state=working\x07\x1bP\x1b]7501;?\x07\x1b\\\x1b]7501;state=done:id=a\x1b\\\x1b]7501;?\x07\x1b]133;A\x07";
+        let input = b"plain\x1b]7501;state=working\x07\x1bPq]7501;?\x07\x1b\\\x1b]7501;state=done:id=a\x1b\\\x1b]7501;?\x07\x1b]133;A\x07";
         for split in 0..=input.len() {
             let mut scanner = StatusScanner::default();
             let mut replies = 0;
@@ -164,6 +172,31 @@ mod tests {
             assert_eq!(replies, 1, "split {split}");
             assert_eq!(scanner.records.records().len(), 1);
             assert_eq!(scanner.records.records()[0].id, "a");
+        }
+    }
+
+    /// ESC interrupts opaque control strings with the same boundary as the terminal.
+    #[test]
+    fn j1692_interrupted_control_string_starts_a_new_report() {
+        for prefix in [
+            b"\x1bPq".as_slice(),
+            b"\x1b_",
+            b"\x1b^",
+            b"\x1bX",
+            b"\x1b]0;title",
+        ] {
+            let suffix = b"\x1b]7501;state=done\x07";
+            for split in 0..=suffix.len() {
+                let mut scanner = StatusScanner::default();
+                scanner.process(prefix, || panic!("unexpected query"));
+                scanner.process(&suffix[..split], || panic!("unexpected query"));
+                scanner.process(&suffix[split..], || panic!("unexpected query"));
+                assert_eq!(
+                    scanner.records.records().len(),
+                    1,
+                    "{prefix:?}, split {split}"
+                );
+            }
         }
     }
 

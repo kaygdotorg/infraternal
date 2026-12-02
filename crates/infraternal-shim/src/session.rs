@@ -279,9 +279,25 @@ fn release_size_of_departed_typist<'a>(
 }
 
 impl Peer {
-    #[cfg(feature = "process-per-user")]
+    /// An in-flight status reply must reach the peer before exit retirement.
+    /// The same one-shot deadline bounds status and output delivery.
+    fn blocks_exit(&self) -> bool {
+        (self.cursor.is_some() && (!self.exited_sent || !self.pending.is_empty()))
+            || (self.caps == PROGRAM_STATUS && !self.pending.is_empty())
+    }
+
+    #[cfg(all(feature = "process-per-user", target_os = "linux"))]
     fn buffer_bytes(&self) -> usize {
-        self.decoder.allocated_bytes() + self.pending.capacity() + self.trailing.capacity()
+        self.decoder.allocated_bytes()
+            + self.pending.capacity()
+            + self.trailing.capacity()
+            + self.label_watch.as_ref().map_or(0, |watch| {
+                std::mem::size_of::<LabelWatch>()
+                    + watch
+                        .label
+                        .as_ref()
+                        .map_or(0, SessionLabel::allocated_bytes)
+            })
     }
     /// Capacity cannot hide a malformed range. Shared requests reserve space
     /// before acceptance; neither geometry nor durable ownership changes here.
@@ -331,7 +347,7 @@ impl Peer {
             None
         } else {
             pty.session_label
-                .report(&pty.master, config.uid, config.command.is_empty())
+                .report(&pty.master, config.command.is_empty())
         };
         if watch.label.as_ref() != label {
             let label = label.cloned();
@@ -666,6 +682,30 @@ mod input_ack_order_tests {
             label_watch: None,
         };
         (peer, client)
+    }
+
+    /// A blocked reply belongs to the group that was foreground at the query.
+    #[test]
+    fn j1692_capability_retry_drops_after_group_changes() {
+        let old = nix::unistd::Pid::from_raw(10);
+        let current = nix::unistd::Pid::from_raw(11);
+        let mut pending = Some(old);
+        settle_capability_reply(
+            &mut pending,
+            || Some(old),
+            |_| Err(io::ErrorKind::WouldBlock.into()),
+        )
+        .unwrap();
+        assert_eq!(pending, Some(old));
+        settle_capability_reply(
+            &mut pending,
+            || Some(current),
+            |_| {
+                panic!("stale reply reached new group");
+            },
+        )
+        .unwrap();
+        assert_eq!(pending, None);
     }
 
     /// Keep a fresh Ack before a wholly unsent flood frame and retain both exact wire frames.
@@ -1275,10 +1315,7 @@ fn run_configured(
                 || (drained
                     && !config.retain_output
                     && !owned
-                    && peers
-                        .iter()
-                        .filter(|p| p.cursor.is_some())
-                        .all(|p| p.exited_sent && p.pending.is_empty())))
+                    && !peers.iter().any(Peer::blocks_exit)))
         {
             #[cfg(feature = "host-login")]
             if !Uid::effective().is_root() && config.login_socket.is_none() {
@@ -1311,7 +1348,7 @@ fn run_configured(
                     p.pending.is_empty() && p.cursor.is_some_and(|seq| seq == ring.head())
                 }));
         let ready = {
-            let has_input = !input.is_empty();
+            let has_input = !input.is_empty() || can_write_capability(&pty, &peers, exit);
             // Stack slots preserve the allocation-free readiness loop. Disabled
             // PTYs are omitted because level-triggered HUP would otherwise spin.
             let mut fds: [PollFd<'_>; MAX_PEERS + 6] =
@@ -1495,7 +1532,7 @@ fn run_configured(
                 Err(e) => return Err(e),
             }
         }
-        if ready.2.contains(PollFlags::POLLOUT) {
+        if ready.2.contains(PollFlags::POLLOUT) && !input.is_empty() {
             {
                 let (first, second) = input.as_slices();
                 let bytes = if first.is_empty() { second } else { first };
@@ -1550,14 +1587,7 @@ fn run_configured(
                 }
             }
             if used > 0 {
-                scan_program_status(
-                    &mut pty,
-                    &bytes[..used],
-                    exit.is_none(),
-                    oldest.is_some(),
-                    &mut cursors,
-                    &mut input,
-                );
+                scan_program_status(&mut pty, &bytes[..used], exit.is_none());
                 terminal.process(&bytes[..used]);
                 ring.append(&bytes[..used])?;
                 // A prompt usually turns echo off just before printing itself.
@@ -1619,6 +1649,15 @@ fn run_configured(
                 p.attached = false;
                 release_size_of_departed_typist(&peers, &mut cursors);
             }
+        }
+        // A peer serviced above may have just typed into the PTY. Even when
+        // its immediate write filled the kernel queue, its remaining input
+        // must drain before a best-effort capability response.
+        if ready.2.contains(PollFlags::POLLOUT)
+            && input.is_empty()
+            && can_write_capability(&pty, &peers, exit)
+        {
+            flush_program_status_reply(&mut pty)?;
         }
         // Coexisting ordinary/shared sockets use the same durable input cursor.
         // Replacement stays within a mode, including legacy writer zero. Decide
@@ -1696,20 +1735,61 @@ fn stop_shell(
     Ok(false)
 }
 
-/// Observe only live PTY bytes, and queue replies outside the viewer's typing cursor.
-fn scan_program_status(
-    pty: &mut Pty,
-    bytes: &[u8],
-    live: bool,
-    reserved: bool,
-    cursors: &mut Inputs,
-    input: &mut VecDeque<u8>,
-) {
-    pty.program_status.process(bytes, || {
-        if live {
-            let _ = cursors.reply(reserved, crate::program_status::QUERY_REPLY, input);
+/// Observe live PTY output and coalesce capability queries to one fixed reply.
+fn scan_program_status(pty: &mut Pty, bytes: &[u8], live: bool) {
+    let mut queried = false;
+    pty.program_status.process(bytes, || queried = true);
+    if queried && live {
+        pty.capability_reply = nix::unistd::tcgetpgrp(&pty.master)
+            .ok()
+            .filter(|group| group.as_raw() > 0);
+    }
+}
+
+/// A reply owns no typing credit. Deferred user input still gets first choice.
+fn can_write_capability(pty: &Pty, peers: &[Peer], exit: Option<i32>) -> bool {
+    exit.is_none()
+        && pty.capability_reply.is_some()
+        && !peers
+            .iter()
+            .any(|p| p.deferred.is_some() || !p.trailing.is_empty())
+}
+
+/// Call only after human input has had its turn. Recheck the group at each
+/// attempt, including a retry after EAGAIN. A successful short write consumes
+/// the reply: a later foreground job or keystroke must never see its tail.
+fn flush_program_status_reply(pty: &mut Pty) -> io::Result<()> {
+    settle_capability_reply(
+        &mut pty.capability_reply,
+        || nix::unistd::tcgetpgrp(&pty.master).ok(),
+        |bytes| (&pty.master).write(bytes),
+    )
+}
+
+/// Keep only a blocked attempt for the same foreground process group.
+fn settle_capability_reply(
+    reply: &mut Option<nix::unistd::Pid>,
+    foreground: impl FnOnce() -> Option<nix::unistd::Pid>,
+    write: impl FnOnce(&[u8]) -> io::Result<usize>,
+) -> io::Result<()> {
+    let Some(group) = reply.take() else {
+        return Ok(());
+    };
+    if foreground() != Some(group) {
+        return Ok(());
+    }
+    match write(crate::program_status::QUERY_REPLY) {
+        Ok(_) => Ok(()),
+        Err(error)
+            if error.kind() == io::ErrorKind::WouldBlock
+                || error.kind() == io::ErrorKind::Interrupted =>
+        {
+            *reply = Some(group);
+            Ok(())
         }
-    });
+        Err(error) if error.raw_os_error() == Some(nix::libc::EIO) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Stop exactly at an unaccepted input frame; trailing wire belongs to this peer.
@@ -1799,7 +1879,7 @@ fn handle<'a>(
                 None
             } else {
                 pty.session_label
-                    .report(&pty.master, config.uid, config.command.is_empty())
+                    .report(&pty.master, config.command.is_empty())
                     .cloned()
             };
             p.label_watch = Some(Box::new(LabelWatch {
