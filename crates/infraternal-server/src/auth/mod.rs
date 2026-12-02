@@ -36,6 +36,8 @@ mod people_removal;
 pub(crate) use http::{AdmittedBrowserSession, refresh_api_cookie};
 mod recovery;
 mod recovery_rotation;
+/// Short-lived confirmation receipts for destructive actions.
+pub(crate) mod reviews;
 /// QR unlock of a signed-in device (#609, D419).
 #[cfg(feature = "secrets")]
 mod secrets_unlock;
@@ -265,6 +267,10 @@ pub struct Auth {
     recovery_changes: Arc<account_events::AccountEvents>,
     recovery_clock: Arc<recovery::Clock>,
     revocations: Arc<account_events::AccountEvents>,
+    /// Browser receipts are bound to the session that requested the key review.
+    key_reviews: Arc<Mutex<reviews::Reviews>>,
+    /// Pace key audit pruning on session-only traffic without an idle worker.
+    key_audit_pruned_at: Arc<std::sync::atomic::AtomicI64>,
     /// The CA router owns the authority. Auth clones must not keep that router alive.
     #[cfg(feature = "remote")]
     pub(crate) ca_administration:
@@ -371,6 +377,8 @@ impl Auth {
             recovery_changes: Arc::default(),
             recovery_clock,
             revocations: Arc::default(),
+            key_reviews: Arc::default(),
+            key_audit_pruned_at: Arc::default(),
             #[cfg(feature = "remote")]
             ca_administration: Arc::default(),
             setup_consumed: Arc::new(setup_consumed),

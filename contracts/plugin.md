@@ -99,7 +99,8 @@ file. A test fails if the file is stale.
 
 ### API key actions
 
-`keys.list` returns an object with a `keys` array. It requires `keys:read`.
+`keys.list` requires `keys:read` and returns up to 64 entries in `keys`.
+Pass `next_cursor` as `after` to get the next page.
 Each row has a one-way key ID, device name, scopes, effective expiry, and
 optional hard expiry. The caller sees active keys on their own account.
 Key metadata omits join history when the server has no recorded joins.
@@ -108,14 +109,15 @@ Key metadata omits join history when the server has no recorded joins.
 review the key name and effect. Confirm the name once. Send the same ID with
 `dry_run:false` and the review token. The token is single use, lasts 120
 seconds, and is bound to the caller and exact key ID. A retry can review
-the same ID. An inactive key causes no further change. A foreign or unknown
+the same ID. A confirmed revoke makes the key permanently inactive, even if
+a shorter lifetime policy already makes it unusable. A foreign or unknown
 ID returns 404.
 
 A same-origin session can use `POST /auth/api-list` and
-`POST /auth/api-revoke` for the same account. The revoke route takes
-`{"id":"…"}` for a review and `{"id":"…","confirm_name":"…"}` to commit.
-A live session may revoke even after the admin window expires. Key creation
-still needs its own passkey approval.
+`POST /auth/api-revoke` for the same account. Review and commit use the
+same input as the bearer action. The receipt is bound to the reviewing
+session and exact key ID. A live session may revoke after the admin window
+expires. Key creation still needs its own passkey approval.
 
 After a committed revoke, further uses of the key fail. Active bootstrap
 streams wake and check the key. The change and the audit receipt commit in

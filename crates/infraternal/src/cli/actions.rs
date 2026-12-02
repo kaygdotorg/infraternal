@@ -409,7 +409,13 @@ fn key_commands() -> [ActionDefinition; 2] {
         hosted_action(
             infraternal_plugin_api::KEYS_LIST,
             &["keys", "list"],
-            JsonSchema::empty_object(),
+            JsonSchema::object(
+                [(
+                    "after".to_owned(),
+                    JsonSchema::integer("Cursor from the previous page."),
+                )],
+                [],
+            ),
         ),
         hosted_action(
             infraternal_plugin_api::KEYS_REVOKE,
@@ -423,6 +429,10 @@ fn key_commands() -> [ActionDefinition; 2] {
                     (
                         "yes".to_owned(),
                         JsonSchema::boolean("Confirm the named revocation for scripts."),
+                    ),
+                    (
+                        "dry_run".to_owned(),
+                        JsonSchema::boolean("Review the key name and effect without revoking it."),
                     ),
                 ],
                 ["id".to_owned()],

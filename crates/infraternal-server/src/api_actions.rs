@@ -3,7 +3,8 @@
 use crate::{
     auth::{
         Auth,
-        keys::{self, KeyActor, KeyConfirmation},
+        keys::{self, KeyActor},
+        reviews::{REVIEW_TOKEN_SECONDS, ReviewRefusal, Reviews},
     },
     remote_removal::Removal,
     websocket::WebSocketState,
@@ -15,7 +16,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use base64::Engine as _;
 use bytes::Bytes;
 use infraternal_plugin_api::{ActionDef, DryRun, Effect, Operation, SocketHost};
 use infraternal_protocol::{Frame, decode_muxed_frame, encode_muxed_frame_into};
@@ -73,7 +73,7 @@ fn bearer_only(headers: &HeaderMap) -> Option<&str> {
 /// per call: they are counted in `api_read_audit`, one row per key, action and minute, and
 /// only that table has a row cap. Changing rows stay bounded by the per-key rate limit
 /// (at most 30 a minute per key) times the 90 days; denials by one a minute per key.
-pub(crate) const AUDIT_RETENTION_SECONDS: i64 = 90 * 86_400;
+pub(crate) const AUDIT_RETENTION_SECONDS: i64 = keys::KEY_AUDIT_AGE;
 const READ_AUDIT_MAX_ROWS: i64 = 100_000;
 /// No key action stays open this long: HTTP actions time out after 15 s, the bootstrap
 /// stream finishes its row as soon as the batch starts, and a removal request expires after
@@ -105,6 +105,7 @@ pub(crate) async fn prune_audit(pool: &SqlitePool, now: i64) -> Result<(), sqlx:
         .bind(READ_AUDIT_MAX_ROWS)
         .execute(&mut *tx)
         .await?;
+    keys::prune_key_activity(&mut tx, now).await?;
     // A dead key's `expires_at` is its expiry or revocation time. Past the audit bound no
     // row names it any more, and a later call with it is simply an unknown bearer.
     sqlx::query("DELETE FROM api_keys WHERE dead=1 AND expires_at<?")
@@ -157,42 +158,8 @@ impl RateLimit {
     }
 }
 
-/// How long a dry run's review token lets the real call follow it.
-const REVIEW_TOKEN_SECONDS: i64 = 120;
-/// Backstop for open reviews. Each key makes at most 30 calls a minute, so one key holds
-/// at most 60; a full table refuses new dry runs instead of evicting open reviews.
-const MAX_OPEN_REVIEWS: usize = 4096;
-
-/// D28, J154 P2-2: a destructive key action (`DryRun::Required`) runs only after its own dry
-/// run. The dry run returns a random review token. The real call presents it, and it is
-/// spent on that first presentation whatever the outcome.
-///
-/// Invariant: a token authorizes one real call by the same key, for the same action, with
-/// exactly the same input apart from `dry_run` and `review_token`, within
-/// `REVIEW_TOKEN_SECONDS`. Only the token's hash is held, in memory: a restart drops every
-/// open review, which only means running the dry run again.
-struct Review {
-    key_id: String,
-    action_id: &'static str,
-    binding: String,
-    expires: i64,
-}
-
-#[derive(Default)]
-struct Reviews {
-    open: HashMap<String, Review>,
-}
-
-/// Why a real call was refused; the code is the audit result and the JSON `error`.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ReviewRefusal {
-    /// No token: the caller skipped the dry run.
-    Required,
-    /// Unknown, already spent, expired, or bound to another key, action or input.
-    Invalid,
-}
-
 impl ReviewRefusal {
+    /// A stable refusal code for the client and the protected audit.
     fn code(&self) -> &'static str {
         match self {
             Self::Required => "review_required",
@@ -200,6 +167,7 @@ impl ReviewRefusal {
         }
     }
 
+    /// Tell the client how to review the action again.
     fn message(&self) -> &'static str {
         match self {
             Self::Required => {
@@ -208,58 +176,6 @@ impl ReviewRefusal {
             Self::Invalid => {
                 "The review_token is expired, already used, or for another key, action or input. Run the dry run again."
             }
-        }
-    }
-}
-
-impl Reviews {
-    fn issue(
-        &mut self,
-        key_id: &str,
-        action_id: &'static str,
-        binding: String,
-        now: i64,
-    ) -> Option<String> {
-        self.open.retain(|_, review| review.expires > now);
-        if self.open.len() >= MAX_OPEN_REVIEWS {
-            return None;
-        }
-        let token =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
-        self.open.insert(
-            crate::auth::hash(&token),
-            Review {
-                key_id: key_id.to_owned(),
-                action_id,
-                binding,
-                expires: now.saturating_add(REVIEW_TOKEN_SECONDS),
-            },
-        );
-        Some(token)
-    }
-
-    /// Spend a token. It is removed on any presentation, so a wrong guess about what it was
-    /// bound to cannot be retried with the same token.
-    fn spend(
-        &mut self,
-        token: &str,
-        key_id: &str,
-        action_id: &str,
-        binding: &str,
-        now: i64,
-    ) -> Result<(), ReviewRefusal> {
-        let review = self
-            .open
-            .remove(&crate::auth::hash(token))
-            .ok_or(ReviewRefusal::Invalid)?;
-        if review.expires > now
-            && review.key_id == key_id
-            && review.action_id == action_id
-            && review.binding == binding
-        {
-            Ok(())
-        } else {
-            Err(ReviewRefusal::Invalid)
         }
     }
 }
@@ -855,12 +771,10 @@ async fn action(
             Err(status) => status.into_response(),
         };
     }
+    // A submitted ID can have the same shape as a bearer secret. The key writer records
+    // the stored digest only after resolving the target on the caller's account.
     let target_id = if action.id == infraternal_plugin_api::KEYS_REVOKE.id {
-        input
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| infraternal_plugin_api::is_api_key_id(id))
-            .map(str::to_owned)
+        None
     } else {
         audit_target(&input)
     };
@@ -1048,6 +962,13 @@ struct KeyRevokeInput {
     dry_run: bool,
 }
 
+/// An optional row cursor for one bounded page of active keys.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyListInput {
+    after: Option<i64>,
+}
+
 /// Route both bearer key actions through the same account and storage checks as sessions.
 async fn key_action(
     auth: &Auth,
@@ -1064,26 +985,19 @@ async fn key_action(
     };
     let person = identity.person_id;
     let result = if action.id == infraternal_plugin_api::KEYS_LIST.id {
-        if !input.as_object().is_some_and(serde_json::Map::is_empty) {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        auth.keys_list(&actor, &person, now)
+        let input: KeyListInput =
+            serde_json::from_value(input).map_err(|_| StatusCode::BAD_REQUEST)?;
+        auth.keys_list(&actor, &person, input.after, now)
             .await
-            .map(|keys| Some(json!({ "keys": keys })))
+            .map(Some)
     } else {
         let input: KeyRevokeInput =
             serde_json::from_value(input).map_err(|_| StatusCode::BAD_REQUEST)?;
         if input.dry_run {
             auth.keys_review(&actor, &person, &input.id, now).await
         } else {
-            auth.keys_revoke(
-                actor,
-                person,
-                &input.id,
-                KeyConfirmation::Reviewed(audit_id),
-                now,
-            )
-            .await
+            auth.keys_revoke(actor, person, &input.id, Some(audit_id), now)
+                .await
         }
     };
     let value = result

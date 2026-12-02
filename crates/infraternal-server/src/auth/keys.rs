@@ -1,79 +1,100 @@
 //! Same-account API key inventory and revocation for sessions and scoped clients (#741).
 
-use super::{Auth, Error, Result, devices::api_key_time, hash, require_live_session_tx};
+use super::{Auth, Error, Result, hash, require_live_session_tx, reviews::REVIEW_TOKEN_SECONDS};
 use infraternal_plugin_api::{KEYS_LIST, KEYS_REVOKE, is_api_key_id, storage::begin_immediate};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::{Row as _, Sqlite, Transaction};
+use std::sync::atomic::Ordering;
 
 /// Client-reported audit label. It grants no authority.
 #[cfg(feature = "remote")]
 pub(crate) const KEY_SURFACE_HEADER: &str = "infraternal-surface";
 
-/// A stored capability already admitted by its adapter. Every operation rechecks it in SQLite.
+/// Return one extra row to tell the caller whether to request another page.
+const KEY_PAGE_SIZE: u8 = 64;
+/// D430 ends key change history after 90 days in Community.
+pub(crate) const KEY_AUDIT_AGE: i64 = 90 * 86_400;
+/// Prune on requests at most once an hour. There is no background task.
+const KEY_PRUNE_INTERVAL: i64 = 3600;
+
+/// A capability admitted by its adapter. Every operation rechecks it in SQLite.
 pub(crate) enum KeyActor {
     /// Same-origin signed-in browser.
     Session(String),
-    /// API, CLI or MCP key. Holds only the one-way ID and the reported surface.
+    /// API, CLI or MCP key, identified by its stored digest.
     #[cfg(feature = "remote")]
     Bearer { id: String, surface: &'static str },
 }
 
-/// The shared inventory and review metadata. IDs are one-way hashes, never bearer secrets.
+/// Stable public metadata. The stored digest can be copied into a revoke request.
 #[derive(Serialize)]
 struct Key {
-    /// Stable target even when two keys have the same name.
     id: String,
-    /// The approved device label.
     device: String,
-    /// The exact scopes approved at issuance.
     scopes: Vec<String>,
-    /// The deadline that admission enforces, including inactivity.
     expires_at: i64,
-    /// The approved hard deadline, when there is one.
     hard_expires_at: Option<i64>,
-    /// Whether this key can still be used.
-    active: bool,
 }
 
-/// The name proof for a session or the pending audit of a bearer call whose review was spent.
-pub(crate) enum KeyConfirmation {
-    /// The browser confirmed this exact label.
-    Named(String),
-    /// The bearer presented the review token bound to itself, the action and the target ID.
-    #[cfg(feature = "remote")]
-    Reviewed(i64),
+/// A target lookup also distinguishes recent policy inactivity from a permanent tombstone.
+struct KeyTarget {
+    id: String,
+    device: String,
+    active: bool,
+    dead: bool,
+}
+
+/// Use the same effective deadline for inventory, target review and bearer liveness.
+/// Caller-supplied values are bound outside the statement.
+macro_rules! effective_deadline {
+    () => {
+        "MIN(k.expires_at,k.renewed_at+s.api_key_lifetime_days*86400,COALESCE(k.hard_expires_at,9223372036854775807))"
+    };
 }
 
 impl KeyActor {
-    /// Recheck the exact capability, account, and scope while holding the SQLite writer.
+    /// Verify the exact capability and person in the current SQLite snapshot.
+    /// Bearer admission already handled renewal. This check takes no write.
     async fn require_live(
         &self,
-        #[cfg_attr(not(feature = "remote"), allow(unused_variables))] auth: &Auth,
         tx: &mut Transaction<'_, Sqlite>,
         person: &str,
         #[cfg_attr(not(feature = "remote"), allow(unused_variables))] scope: &str,
         now: i64,
-    ) -> Result<bool> {
-        match self {
+    ) -> Result<()> {
+        let live: bool = match self {
             Self::Session(id) => {
                 require_live_session_tx(tx, id, person, now).await?;
-                Ok(sqlx::query_scalar(
+                sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND removed_at IS NULL)",
                 )
                 .bind(person)
                 .fetch_one(&mut **tx)
-                .await?)
+                .await?
             }
             #[cfg(feature = "remote")]
-            Self::Bearer { id, .. } => Ok(auth
-                .api_authorize_key_hash_tx(tx, id, scope, None)
+            Self::Bearer { id, .. } => {
+                sqlx::query_scalar(concat!(
+                    "SELECT EXISTS(SELECT 1 FROM api_keys k
+                 JOIN users u ON u.id=k.user_id AND u.removed_at IS NULL
+                 CROSS JOIN server_settings s WHERE s.id=1 AND k.token_hash=? AND k.user_id=?
+                 AND k.dead=0 AND ",
+                    effective_deadline!(),
+                    ">? AND EXISTS(SELECT 1 FROM json_each(k.scopes) WHERE value=?))",
+                ))
+                .bind(id)
+                .bind(person)
+                .bind(now)
+                .bind(scope)
+                .fetch_one(&mut **tx)
                 .await?
-                .is_some_and(|owner| owner == person)),
-        }
+            }
+        };
+        if live { Ok(()) } else { Err(Error::Denied) }
     }
 
-    /// Identify the surface for Activity without including a session token or bearer secret.
+    /// Identify the reported surface. It does not affect authority.
     fn surface(&self) -> &'static str {
         match self {
             Self::Session(_) => "web",
@@ -82,7 +103,7 @@ impl KeyActor {
         }
     }
 
-    /// Attribute a bearer action to its key as well as its person.
+    /// Include a bearer actor's stored digest in its audit.
     fn key_id(&self) -> Option<&str> {
         match self {
             Self::Session(_) => None,
@@ -92,119 +113,184 @@ impl KeyActor {
     }
 }
 
-/// Read the same hard, stored, and inactivity limits used at admission.
-async fn inventory(
+/// Prevent a clock rollback from making a key appear live again. Take the time after opening
+/// the transaction so a request waiting for the writer cannot carry stale authority.
+async fn snapshot_time(tx: &mut Transaction<'_, Sqlite>, now: i64) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT MAX(?,unixepoch(),api_key_time_high_water) FROM server_settings WHERE id=1",
+    )
+    .bind(now)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// The key primary index finds at most one row. Resolve ownership before returning metadata
+/// or admitting any value as an audit target.
+async fn lookup_target(
     tx: &mut Transaction<'_, Sqlite>,
     person: &str,
-    target: Option<&str>,
+    id: &str,
     now: i64,
-) -> Result<Vec<Key>> {
-    let rows = sqlx::query(
-        "SELECT token_hash,device,scopes,hard_expires_at,dead,
-                MIN(expires_at,renewed_at + api_key_lifetime_days*86400,
-                    COALESCE(hard_expires_at,9223372036854775807)) AS deadline
-         FROM api_keys CROSS JOIN server_settings
-         WHERE server_settings.id=1 AND user_id=? AND (? IS NULL OR token_hash=?)
-         ORDER BY device,token_hash",
-    )
+) -> Result<Option<KeyTarget>> {
+    let row = sqlx::query(concat!(
+        "SELECT k.token_hash,k.device,k.dead,",
+        effective_deadline!(),
+        " AS deadline FROM api_keys k CROSS JOIN server_settings s
+         WHERE s.id=1 AND k.token_hash=? AND k.user_id=?",
+    ))
+    .bind(id)
     .bind(person)
-    .bind(target)
-    .bind(target)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.map(|row| {
+        let dead = row.get("dead");
+        KeyTarget {
+            id: row.get("token_hash"),
+            device: row.get("device"),
+            active: !dead && row.get::<i64, _>("deadline") > now,
+            dead,
+        }
+    }))
+}
+
+/// Use the account index and its row order. Selection and expiry filtering happen in SQLite.
+/// This holds only a read snapshot while it may scan retained rows.
+async fn inventory_page(
+    tx: &mut Transaction<'_, Sqlite>,
+    person: &str,
+    after: i64,
+    now: i64,
+) -> Result<Value> {
+    let mut rows = sqlx::query(concat!(
+        "SELECT k.rowid AS cursor,k.token_hash,k.device,k.scopes,k.hard_expires_at,",
+        effective_deadline!(),
+        " AS deadline
+         FROM api_keys k INDEXED BY api_keys_user CROSS JOIN server_settings s
+         WHERE s.id=1 AND k.user_id=? AND k.rowid>? AND k.dead=0 AND ",
+        effective_deadline!(),
+        ">? ORDER BY k.rowid LIMIT ?",
+    ))
+    .bind(person)
+    .bind(after)
+    .bind(now)
+    .bind(i64::from(KEY_PAGE_SIZE) + 1)
     .fetch_all(&mut **tx)
     .await?;
-    rows.into_iter()
-        .filter_map(|row| {
-            let expires_at = row.get::<i64, _>("deadline");
-            let active = !row.get::<bool, _>("dead") && expires_at > now;
-            (active || target.is_some()).then(|| {
-                Ok(Key {
-                    id: row.get("token_hash"),
-                    device: row.get("device"),
-                    scopes: serde_json::from_str(row.get("scopes"))?,
-                    expires_at,
-                    hard_expires_at: row.get("hard_expires_at"),
-                    active,
-                })
+    let limit = usize::from(KEY_PAGE_SIZE);
+    let next_cursor = (rows.len() > limit).then(|| rows[limit - 1].get::<i64, _>("cursor"));
+    rows.truncate(limit);
+    let keys = rows
+        .into_iter()
+        .map(|row| {
+            Ok(Key {
+                id: row.get("token_hash"),
+                device: row.get("device"),
+                scopes: serde_json::from_str(row.get("scopes"))?,
+                expires_at: row.get("deadline"),
+                hard_expires_at: row.get("hard_expires_at"),
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok(json!({"keys": keys, "next_cursor": next_cursor}))
 }
 
 impl Auth {
-    /// List the signed-in person's active keys using the same inventory as the bearer adapter.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the session is no longer live or storage is unavailable.
-    pub async fn api_list(&self, token: &str, now: i64) -> Result<Value> {
-        let session = self.session(token, now).await?;
-        self.keys_list(&KeyActor::Session(hash(token)), &session.user_id, now)
+    /// Use the first page in auth fixtures that inspect a small inventory.
+    #[cfg(test)]
+    pub(super) async fn api_list(&self, token: &str, now: i64) -> Result<Value> {
+        self.api_list_page(token, None, now)
             .await
+            .map(|mut page| page["keys"].take())
     }
 
-    /// Check that a session can review or confirm revocation of the named key without a new tap.
+    /// List a signed-in person's active keys with the same reader as the bearer adapter.
+    pub(super) async fn api_list_page(
+        &self,
+        token: &str,
+        after: Option<i64>,
+        now: i64,
+    ) -> Result<Value> {
+        let session = self.session(token, now).await?;
+        self.keys_list(
+            &KeyActor::Session(hash(token)),
+            &session.user_id,
+            after,
+            now,
+        )
+        .await
+    }
+
+    /// Review or consume a receipt for this exact session and key, without a new tap.
     pub(super) async fn api_revoke(
         &self,
         token: &str,
         id: &str,
-        confirm_name: Option<String>,
+        dry_run: bool,
+        review_token: Option<&str>,
         now: i64,
     ) -> Result<Option<Value>> {
         let session = self.session(token, now).await?;
-        let actor = KeyActor::Session(hash(token));
-        match confirm_name {
-            Some(name) => {
-                self.keys_revoke(
-                    actor,
-                    session.user_id,
-                    id,
-                    KeyConfirmation::Named(name),
-                    now,
-                )
-                .await
+        let session_id = hash(token);
+        let actor = KeyActor::Session(session_id.clone());
+        if dry_run {
+            if review_token.is_some() {
+                return Err(Error::Invalid);
             }
-            None => self.keys_review(&actor, &session.user_id, id, now).await,
+            let Some(mut preview) = self.keys_review(&actor, &session.user_id, id, now).await?
+            else {
+                return Ok(None);
+            };
+            let receipt = self
+                .key_reviews
+                .lock()
+                .await
+                .issue(&session_id, KEYS_REVOKE.id, id.to_owned(), now)
+                .ok_or(Error::Throttled)?;
+            preview["review_token"] = receipt.into();
+            preview["review_expires_in"] = REVIEW_TOKEN_SECONDS.into();
+            return Ok(Some(preview));
         }
+        let receipt = review_token
+            .filter(|receipt| is_api_key_id(receipt))
+            .ok_or(Error::Invalid)?;
+        self.key_reviews
+            .lock()
+            .await
+            .spend(receipt, &session_id, KEYS_REVOKE.id, id, now)
+            .map_err(|_| Error::Invalid)?;
+        self.keys_revoke(actor, session.user_id, id, None, now)
+            .await
     }
 
-    /// Take an authenticated inventory snapshot. Browser read audits are bounded per minute.
+    /// Take a bounded inventory snapshot. Only the browser's audit takes the writer,
+    /// after the inventory read transaction has ended.
     pub(crate) async fn keys_list(
         &self,
         actor: &KeyActor,
         person: &str,
+        after: Option<i64>,
         now: i64,
     ) -> Result<Value> {
-        let mut tx = begin_immediate(&self.pool).await?;
-        let live = actor
+        let after = after.unwrap_or_default();
+        if after < 0 {
+            return Err(Error::Invalid);
+        }
+        let mut tx = self.pool.begin().await?;
+        let now = snapshot_time(&mut tx, now).await?;
+        actor
             .require_live(
-                self,
                 &mut tx,
                 person,
                 KEYS_LIST.api_scope.unwrap_or_default(),
                 now,
             )
             .await?;
-        if !live {
-            tx.commit().await?;
-            return Err(Error::Denied);
-        }
-        let now = api_key_time(&mut tx, now).await?;
-        let keys = inventory(&mut tx, person, None, now).await?;
-        if matches!(actor, KeyActor::Session(_)) {
-            sqlx::query(
-                "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
-                 SELECT ?,'keys.list','',0,?,'{\"source\":\"web\",\"outcome\":\"allowed\"}'
-                 WHERE NOT EXISTS(SELECT 1 FROM mesh_audit WHERE user_id=? AND action='keys.list' AND occurred_at>=?)",
-            )
-            .bind(person)
-            .bind(now)
-            .bind(person)
-            .bind(now - now.rem_euclid(60))
-            .execute(&mut *tx)
-            .await?;
-        }
+        let page = inventory_page(&mut tx, person, after, now).await?;
         tx.commit().await?;
-        Ok(json!(keys))
+        if matches!(actor, KeyActor::Session(_)) {
+            self.audit_browser_inventory(person, now).await?;
+        }
+        Ok(page)
     }
 
     /// Review one target under keys:write. Unknown and foreign IDs have the same result.
@@ -218,40 +304,36 @@ impl Auth {
         if !is_api_key_id(id) {
             return Err(Error::Invalid);
         }
-        let mut tx = begin_immediate(&self.pool).await?;
-        let live = actor
+        let mut tx = self.pool.begin().await?;
+        let now = snapshot_time(&mut tx, now).await?;
+        actor
             .require_live(
-                self,
                 &mut tx,
                 person,
                 KEYS_REVOKE.api_scope.unwrap_or_default(),
                 now,
             )
             .await?;
-        if !live {
-            tx.commit().await?;
-            return Err(Error::Denied);
-        }
-        let now = api_key_time(&mut tx, now).await?;
-        let key = inventory(&mut tx, person, Some(id), now).await?.pop();
+        let key = lookup_target(&mut tx, person, id, now).await?;
         tx.commit().await?;
         Ok(key.map(|key| {
             json!({
-                "id": key.id, "device": key.device, "active": key.active, "dry_run": true,
+                "id": key.id, "device": key.device, "active": key.active,
+                "revocable": !key.dead, "dry_run": true,
                 "label": format!("Revoke {}", key.device),
                 "effect": "Apps using this key lose access.",
             })
         }))
     }
 
-    /// Serialize authority, the target update and success audit. Publish after commit even
-    /// when the requesting client disconnects during the write.
+    /// Commit the owned key's permanent tombstone and audit before waking live users of the key.
+    /// Keep commit and notification together if the client disconnects during the write.
     pub(crate) async fn keys_revoke(
         &self,
         actor: KeyActor,
         person: String,
         id: &str,
-        confirmation: KeyConfirmation,
+        audit_id: Option<i64>,
         now: i64,
     ) -> Result<Option<Value>> {
         if !is_api_key_id(id) {
@@ -261,40 +343,29 @@ impl Auth {
         let id = id.to_owned();
         crate::completion::DetachOnDrop::new(Box::pin(async move {
             let mut tx = begin_immediate(&auth.pool).await?;
-            let live = actor
-                .require_live(&auth, &mut tx, &person, KEYS_REVOKE.api_scope.unwrap_or_default(), now)
-                .await?;
-            if !live {
-                tx.commit().await?;
-                return Err(Error::Denied);
-            }
-            let now = api_key_time(&mut tx, now).await?;
-            let Some(key) = inventory(&mut tx, &person, Some(&id), now).await?.pop() else {
-                tx.commit().await?;
+            let now = snapshot_time(&mut tx, now).await?;
+            actor.require_live(&mut tx, &person, KEYS_REVOKE.api_scope.unwrap_or_default(), now).await?;
+            let Some(key) = lookup_target(&mut tx, &person, &id, now).await? else {
                 return Ok(None);
             };
-            if matches!(&confirmation, KeyConfirmation::Named(name) if name != &key.device) {
-                return Err(Error::Invalid);
-            }
-            if key.active {
-                sqlx::query("UPDATE api_keys SET dead=1,expires_at=? WHERE token_hash=? AND user_id=?")
+            if !key.dead {
+                sqlx::query("UPDATE api_keys SET dead=1,expires_at=MIN(expires_at,?) WHERE token_hash=? AND user_id=?")
                     .bind(now)
-                    .bind(&id)
+                    .bind(&key.id)
                     .bind(&person)
                     .execute(&mut *tx)
                     .await?;
-                audit_revocation(&mut tx, &actor, &person, &id, now).await?;
+                audit_revocation(&mut tx, &actor, &person, &key.id, now).await?;
             }
-            #[cfg(feature = "remote")]
-            if let KeyConfirmation::Reviewed(audit_id) = confirmation {
-                let result = if key.active { "revoked" } else { "already_inactive" };
-                let changed = sqlx::query("UPDATE api_action_audit SET state='complete',result=?,completed_at=? WHERE id=? AND key_id=? AND person_id=? AND action_id='keys.revoke' AND target_id=? AND state='pending'")
+            if let Some(audit_id) = audit_id {
+                let result = if key.dead { "already_inactive" } else { "revoked" };
+                let changed = sqlx::query("UPDATE api_action_audit SET state='complete',target_id=?,result=?,completed_at=? WHERE id=? AND key_id=? AND person_id=? AND action_id='keys.revoke' AND target_id IS NULL AND state='pending'")
+                    .bind(&key.id)
                     .bind(result)
                     .bind(now)
                     .bind(audit_id)
                     .bind(actor.key_id())
                     .bind(&person)
-                    .bind(&id)
                     .execute(&mut *tx)
                     .await?
                     .rows_affected();
@@ -302,15 +373,54 @@ impl Auth {
                     return Err(Error::Denied);
                 }
             }
-            tx.commit().await?;
-            if key.active {
+            auth.finish_key_audit(tx, now).await?;
+            if !key.dead {
                 auth.revocations.publish(&person, None);
             }
-            Ok(Some(json!({"id": id, "device": key.device, "active": false, "revoked": key.active})))
+            Ok(Some(json!({"id": key.id, "device": key.device, "active": false, "revoked": !key.dead})))
         }))
         .on_runtime(tokio::runtime::Handle::current())
         .await
     }
+
+    /// Keep at most one browser inventory receipt per person per minute.
+    async fn audit_browser_inventory(&self, person: &str, now: i64) -> Result<()> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        sqlx::query(
+            "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
+             SELECT ?,'keys.list','',0,?,'{\"source\":\"web\",\"outcome\":\"allowed\"}'
+             WHERE NOT EXISTS(SELECT 1 FROM mesh_audit WHERE user_id=? AND action='keys.list' AND occurred_at>=?)",
+        )
+        .bind(person).bind(now).bind(person).bind(now - now.rem_euclid(60))
+        .execute(&mut *tx)
+        .await?;
+        self.finish_key_audit(tx, now).await
+    }
+
+    /// Use the shared retention rule on session-only traffic as well as bearer traffic.
+    async fn finish_key_audit(&self, mut tx: Transaction<'_, Sqlite>, now: i64) -> Result<()> {
+        let last = self.key_audit_pruned_at.load(Ordering::Relaxed);
+        let due = now >= last.saturating_add(KEY_PRUNE_INTERVAL);
+        if due {
+            prune_key_activity(&mut tx, now).await?;
+        }
+        tx.commit().await?;
+        if due {
+            self.key_audit_pruned_at.fetch_max(now, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+/// Delete only key Activity records beyond D430's limit. Other Activity has its own policy.
+pub(crate) async fn prune_key_activity(tx: &mut Transaction<'_, Sqlite>, now: i64) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM mesh_audit WHERE action IN ('keys.list','keys.revoke') AND occurred_at<?",
+    )
+    .bind(now.saturating_sub(KEY_AUDIT_AGE))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Write the Activity receipt in the same transaction as the revocation.

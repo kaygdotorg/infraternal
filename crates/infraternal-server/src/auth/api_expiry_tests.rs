@@ -102,10 +102,7 @@ async fn api_key_denied_scope_never_renews_and_revocation_stays_immediate() {
     ));
     assert_eq!(expiry(&f.auth, &key).await, NOW + 2_592_000);
     f.auth.api_authorize(&key, "hosts:read").await.unwrap();
-    f.auth
-        .api_revoke(&f.session, &hash(&key), Some("cli".into()), NOW + 1)
-        .await
-        .unwrap();
+    revoke_fixture_key(&f.auth, &f.session, &hash(&key), NOW + 1).await;
     assert!(matches!(
         f.auth.api_authorize(&key, "hosts:read").await,
         Err(Error::Denied)

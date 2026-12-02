@@ -16,10 +16,7 @@ async fn revoked_api_key_action_retains_its_key_and_person_audit_attribution() {
         .await
         .unwrap();
 
-    f.auth
-        .api_revoke(&f.session, &token_hash, Some("fixture-cli".into()), NOW)
-        .await
-        .unwrap();
+    revoke_fixture_key(&f.auth, &f.session, &token_hash, NOW).await;
     assert_eq!(f.auth.api_list(&f.session, NOW).await.unwrap(), json!([]));
     let guard = crate::api_actions::ActionGuard::new(f.auth.clone(), f.auth.pool.clone());
     assert!(
@@ -396,10 +393,7 @@ async fn revocation_stamps_the_key_end_of_life() {
         .execute(&f.auth.pool)
         .await
         .unwrap();
-    f.auth
-        .api_revoke(&f.session, &token_hash, Some("fixture-cli".into()), NOW)
-        .await
-        .unwrap();
+    revoke_fixture_key(&f.auth, &f.session, &token_hash, NOW).await;
     let expires_at: i64 = sqlx::query_scalar("SELECT expires_at FROM api_keys WHERE token_hash=?")
         .bind(&token_hash)
         .fetch_one(&f.auth.pool)
@@ -460,10 +454,7 @@ async fn revoking_a_key_wakes_its_owner_streams() {
         .await
         .unwrap();
     let events = f.auth.revocation_events(&f.user);
-    f.auth
-        .api_revoke(&f.session, &token_hash, Some("fixture-cli".into()), NOW)
-        .await
-        .unwrap();
+    revoke_fixture_key(&f.auth, &f.session, &token_hash, NOW).await;
     assert!(
         events.has_changed().unwrap(),
         "revocation published no event"

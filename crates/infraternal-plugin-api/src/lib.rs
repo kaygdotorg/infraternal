@@ -155,7 +155,9 @@ pub const KEYS_LIST: ActionDef = ActionDef {
     id: "keys.list",
     summary: "List your active API keys.",
     instructions: &["Read key IDs, names, scopes and effective expiry for your account."],
-    input: SchemaRef(r#"{"type":"object","additionalProperties":false}"#),
+    input: SchemaRef(
+        r#"{"type":"object","additionalProperties":false,"properties":{"after":{"type":"integer","minimum":0}}}"#,
+    ),
     output: SchemaRef("keys.list"),
     permission: Permission::One("authenticated"),
     effect: Effect::Read,

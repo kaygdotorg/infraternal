@@ -105,10 +105,11 @@ Argon2 work at two simultaneous calls; exhausted capacity fails closed.
 | device-approve-start | `{code}` + session (owner for a machine join; join codes must be inspected first) | passkey `{ceremony,options}` bound to this code and session |
 | device-approve-finish | `{code,ceremony,proof}` + the same session | `{ok:true}`; one tap approves exactly this request, once (#263) |
 | device-redeem | `{token:poll_token}` | `{api_key}` once |
-| api-list | `{}` + session | device/scopes and nonsecret revocation `id` |
+| api-list | `{after?}` + live unlocked session | Up to 64 active keys with device, scopes, nonsecret ID and expiry, plus `next_cursor` when there are more |
 | security-settings | `{}` + live owner session | `{api_key_lifetime_days}` |
 | security-settings-update | `{api_key_lifetime_days: integer 1..365}` + owner session tapped for `security.settings` with this value | saved `{api_key_lifetime_days}` |
-| api-revoke | `{id}` + fresh session | `{ok:true}` |
+| api-revoke | `{id,dry_run:true}` + live unlocked session | Name and effect, plus a 120-second receipt for this session and key ID |
+| api-revoke | `{id,dry_run:false,review_token}` + same live session | Named key is permanently inactive. Returns key ID and whether this request revoked it |
 | logout | `{}` + session | revoked session and expired cookie |
 
 `setup-check` is additive and read-only. While no owner exists, it compares the

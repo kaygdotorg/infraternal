@@ -155,6 +155,7 @@ pub fn run(
                 "keys.list" if data["keys"].as_array().is_some_and(Vec::is_empty) => {
                     "No API keys.".to_owned()
                 }
+                "keys.revoke" if data["dry_run"] == true => "Key revocation reviewed.".to_owned(),
                 "keys.revoke" if data["revoked"] == true => format!(
                     "Revoked {}.",
                     terminal_safe(data["device"].as_str().unwrap_or("the key")),
@@ -166,7 +167,17 @@ pub fn run(
                 }
                 _ => success_message(definition.id).to_owned(),
             };
+            let next_cursor = data["next_cursor"].as_i64();
             let result = CommandResult::new(&command, CommandState::Ready, message, data);
+            let result = if let ("keys.list", Some(cursor)) = (definition.id, next_cursor) {
+                let server_arg = server_override
+                    .map_or_else(String::new, |server| format!(" --server {server}"));
+                result.with_next_step(format!(
+                    "infraternal keys list --after {cursor}{server_arg}"
+                ))
+            } else {
+                result
+            };
             let result = if let Some(body) = body {
                 result.with_body(body)
             } else {
@@ -209,7 +220,8 @@ fn command_input(
     matches: &ArgMatches,
 ) -> Result<Value, ActionFailure> {
     match action.id {
-        "server.status" | "sessions.list" | "people.list" | "keys.list" => Ok(json!({})),
+        "server.status" | "sessions.list" | "people.list" => Ok(json!({})),
+        "keys.list" => Ok(json!({"after": matches.get_one::<i64>("after")})),
         "keys.revoke" => {
             let id = matches
                 .get_one::<String>("id")
@@ -217,7 +229,11 @@ fn command_input(
                 .ok_or_else(|| {
                     ActionFailure::new(Exit::Usage, "Choose a key ID from `infraternal keys list`.")
                 })?;
-            Ok(json!({"id": id, "yes": matches.get_flag("yes")}))
+            Ok(json!({
+                "id": id,
+                "yes": matches.get_flag("yes"),
+                "dry_run": matches.get_flag("dry_run"),
+            }))
         }
         "people.invite.request"
         | "people.role.request"
@@ -457,14 +473,14 @@ async fn review_change(
     if action_id == "keys.revoke" {
         if review["id"] != input["id"]
             || !review["device"].is_string()
-            || !review["active"].is_boolean()
+            || !review["revocable"].is_boolean()
         {
             return Err(ActionFailure::new(
                 Exit::Failed,
                 "The server returned an invalid key review.",
             ));
         }
-        if review["active"] == false {
+        if !review_only && review["revocable"] == false {
             return Ok(json!({"id": review["id"], "device": review["device"], "revoked": false}));
         }
     }
@@ -481,7 +497,7 @@ async fn review_change(
         return Err(ActionFailure::new(
             Exit::NotAllowed,
             if action_id == "keys.revoke" {
-                "Nothing changed. Confirm in a terminal, or pass `--yes` if you have reviewed the key."
+                "Nothing changed. Confirm in a terminal, or review with `--dry-run` and pass `--yes`."
             } else {
                 "Nothing changed. Confirm in a terminal, or check the dry run with `--dry-run` and pass `--yes`."
             },
@@ -1176,6 +1192,23 @@ mod tests {
     };
     use hyper::StatusCode;
     use serde_json::json;
+
+    /// The public command can preview a key revoke without sending confirmation.
+    #[test]
+    fn key_revoke_cli_accepts_a_review_only_request() {
+        use crate::cli::{actions::registry_for, command_tree};
+        let id = "A".repeat(43);
+        let registry = registry_for(Some("keys")).expect("key command registry");
+        let matches = command_tree::build(&registry)
+            .try_get_matches_from(["infraternal", "keys", "revoke", &id, "--dry-run"])
+            .expect("key review-only command");
+        let selected = command_tree::selected(&matches);
+        let input = super::command_input(infraternal_plugin_api::KEYS_REVOKE, selected.matches);
+        assert_eq!(
+            input.ok(),
+            Some(json!({"id":id,"yes":false,"dry_run":true}))
+        );
+    }
 
     /// A narrow table keeps the exact key ID available for the revoke command.
     #[test]

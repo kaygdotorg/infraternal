@@ -71,42 +71,66 @@ async fn browser_key_revocation_needs_the_name_and_a_live_session() {
     let cookie = format!("__Host-infraternal={}", f.session);
     let (status, _, list) = http_post_json_with_cookie(&app, "api-list", json!({}), &cookie).await;
     assert_eq!(status, StatusCode::OK);
-    let keys = list.as_array().unwrap();
+    let keys = list["keys"].as_array().unwrap();
     assert_eq!(keys.len(), 2);
     assert!(
         keys.iter()
             .all(|key| key["device"] == "runner" && key["expires_at"] == NOW + 3600)
     );
-    let (status, _, preview) =
-        http_post_json_with_cookie(&app, "api-revoke", json!({"id":id}), &cookie).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(preview["label"], "Revoke runner");
-    let (status, _, _) = http_post_json_with_cookie(
-        &app,
-        "api-revoke",
-        json!({"id":id,"confirm_name":"wrong"}),
-        &cookie,
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        f.auth
-            .api_authorize("target-a", "status:read")
-            .await
-            .unwrap(),
-        f.user
-    );
-    let events = f.auth.revocation_events(&f.user);
-    for changed in [true, false] {
+    let preview = async || {
         let (status, _, result) = http_post_json_with_cookie(
             &app,
             "api-revoke",
-            json!({"id":id,"confirm_name":"runner"}),
+            json!({"id":id,"dry_run":true}),
             &cookie,
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["label"], "Revoke runner");
+        result["review_token"].clone()
+    };
+    let same_person_other_session =
+        tapped_session(&f.auth, &f.user, json!({"kind":"passkey.add"}), NOW).await;
+    let other_cookie = format!("__Host-infraternal={same_person_other_session}");
+    for (target, session) in [(&other, &cookie), (&id, &other_cookie)] {
+        let receipt = preview().await;
+        let (status, _, _) = http_post_json_with_cookie(
+            &app,
+            "api-revoke",
+            json!({"id":target,"dry_run":false,"review_token":receipt}),
+            session,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            f.auth
+                .api_authorize("target-a", "status:read")
+                .await
+                .unwrap(),
+            f.user
+        );
+        assert_eq!(
+            f.auth
+                .api_authorize("target-b", "status:read")
+                .await
+                .unwrap(),
+            f.user
+        );
+    }
+    let events = f.auth.revocation_events(&f.user);
+    for changed in [true, false] {
+        let receipt = preview().await;
+        let input = json!({"id":id,"dry_run":false,"review_token":receipt});
+        let (status, _, result) =
+            http_post_json_with_cookie(&app, "api-revoke", input.clone(), &cookie).await;
+        assert_eq!(status, StatusCode::OK);
         assert_eq!(result["revoked"], changed);
+        assert_eq!(
+            http_post_json_with_cookie(&app, "api-revoke", input, &cookie)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST,
+        );
     }
     assert!(events.has_changed().unwrap());
     assert!(
@@ -127,6 +151,115 @@ async fn browser_key_revocation_needs_the_name_and_a_live_session() {
     .await
     .unwrap();
     assert_eq!(success, 1);
+}
+
+/// A closed inactivity window cannot undo a confirmed revoke after the policy increases.
+#[tokio::test]
+async fn confirmed_revoke_tombstones_a_policy_inactive_key() {
+    let f = fixture().await;
+    let id = insert_key(
+        &f.auth.pool,
+        "policy-fixture",
+        &f.user,
+        "runner",
+        &["status:read"],
+        NOW,
+        NOW + 3600,
+    )
+    .await;
+    sqlx::query("UPDATE api_keys SET renewed_at=? WHERE token_hash=?")
+        .bind(NOW - 3 * 86400)
+        .bind(&id)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE server_settings SET api_key_lifetime_days=1")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    f.auth.set_test_http_time(NOW);
+    let app = crate::auth::http::router(f.auth.clone());
+    let cookie = format!("__Host-infraternal={}", f.session);
+    let (status, _, review) =
+        http_post_json_with_cookie(&app, "api-revoke", json!({"id":id,"dry_run":true}), &cookie)
+            .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(review["active"], false);
+    assert_eq!(review["revocable"], true);
+    let (status, _, result) = http_post_json_with_cookie(
+        &app,
+        "api-revoke",
+        json!({"id":id,"dry_run":false,"review_token":review["review_token"]}),
+        &cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["revoked"], true);
+    sqlx::query("UPDATE server_settings SET api_key_lifetime_days=365")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    assert!(
+        f.auth
+            .api_authorize("policy-fixture", "status:read")
+            .await
+            .is_err()
+    );
+}
+
+/// List bounded pages after filtering retained and expired rows in SQLite.
+#[tokio::test]
+async fn key_inventory_pages_filter_retained_rows_and_prune_old_activity() {
+    let f = fixture().await;
+    sqlx::query(
+        r#"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+         INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead)
+         SELECT printf('fixture-%05d',i),?,'runner','["status:read"]',?,?,i<=9900 FROM n"#,
+    )
+    .bind(&f.user)
+    .bind(NOW)
+    .bind(NOW + 3600)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
+         VALUES (?,'keys.revoke','old',0,?,'{}'),(?,'keys.revoke','recent',0,?,'{}'),
+                (?,'mesh.node.name','unrelated',0,?,'{}')",
+    )
+    .bind(&f.user)
+    .bind(NOW - 91 * 86400)
+    .bind(&f.user)
+    .bind(NOW)
+    .bind(&f.user)
+    .bind(NOW - 91 * 86400)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    f.auth.set_test_http_time(NOW);
+    let app = crate::auth::http::router(f.auth.clone());
+    let cookie = format!("__Host-infraternal={}", f.session);
+    let (status, _, first) = http_post_json_with_cookie(&app, "api-list", json!({}), &cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["keys"].as_array().unwrap().len(), 64);
+    assert!(first["next_cursor"].is_i64());
+    let (status, _, second) = http_post_json_with_cookie(
+        &app,
+        "api-list",
+        json!({"after": first["next_cursor"]}),
+        &cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second["keys"].as_array().unwrap().len(), 36);
+    assert!(second["next_cursor"].is_null());
+    assert_ne!(first["keys"][63]["id"], second["keys"][0]["id"]);
+    let audit: Vec<String> =
+        sqlx::query_scalar("SELECT resource FROM mesh_audit WHERE resource<>'' ORDER BY resource")
+            .fetch_all(&f.auth.pool)
+            .await
+            .unwrap();
+    assert_eq!(audit, ["recent", "unrelated"]);
 }
 
 /// The production router uses the same scoped HTTP path for callers reporting CLI and MCP.
@@ -201,7 +334,8 @@ async fn bearer_key_review_binds_actor_and_target_and_revocation_closes_authorit
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = call("reader", "keys.revoke", json!({"id":writer,"dry_run":true})).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    for id in [&foreign, &hash("unknown")] {
+    let credential_shaped_id = "A".repeat(43);
+    for id in [&foreign, &credential_shaped_id] {
         let (status, _) = call("writer", "keys.revoke", json!({"id":id,"dry_run":true})).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
@@ -253,7 +387,11 @@ async fn bearer_key_review_binds_actor_and_target_and_revocation_closes_authorit
     let audit: (String, String) = sqlx::query_as(
         "SELECT resource,json_extract(detail_json,'$.source') FROM mesh_audit WHERE action='keys.revoke'",
     ).fetch_one(&pool).await.unwrap();
-    assert_eq!(audit, (reader, "mcp".to_owned()));
+    assert_eq!(audit, (reader.clone(), "mcp".to_owned()));
+    let targets: Vec<String> = sqlx::query_scalar(
+        "SELECT target_id FROM api_action_audit WHERE action_id='keys.revoke' AND target_id IS NOT NULL",
+    ).fetch_all(&pool).await.unwrap();
+    assert_eq!(targets, [reader]);
     sqlx::query("UPDATE users SET removed_at=? WHERE id=?")
         .bind(now)
         .bind(person)

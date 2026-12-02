@@ -303,6 +303,21 @@ async fn fixture_with_auth(auth: Auth, token: String) -> Fixture {
         dek,
     }
 }
+/// Revoke a known fixture key through the same review and receipt as a browser session.
+async fn revoke_fixture_key(auth: &Auth, session: &str, id: &str, now: i64) {
+    let review = auth
+        .api_revoke(session, id, true, None, now)
+        .await
+        .unwrap()
+        .unwrap();
+    let result = auth
+        .api_revoke(session, id, false, review["review_token"].as_str(), now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["revoked"], true);
+}
+
 /// Fixture shortcut: give `token`'s session an unspent tap made at `now` for `action` (D336).
 /// `action_tap_tests` runs the real ceremony that binds a tap; tests about something else use
 /// this, as they set `fresh` directly elsewhere.
@@ -896,10 +911,7 @@ async fn sessions_slide_but_fresh_tap_does_not_and_device_keys_are_scoped() {
             .await
             .is_err()
     );
-    f.auth
-        .api_revoke(&f.session, &hash(&key), Some("cli".into()), NOW + 1)
-        .await
-        .unwrap();
+    revoke_fixture_key(&f.auth, &f.session, &hash(&key), NOW + 1).await;
     assert!(f.auth.api_authorize(&key, "hosts:read").await.is_err());
     assert!(
         f.auth
