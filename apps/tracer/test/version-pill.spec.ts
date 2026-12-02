@@ -68,7 +68,7 @@ test.describe("desktop", () => {
     expect(version!.x).toBeGreaterThan(user!.x + user!.width - 1);
     expect(version!.x + version!.width).toBeLessThan(gear!.x + 1);
     await expect(pill(page)).toHaveAttribute("aria-expanded", "false");
-    await expect(pill(page)).toHaveAttribute("aria-label", /^Version 0\.4\.2\. Up to date\. Community edition\./);
+    await expect(pill(page)).toHaveAttribute("aria-label", "Version 0.4.2. Up to date. Opens version and updates");
     await pill(page).click();
     await expect(pill(page)).toHaveAttribute("aria-expanded", "true");
     await expect(panel(page)).toBeVisible();
@@ -177,9 +177,9 @@ test.describe("desktop", () => {
     await expect(heading).not.toHaveAttribute("data-copied", "", { timeout: 3000 });
     await expect(heading.locator(".ui-kv-text")).toHaveCSS("opacity", "1");
     // A plain line with no action copies its own text.
-    const line = panel(page).locator(".ui-kv-wide .ui-kv-value", { hasText: "Every feature" });
+    const line = panel(page).locator(".ui-kv-wide .ui-kv-value", { hasText: "Community is the full product" });
     await line.click();
-    expect(await clipboard(page)).toBe("Every feature, unlimited hosts, up to 6 people");
+    expect(await clipboard(page)).toBe("Community is the full product for one person and small teams of up to six, with unlimited hosts and tags.");
     await expect(line.locator(".ui-copied")).toHaveText("Copied");
     // A key always copies its own word.
     await panel(page).locator(".ui-kv-key", { hasText: "Updates" }).click();
@@ -244,7 +244,7 @@ test.describe("phone", () => {
     await updatesValue(page).tap();
     await expect(updatesValue(page)).toHaveText("Checking for updates…");
     // One tap on a plain line is free for scrolling and selection; two copy it.
-    const line = panel(page).locator(".ui-kv-wide .ui-kv-value", { hasText: "Every feature" });
+    const line = panel(page).locator(".ui-kv-wide .ui-kv-value", { hasText: "Community is the full product" });
     await taps(line, 1);
     await page.waitForTimeout(150);
     await expect(line).not.toHaveAttribute("data-copied", "");
@@ -295,8 +295,6 @@ async function capture(context: BrowserContext, page: Page, size: string, theme:
   await shot("up-to-date-after");
   await scenario(page, "cannot check");
   await shot("cannot-check");
-  await scenario(page, "licence ends in 7 days");
-  await shot("enterprise-licence");
   await panel(page).locator(".cl-vp-heading").click();
   await page.waitForTimeout(220);
   await page.screenshot({ path: resolve(CAPTURES, `copied-in-place-${size}-${theme}.png`) });
