@@ -434,6 +434,7 @@ fn the_payload_shape_is_the_contract() {
         expires_at: 20,
         sign_in: None,
         generation: 0,
+        stream_until: 30,
     };
     // The generation is part of the signed payload only when the coordinator set one.
     assert!(
@@ -463,6 +464,45 @@ fn the_payload_shape_is_the_contract() {
             "client_key": "ab".repeat(32),
             "issued_at": 10,
             "expires_at": 20,
+            "stream_until": 30,
         })
     );
+}
+
+/// The connection bound is signed and mandatory: a payload without it is not a
+/// permission, one above seven days from issue or below the permission's own
+/// expiry is refused, and the certificate's end is read from the signed bytes.
+#[test]
+fn the_stream_bound_is_mandatory_and_bounded() {
+    let fixture = Fixture::new();
+    let host = Uuid::new_v4();
+    let good = fixture.permission(host);
+    let bytes = signed_by(&good, &fixture.grant);
+    assert!(fixture.verify(&bytes, host, now()).is_ok());
+    assert!(grant_key_end(&bytes).unwrap() > now());
+    // Left out of the signed payload: refused as malformed.
+    let mut value = serde_json::to_value(&good).unwrap();
+    value.as_object_mut().unwrap().remove("stream_until");
+    let payload = serde_json::to_vec(&value).unwrap();
+    let signature = Signer::new_without_digest(&fixture.grant.key)
+        .unwrap()
+        .sign_oneshot_to_vec(&signed_message(&payload))
+        .unwrap();
+    let certificate = fixture.grant.certificate.to_der().unwrap();
+    let mut bare = u16::try_from(certificate.len()).unwrap().to_le_bytes().to_vec();
+    bare.extend_from_slice(&certificate);
+    bare.extend_from_slice(&signature);
+    bare.extend_from_slice(&payload);
+    assert_eq!(fixture.verify(&bare, host, now()), Err(Refused::Malformed));
+    for until in [
+        good.issued_at + MAX_STREAM + 1,
+        good.expires_at - 1,
+    ] {
+        let bytes = signed_by(&good.clone().with_stream_until(until), &fixture.grant);
+        assert_eq!(fixture.verify(&bytes, host, now()), Err(Refused::Time));
+    }
+    let seven_days = good.clone().with_stream_until(good.issued_at + MAX_STREAM);
+    assert!(fixture
+        .verify(&signed_by(&seven_days, &fixture.grant), host, now())
+        .is_ok());
 }

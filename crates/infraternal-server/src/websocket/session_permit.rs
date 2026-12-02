@@ -14,7 +14,7 @@ use crate::embedded::AgentError;
 use infraternal_plugin_api::admission::OpenRefusal;
 use infraternal_plugin_api::login_access::LoginGrant;
 use infraternal_plugin_remote::{
-    node_permission::{Grant, MAX_LIFETIME, Permission, Scope, Subject},
+    node_permission::{Grant, MAX_LIFETIME, MAX_STREAM, Permission, Scope, Subject},
     node_transport,
 };
 use serde::Deserialize;
@@ -189,6 +189,12 @@ pub(super) async fn permit(
     let expires_at = u64::try_from(signed_in_until)
         .map_err(|_| unavailable())?
         .min(issued_at.saturating_add(MAX_LIFETIME));
+    // How long a connection admitted on it may run: seven days, but never past
+    // the sign-in's current end (`sessions.expires`, which slides while the
+    // person is active) or, once signed, the grant key certificate's end.
+    let stream_until = u64::try_from(signed_in_until)
+        .map_err(|_| unavailable())?
+        .min(issued_at.saturating_add(MAX_STREAM));
     let opens = matches!(grant, Grant::TerminalOpen { .. });
     let sign_in = crate::node_sign_in::sign_in_id(&crate::auth::hash(token));
     // Recorded and signed in one transaction, so a permission that exists is
@@ -223,7 +229,8 @@ pub(super) async fn permit(
                         expires_at,
                     )
                     .under_sign_in(sign_in)
-                    .at_generation(generation),
+                    .at_generation(generation)
+                    .with_stream_until(stream_until),
                 )
             },
         )

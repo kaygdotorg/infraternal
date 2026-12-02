@@ -72,6 +72,8 @@ impl GrantKeys {
             u64::try_from(server_leaf::seconds(current.identity.certificate.not_after()).ok()?)
                 .ok()?;
         permission.expires_at = permission.expires_at.min(end);
+        // The connection bound never outlasts the key that signed it either.
+        permission.stream_until = permission.stream_until.min(end);
         if permission.expires_at <= permission.issued_at {
             return None;
         }

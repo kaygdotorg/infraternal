@@ -40,6 +40,10 @@ pub const GRANT_KEY_URI: &str = "urn:infraternal:grant-key";
 pub const GRANT_KEY_USAGE_OID: &str = "1.3.6.1.5.5.7.3.36";
 /// The longest time between a permission's issue and its expiry, in seconds.
 pub const MAX_LIFETIME: u64 = 900;
+/// The longest an admitted connection may run on one permission, in seconds
+/// (D427, D432): seven days from the moment the node admits it, or from a
+/// signed renewal.
+pub const MAX_STREAM: u64 = 7 * 24 * 60 * 60;
 /// How far the node's clock may differ from the coordinator's, in seconds.
 pub const CLOCK_SKEW: u64 = 60;
 /// The payload version this build signs and accepts.
@@ -138,6 +142,16 @@ pub struct Permission {
     /// issue N+1 under the same sign-in while a delayed cut for N cannot reach it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub generation: u64,
+    /// Unix seconds after which a connection admitted on this permission is
+    /// closed by the node itself, whatever the coordinator says or does not (the
+    /// pass of D432). Signed and mandatory: a permission without it is not a
+    /// permission, and one above `issued_at + MAX_STREAM` or below `expires_at`
+    /// is refused. The coordinator sets it to the least of seven days from issue,
+    /// the end of the sign-in (`sessions.expires` when it signed) and the end of
+    /// the grant key certificate. A signed renewal may move it later for an open
+    /// connection while the coordinator is reachable, and never past seven days
+    /// from that renewal.
+    pub stream_until: u64,
 }
 
 /// Whether `value` is zero (the absent generation of a permission without one).
@@ -170,7 +184,15 @@ impl Permission {
             expires_at,
             sign_in: None,
             generation: 0,
+            stream_until: issued_at.saturating_add(MAX_STREAM),
         }
+    }
+
+    /// The same permission, with the connections it admits ending at `until`.
+    #[must_use]
+    pub const fn with_stream_until(mut self, until: u64) -> Self {
+        self.stream_until = until;
+        self
     }
 
     /// The same permission, issued under the sign-in `sign_in`.
@@ -338,6 +360,13 @@ fn check(
     if lifetime.is_none_or(|lifetime| lifetime == 0 || lifetime > MAX_LIFETIME) {
         return Err(Refused::Time);
     }
+    // The stream bound is signed, mandatory and bounded: no value above seven
+    // days from issue, none that ends before the permission itself does.
+    if permission.stream_until < permission.expires_at
+        || permission.stream_until > permission.issued_at.saturating_add(MAX_STREAM)
+    {
+        return Err(Refused::Time);
+    }
     if let Some(now) = now
         && (permission.issued_at > now.saturating_add(CLOCK_SKEW)
             || permission.expires_at.saturating_add(CLOCK_SKEW) <= now)
@@ -348,6 +377,25 @@ fn check(
         return Err(Refused::Scope);
     }
     Ok(permission)
+}
+
+/// The end (`notAfter`, Unix seconds) of the grant key certificate inside
+/// `bytes`: the same certificate the verification just chained to the CA, so the
+/// bound a node derives from it is the one the signature was checked against.
+///
+/// # Errors
+/// [`Refused::Malformed`] when `bytes` hold no certificate.
+pub fn grant_key_end(bytes: &[u8]) -> Result<u64, Refused> {
+    let (length, rest) = bytes.split_first_chunk::<2>().ok_or(Refused::Malformed)?;
+    let length = usize::from(u16::from_le_bytes(*length));
+    let der = rest.get(..length).ok_or(Refused::Malformed)?;
+    let certificate = X509::from_der(der).map_err(|_| Refused::Malformed)?;
+    let epoch = openssl::asn1::Asn1Time::from_unix(0).map_err(|_| Refused::Malformed)?;
+    let diff = epoch
+        .diff(certificate.not_after())
+        .map_err(|_| Refused::Malformed)?;
+    let seconds = i64::from(diff.days) * 86_400 + i64::from(diff.secs);
+    u64::try_from(seconds).map_err(|_| Refused::Malformed)
 }
 
 /// Whether `certificate` is a grant key of one of `roots`, valid at `now`:
