@@ -7,7 +7,7 @@ import { checkFleet, createFleetController, effective, lagging } from "./updates
 
 const server = (to: string): Target => ({ name: "this server", server: true, from: "1.0.0", to });
 const facts = (over: Partial<VersionFacts> = {}): VersionFacts => ({
-  version: "1.0.0", copy: "1.0.0-abc", hosts: [], licence: { tier: "community" }, updates: { kind: "unknown" }, ...over,
+  version: "1.0.0", copy: "1.0.0-abc", hosts: [], updates: { kind: "unknown" }, ...over,
 });
 
 /** A source whose check and proceed the test resolves by hand. */
@@ -141,7 +141,7 @@ describe("the source is the truth about what it retains", () => {
     expect(c.view().kind).toBe("unknown");
     await c.press();
     expect(c.view().kind).toBe("current");
-    s.set(facts({ updates: { kind: "unknown" }, licence: { tier: "enterprise" } }));
+    s.set(facts({ updates: { kind: "unknown" }, hosts: [{ name: "nas", version: undefined }] }));
     expect(c.view().kind).toBe("current");
   });
 });

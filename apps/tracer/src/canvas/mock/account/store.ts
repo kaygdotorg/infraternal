@@ -13,7 +13,7 @@ export function dataFromUrl(): DataId {
 
 export function accountDouble(): AccountDouble {
   if (shared) return shared;
-  shared = createAccountDouble("community");
+  shared = createAccountDouble("owner");
   const data = dataFromUrl();
   if (data !== "demo") shared.setData(data);
   return shared;

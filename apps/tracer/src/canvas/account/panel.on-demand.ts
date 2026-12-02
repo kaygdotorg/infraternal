@@ -6,7 +6,7 @@
  *   ( K )  Kay G  ✎                                                         ×      the heading is the person: picture, name, username
  *         kayg
  *   Email                                                       Not added          a fact is a row, never a heading
- *   Company                                                     Northwind Labs     (EE only: Company and Role)
+ *   Role                                                                 Admin
  *   Logs in as                                                kayg 12  root 2  ›   opens the machines, a card for each tag
  *   SIGN-IN
  *   Passkeys                                                                 2
@@ -38,6 +38,7 @@ import type { ToastController } from "../../../../../packages/ui/src/toast";
 import { askSignOut } from "../../sign-out";
 import { paintAvatar } from "./avatar";
 import { el } from "../dom";
+import { ROLE_NAME } from "../people/words";
 import { createLoginsCard, type LoginsCard } from "./logins-card";
 import type { AccountModel, Person } from "./model";
 import { healthRows, looksLikeEmail, loginChips, loginChipsText, NO_EMAIL, NO_LOGINS, shownName } from "./words";
@@ -197,8 +198,7 @@ export function createAccountPanel(env: AccountPanelEnv): AccountPanel {
     // Email is optional and never part of sign-in (Q4). A model that cannot hold one has no row; one that can says plainly when there is none.
     if (person.email) out.push({ key: "Email", value: person.email, copy: person.email, ...(editable() ? { press: { tip: "Change email", run: (cell: HTMLElement) => editEmail(cell) } } : {}) });
     else if (person.email !== undefined && editable()) out.push({ key: "Email", value: NO_EMAIL, copy: NO_EMAIL, press: { tip: "Add an email address", run: (cell) => editEmail(cell) } });
-    // The organisation and the role are facts: plain rows like every other, never a section title (Q5: shown only with more than one person).
-    if (person.org) out.push({ key: "Company", value: person.org.name, copy: person.org.name }, { key: "Role", value: person.org.role, copy: person.org.role });
+    if (person.role) out.push({ key: "Role", value: ROLE_NAME[person.role] });
     if (person.loginAs !== undefined) {
       if (!person.loginAs.length) out.push({ key: "Logs in as", value: NO_LOGINS, copy: NO_LOGINS });
       else {
@@ -222,7 +222,7 @@ export function createAccountPanel(env: AccountPanelEnv): AccountPanel {
     if (!built) return;
     const person = model.person();
     paintHeading();
-    built.logins.set(person.loginAs ?? [], person.org?.role !== "Member");
+    built.logins.set(person.loginAs ?? [], person.role !== "member");
     built.facts.set(factRows(built, person));
     built.signIn.set(signInRows(person));
     decorate(built);

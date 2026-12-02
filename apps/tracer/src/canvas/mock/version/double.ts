@@ -1,19 +1,16 @@
 /**
  * Test double of the version area (#216, `?mock=1&proto=clusters&version=1`). It decides nothing the real server will: it holds
- * one state at a time (the version, every host's agent version, the licence) and answers a check from a script, so every
+ * one state at a time (the server version and every host's agent version) and answers a check from a script, so every
  * message of the panel can be reached and photographed. Hosts are asked together, as the real check will (`checkFleet`).
- *
- * Dates are computed from today, so "ends in 7 days" is always 7 days from the day the double is opened.
  */
 import { checkFleet } from "../../version/updates";
-import type { CheckResult, HostVersion, Licence, Target, VersionFacts, VersionSource } from "../../version/source";
+import type { CheckResult, HostVersion, Target, VersionFacts, VersionSource } from "../../version/source";
 
 const VERSION = "0.4.2";
 const NEXT = "0.5.0";
 const SERVER = "this server";
 /** The release after this one: the worst case runs a release candidate of a later line. */
 const nextOf = (version: string): string => (version.startsWith("0.12") ? "0.13.0-rc.1" : NEXT);
-const COMMUNITY: Licence = { tier: "community" };
 const current = (): HostVersion[] => [{ name: "build-01", version: VERSION }, { name: "monitor01", version: VERSION }, { name: "mac-studio", version: VERSION }, { name: "nas", version: VERSION }];
 const behind = (): HostVersion[] => [{ name: "build-01", version: "0.4.0" }, { name: "monitor01", version: VERSION }, { name: "mac-studio", version: VERSION }, { name: "nas", version: "0.3.9" }];
 
@@ -29,22 +26,19 @@ export interface Scenario {
   script: Script;
 }
 
-const facts = (over: Partial<VersionFacts>): Scenario["facts"] => ({ hosts: current(), licence: COMMUNITY, updates: { kind: "current" }, ...over });
+const facts = (over: Partial<VersionFacts>): Scenario["facts"] => ({ hosts: current(), updates: { kind: "current" }, ...over });
 
-/** Version and licence combinations available in the preview. */
+/** Version and update states available in the preview. */
 export const SCENARIOS: Scenario[] = [
-  { id: "current", label: "up to date", hint: "tick · CE · a press checks and finds nothing", script: "clean", facts: facts({}) },
+  { id: "current", label: "up to date", hint: "tick · a press checks and finds nothing", script: "clean", facts: facts({}) },
   { id: "unknown", label: "never checked", hint: "no mark · a press checks", script: "clean", facts: facts({ updates: { kind: "unknown" } }) },
   { id: "finds", label: "a check finds one update", hint: "a press: spinner, then 1 update available", script: "finds", facts: facts({}) },
   { id: "behind", label: "two hosts behind", hint: "shows by itself: 2 updates available — proceed?", script: "clean", facts: facts({ hosts: behind(), updates: { kind: "unknown" } }) },
   { id: "failed", label: "cannot check", hint: "cross · Couldn't check — try again", script: "fails", facts: facts({ updates: { kind: "failed", reason: "The release server did not answer within 10 seconds." } }) },
-  { id: "expiring", label: "licence ends in 7 days", hint: "amber EE", script: "clean", facts: facts({ licence: { tier: "enterprise", holder: "Northwind Labs", days: 7 } }) },
-  { id: "expired", label: "licence ended", hint: "Community keeps working", script: "clean", facts: facts({ licence: { tier: "community", holder: "Northwind Labs", days: -7, endedTier: "enterprise" } }) },
-  // The worst case: a release-candidate version, forty hosts that lag (one with a very long name), and a company with a very long name.
+  // The worst case: a release-candidate version, forty hosts that lag (one with a very long name).
   { id: "worst", label: "worst case", hint: "40 hosts behind, long names, release candidate", script: "finds", facts: facts({
     version: "0.12.104-rc.3",
     hosts: [{ name: "build-agent-eu-central-1a-ephemeral-0042.internal.example.com", version: "0.12.3" }, ...Array.from({ length: 39 }, (_, i): HostVersion => ({ name: `fleet-${String(i + 1).padStart(4, "0")}`, version: i % 5 === 0 ? "0.11.0" : "0.12.97" }))],
-    licence: { tier: "enterprise", holder: "Northwind Industries Holdings International (EMEA Platform Infrastructure)", days: 6 },
     updates: { kind: "unknown" },
   }) },
 ];

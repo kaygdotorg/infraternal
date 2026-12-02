@@ -11,12 +11,8 @@ use serde_json::json;
 async fn default_switch_requires_owner_freshness_and_the_preview_revision() {
     let (pool, service, store, now) = fixture().await;
     let read = |v| serde_json::to_vec(&v).unwrap();
-    let initial = DefaultPolicy::default();
-    let desired = if initial == DefaultPolicy::Allow {
-        DefaultPolicy::Deny
-    } else {
-        DefaultPolicy::Allow
-    };
+    let initial = DefaultPolicy::Allow;
+    let desired = DefaultPolicy::Deny;
     assert_eq!(
         service
             .execute("member", "mesh.default.get", b"{}", now)
@@ -57,14 +53,7 @@ async fn default_switch_requires_owner_freshness_and_the_preview_revision() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        preview["total_pairs"],
-        if initial == DefaultPolicy::Allow {
-            4
-        } else {
-            0
-        }
-    );
+    assert_eq!(preview["total_pairs"], 4);
     let input = read(json!({"default_policy":desired,"expected_revision":preview["revision"]}));
     let fresh = service.with_fresh_authority("fixture-authority".into());
     assert_eq!(
@@ -101,6 +90,21 @@ async fn default_switch_requires_owner_freshness_and_the_preview_revision() {
         now,
     )
     .await;
+
+    // A later allocation from a new service handle must keep the stored choice.
+    let reopened = MeshService::new(pool);
+    reopened
+        .dataplane()
+        .attach("later", PublicKey([4; 32]), None, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened
+            .execute("owner", "mesh.default.get", b"{}", now)
+            .await
+            .unwrap()["default_policy"],
+        json!(desired)
+    );
 }
 
 /// The rotation read shows the 7-day default interval and every mesh node.

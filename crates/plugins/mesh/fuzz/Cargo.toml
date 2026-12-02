@@ -14,7 +14,6 @@ members = ["."]
 
 [features]
 default = ["mesh-dns"]
-ee = []
 mesh-dns = []
 
 [dependencies]

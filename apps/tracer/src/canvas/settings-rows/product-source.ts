@@ -32,9 +32,9 @@ const keyLifetime: NonNullable<ReturnType<NonNullable<SettingsSource["backing"]>
   },
 };
 
-/** The licences are facts of the product itself, not of a server. */
+/** The open-source licence applies to the software. */
 const data: NonNullable<SettingsSource["data"]> = (component, group) => component === "about" && group === "licences"
-  ? { facts: [{ title: "infraternal", rows: [{ key: "Licence", value: "AGPL-3.0-only" }, { key: "Commercial Features", value: "separate licence" }] }] }
+  ? { facts: [{ title: "infraternal", rows: [{ key: "Licence", value: "AGPL-3.0-only" }] }] }
   : undefined;
 
 /**
