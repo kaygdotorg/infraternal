@@ -96,14 +96,18 @@
 .sh-dock .sh-accessory[hidden], .sh-dock .sh-tabbar[hidden] { display: none; }
 .sh-dock .sh-bar-row { display: flex; justify-content: center; gap: var(--sh-space-8, 8px); max-width: 100%; }
 .sh-dock .sh-tabbar { display: flex; min-width: 0; padding: var(--sh-space-4, 4px); }
-.sh-dock .ui-capsule { margin: 0; flex: none; }
+.sh-dock .ui-capsule { margin: 0; flex: none; block-size: auto; }
 .sh-dock .ui-window-action { inline-size: 44px; block-size: 44px; }
+.sh-dock .ui-window-action::after, .sh-dock .sh-dock-pill::after { content: none; }
 .sh-dock .sh-tab-search { padding: var(--sh-space-4, 4px); }
 .sh-dock .sh-tab-search .ui-window-action { inline-size: var(--sh-tab-height, 3rem); block-size: var(--sh-tab-height, 3rem); }
 .sh-dock .sh-dock-pill {
   flex: 1 1 auto;
+  justify-content: center;
   min-inline-size: 0;
+  max-inline-size: 100%;
   min-block-size: 44px;
+  block-size: auto;
   padding-inline: var(--sh-space-8, 8px);
   border-radius: var(--r-pill);
   text-align: center;

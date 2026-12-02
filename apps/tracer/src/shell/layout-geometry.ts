@@ -114,7 +114,8 @@ export function projectStrip(layout: ShellArrangement, viewport: StripViewport, 
   const available = Math.max(0, inner.width - gap * Math.max(0, layout.columns.length - 1));
   const floors = layout.columns.map(({ windows }) => windows.reduce((largest, window) => Math.max(largest, Math.min(inner.width, pixels(viewport.minWidth(window)))), 0));
   const weights = layout.columns.map((column, index) => projectedSize(column, layout.columns[index + 1], layout.columns[index - 1], index, resize));
-  const fill = weights.reduce((sum, width) => sum + width, 0) <= 1.001;
+  const fill = weights.reduce((sum, width) => sum + width, 0) <= 1.001
+    && floors.reduce((sum, width) => sum + width, 0) <= available;
   const widths = fit(weights.map((weight, index) => Math.max(floors[index]!, available * weight)), floors, available, true, fill);
   const overflow = Math.max(0, widths.reduce((sum, width) => sum + width, 0) + gap * Math.max(0, widths.length - 1) - inner.width);
   let x = inner.x;
