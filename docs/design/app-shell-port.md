@@ -7,7 +7,8 @@ J1616 · [#691](https://git.kayg.org/kayg/infraternal/issues/691) · D418, D423�
 The signed-in Tracer entry mounts the real shell when the device-local
 Developer switch is on. The switch starts off. Switching surfaces remounts
 the signed-in UI and releases its previous subscriptions and keyboard
-capture. The source for the port is preview commit `e8b454510`.
+capture. The port starts from preview commit `e8b454510` and carries the
+corrected content edges and menu wrapping from `6696cb978`.
 
 ## Module map
 
@@ -16,6 +17,7 @@ All paths below are relative to `apps/tracer/src/shell/` unless stated.
 | Module | Owner | Role |
 | --- | --- | --- |
 | `registry.ts`, `route.ts` | J1616 | Window definitions, hash codec, browser history |
+| `product.on-demand.ts` | J1616 | Opt-in composition using the existing signed-in services |
 | `index.ts`, `frame.ts`, `title-pill.ts`, `sidebar.ts` | J1616 | Signed-in mount and teardown, window slots and heading, sidebar, shared controls |
 | `sections/console.ts` | J1617 | Session inventory and live terminal, app and screen mounts |
 | `sections/mesh.ts` | J1618 | Nodes, rules and guided flows using existing permissions |
@@ -41,7 +43,10 @@ until then. J1608 owns the authenticated store and its envelope. J1620
 consumes `workspace.state` / `workspace.save` through the existing plugin
 stream with account-owned keys and expected head. Save committed changes
 only. Clear the adapter on account change. A failed or locked load leaves
-saving disabled until a head is known.
+saving disabled until a head is known. The browser currently starts without
+an account-owned workspace binding. It can open and arrange live windows
+during the session. Workspace storage waits for that binding and J1608
+server support.
 
 ## Window registry
 
@@ -65,6 +70,7 @@ interface WindowDefinition {
   readonly icon: string; // Trusted shared icon markup.
   readonly route?: WindowRoute;
   readonly persist?: boolean;
+  readonly interactive?: boolean;
   readonly navigation?: () => string | undefined;
   mount(context: ViewContext): MountedView | Promise<MountedView>;
 }
@@ -77,6 +83,7 @@ interface WindowRoute {
 interface MountedView {
   setActive?(active: boolean): void;
   setVisible?(visible: boolean): void;
+  setCapture?(active: boolean): void;
   focus?(): void;
   dispose(): void;
 }
@@ -86,9 +93,13 @@ interface ViewContext {
   readonly target: WindowTarget;
   readonly body: HTMLElement;
   readonly stage: HTMLElement;
+  readonly pill: HTMLButtonElement;
   readonly signal: AbortSignal;
   setTitle(title: string, parent?: string): void;
   setHeading(heading?: string): void;
+  setIcon(icon: string): void;
+  setStatus(status: WindowStatus): void;
+  setActions(actions: readonly CapsuleAction[]): void;
   focus(): void;
   close(): void;
   replaceTarget(target: WindowTarget): void;
@@ -125,6 +136,8 @@ A route-less window opens provisionally. It stays out of the saved view
 and the address. Once the service gives it a stable target,
 `replaceTarget` promotes it and retains its mounted body. A window with a
 route and `persist: false` can be linked during the resource's lifetime.
+Its result can adopt the same slot. When a guided flow becomes a different
+view, only the slot is retained.
 The shell releases capture if the captured window loses focus. The view
 owns terminal input and existing transport hooks.
 
@@ -148,7 +161,7 @@ mount. Access comes from the same live service as the view.
 | Settings page or group | `#/settings/<page>` or `#/settings/<page>/<group>` |
 | Add hosts | `#/mesh/add-host` |
 | Docs | `#/docs` or `#/docs/<path-segment>/…` |
-| Named workspace | `#/workspaces/<workspace-id>` |
+| Named workspace | `#/workspaces/<workspace-id>` or `#/workspaces/<workspace-id>/window/<slot-id>` |
 
 Use the active URL on launch when it resolves, then the saved place and
 focus, then Console. Back and Forward apply a route without adding another
@@ -162,8 +175,22 @@ as a separate action.
 For palette actions, Return focuses or opens the target in place,
 Cmd+Return opens it beside the focused window and Option+Return opens the
 canonical link separately. Search uses the existing palette entry and
-shares the D425 search core when it arrives. The backdrop mounts once
+uses the D425 search worker. The backdrop mounts once
 below the shell frame. The frame and persistent subscriptions own no idle
 render loop. Input, resize, focus, theme, stream and store events can wake
 them. Only a finite transition or the explicit Developer frame meter can
 request consecutive frames.
+
+The frame uses a content fade at information edges. A pointer shield
+routes scroll gestures while those edges cover content. Terminal bodies
+start below the header. An open section can wake its own live transport.
+The phone and layout code use events for resize and navigation.
+
+The frame keeps one title button and its menu while the heading changes.
+The title module loads the pinned MIT text morph on the first eligible
+transition and skips it under Reduce Motion. The window menu sizes to its
+labels and wraps within the stage. These rules follow the project design
+foundations and the guidance on fast, interruptible motion and optical
+alignment.
+[Motion guidance](https://github.com/emilkowalski/skills)
+[UI detail guidance](https://www.ui-skills.com/skills/jakubkrehel/better-ui)
