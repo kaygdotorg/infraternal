@@ -5984,3 +5984,24 @@ access (#341 B19).
        traffic. not that we consider server as compromised. it's more about
        never caring if the server is compromised or not! it's trusted for now
        and we are slowly moving to an untrusted design."
+
+425. **Approval links on every surface, additive rules, one search core, the
+     test server (owner, 2026-12-02, #686, #580, #691):**
+     - **No surface skips a passkey check (extends D371, D333).** "every action
+       on every surface for MCP, API, CLI, and apps, all of them should have a
+       proper verified way to pass on authorization links for highly destructive
+       actions. So, for the things that we ask for a passkey to tap on the web
+       UI, those will be converted to a QR code sign-in link that requires a
+       passkey to go." "through MCP CLI API or the apps, it doesn't mean that
+       they get to bypass that check."
+     - **Rules only add (changes D216).** "rules should be additive in nature
+       only yes". Adding a rule never takes access away. The options text the
+       owner answered: a visible starter rule holds the open Community default,
+       and narrowing replaces that rule in a separate, reviewed step.
+     - **Search.** "a 100 times yes!" to our own Rust search core for lists and
+       the palette on web, Mac and iPhone; in a browser it runs as WebAssembly
+       in a worker.
+     - **The test server** takes builds without asking the owner: "who cares
+       about the test server and why are you even asking? just do it".
+     - **The shell mockup** may be ported now, in parallel: "it is mostly really
+       good btw so you can already start parallely porting it".
