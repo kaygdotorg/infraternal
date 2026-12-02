@@ -11,8 +11,7 @@
 //! scopes (D333). This process holds no authority of its own.
 //!
 //! The tools are the governed actions: the server's update actions and the publish node
-//! assignment. The `sessions` tools of D314 join this server later. None of these actions is on
-//! D333's tap-each-time list, so none needs an approval link here. A roll back is marked
+//! assignment, plus People approval requests and their result reads. A roll back is marked
 //! destructive for the AI tool, because it discards what was written since the database copy.
 //!
 //! Messages are handled one at a time, in order, and a line is bounded to [`MAX_MESSAGE`]. The key
@@ -44,6 +43,8 @@ fn actions() -> Vec<ActionDef> {
     let mut actions = infraternal_plugin_release::descriptor::UPDATE_ACTIONS.to_vec();
     #[cfg(feature = "plugin-mesh")]
     actions.extend(infraternal_plugin_mesh::descriptor::PUBLISH_ACTIONS);
+    actions.extend(infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS.map(|(_, action)| action));
+    actions.push(infraternal_plugin_api::PEOPLE_APPROVAL_RESULT);
     actions
 }
 

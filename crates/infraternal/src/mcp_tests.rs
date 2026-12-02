@@ -135,6 +135,11 @@ async fn the_tools_are_the_governed_registry_entries() {
             "mesh_publish_assignment_list",
             "mesh_publish_assignment_mark",
             "mesh_publish_assignment_unmark",
+            "people_invite_request",
+            "people_role_request",
+            "people_cancel_request",
+            "people_remove_request",
+            "people_approval_result",
         ]
     );
     for tool in tools {
@@ -160,7 +165,10 @@ async fn the_tools_are_the_governed_registry_entries() {
     for tool in tools {
         assert_eq!(
             tool["annotations"]["destructiveHint"],
-            tool["name"] == "release_update_rollback",
+            matches!(
+                tool["name"].as_str(),
+                Some("release_update_rollback" | "people_remove_request")
+            ),
             "{}",
             tool["name"]
         );

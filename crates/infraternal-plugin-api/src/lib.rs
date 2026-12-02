@@ -152,6 +152,88 @@ pub const CORE_API_ACTIONS: &[ActionDef] = &[
         fresh_passkey: false,
     },
 ];
+/// The People mutations can be requested with an approved key. Only the
+/// approval ceremony can make the change (D425).
+pub const PEOPLE_APPROVAL_ACTIONS: [(&str, ActionDef); 4] = [
+    (
+        "invite",
+        people_approval(
+            "people.invite.request",
+            "Invite one person.",
+            Effect::Write,
+            r#"{"type":"object","properties":{"username":{"type":"string"},"role":{"enum":["member","admin"]}},"required":["username"],"additionalProperties":false}"#,
+        ),
+    ),
+    (
+        "role",
+        people_approval(
+            "people.role.request",
+            "Change a person's role.",
+            Effect::Write,
+            r#"{"type":"object","properties":{"username":{"type":"string"},"role":{"enum":["member","admin"]}},"required":["username","role"],"additionalProperties":false}"#,
+        ),
+    ),
+    (
+        "cancel",
+        people_approval(
+            "people.cancel.request",
+            "Cancel an open invite.",
+            Effect::Write,
+            PERSON_NAME,
+        ),
+    ),
+    (
+        "remove",
+        people_approval(
+            "people.remove.request",
+            "Remove one person.",
+            Effect::Destructive,
+            PERSON_NAME,
+        ),
+    ),
+];
+
+/// The common input for selecting an account or an invitation by username.
+const PERSON_NAME: &str = r#"{"type":"object","properties":{"username":{"type":"string"}},"required":["username"],"additionalProperties":false}"#;
+
+/// Define an action request without duplicating the approval scope between adapters.
+const fn people_approval(
+    id: &'static str,
+    summary: &'static str,
+    effect: Effect,
+    schema: &'static str,
+) -> ActionDef {
+    ActionDef {
+        id,
+        summary,
+        instructions: &["Open the approval link and confirm with your passkey."],
+        effect,
+        input: SchemaRef(schema),
+        output: SchemaRef("people.receipt"),
+        api_scope: Some("people:write"),
+        fresh_passkey: true,
+        dry_run: if matches!(effect, Effect::Destructive) {
+            DryRun::Required
+        } else {
+            DryRun::Unsupported
+        },
+        ..CORE_API_ACTIONS[2]
+    }
+}
+
+/// Read the result of a People approval using the same live key that asked.
+pub const PEOPLE_APPROVAL_RESULT: ActionDef = ActionDef {
+    id: "people.approval.result",
+    summary: "Read the result of a People approval.",
+    instructions: &["Send the request value returned when the action asked for approval."],
+    input: SchemaRef(
+        r#"{"type":"object","properties":{"token":{"type":"string"}},"required":["token"],"additionalProperties":false}"#,
+    ),
+    output: SchemaRef("people.receipt"),
+    api_scope: Some("people:write"),
+    ..CORE_API_ACTIONS[2]
+};
+
 /// Read visibility may follow any management action without introducing a view-only role [187].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Permission {

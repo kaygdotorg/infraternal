@@ -950,10 +950,24 @@ impl Remote {
         action_id: &str,
         input: &Value,
     ) -> Result<Value, RemoteFailure> {
-        let path = format!("/v1/actions/{action_id}");
+        let mut body = input.clone();
+        let path = if let Some((kind, _)) = infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS
+            .iter()
+            .find(|(_, action)| action.id == action_id)
+        {
+            let fields = body.as_object_mut().ok_or(RemoteFailure::NotSent)?;
+            if fields.insert("kind".to_owned(), json!(kind)).is_some() {
+                return Err(RemoteFailure::NotSent);
+            }
+            "/auth/people-command-start".to_owned()
+        } else if action_id == infraternal_plugin_api::PEOPLE_APPROVAL_RESULT.id {
+            "/auth/people-command-result".to_owned()
+        } else {
+            format!("/v1/actions/{action_id}")
+        };
         let (status, bytes) = tokio::time::timeout(
             GOVERNED_TIMEOUT,
-            exchange(&self.server, &self.api_key, &path, input, self.surface),
+            exchange(&self.server, &self.api_key, &path, &body, self.surface),
         )
         .await
         .map_err(|_| RemoteFailure::NoAnswer)?
