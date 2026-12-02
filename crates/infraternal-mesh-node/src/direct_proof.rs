@@ -34,10 +34,12 @@ use std::{
     },
 };
 
-/// How long one attempt waits for its answer. It is longer than the engine's own retry interval
-/// (5 s plus at most 333 ms), and two attempts fit in [`DIRECT_PROOF_WAIT`].
+/// How long one attempt waits for its answer. Short enough that if relayed data wins the
+/// narrow window before `rehandshake` and steers an initiation to the held shim, the proof
+/// retries within 2 s instead of stalling for 6 s; up to six attempts fit in
+/// [`DIRECT_PROOF_WAIT`].
 #[cfg(feature = "relay")]
-const ATTEMPT: Duration = Duration::from_secs(6);
+const ATTEMPT: Duration = Duration::from_secs(2);
 /// The first pause after an answer that did not come from the expected address. It doubles with
 /// each one, so relayed data that still arrives cannot start a handshake storm.
 #[cfg(feature = "relay")]
@@ -197,6 +199,19 @@ async fn prove<T: DeviceTransports>(
         if device.rehandshake_all(&[key]).await.is_err() {
             return false;
         }
+        // Relayed data may have moved the engine's endpoint back to the shim since
+        // `move_direct` or the previous attempt; re-point right before the waited initiation
+        // (#580, J1707 P2).
+        let pointed = device
+            .write(async |device| {
+                device
+                    .modify_peer(&key, |peer| peer.set_endpoint(Some(endpoint)))
+                    .await
+            })
+            .await;
+        if !matches!(pointed, Ok(true)) {
+            return false;
+        }
         match tokio::time::timeout(ATTEMPT, device.rehandshake(&key)).await {
             Ok(Ok(())) => {
                 let confirmed = device
@@ -214,17 +229,6 @@ async fn prove<T: DeviceTransports>(
             }
             Ok(Err(_)) => return false,
             Err(_) => {}
-        }
-        // Relayed data may have moved the engine's endpoint back to the shim.
-        let pointed = device
-            .write(async |device| {
-                device
-                    .modify_peer(&key, |peer| peer.set_endpoint(Some(endpoint)))
-                    .await
-            })
-            .await;
-        if !matches!(pointed, Ok(true)) {
-            return false;
         }
     }
 }
