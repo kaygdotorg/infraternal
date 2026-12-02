@@ -1,0 +1,89 @@
+//! Gives both migration runners one clock for application rows without changing stored defaults.
+//! Only the listed migration statements write the clock into application data.
+
+use super::{Check, migrations};
+use std::{borrow::Cow, time::SystemTime};
+
+/// Both runners see the same executable SQL and retain the original checksums.
+pub(super) struct ClockedMigrations {
+    /// The legacy driver and migration policy.
+    pub old: sqlx::migrate::Migrator,
+    /// The D379 runner inputs, using the same fixed clock.
+    pub new: Vec<infraternal_db::Migration>,
+}
+
+impl ClockedMigrations {
+    /// Pair the generated lists and replace only known application-data clock readings.
+    pub(super) fn new() -> Check<Self> {
+        let seconds = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_err(|_| "migration_clock")?
+            .as_secs();
+        let mut old = migrations::MIGRATIONS.migrations.to_vec();
+        let mut new = migrations::RUNNER_MIGRATIONS.to_vec();
+        if old.len() != new.len() {
+            return Err("migration_lists");
+        }
+        for (old, new) in old.iter_mut().zip(&mut new) {
+            if old.version != new.version || old.sql.as_str() != new.sql {
+                return Err("migration_lists");
+            }
+            let sql = fixed_sql(new.version, new.sql, seconds)?;
+            old.sql = sqlx::SqlStr::from_static(sql);
+            new.sql = sql;
+        }
+        Ok(Self {
+            old: sqlx::migrate::Migrator {
+                migrations: Cow::Owned(old),
+                ..sqlx::migrate::Migrator::DEFAULT
+            },
+            new,
+        })
+    }
+}
+
+/// The listed DML calls read the shared clock. Leave the rotation table's default verbatim.
+fn fixed_sql(version: i64, sql: &'static str, seconds: u64) -> Check<&'static str> {
+    const NOW: &str = "unixepoch()";
+    const DEFAULT: &str = "DEFAULT(unixepoch())";
+    const MESH_ROTATION: i64 = 20_261_105_020_355;
+    let expected = match version {
+        29 | 36 | 47 | 49 => 1,
+        34 | 20_261_104_132_439 | MESH_ROTATION => 2,
+        _ => 0,
+    };
+    let lowered = sql.to_ascii_lowercase();
+    let clock_functions = [
+        "datetime(",
+        "julianday(",
+        "strftime(",
+        "current_timestamp",
+        "current_date",
+        "current_time",
+    ];
+    if sql.matches(NOW).count() != expected
+        || lowered.matches("unixepoch(").count() != expected
+        || clock_functions
+            .iter()
+            .any(|needle| lowered.contains(needle))
+    {
+        return Err("migration_clock_source");
+    }
+    if expected == 0 {
+        return Ok(sql);
+    }
+    // Keep the parentheses as delimiters in the compact migration source.
+    let epoch = format!("({seconds})");
+    let fixed = if version == MESH_ROTATION {
+        let (left, right) = sql.split_once(DEFAULT).ok_or("migration_clock_default")?;
+        format!(
+            "{}{DEFAULT}{}",
+            left.replace(NOW, &epoch),
+            right.replace(NOW, &epoch)
+        )
+    } else {
+        sql.replace(NOW, &epoch)
+    };
+    // These small strings live for this one checker run. Both runner APIs store static SQL.
+    Ok(Box::leak(fixed.into_boxed_str()))
+}
