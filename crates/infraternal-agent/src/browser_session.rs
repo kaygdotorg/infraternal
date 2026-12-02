@@ -655,13 +655,15 @@ mod tests {
 
         // 4. Tab wakes and attempts to resume with stale cursor 100 -> refused.
         assert_eq!(
-            authority.authorize_attach(AttachRequest {
-                account_id: account,
-                session_id: session,
-                writer_id: writer,
-                resume_cursor: 100,
-            }),
-            Err(AuthorityError::CursorRegression)
+            authority
+                .authorize_attach(AttachRequest {
+                    account_id: account,
+                    session_id: session,
+                    writer_id: writer,
+                    resume_cursor: 100,
+                })
+                .err(),
+            Some(AuthorityError::CursorRegression)
         );
 
         // 5. Tab wakes with cursor 192 -> resumes the exact same writer at 192.
@@ -727,13 +729,15 @@ mod tests {
         assert!(*offline_lease.revoked.borrow());
         assert!(authority.session_alive(session));
         assert_eq!(
-            authority.authorize_attach(AttachRequest {
-                account_id: account,
-                session_id: session,
-                writer_id: writer,
-                resume_cursor: 0,
-            }),
-            Err(AuthorityError::Forbidden)
+            authority
+                .authorize_attach(AttachRequest {
+                    account_id: account,
+                    session_id: session,
+                    writer_id: writer,
+                    resume_cursor: 0,
+                })
+                .err(),
+            Some(AuthorityError::Forbidden)
         );
     }
 

@@ -29,7 +29,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::{Bytes, BytesMut};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, Stream};
 use infraternal_plugin_relay::{
     browser_lease::{BrowserLeaseIssuer, BrowserLeaseVerifier},
     relay::{Limits, StreamAcceptor},
@@ -528,16 +528,16 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
+    use futures_util::{SinkExt as _, StreamExt as _};
     use infraternal_plugin_relay::{
-        browser_lease::{
-            HANDSHAKE_ADMITTED, HANDSHAKE_CHALLENGE, HANDSHAKE_RESPONSE, challenge_signing_input,
-        },
+        browser_lease::{HANDSHAKE_ADMITTED, HANDSHAKE_RESPONSE, challenge_signing_input},
         wire::{HostId, Notice, Request as RelayRequest, Token},
     };
     use ring::{
         rand::SystemRandom,
         signature::{Ed25519KeyPair, KeyPair},
     };
+    use sha2::Digest as _;
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::{
         Message as ClientMessage, client::IntoClientRequest, protocol::frame::coding::CloseCode,
@@ -546,16 +546,41 @@ mod tests {
 
     /// Create an authenticated [`Auth`] fixture and one valid session cookie for route tests.
     async fn test_auth_and_cookie() -> (Auth, String, String) {
-        let pool = crate::db::open_memory().await.unwrap();
-        let auth = Auth::new(pool, "https://test.example".to_owned());
-        let now = unix_seconds().unwrap();
-        let user = auth
-            .create_user("owner@test.example", "Owner", now)
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
             .await
             .unwrap();
-        let session = auth.create_session(&user.id, now).await.unwrap();
-        let cookie = format!("{}={}", crate::auth::SESSION_COOKIE, session.token);
-        (auth, user.id, cookie)
+        let auth = Auth::new(pool.clone(), "test.example", "https://test.example")
+            .await
+            .unwrap();
+        let now = unix_seconds().unwrap();
+        let user_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO users(id,name,owner,recovery_hash,username,display_name) \
+             VALUES (?,?,1,'fixture-recovery-verifier','owner','owner')",
+        )
+        .bind(&user_id)
+        .bind("owner")
+        .execute(&pool)
+        .await
+        .unwrap();
+        let token = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
+        let digest = sha2::Sha256::digest(token.as_bytes());
+        let hash = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+        sqlx::query(
+            "INSERT INTO sessions(token_hash,user_id,device,expires,fresh) \
+             VALUES (?,?,'browser',?,?)",
+        )
+        .bind(&hash)
+        .bind(&user_id)
+        .bind(now + 3600)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let cookie = format!("infraternal_session={token}");
+        (auth, user_id, cookie)
     }
 
     /// Verify `POST /v1/mesh/browser-lease` fails closed with `503` until J1527 is wired, and
@@ -749,8 +774,7 @@ mod tests {
             };
             assert_eq!(admitted.as_ref(), &[HANDSHAKE_ADMITTED]);
 
-            let mut link_bytes = [0_u8; 17];
-            RelayRequest::Link(Token(pair_token)).encode(&mut link_bytes);
+            let link_bytes = RelayRequest::Link(Token(pair_token)).encode();
             let mut link_frame = vec![0_u8, 0, 17];
             link_frame.extend_from_slice(&link_bytes);
             ws.send(ClientMessage::Binary(link_frame.into()))

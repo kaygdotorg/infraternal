@@ -1852,8 +1852,7 @@ mod browser_relay_tests {
         client.read_exact(&mut admitted).await.unwrap();
         assert_eq!(admitted[0], HANDSHAKE_ADMITTED);
 
-        let mut link_req = [0_u8; 17];
-        Request::Link(token).encode(&mut link_req);
+        let link_req = Request::Link(token).encode();
         Frame::write_control(client, &link_req).await.unwrap();
         client.flush().await.unwrap();
 
@@ -2076,8 +2075,7 @@ mod browser_relay_tests {
         assert_eq!(admitted[0], HANDSHAKE_ADMITTED);
 
         // Requesting a different pair token must close the stream without forming a link.
-        let mut bad_link = [0_u8; 17];
-        Request::Link(Token(wrong_token)).encode(&mut bad_link);
+        let bad_link = Request::Link(Token(wrong_token)).encode();
         Frame::write_control(&mut client, &bad_link).await.unwrap();
         client.flush().await.unwrap();
 
