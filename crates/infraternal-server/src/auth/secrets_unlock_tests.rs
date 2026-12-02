@@ -6,7 +6,7 @@ use super::*;
 use infraternal_plugin_secrets::unlock::{
     AccountDek,
     qr::{QrAnswer, QrApproval, QrApprover, QrNewDevice, QrRequest, QrScan},
-    relay::RelayError,
+    relay::{RelayCaller, RelayError, RelayOutcome},
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -776,6 +776,121 @@ async fn an_approval_that_waits_past_the_deadline_is_refused_and_not_audited() {
         "{result:?}"
     );
     assert_eq!(audit_rows(&b.f.auth).await, Vec::new());
+}
+
+/// Starts an approval and stops it at its last step before the audit insert:
+/// every earlier wait is over, so the time moved there is the one the final
+/// checks see. Returns once the approval has stopped.
+async fn approval_stopped_before_audit(
+    b: &mut Browsers,
+) -> (
+    SecretsUnlock,
+    QrRequest,
+    super::super::secrets_unlock::AuditPause,
+    tokio::task::JoinHandle<Result<Value>>,
+) {
+    let (service, device, record) = service_request(b).await;
+    let phone_id = session_label(&b.f.auth, &b.phone).await;
+    let approval = sealed(b, &device, &record, &phone_id);
+    let start = service
+        .approve_start(
+            &b.f.auth,
+            &b.phone,
+            &record.request_id,
+            &approval.digest(),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let proof = b.f.software.login(&start, ORIGIN, true);
+    let pause = service.pause_approvals_before_audit();
+    let finishing = tokio::spawn({
+        let (service, auth, phone) = (service.clone(), b.f.auth.clone(), b.phone.clone());
+        let ceremony = ceremony_id(&start).to_owned();
+        async move {
+            service
+                .approve_finish(&auth, &phone, &ceremony, proof, approval, NOW)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), pause.reached.notified())
+        .await
+        .expect("the approval reaches its audit insert");
+    (service, record, pause, finishing)
+}
+
+/// What the asking device would collect for `request` at `now`.
+async fn outcome_for_device(
+    b: &Browsers,
+    service: &SecretsUnlock,
+    request: &QrRequest,
+    now: i64,
+) -> Option<RelayOutcome> {
+    let laptop = b.f.auth.session(&b.laptop, NOW).await.unwrap();
+    let caller = RelayCaller {
+        account_id: &laptop.user_id,
+        session_id: &laptop.session_incarnation,
+    };
+    service
+        .hold_relay()
+        .await
+        .take(caller, &request.request_id, now)
+        .unwrap()
+}
+
+/// The last wait of an approval is the writer's own: after its checks and its
+/// session and passkey queries, the clock can still cross the deadline before the
+/// audit row is written. The row's time decides: past the deadline, no row stays
+/// and the device gets no answer. Without the check on the row's time this
+/// approval is audited and answered after its request ended (#751).
+#[tokio::test]
+async fn an_approval_audited_after_the_deadline_is_rolled_back() {
+    let _guard = SERIAL.lock().await;
+    let mut b = browsers().await;
+    let (service, record, pause, finishing) = approval_stopped_before_audit(&mut b).await;
+    b.f.auth.set_test_http_time(NOW + 61);
+    pause.resume.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(10), finishing)
+        .await
+        .expect("the approval ends")
+        .unwrap();
+    assert!(
+        matches!(result, Err(Error::SecretsUnlock(RelayError::Unavailable))),
+        "{result:?}"
+    );
+    assert_eq!(audit_rows(&b.f.auth).await, Vec::new());
+    // The request is still unanswered, as of a time inside its life.
+    assert_eq!(
+        outcome_for_device(&b, &service, &record, NOW + 10).await,
+        None
+    );
+}
+
+/// The other side of the same stop: an approval whose row is written inside the
+/// deadline is recorded at the time it was answered, and is answered.
+#[tokio::test]
+async fn an_approval_audited_inside_the_deadline_is_recorded_and_answered() {
+    let _guard = SERIAL.lock().await;
+    let mut b = browsers().await;
+    let (service, record, pause, finishing) = approval_stopped_before_audit(&mut b).await;
+    b.f.auth.set_test_http_time(NOW + 59);
+    pause.resume.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(10), finishing)
+        .await
+        .expect("the approval ends")
+        .unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    let recorded: Vec<i64> = sqlx::query_scalar(
+        "SELECT occurred_at FROM mesh_audit WHERE action='secrets.unlock.approve'",
+    )
+    .fetch_all(&b.f.auth.pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded, vec![NOW + 59]);
+    assert!(matches!(
+        outcome_for_device(&b, &service, &record, NOW + 59).await,
+        Some(RelayOutcome::Approved(_))
+    ));
 }
 
 /// Starts a request on a service of its own, which a test can look into.
