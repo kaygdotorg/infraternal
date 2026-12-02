@@ -786,6 +786,9 @@ async fn key_inventory_pages_filter_retained_rows_and_prune_old_activity() {
     .execute(&f.auth.pool)
     .await
     .unwrap();
+    // A recent row just before the request's own, as on a server in use: the first prune of a
+    // process trusts the clock only when the previous row is at most a day behind it.
+    audit_row(&f.auth.pool, &f.user, "mesh.node.name", "", NOW - 5).await;
     f.auth.set_test_http_time(NOW);
     let app = crate::auth::http::router(f.auth.clone());
     let cookie = format!("__Host-infraternal={}", f.session);
