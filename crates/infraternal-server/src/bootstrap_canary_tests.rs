@@ -307,7 +307,7 @@ async fn system_enrollment_restores_its_owner_once() {
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
     let owner = Uuid::from_u128(0x88);
     let host = Uuid::from_u128(0x89);
-    sqlx::query("INSERT INTO users(id,name,username,recovery_hash) VALUES (?,'Owner','owner','test')")
+    sqlx::query("INSERT INTO users(id,name,owner,username,recovery_hash) VALUES (?,'Owner',1,'owner','test')")
         .bind(owner.to_string())
         .execute(&pool)
         .await
