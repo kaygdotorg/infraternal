@@ -375,7 +375,7 @@ async fn write_reply(stream: &mut UnixStream, reply: &Value) -> io::Result<()> {
 }
 
 /// Why a [`call`] did not return the action's answer.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum CallError {
     /// No server answers on this data folder's control socket.
     NotRunning,
@@ -387,8 +387,24 @@ pub enum CallError {
     Closed,
     /// The server refused the action, with its fixed sentence.
     Refused(String),
+    /// The server requested a typed approval. Delivery details belong only in the caller output.
+    Challenge(Value),
     /// The reply did not follow the format, or the socket failed in another way.
     Broken,
+}
+
+impl std::fmt::Debug for CallError {
+    /// Report the outcome without exposing the approval link or code.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRunning => formatter.write_str("NotRunning"),
+            Self::NotAllowed => formatter.write_str("NotAllowed"),
+            Self::Closed => formatter.write_str("Closed"),
+            Self::Refused(reason) => formatter.debug_tuple("Refused").field(reason).finish(),
+            Self::Challenge(_) => formatter.write_str("Challenge"),
+            Self::Broken => formatter.write_str("Broken"),
+        }
+    }
 }
 
 /// Run one `release.update.*` action on the server whose data folder is `data`.

@@ -916,9 +916,13 @@ fn is_challenge(value: &Value) -> bool {
 
 /// Present a route challenge. Keep its fields for JSON output and show issued delivery in text.
 fn challenge_failure(event: Value) -> ActionFailure {
-    let details = if let (Some(url), Some(code)) =
-        (event["approval_url"].as_str(), event["user_code"].as_str())
-    {
+    ActionFailure::new(Exit::NotAllowed, "Approval needed.")
+        .with_details(challenge_details(&event), event)
+}
+
+/// Render the issued URL and code for the person running the command.
+pub(crate) fn challenge_details(event: &Value) -> String {
+    if let (Some(url), Some(code)) = (event["approval_url"].as_str(), event["user_code"].as_str()) {
         format!(
             "Open {} and match code {}.",
             terminal_safe(url),
@@ -926,8 +930,7 @@ fn challenge_failure(event: Value) -> ActionFailure {
         )
     } else {
         "The server asked for approval before it can run this action.".to_owned()
-    };
-    ActionFailure::new(Exit::NotAllowed, "Approval needed.").with_details(details, event)
+    }
 }
 
 /// How one request can fail before there is an answer to read.

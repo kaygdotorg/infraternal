@@ -173,6 +173,11 @@ fn from_call(error: CallError) -> (String, &'static str, Exit) {
             "List the routes with infraternal server mesh routes.",
             Exit::Failed,
         ),
+        CallError::Challenge(_) => (
+            "The server requires approval.".into(),
+            "Complete the requested approval, then run the command again.",
+            Exit::NotAllowed,
+        ),
         CallError::Broken => (
             "The server's answer could not be read.".into(),
             "Run it again; if it keeps failing, check the server's log.",

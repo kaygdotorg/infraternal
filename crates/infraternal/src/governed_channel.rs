@@ -164,6 +164,7 @@ fn remote_outcome(failure: crate::cli::api_actions::RemoteFailure) -> CallError 
         RemoteFailure::NotSent => CallError::NotRunning,
         RemoteFailure::NoAnswer => CallError::Closed,
         RemoteFailure::Unreadable => CallError::Broken,
+        RemoteFailure::Challenge(event) => CallError::Challenge(event),
         RemoteFailure::Refused(status, reason) => match (status, reason) {
             (StatusCode::TOO_MANY_REQUESTS, _) => {
                 CallError::Refused("this key reached its action limit".into())
@@ -203,6 +204,11 @@ fn explain_remote(error: &CallError) -> Explained {
             "The server did not answer.".into(),
             "Wait a moment, then read the current state before you repeat a change.",
             Exit::Unreachable,
+        ),
+        CallError::Challenge(event) => (
+            crate::cli::api_actions::challenge_details(event),
+            "Complete the requested approval, then run the command again.",
+            Exit::NotAllowed,
         ),
         CallError::Refused(reason) if reason == "not permitted" => (
             "The server refused: not permitted.".into(),

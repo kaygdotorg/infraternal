@@ -555,10 +555,10 @@ impl Updater {
         if !enabled {
             return refuse(UPDATES_OFF);
         }
-        let lock = Locked::wait(&self.directory).await?;
+        let lock = Arc::new(Locked::wait(&self.directory).await?);
         still_permitted(caller.as_deref()).await?;
         let mut state = status_of(&self.directory, &self.current);
-        let mut stage = StageChange::Keep;
+        let mut publication = StageChange::Keep;
         channel.clone_into(&mut state.channel);
         let result = tokio::time::timeout(
             CHECK_LIMIT,
@@ -569,7 +569,7 @@ impl Updater {
                 admission,
                 caller.as_ref(),
                 &mut state,
-                &mut stage,
+                &mut publication,
             ),
         )
         .await
@@ -580,7 +580,7 @@ impl Updater {
         // Compare with live authority once all slow work is done. Stage and status are
         // published together under this lock, without another asynchronous wait.
         still_permitted(caller.as_deref()).await?;
-        stage.commit(&lock)?;
+        publication.commit(&lock)?;
         state.last_check = Some(now());
         match result {
             Ok(_) => {
@@ -611,16 +611,16 @@ impl Updater {
     /// The body of [`Updater::check`], run while holding the folder lock: sweep leftovers, fetch and guard the release, check space, download, verify and publish.
     async fn check_locked(
         &self,
-        lock: &Locked,
+        lock: &Arc<Locked>,
         channel: &str,
         target: Option<&str>,
         admission: Admission,
         caller: Option<&Arc<dyn Caller>>,
         state: &mut UpdateState,
-        stage: &mut StageChange,
+        publication: &mut StageChange,
     ) -> Result<Outcome, Stop> {
         lock.sweep()?;
-        let mut staged = self.inspect_staged(state, stage).await?;
+        let mut staged = self.inspect_staged(state, publication).await?;
         if let Some(held) = state.hold.clone() {
             if staged.as_deref() != Some(held.as_str())
                 || guard(&self.current, &held, Admission::Explicit) == Ok(Verdict::Same)
@@ -639,7 +639,7 @@ impl Updater {
                 guard(&self.current, version, Admission::Forward) != Ok(Verdict::Stage)
             })
         {
-            stage.retire(state, Some(version), REMOVED_NOT_NEWER);
+            publication.retire(state, Some(version), REMOVED_NOT_NEWER);
         }
         let download = lock.download()?;
         let version = if let Some(version) = target {
@@ -665,7 +665,7 @@ impl Updater {
             else {
                 state.available = None;
                 if let Some(withdrawn) = staged.take() {
-                    stage.retire(state, Some(withdrawn), REMOVED_WITHDRAWN);
+                    publication.retire(state, Some(withdrawn), REMOVED_WITHDRAWN);
                 }
                 return Ok(Outcome::Empty);
             };
@@ -679,7 +679,7 @@ impl Updater {
                 && let Some(withdrawn) =
                     staged.take_if(|staged| *staged != version && !overtaken(staged, &version))
             {
-                stage.retire(state, Some(withdrawn), REMOVED_WITHDRAWN);
+                publication.retire(state, Some(withdrawn), REMOVED_WITHDRAWN);
             }
             version
         };
@@ -690,7 +690,7 @@ impl Updater {
         // release or an explicit request moves on.
         if admission == Admission::Forward && state.paused.as_deref() == Some(version.as_str()) {
             if let Some(paused) = staged.take() {
-                stage.retire(state, Some(paused), PAUSED);
+                publication.retire(state, Some(paused), PAUSED);
             }
             return Err(Stop::Refusal(PAUSED));
         }
@@ -707,7 +707,7 @@ impl Updater {
         if !lists(&signed_list(&download.path)?, &self.artifact) {
             return Err(Stop::Fault(NO_SERVER_IMAGE));
         }
-        self.ensure_free_space(caller).await?;
+        self.ensure_free_space(lock, caller).await?;
         self.engine
             .download(
                 &format!("{}/releases/{version}/{}", self.origin, self.artifact),
@@ -745,7 +745,7 @@ impl Updater {
                 "the signed release version does not match the requested one",
             ));
         }
-        *stage = StageChange::Publish(download);
+        *publication = StageChange::Publish(download);
         state.staged = Some(version.clone());
         state.removed = None;
         Ok(Outcome::Staged(version))
@@ -755,20 +755,26 @@ impl Updater {
     /// releases first if the disk is too full (#580, D414, P3-8).
     ///
     /// Runs pruning on the blocking pool so it never stalls the async runtime (P2).
-    /// Caller holds the `updates/` folder lock.
-    async fn ensure_free_space(&self, caller: Option<&Arc<dyn Caller>>) -> Result<(), Stop> {
+    /// The worker keeps the update lock even if the caller stops waiting for it.
+    async fn ensure_free_space(
+        &self,
+        lock: &Arc<Locked>,
+        caller: Option<&Arc<dyn Caller>>,
+    ) -> Result<(), Stop> {
         if free_space(&self.directory)? >= self.required_space {
             return Ok(());
         }
         if let Some(data) = self.directory.parent().map(Path::to_owned) {
             let current = self.current.clone();
             let caller = caller.cloned();
+            let lock = Arc::clone(lock);
             let runtime = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
                 runtime
                     .block_on(still_permitted(caller.as_deref()))
                     .map_err(Stop::Ended)?;
                 let _ = crate::retention::prune_server(&data, &current, None);
+                drop(lock);
                 Ok::<_, Stop>(())
             })
             .await
@@ -796,10 +802,10 @@ impl Updater {
     async fn inspect_staged(
         &self,
         state: &mut UpdateState,
-        stage: &mut StageChange,
+        publication: &mut StageChange,
     ) -> Result<Option<String>, &'static str> {
         Ok(self
-            .inspect_staged_image(state, stage)
+            .inspect_staged_image(state, publication)
             .await?
             .map(|(version, _)| version))
     }
@@ -809,7 +815,7 @@ impl Updater {
     async fn inspect_staged_image(
         &self,
         state: &mut UpdateState,
-        stage: &mut StageChange,
+        publication: &mut StageChange,
     ) -> Result<Option<(String, std::fs::File)>, &'static str> {
         let path = self.directory.join("staged");
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
@@ -830,7 +836,7 @@ impl Updater {
         };
         if verified.is_none() {
             let claimed = staged_version(&self.directory);
-            stage.retire(state, claimed, REMOVED_UNVERIFIED);
+            publication.retire(state, claimed, REMOVED_UNVERIFIED);
         }
         state.staged = verified.as_ref().map(|(version, _)| version.clone());
         Ok(verified)
@@ -845,9 +851,12 @@ impl Updater {
         };
         let mut state = status_of(&self.directory, &self.current);
         let before = state.clone();
-        let mut stage = StageChange::Keep;
-        if self.inspect_staged(&mut state, &mut stage).await.is_ok()
-            && stage.commit(&lock).is_ok()
+        let mut publication = StageChange::Keep;
+        if self
+            .inspect_staged(&mut state, &mut publication)
+            .await
+            .is_ok()
+            && publication.commit(&lock).is_ok()
             && state != before
         {
             let _ = lock.write_state(&state);
@@ -885,15 +894,15 @@ impl Updater {
         let lock = Locked::wait(&self.directory).await?;
         still_permitted(caller).await?;
         let mut state = status_of(&self.directory, &self.current);
-        let mut stage = StageChange::Keep;
+        let mut publication = StageChange::Keep;
         let result = tokio::time::timeout(
             CHECK_LIMIT,
-            self.confirm_locked(&lock, &mut state, &mut stage),
+            self.confirm_locked(&lock, &mut state, &mut publication),
         )
         .await
         .unwrap_or(Err("the update check exceeded its time limit"));
         still_permitted(caller).await?;
-        stage.commit(&lock)?;
+        publication.commit(&lock)?;
         lock.write_state(&state)?;
         let (version, image) = result?;
         Ok(Confirmed {
@@ -909,7 +918,7 @@ impl Updater {
         &self,
         lock: &Locked,
         state: &mut UpdateState,
-        stage: &mut StageChange,
+        publication: &mut StageChange,
     ) -> Result<(String, std::fs::File), &'static str> {
         // The switch comes first (J734 P3-a): with updates off nothing applies, not even
         // a held explicit stage. The stage and its hold are kept for when they return.
@@ -917,7 +926,7 @@ impl Updater {
         if !enabled {
             return Err(UPDATES_OFF);
         }
-        let Some((staged, image)) = self.inspect_staged_image(state, stage).await? else {
+        let Some((staged, image)) = self.inspect_staged_image(state, publication).await? else {
             state.hold = None;
             return Err(NOTHING_STAGED);
         };
@@ -951,7 +960,7 @@ impl Updater {
         {
             return Err(SUPERSEDED);
         }
-        stage.retire(state, Some(staged), REMOVED_WITHDRAWN);
+        publication.retire(state, Some(staged), REMOVED_WITHDRAWN);
         Err("the channel no longer offers the staged release")
     }
 
@@ -979,9 +988,9 @@ impl Updater {
         let Some(held) = state.hold.take() else {
             return Ok(());
         };
-        let mut stage = StageChange::Keep;
-        stage.retire(&mut state, Some(held), REMOVED_CANCELLED);
-        stage.commit(&lock)?;
+        let mut publication = StageChange::Keep;
+        publication.retire(&mut state, Some(held), REMOVED_CANCELLED);
+        publication.commit(&lock)?;
         lock.write_state(&state)
     }
 

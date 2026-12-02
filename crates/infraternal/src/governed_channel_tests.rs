@@ -50,3 +50,22 @@ fn a_remote_refusal_names_the_grant() {
     assert_eq!(exit, Exit::NotAllowed);
     assert_eq!(explain_remote(&CallError::NotRunning).2, Exit::Unreachable);
 }
+
+/// Preserve route approval as a typed outcome and show its delivery to the caller.
+#[test]
+fn a_remote_challenge_keeps_its_type_and_delivery() {
+    let event = serde_json::json!({
+        "type": "challenge", "action_id": "fixture.action", "code": "approval_needed",
+        "challenge": {"kind": "passkey", "purpose": "approve_action"},
+        "approval_url": "https://fixture.invalid/review", "user_code": "ABCD",
+    });
+    let outcome = remote_outcome(RemoteFailure::Challenge(event.clone()));
+    assert_eq!(outcome, CallError::Challenge(event));
+    assert_eq!(format!("{outcome:?}"), "Challenge");
+    let (message, _, exit) = explain_remote(&outcome);
+    assert_eq!(
+        message,
+        "Open https://fixture.invalid/review and match code ABCD."
+    );
+    assert_eq!(exit, Exit::NotAllowed);
+}
