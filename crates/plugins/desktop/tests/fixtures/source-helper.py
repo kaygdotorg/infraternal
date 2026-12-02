@@ -173,7 +173,7 @@ try:
             next_unit = 0
             # Real capture coalesces repair into its worker's next frame. A
             # replay must not multiply its cadence by the number of viewers.
-            if clip is None:
+            if clip is None and not os.path.exists(os.path.join(companion, "suppress-repair-video")):
                 video()
         elif kind == 8:
             send(68, {"released": True})

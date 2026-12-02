@@ -596,6 +596,68 @@ async fn cancelled_attachment_keeps_the_original_grace_deadline() {
     assert!(fixture.events().iter().all(|event| event["kind"] != 7));
 }
 
+/// Startup commands can reach the helper without giving the replacement a picture.
+#[tokio::test]
+async fn startup_commands_without_a_picture_keep_the_original_grace_deadline() {
+    let fixture = Fixture::new();
+    fixture.bridge.set_enabled(true).await.unwrap();
+    let id = Uuid::from_u128(1);
+    fixture.bridge.prepare(id, start()).unwrap();
+    let pair = Pair::new().await;
+    let (requester, provider, opening) = pair.lanes(id, 42, Delivery::Reliable).await;
+    let first = tokio::spawn(fixture.bridge.serve(&WIRE, opening, provider));
+    next_video(requester.as_ref()).await;
+    let (replacement, provider, opening) = pair.lanes(id, 44, Delivery::Reliable).await;
+    requester.retire();
+    drop(requester);
+    assert_eq!(first.await.unwrap(), Err(()));
+    fs::write(fixture.runtime.join("suppress-repair-video"), []).unwrap();
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(14)).await;
+    tokio::time::resume();
+    let second = tokio::spawn(fixture.bridge.serve(&WIRE, opening, provider));
+    replacement
+        .send(&packet(Message::Input(Input::Release)))
+        .await
+        .unwrap();
+    replacement
+        .send(&packet(Message::Repair { last_sequence: 0 }))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let events = fixture.events();
+            if events.iter().any(|event| event["kind"] == 8)
+                && events.iter().filter(|event| event["kind"] == 7).count() == 2
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the helper must receive both relay startup commands");
+    replacement.retire();
+    drop(replacement);
+    assert_eq!(second.await.unwrap(), Err(()));
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    let retired = tokio::time::timeout(Duration::from_secs(3), async {
+        while fixture.bridge.status().active_work != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    fixture.bridge.stop(id).await.unwrap();
+    assert!(
+        retired.is_ok(),
+        "startup commands renewed grace without a picture"
+    );
+}
+
 /// Polls a new lane once. Refusal is synchronous, and a pending reply means the lane was admitted.
 async fn probe_attachment(
     bridge: &SourceBridge,

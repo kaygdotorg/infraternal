@@ -268,11 +268,12 @@ async fn serve_attachments(
     let mut deadline = None;
     loop {
         let lane = attachment.as_ref().ok_or(PluginError::Rejected)?;
-        let LaneEnd::Lost { used } = pump(helper, leg, lane, &mut pending).await? else {
+        let LaneEnd::Lost { delivered } = pump(helper, leg, lane, &mut pending, deadline).await?
+        else {
             return Ok(());
         };
         let expires = deadline
-            .filter(|_| !used)
+            .filter(|_| !delivered)
             .unwrap_or_else(|| tokio::time::Instant::now() + REATTACH_GRACE);
         deadline = Some(expires);
         // Turn off the indicator and release held keys and buttons. Its reply
@@ -434,8 +435,13 @@ fn receive_reply(
 
 /// Arms no timer while the helper owes no replies.
 async fn reply_deadline(pending: &VecDeque<Pending>) {
-    match pending.front() {
-        Some(response) => tokio::time::sleep_until(response.deadline).await,
+    wait_for_deadline(pending.front().map(|response| response.deadline)).await;
+}
+
+/// Sleeps until a deadline is set for this wait. With no deadline it never wakes.
+async fn wait_for_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
     }
 }
@@ -444,8 +450,8 @@ async fn reply_deadline(pending: &VecDeque<Pending>) {
 enum LaneEnd {
     /// The capture was explicitly stopped.
     Stopped,
-    /// The lane went away. Only a lane that carried work earns a new grace period.
-    Lost { used: bool },
+    /// The lane went away. Only delivery of a complete picture earns a fresh grace.
+    Lost { delivered: bool },
 }
 
 /// Pumps one lane. An error means the native state cannot be used again.
@@ -454,6 +460,7 @@ async fn pump(
     leg: &mut Capture,
     attachment: &Attachment,
     pending: &mut VecDeque<Pending>,
+    grace: Option<tokio::time::Instant>,
 ) -> Result<LaneEnd, PluginError> {
     let (send, receive) = pending_video();
     let lane = attachment.lane.clone();
@@ -462,7 +469,6 @@ async fn pump(
     let mode = attachment.delivery;
     let mut sender = tokio::spawn(async move { send_video(lane, mode, id, receive, repair).await });
     let mut repair_owed = false;
-    let mut used = false;
     let mut console = helper.console_watch();
     let result = async {
         loop {
@@ -474,13 +480,17 @@ async fn pump(
                     return Err(PluginError::Rejected);
                 }
                 () = reply_deadline(pending) => return Err(PluginError::Rejected),
+                () = wait_for_deadline(grace), if !send.waiting.delivered.load(Ordering::Acquire) => {
+                    if !send.waiting.delivered.load(Ordering::Acquire) {
+                        return Ok(false);
+                    }
+                }
                 _ = &mut sender => return Ok(false),
                 packet = attachment.lane.receive(), if pending.len() < 64 => {
                     let Ok(packet) = packet else { return Ok(false); };
                     let (kind, body) = command(&packet, &leg.metadata)?;
                     crate::measurement::control("source_control_receive", kind);
                     forward(helper, pending, kind, &body, None).await?;
-                    used = true;
                     crate::measurement::control("source_control_sent", kind);
                 },
                 request = leg.requests.recv(), if pending.len() < 64 => {
@@ -515,7 +525,7 @@ async fn pump(
             LaneEnd::Stopped
         } else {
             LaneEnd::Lost {
-                used: used || send.waiting.delivered.load(Ordering::Acquire),
+                delivered: send.waiting.delivered.load(Ordering::Acquire),
             }
         }
     })
