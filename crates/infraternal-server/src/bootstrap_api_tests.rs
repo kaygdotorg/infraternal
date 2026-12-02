@@ -325,6 +325,8 @@ async fn direct_setup_staging_expires_after_saved_bytes_stop() {
     tokio::time::advance(Duration::from_secs(60)).await;
     direct_ping(&mut socket).await;
     tokio::time::advance(Duration::from_secs(31)).await;
+    // Finish the audit over real I/O without auto-advancing the final read timeout.
+    tokio::time::resume();
     let event = tokio::time::timeout(Duration::from_secs(5), socket.next())
         .await
         .unwrap()

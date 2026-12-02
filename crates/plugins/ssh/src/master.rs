@@ -218,7 +218,11 @@ fn peer_key(bytes: &[u8]) -> Option<PeerKey> {
             .filter_map(|line| std::str::from_utf8(line).ok())
     };
     let fingerprint = lines()
-        .filter_map(|line| source_message(line, "sshconnect.c:verify_host_key():"))
+        .filter_map(|line| {
+            // Forced DEBUG1 logs can carry a severity prefix, unlike the auth result.
+            let line = line.strip_prefix("debug1: ").unwrap_or(line);
+            source_message(line, "sshconnect.c:verify_host_key():")
+        })
         .find_map(|line| {
             let key = line
                 .strip_prefix("Server host key: ")
@@ -322,10 +326,10 @@ mod tests {
     #[test]
     fn authenticated_target_changes_with_the_peer_or_the_negotiated_key() {
         let log = concat!(
-            "sshconnect.c:verify_host_key():1243 (pid=10): Server host key: ssh-ed25519 ",
+            "debug1: sshconnect.c:verify_host_key():1514 (bin=ssh, pid=10): Server host key: ssh-ed25519 ",
             "SHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
             "sshconnect2.c:input_userauth_banner():481 (pid=10): Authenticated to fixture ([::2]:22) using \"none\".\n",
-            "sshconnect2.c:ssh_userauth2():410 (pid=10): Authenticated to fixture ([::1]:22) using \"publickey\".\n",
+            "sshconnect2.c:ssh_userauth2():553 (bin=ssh, pid=10): Authenticated to fixture ([::1]:22) using \"publickey\".\n",
         );
         let original = peer_key(log.as_bytes());
         assert!(original.is_some());
