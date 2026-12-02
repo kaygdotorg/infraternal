@@ -71,12 +71,15 @@ async function nextTurn(): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
 
+/** A made-up remote host identity; enrolling a mesh key always names one. */
+const HOST = "00000000-0000-4000-8000-000000000001";
+
 test("Mesh actions map to their typed action IDs and JSON inputs", async () => {
   const transport = new RecordingTransport();
   const client = new MeshClient(transport);
 
   await client.list({ tag: "prod" });
-  await client.enrollNode({ name: "db-1", public_key: new Array(32).fill(1) });
+  await client.enrollNode({ name: "db-1", public_key: new Array(32).fill(1), host_id: HOST });
   await client.observeNode({ node_id: 1, last_rtt_us: 1234 });
   await client.renameNode({ node_id: 1, name: "db-2" });
   await client.deleteNode(1);
@@ -99,7 +102,7 @@ test("Mesh actions map to their typed action IDs and JSON inputs", async () => {
 
   expect(transport.calls).toEqual([
     { action: "mesh.list", input: { tag: "prod" } },
-    { action: "mesh.node.enroll", input: { name: "db-1", public_key: new Array(32).fill(1) } },
+    { action: "mesh.node.enroll", input: { name: "db-1", public_key: new Array(32).fill(1), host_id: HOST } },
     { action: "mesh.node.observe", input: { node_id: 1, last_rtt_us: 1234 } },
     { action: "mesh.node.rename", input: { node_id: 1, name: "db-2" } },
     { action: "mesh.node.delete", input: { node_id: 1 } },

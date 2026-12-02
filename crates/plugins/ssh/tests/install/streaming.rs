@@ -108,7 +108,13 @@ input_progress.write_text(str(sent + len(chunk)))
     let (_, checked) = Installation::check_channel(session.as_ref(), check)
         .await
         .unwrap();
-    let transaction = Installation::new(session, &f.target, &f.join).unwrap();
+    let transaction = Installation::new(
+        session,
+        &f.target,
+        &f.join,
+        infraternal_plugin_ssh::release_check::HostTrust::Unsigned,
+    )
+    .unwrap();
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         transaction.stage_session_on(&f.binary, Some(checked)),

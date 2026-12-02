@@ -1,11 +1,12 @@
 //! Reproduce suppressed notifications when membership changes a second tag viewer's snapshot.
 use super::*;
 
+/// A membership change wakes viewers of every other tag that can see the host.
 #[tokio::test]
 async fn review_membership_change_notifies_other_visible_tag() {
     let fixture = Fixture::new().await;
     let service = &fixture.service;
-    let node = enroll(service, "shared-host", 1).await;
+    let node = enroll(service, &fixture.pool, "shared-host", 1).await;
     for tag in ["prod", "private"] {
         call(service, OWNER, "mesh.tag.create", json!({"name":tag}), NOW)
             .await
@@ -73,12 +74,13 @@ async fn review_membership_change_notifies_other_visible_tag() {
     );
 }
 
+/// A filtered view is refreshed after changes to any tag of a host it shows.
 #[tokio::test]
 async fn filtered_view_invalidations_follow_every_affected_host_tag() {
     let fixture = Fixture::new().await;
     let service = &fixture.service;
-    let node = enroll(service, "shared-host", 3).await;
-    let isolated = enroll(service, "isolated-host", 4).await;
+    let node = enroll(service, &fixture.pool, "shared-host", 3).await;
+    let isolated = enroll(service, &fixture.pool, "isolated-host", 4).await;
     for tag in ["prod", "private", "other"] {
         call(service, OWNER, "mesh.tag.create", json!({"name":tag}), NOW)
             .await

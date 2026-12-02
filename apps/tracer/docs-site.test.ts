@@ -4,6 +4,7 @@
  * `/docs/user/`, the three audiences' folders must never be replaced by a redirect, and the text index and search button are written.
  */
 import { expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -124,4 +125,41 @@ test("the install page resolves releases dynamically without hardcoded versions,
     const bundle = await readFile(join(site, "docs", "install-links.js"), "utf8");
     expect(bundle).toContain("infraternal-release");
   } finally { await rm(out, { recursive: true, force: true }); }
+});
+
+/** Runs `bun run site-build.ts <out> [extra]` with exactly `env` and returns its exit code, stderr and the folder it was given. */
+async function siteCommand(extra: string[], env: Record<string, string>): Promise<{ code: number; stderr: string; out: string }> {
+  const out = join(await mkdtemp(join(tmpdir(), "site-cli-")), "site");
+  const proc = Bun.spawn(["bun", "run", "site-build.ts", out, ...extra], {
+    cwd: import.meta.dirname, env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", ...env }, stdout: "pipe", stderr: "pipe",
+  });
+  const [code, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+  return { code, stderr, out };
+}
+
+test("the site command stops without an Apple team, names the way out and writes nothing (#725)", async () => {
+  const result = await siteCommand([], {});
+  try {
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("INFRATERNAL_APPLE_TEAM_ID");
+    expect(result.stderr).toContain("--without-mac-install");
+    expect(existsSync(result.out)).toBe(false);
+  } finally { await rm(join(result.out, ".."), { recursive: true, force: true }); }
+});
+
+test("the site command writes the team into install.sh, or leaves the placeholder for a review copy (#725)", async () => {
+  const published = await siteCommand([], { INFRATERNAL_APPLE_TEAM_ID: "STANDIN123" });
+  const review = await siteCommand(["--without-mac-install"], {});
+  try {
+    expect(published.code).toBe(0);
+    const shell = await readFile(join(published.out, "install.sh"), "utf8");
+    expect(shell).toContain('apple_team="STANDIN123"');
+    expect(shell).not.toContain("@INFRATERNAL_APPLE_TEAM_ID@");
+    expect(published.stderr).not.toContain("STANDIN123");
+    expect(review.code).toBe(0);
+    expect(await readFile(join(review.out, "install.sh"), "utf8")).toContain("@INFRATERNAL_APPLE_TEAM_ID@");
+  } finally {
+    await rm(join(published.out, ".."), { recursive: true, force: true });
+    await rm(join(review.out, ".."), { recursive: true, force: true });
+  }
 });

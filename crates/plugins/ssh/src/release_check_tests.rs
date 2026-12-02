@@ -1,0 +1,227 @@
+//! The host's release check, run by a real shell against real `ssh-keygen` signatures (#721).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use super::*;
+use crate::test_common as common;
+use std::{os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
+
+/// A digest the fixture release names as the x86-64 add-host program.
+const PROGRAM: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+/// A digest the fixture release names, but as a web archive, which no host may run.
+const ARCHIVE: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+/// A digest no list names.
+const UNLISTED: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+
+/// One signed release list in a private folder, which also serves as the host's `TMPDIR`.
+struct Fixture {
+    root: PathBuf,
+    sums: Vec<u8>,
+    signature: Vec<u8>,
+    signers: String,
+    _scratch: common::ScratchRoot,
+}
+impl Fixture {
+    /// Sign the list with a new key in `namespace`.
+    fn new(namespace: &str) -> Self {
+        let scratch = common::scratch();
+        let root = scratch.join(format!("release-check-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir(root.join("tmp")).unwrap();
+        let key = root.join("key");
+        assert!(
+            Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(&key)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let public = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+        let blob = public.split_whitespace().nth(1).unwrap();
+        let signers = format!(
+            "# fixture\nrelease@infraternal.com namespaces=\"infraternal-release\" ssh-ed25519 {blob} fixture\n"
+        );
+        let sums = format!(
+            "{PROGRAM}  infraternal-x86_64-musl\n{ARCHIVE}  infraternal-web.tar\n{UNLISTED_OTHER}  licenses/libghostty-vt/README.md\n",
+            UNLISTED_OTHER = "4".repeat(64),
+        )
+        .into_bytes();
+        let list = root.join("SHA256SUMS");
+        std::fs::write(&list, &sums).unwrap();
+        assert!(
+            Command::new("ssh-keygen")
+                .args(["-q", "-Y", "sign", "-f"])
+                .arg(&key)
+                .args(["-n", namespace])
+                .arg(&list)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let signature = std::fs::read(list.with_extension("sig")).unwrap();
+        Self {
+            root,
+            sums,
+            signature,
+            signers,
+            _scratch: scratch,
+        }
+    }
+
+    /// Run the admission for `digest` the way the setup programs do, and report the exit status
+    /// and whether the check left anything in the host's temporary folder.
+    fn admit(&self, digest: &str, signers: &str, sums: &[u8], path: Option<&str>) -> (i32, bool) {
+        let release = SignedRelease::new(sums, &self.signature, signers).unwrap();
+        let script = format!(
+            "set -euC\numask 077\n{}printf 'ran\\n'\n",
+            HostTrust::Release(Arc::new(release)).admission(digest)
+        );
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .env("TMPDIR", self.root.join("tmp"));
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
+        let output = command.output().unwrap();
+        let status = output.status.code().unwrap();
+        assert_eq!(status == 0, output.stdout == b"ran\n", "{output:?}");
+        let left = std::fs::read_dir(self.root.join("tmp")).unwrap().count() != 0;
+        (status, left)
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Only a listed host program under a pinned release signature passes.
+#[test]
+fn only_a_program_named_by_a_correctly_signed_release_passes() {
+    let fixture = Fixture::new("infraternal-release");
+    let other = Fixture::new("infraternal-release");
+    let ours = |digest| fixture.admit(digest, &fixture.signers, &fixture.sums, None);
+    assert_eq!(ours(PROGRAM), (0, false));
+    // Listed but not a host program, and not listed at all.
+    assert_eq!(ours(ARCHIVE), (i32::from(REJECTED), false));
+    assert_eq!(ours(UNLISTED), (i32::from(REJECTED), false));
+    // A list changed after signing, even to name the digest.
+    let forged = format!("{UNLISTED}  infraternal-x86_64-musl\n").into_bytes();
+    assert_eq!(
+        fixture.admit(UNLISTED, &fixture.signers, &forged, None),
+        (i32::from(REJECTED), false)
+    );
+    // A key that is not pinned.
+    assert_eq!(
+        fixture.admit(PROGRAM, &other.signers, &fixture.sums, None),
+        (i32::from(REJECTED), false)
+    );
+    // A signature for the channel pointer cannot sign a release.
+    let channel = Fixture::new("infraternal-channel");
+    assert_eq!(
+        channel.admit(PROGRAM, &channel.signers, &channel.sums, None),
+        (i32::from(REJECTED), false)
+    );
+}
+
+/// A missing or old `ssh-keygen` refuses the program instead of skipping the check.
+#[test]
+fn a_host_that_cannot_check_signatures_is_refused() {
+    let fixture = Fixture::new("infraternal-release");
+    let tools = fixture.root.join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    // Every tool the check uses except ssh-keygen.
+    let path = std::env::var_os("PATH").unwrap();
+    for tool in ["mktemp", "grep", "rm"] {
+        let found = std::env::split_paths(&path)
+            .map(|folder| folder.join(tool))
+            .find(|candidate| candidate.is_file())
+            .unwrap();
+        std::os::unix::fs::symlink(found, tools.join(tool)).unwrap();
+    }
+    // No ssh-keygen at all.
+    assert_eq!(
+        fixture.admit(
+            PROGRAM,
+            &fixture.signers,
+            &fixture.sums,
+            Some(tools.to_str().unwrap())
+        ),
+        (i32::from(CANNOT_CHECK), false)
+    );
+    // An ssh-keygen older than signature support, as it answers.
+    let old = tools.join("ssh-keygen");
+    std::fs::write(
+        &old,
+        "#!/bin/sh\necho 'ssh-keygen: unknown option -- Y' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        fixture.admit(
+            PROGRAM,
+            &fixture.signers,
+            &fixture.sums,
+            Some(tools.to_str().unwrap())
+        ),
+        (i32::from(CANNOT_CHECK), false)
+    );
+}
+
+/// Release data with unexpected characters or sizes never becomes shell text.
+#[test]
+fn bytes_that_could_change_the_command_are_refused_before_any_host_sees_them() {
+    let fixture = Fixture::new("infraternal-release");
+    let bad_lists: [&[u8]; 5] = [
+        b"",
+        b"not a list\n",
+        b"1111111111111111111111111111111111111111111111111111111111111111  a;reboot\n",
+        b"1111111111111111111111111111111111111111111111111111111111111111  $(reboot)\n",
+        b"1111111111111111111111111111111111111111111111111111111111111111  name",
+    ];
+    for sums in bad_lists {
+        assert!(SignedRelease::new(sums, &fixture.signature, &fixture.signers).is_err());
+    }
+    let oversized = format!("{PROGRAM}  infraternal-x86_64-musl\n").repeat(200);
+    assert!(
+        SignedRelease::new(oversized.as_bytes(), &fixture.signature, &fixture.signers).is_err()
+    );
+    assert!(SignedRelease::new(&fixture.sums, b"$(reboot)\n", &fixture.signers).is_err());
+    assert!(SignedRelease::new(&fixture.sums, &fixture.signature, "").is_err());
+    assert!(
+        SignedRelease::new(
+            &fixture.sums,
+            &fixture.signature,
+            "anyone ssh-ed25519 AAAA x\n"
+        )
+        .is_err()
+    );
+}
+
+/// The check travels inside the setup programs, so it keeps their rules and stays small.
+#[test]
+fn the_generated_check_survives_compaction_and_nesting() {
+    let fixture = Fixture::new("infraternal-release");
+    // The repository's own pinned keys parse.
+    let release = SignedRelease::new(
+        &fixture.sums,
+        &fixture.signature,
+        include_str!("../../../../release/allowed_signers"),
+    )
+    .unwrap();
+    let script = HostTrust::Release(Arc::new(release)).admission(PROGRAM);
+    assert!(!script.contains('\''), "{script}");
+    assert!(!script.contains("<<"), "{script}");
+    for line in script.lines() {
+        assert!(!line.starts_with(['#', ' ', '\t']), "{line}");
+        assert!(!line.ends_with('\\'), "{line}");
+        let quotes = line.matches('"').count() - line.matches("\\\"").count();
+        assert_eq!(quotes % 2, 0, "{line}");
+    }
+    println!("METRIC release_check_script_bytes={}", script.len());
+    assert!(script.len() < 4096);
+    assert_eq!(HostTrust::Unsigned.admission(PROGRAM), "");
+}

@@ -8,7 +8,7 @@ use super::*;
 async fn claude_review_scoped_grant_cannot_target_node_in_unscoped_tag() {
     let fixture = Fixture::new().await;
     let service = &fixture.service;
-    let shared = enroll(service, "shared-db", 7).await;
+    let shared = enroll(service, &fixture.pool, "shared-db", 7).await;
     for tag in ["prod", "dev"] {
         call(service, OWNER, "mesh.tag.create", json!({"name":tag}), NOW)
             .await
@@ -115,7 +115,7 @@ async fn claude_review_scoped_grant_cannot_target_node_in_unscoped_tag() {
 async fn claude_review_late_committing_observation_does_not_rewind_last_seen() {
     let fixture = Fixture::new().await;
     let service = &fixture.service;
-    let node = enroll(service, "edge-1", 9).await;
+    let node = enroll(service, &fixture.pool, "edge-1", 9).await;
     // `now` is captured before the writer wait, so a request admitted at
     // NOW+5 can commit after one admitted at NOW+10.
     for at in [NOW + 10, NOW + 5] {

@@ -190,12 +190,13 @@ async fn unrelated_success_does_not_reset_a_persistent_write_failure() {
     assert!(!capture.text().contains("bounded-write"));
 }
 
+/// A bad stored row outside the viewer's scope does not break their inventory.
 #[tokio::test]
 async fn malformed_unrelated_host_preserves_scoped_inventory() {
     let fixture = Fixture::new().await;
     let service = &fixture.service;
-    let visible = enroll(service, "visible-host", 51).await;
-    let unrelated = enroll(service, "unrelated-host", 52).await;
+    let visible = enroll(service, &fixture.pool, "visible-host", 51).await;
+    let unrelated = enroll(service, &fixture.pool, "unrelated-host", 52).await;
     for (action, input) in [
         ("mesh.tag.create", json!({"name":"visible"})),
         (
@@ -271,11 +272,12 @@ async fn malformed_unrelated_host_preserves_scoped_inventory() {
     fixture.cleanup().await;
 }
 
+/// A row that cannot be decoded is skipped and the healthy rows stay readable.
 #[tokio::test]
 async fn malformed_host_keeps_healthy_inventory_readable() {
     let fixture = Fixture::new().await;
-    let healthy = enroll(&fixture.service, "readable-host", 53).await;
-    let invalid = enroll(&fixture.service, "legacy-host", 54).await;
+    let healthy = enroll(&fixture.service, &fixture.pool, "readable-host", 53).await;
+    let invalid = enroll(&fixture.service, &fixture.pool, "legacy-host", 54).await;
     call(
         &fixture.service,
         OWNER,
@@ -359,7 +361,8 @@ async fn storage_failures_have_safe_reasons_and_recover_after_repair() {
         .execute(&fixture.pool)
         .await
         .unwrap();
-    let id = i64::try_from(enroll(&fixture.service, "public-row-marker", 17).await).unwrap();
+    let id = i64::try_from(enroll(&fixture.service, &fixture.pool, "public-row-marker", 17).await)
+        .unwrap();
     sqlx::query("UPDATE mesh_nodes SET name='' WHERE id=?")
         .bind(id)
         .execute(&fixture.pool)
@@ -472,11 +475,12 @@ async fn storage_failures_have_safe_reasons_and_recover_after_repair() {
     fixture.cleanup().await;
 }
 
+/// A column of the wrong type skips its row without a panic.
 #[tokio::test]
 async fn invalid_stored_column_is_skipped_without_panicking() {
     use futures_util::FutureExt;
     let fixture = Fixture::new().await;
-    enroll(&fixture.service, "public-column-marker", 18).await;
+    enroll(&fixture.service, &fixture.pool, "public-column-marker", 18).await;
     let (capture, _guard) = Capture::start();
     sqlx::query("UPDATE mesh_nodes SET name=zeroblob(1)")
         .execute(&fixture.pool)
@@ -496,10 +500,11 @@ async fn invalid_stored_column_is_skipped_without_panicking() {
     fixture.cleanup().await;
 }
 
+/// A bad host row is logged once, by id.
 #[tokio::test]
 async fn invalid_stored_host_is_reported_once_by_id() {
     let fixture = Fixture::new().await;
-    let id = enroll(&fixture.service, "public-name-marker", 19).await;
+    let id = enroll(&fixture.service, &fixture.pool, "public-name-marker", 19).await;
     let (capture, _guard) = Capture::start();
     sqlx::query("UPDATE mesh_nodes SET name=''")
         .execute(&fixture.pool)

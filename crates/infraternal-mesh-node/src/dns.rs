@@ -1,6 +1,9 @@
 //! Mesh name records and DNS replies for socket and tunnel clients.
 
-use crate::{dataplane::Config, policy::model::validate_dns};
+use crate::{
+    dataplane::Config,
+    policy::model::{MeshError, validate_dns},
+};
 use hickory_proto::{
     op::{Message, MessageType, OpCode, ResponseCode},
     rr::{DNSClass, Name, RData, Record, RecordType, rdata::SOA},
@@ -93,14 +96,26 @@ impl Records {
     /// Builds the name set from a node's configuration: the node's own name
     /// and the names of its peers.
     ///
+    /// A public suffix (`com`, `co.uk`; see [`crate::policy::model::is_public_suffix`]) is
+    /// left out, so this node never answers or routes public names (#723). The mesh itself
+    /// keeps working under `.internal`: refusing the whole snapshot would cut every peer off
+    /// over one naming setting.
+    ///
     /// # Errors
-    /// Returns `InvalidData` if the suffix is not valid, a name is not a valid
+    /// Returns `InvalidData` if the suffix is not a valid domain name, a name is not a valid
     /// label or would exceed 253 bytes with a suffix, two nodes share a name,
     /// or a name refers to a peer that is not in the configuration.
     pub fn from_config(config: &Config) -> io::Result<Self> {
-        validate_dns(&config.dns_suffix, false).map_err(|_| invalid_config())?;
-        let mut suffixes = vec![config.dns_suffix.clone()];
-        if config.dns_suffix != crate::dataplane::DEFAULT_DNS_SUFFIX {
+        let mut suffixes = Vec::with_capacity(2);
+        match validate_dns(&config.dns_suffix, false) {
+            Ok(()) => suffixes.push(config.dns_suffix.clone()),
+            Err(MeshError::PublicSuffix) => {}
+            Err(_) => return Err(invalid_config()),
+        }
+        if !suffixes
+            .iter()
+            .any(|suffix| suffix == crate::dataplane::DEFAULT_DNS_SUFFIX)
+        {
             suffixes.push(crate::dataplane::DEFAULT_DNS_SUFFIX.to_owned());
         }
         suffixes.sort_unstable_by_key(|suffix| std::cmp::Reverse(suffix.len()));
@@ -579,5 +594,41 @@ mod source_tests {
             response_for_source(&[0; MAX_PACKET + 1], &records, source),
             Err(DropReason::Oversized)
         );
+    }
+}
+
+/// A node never answers for a public DNS suffix (#723, D165).
+#[cfg(test)]
+mod public_suffix_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// A snapshot that names this node `web` under `suffix`, with no peers.
+    fn config(suffix: &str) -> Config {
+        serde_json::from_value(serde_json::json!({
+            "node": 1, "version": 1, "name": "web", "dns_suffix": suffix,
+            "addresses": {"ipv4": "10.254.0.7", "ipv6": "fd00::7"},
+            "default_policy": "Deny", "peers": {}
+        }))
+        .unwrap()
+    }
+
+    /// `com`, `co.uk` and the reverse tree leave only `.internal`, and the snapshot is still accepted.
+    #[test]
+    fn a_public_suffix_is_not_routed_and_the_mesh_zone_keeps_working() {
+        for public in ["com", "co.uk", "in-addr.arpa"] {
+            let records = Records::from_config(&config(public)).unwrap();
+            assert_eq!(records.suffixes(), ["internal"], "{public}");
+        }
+    }
+
+    /// An owner's domain answers beside `.internal`; a malformed suffix still refuses the snapshot.
+    #[test]
+    fn an_own_domain_is_routed_beside_the_mesh_zone() {
+        let records = Records::from_config(&config("vpn.kayg.org")).unwrap();
+        assert_eq!(records.suffixes(), ["vpn.kayg.org", "internal"]);
+        let records = Records::from_config(&config("internal")).unwrap();
+        assert_eq!(records.suffixes(), ["internal"]);
+        assert!(Records::from_config(&config("Not A Name")).is_err());
     }
 }
