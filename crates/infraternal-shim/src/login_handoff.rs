@@ -144,6 +144,8 @@ mod tests {
         io::{Read, Write},
         os::fd::AsRawFd,
     };
+    /// Adopting a non-blocking lease keeps an acknowledgment and exit status
+    /// that arrived in the same write, and releases the lease on drop.
     #[test]
     fn adopted_nonblocking_lease_preserves_coalesced_status() {
         let uid = Uid::effective().as_raw();
@@ -183,6 +185,8 @@ mod tests {
         source.set_nonblocking(false).unwrap();
         assert_eq!(source.read(&mut [0]).unwrap(), 0);
     }
+    /// Inherited PTY and lease descriptors survive a real `exec`, carry the
+    /// account home without an adopt-time lookup, and release parent copies.
     #[test]
     fn successful_adoption_survives_actual_exec_and_parent_copy_release() {
         const FIXTURE: &str = "INFRATERNAL_HANDOFF_EXEC_FIXTURE";
@@ -239,6 +243,7 @@ mod tests {
         );
     }
 
+    /// A missing acknowledgment times out and drops all retained lease copies.
     #[test]
     fn acknowledgment_timeout_releases_adoption_and_parent_copies() {
         let uid = Uid::effective().as_raw();
@@ -270,6 +275,8 @@ mod tests {
         assert_eq!(source.read(&mut [0]).unwrap(), 0);
     }
 
+    /// A delayed acknowledgment that arrives coalesced with the exit status
+    /// still hands over the exact exit code.
     #[test]
     fn delayed_acknowledgment_preserves_exit_status() {
         let uid = Uid::effective().as_raw();
@@ -297,6 +304,8 @@ mod tests {
         assert_eq!(pty.child.try_wait().unwrap().unwrap().code(), Some(37));
     }
 
+    /// Mismatched account, PID, procfs pin, or parent identity is refused
+    /// before reading any acknowledgment byte from the lease.
     #[test]
     fn adoption_revalidates_identity_before_reading_acknowledgment() {
         let uid = Uid::effective().as_raw();
@@ -325,6 +334,8 @@ mod tests {
         );
     }
 
+    /// Prepared handoff descriptors stay high-numbered and CLOEXEC across a
+    /// failed exec, and non-master descriptors are refused as the PTY master.
     #[test]
     fn prepared_descriptors_keep_missing_exec_errors_and_parent_cloexec() {
         let prepared = Prepared::new(Uid::effective().as_raw(), 80, 24).unwrap();

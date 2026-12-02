@@ -2145,6 +2145,8 @@ mod tests {
             "state/output need a single bounded write batch"
         );
     }
+    /// Session construction accounts for only the rendezvous socket path and
+    /// startup metadata (including account home), with no hidden heap growth.
     #[test]
     fn session_constructor_retains_the_socket_and_account_home_paths() {
         let state = crate::fixture_state::fixture_state();

@@ -286,6 +286,8 @@ impl Peer {
             || (self.caps == PROGRAM_STATUS && !self.pending.is_empty())
     }
 
+    /// Heap bytes retained for this peer's wire buffers and label watch state,
+    /// accounted against the shared host's per-session `PEER_BYTES` budget.
     #[cfg(all(feature = "process-per-user", target_os = "linux"))]
     fn buffer_bytes(&self) -> usize {
         self.decoder.allocated_bytes()

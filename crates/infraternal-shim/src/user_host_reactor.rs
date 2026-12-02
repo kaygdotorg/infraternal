@@ -1070,6 +1070,8 @@ mod tests {
         std::fs::remove_dir_all(state).unwrap();
     }
 
+    /// Ownership receipts break down per-session components and shared slot
+    /// capacities separately so memory regressions pinpoint their source.
     #[test]
     fn ownership_receipt_separates_session_components_and_shared_capacities() {
         let state = crate::fixture_state::fixture_state();
