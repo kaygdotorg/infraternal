@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Bounds saved layouts at the adapter boundary.
+mod budget;
 /// Applies committed edits and reports close effects.
 mod edit;
 /// Placement, scroll and drag queries on the current surface.
@@ -18,6 +20,7 @@ pub mod merge;
 /// Transient divider physics and snap targets.
 pub mod spring;
 
+pub use budget::{MAX_SAVED_VIEW_BYTES, SaveBudgetExceeded};
 pub use edit::{Change, Destination, Divider, Edit, Operation, Split};
 
 /// Fixed navigation destinations. Each section keeps its own arrangement.
@@ -151,10 +154,9 @@ impl View {
         };
         current_exists
             && self.sections.values().all(Layout::is_valid)
-            && self
-                .workspaces
-                .values()
-                .all(|workspace| !workspace.name.trim().is_empty() && workspace.layout.is_valid())
+            && self.workspaces.values().all(|workspace| {
+                budget::valid_workspace_name(&workspace.name) && workspace.layout.is_valid()
+            })
     }
 
     /// Returns the layout at a stable address, if it has been opened or created.

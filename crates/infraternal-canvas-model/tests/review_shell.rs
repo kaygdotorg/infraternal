@@ -2,7 +2,8 @@
 #![allow(clippy::unwrap_used)]
 
 use infraternal_canvas_model::shell::{
-    Content, Destination, Divider, Edit, Operation, Place, Section, Split, View,
+    Content, Destination, Divider, Edit, MAX_SAVED_VIEW_BYTES, Operation, Place,
+    SaveBudgetExceeded, Section, Split, View,
     geometry::{DropTarget, Frame, Pointer, Viewport},
     merge::{Intent, Stamp, merge},
 };
@@ -253,4 +254,48 @@ fn stale_paired_resize_is_ignored() {
             .changed
     );
     assert_eq!(view, before);
+}
+
+/// A title that alone fills the store's plaintext ceiling needs a local refusal.
+#[test]
+fn oversize_workspace_title_is_refused_before_save() {
+    let mut view = View::default();
+    let edit = Edit::CreateWorkspace {
+        id: id(99),
+        name: "a".repeat(MAX_SAVED_VIEW_BYTES),
+    };
+    assert!(!view.apply(edit.clone()).changed);
+    assert_eq!(
+        view.apply_for_save(edit, MAX_SAVED_VIEW_BYTES),
+        Err(SaveBudgetExceeded)
+    );
+    assert!(view.workspaces.is_empty());
+}
+
+/// The encoded budget accounts for escaped names and refuses changes atomically.
+#[test]
+fn save_budget_rejection_keeps_last_readable_view() {
+    let mut view = View::default();
+    view.apply(Edit::CreateWorkspace {
+        id: id(99),
+        name: "Work".into(),
+    });
+    let before = view.clone();
+    let bytes = serde_json::to_vec(&before).unwrap().len();
+    assert!(view.check_save_budget(bytes).is_ok());
+    assert_eq!(view.check_save_budget(bytes - 1), Err(SaveBudgetExceeded));
+
+    let rename = Edit::RenameWorkspace {
+        id: id(99),
+        name: "\"".repeat(bytes / 2),
+    };
+    assert_eq!(view.apply_for_save(rename, bytes), Err(SaveBudgetExceeded));
+    assert_eq!(view, before);
+
+    let rename = Edit::RenameWorkspace {
+        id: id(99),
+        name: "Jobs".into(),
+    };
+    assert!(view.apply_for_save(rename, bytes).unwrap().changed);
+    assert_eq!(view.workspaces[&id(99)].name, "Jobs");
 }

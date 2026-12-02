@@ -230,7 +230,8 @@ impl View {
     }
 
     /// Reduces one recorded edit in place. Refused or redundant edits keep the
-    /// existing state. Local callers handle `closed` once, before sync.
+    /// existing state. A saving adapter uses `View::apply_for_save` for new edits
+    /// and handles `closed` only after admission.
     pub fn apply(&mut self, edit: Edit) -> Change {
         let changed = match edit {
             Edit::Open(place) => {
@@ -245,7 +246,7 @@ impl View {
                 true
             }
             Edit::CreateWorkspace { id, name } => {
-                if name.trim().is_empty() {
+                if !super::budget::valid_workspace_name(&name) {
                     return Change::default();
                 }
                 let std::collections::btree_map::Entry::Vacant(entry) = self.workspaces.entry(id)
@@ -262,7 +263,7 @@ impl View {
                 let Some(workspace) = self.workspaces.get_mut(&id) else {
                     return Change::default();
                 };
-                if name.trim().is_empty() || workspace.name == name {
+                if !super::budget::valid_workspace_name(&name) || workspace.name == name {
                     return Change::default();
                 }
                 workspace.name = name;
