@@ -779,7 +779,7 @@ fn mac_login_uses_the_account_exchange() {
             height: 1
         }
     );
-    assert_eq!(&peer.output[..13], b"RFB 003.008\n\x1e");
+    assert_eq!(&peer.output[..13], b"RFB 003.889\n\x1e");
     assert_eq!(peer.output.len(), 13 + 128 + 128 + 1);
     assert_eq!(peer.output.last(), Some(&0xc1));
 
@@ -811,15 +811,50 @@ fn mac_login_uses_the_account_exchange() {
 #[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn mac_login_refuses_a_password_only_downgrade() {
-    let mut peer = peer(&[]);
-    peer.input = Cursor::new(b"RFB 003.889\n\x01\x02".to_vec());
-    assert_eq!(
-        super::apple::login(&mut peer, || panic!("credentials must not be requested"))
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::InvalidData,
+    for banner in [b"RFB 003.889\n", b"RFB 003.008\n"] {
+        let mut peer = peer(&[]);
+        peer.input = Cursor::new([&banner[..], b"\x01\x02"].concat());
+        assert_eq!(
+            super::apple::login(&mut peer, || panic!("credentials must not be requested"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData,
+        );
+        assert_eq!(&peer.output, banner);
+    }
+}
+
+/// Similar or malformed banners cannot select the Apple account exchange.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn mac_login_rejects_unknown_banners_before_credential_fetch() {
+    for banner in [
+        b"RFB 003.888\n",
+        b"RFB 003.890\n",
+        b"RFB 003.889\r",
+        b"RFB 003.007\n",
+    ] {
+        let mut peer = peer(&[]);
+        peer.input = Cursor::new([&banner[..], b"\x01\x1e"].concat());
+        assert_eq!(
+            super::apple::login(&mut peer, || panic!("credentials must not be requested"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData,
+        );
+        assert_eq!(peer.output, [] as [u8; 0]);
+    }
+}
+
+/// The standard console path refuses the Apple banner even if the peer offers None.
+#[test]
+fn standard_console_rejects_the_apple_banner() {
+    let mut stream = peer(&[]);
+    stream.input.get_mut()[..12].copy_from_slice(b"RFB 003.889\n");
+    assert!(
+        matches!(Client::open(&mut stream), Err(error) if error.kind() == io::ErrorKind::InvalidData)
     );
-    assert_eq!(peer.output, b"RFB 003.008\n");
+    assert_eq!(stream.output, [] as [u8; 0]);
 }
 
 /// The account probe checks the carrier before it asks for credentials or writes a greeting.
