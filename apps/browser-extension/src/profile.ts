@@ -25,6 +25,7 @@ export async function createProfile(): Promise<Profile> {
 async function transaction<T>(
   mode: IDBTransactionMode,
   request: (store: IDBObjectStore) => IDBRequest<T>,
+  signal?: AbortSignal,
 ): Promise<T> {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
     const opening = indexedDB.open("infraternal-browser-peer", 1);
@@ -33,11 +34,23 @@ async function transaction<T>(
     opening.onerror = () => reject(opening.error);
   });
   try {
+    signal?.throwIfAborted();
     return await new Promise<T>((resolve, reject) => {
       const tx = db.transaction("profile", mode);
       const operation = request(tx.objectStore("profile"));
-      tx.oncomplete = () => resolve(operation.result);
-      tx.onabort = () => reject(tx.error);
+      const abort = () => {
+        // A completed transaction is final. Its completion callback removes this listener.
+        try { tx.abort(); } catch { /* already finished */ }
+      };
+      signal?.addEventListener("abort", abort, { once: true });
+      tx.oncomplete = () => {
+        signal?.removeEventListener("abort", abort);
+        resolve(operation.result);
+      };
+      tx.onabort = () => {
+        signal?.removeEventListener("abort", abort);
+        reject(tx.error ?? signal?.reason);
+      };
     });
   } finally {
     db.close();
@@ -50,9 +63,9 @@ export function readProfile(): Promise<Profile | undefined> {
 }
 
 /** Commit pause, resume, enrollment or sign-out before acknowledging a control action. */
-export async function saveProfile(profile?: Profile): Promise<void> {
-  if (profile) await transaction("readwrite", (store) => store.put(profile, "current"));
-  else await transaction("readwrite", (store) => store.delete("current"));
+export async function saveProfile(profile?: Profile, signal?: AbortSignal): Promise<void> {
+  if (profile) await transaction("readwrite", (store) => store.put(profile, "current"), signal);
+  else await transaction("readwrite", (store) => store.delete("current"), signal);
 }
 
 /** Bind the action, deployment, single-use ticket and exact request body to the installation key. */

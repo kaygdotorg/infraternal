@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Bridge an approved top-level product tab to one extension operation per channel. */
 import { extension, origin } from "./browser";
-import { EXTENSION_CHANNEL, isMuxBuffer, record } from "./channel";
+import { EXTENSION_CHANNEL, isMuxBuffer, isProfileId, record } from "./channel";
 
 if (location.origin === origin && window === window.top) {
   window.addEventListener("message", (event: MessageEvent<unknown>) => {
@@ -50,6 +50,9 @@ if (location.origin === origin && window === window.top) {
       const message = record(data);
       if (message?.type === "close") close();
       else if (message?.type === "bytes" && isMuxBuffer(message.bytes)) port.postMessage(message);
+      else if (record(initial)?.type === "redeem" && message?.type === "confirm" && isProfileId(message.id)) {
+        port.postMessage({ type: "confirm", id: message.id });
+      }
     };
     document.addEventListener("visibilitychange", visibility);
     window.addEventListener("pagehide", exitPage);

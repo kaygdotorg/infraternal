@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Product-side bridge for a terminal action on a signed-in, visible tab. */
-import { EXTENSION_CHANNEL, isMuxBuffer, record } from "./channel";
+import { EXTENSION_CHANNEL, isMuxBuffer, isProfileId, record } from "./channel";
 
 /** Configuration and account actions available through the browser profile. */
 export type ProfileRequest =
   | { type: "status" | "identity" }
-  | { type: "pause" | "resume" | "signed-out"; id: string }
+  | { type: "pause" | "signed-out"; id?: string }
+  | { type: "resume"; id: string }
   | { type: "redeem"; ticket: string };
 
 /** Open a one-use channel only when a product action needs the extension. */
@@ -31,7 +32,9 @@ export function requestBrowserProfile(request: ProfileRequest): Promise<unknown>
     }
     port.onmessage = ({ data }) => {
       const message = record(data);
-      if (message?.type === "result") finish(undefined, message.result);
+      if (request.type === "redeem" && message?.type === "prepared" && isProfileId(message.id)) {
+        port.postMessage({ type: "confirm", id: message.id });
+      } else if (message?.type === "result") finish(undefined, message.result);
       else finish(new Error("Browser profile action refused"));
     };
   });
