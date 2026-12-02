@@ -702,8 +702,13 @@ export function mountShell(options: ShellOptions): Shell {
     },
     toggleSidebar,
   });
+  // Escape restores a maximised window, unless something nearer wants it: a terminal, a field, a list's search, a menu.
   window.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && !event.defaultPrevented && !capture && layout.active().maximised) edit({ type: "restore" });
+    if (event.key !== "Escape" || event.defaultPrevented || capture || !layout.active().maximised) return;
+    if (document.querySelector("#palette:not([hidden]), .ui-anchored-popover")) return;
+    if (event.target instanceof Element && event.target.closest(".terminal-host, input, textarea, [contenteditable], .ui-grouped-list")) return;
+    event.preventDefault();
+    edit({ type: "restore" });
   }, { signal });
 
   /** Restores the encrypted view before using the address as the launch override. */

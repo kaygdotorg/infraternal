@@ -129,11 +129,38 @@ test("the arrows preview a row, Escape goes back and Return keeps it", async ({ 
   await expect(page).toHaveURL(/#\/mesh$/);
 });
 
+test("Escape in a terminal goes to the terminal, not to the maximised window", async ({ page }) => {
+  await open(page, 1440, "#/console");
+  await page.locator(".sh-content:visible .ui-grouped-row", { hasText: "shell" }).first().click();
+  const terminal = page.locator(".ui-window:visible:has(.terminal-host)").first();
+  await expect(terminal).toBeVisible();
+  await terminal.getByRole("button", { name: "Maximise" }).click();
+  await expect(page.locator(".ui-window[data-maximised]")).toHaveCount(1);
+  await terminal.locator(".terminal-host").click();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".ui-window[data-maximised]")).toHaveCount(1);
+});
+
+test("the browser's bars have the page's colour", async ({ page }) => {
+  for (const theme of ["ink", "paper"]) {
+    await open(page, 390, "#/mesh", theme);
+    const colours = await page.evaluate(() => {
+      const probe = document.createElement("i");
+      probe.style.color = document.querySelector('meta[name="theme-color"]')?.getAttribute("content") ?? "";
+      document.body.append(probe);
+      const bar = getComputedStyle(probe).color;
+      probe.remove();
+      return { bar, page: getComputedStyle(document.body).backgroundColor };
+    });
+    expect.soft(colours.bar, theme).toBe(colours.page);
+  }
+});
+
 test("a maximised window covers the app and Escape brings it back", async ({ page }) => {
   await open(page, 1440, "#/mesh");
   await page.locator(".sh-column > .ui-window:visible").first().getByRole("button", { name: "Maximise" }).click();
-  const box = await page.locator(".ui-window[data-maximised]").boundingBox();
-  expect(box).toEqual({ x: 0, y: 0, width: 1440, height: 900 });
+  // The pointer's maximise glides; the window is measured at its rest.
+  await expect.poll(() => page.locator(".ui-window[data-maximised]").boundingBox()).toEqual({ x: 0, y: 0, width: 1440, height: 900 });
   await page.keyboard.press("Escape");
   await expect(page.locator(".ui-window[data-maximised]")).toHaveCount(0);
 });
