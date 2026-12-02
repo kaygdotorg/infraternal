@@ -742,20 +742,9 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   }
   if (probeMode) {
     // The latency probe is a measuring tool for `?probe=1` pages, so its code loads only for them and stays off the first-screen budget.
-    const { PerformanceProbe } = await onDemand(() => import("./perf-probe.on-demand"));
+    const { mountPerformanceProbe } = await onDemand(() => import("./perf-probe.on-demand"));
     if (generation !== sessionGeneration) return;
-    performanceProbe = new PerformanceProbe(screen.probePanel, probeCount(query.get("n")));
-    window.__tracerPerformanceProbe = {
-      trace: () => performanceProbe?.traceSamples() ?? [],
-      scrollbackSummary: (prefix) => currentTerminal?.scrollbackSummary(prefix),
-      human: {
-        start: () => performanceProbe?.startHumanRecording(),
-        stop: () => performanceProbe?.stopHumanRecording(),
-        trace: () => performanceProbe?.humanTrace() ?? { keys: [], outputs: [], overlay: [], startColumn: 0, lastPaintedAt: 0, predictor: undefined },
-        cursorColumn: () => performanceProbe?.cursorColumn() ?? 0,
-        lastPaintedAt: () => performanceProbe?.lastPaintedAt() ?? 0,
-      },
-    };
+    performanceProbe = mountPerformanceProbe(screen.probePanel, query.get("n"), () => currentTerminal);
   }
   const probeHooks = performanceProbe?.hooks();
   // Session continuity across reloads (integration, #34): the tab remembers its
@@ -872,12 +861,6 @@ function testScrollbackLimit(value: string | null): number | undefined {
   if (value === null) return undefined;
   const limit = Number(value);
   return Number.isInteger(limit) && limit >= 0 && limit <= 64_000_000 ? limit : undefined;
-}
-
-function probeCount(value: string | null): number {
-  if (!value) return 500;
-  const count = Number(value);
-  return Number.isInteger(count) && count >= 1 && count <= 5_000 ? count : 500;
 }
 
 let recoveryNoticeGeneration = 0;

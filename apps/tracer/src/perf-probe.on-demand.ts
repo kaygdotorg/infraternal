@@ -777,3 +777,23 @@ function get<ElementType extends HTMLElement>(root: HTMLElement, selector: strin
   if (!element) throw new Error(`Probe control is missing: ${selector}`);
   return element;
 }
+
+
+/** Starts the requested probe and exposes its measurements to the browser driver. */
+export function mountPerformanceProbe(
+  panel: HTMLElement, requestedCount: string | null, current: () => TerminalClient | undefined,
+): PerformanceProbe {
+  const count = Number(requestedCount);
+  const size = Number.isInteger(count) && count >= 1 && count <= MAX_PROBE_KEYS ? count : 500;
+  const probe = new PerformanceProbe(panel, size);
+  window.__tracerPerformanceProbe = {
+    trace: () => probe.traceSamples(),
+    scrollbackSummary: (prefix) => current()?.scrollbackSummary(prefix),
+    human: {
+      start: () => probe.startHumanRecording(),
+      stop: () => probe.stopHumanRecording(),
+      trace: () => probe.humanTrace(),
+    },
+  };
+  return probe;
+}
