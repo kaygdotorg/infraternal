@@ -35,13 +35,18 @@
           # The shell adds the arm64 macOS standard library on top, so the "macOS
           # compile" row in scripts/verify can type-check macOS code from Linux
           # (#260). The two iPhone targets (device and Simulator) come the same
-          # way, for the "iOS compile" row (#580). The browser target is there for the
-          # "browser core" row and scripts/build-secrets-wasm (#609). They stay out of
+          # way, for the "iOS compile" row (#580). The Windows compile row
+          # (#70) needs the Windows standard library only. The browser target is
+          # there for the "browser core" row and scripts/build-secrets-wasm (#609).
+          # These stay out of
           # rust-toolchain.toml: nix/package.nix builds the Linux release from
           # that file, and its inputs should not grow.
           pinned = builtins.fromTOML (builtins.readFile ./rust-toolchain.toml);
           rust = (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml).override {
-            targets = pinned.toolchain.targets ++ [ "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim" "wasm32-unknown-unknown" ];
+            targets = pinned.toolchain.targets ++ [
+              "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim"
+              "x86_64-pc-windows-msvc" "wasm32-unknown-unknown"
+            ];
           };
           # .cargo/rustc.sh asks `rustup which rustc` for the compiler. The
           # toolchain is already pinned by nix, so answer that one query and

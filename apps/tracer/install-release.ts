@@ -20,6 +20,28 @@
 /** A release channel name supported by the release bucket and updater. */
 export type ReleaseChannel = "stable" | "edge";
 
+/** Whether the web install wizard generates a host-join command or a server-install command. */
+export type InstallMode = "join" | "server";
+
+/** Target operating system selected in the web install wizard when joining a host. */
+export type InstallPlatform = "linux" | "macos";
+
+/** Complete user-selectable state for the `/install/` web install wizard (#720). */
+export interface InstallWizardState {
+  /** Join an existing server (`join`) or download the server binary (`server`). */
+  mode: InstallMode;
+  /** Target platform for host joins (`linux` or `macos`). */
+  platform: InstallPlatform;
+  /** Signed release channel (`stable` by default; `edge` only when opted in). */
+  channel: ReleaseChannel;
+  /** Public HTTPS origin of the user's infraternal server when `mode === "join"`. */
+  server: string;
+  /** Optional custom host display name passed via `--name` when `mode === "join"`. */
+  hostName: string;
+  /** When true, passes `--root` to install a system service instead of a rootless user agent. */
+  root: boolean;
+}
+
 /** The public origin for installation scripts, trust anchors and signed release files (D401). */
 export const DEFAULT_SITE_ORIGIN = "https://infraternal.com";
 
@@ -107,6 +129,49 @@ export function selectChannel(search: string): ReleaseChannel {
 }
 
 /**
+ * Single-quotes a literal shell argument safely for `zsh`, `bash`, and POSIX `sh`.
+ * Any embedded apostrophe is escaped as `'\''`.
+ */
+export function shellQuoteArg(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/**
+ * Validates and normalizes a server origin for `--join`.
+ * Accepts only an `https://` origin with no path, query, or fragment; returns `undefined` otherwise.
+ */
+export function normalizeServerOrigin(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) return undefined;
+  if (parsed.pathname !== "/" || parsed.search || parsed.hash) return undefined;
+  return parsed.origin;
+}
+
+/**
+ * Parses initial `/install/` web wizard state from a URL query string.
+ * Supports `?mode=join|server`, `?platform=linux|macos`, `?channel=stable|edge`,
+ * `?server=https://...`, `?name=...`, and `?root=1`.
+ */
+export function parseInstallWizardQuery(search: string): InstallWizardState {
+  const params = new URLSearchParams(search);
+  const channel = selectChannel(search);
+  const server = normalizeServerOrigin(params.get("server") ?? "") ?? "";
+  const rawMode = params.get("mode");
+  const mode: InstallMode = rawMode === "join" || (rawMode !== "server" && server !== "") ? "join" : "server";
+  const platform: InstallPlatform = params.get("platform") === "macos" ? "macos" : "linux";
+  const hostName = (params.get("name") ?? "").trim();
+  const root = params.get("root") === "1" || params.get("root") === "true";
+  return { mode, platform, channel, server, hostName, root };
+}
+
+/**
  * Returns the `curl` one-liner for `channel`.
  * Stable omits `--channel` so the public command stays short; edge passes `--channel edge` explicitly.
  */
@@ -115,6 +180,28 @@ export function installCommandFor(origin: string, channel: ReleaseChannel): stri
   return channel === "edge"
     ? `curl -fsSL ${cleanOrigin}/install.sh | sh -s -- --channel edge`
     : `curl -fsSL ${cleanOrigin}/install.sh | sh`;
+}
+
+/**
+ * Builds the customised, zsh-safe `curl | sh` command for the `/install/` web install wizard (#580, #720).
+ *
+ * Quotes `'=https'` because zsh (the default macOS shell) expands an unquoted leading `=` word
+ * as command-path substitution (`EQUALS`), which fails with `zsh: https not found`.
+ * Every user-supplied argument (`--join`, `--name`) is single-quoted via {@link shellQuoteArg}.
+ */
+export function buildInstallCommand(siteOrigin: string, state: InstallWizardState): string {
+  const cleanOrigin = siteOrigin.replace(/\/+$/, "");
+  const args: string[] = [];
+  if (state.channel === "edge") args.push("--channel", "edge");
+  if (state.mode === "join") {
+    const server = state.server.trim() || "https://your-server.example";
+    args.push("--join", shellQuoteArg(server));
+    const hostName = state.hostName.trim();
+    if (hostName) args.push("--name", shellQuoteArg(hostName));
+    if (state.root) args.push("--root");
+  }
+  const base = `curl -qfsSL --proto-redir '=https' ${cleanOrigin}/install`;
+  return args.length ? `${base} | sh -s -- ${args.join(" ")}` : `${base} | sh`;
 }
 
 /**

@@ -428,3 +428,133 @@ async fn every_issued_certificate_is_recorded_for_audit() {
         .unwrap();
     assert_eq!(row, ("host".into(), r#"["db-01"]"#.into()));
 }
+
+/// Move one person's passkey tap outside the browser's 15-minute admin window.
+async fn close_window(plugin: &MeshSshPlugin, person: &str) {
+    sqlx::query("UPDATE sessions SET fresh=unixepoch()-? WHERE user_id=?")
+        .bind(infraternal_plugin_api::ADMIN_WINDOW_SECONDS + 1)
+        .bind(person)
+        .execute(&plugin.pool)
+        .await
+        .unwrap();
+}
+
+/// The stale-tap answer is only for a person who may make the change: anyone else gets the one
+/// refusal that never says which check failed. Reading the rules needs no new tap (#733).
+#[tokio::test]
+async fn only_an_administrator_is_asked_to_tap_again() {
+    let plugin = fixture().await;
+    close_window(&plugin, "kayg").await;
+    close_window(&plugin, "bob").await;
+    let input = br#"{"host":"server","enabled":true}"#;
+    let changes = plugin.changes.subscribe();
+    assert_eq!(
+        plugin
+            .call("kayg", "kayg-token", "mesh-ssh.set", input)
+            .await,
+        Err("confirm with your passkey again")
+    );
+    assert!(
+        !changes.has_changed().unwrap(),
+        "a refusal pushes nothing to nodes"
+    );
+    assert!(!plugin.enabled("server").await);
+    assert_eq!(
+        plugin.call("bob", "bob-token", "mesh-ssh.set", input).await,
+        Err(REFUSED)
+    );
+    plugin
+        .call("kayg", "kayg-token", "mesh-ssh.login-rules", b"{}")
+        .await
+        .unwrap();
+}
+
+/// Each change records who changed what, in the same transaction as the change; a change that
+/// does nothing, or fails, records nothing (#733).
+#[tokio::test]
+async fn every_setting_change_is_audited_with_its_content() {
+    let plugin = fixture().await;
+    let call = |action: &'static str, input: Value| {
+        let plugin = plugin.clone();
+        async move {
+            plugin
+                .call(
+                    "kayg",
+                    "kayg-token",
+                    action,
+                    &serde_json::to_vec(&input).unwrap(),
+                )
+                .await
+        }
+    };
+    let rule = json!({"subject":"bob","account_kind":"named","account":"deploy","host":"server"});
+    let id = call("mesh-ssh.login-rule-add", rule).await.unwrap()["id"].clone();
+    for (action, input) in [
+        (
+            "mesh-ssh.names-match",
+            json!({"host":"server","enabled":true}),
+        ),
+        ("mesh-ssh.set", json!({"host":"server","enabled":true})),
+        ("mesh-ssh.login-rule-remove", json!({"id":id})),
+        // Nothing left to remove, and a rule the schema refuses: neither changes anything.
+        ("mesh-ssh.login-rule-remove", json!({"id":id})),
+    ] {
+        call(action, input).await.unwrap();
+    }
+    assert!(
+        call(
+            "mesh-ssh.login-rule-add",
+            json!({"subject":"bob","account_kind":"any","account":"root","host":null}),
+        )
+        .await
+        .is_err()
+    );
+    let rows: Vec<(String, String, String, String)> =
+        sqlx::query_as("SELECT user_id,action,resource,detail_json FROM mesh_audit ORDER BY id")
+            .fetch_all(&plugin.pool)
+            .await
+            .unwrap();
+    let rows: Vec<(&str, &str, &str, Value)> = rows
+        .iter()
+        .map(|(user, action, resource, detail)| {
+            (
+                user.as_str(),
+                action.as_str(),
+                resource.as_str(),
+                serde_json::from_str(detail).unwrap(),
+            )
+        })
+        .collect();
+    let stored =
+        json!({"id":id,"subject":"bob","account_kind":"named","account":"deploy","host":"server"});
+    let resource = id.to_string();
+    assert_eq!(
+        rows,
+        [
+            (
+                "kayg",
+                "mesh-ssh.login-rule-add",
+                resource.as_str(),
+                stored.clone()
+            ),
+            (
+                "kayg",
+                "mesh-ssh.names-match",
+                "server",
+                json!({"host":"server","enabled":true})
+            ),
+            (
+                "kayg",
+                "mesh-ssh.set",
+                "server",
+                json!({"host":"server","enabled":true})
+            ),
+            (
+                "kayg",
+                "mesh-ssh.login-rule-remove",
+                resource.as_str(),
+                stored
+            ),
+        ]
+    );
+}

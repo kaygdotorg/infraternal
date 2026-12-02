@@ -230,14 +230,14 @@ test("terminal rows name their pts, other programs and opening minute", () => {
   expect(takeoverTerminalLabel({ account: "root", program: "bash", since, others: 0 })).toBe(`root, bash, since 9 Nov 2026, ${time}`);
 });
 
-/** #623, #598: Mac join-locally, host-key, and fallback failures follow COPY.md rules. */
+/** #623, #598, #720: Mac join-locally, host-key, and fallback failures follow COPY.md rules without copyable commands. */
 test("Mac join-locally, host-key, and fallback copy follow COPY.md", () => {
   const mac = guideFor("studio-mac", { kind: "install", message: "m", log_tail: [], join_locally: "macos" });
   expect(mac).toMatchObject({
     title: "Add studio-mac from the Mac",
-    happened: "Macs join from their own terminal.",
-    next: "On studio-mac, run:",
-    fix: "join-command",
+    happened: "This server doesn't set up Macs over SSH yet.",
+    next: "Open the Infraternal app or run the CLI on studio-mac to sign in and approve it with your passkey.",
+    fix: "none",
     tone: "info",
   });
   expect(failureLine({ kind: "host-key", message: "m", log_tail: [] })).toBe("Verify this host's key");

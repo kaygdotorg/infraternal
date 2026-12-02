@@ -1,12 +1,20 @@
 //! Independent review: a live host that becomes visible to a watch must still expire there [D164, #108].
 use super::*;
 
+/// A watch on a tag expires a live host that a membership edit made visible. The edit runs inside
+/// a real admin window (#733).
 #[tokio::test(start_paused = true)]
 async fn claude_review_watch_expires_host_made_visible_by_membership_edit() {
     let _guard = SERIAL.lock().await;
     let clock = FrozenSocketTime::new().await;
     let (f, address, server) =
         socket_fixture_from_fixture(fixture().await, Some(Duration::from_secs(2))).await;
+    // Adding a tag member widens access, so it needs a tap inside the admin window (#733).
+    // The fixture's tap time is a fixed future instant, which no window accepts.
+    sqlx::query("UPDATE sessions SET fresh=unixepoch()")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO mesh_nodes(id,name,public_key,last_seen) VALUES (1,'late-host',?,unixepoch()-20)")
         .bind([1_u8; 32].as_slice()).execute(&f.auth.pool).await.unwrap();
     sqlx::query("INSERT INTO mesh_tags(name,created_at) VALUES ('edge',unixepoch())")
