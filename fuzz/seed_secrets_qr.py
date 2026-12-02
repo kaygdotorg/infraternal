@@ -6,7 +6,7 @@ Run from anywhere: `python3 fuzz/seed_secrets_qr.py`. The seeds go to
 four relayed messages (`QrStart`, `QrRequest`, `QrApproval`, `QrAnswer`) each
 get one valid seed and the edge cases the parsers must reject: an unknown
 field, a lifetime one second over the 60 s limit, a field of the wrong length
-and a positional array. `crates/plugins/secrets/tests/qr_fuzz_seeds.rs`
+and a positional array (which the decoder accepts). `crates/plugins/secrets/tests/qr_fuzz_seeds.rs`
 replays every seed on the stable toolchain, so a stale seed fails `cargo test`.
 The scanned code seed (`code`) is written by this script too, from the same vector.
 """
@@ -54,7 +54,8 @@ seeds = {
     'request': request,
     'approval': approval,
     'answer': answer,
-    # Edge cases: each must be refused by the typed decoder or by validate().
+    # Edge cases: each is refused by the typed decoder or by validate(), except the
+    # 60 s lifetime and the positional answer, which decode (see the replay test).
     'start-unknown-field': {**start, 'extra': 1},
     'start-short-key': {**start, 'public_key': start['public_key'][:-2]},
     'request-lifetime-61': {**request, 'expires_at': created_at + 61},

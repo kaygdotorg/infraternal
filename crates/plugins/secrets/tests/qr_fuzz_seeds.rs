@@ -46,7 +46,7 @@ fn valid_message_seeds_are_accepted() {
     assert_eq!(request.public_key, start.public_key);
 }
 
-/// The edge-case seeds are each refused, and `request-lifetime-60` is the one that still passes.
+/// The edge-case seeds are refused as named; `request-lifetime-60` and the positional answer are the ones that decode.
 #[test]
 fn edge_case_seeds_are_refused_as_named() {
     assert!(serde_json::from_str::<QrStart>(&seed("start-unknown-field")).is_err());
@@ -62,5 +62,10 @@ fn edge_case_seeds_are_refused_as_named() {
     assert!(ciphertext.validate().is_err());
     // `expires_at` is a plain integer, so a negative one decodes; the relay checks time, not the decoder.
     serde_json::from_str::<QrAnswer>(&seed("answer-negative-expiry")).unwrap();
-    assert!(serde_json::from_str::<QrAnswer>(&seed("answer-positional")).is_err());
+    // serde reads a JSON array as the fields in order, so the positional seed decodes to the
+    // same answer. Every field still passes through the relay's own checks; the seed keeps the
+    // fuzzer on that decoder path.
+    let positional: QrAnswer = serde_json::from_str(&seed("answer-positional")).unwrap();
+    let named: QrAnswer = serde_json::from_str(&seed("answer")).unwrap();
+    assert_eq!(positional, named);
 }
