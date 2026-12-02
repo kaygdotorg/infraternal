@@ -60,6 +60,8 @@ export interface WindowDefinition {
   readonly title: string;
   readonly icon: string;
   readonly route?: WindowRoute;
+  /** A route whose authority stays in this mount must never be offered as a shareable link. */
+  readonly shareable?: false;
   readonly persist?: boolean;
   /** A terminal or remote desktop fills the body and owns its own scroll surface. */
   readonly interactive?: boolean;

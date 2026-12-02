@@ -38,6 +38,8 @@ export interface ShellOptions {
   createStrip(host: ShellStripHost): ShellStrip;
   /** This resolves after the signed-in store has applied the initial saved view. */
   restored?: Promise<unknown>;
+  /** A just-opened private request overrides the saved launch place. */
+  initialTarget?: WindowTarget;
   windowEdges?(): "lines" | "cards";
   refreshInbox?(): void;
 }
@@ -212,6 +214,7 @@ export function mountShell(options: ShellOptions): Shell {
 
   /** Keeps the current origin, path and query when sharing a stable target. */
   const link = (target: WindowTarget): string | undefined => {
+    if (registry.get(target)?.shareable === false) return undefined;
     const hash = formatAddress(registry, { section: target.section, target });
     if (!hash) return undefined;
     const url = new URL(location.href);
@@ -401,7 +404,8 @@ export function mountShell(options: ShellOptions): Shell {
   /** Restores the encrypted view before using the address as the launch override. */
   const launch = (): void => {
     if (signal.aborted) return;
-    const address = parseAddress(registry, location.hash);
+    const target = options.initialTarget;
+    const address = target ? { section: target.section, target } : parseAddress(registry, location.hash);
     const saved: ShellPlace = layout.current().current;
     applyingRoute = true;
     try {

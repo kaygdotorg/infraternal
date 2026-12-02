@@ -124,6 +124,8 @@ declare global {
 
 const app = document.querySelector<HTMLElement>("#app") ?? missingMount();
 let deviceApprovalLink: ApprovalLink = consumeDeviceApprovalLink();
+/** Only the current page may read the request token, after it leaves the address bar. */
+let scopedApprovalToken = consumeScopedApprovalLink();
 /** Set once the server accepted an approval, so a resumed page shows its success screen again. */
 let deviceApprovalComplete: import("./device-approval.on-demand").Approved | undefined;
 type UiFont = "sans" | "mono";
@@ -313,6 +315,12 @@ function installForegroundListener(): void {
   if (foregroundListenerInstalled) return;
   foregroundListenerInstalled = true;
   window.addEventListener("online", () => { void checkForegroundSession(); });
+  window.addEventListener("hashchange", () => {
+    const token = consumeScopedApprovalLink();
+    if (!token) return;
+    scopedApprovalToken = token;
+    if (activeUserId) void showTerminal(undefined, true);
+  });
   let wasHidden = document.hidden;
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
@@ -454,6 +462,16 @@ function consumeDeviceApprovalLink(): ApprovalLink {
   return link;
 }
 
+/** Removes a scoped request fragment before loading any review code or data. */
+function consumeScopedApprovalLink(): string | undefined {
+  const prefix = "#action-approval=";
+  if (!location.hash.startsWith(prefix)) return undefined;
+  const token = location.hash.slice(prefix.length);
+  try { history.replaceState(null, "", location.pathname + location.search); }
+  catch { return undefined; }
+  return /^[a-zA-Z0-9_-]{43}$/.test(token) ? token : undefined;
+}
+
 function showWelcome(displayName: string, instant = false): void {
   authLight();
   document.documentElement.removeAttribute("data-ui-font");
@@ -554,6 +572,12 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   // No session at all is a 401: the cookie is gone or no longer valid (another sign-in, a server restart). That sends the
   // person to sign-in, exactly as the background session check does; it is not a server whose name could not be read.
   if (!identity) { endSession("Your session ended. Sign in again to continue."); return; }
+  if (scopedApprovalToken && activeUserId && activeUserId !== identity.user_id) {
+    const account = activeUserId;
+    endSession("Your sign-in changed. Sign in again to continue.");
+    clearAccountStorage(account);
+    return;
+  }
   const hostName = sessionHostname(identity);
   if (!hostName) {
     renderUnavailable("Could not read this server's name. Try again.");
@@ -599,6 +623,18 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   const showShell = useCanvas && appShellEnabled();
   if (shellAccount && shellAccount !== identity.user_id) clearShellRoute();
   shellAccount = showShell ? identity.user_id : undefined;
+  const approval = scopedApprovalToken && { token: scopedApprovalToken, account: identity.user_id, server: hostName };
+  scopedApprovalToken = undefined;
+  if (approval && !showShell) {
+    try {
+      const { mountStandaloneApproval } = await onDemand(() => import("./action-approval.on-demand"));
+      if (generation !== sessionGeneration) return;
+      canvasPrototype = { dispose: mountStandaloneApproval(app, approval, () => { void showTerminal(); }) };
+    } catch (error: unknown) {
+      if (generation === sessionGeneration) renderUnavailable(safeMessage(error));
+    }
+    return;
+  }
   const scrollbackLimit = mockMode ? testScrollbackLimit(query.get("scrollback")) : undefined;
   let screen: import("./core-screen").CoreScreen | undefined;
   // Start every signed-in module, the terminal engine and the deferred canvas styles in parallel instead of chaining them (#573).
@@ -690,6 +726,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
       if (generation !== sessionGeneration) return;
       const mounted = await mountProductCanvas(screen, {
         showShell,
+        ...(approval ? { approval } : {}),
         ...(phoneContext ? { phoneContext } : {}),
         host: { name: hostName },
         accountId: activeUserId ?? "account",
@@ -881,6 +918,7 @@ const peerSessions = sessionNotifications((account, before) => {
  */
 function endSession(message = ""): void {
   sessionGeneration++; forgetAccountWork(activeUserId);
+  scopedApprovalToken = undefined;
   welcomeEffect?.destroy();
   welcomeEffect = undefined;
   window.clearTimeout(welcomeTimer);

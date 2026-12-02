@@ -2,6 +2,7 @@
 /** Composes the signed-in shell from the same live services used by the product canvas. */
 import { readLocal, writeLocal } from "../../../../packages/ui/src/local-pref";
 import type { CoreScreen, PaletteEntry } from "../core-screen";
+import type { ScopedApproval } from "../action-approval.on-demand";
 import type { MuxConnection } from "../connection";
 import { createSearchIndex } from "../search";
 import type { SettingsPanelContext } from "../canvas/views/settings-body.on-demand";
@@ -30,6 +31,7 @@ export interface ProductShellServices {
   readonly settings: SettingsPanelContext["adapters"];
   readonly rows: RowsSource;
   readonly workspace?: EncryptedWorkspaceBinding;
+  readonly approval?: ScopedApproval;
   refreshInbox(): void;
 }
 
@@ -76,6 +78,8 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   if (isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
   const { core, connection, mesh } = services;
   const registry = createWindowRegistry();
+  const initialTarget = services.approval ? (await import("./sections/approval.on-demand")).registerScopedApproval(registry, services.approval) : undefined;
+  if (isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
   const layout = createShellLayout();
   let shell: Shell | undefined;
   let quick: QuickTerminalController | undefined;
@@ -114,6 +118,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
 
   const mounted = mountShell({
     core, registry, layout, ...(services.person ? { person: services.person } : {}),
+    ...(initialTarget ? { initialTarget } : {}),
     ...(restored ? { restored } : {}),
     windowEdges: () => windowEdges,
     refreshInbox: services.refreshInbox,

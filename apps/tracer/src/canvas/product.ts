@@ -15,6 +15,7 @@ import { mountToast } from "../../../../packages/ui/src/toast";
 import { ICON_INFO, ICON_PAUSE } from "../../../../packages/ui/src/icons";
 import type { StatusActionPref } from "../../../../packages/ui/src/settings-panels";
 import type { SettingsSource } from "./views/settings-body.on-demand";
+import type { ScopedApproval } from "../action-approval.on-demand";
 import { onDemand, whenIdle } from "../on-demand";
 import { ensureHostMarks, hostPlatformFromOs, type HostPlatform } from "../../../../packages/ui/src/host-icons";
 import { setLinkRoundTrip } from "../../../../packages/ui/src/window-card";
@@ -66,6 +67,8 @@ const HOSTS_FALLBACK_MS = 2000;
 export interface ProductCanvasOptions {
   /** The user explicitly enabled the signed-in app shell on this device. */
   showShell?: boolean;
+  /** A new request link is held only by this signed-in shell. */
+  approval?: ScopedApproval;
   /** Optional workspace binding derived by the authenticated account lifetime. */
   workspace?: EncryptedWorkspaceBinding;
   /** The phone toolbar, already loaded alongside the rest of the signed-in screen. */
@@ -453,6 +456,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
       const setupHandoffs: HostSetupHandoffs = new Map();
       const shell = await mountProductShell({
         core, connection, mesh, peopleAdmin: options.peopleAdmin === true,
+        ...(options.approval ? { approval: options.approval } : {}),
         ...(options.person ? { person: options.person } : {}),
         ...(options.workspace ? { workspace: options.workspace } : {}),
         console: { sessions, inventory, authority, appWindows, setupHandoffs },

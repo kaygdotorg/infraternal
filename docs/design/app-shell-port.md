@@ -10,6 +10,34 @@ the signed-in UI and releases its previous subscriptions and keyboard
 capture. The port starts from preview commit `e8b454510` and carries the
 corrected content edges and menu wrapping from `6696cb978`.
 
+## Parity target
+
+The current target is `fce9d6ae0` on `j1522-app-shell-mockup`. The delta
+from `50d224ffd` includes these changes.
+
+- The header uses one row. The heading folds into the title pill on scroll.
+  A heading that repeats the pill is shown once. Group headings align with
+  their cards. Side fades affect the content, so the window fill stays visible.
+- Quick Terminal is one floating card. It remembers its bounds and has one
+  session picker. Search morphs into the card. Dock by drag, key or button.
+  The iPhone keeps its right-edge swipe and floating sheet. Search uses the
+  shared progressive edges. D428 reserves second product windows for Mac.
+- Drag and resize share one pointer shield. Edges measure before they write.
+  The strip draws only on change, and settled cards rest on whole pixels.
+  The frame meter mounts only after the Developer control is on.
+- The theme picker shows each background, including distinct Mesh and Silk
+  pictures and seven Paper presets. Paper uses still frames on battery or when
+  charging status is unavailable. Motion while charging stops when the page
+  hides or reduced motion turns on. OpenMono is a shared font choice.
+- D425 approval links open an account-owned review. The browser removes the
+  token from the address before loading the review. The pending action uses
+  the same bound passkey request as J1615. Reported claims and server
+  observations have separate fields. Cancel sends no decision request.
+  The service returns a generic denial when it cannot provide a review.
+  The page can only show the exact final outcome it observed in that session.
+- D431 calls the feature Screen sharing. Screen and App appear when the
+  inventory provides them. The wire names and stable routes stay in place.
+
 ## Module map
 
 All paths below are relative to `apps/tracer/src/shell/` unless stated.
