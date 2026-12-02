@@ -194,11 +194,12 @@ export function mountKeyGroup(context: ViewContext, root: HTMLElement): { dispos
     const scopes = el("span", "sh-key-scopes");
     for (const scope of key.scopes) scopes.append(el("span", "sh-scope-pill", scope));
     const meta = el("span", "sh-key-meta");
-    meta.append(expiryMark(key));
     const mark = el("span", "sh-rule-chevron");
     mark.setAttribute("aria-hidden", "true");
     mark.innerHTML = lineIcon(ICONS.next);
-    leaf.append(name, scopes, meta, mark);
+    // The mark is part of the end group, so that a narrow row never puts it on a line of its own.
+    meta.append(expiryMark(key), mark);
+    leaf.append(name, scopes, meta);
     leaf.addEventListener("click", () => {
       if (isPhone()) { context.open(keyTarget("api-key", key.id)); return; }
       expanded = open ? "" : key.id;
