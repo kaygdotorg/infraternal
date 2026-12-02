@@ -303,7 +303,7 @@ async fn staged_key(socket: &mut WebSocket) -> Result<JoinRequest, Failure> {
             return Ok(key);
         }
         let progress: StagingProgress = serde_json::from_str(&message)
-            .map_err(|_| Failure::unsupported("The direct host staging receipt is invalid."))?;
+            .map_err(|_| Failure::unsupported("The direct host join key is invalid."))?;
         if progress.saved_bytes <= saved || progress.saved_bytes > MAX_STAGING_BYTES {
             return Err(Failure::unsupported(
                 "The direct host staging receipt is invalid.",

@@ -309,9 +309,8 @@ async fn direct_setup_staging_expires_after_saved_bytes_stop() {
         .unwrap();
     assert!(socket.next().await.unwrap().unwrap().is_text());
     direct_ping(&mut socket).await;
-    tokio::time::pause();
     for saved_bytes in [1, 2] {
-        tokio::time::advance(Duration::from_secs(60)).await;
+        advance_staging_clock(Duration::from_secs(60)).await;
         let receipt = StagingProgress { saved_bytes };
         socket
             .send(ClientMessage::Text(
@@ -322,11 +321,9 @@ async fn direct_setup_staging_expires_after_saved_bytes_stop() {
         // Wait for a pong so the prior progress has reached the server before advancing time.
         direct_ping(&mut socket).await;
     }
-    tokio::time::advance(Duration::from_secs(60)).await;
+    advance_staging_clock(Duration::from_secs(60)).await;
     direct_ping(&mut socket).await;
-    tokio::time::advance(Duration::from_secs(31)).await;
-    // Finish the audit over real I/O without auto-advancing the final read timeout.
-    tokio::time::resume();
+    advance_staging_clock(Duration::from_secs(31)).await;
     let event = tokio::time::timeout(Duration::from_secs(5), socket.next())
         .await
         .unwrap()
@@ -338,6 +335,14 @@ async fn direct_setup_staging_expires_after_saved_bytes_stop() {
         "The target stopped reporting release download progress."
     );
     server.abort();
+}
+
+/// Advance timers only during this step. Paused I/O waits would auto-advance to the idle deadline.
+#[cfg(feature = "remote")]
+async fn advance_staging_clock(duration: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(duration).await;
+    tokio::time::resume();
 }
 
 /// Shared loopback socket type for tests of the authenticated direct setup route.
