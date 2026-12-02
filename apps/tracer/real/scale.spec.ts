@@ -9,6 +9,7 @@
  *     bun x playwright test -c playwright.real.config.ts real/scale.spec.ts
  *
  * It runs only with `REAL_SCALE=1` (it opens 54 PTYs and takes minutes). `REAL_SCALE_N` changes the session count.
+ * Set `REAL_SCALE_OPEN=window` to open independent windows with the New Window button for a capacity run.
  * Times are CPU (thread time), not wall time, so a busy host moves them far less than frame intervals; the browser
  * is started with a software GPU so raster and compositing stay in-process and the numbers compare run to run.
  */
@@ -34,6 +35,8 @@ const SPLIT_DOWN = MAC ? "Meta+Shift+KeyD" : "Control+Shift+KeyE";
 const WALK_FORWARD = MAC ? "Meta+BracketRight" : "Control+Shift+BracketRight";
 const WALK_BACK = MAC ? "Meta+BracketLeft" : "Control+Shift+BracketLeft";
 const N = Number(process.env.REAL_SCALE_N ?? 54);
+/** New Window exercises terminal capacity without depending on the active split target or its geometry. */
+const OPEN_WINDOWS = process.env.REAL_SCALE_OPEN === "window";
 const LABEL = process.env.REAL_SCALE_LABEL ?? "run";
 test.skip(!ENABLED, "set REAL_SCALE=1 to run the many-session benchmark");
 test.describe.configure({ mode: "serial" });
@@ -102,6 +105,28 @@ async function enrol(p: Page): Promise<void> {
 
 const windows = (p: Page) => p.locator('.cl[data-view="console"] .ui-window');
 const live = () => server.bridges.filter((b) => !b.closed);
+
+/** Measures binding mount to first confirmed attachment, with later reconnects excluded. */
+async function firstAttachmentTimes(page: Page): Promise<number[]> {
+  return page.evaluate(() => {
+    const mounted = new Map<string, number>();
+    const attached: number[] = [];
+    for (const { name, startTime } of performance.getEntriesByType("mark")) {
+      const mark = /^sw:(\d+):(mount|attached)$/.exec(name);
+      if (!mark) continue;
+      const id = mark[1]!;
+      if (mark[2] === "mount") {
+        mounted.set(id, startTime);
+      } else {
+        const start = mounted.get(id);
+        if (start === undefined) continue;
+        attached.push(startTime - start);
+        mounted.delete(id);
+      }
+    }
+    return attached;
+  });
+}
 
 /** Types a command into a session through a socket of its own (the window stays where it is; no camera moves). */
 async function feed(cookie: string, sessionHex: string, command: string): Promise<void> {
@@ -216,7 +241,8 @@ test(`${N} real sessions: what scales with the session count`, async () => {
   const split = (d: string) => page.evaluate((dir) => window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action: `canvas:split:${dir}`, source: "pointer" } })), d);
   for (let i = 0; i < N * 3 && (await windows(page).count()) < N; i++) {
     const before = await windows(page).count();
-    await split(i % 4 === 3 ? "right" : "down");
+    if (OPEN_WINDOWS) await page.locator(".tab-add").evaluate((button) => (button as HTMLButtonElement).click());
+    else await split(i % 4 === 3 ? "right" : "down");
     await expect.poll(() => windows(page).count(), { timeout: 20_000 }).toBeGreaterThan(before);
     await page.waitForTimeout(150);
   }
@@ -244,9 +270,18 @@ test(`${N} real sessions: what scales with the session count`, async () => {
   if (process.env.REAL_SCALE_CSS) await page.addStyleTag({ content: process.env.REAL_SCALE_CSS }); // an experiment: take a look away and see what the zoom stops costing
   const cdp = await page.context().newCDPSession(page);
   const results: Record<string, Stat> = {};
-  const status: Record<string, number> = {};
-  for (const w of await page.locator('.cl[data-view="console"] .ui-window').all()) { const st = (await w.getAttribute("data-status")) ?? "?"; status[st] = (status[st] ?? 0) + 1; }
+  const status = await windows(page).evaluateAll((nodes) => {
+    const counts: Record<string, number> = {};
+    for (const node of nodes) {
+      const state = node.getAttribute("data-status") ?? "?";
+      counts[state] = (counts[state] ?? 0) + 1;
+    }
+    return counts;
+  });
   console.log(`SCALE ${LABEL} n=${N} sockets ${JSON.stringify({ opened: server.bridges.length, open: live().length, status, attachedPerSocket: server.bridges.map((b) => [...b.attached.keys()].length) })}`);
+  const attachmentMs = await firstAttachmentTimes(page);
+  console.log(`SCALE ${LABEL} n=${N} attach ${JSON.stringify({ samples: attachmentMs.length, p50Ms: pct(attachmentMs, 0.5), p99Ms: pct(attachmentMs, 0.99) })}`);
+  expect(status.live ?? 0, "all Console windows have a live terminal at the same time").toBe(N);
   const info = await page.evaluate(() => ({ windows: document.querySelectorAll(".ui-window").length, canvases: document.querySelectorAll("canvas").length, nodes: document.querySelectorAll("*").length }));
   console.log(`SCALE ${LABEL} n=${N} setup ${JSON.stringify({ ...info, printers, load: (await import("node:os")).loadavg()[0] })}`);
 
