@@ -20,7 +20,7 @@
  * - A tile of the picker is a still of the same shader at the page's layout, drawn small (`maxPixels`), so it is a true miniature.
  */
 import {
-  ShaderFitOptions, ShaderMount, defaultObjectSizing, defaultPatternSizing, getShaderColorFromString, getShaderNoiseTexture,
+  ShaderFitOptions, ShaderMount, defaultObjectSizing, defaultPatternSizing, getShaderColorFromString,
   GrainGradientShapes, WarpPatterns,
   grainGradientFragmentShader, metaballsFragmentShader, simplexNoiseFragmentShader, smokeRingFragmentShader,
   staticRadialGradientFragmentShader, swirlFragmentShader, warpFragmentShader,
@@ -37,7 +37,8 @@ interface Scene {
   frame: number;
   /** Animation milliseconds that pass for every real millisecond while moving. Small: a background drifts. */
   speed: number;
-  uniforms(colours: PaperColours, noise: HTMLImageElement): ShaderMountUniforms;
+  noise?: true;
+  uniforms(colours: PaperColours, noise: HTMLImageElement | undefined): ShaderMountUniforms;
 }
 
 /** Colours as the shader wants them: four floats each. */
@@ -59,12 +60,13 @@ const OBJECT = { ...defaultObjectSizing, fit: "cover" } as const;
 /** The presets. A preset not listed here has no shader (the OKLab presets are drawn elsewhere). */
 const SCENES: Record<PaperId, Scene> = {
   marble: {
+    noise: true,
     fragment: warpFragmentShader, frame: 9000, speed: 0.35,
     uniforms: (c, noise) => ({
       ...sizing(defaultPatternSizing, { scale: 1 }),
       u_colors: list([c.back, c.colors[0], c.back, c.colors[2], c.colors[1]]), u_colorsCount: 5,
       u_proportion: 0.45, u_softness: 1, u_shape: WarpPatterns.checks, u_shapeScale: 0.03, u_distortion: 0.2, u_swirl: 0.5, u_swirlIterations: 10,
-      u_noiseTexture: noise,
+      ...(noise ? { u_noiseTexture: noise } : {}),
     }),
   },
   whirl: {
@@ -76,19 +78,21 @@ const SCENES: Record<PaperId, Scene> = {
     }),
   },
   dust: {
+    noise: true,
     fragment: grainGradientFragmentShader, frame: 3000, speed: 0.4,
     uniforms: (c, noise) => ({
       ...sizing(OBJECT),
       u_colorBack: rgba(c.back), u_colors: list([c.colors[0], c.colors[1], c.colors[2], c.colors[3]]), u_colorsCount: 4,
-      u_softness: 1, u_intensity: 0.7, u_noise: 0, u_shape: GrainGradientShapes.wave, u_noiseTexture: noise,
+      u_softness: 1, u_intensity: 0.7, u_noise: 0, u_shape: GrainGradientShapes.wave, ...(noise ? { u_noiseTexture: noise } : {}),
     }),
   },
   lava: {
+    noise: true,
     fragment: metaballsFragmentShader, frame: 6000, speed: 0.35,
     uniforms: (c, noise) => ({
       ...sizing(OBJECT),
       u_colorBack: rgba(c.back), u_colors: list([c.colors[0], c.colors[1], c.colors[2], c.colors[3]]), u_colorsCount: 4,
-      u_count: 10, u_size: 0.95, u_noiseTexture: noise,
+      u_count: 10, u_size: 0.95, ...(noise ? { u_noiseTexture: noise } : {}),
     }),
   },
   ribbon: {
@@ -99,11 +103,12 @@ const SCENES: Record<PaperId, Scene> = {
     }),
   },
   smoke: {
+    noise: true,
     fragment: smokeRingFragmentShader, frame: 3000, speed: 0.3,
     uniforms: (c, noise) => ({
       ...sizing(OBJECT),
       u_colorBack: rgba(c.back), u_colors: list([c.colors[0], c.colors[1], c.colors[3]]), u_colorsCount: 3,
-      u_noiseScale: 2, u_thickness: 0.7, u_radius: 0.35, u_innerShape: 0.8, u_noiseIterations: 6, u_noiseTexture: noise,
+      u_noiseScale: 2, u_thickness: 0.7, u_radius: 0.35, u_innerShape: 0.8, u_noiseIterations: 6, ...(noise ? { u_noiseTexture: noise } : {}),
     }),
   },
   halo: {
@@ -119,14 +124,17 @@ const SCENES: Record<PaperId, Scene> = {
 
 /** The noise picture some shaders sample, decoded once. */
 let noisePromise: Promise<HTMLImageElement> | undefined;
+/** The decoded image can be reused when movement starts after a still. */
+let noiseImage: HTMLImageElement | undefined;
 /** Resolves the shared noise picture, ready to be uploaded as a texture. */
 function noiseTexture(): Promise<HTMLImageElement> {
-  noisePromise ??= (async () => {
-    const image = getShaderNoiseTexture();
-    if (!image) throw new Error("no noise texture");
-    await image.decode();
+  noisePromise ??= import("./paper-noise.on-demand").then(({ loadPaperNoise }) => loadPaperNoise()).then((image) => {
+    noiseImage = image;
     return image;
-  })();
+  }).catch((error: unknown) => {
+    noisePromise = undefined;
+    throw error;
+  });
   return noisePromise;
 }
 
@@ -137,7 +145,7 @@ interface Mounted { mount: ShaderMount; host: HTMLElement; ready: Promise<boolea
  * Mounts `scene` for `theme` in a box of `cssWidth` by `cssHeight` that nobody sees. The shader draws when its canvas has been laid out, so `ready`
  * resolves after the first layout pass (and `false` after a second and a half, which is what a hidden page gives).
  */
-function mountScene(scene: Scene, theme: Theme, noise: HTMLImageElement, cssWidth: number, cssHeight: number, maxPixels: number): Mounted | undefined {
+function mountScene(scene: Scene, theme: Theme, noise: HTMLImageElement | undefined, cssWidth: number, cssHeight: number, maxPixels: number): Mounted | undefined {
   const host = document.createElement("div");
   host.setAttribute("aria-hidden", "true");
   host.style.cssText = `position:fixed;left:-100000px;top:0;width:${cssWidth}px;height:${cssHeight}px;pointer-events:none;contain:strict`;
@@ -149,13 +157,18 @@ function mountScene(scene: Scene, theme: Theme, noise: HTMLImageElement, cssWidt
     host.remove();
     return undefined;
   }
-  const ready = new Promise<boolean>((resolve) => {
-    const timer = setTimeout(() => { observer.disconnect(); resolve(false); }, 1500);
-    // The mount's own observer is on the same canvas and was made first, so by the time this one fires the first frame is drawn.
-    const observer = new ResizeObserver(() => { clearTimeout(timer); observer.disconnect(); resolve(true); });
-    observer.observe(mount.canvasElement);
-  });
-  return { mount, host, ready, dispose() { mount.dispose(); host.remove(); } };
+  const { promise: ready, resolve } = Promise.withResolvers<boolean>();
+  const timer = setTimeout(() => finish(false), 1500);
+  // The mount's observer runs first, so the first frame exists by the time ours runs.
+  const observer = new ResizeObserver(() => finish(true));
+  observer.observe(mount.canvasElement);
+  /** Retiring the mount also retires its pending first-frame wait. */
+  function finish(drawn: boolean): void {
+    clearTimeout(timer);
+    observer.disconnect();
+    resolve(drawn);
+  }
+  return { mount, host, ready, dispose() { finish(false); mount.dispose(); host.remove(); } };
 }
 
 /** Copies the mount's canvas into `target`, which takes the mount's pixel size. */
@@ -172,8 +185,8 @@ export const paperDriver: PaperDriver = {
   async still(theme, id, target, cssWidth, cssHeight, maxPixels) {
     const scene = SCENES[id as PaperId];
     if (!scene) return false;
-    const noise = await noiseTexture().catch(() => undefined);
-    if (!noise) return false;
+    const noise = scene.noise ? await noiseTexture().catch(() => undefined) : undefined;
+    if (scene.noise && !noise) return false;
     const mounted = mountScene(scene, theme, noise, cssWidth, cssHeight, maxPixels);
     if (!mounted) return false;
     try {
@@ -186,18 +199,14 @@ export const paperDriver: PaperDriver = {
   },
   animate(theme, id, target, cssWidth, cssHeight, maxPixels) {
     const scene = SCENES[id as PaperId];
-    if (!scene || scene.speed === 0 || !noisePromise) return undefined;
-    let noise: HTMLImageElement | undefined;
-    void noisePromise.then((image) => { noise = image; });
-    // The noise promise was resolved by the still that ran before this call, so the image is available in the next microtask.
-    let mounted: Mounted | undefined;
+    if (!scene || scene.speed === 0 || (scene.noise && !noiseImage)) return undefined;
+    const mounted = mountScene(scene, theme, scene.noise ? noiseImage : undefined, cssWidth, cssHeight, maxPixels);
+    if (!mounted) return undefined;
     let timer = 0;
     let frames = 0;
-    let stopped = false;
     const begin = performance.now();
     const interval = 1000 / MAX_BACKDROP_FPS;
     const tick = (): void => {
-      if (stopped || !mounted) return;
       const started = performance.now();
       if (mounted.mount.canvasElement.width > 0) {
         mounted.mount.setFrame(scene.frame + (started - begin) * scene.speed);
@@ -205,14 +214,9 @@ export const paperDriver: PaperDriver = {
       }
       timer = window.setTimeout(tick, Math.max(0, interval - (performance.now() - started)));
     };
-    void noisePromise.then((image) => {
-      if (stopped) return;
-      noise = image;
-      mounted = mountScene(scene, theme, noise, cssWidth, cssHeight, maxPixels);
-      if (mounted) timer = window.setTimeout(tick, 0);
-    });
+    timer = window.setTimeout(tick, 0);
     return {
-      stop() { stopped = true; clearTimeout(timer); mounted?.dispose(); mounted = undefined; },
+      stop() { clearTimeout(timer); mounted.dispose(); },
       frames: () => frames,
     };
   },

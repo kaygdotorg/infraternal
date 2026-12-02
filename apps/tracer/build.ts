@@ -105,6 +105,13 @@ const entryName = names.get("main.js")!;
 const outputs = Object.fromEntries(Object.entries((build as unknown as { metafile: { outputs: Record<string, MetaOutput> } }).metafile.outputs).map(([path, out]) => [path.replace(/^\.\/main\.js$/, `./${entryName}`).replace(/^main\.js$/, entryName), out]));
 /** The transfer gate reads this list of first-screen and deferred chunks (D188). */
 const classes = classifyChunks(outputs);
+// Splitting the Paper texture can leave an empty Bun chunk with no importers.
+// Drop only unreachable empty files. The transfer gate still rejects any unclassified code.
+const classified = new Set([...classes.critical, ...classes.deferred, ...classes.onDemand]);
+for (const output of build.outputs) {
+  const name = output.path.split("/").at(-1)!;
+  if (output.size === 0 && /^chunk-[0-9a-z]{8}\.js$/.test(name) && !classified.has(name)) await rm(output.path);
+}
 // The generated binding is loaded by name from the worker after its first request.
 classes.onDemand.push("search/infraternal_search.js");
 await Bun.write(`${dist}/chunks.json`, JSON.stringify(classes, null, 1));
