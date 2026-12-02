@@ -148,10 +148,14 @@ test("an oversized terminal sends bounded cells and grid pixels, and a reconnect
     await page.waitForTimeout(1_500);
     expect(sizes(connections[0]!).length, "an unchanged grid sends no Resize").toBe(before);
     // A new font changes the cell size at the same capped grid: the program must hear the new pixels once.
+    const beforeFont = sizes(connections[0]!).length;
     const fontFrom = await page.locator("html").getAttribute("data-font");
     await choosePaletteValue(page, fontFrom === "fira-code" ? "Maple Mono NF" : "Fira Code");
     await expect.poll(() => page.locator("html").getAttribute("data-font"), { timeout: 30_000 }).not.toBe(fontFrom);
     await expect.poll(() => connections[0]!.pixels.at(-1), { message: "a Resize carries the new font's pixels", timeout: 15_000 }).not.toBe(sent);
+    // sleep: a second Resize for the same font change would follow within a settle period.
+    await page.waitForTimeout(1_500);
+    expect(sizes(connections[0]!).length, "the font change sends exactly one Resize").toBe(beforeFont + 1);
     expect(sizes(connections[0]!).at(-1), "the grid stays at its ceilings").toBe("resize:500x300");
     sent = connections[0]!.pixels.at(-1)!;
     const [fontW, fontH] = sent.split("x").map(Number) as [number, number];
@@ -170,6 +174,47 @@ test("an oversized terminal sends bounded cells and grid pixels, and a reconnect
     expect(await programSize(page, host, answers.dir, "reconnected"), "the program still sees the capped grid").toBe("500x300");
   } finally {
     await answers.remove();
+    await context.close();
+    await server.dispose();
+  }
+});
+
+/**
+ * A window whose first fit is exactly the constructor's default grid (80x24) must still report real pixels. That fit
+ * reports no resize event, and on a slow link it comes before the attach, so the attach used to send the cached
+ * placeholder of 0x0 pixels (#580).
+ */
+test("a first fit of 80x24 before the attach sends measured pixels, not the placeholder", async ({ browser }) => {
+  test.setTimeout(120_000);
+  // The delay puts the attach well after the first fit of the second window.
+  const server = await startRealServer({ latencyMs: 300 });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, ignoreHTTPSErrors: true });
+  try {
+    const page = watchLayout(await context.newPage());
+    const connections = observe(page);
+    await enrol(page, server);
+    const live = page.locator('.cl[data-view="console"] .ui-window[data-status="live"]');
+    await expect(live).toHaveCount(1);
+    await expect.poll(() => connections[0]!.pixels.length, { timeout: 30_000 }).toBeGreaterThan(0);
+    // The cell size of this browser's terminal font, from the first window's own Resize.
+    const [cols, rows] = sizes(connections[0]!).at(-1)!.replace("resize:", "").split("x").map(Number) as [number, number];
+    const [pxW, pxH] = connections[0]!.pixels.at(-1)!.split("x").map(Number) as [number, number];
+    const cellW = pxW / cols, cellH = pxH / rows;
+    // Every terminal host from now on is half a cell larger than 80x24, so its first fit is the default grid.
+    await page.addStyleTag({ content: `.terminal-host { box-sizing: content-box !important; padding: 0 !important; flex: none !important; width: ${80 * cellW + cellW / 2}px !important; height: ${24 * cellH + cellH / 2}px !important; }` });
+    const seen = connections.flatMap((connection) => connection.pixels).length;
+    await page.locator(".tab-add").click();
+    await expect(live).toHaveCount(2, { timeout: 60_000 });
+    const all = connections.flatMap((connection) => sizes(connection).map((size, index) => ({ size, pixels: connection.pixels[index]! }))).slice(seen);
+    const fitted = all.filter((frame) => frame.size === "resize:80x24");
+    expect(fitted.length, "the second window reported its 80x24 grid").toBeGreaterThan(0);
+    for (const frame of fitted) {
+      expect(frame.pixels, "never the unmeasured placeholder").not.toBe("0x0");
+      const [w, h] = frame.pixels.split("x").map(Number) as [number, number];
+      expect(w / 80, "cell width").toBeCloseTo(cellW, 0);
+      expect(h / 24, "cell height").toBeCloseTo(cellH, 0);
+    }
+  } finally {
     await context.close();
     await server.dispose();
   }
