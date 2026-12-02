@@ -82,17 +82,40 @@ export interface MeshPeerMetrics {
   wsFramesRx: number;
 }
 
+/**
+ * Options for {@link openMeshPeerSocket}.
+ *
+ * All fields are optional so same-origin tabs can call `openMeshPeerSocket()` with no arguments,
+ * while browser extensions (J1601) and cross-origin clients (J1602) can supply an explicit
+ * `serverOrigin`, `wasmUrl`, or custom `fetchImpl` with zero same-origin assumptions.
+ */
+export interface MeshPeerOptions {
+  /** Base HTTP(S) origin of the infraternal server (defaults to `globalThis.location.origin`). */
+  serverOrigin?: string;
+  /** Lease endpoint path relative to `serverOrigin` (defaults to `"/v1/mesh/browser-lease"`). */
+  leasePath?: string;
+  /** Optional explicit URL for `infraternal_browser_peer_bg.wasm`. */
+  wasmUrl?: string | URL;
+  /** Fetch credentials mode (defaults to `"same-origin"`, or `"include"` when `serverOrigin` is set). */
+  credentials?: RequestCredentials;
+  /** Optional `fetch` implementation for extension or worker hosts. */
+  fetchImpl?: typeof fetch;
+}
+
 /** Cached single-flight promise for loading and instantiating the browser peer WASM module. */
 let wasmModulePromise: Promise<InitOutput> | undefined;
 
 /**
- * Lazily load and instantiate the browser-peer WebAssembly module once per page.
+ * Lazily load and instantiate the browser-peer WebAssembly module once per origin/worker.
  * Cleared on failure so a subsequent attempt can retry.
  */
-export function loadBrowserPeerWasm(): Promise<InitOutput> {
+export function loadBrowserPeerWasm(
+  wasmUrlOverride?: string | URL,
+  fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
+): Promise<InitOutput> {
   if (!wasmModulePromise) {
     const attempt = (async () => {
-      const response = await fetch(String(wasmUrl));
+      const response = await fetchImpl(String(wasmUrlOverride ?? wasmUrl));
       if (!response.ok) {
         throw new Error(`Failed to fetch browser mesh WASM: ${response.status}`);
       }
@@ -198,7 +221,7 @@ export class MeshPeerSocket {
     }
   }
 
-  private timerId = 0;
+  private timerId: ReturnType<typeof setInterval> | undefined;
   private rxBuf: Uint8Array<ArrayBuffer> = new Uint8Array(0);
   private closed = false;
   private sleeping = false;
@@ -232,7 +255,7 @@ export class MeshPeerSocket {
       if (this.sleeping) return;
       this.onerror?.(event);
     };
-    this.timerId = window.setInterval(() => {
+    this.timerId = globalThis.setInterval(() => {
       if (this.closed || this.sleeping) return;
       this.timerTicks += 1;
       try {
@@ -273,8 +296,10 @@ export class MeshPeerSocket {
     this.sleeping = true;
     // Keep readyState === OPEN while sleeping so MuxConnection does not race ahead to /v1/ws
     // on visibilitychange before the fresh WireGuard lease finishes reconnecting.
-    window.clearInterval(this.timerId);
-    this.timerId = 0;
+    if (this.timerId !== undefined) {
+      globalThis.clearInterval(this.timerId);
+      this.timerId = undefined;
+    }
     this.rxBuf = new Uint8Array(0);
     try {
       this.relayWs.close(1000, "tab hidden");
@@ -408,8 +433,10 @@ export class MeshPeerSocket {
     if (this.closed) return;
     this.closed = true;
     this.readyState = MeshPeerSocket.CLOSED;
-    window.clearInterval(this.timerId);
-    this.timerId = 0;
+    if (this.timerId !== undefined) {
+      globalThis.clearInterval(this.timerId);
+      this.timerId = undefined;
+    }
     try {
       this.peer.free();
     } catch {
@@ -429,8 +456,13 @@ export class MeshPeerSocket {
  * `MuxConnection`. Rejects cleanly if WebCrypto Ed25519, WASM, lease issuance, relay admission,
  * or the WireGuard handshake fails so the caller can fall back to `/v1/ws`.
  */
-export async function openMeshPeerSocket(): Promise<MeshPeerSocket> {
-  const wasm = await loadBrowserPeerWasm();
+export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise<MeshPeerSocket> {
+  const fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const wasm = await loadBrowserPeerWasm(options.wasmUrl, fetchFn);
+  const origin = options.serverOrigin ?? (typeof location !== "undefined" ? location.origin : "");
+  const leasePath = options.leasePath ?? "/v1/mesh/browser-lease";
+  const leaseUrl = origin ? new URL(leasePath, origin).toString() : leasePath;
+  const credentials = options.credentials ?? (options.serverOrigin ? "include" : "same-origin");
 
   // Generate a non-extractable Ed25519 signing key for the relay challenge proof.
   const signKeyPair = (await crypto.subtle.generateKey(
@@ -449,9 +481,9 @@ export async function openMeshPeerSocket(): Promise<MeshPeerSocket> {
   try {
     // 1. Request a short-lived signed lease from the coordinator for this signed-in session.
     const leaseStart = performance.now();
-    const leaseResp = await fetch("/v1/mesh/browser-lease", {
+    const leaseResp = await fetchFn(leaseUrl, {
       method: "POST",
-      credentials: "same-origin",
+      credentials,
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         wg_public_key: toBase64(wgPubRaw),
@@ -473,10 +505,11 @@ export async function openMeshPeerSocket(): Promise<MeshPeerSocket> {
 
     peer = localKey.peer(serverWgPub, browserIpv4, serverIpv4);
 
-    // 2. Connect to the same-origin WSS relay and complete challenge + Link + WireGuard handshake.
+    // 2. Connect to the WSS relay and complete challenge + Link + WireGuard handshake.
     const relayStart = performance.now();
-    const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-    ws = new WebSocket(`${protocol}//${location.host}${leaseData.relay_path}`);
+    const relayHttpUrl = new URL(leaseData.relay_path, origin || location.href);
+    relayHttpUrl.protocol = relayHttpUrl.protocol === "https:" ? "wss:" : "ws:";
+    ws = new WebSocket(relayHttpUrl.toString());
     ws.binaryType = "arraybuffer";
 
     const established = await driveRelayAndWireGuardHandshake(
