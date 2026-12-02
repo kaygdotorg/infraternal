@@ -125,7 +125,7 @@ const SOCKET_READ_CHUNK: usize = 32 * 1024;
 const MAX_CREDIT: u64 = 8 * 1024 * 1024;
 
 /// Distinguish server-side admission from a failure on the node leg.
-enum BrowserCallError {
+pub(crate) enum BrowserCallError {
     Agent(AgentError),
     Governed(&'static str, ActionError),
 }
@@ -2179,7 +2179,7 @@ fn token_hash(token: &[u8; 32]) -> [u8; 32] {
 
 /// Check D432 in the caller's task and pass a memory-only dispatch token to the embedded actor.
 /// The node-local CLI still calls its own component directly.
-async fn call_embedded_node(
+pub(crate) async fn call_embedded_node(
     auth: &crate::auth::Auth,
     user_id: &str,
     gate: Gate,

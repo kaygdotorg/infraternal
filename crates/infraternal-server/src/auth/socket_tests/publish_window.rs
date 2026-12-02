@@ -49,7 +49,109 @@ async fn publication_queued_at_the_node_cannot_outlive_the_window() {
 /// Revocation landing between caller admission and actor dispatch must stop the node write.
 #[tokio::test]
 async fn publication_revocation_between_check_and_write_stops_dispatch() {
-    exercise_publication_removal(QueueCase::RevokeInQueue).await;
+    use infraternal_plugin_api::authority::{ActionError, Refusal, Surface};
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    sqlx::query("UPDATE sessions SET fresh=unixepoch() WHERE user_id=?")
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let agent = EmbeddedAgent::from_test_socket(socket);
+    let mut receive = BytesMut::new();
+    let hello = read_leg_b_frame(&mut peer, &mut receive).await.unwrap();
+    assert!(matches!(
+        decode_muxed_frame(&hello).unwrap().frame,
+        Frame::Hello { .. }
+    ));
+    leg_b_send(
+        &mut peer,
+        0,
+        &Frame::Hello {
+            version: 1,
+            caps: 0,
+            client_info: "publish-revoke-fixture",
+        },
+    )
+    .await;
+    let action = infraternal_agent::plugins::descriptors()
+        .into_iter()
+        .flat_map(|plugin| plugin.actions)
+        .find(|action| action.id == "proxy.unpublish")
+        .expect("proxy.unpublish descriptor");
+    let gate = crate::action_authority::Gate {
+        pool: f.auth.pool.clone(),
+        surface: Surface::Web,
+        caller: crate::action_authority::Caller::Session {
+            person: f.user.clone(),
+            token_hash: crate::auth::hash(&f.session),
+        },
+        refusal: std::sync::Arc::default(),
+    };
+    let resume = agent.pause_test_dispatch().await;
+    let call = tokio::spawn({
+        let auth = f.auth.clone();
+        let user = f.user.clone();
+        let agent = agent.clone();
+        async move {
+            crate::websocket::call_embedded_node(
+                &auth,
+                &user,
+                gate,
+                &agent,
+                action,
+                br#"{"target":"3001"}"#.to_vec(),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !agent.has_queued_test_command() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // Revoke the session after durable admission and before the actor writes the frame.
+    f.auth.logout(&f.session).await.unwrap();
+    resume.send(()).unwrap();
+    let outcome = tokio::select! {
+        _ = publication_call(&mut peer, &mut receive) => {
+            panic!("revoked after admission but dispatched to the publication writer");
+        }
+        result = call => result.unwrap(),
+        // sleep: bound test wait for the refused node dispatch reply
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("no reply from node dispatch"),
+    };
+    assert!(matches!(
+        outcome,
+        Err(crate::websocket::BrowserCallError::Governed(
+            "proxy.unpublish",
+            ActionError::Refused(Refusal::NotPermitted)
+        ))
+    ));
+    let pending_rows: Vec<(Option<String>, String, String)> = sqlx::query_as(
+        "SELECT target_id,state,result FROM action_audit WHERE action_id='proxy.unpublish' AND minute IS NULL",
+    )
+    .fetch_all(&f.auth.pool)
+    .await
+    .unwrap();
+    let refusal_rows: Vec<(Option<String>, String, String)> = sqlx::query_as(
+        "SELECT target_id,state,result FROM action_audit WHERE action_id='proxy.unpublish' AND minute IS NOT NULL",
+    )
+    .fetch_all(&f.auth.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending_rows, Vec::new());
+    assert_eq!(
+        refusal_rows,
+        [(
+            Some("3001".to_owned()),
+            "denied".to_owned(),
+            "not_permitted".to_owned()
+        )]
+    );
 }
 
 /// A browser leaving while its Publish removal is queued must skip the node write and settle the audit.
@@ -178,7 +280,6 @@ async fn publication_writer_contention_does_not_stall_terminal_echo() {
 enum QueueCase {
     Normal,
     ExpireInQueue,
-    RevokeInQueue,
     DisconnectInQueue,
 }
 
@@ -253,8 +354,8 @@ async fn exercise_publication_removal(case: QueueCase) {
     assert_eq!(reply["code"], "proof_required");
 
     let renewed_fresh_offset = if case == QueueCase::ExpireInQueue {
-        // Leave 5 seconds on the admin window so advancing paused time expires it in-queue without wall-clock races.
-        895_i64
+        // Leave 2 seconds on the admin window so waiting in-queue expires it without tripping WebSocket liveness.
+        898_i64
     } else {
         0_i64
     };
@@ -266,9 +367,6 @@ async fn exercise_publication_removal(case: QueueCase) {
         .unwrap();
     let renewed_input: &[u8] = br#"{"target":"3001"}"#;
     if case != QueueCase::Normal {
-        if case == QueueCase::ExpireInQueue {
-            tokio::time::pause();
-        }
         let resume = agent.pause_test_dispatch().await;
         client_ws_send(&mut browser, 0, &unpublish(2, renewed_input)).await;
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -280,10 +378,8 @@ async fn exercise_publication_removal(case: QueueCase) {
         .unwrap();
         match case {
             QueueCase::ExpireInQueue => {
-                tokio::time::advance(Duration::from_secs(6)).await;
-            }
-            QueueCase::RevokeInQueue => {
-                f.auth.logout(&f.session).await.unwrap();
+                // sleep: let the 2-second remaining admin window expire while queued in the actor
+                tokio::time::sleep(Duration::from_millis(2200)).await;
             }
             QueueCase::DisconnectInQueue => {
                 use futures_util::StreamExt as _;
@@ -351,12 +447,7 @@ async fn exercise_publication_removal(case: QueueCase) {
             panic!("expected node dispatch to refuse");
         };
         let body: serde_json::Value = serde_json::from_slice(json).unwrap();
-        let expected_code = if case == QueueCase::RevokeInQueue {
-            "not_permitted"
-        } else {
-            "proof_required"
-        };
-        assert_eq!(body["code"], expected_code);
+        assert_eq!(body["code"], "proof_required");
         let pending_rows: Vec<(Option<String>, String, String)> = sqlx::query_as(
             "SELECT target_id,state,result FROM action_audit WHERE action_id='proxy.unpublish' AND minute IS NULL",
         )
@@ -382,7 +473,7 @@ async fn exercise_publication_removal(case: QueueCase) {
                 (
                     Some("3001".to_owned()),
                     "denied".to_owned(),
-                    expected_code.to_owned()
+                    "proof_required".to_owned()
                 ),
             ]
         );

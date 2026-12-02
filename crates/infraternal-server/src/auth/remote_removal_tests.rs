@@ -2039,6 +2039,7 @@ async fn browser_host_wait_returns_on_deadline_under_paused_clock() {
     .await
     .unwrap();
     tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::time::resume();
     let pending = waiter.await.unwrap().unwrap();
     assert_eq!(pending["state"], "pending");
     assert_eq!(
