@@ -21,6 +21,9 @@
 //!   passes the verified `(account_id, session_id)` scope into `StreamAcceptor::serve_browser`,
 //!   and forwards opaque `WireGuard` ciphertext only.
 
+// Routes stay intentionally unmounted on default startup until J1527 is joined (CE J1689 P1 #1).
+#![cfg_attr(not(test), allow(dead_code))]
+
 use crate::{auth::Auth, runtime::ClientAddress, websocket::session_cookie};
 use axum::{
     Json, Router,

@@ -264,9 +264,7 @@ impl ReassemblyPool {
 
     /// Admit an authorized [`AttachmentId`] so it may allocate reassembly memory within the pool.
     pub fn admit(&mut self, attachment_id: AttachmentId) {
-        self.tunnels
-            .entry(attachment_id)
-            .or_insert_with(NodeBrowserTunnel::new);
+        self.tunnels.entry(attachment_id).or_default();
     }
 
     /// Evict an attachment on detach or revocation, freeing its partial buffer and aggregate bytes.
