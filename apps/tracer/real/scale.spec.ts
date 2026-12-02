@@ -45,6 +45,8 @@ const STACK_WINDOWS = OPEN_WINDOWS && N > 64;
 const LABEL = process.env.REAL_SCALE_LABEL ?? "run";
 /** `REAL_SCALE_SIZES=1`: after the windows are live, check that each window's grid, the size the server was told, and the size the shell's program sees agree (#580). */
 const SIZES = process.env.REAL_SCALE_SIZES === "1";
+/** The lean fixture skips answers on the control stream; `REAL_SCALE_LEAN=0` records them (and the output) for the server-open figure. */
+const LEAN = process.env.REAL_SCALE_LEAN !== "0";
 test.skip(!ENABLED, "set REAL_SCALE=1 to run the many-session benchmark");
 test.describe.configure({ mode: "serial" });
 
@@ -61,9 +63,11 @@ let openProfileAt = 0;
 
 test.beforeAll(async () => {
   if (!ENABLED) return;
+  // The size check reads the fixture's Resize records, which a server elsewhere does not have.
+  if (SIZES && REMOTE) throw new Error("REAL_SCALE_SIZES=1 needs the local fixture server, not REAL_REMOTE_ORIGIN");
   server = REMOTE
     ? { origin: REMOTE, backend: "", bridges: [], token: process.env.REAL_REMOTE_TOKEN ?? "", binary: "", dispose: async () => undefined }
-    : await startRealServer({ lean: process.env.REAL_SCALE_LEAN !== "0", timedControls: true });
+    : await startRealServer({ lean: LEAN, timedControls: true });
   const browser = await chromium.launch(GPU
     ? { channel: "chromium", args: ["--disable-renderer-backgrounding"] }
     : { args: ["--disable-renderer-backgrounding", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", ...(process.env.REAL_SCALE_ARGS ?? "").split(" ").filter(Boolean)] });
@@ -142,6 +146,12 @@ async function enrol(p: Page): Promise<void> {
   }
   await p.getByRole("button", { name: "Open infraternal" }).click();
   await p.locator(".cl-viewport").waitFor();
+  if (openProfile) {
+    // Stop at the first confirmed attach, so the profile covers the first open and none of the scale setup after it.
+    await p.waitForFunction(() => performance.getEntriesByName("sw:1:attached").length > 0, undefined, { timeout: 120_000 });
+    await printProfile(openProfile, "first-open", (Date.now() - openProfileAt) / 1000);
+    openProfile = undefined;
+  }
 }
 
 const windows = (p: Page) => p.locator('.cl[data-view="console"] .ui-window');
@@ -206,41 +216,62 @@ const gridsInPage = (p: Page): Promise<string[]> => p.evaluate(() => [...documen
 
 /**
  * The visible size, the size the server was told and the size the program sees must be one size (#580):
- * 1. the page's grids equal the last Resize the server received on each stream (as sets, since windows and streams are not paired by id);
- * 2. in the windows the keyboard walks through, `stty size` prints the grid of that window.
+ * 1. the grids the page drew equal the last Resize the server holds for each stream that is still attached, on a
+ *    socket that is still open (the pairing is by set, since a window does not carry its session id in the page);
+ * 2. in eight windows spread over the whole canvas, `stty size` prints the grid of the window it was typed in, and the
+ *    eight answers come from eight different terminals (`tty`), so one shell is never read eight times.
+ * Run it before anything else types, so the shells are idle.
  */
 async function checkSizesAgree(): Promise<void> {
   // sleep: a resize sent just after the last attach must reach the server before its record is read.
   await page.waitForTimeout(1500);
-  const told = server.bridges.flatMap((bridge) => [...bridge.lastResize.values()].map((size) => `${size.cols}x${size.rows}`)).sort();
+  const told = server.bridges.filter((bridge) => !bridge.closed)
+    .flatMap((bridge) => [...bridge.lastResize].filter(([stream]) => !bridge.detached.includes(stream)).map(([, size]) => `${size.cols}x${size.rows}`)).sort();
   const drawn = (await gridsInPage(page)).sort();
   console.log(`SCALE ${LABEL} n=${N} sizes ${JSON.stringify({ drawn: drawn.length, told: told.length, distinctDrawn: [...new Set(drawn)] })}`);
   expect(told, "the server was told each window's drawn grid").toEqual(drawn);
-  // The program's answer goes to a file the test reads: the shell runs as this user, and the check then does not depend on the fixture's output recording.
+  // The program's answer goes to a file the test reads: the shell runs as this user, and the check does not depend on the fixture's output recording.
   const answers = await mkdtemp(join(tmpdir(), "sz"));
   const probed: string[] = [];
+  const ttys = new Set<string>();
+  const count = Math.min(N, 8);
+  const activeIndex = (): Promise<number> => page.evaluate(() => [...document.querySelectorAll('.cl[data-view="console"] .ui-window')].findIndex((w) => w.hasAttribute("data-active")));
+  // Start from the first window: stepping back clamps there.
+  for (let step = 0; step < N + 2 && (await activeIndex()) > 0; step++) {
+    await page.keyboard.press(WALK_BACK);
+    // sleep: the window step animates; the next key must see the window it ended on.
+    await page.waitForTimeout(260);
+  }
   try {
-    for (let step = 0; step < Math.min(N, 8); step++) {
-      const grid = await page.evaluate(() => { const host = document.querySelector('.cl[data-view="console"] .ui-window[data-active] .terminal-host') as HTMLElement | null; return host ? `${host.dataset.cols}x${host.dataset.rows}` : "none"; });
+    for (let step = 0; step < count; step++) {
+      // Walk to the window with the keyboard (the canvas camera follows the active window); the walk is monotonic, so each probe is a new shell.
+      const wanted = Math.floor((step * N) / count);
+      for (let guard = 0; guard < N + 2 && (await activeIndex()) < wanted; guard++) {
+        await page.keyboard.press(WALK_FORWARD);
+        // sleep: the window step animates; the next key must see the window it ended on.
+        await page.waitForTimeout(260);
+      }
+      expect(await activeIndex(), "the walk reached the wanted window").toBe(wanted);
+      const host = page.locator('.cl[data-view="console"] .ui-window[data-active] .terminal-host');
+      const grid = `${await host.getAttribute("data-cols")}x${await host.getAttribute("data-rows")}`;
       const file = join(answers, String(step));
-      await page.locator('.cl[data-view="console"] .ui-window[data-active] .terminal-host').click(); // focus, as a person would
-      await page.keyboard.type(`stty size > ${file}\n`, { delay: 2 });
-      let seen = "";
+      await host.locator("textarea").focus(); // keys go to the terminal of the active window
+      await page.keyboard.type(`{ tty; stty size; } > ${file}\n`, { delay: 2 });
+      let seen = "", tty = "";
       await expect.poll(async () => {
-        const text = await readFile(file, "utf8").catch(() => "");
-        const match = /^(\d+) (\d+)\s*$/.exec(text);
-        seen = match ? `${match[2]}x${match[1]}` : "";
+        const match = /^(\/dev\/\S+)\n(\d+) (\d+)\s*$/.exec(await readFile(file, "utf8").catch(() => ""));
+        seen = match ? `${match[3]}x${match[2]}` : "";
+        tty = match ? match[1]! : "";
         return seen;
       }, { message: "the shell answers stty size", timeout: 15_000 }).not.toBe("");
       probed.push(`${grid}=>${seen}`);
+      ttys.add(tty);
       expect(seen, "the program sees the grid the window draws").toBe(grid);
-      await page.keyboard.press(WALK_BACK);
-      // sleep: the window step animates; the next probe must land in the window it ended on.
-      await page.waitForTimeout(260);
     }
   } finally {
     await rm(answers, { recursive: true, force: true });
   }
+  expect(ttys.size, "each probe reached a different shell").toBe(count);
   console.log(`SCALE ${LABEL} n=${N} stty ${JSON.stringify(probed)}`);
 }
 
@@ -347,7 +378,32 @@ test(`${N} real sessions: what scales with the session count`, async () => {
       const selector = STACK_WINDOWS && before % 2 === 1 ? '[data-cv="new-window-below"]' : ".tab-add";
       await page.locator(selector).evaluate((button) => (button as HTMLButtonElement).click());
     } else await split(i % 4 === 3 ? "right" : "down");
-    await expect.poll(() => windows(page).count(), { timeout: 20_000 }).toBeGreaterThan(before);
+    await expect.poll(() => windows(page).count(), { timeout: 20_000 }).toBeGreaterThan(before).catch(async (error) => {
+      // A split that adds no window: say what the page showed, so the cause is read from the log and not guessed.
+      const state = await page.evaluate(() => {
+        const view = document.querySelector('.cl[data-view="console"]')!;
+        const active = view.querySelector(".ui-window[data-active]");
+        const box = active?.getBoundingClientRect();
+        const host = active?.querySelector<HTMLElement>(".terminal-host");
+        return {
+          windows: view.querySelectorAll(".ui-window").length,
+          columns: view.querySelectorAll(".cl-col").length,
+          activeStatus: active?.getAttribute("data-status"),
+          activeBox: box ? `${Math.round(box.width)}x${Math.round(box.height)}` : undefined,
+          activeGrid: host ? `${host.dataset.cols}x${host.dataset.rows}` : undefined,
+          notices: [...document.querySelectorAll('[role="status"], [role="alert"], .toast')].map((node) => (node.textContent ?? "").trim().slice(0, 120)).filter(Boolean),
+          statuses: Object.fromEntries([...view.querySelectorAll(".ui-window")].map((w) => w.getAttribute("data-status") ?? "?").reduce((m, k) => m.set(k, (m.get(k) ?? 0) + 1), new Map<string, number>())),
+        };
+      });
+      // What the host answered: calls to open a shell, and any refusal with its reason (needs the recording fixture, REAL_SCALE_LEAN=0).
+      const host = server.bridges.map((bridge) => ({
+        opens: bridge.control.filter((frame) => frame.type === "Call" && frame.detail === "ssh.session.open").length,
+        refused: bridge.control.filter((frame) => frame.type === "Result" && frame.detail === "refused").map((frame) => frame.reason).slice(0, 3),
+        attached: bridge.attached.size,
+      }));
+      console.log(`SCALE ${LABEL} n=${N} split-stalled ${JSON.stringify({ before, ...state, host })}`);
+      throw error;
+    });
     await page.waitForTimeout(150);
   }
   await expect(windows(page)).toHaveCount(N);
@@ -355,6 +411,10 @@ test(`${N} real sessions: what scales with the session count`, async () => {
   // A slow host can need longer than the settle time to open every window. Wait for liveness (up to two minutes), so the
   // attach times below are real open-to-live times; the assertion further down still fails when a window never gets live.
   await expect.poll(() => page.locator('.cl[data-view="console"] .ui-window[data-status="live"]').count(), { timeout: 120_000 }).toBe(N).catch(() => undefined);
+  if (SIZES) {
+    expect(await windows(page).evaluateAll((nodes) => nodes.filter((node) => node.getAttribute("data-status") === "live").length), "every window is live before its size is probed").toBe(N);
+    await checkSizesAgree();
+  }
   // About one session in five prints: half `top -b -d 1`, half a seq loop. The commands are typed into the windows
   // themselves, stepping from window to window with the keyboard. (A second socket that attaches the same sessions
   // from outside makes the server end the page's own socket, over and over: it is not what a person does.)
@@ -388,12 +448,15 @@ test(`${N} real sessions: what scales with the session count`, async () => {
     return counts;
   });
   console.log(`SCALE ${LABEL} n=${N} sockets ${JSON.stringify({ opened: server.bridges.length, open: live().length, status, attachedPerSocket: server.bridges.map((b) => [...b.attached.keys()].length) })}`);
-  if (openProfile) { await printProfile(openProfile, "first-open", (Date.now() - openProfileAt) / 1000); openProfile = undefined; }
   const samples = await firstAttachmentSamples(page);
   const attachmentMs = samples.map((sample) => sample.ms);
   console.log(`SCALE ${LABEL} n=${N} attach ${JSON.stringify({ samples: attachmentMs.length, p50Ms: pct(attachmentMs, 0.5), p99Ms: pct(attachmentMs, 0.99), maxMs: Math.max(0, ...attachmentMs) })}`);
-  const serverOpen = openLatencies();
-  console.log(`SCALE ${LABEL} n=${N} server-open ${JSON.stringify({ samples: serverOpen.length, p50Ms: pct(serverOpen, 0.5), p99Ms: pct(serverOpen, 0.99) })}`);
+  if (!LEAN && !REMOTE) {
+    const serverOpen = openLatencies();
+    // Zero samples would be a broken measurement, not a fast host.
+    expect(serverOpen.length, "every window's open call has a timed answer").toBeGreaterThanOrEqual(N);
+    console.log(`SCALE ${LABEL} n=${N} server-open ${JSON.stringify({ samples: serverOpen.length, p50Ms: pct(serverOpen, 0.5), p99Ms: pct(serverOpen, 0.99) })}`);
+  }
   const t0 = Math.min(...samples.map((sample) => sample.mountAt));
   const slowest = [...samples].sort((a, b) => b.ms - a.ms).slice(0, 5).map((sample) => ({ n: sample.n, ms: Math.round(sample.ms), mountedAfterMs: Math.round(sample.mountAt - t0) }));
   console.log(`SCALE ${LABEL} n=${N} attach-slowest ${JSON.stringify(slowest)}`);
@@ -413,7 +476,6 @@ test(`${N} real sessions: what scales with the session count`, async () => {
     console.log(`SCALE ${LABEL} n=${N} slowest-timeline ${JSON.stringify({ binding: worst.n, marksAfterMountMs: marks.map(([step, at]) => `${step}@${Math.round(at - worst.mountAt)}`), controlAfterMountMs: calls.slice(0, 24) })}`);
   }
   expect(status.live ?? 0, "all Console windows have a live terminal at the same time").toBe(N);
-  if (SIZES) await checkSizesAgree();
   const info = await page.evaluate(() => ({ windows: document.querySelectorAll(".ui-window").length, canvases: document.querySelectorAll("canvas").length, nodes: document.querySelectorAll("*").length }));
   console.log(`SCALE ${LABEL} n=${N} setup ${JSON.stringify({ ...info, printers, load: (await import("node:os")).loadavg()[0] })}`);
 
