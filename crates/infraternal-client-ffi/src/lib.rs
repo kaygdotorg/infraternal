@@ -18,7 +18,9 @@ use zeroize::Zeroizing;
 
 /// Shared catalogue search alongside the other native client bindings.
 mod search;
-pub use search::{NativeSearchError, NativeSearchIndex, NativeSearchRow, NativeSearchWindow};
+pub use search::{
+    NativeSearchError, NativeSearchIndex, NativeSearchRow, NativeSearchStep, NativeSearchWindow,
+};
 
 uniffi::setup_scaffolding!();
 

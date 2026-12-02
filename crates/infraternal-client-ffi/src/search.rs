@@ -60,6 +60,20 @@ pub struct NativeSearchWindow {
     pub count_stride: u32,
 }
 
+/// The caller can reschedule a pending scan and stop a retired scan.
+#[derive(uniffi::Enum)]
+pub enum NativeSearchStep {
+    /// The same generation has more input to examine.
+    Pending,
+    /// That generation has been cancelled, replaced or already delivered.
+    Retired,
+    /// The requested page is complete.
+    Ready {
+        /// Complete window and its count generation.
+        window: NativeSearchWindow,
+    },
+}
+
 /// The catalogue and parsed query stay paired for every count slice.
 struct State {
     catalogue: Catalogue,
@@ -181,27 +195,26 @@ impl NativeSearchIndex {
         Ok(state.generation)
     }
 
-    /// Advance one step. A pending or superseded generation yields no window.
+    /// Advance one step. A retired generation needs no more work.
     ///
     /// # Errors
     /// Returns a native handle error.
-    pub fn step_window(
-        &self,
-        generation: u64,
-    ) -> Result<Option<NativeSearchWindow>, NativeSearchError> {
+    pub fn step_window(&self, generation: u64) -> Result<NativeSearchStep, NativeSearchError> {
         let mut guard = self.state()?;
         let state = &mut *guard;
-        let Some(scan) = &mut state.scan else {
-            return Ok(None);
-        };
         if state.generation != generation {
-            return Ok(None);
+            return Ok(NativeSearchStep::Retired);
         }
+        let Some(scan) = &mut state.scan else {
+            return Ok(NativeSearchStep::Retired);
+        };
         let Some(window) = scan.step(&state.catalogue) else {
-            return Ok(None);
+            return Ok(NativeSearchStep::Pending);
         };
         state.scan = None;
-        Ok(Some(state.native_window(window)))
+        Ok(NativeSearchStep::Ready {
+            window: state.native_window(window),
+        })
     }
 
     /// Count one bounded range. A superseded generation returns no count.
@@ -280,11 +293,22 @@ mod tests {
         };
         handle.replace(vec![row()]).unwrap();
         let old = handle.begin_window("mesh".into(), true, 0, 24).unwrap();
+        assert!(matches!(
+            handle.step_window(old).unwrap(),
+            NativeSearchStep::Pending
+        ));
+        assert!(matches!(
+            handle.step_window(old).unwrap(),
+            NativeSearchStep::Ready { .. }
+        ));
         assert!(handle.replace(vec![row(), row()]).is_err());
         assert_eq!(handle.count_chunk(old, 0).unwrap(), Some(1));
         let page = handle.window("mesh".into(), true, 0, 24).unwrap();
         assert_eq!(page.ids, [7]);
-        assert!(handle.step_window(old).unwrap().is_none());
+        assert!(matches!(
+            handle.step_window(old).unwrap(),
+            NativeSearchStep::Retired
+        ));
         assert!(handle.count_chunk(old, 0).unwrap().is_none());
         handle.cancel().unwrap();
         assert!(handle.count_chunk(page.generation, 0).unwrap().is_none());

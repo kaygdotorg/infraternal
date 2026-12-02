@@ -38,7 +38,7 @@ fn push_word_char(out: &mut String, gap: &mut bool, ch: char, word_char: bool) {
 }
 
 /// Strip any leading article alias used by palette ranking.
-fn article_alias(title: &str) -> &str {
+pub(super) fn article_alias(title: &str) -> &str {
     ["the ", "a ", "an "]
         .iter()
         .find_map(|prefix| title.strip_prefix(prefix))

@@ -158,3 +158,11 @@ test("worker failure remains visible to the caller", async () => {
     await expect(index.search("retry")).rejects.toThrow("worker unavailable");
   });
 });
+
+/** UTF-8 limits are checked before sending data to a worker. */
+test("rejects a wide query before starting a worker", async () => {
+  await withTestWorker(async (index) => {
+    await expect(index.search("é".repeat(257))).rejects.toThrow("search query is too long");
+    expect(SearchTestWorker.current).toBeUndefined();
+  });
+});

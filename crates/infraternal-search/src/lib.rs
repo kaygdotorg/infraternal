@@ -123,6 +123,12 @@ impl Query {
     }
 }
 
+/// Small windows that can finish from the top title ranks.
+mod first;
+
+/// Fast, conservative block signatures for sparse queries.
+mod hint;
+
 /// Bounded packed rows and catalogue construction.
 mod storage;
 pub use storage::{Builder, Catalogue};

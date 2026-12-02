@@ -133,3 +133,55 @@ fn group_promotion_crosses_blocks() {
         [0, 1024, 1, 2]
     );
 }
+
+/// A short prefix fills a grouped page without visiting the rest of the catalogue.
+#[test]
+fn immediate_first_page_promotes_matching_group_rows() {
+    let mut rows = vec![row(90, "other", "mesh", Some("pair"))];
+    rows.push(row(91, "mesh settings", "", Some("pair")));
+    rows.extend((0..16_000).map(|id| row(id + 100, "mesh subnet", "", Some("many"))));
+    let catalogue = Catalogue::build(rows).unwrap();
+    let query = Query::new("mesh").unwrap();
+    let mut page = super::WindowScan::new(&catalogue, query, Order::Ranked, 0, 1).unwrap();
+    let window = page.step(&catalogue).unwrap();
+    assert_eq!(window.ids, [90]);
+    assert!(window.more);
+    assert!(page.total().is_none());
+}
+
+/// A late rare match skips thousands of blocks without decoding each row.
+#[test]
+fn sparse_source_page_skips_empty_blocks() {
+    let mut rows: Vec<_> = (0..65_000)
+        .map(|id| row(id, "mesh subnet", "update terminal", None))
+        .collect();
+    rows.push(row(65_000, "other", "zebra observatory zz", None));
+    let catalogue = Catalogue::build(rows).unwrap();
+    for text in ["observatory", "zz"] {
+        let query = Query::new(text).unwrap();
+        let mut page = super::WindowScan::new(&catalogue, query, Order::Source, 0, 24).unwrap();
+        assert!(page.step(&catalogue).is_none());
+        let window = page.step(&catalogue).unwrap();
+        assert_eq!(window.ids, [65_000]);
+        assert!(!window.more);
+    }
+}
+
+/// Block evidence permits a substitution, a cross-anchor swap and a Unicode replacement.
+#[test]
+fn sparse_hints_never_hide_one_edit_matches() {
+    for (cue, field) in [
+        ("zz", "za"),
+        ("abcdefgh", "acbdefgh"),
+        ("ax", "aø"),
+        ("a", "β"),
+        ("observatory", "obsevratory"),
+    ] {
+        let catalogue = Catalogue::build(vec![row(10, "", field, None)]).unwrap();
+        let query = Query::new(cue).unwrap();
+        assert_eq!(
+            catalogue.window(&query, Order::Source, 0, 2).unwrap().ids,
+            [10]
+        );
+    }
+}

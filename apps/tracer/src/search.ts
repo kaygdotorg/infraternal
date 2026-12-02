@@ -7,6 +7,8 @@ import { SEARCH_BATCH_BYTES, SEARCH_COUNTS, SEARCH_WORKER_PATH, type SearchComma
 const MAX_ROWS = 1_000_000;
 /** Refuse an oversize input field before encoding or cloning it. */
 const MAX_FIELD_BYTES = 4096;
+/** Refuse oversize queries before cloning or encoding them in the worker. */
+const MAX_QUERY_BYTES = 512;
 
 /** One message whose completion is delivered once. */
 interface Work {
@@ -151,6 +153,9 @@ class WorkerCatalogue implements SearchIndex {
       throw new Error("search window is out of bounds");
     }
     this.cancel();
+    if (query.length > MAX_QUERY_BYTES || new TextEncoder().encode(query).length > MAX_QUERY_BYTES) {
+      throw new Error("search query is too long");
+    }
     const turn = this.turn;
     if (this.replacing) await this.replacing.catch(() => undefined);
     if (turn !== this.turn) return undefined;

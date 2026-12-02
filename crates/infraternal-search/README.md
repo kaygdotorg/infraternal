@@ -27,17 +27,16 @@ small query.
 
 Each worker request advances the current window for up to 1 ms, plus the
 last bounded Rust slice. The adapter sends only one request at a time. Newer
-input can take the next slot. The worker has no timers. Long windows may take
-many slices to finish. Deep pages skip by rank counts without storing the
-preceding result IDs.
+input can take the next slot. The worker has no timers. The first page can finish from exact and prefix title ranks.
+Short groups use one matching pass, and block signatures skip text that cannot
+match. Deep pages use resumable rank counts without storing the preceding IDs.
 
 ## Mac and iPhone
 
 Create a `NativeSearchIndex` through the generated UniFFI Swift binding. Use
 `replace(input:)` off the main queue when the corpus changes. For interactive
 queries call `beginWindow(text:ranked:offset:limit:)`, then enqueue one
-`stepWindow(generation:)` at a time. Check the current generation between
-steps. A newer query or `cancel()` retires earlier work. The synchronous
+`stepWindow(generation:)` at a time. Continue on `pending`, read the window on `ready`, and stop on `retired`. A newer query or `cancel()` retires earlier work. The synchronous
 `window` method is for callers that can wait for a full scan.
 
 Count in separate tasks with `countChunk(generation:offset:)`. Advance by
