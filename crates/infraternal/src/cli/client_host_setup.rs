@@ -735,8 +735,17 @@ mod tests {
         .unwrap()
     }
 
+    /// A scratch root that its owner removes on drop, also when an assertion fails.
+    struct Root(std::path::PathBuf);
+    impl Drop for Root {
+        /// Remove the root and everything the stand-in left in it.
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// A private root with a stand-in `ssh`. Returns the trust store and the root.
-    fn rig() -> (TrustedOpenSsh, std::path::PathBuf) {
+    fn rig() -> (TrustedOpenSsh, Root) {
         let root = std::env::temp_dir().join(format!(
             "o-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..8]
@@ -776,7 +785,7 @@ mod tests {
             },
             root.join("pins"),
         );
-        (trust, root)
+        (trust, Root(root))
     }
 
     /// A retry whose alias now selects another host stops before any SSH connection starts.
@@ -787,10 +796,9 @@ mod tests {
         let expected = saved("original.invalid");
         let refused = open(&trust, destination.clone(), true, Some(&expected)).await;
         assert!(refused.is_err(), "a changed target must refuse");
-        assert!(!root.join("spawned").exists(), "no connection may start");
+        assert!(!root.0.join("spawned").exists(), "no connection may start");
         // Control: a first run (no saved target) does start one, so the marker works.
         let _ = open(&trust, destination, true, None).await;
-        assert!(root.join("spawned").exists());
-        std::fs::remove_dir_all(root).unwrap();
+        assert!(root.0.join("spawned").exists());
     }
 }

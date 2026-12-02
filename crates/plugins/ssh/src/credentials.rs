@@ -574,3 +574,114 @@ pub fn runtime_root() -> PathBuf {
         });
     runtime.join(format!("if-ssh-{uid}"))
 }
+
+#[cfg(test)]
+mod tests {
+    //! The retry's password waits for the target approval. A real helper process asks over the
+    //! private askpass route, so these tests need Linux `/proc` and a C compiler.
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::{os::unix::fs::DirBuilderExt, path::Path, time::Duration};
+    use tokio::{process::Command, sync::oneshot};
+
+    /// A private scratch root that its owner removes on drop, also when an assertion fails.
+    struct Root(PathBuf);
+    impl Drop for Root {
+        /// Remove the root and everything the session left in it.
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Build the one-reply helper and a password session that waits for `approval`.
+    /// The helper accepts only the exact reply `synthetic-reply`.
+    async fn session(approval: oneshot::Receiver<()>) -> (Root, CredentialSession) {
+        let root = std::env::temp_dir().join(format!(
+            "a-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let root = Root(root);
+        let helper = root.0.join("reply");
+        assert!(
+            std::process::Command::new("cc")
+                .args(["-O2", "-o"])
+                .arg(&helper)
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/prompt-reply.c"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let session = CredentialSession::prepare_bound(
+            &CredentialConfig {
+                ssh_agent: "unused".into(),
+                ssh_add: "unused".into(),
+                askpass_binary: helper,
+                scratch: root.0.clone(),
+            },
+            Credentials::Password(Secret::new(b"synthetic-reply".to_vec())),
+            Some(approval),
+        )
+        .await
+        .unwrap();
+        (root, session)
+    }
+
+    /// Start a login stand-in that asks for the password, registered as the prompt's parent.
+    /// It exits 0 only if the exact reply arrived.
+    fn ask(session: &CredentialSession) -> (tokio::process::Child, crate::prompt::PromptLease) {
+        let directory = session.directory.clone().unwrap();
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#""$1" "user@host's password: "; exit $?"#)
+            .arg("login")
+            .arg(directory.join("askpass"))
+            .env("INFRATERNAL_PROMPT_FIXTURE", directory.join("askpass.sock"))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let lease = session.prompt_parent.register(&child).unwrap();
+        (child, lease)
+    }
+
+    /// No reply is served before approval; the same pending prompt is answered after it.
+    #[tokio::test]
+    async fn password_waits_for_the_target_approval() {
+        let (approve, approval) = oneshot::channel();
+        let (_root, session) = session(approval).await;
+        let (mut child, _lease) = ask(&session);
+        // A real helper process waits on real I/O, so this wait uses the wall clock.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), child.wait())
+                .await
+                .is_err(),
+            "the password was served before the target was approved"
+        );
+        approve.send(()).unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("the approved prompt must be answered")
+            .unwrap();
+        assert!(status.success(), "the approved prompt got the wrong reply");
+    }
+
+    /// A refused or abandoned approval never serves the password.
+    #[tokio::test]
+    async fn dropped_approval_never_serves_the_password() {
+        let (approve, approval) = oneshot::channel();
+        let (_root, session) = session(approval).await;
+        drop(approve);
+        let (mut child, _lease) = ask(&session);
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("the helper must not hang once approval is gone")
+            .unwrap();
+        assert!(
+            !status.success(),
+            "the password was served without approval"
+        );
+    }
+}
