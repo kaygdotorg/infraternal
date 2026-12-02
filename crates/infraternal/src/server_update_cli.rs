@@ -236,6 +236,11 @@ impl Failure {
                 next: "Read the update state with infraternal server update status.",
                 exit: Exit::Failed,
             },
+            CallError::Challenge(_) => Self {
+                message: "The server requires approval.".into(),
+                next: "Complete the requested approval, then run the command again.",
+                exit: Exit::NotAllowed,
+            },
             CallError::Broken => Self {
                 message: "The server's answer could not be read.".into(),
                 next: "Run it again; if it keeps failing, check the server's log.",
