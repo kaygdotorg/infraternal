@@ -39,8 +39,8 @@ export interface SettingsDependencies extends SettingsPanelContext {
   };
 }
 
-/** Settings pages owned by this section. Access and People use the Mesh registration. */
-const owned = ({ group }: Spot): boolean => group.id !== "access" && !group.people;
+/** Access, People and Developer each have a dedicated shell registration. */
+const owned = ({ comp, group }: Spot): boolean => comp.id !== "developer" && group.id !== "access" && !group.people;
 
 /** One definition per settings page, so the sidebar and the layout address the same live item. */
 const kindFor = ({ comp, group }: Spot): string => `${comp.id}-${group.id}`;
