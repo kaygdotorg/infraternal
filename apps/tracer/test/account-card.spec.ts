@@ -48,7 +48,7 @@ test.describe("values say the state, and a concern says itself", () => {
 
   test("Member and Admin roles appear on their own", async ({ page }) => {
     await openCard(page);
-    for (const [id, role] of [["member", "Member"], ["admin", "Admin"]]) {
+    for (const [id, role] of [["member", "Member"], ["admin", "Admin"]] as const) {
       await scenario(page, id);
       expect(await rowText(page, "Company")).toBe("");
       expect(await rowText(page, "Role")).toBe(role);
