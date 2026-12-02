@@ -16,6 +16,9 @@ export type Insertion = {
   | { readonly type: "split"; readonly anchor: string; readonly side: "right" | "down" }
 );
 
+/** Retarget one stable slot only if the old reference still owns it. */
+export type Replacement = { readonly type: "replace"; readonly id: string; readonly from: ShellTarget; readonly target: ShellTarget };
+
 /** New snapshot and any effect of the exact local edit that produced it. */
 export interface ShellSnapshot { readonly view: ShellView; readonly closed?: ShellTarget }
 
@@ -223,6 +226,15 @@ function applyArrangement(source: ShellArrangement, operation: LayoutOperation, 
   switch (operation.type) {
     case "jump": case "insert": case "add": case "split":
       return addWindow(layout, operation, provisional) ? { layout } : undefined;
+    case "replace": {
+      const at = locate(layout, operation.id);
+      if (!at) return undefined;
+      const stack = layout.columns[at.column]!.windows;
+      const before = stack[at.row]!;
+      if (!sameTarget(before.target, operation.from) || sameTarget(before.target, operation.target)) return undefined;
+      stack[at.row] = { id: before.id, share: before.share, target: operation.target };
+      return { layout };
+    }
     case "move": return move(layout, operation.id, operation.column, operation.to) ? { layout } : undefined;
     case "focus": return locate(layout, operation.id) && focus(layout, operation.id) ? { layout } : undefined;
     case "close": {

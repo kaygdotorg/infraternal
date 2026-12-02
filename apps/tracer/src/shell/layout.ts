@@ -1,6 +1,6 @@
 /** Coordinates browser window edits and keeps provisional mounts out of the saved layout. */
 import type { WindowTarget } from "./registry";
-import { applyEdit, emptyArrangement, locate, sameTarget, type Insertion } from "./layout-model";
+import { applyEdit, emptyArrangement, locate, sameTarget, type Insertion, type Replacement } from "./layout-model";
 
 /** A durable reference resolved by the owning section's window registry. */
 export type ShellTarget = WindowTarget;
@@ -50,6 +50,7 @@ export type ShellDivider =
 /** One committed edit addressed to the arrangement where the input began. */
 export type LayoutOperation =
   | Insertion
+  | Replacement
   | { readonly type: "move"; readonly id: string; readonly column: string; readonly to: ShellDestination }
   | { readonly type: "focus" | "close" | "maximise" | "scroll"; readonly id: string }
   | { readonly type: "restore" }
@@ -71,8 +72,8 @@ export type OpenWindowWhere = "current" | "beside" | "below" | "split-right" | "
 /** A draft insertion tied to the place and stable anchors at the start of a flow. */
 interface Draft {
   readonly place: ShellPlace;
-  readonly insertion: Insertion;
-  readonly preview: Insertion;
+  readonly insertion: Insertion | Replacement;
+  readonly preview: Insertion | Replacement;
   readonly pending: boolean;
 }
 
@@ -123,6 +124,8 @@ export interface ShellLayout {
   provisional(target: ShellTarget, where?: OpenWindowWhere): string | undefined;
   /** Commit the result of a local-only flow at its original stable anchor, with its existing window ID. */
   promote(id: string, target: ShellTarget): LayoutChange;
+  /** Change the target in place, publishing only targets that can be saved. */
+  replaceTarget(id: string, target: ShellTarget, persist: boolean): LayoutChange;
   cancelProvisional(id: string): void;
   step(forward: boolean): boolean;
 }
@@ -229,6 +232,28 @@ export function createShellLayout(): ShellLayout {
     return drafts.has(operation.id) ? operation.id : undefined;
   }
 
+  /** A completed flow commits at its anchor. Its transient steps only update the projected draft. */
+  function replaceTarget(id: string, target: ShellTarget, persist: boolean): LayoutChange {
+    const place = saved.current;
+    const draft = drafts.get(id);
+    if (draft && !samePlace(draft.place, place)) return { changed: false };
+    const original = windowOrder(arrangement(visible)).find((item) => item.id === id);
+    if (!original || sameTarget(original.target, target)) return { changed: false };
+    const operation: Replacement = { type: "replace", id, target, from: original.target };
+    const insertion = draft ? { ...draft.insertion, target } : operation;
+    if (!persist) {
+      drafts.set(id, { place, insertion, preview: draft ? { ...draft.preview, target } : operation, pending: false });
+      if (arrangement(visible).focus === id) draftFocus = id;
+      paint();
+      return { changed: drafts.has(id) };
+    }
+    drafts.delete(id);
+    if (draftFocus === id) draftFocus = undefined;
+    const result = commit({ type: "arrange", place, operation: insertion });
+    if (!result.changed && draft) paint();
+    return result;
+  }
+
   return {
     current: () => visible,
     saved: () => saved,
@@ -254,15 +279,8 @@ export function createShellLayout(): ShellLayout {
       return edit;
     },
     provisional: (target, where = "current") => addDraft(target, where, true),
-    promote(id, target) {
-      const draft = drafts.get(id);
-      if (!draft) return { changed: false };
-      drafts.delete(id);
-      if (draftFocus === id) draftFocus = undefined;
-      const result = commit({ type: "arrange", place: draft.place, operation: { ...draft.insertion, target } });
-      if (!result.changed) paint();
-      return result;
-    },
+    promote: (id, target) => drafts.has(id) ? replaceTarget(id, target, true) : { changed: false },
+    replaceTarget,
     cancelProvisional(id) {
       if (!drafts.delete(id)) return;
       if (draftFocus === id) draftFocus = undefined;
