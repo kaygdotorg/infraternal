@@ -102,6 +102,16 @@ const ROWS: Row[] = [
   { name: "bg-mesh", query: "state=console&flat=cards&bg=mesh", missing: "D427: measured apart, 70 pixel comparisons of every background" },
   { name: "bg-silk", query: "state=console&flat=cards&bg=silk", missing: "D427: measured apart, 70 pixel comparisons of every background" },
   { name: "bg-mesh-themes", query: "state=themes&bg=mesh", hash: "#/settings/themes", material: "Frosted", async port(page) { await page.getByRole("tab", { name: "Shader", exact: true }).click(); await page.locator('.cl-bg-swatch[data-id="mesh"]').click(); } },
+  ...["mesh", "silk", "marble", "whirl", "dust", "lava", "ribbon", "smoke", "halo"].map((id): Row => ({
+    name: `bg-tab-shader-${id}`, query: `state=themes&bg=${id}`, hash: "#/settings/themes", material: "Frosted", mock: shader,
+    async port(page) {
+      await page.getByRole("tab", { name: "Shader", exact: true }).click();
+      await page.locator(`.cl-bg-swatch[data-id="${id}"]`).click();
+      await backgrounds(page);
+    },
+  })),
+  { name: "bg-tab-picture-off", query: "state=themes", hash: "#/settings/themes", mock: backgrounds, port: backgrounds },
+  { name: "bg-tab-picture", query: "state=themes", hash: "#/settings/themes", mock: picture, port: picture },
   { name: "follow-card", query: "state=mesh&follow=1", hash: "#/mesh", async port(page) { await page.keyboard.press("Control+`"); await page.locator(".ui-follow-head").waitFor({ timeout: 4000 }); } },
   { name: "palette-quick", query: "state=mesh&palette=quick", hash: "#/mesh", port: quick },
   { name: "palette-long", query: "state=mesh&palette=1", hash: "#/mesh", port: search },
@@ -208,6 +218,29 @@ async function addRule(page: Page, steps: number): Promise<void> {
     // sleep: wait out the step's replacement of the pane.
     await page.waitForTimeout(300);
   }
+}
+/** Brings the background controls to the top of the page, with motion reduced so that both pictures show the same still. */
+async function backgrounds(page: Page): Promise<void> {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.getByRole("tablist", { name: "Background", exact: true }).evaluate((el) => el.scrollIntoView({ block: "center" }));
+  await page.mouse.move(700, 4);
+  // sleep: the still of a shader is drawn off the main frame.
+  await page.waitForTimeout(1200);
+}
+/** Shows the mockup's shader: its older gradient layer stands above the canvas and hides it, which the app already corrects. */
+async function shader(page: Page): Promise<void> {
+  await page.addStyleTag({ content: ".backdrop { display: none !important; }" });
+  await backgrounds(page);
+}
+/** Turns the Developer switch on and opens the empty Picture tab. */
+async function picture(page: Page): Promise<void> {
+  const before = page.url();
+  await page.evaluate(() => { location.hash = "#/settings/developer"; });
+  const control = page.getByRole("switch", { name: "Picture backgrounds" });
+  await control.click();
+  await page.evaluate((hash) => { location.hash = hash; }, new URL(before).hash || "#/settings/themes");
+  await page.getByRole("tab", { name: "Picture", exact: true }).click();
+  await backgrounds(page);
 }
 /** Goes to an address of the open shell. */
 async function go(page: Page, hash: string): Promise<void> {

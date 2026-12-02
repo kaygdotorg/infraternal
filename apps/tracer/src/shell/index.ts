@@ -159,6 +159,8 @@ export function mountShell(options: ShellOptions): Shell {
   root.className = "sh-root";
   const area = document.createElement("div");
   area.className = "sh-main";
+  // The compact switch (packages/ui/shell.css): with a pointer, a switch never fills a 32 px row.
+  root.dataset.switch = "compact";
   root.dataset.style = area.dataset.style = "lines";
   const narrow = matchMedia("(max-width: 639px)");
   let sidebarOpen = !narrow.matches;
