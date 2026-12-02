@@ -471,11 +471,11 @@ async fn a_node_without_a_listener_never_announces() {
     assert!(quiet.is_err(), "nothing changed, so nothing is announced");
 }
 
-/// Power `Path` announcements publish `NetworkChange` onto the shared `NetworkChanges` bus,
-/// while `PF_ROUTE`-only wakes do not duplicate `infraternal_agent::network_watch` (#580).
+/// `PF_ROUTE`-only wakes do not publish a duplicate `NetworkChange` onto the shared bus
+/// (leaving `PF_ROUTE` publishing to `infraternal_agent::network_watch`; #580).
 #[tokio::test(start_paused = true)]
 async fn underlay_announcer_publishes_network_change() {
-    use infraternal_plugin_api::network_change::{NetworkChangeKind, NetworkChanges};
+    use infraternal_plugin_api::network_change::NetworkChanges;
 
     let bus = NetworkChanges::new();
     let mut subscriber = bus.subscribe();
@@ -493,20 +493,46 @@ async fn underlay_announcer_publishes_network_change() {
             .is_err(),
         "PF_ROUTE-only wake must not publish a duplicate NetworkChange"
     );
+}
 
-    // A power Path notice publishes one NetworkChange onto the bus.
-    announcer.publish_next_network_change = true;
-    announcer.announce.changed();
+/// A real `PowerEvent::Path` notice from the power helper sets `publish_next_network_change`
+/// and publishes `NetworkChange { source_changed: true }` onto the shared bus (#580, J1716
+/// variant 11).
+#[tokio::test]
+async fn underlay_announcer_publishes_power_path_event() {
+    use infraternal_plugin_api::network_change::{NetworkChangeKind, NetworkChanges};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = std::env::temp_dir().join(format!("underlay-path-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let helper = dir.join("power-helper");
+    std::fs::write(&helper, "#!/bin/sh\necho 'path 1'\nsleep 60\n").expect("write helper");
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod helper");
+
+    let bus = NetworkChanges::new();
+    let mut subscriber = bus.subscribe();
+    let mut announcer = UnderlayAnnouncer::start("utun-no-such-interface");
+    announcer.monitor = None;
+    announcer.power = super::power::PowerEvents::at(helper);
+    assert!(announcer.power.is_some(), "private helper script accepted");
+    announcer.network_changes = Some(bus);
+
     tokio::time::timeout(Duration::from_secs(5), announcer.due())
         .await
         .expect("coalesced Path announcement arrives");
-    let event = subscriber.recv().await.expect("network change published");
+    let event = tokio::time::timeout(Duration::from_secs(1), subscriber.recv())
+        .await
+        .expect("Path event published")
+        .expect("bus open");
     assert_eq!(
         event.kind,
         NetworkChangeKind::NetworkChange {
             source_changed: true
         }
     );
+    drop(announcer);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Run `command` and fail the test if it does not succeed.
