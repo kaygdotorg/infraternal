@@ -98,7 +98,7 @@ async fn refusal_totals_reach_stderr() {
             .env(CHILD, "1")
             .output()
             .unwrap();
-        assert!(child.status.success(), "{:?}", child);
+        assert!(child.status.success(), "{child:?}");
         let stderr = String::from_utf8(child.stderr).unwrap();
         assert_eq!(
             stderr.lines().collect::<Vec<_>>(),
