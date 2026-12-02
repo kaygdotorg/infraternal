@@ -409,6 +409,121 @@ async fn measure_key_actions_with_100k_activity_rows() {
     );
 }
 
+/// Nearest-rank percentile of sorted microsecond samples, `per_mille` out of 1,000.
+fn percentile_us(sorted: &[u128], per_mille: usize) -> u128 {
+    sorted[(sorted.len() * per_mille / 1_000).min(sorted.len() - 1)]
+}
+
+/// Measurement, not a gate (#741): how long another route's write waits while a key revoke
+/// commits, with and without the hourly Activity delete, on an on-disk WAL database with
+/// 100,000 and 1,000,000 Activity rows. A probe commits one trivial write every 2 ms on the
+/// same file; each trial runs one revoke 100 ms in, and the delete is made due or not due.
+/// Run with `--ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement: prints timings for #741"]
+async fn measure_concurrent_writer_during_key_activity_delete() {
+    let _guard = SERIAL.lock_for_measurement().await;
+    for rows in [100_000_i64, 1_000_000] {
+        let (pool, path) = disk_pool("keys-prune-bench").await;
+        let (auth, token) = empty_with_pool(pool).await;
+        let f = fixture_with_bootstrap(auth, token).await;
+        let db = f.auth.database().expect("on-disk Auth").clone();
+        // Recent traffic of mixed kinds, plus 1% key receipts past the 90-day bound.
+        let seed = |count: i64| {
+            sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1) INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json) SELECT ?2, CASE WHEN i%100=0 THEN 'keys.list' WHEN i%10=0 THEN 'keys.revoke' ELSE 'terminal.open' END,'r',0, CASE WHEN i%100=0 THEN ?3-91*86400 ELSE ?3-(i%80)*86400 END,'{}' FROM n")
+                .bind(count)
+                .bind(f.user.clone())
+                .bind(NOW)
+        };
+        seed(rows).execute(&f.auth.pool).await.unwrap();
+        for with_delete in [false, true] {
+            let mut waits: Vec<u128> = Vec::new();
+            let mut revoke_ms: Vec<f64> = Vec::new();
+            for trial in 0..5_i64 {
+                if with_delete {
+                    // Refill the one-percent the previous trial removed.
+                    seed(rows / 100).execute(&f.auth.pool).await.unwrap();
+                }
+                let id = insert_key(
+                    &f.auth.pool,
+                    &format!("prune-{rows}-{with_delete}-{trial}"),
+                    &f.user,
+                    "runner",
+                    &["status:read"],
+                    NOW,
+                    NOW + 7200,
+                )
+                .await;
+                let review = f
+                    .auth
+                    .api_revoke(&f.session, &id, true, None, NOW)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                f.auth.key_audit_pruned_at.store(
+                    if with_delete { 0 } else { NOW },
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let probe = {
+                    let (stop, db) = (stop.clone(), db.clone());
+                    tokio::spawn(async move {
+                        let mut waits = Vec::new();
+                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            let began = Instant::now();
+                            db.write(|tx| {
+                                tx.execute(
+                                    "UPDATE session_login_sequence SET value=value WHERE singleton=1",
+                                    [],
+                                )?;
+                                Ok::<_, infraternal_db::Error>(())
+                            })
+                            .await
+                            .unwrap();
+                            waits.push(began.elapsed().as_micros());
+                            // sleep: paces the writer probe at about 500 writes per second.
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                        waits
+                    })
+                };
+                // sleep: let the probe collect a quiet baseline before the revoke.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let began = Instant::now();
+                f.auth
+                    .api_revoke(
+                        &f.session,
+                        &id,
+                        false,
+                        review["review_token"].as_str(),
+                        NOW,
+                    )
+                    .await
+                    .unwrap();
+                revoke_ms.push(began.elapsed().as_secs_f64() * 1e3);
+                // sleep: collect probe writes after the revoke too.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                waits.extend(probe.await.unwrap());
+            }
+            waits.sort_unstable();
+            revoke_ms.sort_by(f64::total_cmp);
+            println!(
+                "PRUNE_BENCH rows={rows} hourly_delete={with_delete} probe_n={} p50_us={} p99_us={} max_us={} revoke_median_ms={:.1}",
+                waits.len(),
+                percentile_us(&waits, 500),
+                percentile_us(&waits, 990),
+                waits.last().copied().unwrap_or(0),
+                revoke_ms[revoke_ms.len() / 2]
+            );
+        }
+        f.auth.close_database().await;
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 /// List bounded pages after filtering retained and expired rows in SQLite.
 #[tokio::test]
 async fn key_inventory_pages_filter_retained_rows_and_prune_old_activity() {
