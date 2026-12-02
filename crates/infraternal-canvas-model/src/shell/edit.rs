@@ -98,17 +98,6 @@ pub enum Edit {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
-    /// Focus an already open item, or show it in the focused slot (D421).
-    Jump {
-        /// Focused slot observed when the item was selected.
-        anchor: Option<Uuid>,
-        /// Fresh window ID used if the arrangement is empty.
-        id: Uuid,
-        /// Fresh column ID used if the arrangement is empty.
-        column: Uuid,
-        /// Item selected by the user.
-        content: Content,
-    },
     /// Inserts an item. At a centre destination it keeps the slot size and replaces the window identity.
     Insert {
         /// Placement anchor.
@@ -120,7 +109,8 @@ pub enum Operation {
         /// Item to display.
         content: Content,
     },
-    /// Copies a content reference to a workspace, keeping its existing focus.
+    /// Inserts a workspace slot accepted by `View::resolve_workspace_add`.
+    /// Replay preserves the allocated ID for edits that depend on this slot.
     AddToWorkspace {
         /// Fresh ID in the workspace.
         id: Uuid,
@@ -193,7 +183,53 @@ impl Change {
 }
 
 impl View {
-    /// Reduces one committed edit in place. Refused or redundant edits keep the
+    /// Resolves an item click against the local view before recording its intent.
+    /// A later replay of the resulting Focus cannot replace another window.
+    #[must_use]
+    pub fn resolve_jump(&self, place: Place, id: Uuid, column: Uuid, content: Content) -> Edit {
+        let layout = self.layout(place);
+        let existing = layout.and_then(|layout| layout.showing(&content));
+        let operation = if let Some(existing) = existing {
+            Operation::Focus(existing)
+        } else {
+            let destination = layout
+                .and_then(|layout| layout.focus)
+                .map_or(Destination::End, Destination::Centre);
+            Operation::Insert {
+                destination,
+                id,
+                column,
+                content,
+            }
+        };
+        Edit::Arrange { place, operation }
+    }
+
+    /// Accepts a new workspace slot once per local view. Independent offline
+    /// adds retain their distinct IDs so later edits still have their anchors.
+    #[must_use]
+    pub fn resolve_workspace_add(
+        &self,
+        workspace: Uuid,
+        id: Uuid,
+        column: Uuid,
+        content: Content,
+    ) -> Option<Edit> {
+        let place = Place::Workspace(workspace);
+        if self.layout(place)?.showing(&content).is_some() {
+            return None;
+        }
+        Some(Edit::Arrange {
+            place,
+            operation: Operation::AddToWorkspace {
+                id,
+                column,
+                content,
+            },
+        })
+    }
+
+    /// Reduces one recorded edit in place. Refused or redundant edits keep the
     /// existing state. Local callers handle `closed` once, before sync.
     pub fn apply(&mut self, edit: Edit) -> Change {
         let changed = match edit {
@@ -276,6 +312,15 @@ impl View {
 }
 
 impl Layout {
+    /// Finds an item already open in this arrangement.
+    fn showing(&self, content: &Content) -> Option<Uuid> {
+        self.columns
+            .iter()
+            .flat_map(|column| &column.windows)
+            .find(|window| &window.content == content)
+            .map(|window| window.id)
+    }
+
     /// Finds a column by its stable identity.
     pub(super) fn column_index(&self, id: Uuid) -> Option<usize> {
         self.columns.iter().position(|column| column.id == id)
@@ -284,28 +329,6 @@ impl Layout {
     /// Reduces a single operation once its arrangement has been resolved.
     fn apply(&mut self, operation: Operation) -> Change {
         let changed = match operation {
-            Operation::Jump {
-                anchor,
-                id,
-                column,
-                content,
-            } => {
-                if let Some(shown) = self
-                    .columns
-                    .iter()
-                    .flat_map(|c| &c.windows)
-                    .find(|window| window.content == content)
-                {
-                    self.focus_window(shown.id)
-                } else {
-                    self.insert(
-                        anchor.map_or(Destination::End, Destination::Centre),
-                        id,
-                        column,
-                        content,
-                    )
-                }
-            }
             Operation::Insert {
                 destination,
                 id,
@@ -432,16 +455,9 @@ impl Layout {
         true
     }
 
-    /// Adds a reference once. The source arrangement and any existing focus stay intact.
+    /// Inserts an accepted workspace slot and keeps the workspace's focus.
     fn add_to_workspace(&mut self, id: Uuid, column: Uuid, content: Content) -> bool {
-        if self.locate(id).is_some()
-            || self.column_index(column).is_some()
-            || self
-                .columns
-                .iter()
-                .flat_map(|c| &c.windows)
-                .any(|window| window.content == content)
-        {
+        if self.locate(id).is_some() || self.column_index(column).is_some() {
             return false;
         }
         self.insert_column(

@@ -227,12 +227,8 @@ fn generated_edit_sequences_preserve_geometry_and_focus() {
 fn replacement_cannot_close_a_session() {
     let mut view = View::default();
     view.apply(append(1));
-    let replacement = view.apply(arrange(Operation::Jump {
-        anchor: Some(id(1)),
-        id: id(2),
-        column: id(10_002),
-        content: terminal(2),
-    }));
+    let jump = view.resolve_jump(Place::default(), id(2), id(10_002), terminal(2));
+    let replacement = view.apply(jump);
     assert!(replacement.changed);
     assert_eq!(replacement.closed, None);
     assert!(!view.apply(arrange(Operation::Close(id(1)))).changed);
