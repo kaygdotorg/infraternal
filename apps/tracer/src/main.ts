@@ -737,6 +737,21 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
       });
       if (generation !== sessionGeneration) { mounted.dispose(); return; }
       productCanvas = mounted;
+      if (__CLUSTERS_PREVIEW__ && productTestMode && query.get("openInBrowser") === "1") {
+        const fixtureMachines = ["studio-mac", "home-mini"];
+        window.addEventListener("tracer:canvas-action", (event) => {
+          const action = (event as CustomEvent<{ action: string }>).detail.action;
+          const machine = fixtureMachines.find((name) => action === `proto:browser:${name}`);
+          if (machine) screen.toast.show({ message: `Opened on ${machine}. Machine remembered for this site.` });
+        }, { once: true });
+        screen.showPalette(fixtureMachines.map((name) => ({
+          group: "Open http://nas/ in Browser",
+          glyph: "▣",
+          label: name,
+          hint: "Remember for this site",
+          action: `proto:browser:${name}`,
+        })));
+      }
       if (layoutReview) window.__tracerLayoutReviewDouble = {
         revisions: layoutReview.revision,
         currentView: () => (productCanvas as unknown as { canvas?: { cx?: { state?: { currentView?: string }; views?: Map<string, unknown> } } } | undefined)?.canvas?.cx?.state?.currentView ?? "",
