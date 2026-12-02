@@ -13,7 +13,9 @@ Each action in a grouped row has the same outcome for the columns that
 follow. The two CLI columns distinguish the private control socket or a
 machine-local command from a command acting as a person on a server.
 A dash means no shipped entry point found on this base. Feature flags still
-control which descriptors ship. Inventory, CLI skills, and the base MCP
+control which descriptors ship. Web, Mac and iPhone are UI nodes under
+D426. The native column describes the pinned client implementation.
+Inventory, CLI skills, and the base MCP
 catalogue expose different subsets. The table describes the pinned source,
 without an end-to-end run.
 
@@ -126,11 +128,11 @@ action's row above.
   run). It keeps key issuance on device approval. Both new descriptors
   have `fresh_passkey=false`. Their MCP exposure depends on the combined
   registry. Native has no corresponding action on the audit base.
-- J1576 `788223a48263ba4681d84facfe41f936dee58e11` adds the configurable
+- J1576 `7d2e72c735ee7e2fa3a7be673dfc896fc5f2a93d` adds the configurable
   admin window. J1576 identifies `Auth.admin_window.seconds()` and
   `SocketHost::admin_window()` as the live readers. Its window settings
-  write uses a tap bound to the requested minutes. The planned bearer
-  refusal is HTTP 428 and needs the shared link. Key revocation follows
+  write uses a tap bound to the requested minutes. A scoped bearer update returns HTTP 428
+  with `approval_needed`. It needs the shared link. Key revocation follows
   J1607's policy.
 
 ## Backend handoff
@@ -177,8 +179,8 @@ server owns the proof and its consumption; the requester sees the result.
    `approval_needed`, an absolute configured-origin URL, a short code,
    and a requester-side result ID. CLI and native use the same link/QR/code
    rendering as device approval. MCP returns the fields as structured
-   data and leaves the tap to the person. The orchestrator has the
-   request for the approved variant in the one shell mockup.
+   data and leaves the tap to the person. J1522 has the fields for the existing page variant
+   in the shell mockup. D426 uses one UI surface for web, Mac and iPhone.
 6. Review the proof boundary before release. Exercise one real request
    with MCP, CLI and HTTP, including denial, cancel, expiry, same-key result
    retry, revoked key, changed target grant and two concurrent requests.
