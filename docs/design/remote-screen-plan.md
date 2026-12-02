@@ -113,7 +113,9 @@ Use one owner per session across path changes. [D104, D10 and D416](../../DECISI
   where the source allows it.
 - Under D427 and D432, direct and end-to-end encrypted relay are the two
   lasting paths. Keep the existing server path as a temporary rollout
-  exception. Remove it once every shipped client works directly and
+  exception only for traffic encrypted end to end from the viewer to the
+  node. Coordinator-readable media blocks the rollout. Remove the fallback
+  once every shipped client works directly and
   14 days pass without a fallback. The node owns the session on every
   path. Under D163 the future browser peer runs encrypted mesh packets
   over WebTransport or WebSocket to a relay. Validate this against the
@@ -141,8 +143,11 @@ service for the approved fallback when native Mac permissions are missing.
 Keep target credentials under D293. Scope access to the configured Mac,
 cap framebuffer and decoder work, and fuzz
 the RFB parser. Check the device permit and authenticate the target account
-when opening an upstream connection. [VNC design and corpus](../../research/vnc/DESIGN.md)
+when opening an upstream connection. Verify the Mac identity before the
+first password is fetched. Prove the display information needed for the
+three viewer choices on the built-in service. [VNC design and corpus](../../research/vnc/DESIGN.md)
 · [RFC 6143](https://datatracker.ietf.org/doc/rfc6143/)
+· [Apple Screen Sharing guide](https://support.apple.com/en-sg/guide/mac-help/mh14066/mac)
 
 ### How a redial finds the old session
 
@@ -162,7 +167,7 @@ Before using the credential, check that the target still proves the same
 identity. Match the target account, vault ID, entry ID and credential
 version. Confirm the permit still covers that Mac and account. If Secrets locked, the
 holder pauses and shows “Unlock Secrets to reconnect.” The viewer asks for
-fresh approval or unlock for this session. The holder checks the binding
+fresh approval and unlock for this session. The holder checks the binding
 again before reading the saved credential and continuing. Cancel leaves
 the session disconnected. Clear held input when either connection drops
 and send a full picture on return.
@@ -196,6 +201,20 @@ CPU, memory, energy on iPhone and behavior under loss. Use the owner's
 under D117/D124. One 4-megapixel RGBA snapshot costs 16 MiB, or 800 MiB at
 50 sessions before scratch, encoders and queues. Measure shared and
 per-viewer costs before setting capacity. [D117, D124 and D292](../../DECISIONS.md)
+
+The VNC holder caps its framebuffer at 16 MiB and its staged wire update at
+16 MiB plus up to 131,076 bytes for framing and compression overhead.
+Zlib rectangles expand directly into the held picture, within the checked
+rectangle size. A first refresh with one full-size
+raw rectangle reads directly into the unpublished framebuffer. Later updates
+keep the last complete picture available and yield after 256 KiB of reads.
+Viewer writes have a 1 MiB plus 4 KiB byte budget and at most 1,024 queue
+entries. The holder reserves separate space for releases and one refresh.
+The retained protocol buffers fit within 34 MiB per session on 64-bit
+targets. This excludes allocator overhead and temporary clipboard decoding.
+The wire clipboard and expanded clipboard each have a separate 1 MiB cap.
+Check clipboard permission before decompressing it. Measure encoder, OS
+socket, and viewer buffers separately.
 
 ## Small slices and owner checks
 

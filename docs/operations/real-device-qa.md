@@ -11,10 +11,10 @@ prompts, the passkey sheet, and layout at the real 402 x 874 pt screen.
 
 ## Why a separate server (and not test.ssh.kayg.org)
 
-A browser cannot be signed in to an existing account from a second device. The account key is wrapped by a passkey
-and unwrapped in the browser that holds that passkey; the server never has it (`addSecondPasskey` needs the existing
-passkey in the same browser, recovery deletes every passkey and session, invites are an enterprise feature). So the
-simulator needs an account it created itself. mesh-staging is a throwaway, prod-shaped AlmaLinux VM, so the QA
+The account key is wrapped by a passkey and unwrapped in the browser that holds it. Adding another passkey needs the
+existing passkey. Recovery deletes the existing passkeys and sessions. Community invites create separate accounts
+within the six active places. This QA walk starts with a fresh owner so it can exercise first-run setup and recovery
+in the simulator. mesh-staging is a throwaway, prod-shaped AlmaLinux VM, so the QA
 server runs there as a second instance beside J479's: its own user (`infraternal-qa`), data dir
 (`/var/lib/infraternal-qa`), ports (127.0.0.1:7021, hosts 10.69.69.53:7543, TLS 8443), nginx and CA. J479's server,
 nginx, data and `/run/infraternal` are never touched. Do not run a second *root* server there: both would use root's

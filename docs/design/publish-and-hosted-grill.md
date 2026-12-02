@@ -28,11 +28,11 @@ Decision numbers point to [DECISIONS.md](../../DECISIONS.md). The inventory refl
 | D265 | Terminal resume tokens travel in the first WebSocket message, outside proxy-visible URLs and headers. |
 | D261/D263 | Alert access is scoped, history is bounded by machine kind and disk, and the proxy log profile is three days or 5% of free disk, whichever limit arrives first. Further Boot Machines design waits for stable mesh and dogfooding. |
 | D277 | AGPL-3.0-only Community builds and runs independently. Commercial code lives in the separate Enterprise repository under its offline licence model. |
-| D334/D374 A14 | Community is one person with a passkey or their own IdP. Invites, additional users and local groups belong in Enterprise. |
+| D334/D374 A14 | Superseded by D411, D429 and D430. Community includes basic invites for up to six active people and sign-in through your own identity provider. |
 | D310 | The Machine pill uses compact machine-card facts and opens the full Machine view. |
 | D324 | The full Machine view should use a carefully composed grid. Card work waits until at least containers. |
 | D385 | The machine pill has two tabs, Machine and Connection. Mesh and link details stay in Connection. |
-| D164/D216/D384 | Mesh grants are directional and can narrow to ports or services. Community and Enterprise have different defaults. Userspace enforces peer grants, with a kernel guard where applicable. |
+| D164/D216/D384 | Mesh grants are directional and can narrow to ports or services. D429 supersedes the edition defaults. Userspace enforces peer grants, with a kernel guard where applicable. |
 | D316 | Every client can run the proxy. Use an existing engine and default to DNS-01. The original decision called for an owner choice after measuring embeddable engines against a managed sidecar. |
 | D320/#289 | The owner chose on-demand OpenBao for secrets, including future custody of DNS tokens. |
 | D330 | Rootless public exposure is opt-in on unprivileged ports, normally 10080/10443, with a firewall/router reachability warning. |
@@ -79,7 +79,7 @@ Today's renderer uses HTTP to loopback on the publishing node. Sending all exter
 
 The existing node-local CLI uses `proxy.publish`. Its current registry entry has no hosted API-key scope. D164 governs network reach, and #281 already defines explicit public opt-in. An HTTP sign-in adds person-level policy. Passkeys are scoped to a relying party and validated against an origin. Copying the infraternal session cookie to arbitrary published domains would widen that boundary. A gateway sign-in also needs to cover upgrades such as WebSockets. [CLI action](../../crates/plugins/proxy/src/cli.rs) · [WebAuthn RP ID and origin](https://www.w3.org/TR/webauthn/) · [ForwardAuth](https://doc.traefik.io/traefik/reference/routing-configuration/http/middlewares/forwardauth/)
 
-1. **Recommended — scoped publishing and three explicit audiences where supported.** Default to **Mesh only** with the service's mesh access. Add **Sign-in required** for private web apps that must work off mesh, using the existing trusted passkey origin and a short, revocable, host-scoped app session. Reserve **Public** for an explicit first-time confirmation and an operator who may publish the target and hostname. Gate the backend against bypass and strip client-supplied identity headers before adding trusted ones. Keep Community single-user and apply Enterprise roles where available.
+1. **Recommended — scoped publishing and three explicit audiences where supported.** Default to **Mesh only** with the service's mesh access. Add **Sign-in required** for private web apps that must work off mesh, using the existing trusted passkey origin and a short, revocable, host-scoped app session. Reserve **Public** for an explicit first-time confirmation and an operator who may publish the target and hostname. Gate the backend against bypass and strip client-supplied identity headers before adding trusted ones. D429 and D430 supersede this proposal's original account scope.
 2. Start with mesh-only and public access as already defined. Let applications handle their own user sign-in until gateway authorization, recovery and revocation are proven.
 3. Offer operator-managed external authentication per route. This reuses an existing identity deployment, but makes audience, session expiry and denial behaviour depend on operator policy.
 

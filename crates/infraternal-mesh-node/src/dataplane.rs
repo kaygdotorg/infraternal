@@ -46,19 +46,12 @@ pub struct Identity {
 }
 
 /// Explicit pair rules replace this fallback, so port grants also narrow an open mesh.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DefaultPolicy {
+    /// A new mesh starts open [216,429].
+    #[default]
     Allow,
     Deny,
-}
-impl Default for DefaultPolicy {
-    fn default() -> Self {
-        if cfg!(feature = "ee") {
-            Self::Deny
-        } else {
-            Self::Allow
-        }
-    }
 }
 /// Public kernel peer; only host routes are supported in this slice.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
