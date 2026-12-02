@@ -81,11 +81,11 @@ const search = async (page: Page): Promise<void> => { await page.getByRole("butt
 /** Searches for the Quick Terminal results. */
 const quick = async (page: Page): Promise<void> => { await search(page); await page.locator("#palette-results, .palette input").first().waitFor(); await page.keyboard.type("quick terminal"); };
 /** Reports a mockup section with no live source. */
-const NO_SECTION = "the product has no such section yet (no server data behind it)";
+const NO_SECTION = "D418: Console ships first; the product has no such section or server data yet";
 /** Reports a saved view that needs the account workspace binding. */
-const NO_WORKSPACES = "workspaces are a later slice: the product has no stored workspaces";
+const NO_WORKSPACES = "D418: saved workspaces are a later slice";
 /** Reports a preview state absent from the test server. */
-const NO_SERVER = "the server gives no such state";
+const NO_SERVER = "#686: the server reports no such state";
 
 /** Every state of the mockup's list, in its order. */
 const ROWS: Row[] = [
@@ -93,19 +93,19 @@ const ROWS: Row[] = [
   { name: "console-end", query: "state=console&at=console/terminal:studio-mac/release", hash: "#/console", port: terminals },
   { name: "console-110", query: "state=console&size=110", hash: "#/console", port: terminals, size: 110 },
   { name: "console-cards", query: "state=console&flat=cards", hash: "#/console", async port(page) { await cards(page); await terminals(page); } },
-  { name: "console-preview", query: "state=console-preview", missing: "a transient keyboard preview; held by shell unit tests" },
+  { name: "console-preview", query: "state=console-preview", missing: "D427: a keyboard preview of a moment; held by the layout unit tests" },
   { name: "console-maximised", query: "state=maximised", hash: "#/console", async port(page) { await terminal(page); await page.locator(".ui-window:visible [data-action='maximise']").last().click(); } },
   { name: "console-all-keys", query: "state=all-keys", hash: "#/console", async port(page) { await terminal(page); await page.locator(".ui-window:visible [data-action='all-keys']").last().click(); } },
   { name: "containers", query: "state=containers", missing: NO_SECTION },
   { name: "containers-110", query: "state=containers&size=110", missing: NO_SECTION },
   { name: "themes", query: "state=themes", hash: "#/settings/themes" },
-  { name: "bg-mesh", query: "state=console&flat=cards&bg=mesh", missing: "measured apart: pixel comparison of every background" },
-  { name: "bg-silk", query: "state=console&flat=cards&bg=silk", missing: "measured apart: pixel comparison of every background" },
+  { name: "bg-mesh", query: "state=console&flat=cards&bg=mesh", missing: "D427: measured apart, 70 pixel comparisons of every background" },
+  { name: "bg-silk", query: "state=console&flat=cards&bg=silk", missing: "D427: measured apart, 70 pixel comparisons of every background" },
   { name: "bg-mesh-themes", query: "state=themes&bg=mesh", hash: "#/settings/themes", material: "Frosted", async port(page) { await page.locator('.cl-bg-swatch[data-id="mesh"]').evaluate((el) => (el as HTMLElement).click()); } },
   { name: "follow-card", query: "state=mesh&follow=1", hash: "#/mesh", async port(page) { await page.keyboard.press("Control+`"); await page.locator(".ui-follow-head").waitFor({ timeout: 4000 }); } },
   { name: "palette-quick", query: "state=mesh&palette=quick", hash: "#/mesh", port: quick },
   { name: "palette-long", query: "state=mesh&palette=1", hash: "#/mesh", port: search },
-  { name: "follow-dock-drag", query: "state=console&follow=1", missing: "a drag in progress; measured by the drop preview rows" },
+  { name: "follow-dock-drag", query: "state=console&follow=1", missing: "D428: a drag in progress; measured by the drag-swap and drag-column rows" },
   { name: "themes-110", query: "state=themes&size=110", hash: "#/settings/themes", size: 110 },
   { name: "layout", query: "state=layout", hash: "#/settings/layout" },
   { name: "secrets", query: "state=secrets", missing: NO_SECTION },
@@ -119,7 +119,7 @@ const ROWS: Row[] = [
   { name: "sidebar-wide", query: "state=sidebar-wide", hash: "#/console", async port(page) { await sidebar(page, 1); await terminals(page); } },
   { name: "sidebar-closed", query: "state=sidebar-closed", hash: "#/console", async port(page) { await terminals(page); await page.locator(".sh-sidebar-close:visible").first().click(); } },
   { name: "sidebar-short", query: "state=console", hash: "#/console", only: [1440, 540], port: terminals },
-  { name: "items-fixed", query: "state=console&items=fixed", missing: "the alternative that the owner did not choose" },
+  { name: "items-fixed", query: "state=console&items=fixed", missing: "D427: the alternative that the owner did not choose" },
   { name: "empty", query: "state=empty", hash: "#/console", async port(page) { await page.locator(".sh-column > .ui-window:visible [data-action='close']").first().click(); } },
   { name: "wide-2560", query: "state=console", hash: "#/console", only: [2560, 1200], port: terminals },
   { name: "drag-swap", query: "state=console", hash: "#/console", mock: (page) => drag(page, 0, 1, 0.5, 0.5), async port(page) { await terminals(page); await drag(page, 0, 1, 0.5, 0.5); } },
@@ -139,14 +139,14 @@ const ROWS: Row[] = [
   { name: "phone-palette-quick", query: "state=mesh&palette=quick", hash: "#/mesh", phone: true, port: quick },
   { name: "phone-themes", query: "state=themes", hash: "#/settings/themes", phone: true },
   { name: "phone-mesh-110", query: "state=mesh&size=110", hash: "#/mesh", phone: true, size: 110 },
-  { name: "phone-bar-single", query: "state=containers&bar=single", missing: "the bar design that the owner did not choose", phone: true },
+  { name: "phone-bar-single", query: "state=containers&bar=single", missing: "D417 and D427: the bar design that the owner did not choose", phone: true },
   { name: "phone-settings", query: "state=themes", hash: "#/settings", phone: true, async mock(page) { await page.getByRole("tab", { name: "Settings" }).tap(); } },
   { name: "phone-tabbar", query: "state=themes&at=settings/tabbar:appearance", hash: "#/settings/tab-bar", phone: true },
-  { name: "phone-winbar-a", query: "state=workspace&winbar=a", missing: "a window bar study that the owner did not choose", phone: true },
-  { name: "phone-winbar-b", query: "state=workspace&winbar=b", missing: "a window bar study that the owner did not choose", phone: true },
-  { name: "phone-winbar-b-open", query: "state=workspace&winbar=b", missing: "a window bar study that the owner did not choose", phone: true },
-  { name: "phone-winbar-c", query: "state=workspace&winbar=c", missing: "a window bar study that the owner did not choose", phone: true },
-  { name: "phone-winbar-c-open", query: "state=workspace&winbar=c", missing: "a window bar study that the owner did not choose", phone: true },
+  { name: "phone-winbar-a", query: "state=workspace&winbar=a", missing: "D427: a window bar study that the owner did not choose", phone: true },
+  { name: "phone-winbar-b", query: "state=workspace&winbar=b", missing: "D427: a window bar study that the owner did not choose", phone: true },
+  { name: "phone-winbar-b-open", query: "state=workspace&winbar=b", missing: "D427: a window bar study that the owner did not choose", phone: true },
+  { name: "phone-winbar-c", query: "state=workspace&winbar=c", missing: "D427: a window bar study that the owner did not choose", phone: true },
+  { name: "phone-winbar-c-open", query: "state=workspace&winbar=c", missing: "D427: a window bar study that the owner did not choose", phone: true },
   { name: "approval-pending", query: "state=approval-pending", hash: "approval" },
   { name: "approval-approved", query: "state=approval-approved", missing: NO_SERVER },
   { name: "approval-refused", query: "state=approval-refused", hash: "approval", async port(page) { await page.getByRole("button", { name: "Refuse" }).click(); } },
@@ -155,8 +155,8 @@ const ROWS: Row[] = [
   { name: "phone-approval-pending", query: "state=approval-pending", hash: "approval", phone: true },
   { name: "phone-approval-refused", query: "state=approval-refused", hash: "approval", phone: true, async port(page) { await page.getByRole("button", { name: "Refuse" }).click(); } },
   { name: "phone-workspace", query: "state=workspace", missing: NO_WORKSPACES, phone: true },
-  { name: "phone-bg-mesh", query: "state=console&flat=cards&bg=mesh", missing: "measured apart: pixel comparison of every background", phone: true },
-  { name: "phone-bg-silk", query: "state=console&flat=cards&bg=silk", missing: "measured apart: pixel comparison of every background", phone: true },
+  { name: "phone-bg-mesh", query: "state=console&flat=cards&bg=mesh", missing: "D427: measured apart, 70 pixel comparisons of every background", phone: true },
+  { name: "phone-bg-silk", query: "state=console&flat=cards&bg=silk", missing: "D427: measured apart, 70 pixel comparisons of every background", phone: true },
   { name: "access-settings", query: "state=access-settings", hash: "#/settings/access" },
   { name: "access-hover", query: "state=access-settings", hash: "#/settings/access", async mock(page) { await page.locator(".sh-rule-item .sh-rule-trigger").first().hover(); }, async port(page) { await page.locator(".sh-rule-item .sh-rule-trigger, .sh-content .ui-grouped-row").first().hover(); } },
   { name: "access-expanded", query: "state=access-expanded", hash: "#/settings/access/g1" },
