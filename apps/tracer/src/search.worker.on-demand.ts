@@ -41,19 +41,24 @@ async function execute(command: SearchCommand): Promise<number | WireWindow | un
     case "begin": index.begin_replace(); return undefined;
     case "append": index.append(command.json); return undefined;
     case "commit": return index.commit();
-    case "window": index.begin_window(command.text, command.ranked, command.offset, command.limit); return undefined;
-    case "step": {
-      // Spend at most one short slice past the deadline. No timer stays live between requests.
-      const deadline = performance.now() + 1;
-      for (let slice = 0; slice < 16; slice++) {
-        const json = index.window_step();
-        if (json !== undefined) return JSON.parse(json) as WireWindow;
-        if (performance.now() >= deadline) break;
-      }
-      return undefined;
-    }
+    case "window":
+      index.begin_window(command.text, command.ranked, command.offset, command.limit);
+      return advance(index);
+    case "step": return advance(index);
     case "count": return index.count(command.offset, SEARCH_COUNTS);
   }
+}
+
+/** Start the first slice in the request that sets the query. Later requests use the same budget. */
+function advance(index: BrowserCatalogue): WireWindow | undefined {
+  // Spend at most one short slice past the deadline. No timer stays live between requests.
+  const deadline = performance.now() + 1;
+  for (let slice = 0; slice < 16; slice++) {
+    const json = index.window_step();
+    if (json !== undefined) return JSON.parse(json) as WireWindow;
+    if (performance.now() >= deadline) break;
+  }
+  return undefined;
 }
 
 scope.onmessage = ({ data }) => {

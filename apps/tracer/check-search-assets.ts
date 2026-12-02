@@ -15,8 +15,8 @@ export async function verifySearchWorker(dist: string): Promise<void> {
     await request(worker, { kind: "begin" });
     await request(worker, { kind: "append", json: JSON.stringify([{ id: 7, text: "Mesh" }, { id: 9, text: "Keys" }]) });
     await request(worker, { kind: "commit" });
-    await request(worker, { kind: "window", text: "mesh", ranked: false, offset: 0, limit: 1 });
-    const reply = await request(worker, { kind: "step" });
+    const initial = await request(worker, { kind: "window", text: "mesh", ranked: false, offset: 0, limit: 1 });
+    const reply = initial ?? await request(worker, { kind: "step" });
     if (typeof reply !== "object" || reply.ids.length !== 1 || reply.ids[0] !== 7 || reply.more) {
       throw new Error("compiled search worker returned the wrong window");
     }

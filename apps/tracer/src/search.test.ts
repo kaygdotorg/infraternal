@@ -166,3 +166,14 @@ test("rejects a wide query before starting a worker", async () => {
     expect(SearchTestWorker.current).toBeUndefined();
   });
 });
+
+/** A first step may finish before any follow-up message is needed. */
+test("uses a complete window returned by the opening request", async () => {
+  await withTestWorker(async (index) => {
+    const pending = index.search("mesh");
+    const worker = SearchTestWorker.current!;
+    await expectNext(worker, "window");
+    worker.reply({ ok: true, value: { ids: [7], more: false } });
+    expect(await pending).toMatchObject({ ids: [7], more: false });
+  });
+});

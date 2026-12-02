@@ -160,15 +160,14 @@ class WorkerCatalogue implements SearchIndex {
     if (this.replacing) await this.replacing.catch(() => undefined);
     if (turn !== this.turn) return undefined;
     try {
-      await this.current.send({ kind: "window", text: query, ranked: options.order !== "source", offset, limit });
-      while (turn === this.turn) {
-        const result = await this.current.send({ kind: "step" });
-        if (!result || turn !== this.turn) return undefined;
+      let result = await this.current.send({ kind: "window", text: query, ranked: options.order !== "source", offset, limit });
+      while (result && turn === this.turn) {
         if (typeof result.value === "object") {
           let count: Promise<number | undefined> | undefined;
           const { ids, more, total } = result.value;
           return { ids, more, count: () => count ??= this.count(turn, total) };
         }
+        result = await this.current.send({ kind: "step" });
       }
     } catch (error) {
       if (turn === this.turn) throw error;
