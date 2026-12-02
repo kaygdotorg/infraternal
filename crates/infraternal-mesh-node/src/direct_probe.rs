@@ -77,7 +77,7 @@ pub fn is_traffic(payload: &[u8]) -> bool {
 pub const PONGS_PER_SECOND: u32 = 64;
 /// Probes in flight at once, across all peers; the oldest is forgotten past this. A
 /// round pings every address of every relayed pair together, so the bound allows 512
-/// such pairs with eight addresses each (about 200 KiB when full).
+/// such pairs with eight addresses each. Each entry also records its local pair registration.
 const MAX_OUTSTANDING: usize = 4_096;
 /// A probe unanswered for this long counts as a sample of this round trip, so a direct path that
 /// silently stopped forwarding loses the comparison instead of keeping its old samples.

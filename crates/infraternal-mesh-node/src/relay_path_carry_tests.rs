@@ -637,14 +637,13 @@ async fn many_peers_fixture(
             use_direct: Mutex::new(Vec::new()),
             restore: Arc::new(|| Ok(())),
             socket: shared_socket.clone(),
-            starting: AtomicBool::new(false),
             route_mtu_generation: Mutex::new(0),
             state: Mutex::new(state),
             active: RwLock::new(None),
             refreshing_route_mtu: AtomicBool::new(false),
             next_round_ms: AtomicU64::new(0),
             received_us: Box::new([AtomicU64::new(0)]),
-            publishing: tokio::sync::Mutex::new(None),
+            publishing: tokio::sync::Mutex::default(),
         });
         peers.insert(host, peer);
     }
@@ -699,7 +698,7 @@ async fn direct_move_wins_over_queued_relay_rehandshake() {
             Ok(Some(Box::new(|| true)))
         })
     }));
-    let _turn = peer.publishing.lock().await;
+    let turn = peer.publishing.lock().await;
     let queued = tokio::spawn(carry::rehandshake_on_relay(peer.clone(), live));
     {
         let mut state = lock(&peer.state);
@@ -708,7 +707,7 @@ async fn direct_move_wins_over_queued_relay_rehandshake() {
         direct.enter_direct();
         state.direct = Some(direct);
     }
-    drop(_turn);
+    drop(turn);
     queued.await.unwrap();
     assert_eq!(total.load(Ordering::SeqCst), 1);
 
@@ -780,6 +779,47 @@ async fn a_probe_answer_only_updates_its_current_pair() {
             .median()
             .is_none()
     );
+    endpoint.close(0_u32.into(), b"done");
+    relay.close().await;
+}
+
+/// A failed direct move during the relay's settle delay needs a new shim preparation.
+#[tokio::test]
+async fn failed_direct_move_prepares_relay_again_during_settle() {
+    let (shared, _, relay, endpoint, _, _) = many_peers_fixture(1).await;
+    tokio::time::pause();
+    let (prepared, mut preparations) = mpsc::unbounded_channel();
+    let peer = {
+        let mut peers = write(&shared.peers);
+        let peer = peers.values_mut().next().unwrap();
+        Arc::get_mut(peer).unwrap().prepare_handshake = Arc::new(move || {
+            prepared.send(()).unwrap();
+            Ok(())
+        });
+        peer.clone()
+    };
+    let link = LinkId(1);
+    lock(&peer.state).links[0] = Some(link);
+    publish(&shared, &peer, true).await;
+    assert_eq!(preparations.recv().await, Some(()));
+
+    let target = (Ipv4Addr::LOCALHOST, 51820).into();
+    lock(&peer.use_direct).push((target, Arc::new(|| Err(io::ErrorKind::NotConnected.into()))));
+    {
+        let mut state = lock(&peer.state);
+        state.active = None;
+        let mut direct = PairDirectState::new(target, false);
+        direct.enter_direct();
+        state.direct = Some(direct);
+    }
+    publish(&shared, &peer, false).await;
+    assert_eq!(
+        tokio::time::timeout(SETTLE / 2, preparations.recv())
+            .await
+            .unwrap(),
+        Some(())
+    );
+    assert_eq!(peer.current_relay().map(|(_, id)| id), Some(link));
     endpoint.close(0_u32.into(), b"done");
     relay.close().await;
 }

@@ -494,8 +494,6 @@ struct Peer {
     restore: Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
     /// Connected loopback socket for receiving engine traffic and injecting relay traffic.
     socket: Arc<ShimSocket>,
-    /// A delayed session start is pending (see `settle`).
-    starting: std::sync::atomic::AtomicBool,
     state: Mutex<PeerState>,
     /// Serializes MTU route writes and invalidates results from an older selected path.
     route_mtu_generation: Mutex<u64>,
@@ -510,8 +508,17 @@ struct Peer {
     /// without taking `state`, so the receive path stays lock-free. A missed probe does not
     /// count while this shows the link still delivering (owner, 2026-11-29, #580).
     received_us: Box<[AtomicU64]>,
-    /// Serializes endpoint changes and remembers the last direct move sent to the engine.
-    publishing: tokio::sync::Mutex<Option<ProofToken>>,
+    /// Serializes endpoint changes and tracks which path work has been sent to the engine.
+    publishing: tokio::sync::Mutex<Publication>,
+}
+
+/// Work tied to the last path published for a peer.
+#[derive(Default)]
+struct Publication {
+    /// Last direct move sent to the engine, if any.
+    direct: Option<ProofToken>,
+    /// Invalidates delayed relay work after a direct move, link loss or new relay preparation.
+    relay_start: u64,
 }
 
 impl Peer {
@@ -587,6 +594,8 @@ struct PeerState {
     /// Direct-path state owned by [`PairDirectState`], or `None` when the pair has no
     /// direct addresses.
     direct: Option<PairDirectState>,
+    /// The last direct epoch, retained while no addresses are configured.
+    direct_epoch: u64,
     /// Whether a pair on the direct path asked its relays for standby links (see
     /// [`consider_relays`]). Until then it requests none.
     want_relay: bool,
@@ -608,6 +617,7 @@ impl PeerState {
             selector: Selector::default(),
             decided: false,
             direct: None,
+            direct_epoch: 0,
             want_relay: false,
         }
     }
@@ -700,7 +710,9 @@ impl PeerState {
     fn readdress(&mut self, addresses: &[SocketAddr]) -> bool {
         let Some((first, others)) = addresses.split_first() else {
             let left = self.leave_direct();
-            self.direct = None;
+            if let Some(direct) = self.direct.take() {
+                self.direct_epoch = direct.epoch();
+            }
             return left;
         };
         if let Some(direct) = self.direct.as_mut() {
@@ -711,7 +723,7 @@ impl PeerState {
             }
             left
         } else {
-            let mut direct = PairDirectState::new(*first, false);
+            let mut direct = PairDirectState::at_epoch(*first, false, self.direct_epoch);
             direct.set_candidates(others.to_vec());
             self.direct = Some(direct);
             false
@@ -1699,14 +1711,13 @@ impl RelayPaths {
             use_direct: Mutex::new(use_direct),
             restore,
             socket,
-            starting: std::sync::atomic::AtomicBool::new(false),
             route_mtu_generation: Mutex::new(0),
             state: Mutex::new(state),
             active: RwLock::new(None),
             refreshing_route_mtu: std::sync::atomic::AtomicBool::new(false),
             next_round_ms: AtomicU64::new(0),
             received_us: (0..relays).map(|_| AtomicU64::new(0)).collect(),
-            publishing: tokio::sync::Mutex::new(None),
+            publishing: tokio::sync::Mutex::default(),
         });
         write(&self.shared.by_token).extend(tokens.into_iter().map(|token| (token, peer)));
         write(&self.shared.peers).insert(peer, shim.clone());
@@ -2797,14 +2808,18 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
         (Some((current, current_id)), Some((next, next_id))) => {
             Arc::ptr_eq(current, next) && current_id == next_id
         }
-        (None, None) => *turn == proof_token,
+        (None, None) => turn.direct == proof_token,
         _ => false,
     };
     if unchanged {
         return;
     }
-    *turn = proof_token;
+    turn.direct = proof_token;
     let was_linked = read(&peer.active).is_some();
+    let prepare_relay = linked && (prepare || !was_linked);
+    if !linked || prepare_relay {
+        turn.relay_start = turn.relay_start.wrapping_add(1);
+    }
     let previous_mtu = read(&peer.active)
         .as_ref()
         .map(|(live, _)| crate::mesh_mtu::for_relay_datagram(live.client.max_datagram_size()));
@@ -2883,31 +2898,31 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
     // Prepare the endpoint only after the relay is active. Existing sessions are
     // retained with an endpoint-only update; incomplete handshakes are reset on
     // both ends, which then start the replacement session after settling.
-    if linked && (prepare || !was_linked) && !peer.starting.swap(true, Ordering::AcqRel) {
+    if prepare_relay {
         let shared = shared.clone();
         let peer = peer.clone();
         let prepare_handshake = peer.prepare_handshake.clone();
         let handshake_starter = peer.handshake_starter.clone();
         let initiates = peer.both_start || shared.local < peer.key;
         let fresh = carry::recently_changed(&shared);
+        let generation = turn.relay_start;
         tokio::spawn(async move {
             let turn = peer.publishing.lock().await;
-            if peer.current_relay().is_none() {
-                peer.starting.store(false, Ordering::Release);
+            if turn.relay_start != generation || peer.current_relay().is_none() {
                 return;
             }
             let prepared = tokio::task::spawn_blocking(move || prepare_handshake())
                 .await
                 .is_ok_and(|result| result.is_ok());
-            if !prepared {
-                peer.starting.store(false, Ordering::Release);
+            if !prepared || !initiates {
                 return;
             }
             drop(turn);
             tokio::time::sleep(SETTLE).await;
-            let _turn = peer.publishing.lock().await;
-            peer.starting.store(false, Ordering::Release);
-            if initiates && let Some((live, _)) = peer.current_relay() {
+            let turn = peer.publishing.lock().await;
+            if turn.relay_start == generation
+                && let Some((live, _)) = peer.current_relay()
+            {
                 // A link formed within 30 s of a network change (including on a replaced
                 // relay connection) sends a fresh handshake even over a live session
                 // (J1487-3, W1), bounded through the shared per-slot carry budget
@@ -4271,7 +4286,6 @@ mod review_j375_tests {
             use_direct: Mutex::new(Vec::new()),
             restore: Arc::new(|| Ok(())),
             socket: Arc::new(ShimSocket::bind(engine.local_addr().unwrap().port()).unwrap()),
-            starting: AtomicBool::new(false),
             route_mtu_generation: Mutex::new(0),
             state: Mutex::new(PeerState {
                 active: Some((0, LinkId(1))),
@@ -4281,7 +4295,7 @@ mod review_j375_tests {
             refreshing_route_mtu: AtomicBool::new(false),
             next_round_ms: AtomicU64::new(0),
             received_us: Box::new([AtomicU64::new(0)]),
-            publishing: tokio::sync::Mutex::new(None),
+            publishing: tokio::sync::Mutex::default(),
         });
         let (events, _rx) = mpsc::channel(16);
         let shared = Arc::new(Shared {

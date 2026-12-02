@@ -462,12 +462,13 @@ pub enum WorkerCommand {
         /// Whether the new handshake completed within [`crate::pair_path::DIRECT_PROOF_WAIT`].
         answered: tokio::sync::oneshot::Sender<bool>,
     },
-    /// Send `key` a fresh handshake initiation at its current address, even over a live
-    /// session or an earlier initiation still in flight.
+    /// Send a fresh handshake over the expected relay, even over a live session.
     #[cfg(feature = "relay")]
     Rehandshake {
         /// Peer to ask.
         key: PublicKey,
+        /// The shim this request was built for.
+        endpoint: SocketAddr,
     },
     /// Check the current direct endpoints after the physical network changes.
     #[cfg(feature = "relay")]
@@ -980,14 +981,17 @@ impl Worker {
         })
     }
 
-    /// Return a relay callback that sends `key` a fresh handshake at its current address,
-    /// even over a live session or an unanswered initiation.
+    /// Return a callback that sends `key` a fresh handshake while it still uses this shim.
     #[cfg(feature = "relay")]
     #[must_use]
-    pub fn rehandshaker(&self, key: PublicKey) -> Arc<dyn Fn() + Send + Sync> {
+    pub fn rehandshaker(
+        &self,
+        key: PublicKey,
+        endpoint: SocketAddr,
+    ) -> Arc<dyn Fn() + Send + Sync> {
         let commands = self.commands.clone();
         Arc::new(move || {
-            let _ = commands.send(WorkerCommand::Rehandshake { key });
+            let _ = commands.send(WorkerCommand::Rehandshake { key, endpoint });
         })
     }
 
@@ -1966,7 +1970,15 @@ pub async fn run_worker<H: HostNet>(
                         let _ = moved.send(result);
                     }
                     #[cfg(feature = "relay")]
-                    WorkerCommand::Rehandshake { key } => state.rehandshake_all(vec![key]),
+                    WorkerCommand::Rehandshake { key, endpoint } => {
+                        // Preparation can leave a fresh peer without an endpoint. Restore
+                        // its shim before sending, unless a newer move took the peer off it.
+                        if state.relayed.get(&key) == Some(&endpoint)
+                            && state.set_endpoint(key, endpoint, true).await.is_ok()
+                        {
+                            state.rehandshake_all(vec![key]);
+                        }
+                    }
                     #[cfg(feature = "relay")]
                     WorkerCommand::RecheckDirect { key, answered } => state.recheck_direct(key, answered),
                     WorkerCommand::RecoveryReport(reply) => {
@@ -2798,7 +2810,7 @@ mod relay_tests {
     }
 
     /// `WorkerCommand::Rehandshake` sends a fresh WireGuard handshake initiation to the peer's
-    /// current relay shim immediately, even while an earlier initiation is still unanswered.
+    /// relay shim, both after a fresh preparation and over an unanswered initiation.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn worker_rehandshaker_sends_a_fresh_initiation_over_one_in_flight() {
         use std::time::Duration;
@@ -2825,13 +2837,18 @@ mod relay_tests {
         let task = tokio::spawn(run_worker::<TestHost>(rx, state));
 
         let (reply, result) = sync::sync_channel(1);
-        tx.send(WorkerCommand::ForceHandshake {
+        tx.send(WorkerCommand::PrepareHandshake {
             key: peer_key,
             endpoint: shim_addr,
             reply,
         })
         .unwrap();
         result.recv().unwrap().unwrap();
+        tx.send(WorkerCommand::Rehandshake {
+            key: peer_key,
+            endpoint: shim_addr,
+        })
+        .unwrap();
 
         let mut buf = [0_u8; 256];
         let first = tokio::time::timeout(Duration::from_secs(2), shim.recv(&mut buf))
@@ -2843,8 +2860,11 @@ mod relay_tests {
 
         // While the first initiation is still unanswered (the engine's own retry is >= 5 s),
         // Rehandshake must send a second initiation immediately.
-        tx.send(WorkerCommand::Rehandshake { key: peer_key })
-            .unwrap();
+        tx.send(WorkerCommand::Rehandshake {
+            key: peer_key,
+            endpoint: shim_addr,
+        })
+        .unwrap();
         let second = tokio::time::timeout(Duration::from_secs(1), shim.recv(&mut buf))
             .await
             .expect("Rehandshake must send a fresh initiation before the 5 s retry timer")

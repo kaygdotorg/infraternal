@@ -1148,11 +1148,11 @@ impl<H: NodeHost> Node<H> {
         Ok(worker.direct_move(crate::candidate_walks::active_peer_key(peer), endpoint))
     }
 
-    /// Return a relay callback that sends `peer` a fresh handshake at its current address,
+    /// Return a relay callback that sends `peer` a fresh handshake at the expected shim,
     /// even while a session is live or an earlier initiation is unanswered (see
     /// [`crate::relay_path::EndpointUpdater::rehandshake`]).
     /// # Errors
-    /// Reports a stopped worker.
+    /// Reports a stopped worker or a peer without a relay shim endpoint.
     #[cfg(feature = "relay")]
     pub fn relay_rehandshake(
         &self,
@@ -1163,7 +1163,8 @@ impl<H: NodeHost> Node<H> {
             .worker
             .as_ref()
             .ok_or(io::ErrorKind::NotConnected)?;
-        Ok(worker.rehandshaker(crate::candidate_walks::active_peer_key(peer)))
+        let endpoint = peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(worker.rehandshaker(crate::candidate_walks::active_peer_key(peer), endpoint))
     }
 
     /// Return a relay callback that preserves a live session or resets an incomplete handshake.

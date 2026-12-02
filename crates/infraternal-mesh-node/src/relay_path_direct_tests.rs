@@ -605,6 +605,28 @@ async fn redirect_to_empty_addresses_leaves_direct_and_settles_back_to_relay() {
     pair.close().await;
 }
 
+/// A delayed failure from before an empty redirect cannot undo a newer move,
+/// even when both moves chose the same address.
+#[test]
+fn empty_redirect_keeps_the_peers_proof_epoch() {
+    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 51820));
+    let mut state = PeerState::new(1).with_direct(target, false);
+    let first = state.direct.as_mut().unwrap().enter_direct();
+    assert!(state.readdress(&[]));
+    assert!(state.direct.is_none());
+    assert!(!state.readdress(&[target]));
+    let second = state.direct.as_mut().unwrap().enter_direct();
+    assert_eq!(
+        state.finish_direct_proof(first, false, Duration::ZERO),
+        ProofOutcome::Stale
+    );
+    assert!(state.on_direct());
+    assert_eq!(
+        state.finish_direct_proof(second, true, Duration::ZERO),
+        ProofOutcome::Proven
+    );
+}
+
 /// P1-3: redirecting a relayed pair to empty direct addresses clears `PairDirectState` so the
 /// removed address is never probed again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

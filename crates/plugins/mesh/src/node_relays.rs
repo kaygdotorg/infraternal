@@ -39,6 +39,7 @@ use crate::{
 use infraternal_mesh_node::relay_peers::Pair;
 use infraternal_mesh_node::{
     candidate_walks::active_peer_key as active_key,
+    direct_probe::Answer,
     peer_stats::CounterMap,
     relay_peers::{GRACE, Reason, Schedule, label},
 };
@@ -153,6 +154,9 @@ struct State {
     paths_starting: Option<u64>,
     /// Shared host network-change bus passed to each started [`RelayPaths`] (#580).
     network_changes: Option<NetworkChanges>,
+    /// The current engine gives out its probe receiver once. Reuse it when the relay
+    /// list changes without an engine restart.
+    direct_answers: Option<Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Answer>>>>,
 }
 
 /// Clears [`State::paths_starting`] when a start ends, whichever way it ends.
@@ -363,6 +367,7 @@ impl RelayManager {
             state.starting = false;
             state.schedule.pairs.clear();
             state.active.clear();
+            state.direct_answers = None;
             state.paths.take().map(|paths| paths.running)
         };
         if let Some(paths) = paths {
@@ -768,7 +773,16 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
         let (Ok(secret), Some(port)) = (node_pair_secret(node), node.listen_port()) else {
             return;
         };
-        let probes = node.direct_probes();
+        let probes = node.direct_probes().and_then(|(probes, answers)| {
+            let mut state = lock(&state);
+            if let Some(answers) = answers {
+                state.direct_answers = Some(Arc::new(tokio::sync::Mutex::new(answers)));
+            }
+            state
+                .direct_answers
+                .clone()
+                .map(|answers| (probes, answers))
+        });
         let (events, queue) = tokio::sync::mpsc::channel(256);
         let fallback = credentials()
             .ok()
@@ -795,7 +809,7 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
             events,
         )
         .map(|paths| match probes {
-            Some((probes, Some(answers))) => paths.with_direct_probes(probes, answers),
+            Some((probes, answers)) => paths.with_retained_direct_probes(probes, answers),
             _ => paths,
         })
         .map(|paths| match network_changes.as_ref() {
@@ -1387,6 +1401,7 @@ mod stale_relay_path_review_tests {
             testing::{Authority, Purpose},
         };
         use std::net::IpAddr;
+        use std::os::unix::fs::DirBuilderExt as _;
 
         let dir = std::env::temp_dir().join(format!(
             "infraternal-p1-1-{}-{}",
@@ -1396,7 +1411,7 @@ mod stale_relay_path_review_tests {
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let (store, _) = crate::node_state::Store::open(&dir).unwrap();
         let secret = [21_u8; 32];
         store.write_private_key(&secret).unwrap();

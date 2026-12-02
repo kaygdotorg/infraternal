@@ -115,6 +115,12 @@ impl PairDirectState {
     /// `on` is `true` when the pair starts on the direct path (not relayed).
     #[must_use]
     pub fn new(endpoint: SocketAddr, on: bool) -> Self {
+        Self::at_epoch(endpoint, on, 0)
+    }
+
+    /// Restore the peer's epoch when its direct addresses become available again.
+    #[must_use]
+    pub(crate) fn at_epoch(endpoint: SocketAddr, on: bool, epoch: u64) -> Self {
         Self {
             endpoint,
             others: Vec::new(),
@@ -122,9 +128,15 @@ impl PairDirectState {
             answered: false,
             heard: None,
             on,
-            epoch: 0,
+            epoch,
             backoff: HashMap::new(),
         }
+    }
+
+    /// Keep this epoch if the peer temporarily has no direct addresses.
+    #[must_use]
+    pub(crate) const fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Set the peer's other direct candidate addresses (excluding `self.endpoint`).

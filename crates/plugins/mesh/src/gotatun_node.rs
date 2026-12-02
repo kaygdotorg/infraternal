@@ -341,11 +341,13 @@ enum WorkerCommand {
         /// Whether the handshake started there completed in time.
         answered: tokio::sync::oneshot::Sender<bool>,
     },
-    /// Send a fresh handshake at the peer's current address.
+    /// Send a fresh handshake over the expected relay, even over a live session.
     #[cfg(feature = "relay")]
     Rehandshake {
         /// The active key of the relayed peer.
         key: PublicKey,
+        /// The shim this request was built for.
+        endpoint: SocketAddr,
     },
     Stop(sync::SyncSender<()>),
 }
@@ -728,13 +730,16 @@ impl Engine {
         })
     }
 
-    /// Return a relay callback that sends `key` a fresh handshake at its current address,
-    /// even over a live session or an unanswered initiation.
+    /// Return a callback that sends `key` a fresh handshake while it still uses this shim.
     #[cfg(feature = "relay")]
-    pub(crate) fn rehandshaker(&self, key: PublicKey) -> Arc<dyn Fn() + Send + Sync> {
+    pub(crate) fn rehandshaker(
+        &self,
+        key: PublicKey,
+        endpoint: SocketAddr,
+    ) -> Arc<dyn Fn() + Send + Sync> {
         let commands = self.commands.clone();
         Arc::new(move || {
-            let _ = commands.send(WorkerCommand::Rehandshake { key });
+            let _ = commands.send(WorkerCommand::Rehandshake { key, endpoint });
         })
     }
 
@@ -1131,8 +1136,14 @@ async fn run_worker(
                     let _ = moved.send(result);
                 }
                 #[cfg(feature = "relay")]
-                Some(WorkerCommand::Rehandshake { key }) => {
-                    let _ = state.rehandshake_all(vec![key]);
+                Some(WorkerCommand::Rehandshake { key, endpoint }) => {
+                    // A prepared peer can lack an endpoint. Use the shim only while
+                    // it is still the worker's relay route for this key.
+                    if state.relayed.get(&key) == Some(&endpoint)
+                        && state.set_endpoint(key, endpoint, true).await.is_ok()
+                    {
+                        let _ = state.rehandshake_all(vec![key]);
+                    }
                 }
                 Some(WorkerCommand::Stop(reply)) => {
                     state.stop().await;
