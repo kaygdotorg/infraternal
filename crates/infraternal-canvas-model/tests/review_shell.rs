@@ -4,7 +4,7 @@
 use infraternal_canvas_model::shell::{
     Content, Destination, Divider, Edit, MAX_SAVED_VIEW_BYTES, Operation, Place,
     SaveBudgetExceeded, Section, Split, View,
-    geometry::{DropTarget, Frame, Pointer, Viewport},
+    geometry::{DropTarget, Frame, Pointer, Rect, Viewport},
     merge::{Intent, Stamp, merge},
 };
 use uuid::Uuid;
@@ -134,25 +134,30 @@ fn concurrent_workspace_adds_preserve_dependent_split() {
     assert_eq!(window.content, logs);
 }
 
+/// Builds columns that each hold three terminal windows.
+fn stacked_terminals(columns: u128) -> View {
+    let mut view = View::default();
+    for index in 0..columns {
+        let first = index * 3 + 1;
+        for (number, destination) in [
+            (first, Destination::End),
+            (first + 1, Destination::Below(id(first))),
+            (first + 2, Destination::Below(id(first + 1))),
+        ] {
+            view.apply(insert(
+                number,
+                destination,
+                item(Section::Console, "terminal", &number.to_string()),
+            ));
+        }
+    }
+    view
+}
+
 /// A hit on the third visible row of a scrolled stack must target that row.
 #[test]
 fn scrolled_stack_drop_target_matches_visible_row() {
-    let mut view = View::default();
-    view.apply(insert(
-        1,
-        Destination::End,
-        item(Section::Console, "terminal", "A"),
-    ));
-    view.apply(insert(
-        2,
-        Destination::Below(id(1)),
-        item(Section::Console, "terminal", "B"),
-    ));
-    view.apply(insert(
-        3,
-        Destination::Below(id(2)),
-        item(Section::Console, "terminal", "C"),
-    ));
+    let view = stacked_terminals(1);
     let mut frame = Frame::default();
     frame.place(
         view.active_layout(),
@@ -191,6 +196,168 @@ fn scrolled_stack_drop_target_matches_visible_row() {
             .target,
         DropTarget::Layout(Destination::Below(id(1))),
     );
+}
+
+/// A clipped row only accepts a drop on its visible part, including the edge zone.
+#[test]
+fn scrolled_drop_cannot_hit_a_row_through_the_inset() {
+    let view = stacked_terminals(1);
+    let mut frame = Frame::default();
+    frame.place(
+        view.active_layout(),
+        Viewport {
+            width: 300.0,
+            height: 100.0,
+            gap: 0.0,
+            inset: 10.0,
+            min_width: 0.0,
+            min_height: 70.0,
+            compact: false,
+        },
+    );
+    let pointer = Pointer {
+        x: 150.0,
+        y: 5.0,
+        scroll: 0.0,
+        stack_scroll: 50.0,
+        moving: None,
+        maximise_edge: 0.0,
+        workspace: None,
+    };
+    assert_eq!(frame.preview(pointer), None);
+    let visible = frame.preview(Pointer { y: 12.0, ..pointer }).unwrap();
+    assert_eq!(
+        visible.target,
+        DropTarget::Layout(Destination::Below(id(1)))
+    );
+    assert!((visible.rect.y - 10.0).abs() < 1e-9);
+    assert!((visible.rect.height - 20.0).abs() < 1e-9);
+}
+
+/// Tests ownership of a point using the rendered rectangle's half-open bounds.
+fn covers(rect: Rect, x: f64, y: f64) -> bool {
+    (rect.x..rect.x + rect.width).contains(&x) && (rect.y..rect.y + rect.height).contains(&y)
+}
+
+/// Tests that a highlight has area and lies within the given bounds.
+fn inside(rect: Rect, bounds: Rect) -> bool {
+    let epsilon = 1e-9;
+    rect.width > 0.0
+        && rect.height > 0.0
+        && rect.x >= bounds.x - epsilon
+        && rect.y >= bounds.y - epsilon
+        && rect.x + rect.width <= bounds.x + bounds.width + epsilon
+        && rect.y + rect.height <= bounds.y + bounds.height + epsilon
+}
+
+/// Checks one generated point against the rendered rows and the visible layout clip.
+fn check_drop_visibility(frame: &Frame, clip: Rect, pointer: Pointer) {
+    let preview = frame.preview(pointer);
+    let Pointer {
+        x,
+        y,
+        scroll,
+        stack_scroll,
+        ..
+    } = pointer;
+    if !covers(clip, x, y) {
+        assert_eq!(preview, None, "{pointer:?} is outside {clip:?}");
+        return;
+    }
+
+    // Three 14 px rows and two 2 px gaps give each test column 46 px of content.
+    let scroll = scroll.clamp(0.0, frame.overflow);
+    let stack_scroll = stack_scroll.clamp(0.0, 46.0 - clip.height);
+    let mut visible_rows = frame.windows.iter().map(|window| {
+        (
+            window.id,
+            Rect {
+                x: window.rect.x - scroll,
+                y: window.rect.y - stack_scroll,
+                ..window.rect
+            },
+        )
+    });
+    let expected = visible_rows.find(|(_, rect)| {
+        covers(*rect, x, y) && (0.22..=0.78).contains(&((x - rect.x) / rect.width))
+    });
+    let row = preview.and_then(|preview| match preview.target {
+        DropTarget::Layout(
+            Destination::Above(id) | Destination::Below(id) | Destination::Centre(id),
+        ) => Some(id),
+        _ => None,
+    });
+    assert_eq!(row, expected.map(|(id, _)| id), "{pointer:?}, {clip:?}");
+
+    if let Some(preview) = preview {
+        assert!(
+            inside(preview.rect, clip),
+            "{pointer:?}, {clip:?}, {preview:?}"
+        );
+        if let Some((_, row)) = expected {
+            assert!(
+                inside(preview.rect, row),
+                "{pointer:?}, {row:?}, {preview:?}"
+            );
+            assert!(covers(preview.rect, x, y), "{pointer:?}, {preview:?}");
+        }
+    }
+}
+
+/// Sweeps both axes, both scroll offsets and insets around an overflowing layout.
+#[test]
+fn drop_preview_only_hits_visible_rows_and_stays_in_clip() {
+    let view = stacked_terminals(3);
+    let mut frame = Frame::default();
+    for inset in [0.0, 2.5, 6.0, 12.0, 16.0] {
+        frame.place(
+            view.active_layout(),
+            Viewport {
+                width: 48.0,
+                height: 32.0,
+                gap: 2.0,
+                inset,
+                min_width: 20.0,
+                min_height: 14.0,
+                compact: false,
+            },
+        );
+        let clip = Rect {
+            x: inset,
+            y: inset,
+            width: 48.0 - 2.0 * inset,
+            height: 32.0 - 2.0 * inset,
+        };
+        let stack_max = 46.0 - clip.height;
+        for scroll in [
+            -1.0,
+            0.0,
+            0.5,
+            frame.overflow / 2.0,
+            frame.overflow,
+            frame.overflow + 1.0,
+        ] {
+            for stack_scroll in [-1.0, 0.0, 0.5, stack_max / 2.0, stack_max, stack_max + 1.0] {
+                for x in -1..=97 {
+                    for y in -1..=65 {
+                        check_drop_visibility(
+                            &frame,
+                            clip,
+                            Pointer {
+                                x: f64::from(x) / 2.0,
+                                y: f64::from(y) / 2.0,
+                                scroll,
+                                stack_scroll,
+                                moving: None,
+                                maximise_edge: 0.0,
+                                workspace: None,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Closing an anchored column repairs the scroll anchor to the next column.

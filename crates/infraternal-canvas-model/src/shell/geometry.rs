@@ -24,6 +24,20 @@ impl Rect {
     fn contains(self, x: f64, y: f64) -> bool {
         self.x <= x && x < self.x + self.width && self.y <= y && y < self.y + self.height
     }
+
+    /// Clips a highlight to the visible layout bounds, dropping empty intersections.
+    fn intersect(self, clip: Self) -> Option<Self> {
+        let x = self.x.max(clip.x);
+        let y = self.y.max(clip.y);
+        let width = (self.x + self.width).min(clip.x + clip.width) - x;
+        let height = (self.y + self.height).min(clip.y + clip.height) - y;
+        (width > 0.0 && height > 0.0).then_some(Self {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
 }
 
 /// Local layout inputs. These values never change the saved arrangement.
@@ -456,6 +470,7 @@ impl Frame {
     }
 
     /// Finds the current drop highlight without allocating or changing the view.
+    /// Window hit tests and highlights use the same visible layout bounds.
     /// The adapter suppresses other hover and click actions while the drag is active (D423).
     #[must_use]
     pub fn preview(&self, pointer: Pointer) -> Option<Preview> {
@@ -486,6 +501,10 @@ impl Frame {
         if self.columns.is_empty() && !self.windows.is_empty() {
             return None;
         }
+        let clip = self.inner();
+        if !clip.contains(x, y) {
+            return None;
+        }
         let scroll = self.clamp_scroll(scroll);
         let track_x = x + scroll;
         for (index, column) in self.columns.iter().enumerate() {
@@ -500,7 +519,7 @@ impl Frame {
                 return self.column_preview(index + usize::from(position > 0.5), moving, scroll);
             }
             let stack = &self.windows[column.first..column.first + column.count];
-            let bottom = self.surface.height - self.inset;
+            let bottom = clip.y + clip.height;
             let overflow = stack.last().map_or(0.0, |window| {
                 (window.rect.y + window.rect.height - bottom).max(0.0)
             });
@@ -527,7 +546,7 @@ impl Frame {
             };
             return Some(Preview {
                 target: DropTarget::Layout(destination),
-                rect,
+                rect: rect.intersect(clip)?,
             });
         }
         self.column_preview(self.columns.len(), moving, scroll)
