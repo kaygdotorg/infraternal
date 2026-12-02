@@ -4042,7 +4042,9 @@ async fn sessions_on_the_pool_keep_the_slide_rules() {
             .is_none()
     );
 
-    // An expired pending login is deleted by the refused unlock read.
+    // An expired pending login is deleted by the refused unlock read. The clock steps back
+    // here as a restart would: the process-wide floor from the reads above is forgotten.
+    f.auth.reset_clock_floors();
     let pending = random();
     let mut tx = pool.begin().await.unwrap();
     insert_session(&mut tx, &pending, &f.user, "pending", NOW, None)

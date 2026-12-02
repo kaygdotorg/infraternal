@@ -419,7 +419,7 @@ async fn a_host_clock_set_back_never_extends_a_browser_session() {
         .execute(&f.auth.pool)
         .await
         .unwrap();
-    assert!(f.auth.api_list(&f.session, NOW + 50).await.is_ok());
+    // A live read would slide the deadline, so the first read is already past it.
     assert!(f.auth.api_list(&f.session, NOW + 200).await.is_err());
     // The clock goes back inside the old window: still refused, for both session paths.
     assert!(f.auth.api_list(&f.session, NOW + 10).await.is_err());
@@ -451,6 +451,12 @@ async fn a_key_seen_expired_never_reappears_and_reads_do_not_write() {
         NOW + 90_000,
     )
     .await;
+    sqlx::query("UPDATE api_keys SET expires_at=? WHERE token_hash=?")
+        .bind(NOW + 90_000)
+        .bind(&other)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE server_settings SET api_key_time_high_water=?")
         .bind(NOW)
         .execute(&f.auth.pool)

@@ -350,7 +350,7 @@ async fn review3_pending_routes_and_idle_expiry_recovery() {
         ("device-inspect", json!({"code":"unknown"})),
         ("device-approve-start", json!({"code":"unknown"})),
         ("api-list", json!({})),
-        ("api-revoke", json!({"id":"unknown"})),
+        ("api-revoke", json!({"id":"unknown","dry_run":true})),
     ] {
         assert_eq!(
             http_post_json_with_cookie(&app, action, body, cookie)

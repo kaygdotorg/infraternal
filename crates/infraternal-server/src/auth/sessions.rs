@@ -628,6 +628,13 @@ impl Auth {
         now.max(self.session_clock_floor.fetch_max(now, std::sync::atomic::Ordering::Relaxed))
     }
 
+    /// Forget the floors so a test can step the clock back on one `Auth`, as a restart would.
+    #[cfg(test)]
+    pub(super) fn reset_clock_floors(&self) {
+        self.session_clock_floor.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.key_clock_floor.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Whether a live session read at `now` with this `expiry` is due for its
     /// at-most-once-a-minute slide. Only ever asked after a read proved it live.
     /// Sockets (`websocket.rs`) and HTTP session reads (`slide_due`) share it,

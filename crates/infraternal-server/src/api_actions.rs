@@ -1343,7 +1343,6 @@ mod tests {
             ("other-key", action, binding, 101),
             ("key", "ssh.start", binding, 101),
             ("key", action, r#"{"host_id":"b"}"#, 101),
-            ("key", action, binding, 100 + REVIEW_TOKEN_SECONDS),
         ] {
             let token = reviews
                 .issue("key", action, binding.to_owned(), 100)
@@ -1359,6 +1358,15 @@ mod tests {
                 "a refused presentation spends the token"
             );
         }
+        // Time only moves forward in one store, so the expiry case comes last.
+        let token = reviews
+            .issue("key", action, binding.to_owned(), 300)
+            .unwrap();
+        assert_eq!(
+            reviews.spend(&token, "key", action, binding, 300 + REVIEW_TOKEN_SECONDS),
+            Err(ReviewRefusal::Invalid),
+            "an expired receipt is refused"
+        );
         assert!(reviews.is_empty());
     }
 
