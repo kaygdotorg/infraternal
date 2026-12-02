@@ -813,13 +813,14 @@ impl Shared {
             } => {
                 let mut closing = close.subscribe();
                 let permit = tokio::select! {
-                    reserved = datagrams.reserve() => match reserved {
-                        Ok(permit) => permit,
-                        Err(_) => {
+                    reserved = datagrams.reserve() => {
+                        if let Ok(permit) = reserved {
+                            permit
+                        } else {
                             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
                             return false;
                         }
-                    },
+                    }
                     _ = closing.wait_for(|closed| *closed) => {
                         self.counters.dropped.fetch_add(1, Ordering::Relaxed);
                         return false;
