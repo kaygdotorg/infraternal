@@ -1420,23 +1420,21 @@ mod tests {
     /// A scoped setup request completes the upgrade and carries exactly one identity.
     #[tokio::test]
     async fn scoped_host_setup_completes_the_websocket_handshake() {
-        use super::{AUTHORIZATION, Request, SURFACE_HEADER, Url, setup_socket_request};
-        use tokio_tungstenite::{accept_hdr_async, client_async};
+        use super::{AUTHORIZATION, SURFACE_HEADER, Url, setup_socket_request};
+        use tokio_tungstenite::{accept_async, client_async};
 
         let origin = Url::parse("https://fixture.invalid:7443").expect("fixture origin");
         let request = setup_socket_request(&origin, "fixture-key")
             .unwrap_or_else(|failure| panic!("setup request: {}", failure.message));
         assert!(request.headers()[AUTHORIZATION].is_sensitive());
-        let (client, server) = tokio::io::duplex(4096);
-        let served = accept_hdr_async(server, |request: &Request<()>, response| {
-            assert_eq!(request.uri().path(), "/v1/bootstrap/ws");
-            assert_eq!(request.headers()[SURFACE_HEADER], "cli");
-            assert_eq!(request.headers().get_all(AUTHORIZATION).iter().count(), 1);
-            assert!(!request.headers().contains_key(hyper::header::COOKIE));
-            Ok(response)
-        });
-        let (client, server) = tokio::join!(client_async(request, client), served);
-        assert!(server.is_ok(), "server accepted the WebSocket request");
+        assert_eq!(request.uri().path(), "/v1/bootstrap/ws");
+        assert_eq!(request.headers()[SURFACE_HEADER], "cli");
+        assert_eq!(request.headers().get_all(AUTHORIZATION).iter().count(), 1);
+        assert!(!request.headers().contains_key(hyper::header::COOKIE));
+
+        let (outgoing, incoming) = tokio::io::duplex(4096);
+        let (client, peer) = tokio::join!(client_async(request, outgoing), accept_async(incoming));
+        assert!(peer.is_ok(), "server accepted the WebSocket request");
         assert_eq!(
             client.expect("client upgraded").1.status(),
             StatusCode::SWITCHING_PROTOCOLS
