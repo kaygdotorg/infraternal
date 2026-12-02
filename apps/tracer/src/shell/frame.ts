@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Owns one keyed window's frame, content lifetime and shared header actions. */
 import type { AnchoredPopover } from "../../../../packages/ui/src/anchored-popover";
+import { UI_SIZE_EVENT } from "../../../../packages/ui/src/ui-scale";
 import { attachEdge } from "../../../../packages/ui/src/edge";
 import { ICONS } from "../../../../packages/ui/src/icons";
 import type { RowAction } from "../../../../packages/ui/src/row-menu";
@@ -99,10 +100,13 @@ export function createWindowFrame(
   // One row in the top band: the large heading scrolls away with the content, smaller and fainter as it goes, and the
   // pill takes its words, then each group heading that passes. Transform and opacity only, and nothing runs at rest.
   let passed: string | undefined;
+  /** The gap under the heading in pixels, read once per UI size: a style read in each scroll event costs a frame. */
+  let contentGap: number | undefined;
+  window.addEventListener(UI_SIZE_EVENT, () => { contentGap = undefined; }, { signal });
   /** Moves the heading with the content and says which heading has gone under the header. Reads come before writes. */
   const followHeading = (): void => {
     const scrolled = body.scrollTop;
-    const travel = Math.max(1, heading.offsetHeight + rem("--sh-content-gap"));
+    const travel = Math.max(1, heading.offsetHeight + (contentGap ??= rem("--sh-content-gap")));
     const part = Math.min(1, scrolled / travel);
     const line = card.header.getBoundingClientRect().bottom + 2;
     let next: string | undefined;
