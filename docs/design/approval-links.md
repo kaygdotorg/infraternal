@@ -343,3 +343,26 @@ After the matching proof they reach only the writer for that target.
 The local retirement exception has a separate test. Sign a request for
 another enrolled host with the first host's valid key and a matching
 transcript. The other host remains admitted and has no removal intent.
+
+## Browser control socket review
+
+J1684 reviewed `3a403a52f` against D427 and D432. The browser sends
+calls on stream 0. Server plugins get the call first. Only unhandled calls
+fall through to the embedded node's descriptor list.
+
+| Calls | Route at the review pin | Proof |
+| --- | --- | --- |
+| `release.update.status`, `release.update.history` | Release socket plugin calls the shared gate. | Live owner grant. |
+| `release.update.check`, `release.update.apply`, `release.update.rollback`, `release.update.cancel`, `release.update.settings` | Release socket plugin calls the shared gate. | Admin window. Rollback keeps its bound backup and version. |
+| `mesh.publish.assignment.list`, `mesh.publish.assignment.mark`, `mesh.publish.assignment.unmark` | Mesh Publish assignment dispatch calls the shared gate. | Live grant to list. Admin window to mark or unmark. |
+| `mesh.node.delete` | Mesh server plugin calls the exact member approval writer. | One tap. The approval must also reject a retired Mesh generation. |
+| Other Mesh server writes | Mesh plugin checks the action-specific access grant and the window for governed writes. | See the Mesh rows in the registry audit above. |
+| `plugins.list`, `plugins.set_enabled` | Core plugin lifecycle route. | Live to list, current role and admin window to switch. |
+| `remote.host.remove`, `remote.host.forget` | Real writers live behind the host removal HTTP routes. Those action IDs also occur in a descriptor, but the embedded node has no writer for either. | Exact tap to remove, admin window to forget pending cleanup. |
+| `proxy.unpublish` | The generic fallback can reach the embedded Proxy writer. | At the review pin it checks owner authority but misses the D432 admin window. |
+| `proxy.publish`, `host.facts.configure`, `host.memory.configure`, `mesh.up`, `mesh.down`, `mesh.routes.advertise`, `mesh.routes.withdraw` | The generic fallback can forward them to the corresponding node plugin. A Proxy publish request without a port lists services. | The fallback checks the owner flag and registered permission. These are separate from the D432 deletion finding. |
+| `terminal.open`, `ssh.session.open`, `terminal.startup`, `terminal.end` | Dedicated browser terminal dispatch. | Live session and the existing target and login checks. |
+
+The local `unpublish` command uses node authority. It does not go through
+this browser route. The generic socket does not reach the SSH bootstrap
+runner or the People, passkey, recovery or CA approval writers.

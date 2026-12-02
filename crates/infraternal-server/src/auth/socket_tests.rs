@@ -929,6 +929,10 @@ async fn non_owner_without_host_configure_permission_is_refused_before_leg_b() {
         "host-wide configuration reached leg B without owner authority or a permission grant"
     );
 }
+#[cfg(feature = "proxy")]
+#[path = "socket_tests/publish_window.rs"]
+mod publish_window;
+
 #[cfg(feature = "mesh")]
 #[path = "socket_tests/review_subscription_refusal.rs"]
 mod review_subscription_refusal;

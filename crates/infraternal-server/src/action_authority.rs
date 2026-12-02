@@ -63,6 +63,27 @@ const PRUNE_INTERVAL_SECONDS: i64 = 3600;
 /// When this process last pruned the action audit.
 static LAST_PRUNE: AtomicI64 = AtomicI64::new(i64::MIN);
 
+/// A governed action on the server machine may require its current owner.
+pub(crate) struct OwnerGrant;
+
+impl Grant for OwnerGrant {
+    fn held<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'static, Sqlite>,
+        person: &'a str,
+    ) -> infraternal_plugin_api::Operation<'a, Result<bool, Refusal>> {
+        Box::pin(async move {
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1 AND removed_at IS NULL)",
+            )
+            .bind(person)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(unavailable)
+        })
+    }
+}
+
 /// Whether a local caller with kernel uid `peer` is the local operator of a server whose process
 /// runs as `server` (D400): root, or the server's own account. Nobody else.
 #[must_use]

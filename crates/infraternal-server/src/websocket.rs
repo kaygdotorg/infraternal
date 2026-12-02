@@ -18,6 +18,7 @@ fn addhost_timeline(step: &'static str) {
 }
 use crate::{
     account_sockets::{AccountSlot, AccountSockets, TAKEOVER_WAIT, Viewer},
+    action_authority::{Caller, Gate, OwnerGrant},
     auth::Auth,
     plugins::{Dispatch, PluginRuntime, SocketPlugins},
     stream_close::{
@@ -40,6 +41,7 @@ use axum::{
 };
 use bytes::{Bytes, BytesMut};
 use futures_util::{FutureExt, SinkExt, Stream, StreamExt};
+use infraternal_plugin_api::authority::{ActionCall, ActionError, Surface};
 use infraternal_plugin_api::{ActionDef, Operation, Permission, PluginDescriptor, SocketHost};
 use infraternal_protocol::{
     CLOSE_SESSION_GONE, DecodeError, Frame, MAX_FRAME_LEN, SESSION_GONE_REASON, decode_muxed_frame,
@@ -122,7 +124,12 @@ pub(super) const MAX_SOCKET_BUFFER: usize = MAX_FRAME_LEN + 10;
 const SOCKET_READ_CHUNK: usize = 32 * 1024;
 const MAX_CREDIT: u64 = 8 * 1024 * 1024;
 
-type PendingPluginCall = (u32, Result<Vec<u8>, AgentError>);
+/// Distinguish server-side admission from a failure on the node leg.
+enum BrowserCallError {
+    Agent(AgentError),
+    Governed(&'static str, ActionError),
+}
+type PendingPluginCall = (u32, Result<Vec<u8>, BrowserCallError>);
 /// Running and waiting plugin calls of one socket (#556).
 type PluginCalls = crate::plugin_calls::PluginCalls<PendingPluginCall>;
 
@@ -1081,8 +1088,17 @@ async fn run_socket(
                     let Some(Ok((call_id, result))) = plugin_call else { loop_result = Err(()); break; };
                     let (ok, json) = match result {
                         Ok(json) => (true, json),
-                        Err(AgentError::OpenRefused(reason)) => {
+                        Err(BrowserCallError::Agent(AgentError::OpenRefused(reason))) => {
                             let Ok(json) = reason.json() else { break; };
+                            (false, json)
+                        }
+                        Err(BrowserCallError::Governed(action, error)) => {
+                            let reply = if let Some(event) = error.challenge_event(action) {
+                                serde_json::to_vec(&event)
+                            } else {
+                                serde_json::to_vec(&json!({"error":error.message()}))
+                            };
+                            let Ok(json) = reply else { break; };
                             (false, json)
                         }
                         Err(_) => (false, br#"{"error":"action unavailable"}"#.to_vec()),
@@ -2161,6 +2177,42 @@ fn token_hash(token: &[u8; 32]) -> [u8; 32] {
     Sha256::digest(token).into()
 }
 
+/// Check D432 when the queued browser call is ready to reach the node.
+/// The node-local CLI still calls its own component directly.
+async fn call_embedded_node(
+    gate: Gate,
+    agent: &EmbeddedAgent,
+    action: ActionDef,
+    input: Vec<u8>,
+) -> Result<Vec<u8>, BrowserCallError> {
+    let refused = |reason| BrowserCallError::Governed(action.id, ActionError::Refused(reason));
+    let admission = gate
+        .admit(&ActionCall {
+            action,
+            target: None,
+            grant: &OwnerGrant,
+        })
+        .await
+        .map_err(refused)?;
+    let result = match admission.recheck(&OwnerGrant).await {
+        Ok(()) => agent
+            .call(action.id.to_owned(), input)
+            .await
+            .map_err(BrowserCallError::Agent),
+        Err(reason) => Err(refused(reason)),
+    };
+    // The node can return an application error in a successful transport reply.
+    let removed = result
+        .as_ref()
+        .ok()
+        .and_then(|reply| serde_json::from_slice::<serde_json::Value>(reply).ok())
+        .is_some_and(|reply| reply.get("data").is_some() && reply.get("error").is_none());
+    admission
+        .finish(removed.then_some(()).ok_or("publish removal failed"))
+        .await;
+    result
+}
+
 /// Validates one browser frame and routes it without allocating a second terminal payload. A plugin call goes
 /// to `pending_plugin_calls`, which runs it now or queues it behind the busy ones (#556); only a full queue refuses.
 /// `fresh_after_resume` says the socket asked to resume but was welcomed as a fresh connection (#569).
@@ -2263,7 +2315,7 @@ where
                             serde_json::to_vec(&json!({"session_id":session_id,"account":opened.account,"requested_account":opened.requested_account,"fallback":opened.fallback,"note":opened.note}))
                                 .map_err(|_| AgentError::Unavailable)
                         });
-                    (call_id, result)
+                    (call_id, result.map_err(BrowserCallError::Agent))
                 });
                 return Ok(());
             }
@@ -2308,7 +2360,7 @@ where
                 })
                 .await
                 .unwrap_or(Err(AgentError::Unavailable));
-                (call_id, result)
+                (call_id, result.map_err(BrowserCallError::Agent))
             });
             Ok(())
         }
@@ -2317,28 +2369,44 @@ where
             action_id,
             input_json,
         } if stream_id == CONTROL_STREAM => {
-            let action = state.action(action_id);
             // Node-side actions retain their owner-only grant source. Mesh tag roles
             // authorize Mesh operations, never host-wide reads or configuration.
             // A valid unlocked session alone must not forward work to leg B.
-            let authorized = action_id.len() <= 128
+            if action_id.len() <= 128
                 && input_json.len() <= infraternal_plugin_api::MAX_ACTION_BYTES
-                && action.is_some_and(|action| {
+                && let Some(action) = state.action(action_id).filter(|action| {
                     owner
                         && match action.permission {
                             Permission::One(permission) => !permission.is_empty(),
                             Permission::Any(permissions) => !permissions.is_empty(),
                         }
+                })
+                && pending_plugin_calls.has_room()
+            {
+                let gate = (action.id == "proxy.unpublish").then(|| Gate {
+                    pool: state.pool.clone(),
+                    surface: Surface::Web,
+                    caller: Caller::Session {
+                        person: user_id.to_owned(),
+                        token_hash: crate::auth::hash(session_token),
+                    },
+                    refusal: Arc::default(),
                 });
-            if authorized && pending_plugin_calls.has_room() {
                 let agent = state.agent.clone();
-                let action_id = action_id.to_owned();
-                let input_json = input_json.to_vec();
+                let input = input_json.to_vec();
                 pending_plugin_calls.submit(false, async move {
-                    let result =
-                        tokio::time::timeout(BACKEND_TIMEOUT, agent.call(action_id, input_json))
-                            .await
-                            .unwrap_or(Err(AgentError::Unavailable));
+                    let result = tokio::time::timeout(BACKEND_TIMEOUT, async {
+                        if let Some(gate) = gate {
+                            call_embedded_node(gate, &agent, action, input).await
+                        } else {
+                            agent
+                                .call(action.id.to_owned(), input)
+                                .await
+                                .map_err(BrowserCallError::Agent)
+                        }
+                    })
+                    .await
+                    .unwrap_or(Err(BrowserCallError::Agent(AgentError::Unavailable)));
                     (call_id, result)
                 });
                 return Ok(());
