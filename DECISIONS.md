@@ -6005,3 +6005,90 @@ access (#341 B19).
        about the test server and why are you even asking? just do it".
      - **The shell mockup** may be ported now, in parallel: "it is mostly really
        good btw so you can already start parallely porting it".
+
+426. **Direct terminals, the extension, backgrounds, phone removal (owner,
+     2026-12-02, #580, #691):**
+     - **Sign-out** closes direct terminals at once: "agreed, ofc the program
+       keeps running, everything runs in our multiplexer remember?"
+     - **Permit length.** "if the server is out the last rules should still
+       apply so 15 mins is fine". How a machine applies its last rules to new
+       terminals in an outage is still open.
+     - **Reconnect** to your own terminal without a fresh permit: "agreed".
+     - **Browser client.** A public domain and your own node serve the same
+       signed files ("agreed"). Mesh names in ordinary tabs use published HTTPS
+       links or the native app ("agreed").
+     - **Extension.** It connects when needed and sleeps after: "yes, very
+       resource efficient". Pause stops it, sign-out revokes it ("agreed").
+       Installing: "relaeses on our website now with reliable auto-update and
+       public store listings once stable".
+     - **Background movement:** "slow movement while on charge, still while on
+       battery".
+     - **Removing a phone from the mesh:** "I should be able to remove it from
+       any device where i am admin and is a "ui" node".
+     - **iPhone left edge** stays iOS Back until the owner has tried it
+       ("sure").
+
+427. **Grill answers: server browser, extension, rules, keys, untrusted server,
+     the shell (owner, 2026-12-02, #580, #686, #691):** the owner agreed to the
+     recommended option unless a quote says otherwise.
+     - **One event route, several adapters.** "remember one event route,
+       multiple adapters." A passkey tap or an OIDC sign-in is one typed
+       challenge, and each adapter (web, CLI, API, MCP, apps) knows how to pass
+       it on: "this is why we need ways to relay what a passkey tap or an oidc
+       login means for every adapter through our event routes". Deleting a
+       host, removing a person and wiping data need a tap each time.
+     - **Server out.** Machines apply their last rules to new terminals for at
+       most 7 days (the grant key). The listener is on, on the mesh address
+       only.
+     - **Removing a device:** "i think it should be one button for any
+       device!" It ends mesh access and the Console sign-in.
+     - **Skills** must work for small models: "you should try with the latest
+       haiku, luna and older gemini models with reasoning turned off."
+     - **Server-side browser.** First use: a NAS page on one Linux host.
+       Reach: "it may reach anything, its just a browser that the user
+       controls! and later we can audit/log". Its own UI (tabs, address) syncs
+       state; only web pages are streamed: "we should sync state rather than
+       stream picture - of course webpages have to be streamed". Viewing and
+       driving come under "one umbrella" with app windows. AI agents: "it can
+       definitely act as me or use its own browser". Closing the window stops
+       the video and suspends the browser after 10 minutes. Text clipboard and
+       files first.
+     - **Extension.** Firefox from our site; Chrome through a private store
+       listing now. Clipboard: "should be automatically on".
+     - **Rules.** The word is "rule". An action is picked first. No duplicates:
+       "we must not allow adding dupes". Whoever may edit a rule edits its note.
+       End dates are Community; requests are Enterprise.
+     - **Keys and Owner.** CLI, API and MCP first. Revoking your own key needs
+       one confirmation. Manual mesh enrol goes. Only the Owner seat moves in a
+       transfer.
+     - **Untrusted server.** In an outage open shells continue and new root,
+       Secrets and Publish use expires. "why through the server? the server
+       should see nothing": no path may show the server any traffic. Recordings:
+       "only the people admins choose". The owner approves stable releases.
+     - **The shell.** "we shouldn't have a two row top band ever!": the pill
+       becomes the heading, the heading changes with the section scrolled to,
+       and the machine pill returns only at the very top. Progressive blur stays.
+       Section headings start at the card's edge and are larger than row text.
+       "please make sure every animation is 120 fps (8.3 ms)". The port to the
+       product is checked detail by detail by a Claude job with a UI audit at
+       several widths.
+
+428. **The follow terminal and second windows (owner, 2026-12-02, #691):**
+     the owner agreed to the recommended option unless a quote says otherwise.
+     - **Shape:** "floating card, make it resizeable with min and max sizes,
+       automatically remembers last arrangement and opsition". One at a time,
+       with a switcher, and "we need to also figure out how to quickly dock it.
+       opening a floating / quick terminal from search pallette should morph it
+       into th eterminral". The palette's top and bottom use the shared edge.
+     - It works over other apps on Mac, opens with Ctrl+` (rebindable; the Mac
+       global key is off until chosen), sleeps 10 seconds after it is hidden,
+       opens on the iPhone with a right-edge swipe ("love it!"), and "Dock here"
+       makes it a normal window ("Open in Console" is in the menu).
+     - **Second windows on Mac:** a full window with the sidebar closed. Each
+       section and workspace opens in one window; one-off windows stay on the
+       device. Cmd+W on the last item closes the window unless it is the last
+       one. Opening comes first, dragging between windows next.
+     - **No such feature on the web:** "we already have windows inside
+       infraternal on the web? i don't see the point of having in built
+       functinoality to open a new tab or a windwo?" This drops the Option-click
+       new window on the web.

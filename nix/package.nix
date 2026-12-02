@@ -115,7 +115,9 @@ let
     outputHashes."keepass-0.0.0-placeholder-version" = "sha256-8GMf0XfBU473VSwfEeYCBC4jgR/3dlkGwVHC+lJEc/I=";
   };
   bunDeps = stdenv.mkDerivation {
-    name = "infraternal-bun-deps";
+    # The name carries the lock's hash, so a changed lock is always fetched again
+    # and a stale outputHash fails everywhere, not only on hosts without the old output.
+    name = "infraternal-bun-deps-${builtins.substring 0 12 (builtins.hashFile "sha256" ../apps/tracer/bun.lock)}";
     src = lib.fileset.toSource {
       root = ../apps/tracer;
       fileset = lib.fileset.unions [ ../apps/tracer/package.json ../apps/tracer/bun.lock ];
@@ -137,7 +139,7 @@ let
     outputHashAlgo = "sha256";
     # Refresh this hash when either Bun input changes: a cached fixed output
     # can otherwise retain an older dependency tree without rebuilding it.
-    outputHash = "sha256-r6aHNw0NsOimex8a0vkKs7Ki7mIXe1liDZPGQx/R8oQ=";
+    outputHash = "sha256-P6gdqajvR34Ax5Z7uI3Y7LB5kfFvRD0BKgtCSYJJrnk=";
     dontFixup = true;
   };
   rustupShim = writeShellScriptBin "rustup" ''
