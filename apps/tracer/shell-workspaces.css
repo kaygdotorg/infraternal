@@ -1,0 +1,107 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Layout of the shell's local scroll strip and compact window controls. */
+
+.sh-window-strip {
+  position: relative;
+  overflow: auto hidden;
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+}
+.sh-window-strip::-webkit-scrollbar { display: none; }
+.sh-window-track { position: relative; height: 100%; }
+.sh-window-column { position: absolute; overflow: hidden auto; scrollbar-width: none; }
+.sh-window-column::-webkit-scrollbar { display: none; }
+.sh-window-column > .ui-window { position: absolute; margin: 0; min-width: 0; min-height: 0; }
+.sh-window-divider { position: absolute; z-index: 2; }
+.sh-window-divider[data-axis="x"] { transform: translateX(-50%); }
+.sh-window-divider[data-axis="y"] { transform: translateY(-50%); }
+.sh-window-preview {
+  position: fixed;
+  inset: 0 auto auto 0;
+  z-index: var(--z-overlay, 200);
+  pointer-events: none;
+  border-radius: var(--r-md);
+  outline: 1px solid var(--accent);
+  background: color-mix(in oklab, var(--accent) 13%, transparent);
+}
+.sh-window-drag-guard {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--z-overlay, 200) - 1);
+  cursor: grabbing;
+  touch-action: none;
+}
+.sh-window-ghost {
+  position: fixed;
+  inset: 0 auto auto 0;
+  z-index: calc(var(--z-overlay, 200) + 1);
+  pointer-events: none;
+  will-change: transform;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  padding: var(--sh-space-8, 8px) var(--sh-space-12, 12px);
+  max-inline-size: min(18rem, 50vw);
+  overflow-wrap: anywhere;
+}
+:root[data-shell-dragging], :root[data-shell-dragging] * { cursor: grabbing !important; }
+
+.sh-dock { display: none; }
+.sh-root[data-phone] .sh-dock {
+  position: absolute;
+  z-index: var(--z-chrome);
+  inset: auto max(var(--sh-space-12, 12px), env(safe-area-inset-right))
+    max(var(--sh-space-8, 8px), env(safe-area-inset-bottom)) max(var(--sh-space-12, 12px), env(safe-area-inset-left));
+  display: grid;
+  justify-items: center;
+  gap: var(--sh-space-8, 8px);
+  pointer-events: none;
+}
+.sh-root[data-phone] .sh-window-strip { overflow: hidden; }
+.sh-root[data-phone] .sh-window-track { touch-action: pan-y; }
+.sh-dock .sh-float {
+  pointer-events: auto;
+  border-radius: var(--r-pill);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-sm);
+}
+.sh-dock .sh-accessory {
+  display: flex;
+  align-items: center;
+  gap: var(--sh-space-4, 4px);
+  min-width: 0;
+  max-width: 100%;
+  padding: var(--sh-space-4, 4px);
+}
+.sh-dock .sh-accessory[hidden], .sh-dock .sh-tabbar[hidden] { display: none; }
+.sh-dock .sh-bar-row { display: flex; justify-content: center; gap: var(--sh-space-8, 8px); max-width: 100%; }
+.sh-dock .sh-tabbar { display: flex; min-width: 0; padding: var(--sh-space-4, 4px); }
+.sh-dock .ui-capsule { margin: 0; flex: none; }
+.sh-dock .ui-window-action { inline-size: 44px; block-size: 44px; }
+.sh-dock .sh-tab-search { padding: var(--sh-space-4, 4px); }
+.sh-dock .sh-tab-search .ui-window-action { inline-size: var(--sh-tab-height, 3rem); block-size: var(--sh-tab-height, 3rem); }
+.sh-dock .sh-dock-pill {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  min-block-size: 44px;
+  padding-inline: var(--sh-space-8, 8px);
+  border-radius: var(--r-pill);
+  text-align: center;
+}
+.sh-dock-name, .sh-phone-window-menu .ui-window-menu-item > span {
+  min-inline-size: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+}
+.sh-phone-window-menu .ui-window-menu-item {
+  min-block-size: 44px;
+  block-size: auto;
+  padding-block: var(--sh-space-8, 8px);
+}
+@media (max-width: 429px) {
+  .sh-dock [data-action="previous"], .sh-dock [data-action="next"] { display: none; }
+}
