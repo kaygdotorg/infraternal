@@ -914,7 +914,8 @@ impl PeopleCommands {
         Ok(receipt)
     }
 
-    /// Wait for an active host writer after a lost Finish reply, without browser polling.
+    /// Wait up to 15 seconds for an active host writer after a lost Finish reply, matching CLI
+    /// long-poll bounds without browser polling timers.
     pub(super) async fn wait_for_browser_host_result(
         &self,
         auth: &Auth,
@@ -922,10 +923,11 @@ impl PeopleCommands {
         request: &str,
         now: i64,
     ) -> Result<Value> {
-        let mut changes = auth.join_approval_changes.subscribe(&hash(request));
+        const BROWSER_HOST_WAIT_SECONDS: u64 = 15;
         let session = auth.session(token, now).await?;
+        let mut changes = auth.join_approval_changes.subscribe(&hash(request));
         let mut revoked = auth.revocation_events(&session.user_id);
-        let mut receipt = self.browser_host_result(auth, token, request, now).await?;
+        let receipt = self.browser_host_result(auth, token, request, now).await?;
         if receipt["state"] != "pending" {
             return Ok(receipt);
         }
@@ -933,25 +935,19 @@ impl PeopleCommands {
             .join_approval_waiters
             .try_acquire()
             .map_err(|_| Error::Throttled)?;
-        loop {
-            let clock = crate::runtime::unix_seconds().map_err(|_| Error::Denied)?;
-            let expires = receipt["expires"].as_i64().ok_or(Error::Denied)?;
-            let wait = std::time::Duration::from_secs(
-                u64::try_from(expires.saturating_sub(clock)).unwrap_or_default(),
-            );
-            let notified = tokio::select! {
-                result = changes.changed() => result.is_ok(),
-                result = revoked.changed() => result.is_ok(),
-                () = tokio::time::sleep(wait) => false,
-            };
-            let clock = crate::runtime::unix_seconds().map_err(|_| Error::Denied)?;
-            receipt = self
-                .browser_host_result(auth, token, request, clock)
-                .await?;
-            if receipt["state"] != "pending" || !notified {
-                return Ok(receipt);
-            }
+        let expires = receipt["expires"].as_i64().ok_or(Error::Denied)?;
+        let wait = std::time::Duration::from_secs(
+            u64::try_from(expires.saturating_sub(now))
+                .unwrap_or_default()
+                .min(BROWSER_HOST_WAIT_SECONDS),
+        );
+        tokio::select! {
+            _ = changes.changed() => {}
+            _ = revoked.changed() => {}
+            () = tokio::time::sleep(wait) => {}
         }
+        let clock = super::http::current_time(auth)?;
+        self.browser_host_result(auth, token, request, clock).await
     }
 
     /// Read the receipt through its original area scope and exact requesting key.

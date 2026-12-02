@@ -194,11 +194,15 @@ test("a lost Finish waits for the same committed removal receipt", async ({ page
     removedRequest = (route.request().postDataJSON() as { token: string }).token;
     await route.abort("connectionclosed");
   });
+  let waitCount = 0;
   await page.route("**/auth/action-approval-result", async (route) => {
     const request = route.request().postDataJSON() as { token: string; wait?: boolean };
     expect(request.token).toEqual(removedRequest);
     fixture.calls.push(request.wait ? "wait-for-receipt" : "read-receipt");
     if (!request.wait) return route.fulfill({ json: { state: "pending" } });
+    waitCount += 1;
+    // First 15 s server wait returns pending; browser re-requests while visible and stops on done.
+    if (waitCount === 1) return route.fulfill({ json: { state: "pending" } });
     await committed;
     return route.fulfill({ json: {
       state: "done", action: "remote.host.remove", target: host.id, outcome: "success", audit_id: 123,
@@ -206,9 +210,10 @@ test("a lost Finish waits for the same committed removal receipt", async ({ page
   });
   await remove(page, host.name);
   await page.getByRole("button", { name: "Confirm with passkey", exact: true }).click();
-  await expect.poll(() => fixture.calls).toContain("wait-for-receipt");
+  await expect.poll(() => waitCount).toBe(2);
   const message = page.locator(".ui-toast").filter({ hasText: "Access revoked. Refresh the host list to check cleanup." });
   await expect(message).toHaveCount(0);
   releaseReceipt();
   await expect(message).toHaveCount(1);
+  expect(waitCount).toBe(2);
 });

@@ -1939,3 +1939,97 @@ async fn scoped_host_refusal_finishes_the_requested_action_audit() {
         );
     }
 }
+
+/// Revoking the requester session during a browser host wait wakes immediately and frees the permit.
+#[tokio::test]
+async fn browser_host_wait_wakes_on_revocation_and_frees_permit() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let host = owned_host(&f).await;
+    f.auth.set_test_http_time(NOW);
+    let reviewed = removal(&f)
+        .request_browser_removal(&f.user, &f.session, host, true, NOW)
+        .await
+        .unwrap();
+    let request = str_field(&reviewed, "request_id").to_owned();
+    let permits_before = f.auth.join_approval_waiters.available_permits();
+    let waiter = tokio::spawn({
+        let auth = f.auth.clone();
+        let session = f.session.clone();
+        async move {
+            auth.action_approvals
+                .wait_for_browser_host_result(&auth, &session, &request, NOW)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.auth.join_approval_waiters.available_permits() == permits_before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("browser wait should acquire a waiter permit");
+    f.auth.logout(&f.session).await.unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("revocation must wake the browser wait before the 15 s timeout")
+        .unwrap();
+    assert!(matches!(outcome, Err(crate::auth::Error::Denied)));
+    assert_eq!(
+        f.auth.join_approval_waiters.available_permits(),
+        permits_before
+    );
+}
+
+/// Under a paused clock, a browser host wait caps at 15 s and returns the final receipt past deadline.
+#[tokio::test]
+async fn browser_host_wait_returns_on_deadline_under_paused_clock() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let host = owned_host(&f).await;
+    f.auth.set_test_http_time(NOW);
+    let reviewed = removal(&f)
+        .request_browser_removal(&f.user, &f.session, host, true, NOW)
+        .await
+        .unwrap();
+    let request = str_field(&reviewed, "request_id").to_owned();
+    let permits_before = f.auth.join_approval_waiters.available_permits();
+    tokio::time::pause();
+    let waiter = tokio::spawn({
+        let auth = f.auth.clone();
+        let session = f.session.clone();
+        let request = request.clone();
+        async move {
+            auth.action_approvals
+                .wait_for_browser_host_result(&auth, &session, &request, NOW)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.auth.join_approval_waiters.available_permits() == permits_before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    let pending = waiter.await.unwrap().unwrap();
+    assert_eq!(pending["state"], "pending");
+    assert_eq!(
+        f.auth.join_approval_waiters.available_permits(),
+        permits_before
+    );
+    // Past the approval deadline, the wait returns the final non-pending receipt immediately.
+    f.auth.set_test_http_time(NOW + 3600);
+    let expired = f
+        .auth
+        .action_approvals
+        .wait_for_browser_host_result(&f.auth, &f.session, &request, NOW + 3600)
+        .await
+        .unwrap();
+    assert_eq!(expired["state"], "ask_again");
+    assert_eq!(
+        f.auth.join_approval_waiters.available_permits(),
+        permits_before
+    );
+}

@@ -102,6 +102,28 @@ interface HostRemovalChallenge {
   challenge: { kind: "passkey"; purpose: "approve_action" };
 }
 
+/** Pause browser receipt waits while the page is hidden; wake once on visibilitychange. */
+function waitUntilVisible(): Promise<void> {
+  if (typeof document === "undefined" || document.visibilityState !== "hidden") return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onVisible = (): void => {
+      if (document.visibilityState === "hidden") return;
+      document.removeEventListener("visibilitychange", onVisible);
+      resolve();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+  });
+}
+
+/** Re-request the server's 15 s long-poll while pending and visible; stop on any terminal state. */
+async function waitForHostApprovalReceipt(requestId: string): Promise<Awaited<ReturnType<typeof readHostApprovalReceipt>> | undefined> {
+  for (;;) {
+    await waitUntilVisible();
+    const receipt = await readHostApprovalReceipt(requestId).catch(() => undefined);
+    if (!receipt || receipt.state !== "pending") return receipt;
+  }
+}
+
 /** Spend the shared approval using the existing browser passkey confirmation. */
 async function removeReviewed(id: string): Promise<Result> {
   const review = await post<RemovalStart>("remove/start", { host_id: id, uninstall: true });
@@ -130,7 +152,7 @@ async function removeReviewed(id: string): Promise<Result> {
       onConfirm: () => {
         void finishActionApproval<Result>(event.request_id, ceremony).catch(async (error: unknown) => {
           if (error instanceof ActionApprovalCancelled) throw error;
-          const receipt = await readHostApprovalReceipt(event.request_id).catch(() => undefined);
+          const receipt = await waitForHostApprovalReceipt(event.request_id);
           if (receipt?.state !== "done" || receipt.action !== "remote.host.remove"
             || receipt.target !== id || !Number.isSafeInteger(receipt.audit_id)) throw error;
           // The durable receipt confirms revocation. Cleanup can still change as the host reconnects.
