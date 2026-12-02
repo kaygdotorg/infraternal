@@ -11,7 +11,7 @@
  * the same thing, or the reason why the product has none.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
-import { chromium, type Page } from "playwright";
+import { chromium, firefox, type Page } from "playwright";
 import { audit, measure, type Measures } from "./shell-measure";
 
 /** The origin that serves the approved mockup. */
@@ -239,6 +239,8 @@ async function openPort(page: Page, row: Row): Promise<void> {
   if (row.hash !== "approval") {
     await page.locator(".ui-theme").first().waitFor();
     await page.locator(`.ui-theme-pick[aria-label^="${row.material ?? "Solid"},"]`).first().evaluate((el) => (el as HTMLElement).click());
+    // A theme brings its own colours; the mockup's address names them apart.
+    if (THEME !== "ink") await page.locator(`.cl-colour-dot[data-id="${THEME}"]`).first().evaluate((el) => (el as HTMLElement).click());
     const hash = row.hash!.replace(/\?.*/, "");
     if (hash !== "#/settings/themes") await go(page, hash);
   }
@@ -299,7 +301,7 @@ function compareLooks(mock: Looks, port: Looks): Delta[] {
 const [, , folder = "audit", ...names] = process.argv;
 mkdirSync(folder, { recursive: true });
 /** The renderer shared by both sides of every comparison. */
-const browser = await chromium.launch();
+const browser = await (process.env.BROWSER === "firefox" ? firefox : chromium).launch();
 /** The audit rows written with their screenshots and measurements. */
 const results: unknown[] = [];
 /** Puts the two pictures beside each other. */
@@ -310,7 +312,7 @@ for (const row of ROWS) {
   for (const [width, height] of row.only ? [row.only] : row.phone ? PHONE : DESKTOP) {
     const id = `${row.name}-${width}`;
     const open = async (which: "mock" | "port"): Promise<{ page: Page; error: string | undefined }> => {
-      const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: row.phone ? 2 : 1, hasTouch: row.phone === true, isMobile: row.phone === true });
+      const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: row.phone ? 2 : 1, hasTouch: row.phone === true, ...(process.env.BROWSER === "firefox" ? {} : { isMobile: row.phone === true }) });
       const page = await context.newPage();
       // A page that does not reach its state is reported with the reason, and the run goes on.
       const error = await (which === "mock" ? openMock : openPort)(page, row).then(() => undefined, (reason: Error) => reason.message.split("\n")[0]);
