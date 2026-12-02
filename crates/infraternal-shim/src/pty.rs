@@ -1309,6 +1309,7 @@ pub(crate) fn prepare_proxy_child(
     Ok(())
 }
 
+/// Linux capability syscall header for the calling thread.
 #[cfg(target_os = "linux")]
 #[repr(C)]
 struct CapabilityHeader {
@@ -1316,15 +1317,53 @@ struct CapabilityHeader {
     pid: i32,
 }
 
+/// One 32-bit word of each Linux capability set.
 #[cfg(target_os = "linux")]
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct CapabilityData {
     effective: u32,
     permitted: u32,
     inheritable: u32,
 }
 
+/// Linux capability ABI with two 32-bit words per set.
+#[cfg(target_os = "linux")]
+const CAPABILITY_VERSION: u32 = 0x2008_0522;
+
+/// Strip the service's inheritable capabilities from a terminal child before exec.
+///
+/// The kernel also lowers every ambient bit removed from the inheritable set.
+/// Leave the other sets to normal exec credential handling, including root logins.
+/// This runs after fork, so it uses only direct syscalls and stack storage.
+#[cfg(target_os = "linux")]
+fn clear_terminal_capability_inheritance() -> io::Result<()> {
+    let mut header = CapabilityHeader {
+        version: CAPABILITY_VERSION,
+        pid: 0,
+    };
+    let mut data = [CapabilityData::default(); 2];
+    // SAFETY: both buffers use the fixed Linux capability ABI for the calling thread.
+    if unsafe { nix::libc::syscall(nix::libc::SYS_capget, &raw mut header, data.as_mut_ptr()) }
+        == -1
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if data[0].inheritable == 0 && data[1].inheritable == 0 {
+        return Ok(());
+    }
+    for word in &mut data {
+        word.inheritable = 0;
+    }
+    // SAFETY: the kernel reads both initialized buffers and changes only the calling thread.
+    if unsafe { nix::libc::syscall(nix::libc::SYS_capset, &raw const header, data.as_ptr()) } == -1
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Drop the proxy to its host account with only the capability needed for low ports.
 #[cfg(target_os = "linux")]
 fn drop_proxy_root(uid: u32, gid: u32) -> io::Result<()> {
     const CAP_NET_BIND_SERVICE: u32 = 10;
@@ -1361,7 +1400,7 @@ fn drop_proxy_root(uid: u32, gid: u32) -> io::Result<()> {
     unistd::setuid(unistd::Uid::from_raw(uid)).map_err(errno)?;
 
     let header = CapabilityHeader {
-        version: 0x2008_0522,
+        version: CAPABILITY_VERSION,
         pid: 0,
     };
     let data = [
@@ -1928,8 +1967,7 @@ mod descriptor_allowlist_tests {
         );
     }
 
-    /// The real PTY shell builder applies the allowlist (Linux; on macOS the
-    /// child is the private session-shell entry, covered by the Mac proof).
+    /// A Linux PTY program gets its terminal handles and starts without service capability inheritance.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_pty_program_inherits_only_its_terminal() {
@@ -1942,7 +1980,9 @@ mod descriptor_allowlist_tests {
         // output that is still pending when the terminal hangs up.
         let probe = format!(
             "exec 2>/dev/null; if [ -e /dev/fd/{} ]; then echo DESCRIPTOR-LEAKED; \
-             else echo DESCRIPTOR-CLEAN; fi; sleep 30",
+             else while read -r field value; do \
+             case \"$field\" in CapInh:|CapAmb:|CapEff:) printf '%s %s\\n' \"$field\" \"$value\";; esac; \
+             done </proc/self/status; echo DESCRIPTOR-CLEAN; fi; sleep 30",
             copy.as_raw_fd()
         );
         let program = ["/bin/sh", "-c", probe.as_str()].map(std::ffi::OsString::from);
@@ -1974,6 +2014,11 @@ mod descriptor_allowlist_tests {
         let _ = pty.child.wait();
         let text = String::from_utf8_lossy(&output);
         assert!(text.contains("DESCRIPTOR-CLEAN"), "{text}");
+        assert!(text.contains("CapInh: 0000000000000000"), "{text}");
+        assert!(text.contains("CapAmb: 0000000000000000"), "{text}");
+        if !Uid::effective().is_root() {
+            assert!(text.contains("CapEff: 0000000000000000"), "{text}");
+        }
     }
 }
 
@@ -2177,6 +2222,7 @@ fn linux_command(
                 unistd::setgid(group).map_err(errno)?;
                 unistd::setuid(target_uid).map_err(errno)?;
             }
+            clear_terminal_capability_inheritance()?;
             // CStr uses the preallocated pointer without allocating after fork.
             // Validate home traversal as the target uid, after dropping root.
             unistd::chdir(directory.as_c_str()).map_err(errno)?;
@@ -2265,8 +2311,8 @@ fn shell_command(user: &User, inherited: bool, readiness: bool) -> io::Result<Co
     Ok(command)
 }
 
-// The broker inherits the host login environment/limits; legacy PTYs start
-// from the existing explicit environment. Both paths use the same shell setup.
+/// Build the Linux login shell with either the broker's host login environment
+/// or the standalone PTY's explicit environment. Both use the same shell setup.
 #[cfg(target_os = "linux")]
 fn shell_command(user: &User, inherited: bool, readiness: bool) -> io::Result<Command> {
     let name =
@@ -2340,6 +2386,7 @@ fn shell_command(user: &User, inherited: bool, readiness: bool) -> io::Result<Co
                 unistd::setgid(group).map_err(errno)?;
                 unistd::setuid(target_uid).map_err(errno)?;
             }
+            clear_terminal_capability_inheritance()?;
             // CStr uses the preallocated pointer without allocating after fork.
             // Validate home traversal as the target uid, after dropping root.
             unistd::chdir(directory.as_c_str()).map_err(errno)?;
