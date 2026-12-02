@@ -475,14 +475,28 @@ impl PeopleCommands {
                 entry.grant.expires,
             ));
         }
-        if pending.len() >= MAX
-            || pending
-                .values()
-                .filter(|entry| entry.grant.person == person)
-                .count()
-                >= PER_PERSON
+        // A managed removal stores its terminal receipt in the writer transaction.
+        // The detailed reply can stay cached, but it must not occupy a live slot.
+        let host_receipt = |entry: &Entry| {
+            matches!(entry.command, Command::HostRemove { .. })
+                && matches!(entry.state, State::Finished(_))
+        };
+        if pending
+            .values()
+            .filter(|entry| entry.grant.person == person && !host_receipt(entry))
+            .count()
+            >= PER_PERSON
         {
             return Err(Error::Throttled);
+        }
+        if pending.len() >= MAX {
+            let oldest = pending
+                .iter()
+                .filter(|(_, entry)| host_receipt(entry))
+                .min_by_key(|(_, entry)| entry.grant.expires)
+                .map(|(request, _)| request.clone())
+                .ok_or(Error::Throttled)?;
+            pending.remove(&oldest);
         }
         let answer = Self::approval_needed(auth, &secret, action, expires);
         let grant = CommandGrant {

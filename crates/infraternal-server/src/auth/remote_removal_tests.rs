@@ -1735,3 +1735,103 @@ async fn managed_host_removal_routes_cannot_start_a_writer_without_approval() {
         1,
     );
 }
+
+/// Finished host removals free live slots and keep their safe receipt after cache eviction.
+#[tokio::test]
+async fn completed_host_removals_leave_room_for_new_approvals() {
+    use crate::auth::people_removal::PeopleRemoval;
+    use infraternal_plugin_api::authority::Surface;
+
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    let service = removal(&f);
+    let bearer = random();
+    let key_hash = hash(&bearer);
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'fixture','[\"hosts:write\"]',?,?,?)")
+        .bind(&key_hash).bind(&f.user).bind(NOW).bind(NOW+DAY).bind(NOW+DAY)
+        .execute(&f.auth.pool).await.unwrap();
+    let key = crate::api_actions::AuthorizedKey {
+        key_id: key_hash,
+        person_id: f.user.clone(),
+        device: "fixture".to_owned(),
+    };
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let people = PeopleRemoval::new(
+        crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
+        EmbeddedAgent::from_test_socket(socket),
+        crate::remote_runtime::RemoteHosts::default(),
+    );
+
+    let mut first = None;
+    // The thirteenth removal displaces the oldest of the twelve cached details.
+    for offset in 0..13 {
+        let now = NOW + offset;
+        let host = owned_host(&f).await;
+        let host_id = host.to_string();
+        let audit_id: i64 = sqlx::query_scalar(
+            "INSERT INTO api_action_audit(key_id,person_id,action_id,target_id,state,occurred_at)
+             VALUES(?,?,'remote.host.remove',?,'pending',?) RETURNING id",
+        )
+        .bind(&key.key_id)
+        .bind(&f.user)
+        .bind(&host_id)
+        .bind(now)
+        .fetch_one(&f.auth.pool)
+        .await
+        .unwrap();
+        let challenge = serde_json::to_value(
+            service
+                .request_key_removal(&key, host, audit_id, Surface::Mcp, None, now)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let request = str_field(&challenge, "request_id");
+        let start = f
+            .auth
+            .action_approvals
+            .approval_start(&f.auth, &f.session, request, now)
+            .await
+            .unwrap();
+        let proof = f.software.login(&start, ORIGIN, true);
+        let result = f
+            .auth
+            .action_approvals
+            .approval_finish(
+                &f.auth,
+                &people,
+                Some(&service),
+                &f.session,
+                request,
+                str_field(&start, "ceremony"),
+                proof,
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["host_id"], host_id);
+        if offset == 0 {
+            first = Some((request.to_owned(), host_id));
+        }
+    }
+
+    let (request, target) = first.unwrap();
+    let first_receipt = f
+        .auth
+        .action_approvals
+        .result_scoped(&f.auth, &bearer, &request, true, NOW + 13)
+        .await
+        .unwrap();
+    assert_eq!(first_receipt["state"], "done");
+    assert_eq!(first_receipt["action"], "remote.host.remove");
+    assert_eq!(first_receipt["target"], target);
+    assert_eq!(first_receipt["outcome"], "success");
+    assert!(first_receipt["audit_id"].is_i64());
+    let retry = f
+        .auth
+        .action_approvals
+        .result_scoped(&f.auth, &bearer, &request, true, NOW + 14)
+        .await
+        .unwrap();
+    assert_eq!(retry, first_receipt);
+}
