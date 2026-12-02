@@ -410,6 +410,8 @@ async fn an_arrival_within_one_second_of_a_start_waits_then_starts() {
 
     // Second change immediately after (< 1 s) with ONE datagram per end, then total silence.
     pair.notice(false);
+    // sleep: let carry::watch record each end's pre-arrival baseline before the single datagram arrives.
+    tokio::time::sleep(Duration::from_millis(50)).await;
     for end in &pair.ends {
         let _ = end.engine.send_to(&packet, end.shim).await;
     }
