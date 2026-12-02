@@ -175,8 +175,10 @@ pub struct NodeEnroll {
     pub name: String,
     /// Public `WireGuard` key only.
     pub public_key: [u8; 32],
-    /// Optional authenticated remote host explicitly authorized by node management.
-    pub host_id: Option<String>,
+    /// The remote host this key belongs to, explicitly authorized by node management. Required:
+    /// a key that belongs to no host would be a peer nobody can name or remove with its
+    /// machine (#722).
+    pub host_id: String,
 }
 
 /// Node liveness observation supplied by the control-plane integration.
@@ -400,11 +402,10 @@ pub fn parse_action(action: &str, input: &[u8]) -> Result<MeshRequest, MeshApiEr
             if input.public_key == [0; 32] {
                 return Err(MeshApiError::InvalidInput);
             }
-            if let Some(host) = &input.host_id {
-                let id = uuid::Uuid::parse_str(host).map_err(|_| MeshApiError::InvalidInput)?;
-                if id.to_string() != *host {
-                    return Err(MeshApiError::InvalidInput);
-                }
+            let host = &input.host_id;
+            let id = uuid::Uuid::parse_str(host).map_err(|_| MeshApiError::InvalidInput)?;
+            if id.to_string() != *host {
+                return Err(MeshApiError::InvalidInput);
             }
         }
         MeshRequest::ObserveNode(input) => {
@@ -678,7 +679,7 @@ impl MeshService {
         true
     }
 
-    /// Bind destructive browser authority to the transaction that commits the edit.
+    /// Bind the browser's admin-window authority to the transaction that commits the edit.
     /// Direct service callers remain responsible for authenticating their adapter.
     #[must_use]
     pub fn with_fresh_authority(&self, token_hash: String) -> Self {
@@ -1137,7 +1138,7 @@ impl MeshService {
     }
 
     /// `mesh.node.enroll`: an owner (with `MANAGE_NODES`) adds a remote machine's node with the public key it
-    /// was given, optionally bound to a host record. The node gets a fresh id from the allocation high-water
+    /// was given, bound to that machine's live host record (#722). The node gets a fresh id from the allocation high-water
     /// mark, never a reused one. A key that any other node already holds, as its current key or as a key it is
     /// rotating to or away from, is refused with `Conflict` (#572, D166). Returns the new node id and the
     /// state revision.
@@ -1149,18 +1150,17 @@ impl MeshService {
     ) -> Result<(u64, u64), MeshApiError> {
         let mut tx = self.begin_change().await?;
         authorize(&mut tx, actor, MANAGE_NODES, &[]).await?;
-        if let Some(host) = &request.host_id {
-            let id = uuid::Uuid::parse_str(host).map_err(|_| MeshApiError::InvalidInput)?;
-            let exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND revoked_at IS NULL)",
-            )
-            .bind(id.as_bytes().as_slice())
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|error| map_sql_error(error))?;
-            if !exists {
-                return Err(MeshApiError::NotFound);
-            }
+        let host =
+            uuid::Uuid::parse_str(&request.host_id).map_err(|_| MeshApiError::InvalidInput)?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND revoked_at IS NULL)",
+        )
+        .bind(host.as_bytes().as_slice())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| map_sql_error(error))?;
+        if !exists {
+            return Err(MeshApiError::NotFound);
         }
         // Enrolment only ever adds a remote machine; the server's node comes from its own channel.
         crate::store::make_room(&mut tx, actor, None, &request.name).await?;
@@ -1189,15 +1189,13 @@ impl MeshService {
             .execute(&mut *tx)
             .await
             .map_err(|error| map_sql_error(error))?;
-        if let Some(host) = &request.host_id {
-            // Only explicit management authority clears removal, atomically with
-            // binding. A later channel quoting a public key has no such authority [166].
-            sqlx::query("DELETE FROM mesh_dataplane_removed WHERE host=?")
-                .bind(host)
-                .execute(&mut *tx)
-                .await
-                .map_err(|error| map_sql_error(error))?;
-        }
+        // Only explicit management authority clears removal, atomically with
+        // binding. A later channel quoting a public key has no such authority [166].
+        sqlx::query("DELETE FROM mesh_dataplane_removed WHERE host=?")
+            .bind(&request.host_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| map_sql_error(error))?;
         let revision = self
             .finish_change(
                 tx,

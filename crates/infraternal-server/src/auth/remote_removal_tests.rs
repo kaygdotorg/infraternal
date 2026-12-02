@@ -886,6 +886,7 @@ async fn local_uninstall_retires_an_up_install_without_a_browser_remove() {
         fingerprint,
         signed_at: now,
         signature: Vec::new(),
+        unfinished: false,
     };
     request.signature = Signer::new_without_digest(&signing)
         .unwrap()
@@ -904,33 +905,51 @@ async fn local_uninstall_retires_an_up_install_without_a_browser_remove() {
             server_name: "localhost".into(),
         },
     );
-    let request = axum::http::Request::builder()
-        .method("POST")
-        .uri(local_retirement::PATH)
-        .header("content-type", "application/json")
-        .body(axum::body::Body::from(
-            serde_json::to_vec(&request).unwrap(),
-        ))
-        .unwrap();
-    let mut inventory = store.2.subscribe();
-    let person = Uuid::parse_str(&f.user).unwrap();
-    let (retired, receipt) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::join!(app.oneshot(request), async {
-            inventory.changed().await.unwrap();
-            assert!(store.removal_requested(host).await.unwrap());
-            assert!(!store.pending_uninstall(host).await.unwrap());
-            store
-                .confirm_removal_cleanup(host, person, None, None)
-                .await
-        })
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        retired.unwrap().status(),
-        axum::http::StatusCode::NO_CONTENT
+    let body = serde_json::to_vec(&request).unwrap();
+    let send = |prefer: Option<&str>| {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri(local_retirement::PATH)
+            .header("content-type", "application/json");
+        if let Some(prefer) = prefer {
+            request = request.header("prefer", prefer);
+        }
+        let request = request.body(axum::body::Body::from(body.clone())).unwrap();
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap().status() }
+    };
+    let ask = || async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            send(Some(local_retirement::ASKS_AGAIN)),
+        )
+        .await
+        .expect("a command that asks again never waits for the host")
+    };
+    // The host holds no link here, so the removal is recorded and waits (#717).
+    assert_eq!(ask().await, axum::http::StatusCode::OK);
+    assert!(store.removal_requested(host).await.unwrap());
+    assert!(!store.pending_uninstall(host).await.unwrap());
+    // An older command asks once and sends no preference: its request stays open until
+    // the host's receipt, and answers 204 only then.
+    let older = tokio::spawn(send(None));
+    // sleep: proves an absence, that no answer comes while the receipt is outstanding.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !older.is_finished(),
+        "the older command waits for the receipt"
     );
-    receipt.unwrap();
+    let person = Uuid::parse_str(&f.user).unwrap();
+    store
+        .confirm_removal_cleanup(host, person, None, None)
+        .await
+        .unwrap();
+    let older = tokio::time::timeout(std::time::Duration::from_secs(5), older)
+        .await
+        .expect("the receipt ends the wait")
+        .unwrap();
+    assert_eq!(older, axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(ask().await, axum::http::StatusCode::NO_CONTENT);
     assert!(!live(&f, host).await);
     assert!(
         removal(&f)

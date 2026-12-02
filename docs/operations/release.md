@@ -74,6 +74,13 @@ verification failures cannot enable the development fallback.
    project name and its configured production branch. Supply the Pages-scoped
    credentials through the environment.
 
+   The published `install.sh` adds a Mac only when its programs are signed by
+   our Apple team (#725). Set `INFRATERNAL_APPLE_TEAM_ID` to the team of the
+   Developer ID certificate that signs the Mac release (below). It is build
+   configuration: never commit it and never print it. The build stops without
+   it. A wrong value makes every Mac install stop at the signature check, so
+   add one Mac, or run the join command up to its confirmation, after a deploy.
+
    ```sh
    # From the repository root, with the existing production values set.
    (cd apps/tracer && bun install --frozen-lockfile && bun run site-build.ts ../website/site-dist)
@@ -352,6 +359,98 @@ downloaded by this read-only action; payloads still need their own verification.
 No stable release has been published yet. A missing stable pointer reports
 “no stable release yet” and the explicit opt-in command, without requesting
 edge. Network, invalid pointer and signature failures remain failures.
+
+## Gate records and unattended releases (D23, #580)
+
+`scripts/gate` runs `scripts/verify fast` and writes one record per commit to
+`${INFRATERNAL_GATE_RESULTS:-${XDG_STATE_HOME:-$HOME/.local/state}/infraternal/gates}/<commit>.json`
+on the machine that ran it:
+
+```json
+{"commit":"<40 hex>","tree":"<40 hex>","exit":0,"finished":"2026-12-01T09:00:00Z"}
+```
+
+It writes nothing for uncommitted or untracked source, a moved HEAD, a tracked
+file changed by the run, or an interrupted run. The newest run of a commit wins.
+
+An unattended release runner may release a commit of `origin/dev` only when it
+is on the first-parent line after the current release, and a gate record with
+`exit` 0 names that commit, or names the identical source tree (a merge that
+added nothing to the gated branch head). The newest record counts.
+
+The runner counts only records that its own gate job produced: the job runs
+`scripts/gate` and signs the record with a key made on that gate host. A record
+of a manual run is not signed and releases nothing. When no commit after the
+release has a passing record, the runner starts the gate of the newest one on
+its gate host, or on a second host when the first is short of disk, in a
+checkout and target of its own, and ends it before that host's nightly
+measurement window. A gate that did not pass is not repeated for that commit.
+Any job running under the same account as the gate on that host can read its
+key; only a separate account for gate jobs would prevent that.
+
+The runner is operator-owned and holds the host names, so it is not in this
+repository. Nothing is public before the test server has run it:
+
+1. checks: the commit names the signer, release site and release keys the
+   runner pins; the signer accepts its tokens (an empty request, which changes
+   nothing); the current release, which is the rollback target, verifies;
+2. notarized macOS handoff with `scripts/release/macos-signed`, whose checksums
+   the runner reads from the Mac itself;
+3. Linux bundle with `scripts/release/build` in a build slot;
+4. a health check of the running test server, then deploy of those exact bytes
+   and the same check (web, administrator sign-in, and every row of the host and
+   mesh check). If the new build fails it, nothing is published and the commit
+   is blocked;
+5. `scripts/release/publish` of the tested bytes;
+6. verification by the runner itself: the signature, every public file, and the
+   public list against the tested files.
+
+No script from the candidate commit runs on the control host before step 4 has
+passed. The service runs there in a sandbox: a read-only system, a home that
+shows only the files it needs, and write access to its own state.
+
+`scripts/release/publish` of the released commit runs in a second, smaller
+sandbox inside that one. It sees the system's programs and certificate files,
+the release checkout (read only), the bundle and the publisher's lock folder,
+and it gets the publication credentials (caller token, bucket upload keys and
+account id) in its environment. It cannot read the signer rollback token, the
+1Password token or the issue tracker's key. The tested bundle is read only
+inside it, and verification after publication requires the bundle to be the one
+that passed the test check. Without this sandbox the runner publishes nothing.
+Its network is its own: the internet and a resolver, but no route to the control
+host's loopback or to any private address, so none to the host's own services.
+The script has no capability. No process of the runner can write a core file.
+
+**Stopping.** HOLD, HALT and the blocked list are read when a run starts and
+again right before the test switch and right before publication.
+
+**Failures.** Only a failed check of the new build, or a bad publication, blocks
+a commit. Other failures are retried by later runs; after three the runner halts
+and asks. If a bad release reached the channel, the runner moves the pointer
+back through the signer's rollback route and restores test; an incomplete
+rollback is kept and retried by every run until it is done. A public site that
+cannot be read is no verdict: the runner halts and asks, and rolls nothing back.
+A newer release on the channel supersedes the runner's own. Comments that do not
+reach the issue are sent again.
+
+**Test server.** The runner leaves it alone when the build there is not part of
+the commit being released: a branch build or a newer commit means someone else
+is using it. A switch copies the data first. A restore copies the current data
+aside before replacing it, replaces nothing when someone else moved the server
+since, and is followed by the health check. Old release folders of the runner
+are removed, and free disk is required, before anything is copied there.
+
+It holds one lock, resumes an unfinished attempt and publishes at most one
+release in six hours.
+
+D23 lists every credential the runner uses. It never uses an SSH key that the
+product stores (D148), and only the owner deploys the signer Worker (D224).
+
+A server with automatic apply on can take a release as soon as it is public. The
+test deploy before publication is what protects it: a build that fails there
+never reaches the channel. A pointer rollback after publication stops servers
+that have not switched yet; a server that already switched keeps that release
+unless its own health check undoes it (D295).
 
 ## Update check and staging (#211 S3)
 

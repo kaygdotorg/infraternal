@@ -6,8 +6,9 @@
 //! multiplexed socket it handles two kinds of traffic:
 //!
 //! - **Calls** on the control stream (stream 0) whose action id starts with
-//!   `mesh.`. Destructive actions need a fresh passkey confirmation, not just
-//!   an unlocked socket.
+//!   `mesh.`. Destructive actions, and writes that create or widen access, need
+//!   a passkey tap from the last 15 minutes ([`needs_admin_window`]), not just
+//!   an unlocked socket [D333].
 //! - **Watches** (subscriptions) on their own streams. A watch starts with a
 //!   `snapshot` event, then gets `changed` notices, `resync` snapshots after
 //!   missed changes, presence changes or a liveness deadline, or an `error`.
@@ -20,12 +21,12 @@
 //! infraternal agent (see [`MeshPlugin::node_connected`]).
 use crate::{
     api::{MAX_MESH_FRAME_LEN, MeshApiError, MeshChange, MeshFilter, MeshService},
-    descriptor::DESCRIPTOR,
+    descriptor::{DESCRIPTOR, needs_admin_window},
 };
 use bytes::Bytes;
 use futures_util::{FutureExt, SinkExt};
 use infraternal_plugin_api::{
-    Effect, MAX_SUBSCRIPTIONS, Operation, Plugin, PluginDescriptor, ReplySender, SocketHost,
+    CONFIRM_AGAIN, MAX_SUBSCRIPTIONS, Operation, Plugin, PluginDescriptor, ReplySender, SocketHost,
     SubscriptionRegistry, subscription_current,
 };
 use infraternal_protocol::{Frame, decode_muxed_frame, encode_muxed_frame_into};
@@ -280,7 +281,7 @@ fn mesh_error_event(error: MeshApiError) -> Value {
     let message = match error {
         MeshApiError::InvalidInput => "invalid input",
         MeshApiError::Denied => "forbidden",
-        MeshApiError::FreshRequired => "confirm with your passkey again",
+        MeshApiError::FreshRequired => CONFIRM_AGAIN,
         MeshApiError::NotFound => "not found",
         MeshApiError::Conflict => "conflict",
         MeshApiError::Reserved => "reserved for the server",
@@ -527,8 +528,8 @@ pub fn parse_subscription(input: &[u8]) -> Result<MeshFilter, MeshApiError> {
 ///
 /// A watch is registered before its first snapshot is built, and a bad filter
 /// answers with an `error` event that ends the watch. For a call, the result
-/// frame is only sent if the socket is still live afterwards, and destructive
-/// actions first require a fresh passkey confirmation.
+/// frame is only sent if the socket is still live afterwards, and an action that
+/// [`needs_admin_window`] first requires a recent passkey tap.
 async fn handle_mesh_frame<K>(
     wire: Bytes,
     state: &MeshPlugin,
@@ -599,13 +600,14 @@ where
             input_json,
         } if stream_id == CONTROL_STREAM && action_id.starts_with("mesh.") => {
             let now = unix_seconds()?;
-            // Destructive policy and inventory edits need the same fresh passkey
-            // authority as account changes [28]; an unlocked socket alone is insufficient.
+            // Edits that destroy, or that create or widen access, run only inside the
+            // browser's admin window [D28, D333, D375 A4]; an unlocked socket alone is
+            // insufficient. The service rechecks it in the write transaction.
             let requires_fresh = DESCRIPTOR
                 .actions
                 .iter()
                 .find(|action| action.id == action_id)
-                .is_some_and(|action| action.effect == Effect::Destructive);
+                .is_some_and(needs_admin_window);
             let service = if requires_fresh {
                 state
                     .mesh

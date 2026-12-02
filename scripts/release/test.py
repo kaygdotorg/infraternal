@@ -677,5 +677,17 @@ class MacHandoffMemoryTests(unittest.TestCase):
                 validate(directory, version, source)
 
 
+class HostPayloadFeatureTests(unittest.TestCase):
+    """Check what the removable host payloads of a release are built with."""
+
+    def test_every_host_payload_can_report_its_own_facts(self):
+        """A joined machine names itself from its facts (#716); without them it shows as `macos-<id>`."""
+        sets = (ROOT / 'scripts/release/feature-sets').read_text().splitlines()
+        for name in ('release_host_cargo_args', 'release_macos_host_cargo_args'):
+            with self.subTest(payload=name):
+                line = next(line for line in sets if line.startswith(name + '=('))
+                features = line.split('--features ', 1)[1].split()[0].rstrip(')').split(',')
+                self.assertIn('plugin-host-facts', features)
+
 if __name__ == '__main__':
     unittest.main()

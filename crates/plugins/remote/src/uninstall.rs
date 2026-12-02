@@ -514,7 +514,8 @@ impl AgentPlugin for UninstallPlugin {
 ///
 /// The names are fixed identifiers from the kernel hooks (no quotes or
 /// escapes), so they are written directly rather than through a JSON value.
-fn reply(head: &str, left: &[&str]) -> Vec<u8> {
+#[must_use]
+pub fn reply(head: &str, left: &[&str]) -> Vec<u8> {
     let mut json = head.as_bytes().to_vec();
     for (index, name) in left.iter().enumerate() {
         if index > 0 {
@@ -531,7 +532,7 @@ fn reply(head: &str, left: &[&str]) -> Vec<u8> {
 ///
 /// It returns once the manager has queued the unit, normally in milliseconds;
 /// a launcher still running after the bound is killed and counts as failed.
-fn launched(command: &mut std::process::Command) -> bool {
+pub fn launched(command: &mut std::process::Command) -> bool {
     let Ok(mut child) = command.spawn() else {
         return false;
     };

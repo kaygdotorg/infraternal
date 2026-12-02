@@ -35,12 +35,18 @@
           # The shell adds the arm64 macOS standard library on top, so the "macOS
           # compile" row in scripts/verify can type-check macOS code from Linux
           # (#260). The two iPhone targets (device and Simulator) come the same
-          # way, for the "iOS compile" row (#580). They stay out of
+          # way, for the "iOS compile" row (#580). The Windows compile row
+          # (#70) needs the Windows standard library only. The browser target is
+          # there for the "browser core" row and scripts/build-secrets-wasm (#609).
+          # These stay out of
           # rust-toolchain.toml: nix/package.nix builds the Linux release from
           # that file, and its inputs should not grow.
           pinned = builtins.fromTOML (builtins.readFile ./rust-toolchain.toml);
           rust = (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml).override {
-            targets = pinned.toolchain.targets ++ [ "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim" ];
+            targets = pinned.toolchain.targets ++ [
+              "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim"
+              "x86_64-pc-windows-msvc" "wasm32-unknown-unknown"
+            ];
           };
           # .cargo/rustc.sh asks `rustup which rustc` for the compiler. The
           # toolchain is already pinned by nix, so answer that one query and
@@ -77,6 +83,9 @@
               pkgs.ripgrep              # release bundle ELF validation
               pkgs.zsh                  # check printed install commands under macOS's default shell (#580)
               pkgs.sccache             # opt-in shared compiler cache, see shellHook
+              # The "browser core" row (#609). The bindgen version must equal
+              # the wasm-bindgen crate in Cargo.lock; binaryen shrinks the module.
+              pkgs.wasm-bindgen-cli pkgs.binaryen
             ] ++ extraPackages ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               pkgs.file pkgs.binutils  # static-binary linkage checks (file, readelf)
               pkgs.util-linux          # prlimit for the key-memory check
@@ -99,6 +108,8 @@
           # The research kit builds a Go helper and tmux's yacc parser. Keep
           # those pinned tools out of the default shell to avoid widening it.
           head-to-head-kit = mkDevShell [ pkgs.go pkgs.bison ];
+          # Adds brotli, to size the browser module of the Secrets core (#609).
+          wasm = mkDevShell [ pkgs.brotli ];
         });
     };
 }

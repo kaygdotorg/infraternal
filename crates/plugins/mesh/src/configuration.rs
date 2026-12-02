@@ -304,8 +304,10 @@ fn selected_dns_suffix(
 
 /// Derive the default mesh zone from the server's configured public origin.
 ///
-/// IP origins and localhost do not provide a public DNS suffix, so those retain `.internal`.
-/// This function is deliberately total: malformed or non-public origins fall back to `.internal`.
+/// IP origins and localhost have no domain to use, and a host name that is itself a public
+/// name space (`com`, `co.uk`, a single label; #723) is not the owner's to answer for, so
+/// those retain `.internal`. This function is deliberately total: a malformed origin falls
+/// back to `.internal` too.
 #[cfg(feature = "server")]
 pub(crate) fn default_dns_suffix_from_origin(public_origin: &str) -> String {
     let suffix = url::Url::parse(public_origin)
@@ -611,6 +613,29 @@ mod tests {
         assert_eq!(
             selected_dns_suffix("internal", true, "example.org"),
             "internal"
+        );
+    }
+
+    /// A server whose host name is a public name space gives its mesh `.internal` instead (#723).
+    #[cfg(feature = "server")]
+    #[test]
+    fn a_public_server_name_is_not_taken_as_the_mesh_suffix() {
+        for origin in [
+            "https://com",
+            "https://intranet:8443",
+            "https://co.uk",
+            "https://10.0.0.1",
+            "https://localhost",
+        ] {
+            assert_eq!(
+                default_dns_suffix_from_origin(origin),
+                "internal",
+                "{origin}"
+            );
+        }
+        assert_eq!(
+            default_dns_suffix_from_origin("https://ssh.kayg.org"),
+            "ssh.kayg.org"
         );
     }
 

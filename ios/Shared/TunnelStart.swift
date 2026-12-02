@@ -53,3 +53,36 @@ struct TunnelStart {
         }
     }
 }
+
+/// The settings needed to start the profile that owns a saved join.
+@MainActor
+protocol SavedTunnelProfile {
+    /// The app's profile identifier, which also binds the extension's saved key.
+    var savedProfileID: String? { get }
+    /// Whether the system currently lets the app start this profile.
+    var isEnabled: Bool { get }
+    /// Enable the profile, save it and reload the connection from system settings.
+    func enableAndReload() async throws
+}
+
+/// Finds the system profile that can resume a saved enrollment.
+enum SavedTunnelStart {
+    /// The saved enrollment has no matching VPN profile.
+    struct MissingProfile: Error {}
+
+    /// Refresh the matching profile and repair a disabled profile before start.
+    @MainActor
+    static func prepare<Profile: SavedTunnelProfile>(
+        profileID: String,
+        load: () async throws -> [Profile]
+    ) async throws -> Profile {
+        guard let profile = try await load().first(where: { $0.savedProfileID == profileID }) else {
+            throw MissingProfile()
+        }
+        if !profile.isEnabled {
+            try await profile.enableAndReload()
+            guard profile.savedProfileID == profileID else { throw MissingProfile() }
+        }
+        return profile
+    }
+}

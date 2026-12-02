@@ -239,11 +239,11 @@ export class MeshClient {
     throw new Error("mesh unavailable");
   }
 
-  /** Enroll public inventory; host_id explicitly binds an authenticated remote host. */
+  /** Enroll a mesh key for the authenticated remote host `host_id`. A key without a host is refused (#722). */
   enrollNode(input: {
     name: string;
     public_key: readonly number[];
-    host_id?: string;
+    host_id: string;
   }): Promise<MeshNodeEnrollResult> {
     return this.transport.call("mesh.node.enroll", input);
   }
