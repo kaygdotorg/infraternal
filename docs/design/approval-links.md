@@ -1,0 +1,221 @@
+# Approval links on every surface
+
+J1615 source audit for [#686](https://git.kayg.org/kayg/infraternal/issues/686).
+The action base is J1613 `5b5abf8cc97e85e692932d93731ede11c59666cf`.
+The policy comes from D333, D339, D371, D410 and D423–D425 on dev
+`d6bebc79a077994e83552d39216f6f3d75f09b4d`. D252 and D421 preserve the
+distinction between roles, network access and login access. An approval
+never supplies a missing grant or scope.
+
+## Registry and surface audit
+
+Each action in a grouped row has the same outcome for the columns that
+follow. The two CLI columns distinguish the private control socket or a
+machine-local command from a command acting as a person on a server.
+A dash means no shipped entry point found on this base. Feature flags still
+control which descriptors ship. Inventory, CLI skills, and the base MCP
+catalogue expose different subsets. The table describes the pinned source,
+without an end-to-end run.
+
+**Browser proof:** **Each** means one tap for the exact action. **Window**
+means a valid browser admin window, renewed only by a passkey. D423 sets
+the default to 60 minutes and makes it configurable. **Live** means there
+is no per-action browser tap. **Local** means the action has only a local
+or internal boundary. A named dry run, an OS consent prompt, and a
+host-access confirmation are separate from passkey proof.
+
+| Action IDs or existing entry point | Browser proof today | Local CLI | Remote CLI | API key | MCP | Native | D425 gap |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `server.status` | Live for authenticated action | Local `status` reads runtime | Saved key with `status:read` | `status:read` | — | Local status bridge | No approval link |
+| `sessions.list` | Live, own session snapshot | — | `sessions list` | `sessions:read` | — | Active Console stream is separate | No approval link |
+| `people.list` | Live, People administrator | — | `people` | `people:read` and live role | — | — | No approval link |
+| `people.invite.request`, `people.role.request`, `people.cancel.request`, `people.remove.request` | Each, via D336 action tap | — | Separate People flow opens browser link and waits | Dedicated People start and result routes, `people:write` and live role | — | — | Move the existing requests to shared approval. The first result read consumes the receipt today. |
+| `remote.host.list`, `remote.host.facts` | Live, own visible hosts | — | `hosts list` only | `hosts:read` | — | This Mac has separate local facts | No approval link |
+| `remote.host.remove`, `remote.host.forget` | Window, D339 for removal | Local uninstall is a separate operation | `hosts remove/forget`, dry run and review token | `hosts:write`, dry run and exact review token | — | Local uninstall only | Keep the admin-window and dry-run policies. |
+| `remote.host.join`, `remote.host.run`, `remote.server.serve`, `remote.host.uninstall`, `remote.server.restart` | Local or enrolled control; see machine enrollment below | Node or server operator paths | Enrolled uninstall control is internal | — | — | Local setup and uninstall bridge | Keep target-side identity and privilege checks. |
+| `remote.ca.bootstrap` | Each, CA setup or unlock ceremony | — | — | Unscoped; generic action route excludes it | — | — | Use a link to the existing browser ceremony, including client-local key derivation. |
+| `remote.ca.administrators` | Each, exact membership ceremony, despite the false descriptor flag | — | — | Unscoped | — | — | Correct the descriptor when wiring its existing proof to the shared request. |
+| `ssh.start`, rootless SSH setup | Live bootstrap session | Local `up` is separate | `hosts add` through bootstrap stream | `hosts:write` through that stream; generic action endpoint is separate | — | — | No additional tap for routine rootless setup. |
+| `ssh.start`, root install | Explicit root consent at bootstrap. D339 requires one owner tap for a root install through MCP. | Local root `up` has device approval | Hosted flag provides root consent; source has no D339 passkey gate at this admission | Scope and live authority checked; consent is a request field | — | Local setup has device approval | Bind an owner approval before remote root work starts. Reuse the exact host and intent when the stream resumes. |
+| `ssh.confirm-host-key`, `ssh.start-fresh`, `ssh.retry`, `ssh.replay`, `ssh.setup-watch`, `ssh.setup-retry` | Session-bound bootstrap controls. D319 separately requires Each for a direct connection with doubtful identity. | Separate OpenSSH client policy | Starts via bootstrap; the key caller cannot use the browser confirm route | No general dispatch; bootstrap key path does not expose browser confirmation | — | — | Audit D319 at the direct-session boundary. A host-key confirmation prompt alone is a different check. |
+| `ssh.up`, `ssh.down`, `ssh.status`, `ssh-accounts.get`, `ssh-accounts.set` | Live or feature/control boundary | Component placeholders and local settings | — | — | — | — | No fresh passkey predicate on these descriptors. |
+| `release.update.status`, `release.update.history` | Live | `server update`, private socket | `server update --server`, saved key | `settings:read` | Listed | — | No approval link. |
+| `release.update.check`, `release.update.apply`, `release.update.rollback`, `release.update.cancel`, `release.update.settings` | Window on governed writes | D400 local operator | `server update --server`, saved key | `settings:write` and live grant | Listed | — | Ordinary admin writes under D410. Keep existing preflight and rollback checks. |
+| `release.channel.get`, `release.latest`, `release.latest.cancel` | Live scoped view/control | Local release controls | — | — | — | — | No approval link. |
+| `release.channel.set` | Window on browser write | Local `server channel` | — | — | — | — | Preserve the window when exposing the write. |
+| `mesh.publish.assignment.list` | Live | `publish node list`, private socket | `publish node list --server` | `mesh:read` and live grant | Listed | — | No approval link. |
+| `mesh.publish.assignment.mark`, `mesh.publish.assignment.unmark` | Window | `publish node mark/unmark`, private socket | Same command with saved key and `--server` | `mesh:write` and live grant | Listed | — | Ordinary admin writes under D410. Server checks node eligibility. |
+| `mesh.route.list`, `mesh.default.get`, `mesh.default.preview`, `mesh.rotation.get`, `mesh.list` | Live with Mesh role | `server mesh routes` for route list | — | — | — | — | No approval link. |
+| `mesh.route.approve`, `mesh.route.revoke`, `mesh.default.set`, `mesh.rotation.interval.set`, `mesh.node.delete`, `mesh.tag.delete`, `mesh.tag.member.remove`, `mesh.grant.move`, `mesh.grant.delete`, `mesh.role.define`, `mesh.role.assign` | Window in Mesh socket code | Route approve and revoke have private socket commands | — | — | — | — | Confirm what Mesh role changes can confer the app-level admin authority in D333 before adding a scope. |
+| `mesh.tag.member.add`, `mesh.grant.create`, `mesh.grant.rename` | Window in Mesh socket code | — | — | — | — | — | Preserve the window. D425's additive access rules are separate work. |
+| `mesh.route.decline`, `mesh.node.enroll`, `mesh.node.observe`, `mesh.node.rename`, `mesh.tag.create`, `mesh.tag.rename` | Live Mesh authority for these socket writes | — | — | — | — | — | No fresh passkey predicate on these descriptors. |
+| `mesh.status`, `mesh.peers`, `mesh.up`, `mesh.routes`, `mesh.routes.advertise`, `mesh.routes.withdraw`, `mesh.down`, `mesh.relays`, `mesh.identity`, `mesh.rotation.prepare`, `mesh.rotation.commit`, `mesh.rotation.finish`, `mesh.configure` | Node CLI or internal control | First seven have node CLI metadata | Internal node control only | — | — | Local mesh status via bridge | Preserve local socket and enrolled node authority. |
+| `mesh-ssh.set`, `mesh-ssh.names-match`, `mesh-ssh.login-rule-add`, `mesh-ssh.login-rule-remove`, `mesh-ssh.login-rules` | Window when widening, live when narrowing or reading | — | — | — | — | — | Separate direct-login proof under D319. |
+| `mesh-ssh-node.host_key`, `mesh-ssh-node.configure`, `mesh-ssh-node.client`, `mesh-ssh-node.person_key` | Internal control | — | Enrolled control only | — | — | — | Preserve target control authority. |
+| `plugins.list`, `plugins.set_enabled` | Read live; feature switch uses Window | `server features` placeholder | — | — | — | — | D333's rule about turning security checks off is separate from the ordinary feature switch. |
+| `canvas.layout.apply`, `canvas.layout.initialize` | Live per-person canvas | — | — | — | — | — | No approval link. |
+| `host.facts.read`, `host.facts.configure`, `host.memory.configure` | Live host authority | Placeholder skill for enabled builds | Enrolled host dispatch | — | — | Local facts via separate bridge | No fresh passkey predicate on these descriptors. |
+| `desktop.windows`, `desktop.icon`, `desktop.session.parameters`, `desktop.session.start`, `desktop.session.stop`, `desktop.session.control`, `desktop.session.status`, `desktop.session.clock` | Live role/login rules; separate host consent where required | — | Enrolled desktop streams | — | — | Native Console work is separate | Keep the distinct host consent and login checks. |
+| `desktop.source.start`, `desktop.source.stop`, `desktop.source.windows`, `desktop.source.status`, `desktop.source.clock`, `desktop.source.icon`, `desktop.up`, `desktop.down`, `desktop.status`, `desktop.list`, `desktop.capture`, `desktop.capture.status` | Local or internal source and component controls | Node component metadata | Enrolled desktop control | — | — | OS prompt must stay local | No action tap on these descriptors. |
+| `proxy.publish`, `proxy.unpublish` | Node/CLI descriptors; Publish web work uses separate routes or mockup | `publish`, `unpublish` | Enrolled node path | No scope on the descriptors | — | — | D410 applies to node assignment. Decide service deletion separately. |
+| `secrets.role.status`, `secrets.vault.head`, `secrets.vault.get_chunk`, `secrets.vault.put_chunk`, `secrets.vault.open_read_stream`, `secrets.vault.open_write_stream` | Live role on vault operations. Unlock and key change are separate. | Separate component status metadata | — | Scope metadata on vault descriptors; not registered in the shared action handlers | — | — | Do not conflate vault unlock or key rotation with vault reads and writes. |
+
+The local CLI registry also has command-only entries. `status`, `skill`
+and `mcp` are inspection or adapter commands. `server`, `server init`,
+`server install`, `server setup-token`, `server mesh status`, `agent`,
+`uninstall`, and the
+private shim, SSH and setup helpers act under local process, OS or control
+socket authority. They have no remote CLI, key API, MCP tool or native
+action for the same operation. The macOS bridge invokes local installation
+and status commands for this Mac. Feature-gated `agent`, `backup`,
+`relay` and `ssh` component up/down/status placeholder commands do not
+execute hosted actions. Build-specific discovery aliases inherit the
+action's row above.
+
+### Proof paths outside the shared hosted catalogue
+
+| Existing entry point | Browser proof today | Local CLI | Remote CLI | API key | MCP | Native | D425 gap |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Sign in, request or widen an API key | Each approval, shows exact scopes and lifetime | — | `sign-in` uses shared code, link and QR | Public request with separate poll token; existing key cannot mint authority directly | No issuance tool | Platform sign-in or device link where supported | Keep the existing grant path. Bind a scoped request to its parent actor when one asks. |
+| Join a machine, including local root install | Each device-code approval | `up` shows code/QR or opens browser | Local device asks server; SSH bootstrap is separate above | Explicit join-scoped provisioning follows D337/D342/D343 | — | macOS setup opens server approval | Reuse existing enrollment. Keep the explicit join-key provisioning policy. |
+| `people-invite-rotate` | Each, exact invite | — | No rotate command in the People request list | — | — | — | Missing request adapter. |
+| Add a passkey; rotate recovery key | Each, exact D336 tap. The browser also derives and wraps key material. | — | — | — | — | — | Link to the existing browser flow. Keep derived material in the component that owns it. |
+| Security settings, API key inactivity lifetime | Each in `TapAction::SecuritySettings` | — | — | — | — | — | Missing request adapter. |
+| Delete own account; turn off security checks | Each by D333 | — | — | — | — | — | No shared action or complete management route found on the pin. Do not add a new operation in this slice. |
+| Root promotion for an enrolled user-mode host | Window in the promotion route, followed by target-side authorization | Local privileged setup is separate | — | — | — | — | D339 covers remote root install. Confirm whether promotion is the same action for proof before exposing it. |
+| Direct login with doubtful identity | Each by D319 | OS-direct login has its own transport | No general approval-link path traced | — | — | — | Carry the exact account, host and identity evidence for the D319 flow. |
+
+### Evidence and adjacent heads
+
+- Shared hosted resolution starts at `shared_action` in
+  [api_actions.rs](../../crates/infraternal-server/src/api_actions.rs).
+  `ActionDef::key_callable` excludes each-time descriptors before legacy
+  dispatch. `remote.ca.bootstrap` is the only each-time descriptor listed
+  by the compiled-action test. CA membership runs a separate proof despite
+  its false `fresh_passkey` flag. The actual authorizers are the start and
+  finish handlers in [ca_http.rs](../../crates/infraternal-server/src/ca_http.rs).
+- [The MCP catalogue](../../crates/infraternal/src/mcp.rs) lists seven
+  release and three Publish assignment actions. None is an each-time action.
+  J1613 later reported `f7f797271db0d377c0ada7ce1425ee26d163238d` with the
+  same catalogue and a governed HTTP 428 `approval_needed` refusal for
+  each-time calls. That refusal carries no approval URL.
+- [Device approvals](../../crates/infraternal-server/src/auth/devices.rs)
+  cap pending starts by network and globally. The short code resolves a
+  row, and the ceremony binds it to one live approver session. Approval
+  writes the audit event with the grant. The separate device poll token
+  redeems a key or an exact machine receipt. The
+  [shared page](../../apps/tracer/src/device-approval.on-demand.ts) and
+  [CLI rendering](../../crates/infraternal/src/sign_in.rs) provide the
+  existing code, link and QR path.
+- [People requests](../../crates/infraternal-server/src/auth/people_command.rs)
+  resolve usernames to fixed IDs before review. The write spends a
+  request-bound tap and rechecks key and approver authority. The pending
+  map is process-local and expires on access. The result removes the
+  finished entry before the requester can confirm delivery. The page
+  yields the key's device label, which is a label supplied when the key was
+  approved, rather than a verified device identity.
+- [SSH setup admission](../../crates/infraternal-server/src/bootstrap_api.rs)
+  and [runner](../../crates/plugins/ssh/src/bootstrap.rs) bind a live scoped
+  actor to the SSH operation. Their API-key start path has no separate
+  passkey approval for selecting root. Root mode also requires explicit user
+  consent in the [target model](../../crates/plugins/ssh/src/model.rs).
+  The source finding concerns the approval check. Install success, host
+  trust and target-side privilege were not exercised.
+- J1607 `bc8eb976a62f87b9cc91799eaf70548dcd989a38` adds `keys.list`
+  (Live) and `keys.revoke` (Live plus named confirmation and bearer dry
+  run). It keeps key issuance on device approval. Both new descriptors
+  have `fresh_passkey=false`. Their MCP exposure depends on the combined
+  registry. Native has no corresponding action on the audit base.
+- J1576 `788223a48263ba4681d84facfe41f936dee58e11` adds the configurable
+  admin window. J1576 identifies `Auth.admin_window.seconds()` and
+  `SocketHost::admin_window()` as the live readers. Its window settings
+  write uses a tap bound to the requested minutes. The planned bearer
+  refusal is HTTP 428 and needs the shared link. Key revocation follows
+  J1607's policy.
+
+## Backend handoff
+
+Use the device approval service for request admission, public-origin link
+construction, one-request WebAuthn ceremony, and bounded lifetime. Use
+the People flow's exact-target resolution and writer-side authority check
+as the pattern for executing an approved action. Move People onto the
+shared path as soon as it has equivalent receipts. Retain specialized
+finish handlers for CA, recovery and passkeys, which depend on a browser
+holding local material or performing another browser operation. The
+server owns the proof and its consumption; the requester sees the result.
+
+1. Register which **existing** actions require each-time proof, including
+   argument-dependent branches. Declare who may ask and who may approve
+   separately. Check the live requester, scope, resolved target and grant
+   before storing anything. For an ordinary scoped call keep its current
+   dispatch. For a call with no authority return the normal refusal.
+2. Store a typed action, stable target and canonical validated arguments
+   together. Hash them with a versioned domain and bind the digest and
+   request ID to the ceremony. Generate the review facts from the stored
+   command. Resolve display names on admission and execute by ID. The
+   approver should see the account, key/device label, observed requesting
+   source, exact change and expected loss. Label claimed source fields as
+   such. Never put credentials or recovery material in a link, audit row
+   or requester receipt.
+3. One row transitions through asked, approved/refused/expired, and run
+   with a terminal result. Apply source/global request caps plus an
+   account cap. A short code locates the review and cannot authorize,
+   execute, or read a receipt. Recheck the approver and requester before
+   the write, and spend the request in the same transaction as a local
+   state change. If execution crosses a node or process boundary, use
+   that handler's stable operation identity and receipt. A lost result is
+   a read of the same receipt. A retry at an uncertain external operation
+   must recover its outcome before a second write.
+4. Add an authenticated request result read. Bind it to the same session
+   or key identity and live scope used at start. Keep the bounded receipt
+   until its retention cutoff so a lost response can be retried. Reject
+   access when either authority is removed. Record expiry on access or
+   the existing activity-driven prune. Reuse device change notifications
+   where useful. Request creation, approval, removal and caller activity
+   wake the path. There is no idle worker scanning requests.
+5. Use one response shape for HTTP, CLI, MCP and native. It carries
+   `approval_needed`, an absolute configured-origin URL, a short code,
+   and a requester-side result ID. CLI and native use the same link/QR/code
+   rendering as device approval. MCP returns the fields as structured
+   data and leaves the tap to the person. The orchestrator has the
+   request for the approved variant in the one shell mockup.
+6. Review the proof boundary before release. Exercise one real request
+   with MCP, CLI and HTTP, including denial, cancel, expiry, same-key result
+   retry, revoked key, changed target grant and two concurrent requests.
+   Include a failed or lost result response in the checks. Exercise the
+   approval page on test in desktop and Mobile Safari after the mockup
+   approval.
+
+## Owner questions
+
+- **Host removal and forget.** D339 puts host removal in the browser
+  window. Today a scoped key can remove a machine and, by default, uninstall
+  the infraternal agent and erase its data. Forget cancels pending cleanup.
+  Keep the current tap policy for D425. Recommend a separate future
+  decision for the wipe option, with the named dry run kept either way.
+- **Person removal.** It already asks for an exact tap in both People
+  paths. Keep that check and include loss of sessions and personal
+  machines on the review. Confirm whether destructive admin actions
+  against another person should ever allow a different approver's account.
+  Recommend same-account approval first, with current admin checks.
+- **Publish deletion.** D410 makes node unmark an ordinary admin write.
+  Deleting a service could remove the only public URL for it. Keep node
+  unmark on the current policy. Decide service deletion when its shared
+  route is reviewed. Recommend an exact consequence preview first.
+- **Data wipe and rollback.** D410 makes release writes ordinary admin
+  actions. Rollback restores an older server database and can discard
+  updates since the copy. Keep the existing rollback plan and D400 local
+  recovery. Ask separately about a distinct remote wipe action, if one
+  becomes available. Recommend a named exact tap for irreversible data wipe
+  only after a decision.
+- **Remote root and login identity.** Should D339 approval cover promotion
+  of an existing user-mode host as well as a first remote root install?
+  Recommend treating both as one per-target owner tap and retaining local
+  OS approval. Keep D319 as a separate narrow proof for a direct connection
+  with doubtful identity.
+- **Receipt after a server restart.** An external action can finish while
+  the server is restarting or returning the result. Recommend persisting
+  bounded, non-secret receipts and reusing each handler's operation ID.
+  For a receipt containing a secret, use its existing specialized delivery
+  and retention rules. Confirm the retention for successful results and
+  whether the approver may explicitly refuse instead of closing the page.
