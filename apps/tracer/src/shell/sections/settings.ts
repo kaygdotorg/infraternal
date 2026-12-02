@@ -13,7 +13,7 @@ import { onUpdatesSource } from "../../canvas/updates/source";
 import type { SettingsPanelContext } from "../../canvas/views/settings-body.on-demand";
 import type { PaletteEntry } from "../../core-screen";
 import { onDemand } from "../../on-demand";
-import { createSearchIndex } from "../../search";
+import type { SearchIndex } from "../../search-contract";
 import { createListSearch } from "../list-search";
 import { appShellEnabled, setAppShellEnabled } from "../preferences";
 import type { MountedView, ViewContext, WindowPlacement, WindowRegistry, WindowTarget } from "../registry";
@@ -23,6 +23,8 @@ import { mountFrameMeter } from "../settings-meter";
 /** The existing signed-in Settings services and the shell's opener. */
 export interface SettingsDependencies extends SettingsPanelContext {
   readonly rows: RowsSource;
+  /** Supplied by the signed-in shell once the Rust worker is available. */
+  createSearchIndex?(): SearchIndex;
   open(target: WindowTarget, where?: WindowPlacement): void;
   refreshNavigation?(): void;
   /** The shell owns the material used at the edges of its windows. */
@@ -161,11 +163,11 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
       onSelect(id, source) { if (source === "pointer" && matchMedia("(pointer: coarse)").matches) open(id); },
       onOpen: open,
       onExit: (direction) => { if (direction === "right") open(list.selected); },
-      onType: (key) => filter.type(key),
+      onType: (key) => filter?.type(key) ?? false,
     });
     const notice = status(context.body, "");
     notice.hidden = true;
-    const filter = createListSearch(createSearchIndex, list, (query, message) => {
+    const filter = deps.createSearchIndex && createListSearch(deps.createSearchIndex, list, (query, message) => {
       notice.textContent = message || query;
       notice.hidden = !notice.textContent;
     });
@@ -188,17 +190,18 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         definitions.set("tab-bar", tabBarTarget);
         groups.push({ id: "tab-bar", items: [{ id: "tab-bar", title: "Tab bar", icon: ICONS.gear }] });
       }
-      filter.set(groups);
+      if (filter) filter.set(groups);
+      else list.set(groups, list.selected);
     };
     context.body.append(list.root);
     context.body.addEventListener("scroll", () => {
       const body = context.body;
-      if (body.scrollHeight - body.scrollTop - body.clientHeight <= 64) filter.more();
+      if (body.scrollHeight - body.scrollTop - body.clientHeight <= 64) filter?.more();
     }, { passive: true, signal: context.signal });
     const offRoutes = onRoutesSource(paint);
     const offUpdates = onUpdatesSource(paint);
     paint();
-    return { focus: () => list.focus(), dispose() { offRoutes(); offUpdates(); filter.dispose(); list.dispose(); } };
+    return { focus: () => list.focus(), dispose() { offRoutes(); offUpdates(); filter?.dispose(); list.dispose(); } };
   };
 
   registry.register({
@@ -329,10 +332,10 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
   const offEntries = deps.rows.outline?.onEntries?.(refresh);
   const offRoutes = onRoutesSource(refresh);
   const offUpdates = onUpdatesSource(refresh);
-  const stopIndex = deps.core.usePaletteIndex(createSearchIndex);
+  const stopIndex = deps.createSearchIndex && deps.core.usePaletteIndex(deps.createSearchIndex);
   return () => {
     stopProvider();
-    stopIndex();
+    stopIndex?.();
     offEntries?.();
     offRoutes();
     offUpdates();
