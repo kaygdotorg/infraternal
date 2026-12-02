@@ -427,6 +427,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
       offRoundTrip(); offSessionInventory(); offAuthorityWelcome(); authority.dispose();
       disposeAccessLeft(); disposeWaiting(); startupHints.dispose();
       appWindows.dispose(); mesh.dispose(); inventory.dispose(); sessions.dispose(); pool.dispose(); connection.dispose();
+      linkListeners.clear(); setupPendingHostIds.clear();
     };
     startHosts = () => {
       if (disposed || hostsStarted) return;

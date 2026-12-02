@@ -470,6 +470,7 @@ export function mountShell(options: ShellOptions): Shell {
       for (const { frame, offTitle } of slots.values()) { offTitle(); frame.dispose(); }
       slots.clear();
       listeners.clear();
+      destinations.clear();
       root.remove();
       delete core.stage.dataset.shell;
       delete document.documentElement.dataset.shellType;

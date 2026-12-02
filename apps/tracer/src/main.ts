@@ -5,6 +5,7 @@ import { registerSignOut } from "./sign-out";
 import { warmOfflineShell } from "./offline-cache";
 import type { DrawingIdentity } from "./offline-drawing";
 import { forgetAccountWork, sessionNotifications } from "./account-lifetime";
+import { clearAccountStorage } from "./account-storage";
 import { recordSignIn } from "./hints";
 import type { FaultyTerminal } from "../../../packages/ui/src/faulty-terminal";
 import { glitchText } from "../../../packages/ui/src/glitch";
@@ -595,6 +596,8 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   // terminal screen: the terminal specs and the probe drive that one terminal.
   const useCanvas = (!mockMode || productTestMode) && !probeMode;
   const showShell = useCanvas && appShellEnabled();
+  if (shellAccount && shellAccount !== identity.user_id) clearShellRoute();
+  shellAccount = showShell ? identity.user_id : undefined;
   const scrollbackLimit = mockMode ? testScrollbackLimit(query.get("scrollback")) : undefined;
   let screen: import("./core-screen").CoreScreen | undefined;
   // Start every signed-in module, the terminal engine and the deferred canvas styles in parallel instead of chaining them (#573).
@@ -863,6 +866,7 @@ async function showRecovery(): Promise<void> {
   const { mountRecovery } = await import("./recovery");
   currentTerminal?.dispose(); currentTerminal = undefined;
   productCanvas?.dispose(); productCanvas = undefined;
+  clearShellRoute();
   coreScreen?.dispose(); coreScreen = undefined;
   performanceProbe?.dispose(); performanceProbe = undefined;
   delete window.__tracerPerformanceProbe;
@@ -912,6 +916,15 @@ let recoveryNoticeGeneration = 0;
 let canvasPrototype: { dispose(): void } | undefined;
 /** The product canvas: Console on real sessions (a lazy chunk, loaded after sign-in). */
 let productCanvas: { dispose(): void } | undefined;
+/** The account owns the route from the start of shell loading, even before the mount is available. */
+let shellAccount: string | undefined;
+
+/** Releases the outgoing shell's current address and history cursor without adding a history entry. */
+function clearShellRoute(): void {
+  if (!shellAccount) return;
+  shellAccount = undefined;
+  if (location.hash.startsWith("#/")) history.replaceState(null, "", location.pathname + location.search);
+}
 
 /**
  * Lets go of the signed-in app and shows the sign-in screen: the terminals' connections, the canvas (with its inbox
@@ -939,6 +952,7 @@ function endSession(message = ""): void {
   canvasPrototype = undefined;
   productCanvas?.dispose();
   productCanvas = undefined;
+  clearShellRoute();
   performanceProbe?.dispose();
   performanceProbe = undefined;
   delete window.__tracerPerformanceProbe;
@@ -948,6 +962,8 @@ function endSession(message = ""): void {
   coreScreen?.dispose();
   coreScreen = undefined;
   delete window.__tracerTestDouble;
+  delete window.__tracerProductTestDouble;
+  delete window.__tracerLayoutReviewDouble;
   activeUserId = undefined;
   renderAuth(false, message);
 }
@@ -960,9 +976,14 @@ async function checkForegroundSession(): Promise<void> {
   try {
     const session = await checkSession();
     if (generation !== sessionGeneration || account !== activeUserId) return;
+    if (session && session.user_id !== account) {
+      endSession("Your sign-in changed. Sign in again to continue.");
+      clearAccountStorage(account);
+      return;
+    }
     // A delayed HTTP snapshot must not overwrite a newer WebSocket state event.
     if (session && noticeGeneration === recoveryNoticeGeneration) coreScreen?.setRecoveryPending(session.recovery_pending?.ready_at);
-    if (!session && previewProto()) { location.reload(); return; }
+    if (!session && !shellAccount && previewProto()) { location.reload(); return; }
     if (!session) endSession("Your session ended. Sign in again to reconnect.");
   } catch {
     // The session check is background housekeeping, not something the person asked for. When it

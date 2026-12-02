@@ -52,3 +52,38 @@ test("the compact dock keeps one existing mount across window steps", async ({ p
   await expect(terminal).toHaveAttribute("data-window-id", slot!);
   await expect(terminal.locator(".terminal-host")).toBeVisible();
 });
+
+test("a changed browser account releases its shell, saved drawing, and route", async ({ page }) => {
+  await page.request.post("/__mock/reset");
+  await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
+  let account = "old-account";
+  await page.route("**/auth/session", (route) => route.fulfill({ json: {
+    user_id: account, hostname: "qa", username: account, display_name: "QA account", device: "qa", fresh: 1,
+  } }));
+  await page.goto(`${fixture}#/settings/connection`);
+  await expect(page.locator(".sh-root").getByRole("heading", { name: "Connection" })).toBeVisible();
+  await page.evaluate(() => {
+    localStorage.setItem("tracer.sessions.old-account", "[]");
+    localStorage.setItem("tracer.sessions.other-account", "[]");
+  });
+  account = "new-account";
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(page.locator(".sh-root")).toHaveCount(0);
+  expect(new URL(page.url()).hash).toBe("");
+  expect(await page.evaluate(() => localStorage.getItem("tracer.sessions.old-account"))).toBeNull();
+  expect(await page.evaluate(() => localStorage.getItem("tracer.sessions.other-account"))).toBe("[]");
+});
+
+test("sign-out removes the shell route from the current history entry", async ({ page }) => {
+  await page.request.post("/__mock/reset");
+  await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
+  await page.route("**/auth/logout", (route) => route.fulfill({ json: { ok: true } }));
+  await page.goto(`${fixture}#/settings/connection`);
+  const shell = page.locator(".sh-root");
+  await expect(shell.getByRole("heading", { name: "Connection" })).toBeVisible();
+  await shell.locator(".ui-sidebar-foot-user").click();
+  await page.getByRole("menuitem", { name: "Sign out" }).click();
+  await page.locator(".ui-confirm-yes").click();
+  await expect(shell).toHaveCount(0);
+  expect(new URL(page.url()).hash).toBe("");
+});
