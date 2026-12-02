@@ -40,6 +40,7 @@ async fn published_service_removal_checks_the_window_before_forwarding() {
     exercise_publication_removal(false).await;
 }
 
+/// A publication removal queued at the embedded actor must be refused if the window closes before dispatch.
 #[tokio::test]
 async fn publication_queued_at_the_node_cannot_outlive_the_window() {
     exercise_publication_removal(true).await;
@@ -143,6 +144,7 @@ async fn exercise_publication_removal(expire_in_node_queue: bool) {
                 panic!("expired after browser admission but dispatched to the publication writer");
             }
             wire = read_client_frame(&mut browser) => wire,
+            // sleep: bound test wait for the refused node dispatch reply
             () = tokio::time::sleep(Duration::from_secs(5)) => panic!("no reply from node dispatch"),
         };
         let Frame::Result {
@@ -155,7 +157,35 @@ async fn exercise_publication_removal(expire_in_node_queue: bool) {
         };
         let body: serde_json::Value = serde_json::from_slice(json).unwrap();
         assert_eq!(body["code"], "proof_required");
+        let dispatch_rows: Vec<(Option<String>, String, String)> = sqlx::query_as(
+            "SELECT target_id,state,result FROM action_audit WHERE action_id='proxy.unpublish' AND minute IS NULL",
+        )
+        .fetch_all(&f.auth.pool)
+        .await
+        .unwrap();
+        let admission_rows: Vec<(Option<String>, String, String)> = sqlx::query_as(
+            "SELECT target_id,state,result FROM action_audit WHERE action_id='proxy.unpublish' AND minute IS NOT NULL",
+        )
+        .fetch_all(&f.auth.pool)
+        .await
+        .unwrap();
         server.abort();
+        assert_eq!(
+            admission_rows,
+            [(
+                Some("3000".to_owned()),
+                "denied".to_owned(),
+                "proof_required".to_owned()
+            )]
+        );
+        assert_eq!(
+            dispatch_rows,
+            [(
+                Some("3001".to_owned()),
+                "denied".to_owned(),
+                "proof_required".to_owned()
+            )]
+        );
         return;
     }
     client_ws_send(&mut browser, 0, &unpublish(2, renewed_input)).await;

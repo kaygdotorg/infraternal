@@ -717,6 +717,9 @@ impl EmbeddedAgent {
         admission: Option<Arc<dyn Admission>>,
     ) -> Result<Vec<u8>, AgentError> {
         if action_id.len() > 128 || input_json.len() > infraternal_plugin_api::MAX_ACTION_BYTES {
+            if let Some(admission) = admission {
+                admission.finish(Err("publish removal failed")).await;
+            }
             return Err(AgentError::Rejected);
         }
         let (reply, result) = oneshot::channel();
@@ -1357,6 +1360,7 @@ impl ActionReply {
         Ok(())
     }
 
+    /// Settle any governed publication audit and deliver the reply to the waiting caller.
     fn finish(self, result: Result<Vec<u8>, AgentError>) {
         let Self { reply, publication } = self;
         let Some(admission) = publication else {
@@ -1380,13 +1384,17 @@ fn name_removed_publication(
     #[derive(Deserialize)]
     struct Removed {
         data: RemovedPublication,
+        error: Option<serde_json::Value>,
     }
     #[derive(Deserialize)]
     struct RemovedPublication {
         port: std::num::NonZeroU16,
         hostname: String,
     }
-    let Some(removed) = reply.and_then(|json| serde_json::from_slice::<Removed>(json).ok()) else {
+    let Some(removed) = reply
+        .and_then(|json| serde_json::from_slice::<Removed>(json).ok())
+        .filter(|removed| removed.error.is_none())
+    else {
         return Err("publish removal failed");
     };
     let target = if infraternal_plugin_api::publication::valid_selector(&removed.data.hostname) {
@@ -3036,6 +3044,7 @@ where
         .map_err(<D::Error as serde::de::Error>::custom)
 }
 
+/// Enforce the maximum plugin action payload size on incoming node replies.
 fn bounded_action_result(json: Vec<u8>) -> Result<Vec<u8>, AgentError> {
     if json.len() <= infraternal_plugin_api::MAX_ACTION_BYTES {
         Ok(json)
