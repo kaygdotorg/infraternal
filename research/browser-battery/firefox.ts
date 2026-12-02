@@ -10,12 +10,19 @@ import { setTimeout as wait } from "node:timers/promises";
 import { personName, startRealServer } from "./server";
 import { openWireFront } from "./j1566-wire";
 
+/** The states that the stock Firefox driver can reproduce. */
 const scenes = ["blank", "idle-one", "idle-three", "hidden-three", "hidden-sixty", "idle-phone", "typing", "flood", "cargo", "blur"] as const;
+/** One workload used by the Firefox endpoint sampler. */
 type State = typeof scenes[number];
+/** The requested states ordered for the first trial. */
 const states = (process.env.BATTERY_STATES ?? "blank,idle-one,idle-three,hidden-three").split(",") as State[];
+/** Length of an ordinary sample in milliseconds. */
 const duration = Number(process.env.BATTERY_SECONDS ?? 600) * 1000;
+/** Number of independent Firefox sessions per selected state. */
 const trials = Number(process.env.BATTERY_TRIALS ?? 3);
+/** Kernel CPU ticks per second on the host collecting process statistics. */
 const ticks = Number(spawnSync("getconf", ["CLK_TCK"], { encoding: "utf8" }).stdout.trim());
+/** Selector for a live console window backed by the fixture's shell. */
 const terminal = '.cl[data-view="console"] .ui-window[data-status="live"]';
 if (process.platform !== "linux" || !(ticks > 0) || !Number.isFinite(duration) || duration <= 0 ||
     !Number.isInteger(trials) || trials < 1 || states.some((state) => !scenes.includes(state))) {

@@ -7,9 +7,12 @@ import { createInterface } from "node:readline";
 import { personName, startRealServer } from "./server";
 import { openWireFront } from "./j1566-wire";
 
+/** Private port forwarded from the measurement device. */
 const port = Number(process.argv[2]);
 if (!Number.isInteger(port) || port < 1024 || port > 65_535) throw new Error("Expected a private unprivileged port");
+/** The disposable real server carrying the production bundle, agent, and PTY. */
 const server = await startRealServer({ port, address: "127.0.0.2", latencyMs: 0, lean: true, remoteListen: "127.0.0.1:0" });
+/** The loopback TLS relay, kept here so startup failures can also dispose it. */
 let front: Awaited<ReturnType<typeof openWireFront>> | undefined;
 try {
   front = await openWireFront(server.origin, server.backend);

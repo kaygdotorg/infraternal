@@ -17,14 +17,23 @@ import { personName, startRealServer } from "./server";
 import { openWireFront, type TrafficTotals, type WireTotals } from "./j1566-wire";
 import { remoteFixture } from "./j1566-remote";
 
+/** Length of one ordinary sample, with a shorter override for diagnostics. */
 const seconds = Number(process.env.BATTERY_SECONDS ?? 600);
+/** Number of independent browser profiles to capture per state. */
 const trials = Number(process.env.BATTERY_TRIALS ?? 3);
+/** Supported terminal, idle, baseline, and lifecycle workloads. */
 const scenes = ["blank", "hidden-three", "idle-one", "idle-three", "idle-phone", "typing", "flood", "cargo", "blur", "reference", "hidden-sixty", "frozen-three", "discarded-three", "three-tabs"];
+/** The requested states in the order used for the first trial. */
 const selected = process.env.BATTERY_STATES?.split(",") ?? scenes.slice(0, 9);
+/** Selectors for attached console windows that can accept input. */
 const windows = '.cl[data-view="console"] .ui-window[data-status="live"]';
+/** The real terminal's input control used for active workloads. */
 const terminal = ".terminal-host textarea";
+/** Run the platform sampler without blocking timer or input delivery. */
 const execute = promisify(execFile);
+/** States that hold the measured tab in a background lifecycle state. */
 const extended = new Set(["hidden-sixty", "frozen-three", "discarded-three"]);
+/** States that require three live terminal windows in the measured tab. */
 const splitStates = new Set(["idle-three", "hidden-three", ...extended]);
 
 /** Provenance stays with each output file even when individual rows are copied. */
