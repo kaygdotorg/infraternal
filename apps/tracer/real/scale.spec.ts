@@ -19,6 +19,7 @@ import { join } from "node:path";
 import { chromium, expect, test, type CDPSession, type Page } from "playwright/test";
 import { WebSocket } from "ws";
 import { WebSocketFrameDecoder, encodeMuxedFrame, type WireFrame } from "../../../packages/protocol/src/codec";
+import { cache, watchLayout } from "./layout-observer";
 import { personName, startRealServer, type RealServer } from "./server";
 
 const ENABLED = process.env.REAL_SCALE === "1";
@@ -83,7 +84,7 @@ test.beforeAll(async () => {
     await probe.close();
   }
   const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: VIEW, deviceScaleFactor: Number(process.env.REAL_SCALE_DPR ?? 2) });
-  page = await context.newPage();
+  page = watchLayout(await context.newPage());
   page.on("console", (m) => { if (m.text().startsWith("CLOSE-REASON")) console.log(m.text()); });
   if (process.env.REAL_SCALE_TRACE === "1") await page.addInitScript(() => {
     const w = window as unknown as { __wsLog: string[] };
@@ -211,13 +212,16 @@ async function feed(cookie: string, sessionHex: string, command: string): Promis
   await new Promise((r) => socket.once("close", r));
 }
 
-/** One entry per window: the grid the page drew, as `colsxrows`. */
-const gridsInPage = (p: Page): Promise<string[]> => p.evaluate(() => [...document.querySelectorAll('.cl[data-view="console"] .ui-window .terminal-host')].map((host) => `${(host as HTMLElement).dataset.cols}x${(host as HTMLElement).dataset.rows}`));
+/** The grid each Console window drew, by the window's id: `colsxrows`. */
+const gridsInPage = (p: Page): Promise<Map<string, string>> => p.evaluate(() => [...document.querySelectorAll<HTMLElement>('.cl[data-view="console"] .ui-window')].map((card) => {
+  const host = card.querySelector<HTMLElement>(".terminal-host");
+  return [card.dataset.windowId ?? "", `${host?.dataset.cols}x${host?.dataset.rows}`] as [string, string];
+})).then((entries) => new Map(entries));
 
 /**
  * The visible size, the size the server was told and the size the program sees must be one size (#580):
- * 1. the grids the page drew equal the last Resize the server holds for each stream that is still attached, on a
- *    socket that is still open (the pairing is by set, since a window does not carry its session id in the page);
+ * 1. each window's grid equals the last Resize the server holds for the live stream of that window's own session
+ *    (window id -> session id from the saved layout -> stream; open sockets and attached streams only);
  * 2. in eight windows spread over the whole canvas, `stty size` prints the grid of the window it was typed in, and the
  *    eight answers come from eight different terminals (`tty`), so one shell is never read eight times.
  * Run it before anything else types, so the shells are idle.
@@ -225,11 +229,31 @@ const gridsInPage = (p: Page): Promise<string[]> => p.evaluate(() => [...documen
 async function checkSizesAgree(): Promise<void> {
   // sleep: a resize sent just after the last attach must reach the server before its record is read.
   await page.waitForTimeout(1500);
-  const told = server.bridges.filter((bridge) => !bridge.closed)
-    .flatMap((bridge) => [...bridge.lastResize].filter(([stream]) => !bridge.detached.includes(stream)).map(([, size]) => `${size.cols}x${size.rows}`)).sort();
-  const drawn = (await gridsInPage(page)).sort();
-  console.log(`SCALE ${LABEL} n=${N} sizes ${JSON.stringify({ drawn: drawn.length, told: told.length, distinctDrawn: [...new Set(drawn)] })}`);
-  expect(told, "the server was told each window's drawn grid").toEqual(drawn);
+  // Join, with no sorting: window id (page) -> session id (the saved layout the page sent) -> the live stream that attached it -> its last Resize.
+  const layout = (await cache(page)).canonical;
+  const sessionOf = new Map<string, string>();
+  for (const view of layout.views) if (view.layout.type === "tiled") for (const column of view.layout.columns) for (const window of column.windows) {
+    if (window.target.type === "session") sessionOf.set(window.id, window.target.id.replaceAll("-", "").toLowerCase());
+  }
+  const toldBySession = new Map<string, string>();
+  for (const bridge of server.bridges) {
+    if (bridge.closed) continue; // a closed socket's records are stale
+    for (const [stream, sessions] of bridge.attached) {
+      const size = bridge.lastResize.get(stream);
+      if (bridge.detached.includes(stream) || !size || sessions.length === 0) continue;
+      toldBySession.set(sessions.at(-1)!, `${size.cols}x${size.rows}`);
+    }
+  }
+  const drawn = await gridsInPage(page);
+  const mismatches: string[] = [];
+  for (const [windowId, grid] of drawn) {
+    const session = sessionOf.get(windowId);
+    const told = session ? toldBySession.get(session) : undefined;
+    if (told !== grid) mismatches.push(`${windowId}: drawn ${grid}, session ${session ?? "unknown"}, told ${told ?? "none"}`);
+  }
+  console.log(`SCALE ${LABEL} n=${N} sizes ${JSON.stringify({ windows: drawn.size, sessions: sessionOf.size, streams: toldBySession.size, distinctDrawn: [...new Set(drawn.values())], mismatches: mismatches.slice(0, 5) })}`);
+  expect(drawn.size, "every window is counted").toBe(N);
+  expect(mismatches, "each window's grid is the last size the server was told for its own session").toEqual([]);
   // The program's answer goes to a file the test reads: the shell runs as this user, and the check does not depend on the fixture's output recording.
   const answers = await mkdtemp(join(tmpdir(), "sz"));
   const probed: string[] = [];
