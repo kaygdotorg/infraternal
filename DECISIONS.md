@@ -6092,3 +6092,130 @@ access (#341 B19).
        infraternal on the web? i don't see the point of having in built
        functinoality to open a new tab or a windwo?" This drops the Option-click
        new window on the web.
+
+429. **Community and Enterprise, the line (owner, 2026-12-02, #643; amends D32,
+     D216, D411):** the owner agreed to the recommended option unless a quote
+     says otherwise.
+     - **"All features" is wrong.** "that's incorrect, we must make money!" The
+       wording is now: Community is the full product for one person and small
+       teams of up to six, "with unlimited hosts and tags". Enterprise is
+       control, proof and continuity for organisations. The text does not name
+       a private repository.
+     - **The rule.** One person works fully for free. Controlling other people
+       is paid. What that includes is still being settled with the owner.
+     - **Six people** stays, "but we must make it hard to remove". How is open.
+     - **The `ee` build flag** goes. An open or restricted first rule set is an
+       ordinary setting.
+     - **Screens.** Paid licence expiry and organisation "doesn't make sense
+       here" and leave the public repo. Whether a licence line stays is open.
+     - **Roles.** Owner, Admin and Member are free. Custom roles are paid.
+     - **Remote screen and server browser.** Use is free; team control is paid
+       (recording, forced view-only, approvals; shared profiles, site lists,
+       central policy). The website gets "a clear matrix".
+     - **Scale.** Running your own relays is free; managing a fleet is paid.
+       All HA stays paid (D416).
+     - **Extension.** First use is the toolbar button. A link opens in the
+       server browser on the machine chosen once per site, then remembered
+       (extends D427).
+
+430. **Community and Enterprise, round 2 (owner, 2026-12-02, #643; amends D147,
+     D235, D375; follows D411, D425, D429):** the owner agreed to the
+     recommended option unless a quote says otherwise.
+     - **Licence of the code.** "stay AGPL, we already have an enterprise tier".
+       This closes how hard the six-person limit is made (D429).
+     - **Controlling other people is paid, all nine:** forcing a rule on people;
+       groups and directory sync; approving another person's request; watching,
+       recording or replaying another person's session; hiding machines or
+       sessions from people; custom roles; long history and export; recovering
+       another person's secrets; rules for other people's devices. "please
+       clearly segrgate and make sure nothing enterprise reaches community!"
+       Live code on this list is audited first (J1639); none moves unasked.
+     - **Free:** invite, remove, Admin and Member, rules with end dates, sharing,
+       stopping a session on your own machine, "ask me first" rules.
+     - **Signing in through your own identity provider stays free** (D30,
+       "didn't we decide no oidc tax?").
+     - **Paid code is a separate program.** CE and EE builds are both published;
+       EE needs a licence before it works. A 30-day trial licence is by request.
+     - **End of a licence.** An offline licence file carries its end date, with
+       payment reminders and a deadline. After 14 days the first six people keep
+       access (D411); paid features go read-only, readable and exportable.
+     - **Who counts.** People with a passkey sign-in. Scripts, API keys, AI
+       agents and machines do not.
+     - **AI agents.** Your own agents are free; company-wide control is paid.
+     - **History.** Changes stay 90 days. Connections stay 30 days for your own;
+       an admin's view of everybody's is paid.
+     - **Reports to us** are opt-in: most used features, frame drops and traces,
+       and feedback for bug reports and new features (D281).
+     - **Order.** Enterprise earns the money. Second-admin approval and access
+       requests are built first.
+     - **Rules.** A more specific rule that does not ask beats a wider rule that
+       asks, with a warning. A removal applies now and shows offline machines
+       as pending. Asking yourself is free; someone else agreeing is paid. The
+       Owner's device signs the full set of rules.
+     - **Taps.** Promoting a machine to root: one tap per machine (D139). An API
+       key may revoke only its own account's keys, when ticked. Uninstall on the
+       machine itself needs no tap. The approval page has Refuse.
+     - **Roles of nodes.** Relay and coordinator stay separate (D416).
+     - **Secrets.** "let's get the human side working first!": import and AutoFill.
+     - **Docs** carry a matrix of what Community and Enterprise can do.
+     - **Job names** start with CE or EE.
+
+431. **Screen sharing is the umbrella name (owner, 2026-12-02, #580, #146;
+     extends D421, D427; renames "app windows" and "remote screen" for people):**
+     the feature, the machine's switch and the action in rules are called
+     **Screen sharing**. Its three kinds are **Screen** (the whole screen),
+     **App** (one app's window) and **Browser** (the server browser). They open
+     in Console beside terminals. Older decisions keep their words.
+
+432. **Secrets import, screen sharing, the browser, two paths, shell answers
+     (owner, 2026-12-02, #609, #223, #580, #140, #686, #691, #643; amends D292,
+     D422, D426, D427, D428):** the owner agreed to the recommended option
+     unless a quote says otherwise.
+     - **Secrets import.** The ZIP reader is rawzip 0.5.3 with the decompressor
+       already in the product, plus our own checks (duplicate names, overlapping
+       entries, limits). A real import locks its memory and refuses when the
+       system refuses the lock.
+     - **VNC to a machine without our agent.** When the line drops after Secrets
+       locked, the person unlocks again before it reconnects ("agreed but how do
+       we associate one with the other?", still to be answered). An open session
+       stays open when Secrets locks. Text clipboard is automatic under its own
+       permission (amends the Send and Get of D292).
+     - **macOS first.** "please just target in-built macos screen sharing for
+       now". A dropped viewer: "we should make it extremely easy, with auto
+       reconnect".
+     - **Server browser.** Private Wayland with VP9 is the direction: "i think we
+       should measure a bit more though before fully deciding since a lot of
+       people would love to run browsers on vpses or headless machines".
+     - **Two paths.** "relay or direct should be the two paths and relays are
+       e2ee". The path through the server is deleted once every client we ship
+       works directly and nobody fell back for 14 days. While a machine cannot
+       be reached, sign-out ends its open connection when it is reachable again
+       or the pass runs out.
+     - **Approvals.** Deleting a published service needs only the admin window.
+       A release rollback is not a wipe (D410).
+     - **Workspaces.** After a restore (D295) the restored view opens and offers
+       this device's newer edits for recovery.
+     - **Floating terminal (amends D428).** No animation for keyboard actions:
+       "'keyboard picks open at once' is correct". The dock key is Ctrl+Shift+`,
+       rebindable. Its place is remembered per narrow and wide window.
+     - **Headings (clarifies D424, D427).** An information page shows its H1
+       under the pill at the top. While scrolling, "the pill should get replaced
+       by the header" (no text change inside the pill); "only scrolling all the
+       way to the top should restore the pill". The H1 at the top behaves
+       "exactly like the machine pill though: drag and drop, overflow menu,
+       etc".
+     - **Blur.** "the blur band is too long vertically, can we make the
+       progressive blur more like iOS 26 and less like iOS 27".
+     - **Backgrounds (amends D426).** Shaders get their own tab. "shaders should
+       be always moving and an info panel should appear that it results in
+       increased usage with a toggle that says 'Animate only on power'". "there
+       should also be an option to add/upload pictures."
+     - **Cheat sheet** (Cmd+/ or ?): it must not morph back to the top when it
+       closes.
+     - **Port.** "please make sure that the port is faithful to the mockup by
+       auditing as previously mentioned".
+     - **Docs-only changes** keep the full gate for now.
+     - **Editions (D430).** Approving a device by a tap is free; automatic
+       approval is paid. Sending events is paid. Personal keys are free;
+       organisation keys are paid (that concept does not exist yet). The device
+       health notice is free; rules on it are paid.
