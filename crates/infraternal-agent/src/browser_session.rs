@@ -886,7 +886,10 @@ mod tests {
             .map(|idx| u8::try_from(idx % 251).unwrap())
             .collect();
         let segments = sender.encode_message(&payload).expect("encode 4 MiB");
-        assert_eq!(segments.len(), MAX_MESSAGE_BYTES / MAX_SEGMENT_PAYLOAD);
+        assert_eq!(
+            segments.len(),
+            MAX_MESSAGE_BYTES.div_ceil(MAX_SEGMENT_PAYLOAD)
+        );
 
         let mut completed = None;
         for seg in &segments {
