@@ -4,7 +4,7 @@ import { extension, hostGrant, origin, type Port } from "./browser";
 import { EXTENSION_CHANNEL, isMuxBuffer, isProfileId, readRequest, record, requestLane, type Request } from "./channel";
 import { openExtensionPeer } from "./engine";
 import { ExtensionPeer } from "./peer";
-import { createProfile, readProfile, saveProfile, sign } from "./profile";
+import { createProfile, readProfile, saveProfile, sign, type Profile } from "./profile";
 
 /** Stop callbacks for open and still-admitting terminal ports. */
 const terminals = new Map<() => void, string>();
@@ -131,6 +131,8 @@ function accept(port: Port): void {
     port.disconnect();
     return;
   }
+  const approvedOrigin = origin;
+  const approvedGrant = hostGrant;
 
   let current: ExtensionPeer | undefined;
   let confirm: ((id: string) => void) | undefined;
@@ -182,11 +184,11 @@ function accept(port: Port): void {
         await profileChange;
         const profile = await readProfile();
         signal.throwIfAborted();
-        if (profile?.id !== id || profile.paused || !(await extension.permissions.contains(hostGrant))) {
+        if (profile?.id !== id || profile.paused || !(await extension.permissions.contains(approvedGrant))) {
           throw new Error("Browser profile is paused or disconnected");
         }
         signal.throwIfAborted();
-        return openExtensionPeer(origin, ticket, (body) => sign(profile, origin, "lease", ticket, body), signal);
+        return openExtensionPeer(approvedOrigin, ticket, (body) => sign(profile, approvedOrigin, "lease", ticket, body), signal);
       }, (event) => {
         if (event.type === "closed") {
           if (!closed && lane) active[lane]--;
@@ -222,7 +224,7 @@ function accept(port: Port): void {
           void changeProfile(async () => {
             signal.throwIfAborted();
             const active = await readProfile();
-            if (active?.publicKey !== profile.publicKey || active.id) throw new Error("Browser profile changed");
+            if (!active || active.publicKey !== profile.publicKey || active.id) throw new Error("Browser profile changed");
             await saveProfile(profile, signal);
             return { id, paused: false };
           }).then(
