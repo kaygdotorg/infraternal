@@ -61,7 +61,7 @@ test.beforeAll(async () => {
   if (!ENABLED) return;
   server = REMOTE
     ? { origin: REMOTE, backend: "", bridges: [], token: process.env.REAL_REMOTE_TOKEN ?? "", binary: "", dispose: async () => undefined }
-    : await startRealServer({ lean: true, timedControls: true });
+    : await startRealServer({ lean: process.env.REAL_SCALE_LEAN !== "0", timedControls: true });
   const browser = await chromium.launch(GPU
     ? { channel: "chromium", args: ["--disable-renderer-backgrounding"] }
     : { args: ["--disable-renderer-backgrounding", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", ...(process.env.REAL_SCALE_ARGS ?? "").split(" ").filter(Boolean)] });
@@ -147,6 +147,7 @@ const live = () => server.bridges.filter((b) => !b.closed);
 /**
  * Server-side open latency: the browser's `ssh.session.open` call to the server's answer on the same call id.
  * It separates the host's time to start a shell from the page's own mount-to-attach time.
+ * The lean fixture skips answers on the control stream, so this needs `REAL_SCALE_LEAN=0` (it records output, so keep it out of benchmark runs).
  */
 function openLatencies(): number[] {
   const out: number[] = [];
