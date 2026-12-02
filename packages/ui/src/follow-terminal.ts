@@ -504,16 +504,27 @@ export function createFollowTerminal(host: FollowTerminalHost): FollowTerminal {
       shield.style.cursor = getComputedStyle(handle).cursor;
       shield.hidden = false;
       const startX = event.clientX, startY = event.clientY, from = { ...rect }, b = bounds(), l = limits();
-      const onMove = (move: PointerEvent): void => {
-        rect = resizeRect(edge, from, move.clientX - startX, move.clientY - startY, b, l);
+      // One size per animation frame, whatever the pointer's rate: each size lays the terminal out once (#691, D427).
+      let frame = 0, last: PointerEvent | undefined;
+      const apply = (): void => {
+        cancelAnimationFrame(frame);
+        frame = 0;
+        if (!last) return;
+        rect = resizeRect(edge, from, last.clientX - startX, last.clientY - startY, b, l);
+        last = undefined;
         panel.style.width = `${Math.round(rect.w)}px`;
         panel.style.height = `${Math.round(rect.h)}px`;
         panel.style.transform = `translate(${Math.round(rect.x)}px, ${Math.round(rect.y)}px)`;
+      };
+      const onMove = (move: PointerEvent): void => {
+        last = move;
+        frame ||= requestAnimationFrame(apply);
       };
       const onEnd = (): void => {
         handle.removeEventListener("pointermove", onMove);
         handle.removeEventListener("pointerup", onEnd);
         handle.removeEventListener("pointercancel", onEnd);
+        apply();
         shield.hidden = true;
         remember();
         emit();
