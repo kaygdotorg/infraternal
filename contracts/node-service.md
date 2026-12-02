@@ -35,7 +35,10 @@ Words: the **grant key** signs. A **permission** is the signed statement. A
 - No other certificate the CA signs carries this name. A node accepts a
   permission only from an Ed25519 certificate whose one name is this. Host,
   server and relay certificates never have it. The extended key usage keeps the
-  grant key unusable for TLS.
+  grant key unusable for TLS. A node checks the constraints on the certificate's
+  own bytes: not a CA, and exactly one extended key usage, document signing. A
+  certificate that adds a TLS usage, or has none, is not a grant key. The
+  coordinator runs the same check on every certificate it issues.
 
 ## 2. The permission
 

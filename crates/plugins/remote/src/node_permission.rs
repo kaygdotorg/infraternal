@@ -278,13 +278,23 @@ pub fn verify(bytes: &[u8], roots: &[X509], host: Uuid, now: u64) -> Result<Perm
 }
 
 /// Whether `certificate` is a grant key of one of `roots`, valid at `now`:
-/// an Ed25519 leaf with exactly one subject alternative name, [`GRANT_KEY_URI`].
+/// an Ed25519 leaf that is not a CA, whose only extended key usage is
+/// [`GRANT_KEY_USAGE_OID`], with exactly one subject alternative name,
+/// [`GRANT_KEY_URI`].
+///
+/// The usage is checked on the certificate's own bytes, because the TLS library
+/// shows only the usages it knows by name and would pass a certificate that
+/// carries document signing next to a TLS usage. This is also the issuer's check
+/// on what it just signed, so a regression cannot pass both ends.
 ///
 /// # Errors
 /// [`Refused::GrantKey`] for anything else, including every other certificate
 /// the same CA signs.
 pub fn verify_grant_key(certificate: &X509, roots: &[X509], now: u64) -> Result<(), Refused> {
     let refused = |_| Refused::GrantKey;
+    if !has_grant_key_constraints(&certificate.to_der().map_err(refused)?) {
+        return Err(Refused::GrantKey);
+    }
     let names = certificate.subject_alt_names().ok_or(Refused::GrantKey)?;
     if names.len() != 1 || names.get(0).and_then(GeneralNameRef::uri) != Some(GRANT_KEY_URI) {
         return Err(Refused::GrantKey);
@@ -311,6 +321,84 @@ pub fn verify_grant_key(certificate: &X509, roots: &[X509], now: u64) -> Result<
     } else {
         Err(Refused::GrantKey)
     }
+}
+
+/// `basicConstraints` (2.5.29.19) as DER object identifier content.
+const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
+/// `extKeyUsage` (2.5.29.37) as DER object identifier content.
+const OID_EXTENDED_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
+/// A `basicConstraints` value that says "not a CA": an empty sequence, because
+/// `cA` defaults to false and DER leaves a default out.
+const NOT_A_CA: &[u8] = &[0x30, 0x00];
+/// An `extKeyUsage` value that lists only [`GRANT_KEY_USAGE_OID`]
+/// (1.3.6.1.5.5.7.3.36): a sequence of one eight-byte object identifier.
+const ONLY_DOCUMENT_SIGNING: &[u8] = &[
+    0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x24,
+];
+
+/// Split one DER element off the front of `bytes`: its tag, its content and
+/// what follows. `None` for anything but a well-formed definite length.
+fn der_element(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = bytes.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (length, rest) = if first < 0x80 {
+        (usize::from(first), rest)
+    } else {
+        let count = usize::from(first & 0x7f);
+        if count == 0 || count > 4 || rest.len() < count {
+            return None;
+        }
+        let (digits, rest) = rest.split_at(count);
+        let length = digits
+            .iter()
+            .fold(0_usize, |sum, digit| (sum << 8) | usize::from(*digit));
+        (length, rest)
+    };
+    (rest.len() >= length).then(|| (tag, &rest[..length], &rest[length..]))
+}
+
+/// The value of the one extension of `der` (a certificate) whose identifier is
+/// `oid`: `None` when it is missing, repeated or the certificate is malformed.
+fn extension_value<'a>(der: &'a [u8], oid: &[u8]) -> Option<&'a [u8]> {
+    let (_, certificate, _) = der_element(der)?;
+    let (_, mut fields, _) = der_element(certificate)?;
+    // The extensions are the `[3]` element of the signed part.
+    let extensions = loop {
+        let (tag, content, rest) = der_element(fields)?;
+        if tag == 0xa3 {
+            break content;
+        }
+        fields = rest;
+    };
+    let (_, mut list, _) = der_element(extensions)?;
+    let mut found = None;
+    while !list.is_empty() {
+        let (_, extension, rest) = der_element(list)?;
+        list = rest;
+        let (tag, name, rest) = der_element(extension)?;
+        if tag != 0x06 || name != oid {
+            continue;
+        }
+        // An optional `critical` flag sits between the name and the value.
+        let (tag, content, rest) = der_element(rest)?;
+        let (tag, content) = if tag == 0x01 {
+            let (tag, content, _) = der_element(rest)?;
+            (tag, content)
+        } else {
+            (tag, content)
+        };
+        if tag != 0x04 || found.replace(content).is_some() {
+            return None;
+        }
+    }
+    found
+}
+
+/// Whether the certificate in `der` says it is not a CA and may only sign
+/// documents, as every grant key does.
+fn has_grant_key_constraints(der: &[u8]) -> bool {
+    extension_value(der, OID_BASIC_CONSTRAINTS) == Some(NOT_A_CA)
+        && extension_value(der, OID_EXTENDED_KEY_USAGE) == Some(ONLY_DOCUMENT_SIGNING)
 }
 
 /// The bytes a client signs to show it holds the permitted key, bound to one

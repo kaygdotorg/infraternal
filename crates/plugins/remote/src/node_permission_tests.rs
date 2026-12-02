@@ -143,6 +143,102 @@ fn other_certificates_of_the_same_ca_never_sign_a_permission() {
     }
 }
 
+/// A certificate whose constraints differ from the contract's is not a grant key,
+/// even when its name, key type and chain are right: it must not be a CA, and its
+/// only extended key usage must be document signing, so that no key the CA
+/// issues for TLS or for issuing can ever sign a permission (contracts/node-service.md §1).
+#[test]
+fn a_certificate_with_other_constraints_is_not_a_grant_key() {
+    let fixture = Fixture::new();
+    let host = Uuid::new_v4();
+    let permission = fixture.permission(host);
+    let signing = GRANT_KEY_USAGE_OID;
+    let shapes: [(&str, node_fixtures::Shape<'_>); 8] = [
+        (
+            "a CA",
+            node_fixtures::Shape {
+                ca: true,
+                usages: &[signing],
+            },
+        ),
+        (
+            "no extended key usage",
+            node_fixtures::Shape {
+                ca: false,
+                usages: &[],
+            },
+        ),
+        (
+            "server authentication added",
+            node_fixtures::Shape {
+                ca: false,
+                usages: &[signing, "serverAuth"],
+            },
+        ),
+        (
+            "client authentication added",
+            node_fixtures::Shape {
+                ca: false,
+                usages: &[signing, "clientAuth"],
+            },
+        ),
+        (
+            "any usage added",
+            node_fixtures::Shape {
+                ca: false,
+                usages: &[signing, "anyExtendedKeyUsage"],
+            },
+        ),
+        (
+            "another unknown usage added",
+            node_fixtures::Shape {
+                ca: false,
+                usages: &[signing, "1.3.6.1.4.1.99999.1"],
+            },
+        ),
+        (
+            "server authentication only",
+            node_fixtures::Shape {
+                ca: false,
+                usages: &["serverAuth"],
+            },
+        ),
+        (
+            "another unknown usage only",
+            node_fixtures::Shape {
+                ca: false,
+                usages: &["1.3.6.1.4.1.99999.1"],
+            },
+        ),
+    ];
+    for (what, shape) in shapes {
+        let signer = node_fixtures::shaped_leaf(&fixture.ca, shape, &[GRANT_KEY_URI], -60, 86_400);
+        let bytes = signed_by(&permission, &signer);
+        assert_eq!(
+            fixture.verify(&bytes, host, now()),
+            Err(Refused::GrantKey),
+            "{what}"
+        );
+        assert_eq!(
+            verify_grant_key(
+                &signer.certificate,
+                std::slice::from_ref(&fixture.ca.certificate),
+                now()
+            ),
+            Err(Refused::GrantKey),
+            "{what}"
+        );
+    }
+    // The shape the contract describes is admitted.
+    let signer = node_fixtures::grant_key(&fixture.ca);
+    verify_grant_key(
+        &signer.certificate,
+        std::slice::from_ref(&fixture.ca.certificate),
+        now(),
+    )
+    .unwrap();
+}
+
 /// An expired or not-yet-valid grant key is refused.
 #[test]
 fn an_expired_or_not_yet_valid_grant_key_is_refused() {

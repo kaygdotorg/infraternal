@@ -64,6 +64,17 @@ pub fn root() -> Identity {
     }
 }
 
+/// How a fixture leaf deviates from the usual shape, for tests that must show a
+/// certificate with a wrong constraint is refused.
+#[derive(Clone, Copy, Debug)]
+pub struct Shape<'a> {
+    /// Whether the basic constraints say the leaf is itself a CA.
+    pub ca: bool,
+    /// The extended key usages, each `serverAuth`, `clientAuth` or a dotted OID.
+    /// Empty leaves the extension out altogether.
+    pub usages: &'a [&'a str],
+}
+
 /// An Ed25519 leaf of `ca` with extended key usage `usage` and the given URI
 /// names, valid from `start` to `end` seconds relative to now.
 ///
@@ -71,6 +82,30 @@ pub fn root() -> Identity {
 /// Panics if the certificate or its key cannot be constructed.
 #[must_use]
 pub fn leaf(ca: &Identity, usage: &str, uris: &[&str], start: i64, end: i64) -> Identity {
+    shaped_leaf(
+        ca,
+        Shape {
+            ca: false,
+            usages: &[usage],
+        },
+        uris,
+        start,
+        end,
+    )
+}
+
+/// Like [`leaf`], with the basic constraints and key usages chosen by `shape`.
+///
+/// # Panics
+/// Panics if the certificate or its key cannot be constructed.
+#[must_use]
+pub fn shaped_leaf(
+    ca: &Identity,
+    shape: Shape<'_>,
+    uris: &[&str],
+    start: i64,
+    end: i64,
+) -> Identity {
     let key = PKey::generate_ed25519().unwrap();
     let mut name = X509NameBuilder::new().unwrap();
     name.append_entry_by_text("CN", "node fixture leaf")
@@ -84,8 +119,12 @@ pub fn leaf(ca: &Identity, usage: &str, uris: &[&str], start: i64, end: i64) -> 
     cert.set_pubkey(&key).unwrap();
     cert.set_not_before(&at(start)).unwrap();
     cert.set_not_after(&at(end)).unwrap();
-    cert.append_extension(BasicConstraints::new().critical().build().unwrap())
-        .unwrap();
+    let mut constraints = BasicConstraints::new();
+    constraints.critical();
+    if shape.ca {
+        constraints.ca();
+    }
+    cert.append_extension(constraints.build().unwrap()).unwrap();
     cert.append_extension(
         KeyUsage::new()
             .critical()
@@ -94,8 +133,13 @@ pub fn leaf(ca: &Identity, usage: &str, uris: &[&str], start: i64, end: i64) -> 
             .unwrap(),
     )
     .unwrap();
-    cert.append_extension(ExtendedKeyUsage::new().other(usage).build().unwrap())
-        .unwrap();
+    if !shape.usages.is_empty() {
+        let mut usages = ExtendedKeyUsage::new();
+        for usage in shape.usages {
+            usages.other(usage);
+        }
+        cert.append_extension(usages.build().unwrap()).unwrap();
+    }
     let mut names = SubjectAlternativeName::new();
     for uri in uris {
         names.uri(uri);
