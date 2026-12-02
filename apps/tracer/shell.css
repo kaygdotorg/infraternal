@@ -102,6 +102,11 @@
   .sh-root .ui-capsule:not([hidden]):has(> :nth-child(2)) ~ .ui-window-actions[data-collapsible] > .ui-window-action.ui-window-more { display: grid; }
 }
 .sh-root .ui-window-actions { gap: 0; padding-inline: var(--sh-space-2); }
+/* A previewed window: its title is in italics and the header says what keeps it. */
+.sh-keep { display: none; flex: none; margin-left: auto; color: var(--ui-text-secondary); font: var(--sh-type-detail); }
+.sh-root .ui-window[data-preview] .sh-keep { display: inline; }
+.sh-root .ui-window[data-preview] :is(.ui-window-title, .ui-window-session) { font-style: italic; }
+.sh-root .ui-window[data-preview] .ui-capsule { margin-left: 0; }
 .sh-root .ui-window-action { width: var(--sh-icon-button); height: var(--sh-icon-button); }
 .sh-root :is(.ui-window-action, .ui-window-mark) svg.is-line, .sh-root .ui-window-action svg { width: var(--sh-icon); height: var(--sh-icon); stroke-width: var(--sh-stroke); }
 :root[data-shell-type] .ui-window-menu-item svg { stroke-width: var(--sh-stroke); }

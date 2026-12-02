@@ -9,6 +9,11 @@ import { TICK_PATH } from "./tick";
 export const ICONS = {
   search: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/>',
   views: '<rect x="3.5" y="4" width="17" height="6" rx="2"/><rect x="3.5" y="14" width="7.5" height="6" rx="2"/><rect x="14" y="14" width="6.5" height="6" rx="2"/>',
+  restart: '<path d="M19.5 12a7.5 7.5 0 1 1-2.4-5.5"/><path d="M19.5 4.5v4h-4"/>',
+  wider: '<path d="M4 12h16M8 8l-4 4 4 4M16 8l4 4-4 4"/>',
+  narrower: '<path d="M3 12h6M21 12h-6M6 9l3 3-3 3M18 9l-3 3 3 3"/>',
+  up: '<path d="m5 15 7-7 7 7"/>',
+  down: '<path d="m5 9 7 7 7-7"/>',
   previous: '<path d="M15 5l-7 7 7 7"/>',
   next: '<path d="M9 5l7 7-7 7"/>',
   // The canvas: a rounded plane with the dots of its backdrop. The canvas lock toggle draws it, and adds the lock badge when on.

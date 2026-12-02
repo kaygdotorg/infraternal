@@ -211,3 +211,26 @@ test("a sideways swipe over any window moves the row and settles on a column", a
     return el.scrollLeft > 60 && ([...el.querySelectorAll(".sh-column")].some((c) => Math.abs(c.getBoundingClientRect().left - start) < 14) || el.scrollLeft >= el.scrollWidth - el.clientWidth - 1);
   })).toBe(true);
 });
+
+test("the keys go to a window, move it and put the layout back", async ({ page }) => {
+  await open(page, 1440, "#/mesh");
+  await page.locator(".ui-grouped-row").first().click();
+  const windows = page.locator(".sh-column > .ui-window:visible");
+  await expect(windows).toHaveCount(2);
+  const names = (): Promise<string[]> => page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".sh-column > .ui-window")].filter((w) => w.getClientRects().length)
+    .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left).map((w) => w.querySelector(".ui-window-host")!.textContent!));
+  const before = await names();
+  await windows.first().locator(".ui-grouped-row").first().focus();
+  await page.keyboard.press("Control+Shift+Alt+ArrowRight");
+  await expect.poll(names).toEqual([...before].reverse());
+  // The moved window kept the keys, so the other one is now on its left.
+  await page.keyboard.press("Control+Shift+ArrowLeft");
+  await expect.poll(() => page.evaluate(() => document.activeElement?.closest(".ui-window")?.querySelector(".ui-window-host")?.textContent)).toBe(before[1]);
+  await page.locator(".ui-window[data-active] .ui-window-pill").click();
+  for (const name of ["Copy link", "Make wider", "Make narrower", "Reset layout", "Close window"]) await expect(page.getByRole("menuitem", { name })).toBeVisible();
+  await page.getByRole("menuitem", { name: "Reset layout" }).click();
+  await expect(windows).toHaveCount(1);
+  await expect(page.locator(".ui-anchored-popover")).toHaveCount(0);
+  await page.keyboard.press("Control+Shift+Backslash");
+  await expect(page.locator(".sh-root[data-sidebar-closed]")).toHaveCount(1);
+});

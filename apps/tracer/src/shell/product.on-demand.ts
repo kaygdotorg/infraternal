@@ -187,6 +187,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       open: (where: import("./registry").WindowPlacement) => mounted.open(target, where),
     })),
     { group: "Machines", title: "Add hosts", label: "Add hosts", hint: "", glyph: "+", open: (where) => mounted.open(addHostTarget, where) },
+    ...(mounted.phone() ? [] : mounted.commands().map(({ label, icon, run }) => ({ group: "Window", title: label, label, hint: "this window", glyph: "", icon, open: run }))),
     ...(quick?.available() ? [{ group: "Console", title: "Quick Terminal", label: "Quick Terminal", hint: "", glyph: "›", open: () => quick?.toggle("keyboard") }] : []),
   ]);
   phone.update();

@@ -38,6 +38,8 @@ export interface WindowFrame {
   focus(): void;
   capture(active: boolean): void;
   present(active: boolean, visible: boolean): void;
+  /** Marks a window that is only looked at: its title is in italics and the header says what keeps it. */
+  setPreview(on: boolean): void;
   /** Shows whether the window covers the app: the maximise button then restores it. */
   setMaximised(on: boolean): void;
   dispose(): void;
@@ -62,7 +64,11 @@ export function createWindowFrame(
   card.root.dataset.flat = "";
   const pill = createTitlePill(card, definition.title);
   const toolbar = createToolbarCapsule("Item actions");
+  const keep = document.createElement("span");
+  keep.className = "sh-keep";
+  keep.textContent = "Return keeps";
   card.header.insertBefore(toolbar.root, card.header.querySelector(".ui-window-actions"));
+  card.header.insertBefore(keep, toolbar.root);
   const page = document.createElement("div");
   page.className = "sh-body";
   page.dataset.kind = definition.interactive ? "live" : definition.kind;
@@ -235,6 +241,7 @@ export function createWindowFrame(
       active = nextActive;
       visible = nextVisible;
     },
+    setPreview(on) { card.root.toggleAttribute("data-preview", on); },
     setMaximised(on) {
       if (card.root.hasAttribute("data-maximised") === on) return;
       card.root.toggleAttribute("data-maximised", on);
