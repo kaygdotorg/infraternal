@@ -328,4 +328,4 @@ export function createShellLayout(): ShellLayout {
   };
 }
 
-export { mountShellStrip, type ShellStrip, type StripHost } from "./window-strip";
+export { mountShellStrip, type ShellStrip, type StripHost } from "./window-strip.on-demand";

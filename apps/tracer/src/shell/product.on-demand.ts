@@ -13,11 +13,11 @@ import type { MeshSource } from "../canvas/mesh/source";
 import { mountShell, sectionLabel, type Shell } from "./index";
 import { createShellLayout } from "./layout";
 import { createWindowRegistry } from "./registry";
-import type { AddHostServices } from "./sections/add-host";
+import type { AddHostServices } from "./sections/add-host.on-demand";
 import { registerDocs } from "./sections/docs";
 import { registerConnection, type ConnectionSource } from "./sections/connection";
-import type { ConsoleServices } from "./sections/console";
-import type { QuickTerminalController } from "./sections/quick-terminal";
+import type { ConsoleServices } from "./sections/console.on-demand";
+import type { QuickTerminalController } from "./sections/quick-terminal.on-demand";
 import { bindWorkspaceTransport, createWorkspaceCommands, createWorkspaceMenus, type EncryptedWorkspaceBinding } from "./workspaces";
 
 /** Account-owned product dependencies. Both surfaces use one socket and session inventory. */
@@ -72,10 +72,10 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     { addHostTarget, registerAddHosts }, { consoleNavigation, registerConsole },
     { meshNavigation, registerMesh }, { mountQuickTerminal, paletteAnchor }, { registerSettings }, { mountShellPhone }, { mountShellStrip },
   ] = await Promise.all([
-    import("./appearance"), import("./backdrop.on-demand"),
-    import("./sections/add-host"), import("./sections/console"),
-    import("./sections/mesh"), import("./sections/quick-terminal"), import("./sections/settings"),
-    import("./phone"), import("./window-strip"),
+    import("./appearance.on-demand"), import("./backdrop.on-demand"),
+    import("./sections/add-host.on-demand"), import("./sections/console.on-demand"),
+    import("./sections/mesh.on-demand"), import("./sections/quick-terminal.on-demand"), import("./sections/settings.on-demand"),
+    import("./phone.on-demand"), import("./window-strip.on-demand"),
   ]);
   if (isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
   const { core, connection, mesh } = services;

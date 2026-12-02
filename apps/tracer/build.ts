@@ -107,6 +107,7 @@ const outputs = Object.fromEntries(Object.entries((build as unknown as { metafil
 const classes = classifyChunks(outputs);
 // Splitting the Paper texture can leave an empty Bun chunk with no importers.
 // Drop only unreachable empty files. The transfer gate still rejects any unclassified code.
+/** All runtime chunks known to the transfer gate. */
 const classified = new Set([...classes.critical, ...classes.deferred, ...classes.onDemand]);
 for (const output of build.outputs) {
   const name = output.path.split("/").at(-1)!;

@@ -54,7 +54,7 @@ import { createProductRows } from "./settings-rows/product-source";
 import type { CanvasStore } from "./model/store";
 import { FORMAT, VERSION, type CanvasDocument } from "./model/schema";
 import type { ConnectionSnapshot } from "../shell/sections/connection";
-import type { HostSetupHandoffs } from "../shell/sections/add-host";
+import type { HostSetupHandoffs } from "../shell/sections/add-host.on-demand";
 import type { EncryptedWorkspaceBinding } from "../shell/workspaces";
 import { watchPendingNotice } from "./pending-notice";
 import { mountStartupNotice, startupProblem, watchStartup } from "./startup-notice";

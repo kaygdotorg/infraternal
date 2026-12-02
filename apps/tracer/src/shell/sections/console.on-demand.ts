@@ -17,7 +17,7 @@ import { suffixRoute } from "../route";
 import { consoleTarget, isConsoleHostId, newTerminalTarget, terminalIdentity, terminalRoute, terminalTarget } from "./console-targets";
 import { consoleHosts, mountTerminal, type TerminalServices } from "./console-terminal";
 import { registerDesktopWindows } from "./desktop-windows";
-import type { HostSetupHandoffs } from "./add-host";
+import type { HostSetupHandoffs } from "./add-host.on-demand";
 
 /** Signed-in services shared with the existing product, scoped to the account. */
 export interface ConsoleServices extends TerminalServices {

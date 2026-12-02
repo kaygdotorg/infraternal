@@ -21,7 +21,7 @@ import { appShellEnabled } from "../preferences";
 import { setAppShellEnabled } from "../preferences.on-demand";
 import type { MountedView, ViewContext, WindowPlacement, WindowRegistry, WindowTarget } from "../registry";
 import { suffixRoute } from "../route";
-import { quickTerminalEnabled, setQuickTerminalEnabled } from "./quick-terminal";
+import { quickTerminalEnabled, setQuickTerminalEnabled } from "./quick-terminal.on-demand";
 import { mountFrameMeter } from "../settings-meter";
 
 /** The existing signed-in Settings services and the shell's opener. */

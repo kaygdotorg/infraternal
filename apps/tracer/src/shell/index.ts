@@ -18,7 +18,7 @@ import type { ShellDestination, ShellLayout, ShellPlace, ShellWindow } from "./l
 import type { WindowPlacement, WindowRegistry, WindowTarget } from "./registry";
 import { formatAddress, parseAddress, type ShellAddress } from "./route";
 import { createShellSidebar, type RowSource } from "./sidebar";
-import type { ShellStrip } from "./window-strip";
+import type { ShellStrip } from "./window-strip.on-demand";
 
 /** A registered entry displayed in navigation and Search. */
 export interface NavigationTarget {

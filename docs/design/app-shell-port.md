@@ -47,10 +47,10 @@ All paths below are relative to `apps/tracer/src/shell/` unless stated.
 | `registry.ts`, `route.ts` | J1616 | Window definitions, hash codec, browser history |
 | `product.on-demand.ts` | J1616 | Opt-in composition using the existing signed-in services |
 | `index.ts`, `frame.ts`, `title-pill.ts`, `sidebar.ts` | J1616 | Signed-in mount and teardown, window slots and heading, sidebar, shared controls |
-| `sections/console.ts` | J1617 | Session inventory and live terminal, app and screen mounts |
-| `sections/mesh.ts` | J1618 | Nodes, rules and guided flows using existing permissions |
-| `sections/settings.ts` | J1619 | Live settings catalog, appearance and palette adapters |
-| `layout.ts`, `workspaces.ts`, `phone.ts` | J1620 | Layout adapter, encrypted sync, workspace commands and phone gestures |
+| `sections/console.on-demand.ts` | J1617 | Session inventory and live terminal, app and screen mounts |
+| `sections/mesh.on-demand.ts` | J1618 | Nodes, rules and guided flows using existing permissions |
+| `sections/settings.on-demand.ts` | J1619 | Live settings catalog, appearance and palette adapters |
+| `layout.ts`, `workspaces.ts`, `phone.on-demand.ts` | J1620 | Layout adapter, encrypted sync, workspace commands and phone gestures |
 | `sections/connection.ts` | J1616 | Connection status and live path from the existing transport |
 | `packages/ui` | J1616 | Shared preview components and styles, with tests and usage docs |
 
@@ -97,11 +97,20 @@ interface WindowDefinition {
   readonly title: string;
   readonly icon: string; // Trusted shared icon markup.
   readonly route?: WindowRoute;
+  readonly shareable?: false;
+  readonly order?: number;
+  readonly list?: string;
+  readonly landing?: boolean;
+  readonly phoneOnly?: boolean;
   readonly persist?: boolean;
   readonly interactive?: boolean;
+  readonly ownHeading?: boolean;
+  readonly splitTarget?: (ref: string) => WindowTarget;
   readonly navigation?: () => string | undefined;
   mount(context: ViewContext): MountedView | Promise<MountedView>;
 }
+
+type WindowPlacement = "current" | "beside" | "below" | "split-right" | "split-down" | "follow";
 
 interface WindowRoute {
   format(ref: string): readonly string[];
@@ -123,15 +132,15 @@ interface ViewContext {
   readonly stage: HTMLElement;
   readonly pill: HTMLButtonElement;
   readonly signal: AbortSignal;
-  setTitle(title: string, parent?: string): void;
-  setHeading(heading?: string): void;
+  setTitle(title: string, parent?: string, session?: string): void;
+  setPageHeading(heading: string): void;
   setIcon(icon: string): void;
   setStatus(status: WindowStatus): void;
   setActions(actions: readonly CapsuleAction[]): void;
   focus(): void;
   close(): void;
   replaceTarget(target: WindowTarget): void;
-  open(target: WindowTarget, where?: "current" | "beside"): void;
+  open(target: WindowTarget, where?: WindowPlacement): void;
   link(target: WindowTarget): string | undefined;
   setCapture(active: boolean): void;
 }
@@ -161,7 +170,7 @@ the signal and disposes the instance. A late async mount is disposed as
 soon as it resolves. Disposal releases the view and its listeners. A
 terminal session ends only through its existing explicit close action.
 A route-less window opens provisionally. It stays out of the saved view
-and the address. Once the service gives it a stable target,
+and the address. Once the service gives a new terminal a stable target,
 `replaceTarget` promotes it and retains its mounted body. A window with a
 route and `persist: false` can be linked during the resource's lifetime.
 Its result can adopt the same slot. When a guided flow becomes a different
@@ -182,7 +191,7 @@ mount. Access comes from the same live service as the view.
 | --- | --- |
 | Console inventory | `#/console` |
 | Terminal session | `#/console/terminal/<host-id%2Fsession-id>` |
-| App or screen | `#/app-windows/app/<id>` or `#/app-windows/screen/<id>` |
+| Screen sharing (App or Screen) | `#/app-windows/app/<id>` or `#/app-windows/screen/<id>` |
 | Mesh nodes or a node | `#/mesh` or `#/mesh/nodes/<node-id>` |
 | Access rules or a rule | `#/mesh/access-rules` or `#/mesh/access-rules/<rule-id>` |
 | Connection | `#/settings/connection` |
@@ -205,10 +214,10 @@ Cmd+Return opens it beside the focused window. Standard web links retain
 their browser actions. D428 reserves second product windows for Mac.
 Search uses the existing palette entry and
 uses the D425 search worker. The backdrop mounts once
-below the shell frame. The frame and persistent subscriptions own no idle
-render loop. Input, resize, focus, theme, stream and store events can wake
-them. Only a finite transition or the explicit Developer frame meter can
-request consecutive frames.
+below the shell frame. Input, resize, focus, theme, stream and store events
+can wake the frame. Consecutive frames come from an active drag or finite
+transition, the explicit Developer frame meter, or a selected animated
+background while visible and charging.
 
 The frame uses a content fade at information edges. A pointer shield
 routes scroll gestures while those edges cover content. Terminal bodies

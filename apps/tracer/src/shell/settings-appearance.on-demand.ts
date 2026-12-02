@@ -8,7 +8,7 @@ import { createSelect } from "../../../../packages/ui/src/select";
 import { heading } from "../../../../packages/ui/src/settings-panels";
 import { lookBridge, themeStore } from "../canvas/themes/controller";
 import { renderThemeEditor } from "../canvas/themes/editor.on-demand";
-import { ROLES } from "./appearance";
+import { ROLES } from "./appearance.on-demand";
 
 /** The same monospace choices are offered for each role. */
 const FONT_IDS = [
