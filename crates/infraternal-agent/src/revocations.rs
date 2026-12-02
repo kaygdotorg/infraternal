@@ -11,12 +11,13 @@
 //! only that person waits: the worker takes the next person whose wait is over, and
 //! sleeps until the earliest wait ends (or a new person arrives) when none is ready.
 use super::{Manager, Path, PathBuf, io};
-use std::time::{Duration, Instant};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, LazyLock, Mutex, Weak},
 };
+use std::{future::Future, pin::Pin, time::Duration};
 use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
 
 /// First wait after a failed attempt; each further failure doubles it.
 const FIRST_RETRY: Duration = Duration::from_millis(100);
@@ -24,6 +25,26 @@ const FIRST_RETRY: Duration = Duration::from_millis(100);
 const LONGEST_RETRY: Duration = Duration::from_secs(30);
 /// Failed attempts after which the revocation is reported as unresolved (once).
 const UNRESOLVED_AFTER: u32 = 6;
+
+/// One revocation attempt. The real one is [`execute_real`]; tests inject failures.
+type Execute = fn(
+    PathBuf,
+    Manager,
+    uuid::Uuid,
+    bool,
+    bool,
+) -> Pin<Box<dyn Future<Output = io::Result<super::Revoked>> + Send>>;
+
+/// Run the host revocation for one person.
+fn execute_real(
+    root: PathBuf,
+    manager: Manager,
+    person: uuid::Uuid,
+    rootless: bool,
+    report: bool,
+) -> Pin<Box<dyn Future<Output = io::Result<super::Revoked>> + Send>> {
+    Box::pin(async move { super::revoke_once(&root, manager, person, rootless, report).await })
+}
 
 /// The wait after `failures` failed attempts: 100 ms, doubling, capped at 30 s.
 fn retry_delay(failures: u32) -> Duration {
@@ -111,6 +132,8 @@ struct Registry {
     state: Mutex<State>,
     /// Wakes a worker that is waiting for backoff when another person arrives.
     wake: Notify,
+    /// How one attempt runs; only tests replace it.
+    execute: Execute,
 }
 
 /// Weak entries avoid retaining finished test or retired configuration roots.
@@ -143,6 +166,18 @@ pub(super) async fn submit(
     rootless: bool,
     report: bool,
 ) -> io::Result<super::Revoked> {
+    submit_with(root, execute_real, manager, person, rootless, report).await
+}
+
+/// [`submit`] with an injectable attempt, used by the registry for a new root.
+async fn submit_with(
+    root: &Path,
+    execute: Execute,
+    manager: Manager,
+    person: uuid::Uuid,
+    rootless: bool,
+    report: bool,
+) -> io::Result<super::Revoked> {
     let registry = {
         let mut registries = REGISTRIES
             .lock()
@@ -155,6 +190,7 @@ pub(super) async fn submit(
                 root: root.to_owned(),
                 state: Mutex::default(),
                 wake: Notify::new(),
+                execute,
             });
             registries.insert(root.to_owned(), Arc::downgrade(&registry));
             registry
@@ -225,7 +261,7 @@ async fn run(registry: Arc<Registry>) {
             Step::Wait(until) => {
                 // The only timer: it ends at the earliest retry, or when a new person arrives.
                 tokio::select! {
-                    () = tokio::time::sleep_until(until.into()) => {}
+                    () = tokio::time::sleep_until(until) => {}
                     () = registry.wake.notified() => {}
                 }
                 continue;
@@ -240,8 +276,8 @@ async fn run(registry: Arc<Registry>) {
             state.pending.get(&person).cloned()
         };
         let Some(intent) = intent else { continue };
-        let result = super::revoke_once(
-            &registry.root,
+        let result = (registry.execute)(
+            registry.root.clone(),
             intent.manager,
             person,
             intent.rootless,
@@ -326,5 +362,85 @@ mod tests {
         assert_eq!(state.next(now), Step::Wait(due));
         assert_eq!(state.next(due), Step::Run(stuck));
         assert_eq!(state.next(due), Step::Idle);
+    }
+
+    /// Attempts the injected executor saw: root, person and the (paused) time of each.
+    static CALLS: Mutex<Vec<(PathBuf, uuid::Uuid, Instant)>> = Mutex::new(Vec::new());
+    /// The person whose revocation never completes in these tests.
+    static STUCK: Mutex<Option<uuid::Uuid>> = Mutex::new(None);
+
+    /// Fail for the stuck person (its exit cannot be proved) and succeed for anyone else.
+    fn injected(
+        root: PathBuf,
+        _: Manager,
+        person: uuid::Uuid,
+        _: bool,
+        _: bool,
+    ) -> Pin<Box<dyn Future<Output = io::Result<crate::logins::Revoked>> + Send>> {
+        Box::pin(async move {
+            CALLS.lock().unwrap().push((root, person, Instant::now()));
+            if *STUCK.lock().unwrap() == Some(person) {
+                Err(io::Error::other("terminal exit cannot be proved"))
+            } else {
+                Ok(crate::logins::Revoked::default())
+            }
+        })
+    }
+
+    /// Whether the registry for `root` has already reported `person` as unresolved.
+    fn reported(root: &Path, person: uuid::Uuid) -> bool {
+        let registry = REGISTRIES.lock().unwrap().get(root).and_then(Weak::upgrade);
+        registry.is_some_and(|registry| registry.state.lock().unwrap().reported.contains(&person))
+    }
+
+    /// A revocation that keeps failing through the real worker stays denied, backs off in order
+    /// up to the cap, reports itself unresolved once, and never delays another person.
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_revocation_stays_denied_backs_off_and_reports_unresolved() {
+        let root = PathBuf::from(format!("/nonexistent/revocations-{}", uuid::Uuid::new_v4()));
+        let (stuck, fresh) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        *STUCK.lock().unwrap() = Some(stuck);
+        let start = Instant::now();
+        // Each failed attempt answers the caller, while the intent keeps retrying.
+        let first = submit_with(&root, injected, Manager::Detached, stuck, true, true).await;
+        assert!(first.is_err());
+        assert!(denied(&root, stuck));
+        // Five failures so far by t = 1.5 s: not yet unresolved. The sixth, at 3.1 s, reports it.
+        tokio::time::sleep(Duration::from_millis(2_000)).await;
+        assert!(!reported(&root, stuck));
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        assert!(reported(&root, stuck));
+        // Another person is revoked at once while the first waits out its 3.2 s backoff.
+        let before = Instant::now();
+        submit_with(&root, injected, Manager::Detached, fresh, true, true)
+            .await
+            .expect("an unrelated person is not delayed");
+        assert_eq!(
+            Instant::now(),
+            before,
+            "no time passed for the other person"
+        );
+        assert!(!denied(&root, fresh));
+        assert!(denied(&root, stuck), "the stuck person stays denied");
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        let times: Vec<Instant> = CALLS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(r, person, _)| *r == root && *person == stuck)
+            .map(|(_, _, at)| *at)
+            .collect();
+        assert_eq!(times[0], start);
+        let gaps: Vec<Duration> = times.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        for (index, gap) in gaps.iter().enumerate() {
+            let failures = u32::try_from(index).unwrap() + 1;
+            assert_eq!(*gap, retry_delay(failures), "gap after failure {failures}");
+        }
+        assert_eq!(
+            *gaps.last().unwrap(),
+            LONGEST_RETRY,
+            "waits stop growing at the cap"
+        );
+        assert!(denied(&root, stuck));
     }
 }
