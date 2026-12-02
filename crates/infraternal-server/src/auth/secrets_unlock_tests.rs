@@ -825,7 +825,7 @@ async fn outcome_for_device(
     service: &SecretsUnlock,
     request: &QrRequest,
     now: i64,
-) -> Result<Option<RelayOutcome>, RelayError> {
+) -> std::result::Result<Option<RelayOutcome>, RelayError> {
     let laptop = b.f.auth.session(&b.laptop, NOW).await.unwrap();
     let caller = RelayCaller {
         account_id: &laptop.user_id,
