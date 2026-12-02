@@ -129,10 +129,36 @@ fn has_word(field: &str, word: &str, fuzzy: bool) -> bool {
         return false;
     }
     let edges = edit_edges(word);
+    // Scan anchor bytes directly in long fields. This avoids splitting unrelated words.
+    if field.len() >= 64
+        && let Some((prefix, suffix)) = edges
+    {
+        return has_edit_anchor(field, word, prefix) || has_edit_anchor(field, word, suffix);
+    }
     field.split_ascii_whitespace().any(|term| {
         edges.is_none_or(|(prefix, suffix)| term.starts_with(prefix) || term.ends_with(suffix))
             && one_edit(word, term)
     })
+}
+
+/// Verify the normalized word around each anchor at most once.
+fn has_edit_anchor(field: &str, word: &str, edge: &str) -> bool {
+    let mut checked_through = 0;
+    for (at, _) in field.match_indices(edge) {
+        if at < checked_through {
+            continue;
+        }
+        // Normalization only leaves ASCII spaces between words.
+        let start = field[..at].rfind(' ').map_or(0, |space| space + 1);
+        let end = field[at..]
+            .find(' ')
+            .map_or(field.len(), |space| at + space);
+        checked_through = end;
+        if one_edit(word, &field[start..end]) {
+            return true;
+        }
+    }
+    false
 }
 
 /// A single edit leaves one edge intact when a whole scalar separates the edges.
@@ -237,7 +263,20 @@ mod tests {
             for term in candidates {
                 let expected = term.contains(word) || one_edit(word, &term);
                 assert_eq!(has_word(&term, word, true), expected, "{word:?} {term:?}");
+                let field = format!("{} {term} {}", "京都한국 ".repeat(8), "学習 ".repeat(10));
+                let expected = field.contains(word)
+                    || field
+                        .split_ascii_whitespace()
+                        .any(|part| one_edit(word, part));
+                assert_eq!(has_word(&field, word, true), expected, "{word:?} {term:?}");
             }
         }
+    }
+
+    /// An earlier overlapping occurrence can still find the word with the intact suffix.
+    #[test]
+    fn repeated_anchor_still_finds_its_full_word() {
+        let field = format!("{} ycaaa", "京都한국 ".repeat(8));
+        assert!(has_word(&field, "xcaaa", true));
     }
 }
