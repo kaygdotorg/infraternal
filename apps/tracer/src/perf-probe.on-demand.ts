@@ -793,6 +793,8 @@ export function mountPerformanceProbe(
       start: () => probe.startHumanRecording(),
       stop: () => probe.stopHumanRecording(),
       trace: () => probe.humanTrace(),
+      cursorColumn: () => probe.cursorColumn(),
+      lastPaintedAt: () => probe.lastPaintedAt(),
     },
   };
   return probe;
