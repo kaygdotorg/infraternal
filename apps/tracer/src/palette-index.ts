@@ -36,7 +36,6 @@ export function createPaletteIndex(index: SearchIndex) {
     });
     previousKeys = keys;
     entries = values;
-    index.cancel();
     ready = index.replace(searchRows);
     // The query reports the error, including when several refreshes happen in the same turn.
     void ready.catch(() => undefined);

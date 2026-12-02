@@ -35,7 +35,6 @@ export function createListSearch(
     }
     ids = next;
     locations = found;
-    index.cancel();
     ready = index.replace(rows);
     void ready.catch(() => undefined);
   };
@@ -73,8 +72,7 @@ export function createListSearch(
       report(query, matches.size ? "" : "No matching items.");
     }).catch(() => {
       if (mine !== turn) return;
-      pending = more = false;
-      matches = new Set();
+      close();
       paint();
       report(query, "Couldn't filter this list. Type again to retry.");
     });
