@@ -132,6 +132,18 @@ for (const width of [390, 1440]) {
   });
 }
 
+for (const width of [390, 1440]) {
+  test(`a colour row ends where the other rows' values end at ${width}`, async ({ page }) => {
+    await open(page, width, "#/settings/themes");
+    const gap = await page.locator(".ui-sp .ui-row-card:visible:has(.cl-colour-dot)").first().evaluate((card) => {
+      const mark = card.querySelector(".cl-colour-modes")!.getBoundingClientRect();
+      const row = card.querySelector(".ui-sp-row")!;
+      return { end: row.getBoundingClientRect().right - mark.right, pad: Number.parseFloat(getComputedStyle(row).paddingLeft) };
+    });
+    expect(Math.abs(gap.end - gap.pad)).toBeLessThanOrEqual(1);
+  });
+}
+
 test("a selected theme has one mark: its border, and no tick", async ({ page }) => {
   await open(page, 390, "#/settings/themes");
   await expect(page.locator(".ui-theme[data-selected]:visible")).toHaveCount(1);
