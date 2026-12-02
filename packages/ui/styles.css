@@ -829,6 +829,9 @@
   color: var(--fg); opacity: 0; transition: opacity var(--t-press) var(--ease-out);
 }
 .ui-kv-cell > .ui-copied { inset-inline-start: 0; inline-size: max-content; }
+/* A key's text is a block in its grid cell, so its padding moves its line down (a value's inline run does not): the
+   confirmation takes the same padding, and its words land on the key's own line. */
+.ui-kv-key > .ui-copied { padding-block-start: 0.25rem; }
 .ui-kv-value > .ui-copied[data-inline] { inset-inline: auto 0; }
 /* A stacked value's first letter keeps its left edge as well as its baseline. */
 .ui-kv-value > .ui-copied:not([data-inline]) { flex-direction: row-reverse; }

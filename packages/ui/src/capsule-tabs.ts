@@ -63,7 +63,10 @@ export function createCapsuleTabs(
   let glideUntil = 0;
   const place = (instant: boolean): void => {
     const button = buttons.find((item) => item.dataset.tab === selected);
-    if (!button || !root.isConnected) return;
+    if (!root.isConnected) return;
+    // Nothing selected (select("")): the capsule rests out of sight and no tab looks chosen.
+    capsule.style.opacity = button ? "" : "0";
+    if (!button) return;
     const dpr = devicePixelRatio || 1;
     const x = Math.round(button.offsetLeft * dpr) / dpr;
     const width = Math.round(button.offsetWidth * dpr) / dpr;
@@ -77,14 +80,14 @@ export function createCapsuleTabs(
     for (const button of buttons) {
       const on = button.dataset.tab === selected;
       button.setAttribute("aria-selected", String(on));
-      button.tabIndex = on ? 0 : -1;
+      button.tabIndex = on || (selected === "" && button === buttons[0]) ? 0 : -1;
     }
     // A compact list changes tab widths when the label moves; measure after that layout.
     if (!measure) return;
     if (compact && !instant) requestAnimationFrame(() => place(false)); else place(instant);
   };
   const select = (id: string, instant = false): void => {
-    if (!tabs.some((tab) => tab.id === id)) return;
+    if (id !== "" && !tabs.some((tab) => tab.id === id)) return;
     selected = id;
     render(instant);
   };

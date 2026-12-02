@@ -35,10 +35,13 @@ import type { WindowMenuItem } from "./window-menu.on-demand";
 /** `none` hides the dot: a window that is not a connection yet (a flow in progress). */
 export type WindowStatus = "live" | "connecting" | "offline" | "none";
 
+/** What a window's title pill names. */
 export interface WindowTitle {
   host: string;
   user?: string;
   session?: string;
+  /** Where the thing sits, shown dimmed before it as a breadcrumb ("Appearance → Themes"). Not used together with `user`. */
+  parent?: string;
 }
 
 export interface WindowAction {
@@ -225,15 +228,17 @@ export function createWindowCard(options: WindowCardOptions): WindowCard {
   let status: WindowStatus = options.status ?? "live";
   let shownStatus: WindowStatus | undefined;
   const label = (): void => {
-    const name = `${title.user ? `${title.user}@` : ""}${title.host}${title.session ? `, ${title.session}` : ""}`;
+    const name = `${title.user ? `${title.user}@` : title.parent ? `${title.parent}, ` : ""}${title.host}${title.session ? `, ${title.session}` : ""}`;
     root.setAttribute("aria-label", options.label ?? name);
     pill.setAttribute("aria-label", status === "none" ? name : `${name}, ${STATUS_LABEL[status]}. Show details`);
   };
   const setTitle = (next: WindowTitle): void => {
     title = next;
-    user.textContent = next.user ? `${next.user}@` : "";
+    user.textContent = next.user ? `${next.user}@` : next.parent ? `${next.parent} → ` : "";
+    user.toggleAttribute("data-parent", !next.user && Boolean(next.parent));
     host.textContent = next.host;
-    session.textContent = next.session ?? "";
+    // A caller that morphs the words itself (data-morph) owns the text; the card only shows or hides the part.
+    if (!session.hasAttribute("data-morph")) session.textContent = next.session ?? "";
     session.hidden = !next.session;
     label();
   };
