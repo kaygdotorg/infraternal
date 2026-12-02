@@ -31,6 +31,12 @@ fn engine_health(
     value: &Value,
     rows: &mut Vec<(&str, String)>,
 ) -> Result<Option<(Tone, String)>, PluginError> {
+    if value["host_firewall_skipped"].as_bool() == Some(true) {
+        rows.push((
+            "Host firewall",
+            "only a root install can update system policy".to_owned(),
+        ));
+    }
     let Some(engine) = value.get("engine").filter(|engine| !engine.is_null()) else {
         return Ok(None);
     };
