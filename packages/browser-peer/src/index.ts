@@ -573,21 +573,21 @@ function driveRelayAndWireGuardHandshake(
     let wgStart = 0;
     let settled = false;
 
-    const timeoutId = window.setTimeout(() => {
+    const timeoutId = globalThis.setTimeout(() => {
       fail(new Error("Browser mesh handshake timed out"));
     }, CONNECT_TIMEOUT_MS);
 
     const fail = (error: Error): void => {
       if (settled) return;
       settled = true;
-      window.clearTimeout(timeoutId);
+      globalThis.clearTimeout(timeoutId);
       reject(error);
     };
 
     const succeed = (remainder: Uint8Array<ArrayBuffer>): void => {
       if (settled) return;
       settled = true;
-      window.clearTimeout(timeoutId);
+      globalThis.clearTimeout(timeoutId);
       resolve({
         linkId,
         relayConnectMs,
