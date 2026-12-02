@@ -206,10 +206,11 @@
 .sh-docs .doc h2 { letter-spacing: var(--ui-tracking); text-wrap: balance; }
 .sh-docs .doc :target { scroll-margin-top: 0; }
 .sh-docs .doc .toc { top: 0; }
-/* A terminal: the first line sits one content gap under the header; its H1 is for a screen reader. */
-.sh-root .sh-body > .sh-live-body { box-sizing: border-box; display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; padding-block-start: calc(var(--sh-head-block) + var(--sh-content-gap)); overflow: hidden; isolation: isolate; }
+/* A terminal or a remote picture fills the box under the header (a margin: what is placed in the box would cover a padding).
+   A terminal's first line sits one content gap below it; its H1 is for a screen reader. */
+.sh-root .sh-body > .sh-live-body { box-sizing: border-box; display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; position: relative; margin-block-start: var(--sh-head-block); padding-block-start: var(--sh-content-gap); overflow: hidden; isolation: isolate; }
 .sh-body[data-kind="live"] > .sh-h1 { width: 1px; height: 1px; padding-block: 0; clip-path: inset(50%); }
-.sh-root .sh-live-body .terminal-host { flex: 1; min-block-size: 0; }
+.sh-root .sh-live-body .terminal-host { padding: var(--sh-content-gap) var(--sh-inset) var(--sh-inset); }
 .sh-root .ui-edge, .terminal-screen[data-shell] .palette .ui-edge { z-index: calc(var(--z-content) + 1); }
 :is(.sh-root, .palette) .ui-edge::after { content: none; }
 :is(.sh-root, .palette) .ui-edge { --ui-edge-blur: 9px; } /* short and soft (D432) */
@@ -232,7 +233,9 @@
 .sh-root[data-phone] { grid-template-columns: minmax(0, 1fr); overflow: hidden; }
 .sh-root[data-phone] .sh-main { grid-row: 1; grid-column: 1; }
 .sh-root[data-phone] .ui-window-head { display: none; }
-.sh-root[data-phone] .sh-body > .sh-live-body { padding-block: env(safe-area-inset-top) var(--sh-dock-height, 6rem); }
+.sh-root[data-phone] .sh-body > .sh-live-body { margin-block: env(safe-area-inset-top) var(--sh-dock-height, 6rem); padding-block-start: 0; }
+/* A terminal fills a phone down to the dock, and its first line clears the status bar (or keeps the page inset without one). */
+.sh-root[data-phone] .sh-live-body .terminal-host { padding-block-start: max(0px, calc(var(--sh-inset) - env(safe-area-inset-top))); }
 .sh-root[data-phone] .sh-body { --sh-title-top: 0px; --sh-clear: calc(max(var(--sh-space-16), env(safe-area-inset-top)) + var(--sh-lh-h1) + var(--sh-content-gap)); }
 .sh-root[data-phone] .sh-body:has(> .sh-h1[hidden]) { --sh-clear: max(var(--sh-space-16), env(safe-area-inset-top)); }
 .sh-root[data-phone] .sh-h1 { padding-top: max(var(--sh-space-16), env(safe-area-inset-top)); }
