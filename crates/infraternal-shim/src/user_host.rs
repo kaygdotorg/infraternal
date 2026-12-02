@@ -1983,14 +1983,12 @@ mod tests {
         let state = crate::fixture_state::fixture_state();
         let mut config = Config::new([99; 16], Uid::effective().as_raw());
         config.state = Some(state.clone());
-        config.command = [
-            "/bin/sh",
-            "-c",
-            "printf '\\033]7501;state=working:id=w\\007\\033]7501;state=done:id=d\\007'",
-        ]
-        .map(std::ffi::OsString::from)
-        .into();
         let mut session = Session::new(config, 65536).unwrap();
+        (&session.pty.master)
+            .write_all(
+                b"printf '\\033]7501;state=working:id=w\\007\\033]7501;state=done:id=d\\007'; exit 0\n",
+            )
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !(session.exit.is_some() && session.drained) {
             assert!(Instant::now() < deadline, "shared-host PTY did not drain");

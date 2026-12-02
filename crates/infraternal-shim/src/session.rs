@@ -910,8 +910,7 @@ mod input_ack_order_tests {
     #[test]
     fn j1710_solo_shim_exit_drain_clears_transient_status() {
         let state = std::env::var_os("INFRATERNAL_TEST_STATE_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
+            .map_or_else(std::env::temp_dir, PathBuf::from)
             .join(format!("j1710-m11-{}", std::process::id()));
         let _ = fs::remove_dir_all(&state);
         fs::create_dir_all(&state).unwrap();
@@ -923,7 +922,7 @@ mod input_ack_order_tests {
         config.command = [
             "/bin/sh",
             "-c",
-            "printf '\\033]7501;state=working:id=w\\007\\033]7501;state=done:id=d\\007'",
+            "printf '\\033]7501;state=working:id=w\\007\\033]7501;state=done:id=d\\007'; IFS= read -r _",
         ]
         .map(std::ffi::OsString::from)
         .into();
@@ -940,18 +939,20 @@ mod input_ack_order_tests {
             std::thread::sleep(Duration::from_millis(2));
         }
 
-        let read_one =
-            |stream: &mut UnixStream, decoder: &mut Decoder, queue: &mut VecDeque<Frame>| -> Frame {
-                let mut buf = [0u8; 4096];
-                loop {
-                    if let Some(frame) = queue.pop_front() {
-                        return frame;
-                    }
-                    let n = stream.read(&mut buf).unwrap();
-                    assert!(n > 0, "unexpected EOF waiting for shim frame");
-                    queue.extend(decoder.feed(&buf[..n]).unwrap());
+        let read_one = |stream: &mut UnixStream,
+                        decoder: &mut Decoder,
+                        queue: &mut VecDeque<Frame>|
+         -> Frame {
+            let mut buf = [0u8; 4096];
+            loop {
+                if let Some(frame) = queue.pop_front() {
+                    return frame;
                 }
-            };
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "unexpected EOF waiting for shim frame");
+                queue.extend(decoder.feed(&buf[..n]).unwrap());
+            }
+        };
 
         // Hold ownership so the shim stays alive after child exit until we query status.
         let mut owner = UnixStream::connect(&sock).unwrap();
@@ -974,7 +975,7 @@ mod input_ack_order_tests {
             Frame::InputState(0, 0)
         );
 
-        // Wait for Frame::Exited on a data peer to prove exit + PTY drain completed.
+        // Release the child and wait for Frame::Exited to prove exit + PTY drain completed.
         let mut viewer = UnixStream::connect(&sock).unwrap();
         viewer
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -989,6 +990,9 @@ mod input_ack_order_tests {
             .unwrap();
         viewer
             .write_all(&Frame::ReadFrom(0).encode().unwrap())
+            .unwrap();
+        viewer
+            .write_all(&Frame::Input(b"\n".to_vec()).encode().unwrap())
             .unwrap();
         loop {
             if matches!(
