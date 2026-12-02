@@ -60,7 +60,7 @@ const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(60);
 fn quic_refusal(error: &quinn::ConnectionError) -> Option<&'static str> {
     use rustls::AlertDescription::{
         BadCertificate, BadCertificateStatusResponse, CertificateExpired, CertificateRequired,
-        CertificateRevoked, CertificateUnknown, NoApplicationProtocol, UnknownCA,
+        CertificateRevoked, CertificateUnknown, DecryptError, NoApplicationProtocol, UnknownCA,
         UnsupportedCertificate,
     };
     let quinn::ConnectionError::TransportError(error) = error else {
@@ -68,22 +68,26 @@ fn quic_refusal(error: &quinn::ConnectionError) -> Option<&'static str> {
     };
     let code = |alert: rustls::AlertDescription| quinn::TransportErrorCode::crypto(alert.into());
     if error.code == code(NoApplicationProtocol) {
-        Some("ALPN mismatch")
-    } else {
-        [
-            BadCertificate,
-            BadCertificateStatusResponse,
-            CertificateExpired,
-            CertificateRequired,
-            CertificateRevoked,
-            CertificateUnknown,
-            UnknownCA,
-            UnsupportedCertificate,
-        ]
-        .into_iter()
-        .any(|alert| error.code == code(alert))
-        .then_some("certificate rejected")
+        return Some("ALPN mismatch");
     }
+    // Rustls also uses decrypt_error for invalid certificate signatures.
+    // Quinn keeps the local Rustls reason for this error. Use it only to
+    // distinguish a certificate failure from other decrypt_error alerts.
+    let bad_signature =
+        error.code == code(DecryptError) && error.reason.starts_with("invalid peer certificate:");
+    let certificate_alert = [
+        BadCertificate,
+        BadCertificateStatusResponse,
+        CertificateExpired,
+        CertificateRequired,
+        CertificateRevoked,
+        CertificateUnknown,
+        UnknownCA,
+        UnsupportedCertificate,
+    ]
+    .into_iter()
+    .any(|alert| error.code == code(alert));
+    (bad_signature || certificate_alert).then_some("certificate rejected")
 }
 
 /// Read only the local error from the stream's TLS acceptor.
