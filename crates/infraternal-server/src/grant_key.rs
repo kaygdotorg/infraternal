@@ -27,8 +27,8 @@ struct Current {
 #[derive(Clone, Default)]
 pub(crate) struct GrantKeys(
     Arc<RwLock<Option<Current>>>,
-    /// The nodes that hold a permission of each sign-in, to tell when it ends.
-    Arc<crate::node_sign_in::NodePermits>,
+    /// What each admitted session may do on each node, and the ends to deliver.
+    Arc<crate::node_sign_in::NodeEnds>,
 );
 
 /// A signed permission and what the client needs beside it.
@@ -44,8 +44,8 @@ pub(crate) struct Signed {
 }
 
 impl GrantKeys {
-    /// The nodes that hold a permission of each sign-in.
-    pub(crate) fn permits(&self) -> &Arc<crate::node_sign_in::NodePermits> {
+    /// The record of admitted sessions and the engine that ends them on nodes.
+    pub(crate) fn ends(&self) -> &Arc<crate::node_sign_in::NodeEnds> {
         &self.1
     }
 

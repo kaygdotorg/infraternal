@@ -1,7 +1,113 @@
-//! A sign-in has a stable id that does not reveal its hash, and the server
-//! remembers only the nodes that hold a live permission under it.
+//! What the server remembers of each admitted session, and how it tells nodes
+//! (#580, J1668 round 3): per-session rows, cuts of exactly the sessions the
+//! rules no longer allow, durable and bounded ends, and an engine with no poll.
 use super::*;
-use std::sync::Mutex;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use std::collections::BTreeSet;
+
+/// A migrated in-memory database with one signed-in person.
+struct World {
+    pool: SqlitePool,
+    ends: Arc<NodeEnds>,
+    person: String,
+}
+
+impl World {
+    /// The database, the person and the engine.
+    async fn new() -> Self {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                "sqlite::memory:"
+                    .parse::<SqliteConnectOptions>()
+                    .unwrap()
+                    .foreign_keys(true),
+            )
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let person = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO users(id,name,username,owner,recovery_hash) VALUES (?,'p','p',1,'t')",
+        )
+        .bind(&person)
+        .execute(&pool)
+        .await
+        .unwrap();
+        Self {
+            ends: NodeEnds::on(pool.clone()),
+            pool,
+            person,
+        }
+    }
+
+    /// A sign-in of the person that lives until `expires`; returns its hash.
+    async fn sign_in(&self, hash: &str, expires: i64) {
+        sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,?,'d',?,0,1)")
+            .bind(hash)
+            .bind(&self.person)
+            .bind(expires)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    /// A running terminal row of the person.
+    async fn terminal(&self, session: Uuid) {
+        sqlx::query(
+            "INSERT INTO terminal_sessions(id,user_id,created_at,last_seen) VALUES (?,?,0,0)",
+        )
+        .bind(session.as_bytes().as_slice())
+        .bind(&self.person)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    /// Record a permission of `hash` for `session` on `host` under `grant`,
+    /// running as `account`.
+    async fn permit(
+        &self,
+        hash: &str,
+        session: Uuid,
+        host: Uuid,
+        account: Option<&str>,
+        grant: &LoginGrant,
+    ) {
+        self.ends
+            .authorize(
+                &Authorization {
+                    sign_in: sign_in_id(hash),
+                    session,
+                    host,
+                    person: &self.person,
+                    session_hash: hash,
+                    account,
+                    grant,
+                    opens: true,
+                },
+                1_000,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// A grant that allows these accounts.
+fn accounts(names: &[&str]) -> LoginGrant {
+    LoginGrant {
+        accounts: names.iter().map(|name| (*name).to_owned()).collect(),
+        ..LoginGrant::default()
+    }
+}
+
+/// A reader that answers every question with `grant`.
+fn reading(grant: Option<LoginGrant>) -> GrantReader {
+    Arc::new(move |_, _| {
+        let grant = grant.clone();
+        Box::pin(async move { grant })
+    })
+}
 
 /// The id is stable, distinct for distinct sign-ins, and not the hash's bytes.
 #[test]
@@ -13,137 +119,463 @@ fn a_sign_in_has_a_stable_id_that_is_not_its_hash() {
     assert_ne!(id.as_bytes(), &hash.as_bytes()[..16]);
 }
 
-/// A grant that allows these accounts.
-fn accounts(names: &[&str]) -> LoginGrant {
-    LoginGrant {
-        accounts: names.iter().map(|name| (*name).to_owned()).collect(),
-        ..LoginGrant::default()
-    }
-}
-
-/// A permission is remembered until its sign-in ends, not until it expires: an
-/// admitted connection outlives the permission that admitted it.
+/// A named account is allowed by a list entry, by any-account, or by the person's
+/// own name; the node's default account by any non-empty grant. A shell that runs
+/// as the own name stays allowed when the rule becomes an explicit entry of the
+/// same name (the effective authorization did not change).
 #[test]
-fn a_sign_in_is_remembered_until_it_ends_not_until_its_permission_expires() {
-    let permits = NodePermits::default();
-    let (sign_in, first, second) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    permits.record(sign_in, "p", "h", first, &accounts(&["a"]));
-    permits.record(sign_in, "p", "h", second, &accounts(&["a"]));
-    // Hours later, with a newer permission to another sign-in recorded between.
-    permits.record(Uuid::new_v4(), "q", "g", first, &accounts(&["a"]));
-    assert_eq!(permits.held().len(), 3, "nothing was forgotten by time");
-    permits.end(sign_in, 10);
-    let mut due = permits.due(10);
-    due.sort();
-    let mut expected = vec![(sign_in, first), (sign_in, second)];
-    expected.sort();
-    assert_eq!(due, expected);
-    assert_eq!(permits.held().len(), 1, "the other sign-in is untouched");
-}
-
-/// One sign-in cannot make the server remember more than the bound.
-#[test]
-fn one_sign_in_is_remembered_for_a_bounded_number_of_nodes() {
-    let permits = NodePermits::default();
-    let sign_in = Uuid::new_v4();
-    for _ in 0..MAX_NODES * 2 {
-        permits.record(sign_in, "p", "h", Uuid::new_v4(), &LoginGrant::default());
-    }
-    assert_eq!(permits.held().len(), MAX_NODES);
-}
-
-/// An end that could not be delivered is tried again after 5 s, 30 s, 5 min and
-/// then every 30 min, and dropped after a day.
-#[test]
-fn an_undelivered_end_is_retried_and_finally_dropped() {
-    let permits = NodePermits::default();
-    let (sign_in, node) = (Uuid::new_v4(), Uuid::new_v4());
-    permits.record(sign_in, "p", "h", node, &LoginGrant::default());
-    permits.end(sign_in, 100);
-    assert_eq!(permits.due(100), vec![(sign_in, node)]);
-    let mut now = 100;
-    for wait in [5, 30, 300, 1_800, 1_800] {
-        permits.failed(sign_in, node, now);
-        assert!(permits.due(now + wait - 1).is_empty(), "too early");
-        now += wait;
-        assert_eq!(permits.due(now), vec![(sign_in, node)], "due after {wait}");
-    }
-    permits.delivered(sign_in, node);
-    assert!(permits.due(now).is_empty(), "delivered ends are forgotten");
-    permits.end(sign_in, 0);
-    permits.record(sign_in, "p", "h", node, &LoginGrant::default());
-    permits.end(sign_in, 100);
-    assert!(
-        permits.due(100 + GIVE_UP_AFTER).is_empty(),
-        "dropped after a day"
-    );
-}
-
-/// What a grant change loses is a cut; what it only adds is not.
-#[test]
-fn only_a_lost_account_counts_as_narrowing() {
-    let any = LoginGrant {
-        any_account: true,
+fn an_account_is_allowed_by_effective_authorization_not_by_rule_shape() {
+    let own = LoginGrant {
+        own_username: Some("kay".into()),
         ..LoginGrant::default()
     };
-    assert!(within(&accounts(&["a"]), &accounts(&["a", "b"])));
-    assert!(within(&accounts(&["a"]), &any));
-    assert!(!within(&accounts(&["a", "b"]), &accounts(&["a"])));
-    assert!(!within(&any, &accounts(&["a"])));
-    assert!(!within(&accounts(&["a"]), &LoginGrant::default()));
+    assert!(allows_account(&own, Some("kay")));
+    assert!(allows_account(&accounts(&["kay"]), Some("kay")));
+    assert!(!allows_account(&accounts(&["other"]), Some("kay")));
+    assert!(allows_account(
+        &LoginGrant {
+            any_account: true,
+            ..LoginGrant::default()
+        },
+        Some("kay")
+    ));
+    assert!(allows_account(&own, None));
+    assert!(!allows_account(&LoginGrant::default(), None));
 }
 
-/// The periodic pass ends a sign-in whose session is gone, ends a node whose
-/// grant narrowed (the person's other nodes keep theirs), leaves a widened
-/// grant and a failed read alone, and retries what could not be delivered.
+/// A sign-out takes every row of the sign-in into whole-sign-in ends, one for each
+/// node, in the database: nothing is held in memory that a restart could lose.
 #[tokio::test]
-async fn the_periodic_pass_ends_what_lost_its_session_or_access() {
-    let permits = NodePermits::default();
-    let (kept, expired, narrowed, widened, unread) = (
-        Uuid::new_v4(),
+async fn a_sign_out_ends_the_sign_in_on_every_node_that_holds_a_session_of_it() {
+    let world = World::new().await;
+    world.sign_in("h1", 5_000).await;
+    world.sign_in("h2", 5_000).await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    for (hash, host) in [("h1", a), ("h1", a), ("h1", b), ("h2", a)] {
+        let session = Uuid::new_v4();
+        world.terminal(session).await;
+        world
+            .permit(hash, session, host, None, &accounts(&["x"]))
+            .await;
+    }
+    sqlx::query("DELETE FROM sessions WHERE token_hash='h1'")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world
+        .ends
+        .reconcile(2_000, false, &reading(None))
+        .await
+        .unwrap();
+    let mut due = world.ends.claim_due(2_000, 64).await.unwrap();
+    due.sort_by_key(|end| end.host);
+    let mut hosts: Vec<_> = due.iter().map(|end| end.host).collect();
+    hosts.sort();
+    let mut expected = vec![a, b];
+    expected.sort();
+    assert_eq!(hosts, expected, "one end per node for h1");
+    assert!(due.iter().all(|end| end.session.is_none()), "whole sign-in");
+    assert!(due.iter().all(|end| end.sign_in == sign_in_id("h1")));
+    assert_eq!(world.ends.counts().await.0, 1, "h2's row is untouched");
+}
+
+/// A sign-in whose session expired is ended the same way: the pass reads the
+/// state, so nothing has to announce it.
+#[tokio::test]
+async fn an_expired_sign_in_is_ended_without_being_announced() {
+    let world = World::new().await;
+    world.sign_in("h", 1_500).await;
+    let (session, host) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world
+        .permit("h", session, host, None, &accounts(&["x"]))
+        .await;
+    world
+        .ends
+        .reconcile(1_499, false, &reading(None))
+        .await
+        .unwrap();
+    assert_eq!(world.ends.counts().await, (1, 0), "alive until its expiry");
+    world
+        .ends
+        .reconcile(1_500, false, &reading(None))
+        .await
+        .unwrap();
+    assert_eq!(world.ends.counts().await, (0, 1));
+}
+
+/// Every admitted session is checked on its own. A session an earlier, wider rule
+/// allowed is cut only when the rules now refuse its own account, and a later
+/// permission under a narrower grant does not decide for the earlier session.
+#[tokio::test]
+async fn a_rule_change_cuts_exactly_the_sessions_it_no_longer_allows() {
+    let world = World::new().await;
+    world.sign_in("h", 9_000).await;
+    let host = Uuid::new_v4();
+    let (first, second, third, default) = (
         Uuid::new_v4(),
         Uuid::new_v4(),
         Uuid::new_v4(),
         Uuid::new_v4(),
     );
-    let (node_a, node_b, node_c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    permits.record(expired, "p", "gone", node_a, &accounts(&["a"]));
-    permits.record(narrowed, "n", "live-n", node_a, &accounts(&["a", "b"]));
-    permits.record(narrowed, "n", "live-n", node_b, &accounts(&["a", "b"]));
-    permits.record(widened, "w", "live-w", node_a, &accounts(&["a"]));
-    permits.record(unread, "u", "live-u", node_c, &accounts(&["a"]));
-    permits.record(kept, "k", "live-k", node_a, &accounts(&["a"]));
-    let sent = Mutex::new(Vec::new());
-    tick(
-        &permits,
-        1_000,
-        |_, hash| async move { Some(hash != "gone") },
-        |person, node| async move {
-            match (person.as_str(), node) {
-                ("n", node) if node == node_a => Some(accounts(&["a"])),
-                ("n" | "w", _) => Some(accounts(&["a", "b"])),
-                ("u", _) => None,
-                _ => Some(accounts(&["a"])),
+    for session in [first, second, third, default] {
+        world.terminal(session).await;
+    }
+    // The first session was opened under a wide grant; the later ones under narrower ones.
+    world
+        .permit("h", first, host, Some("a"), &accounts(&["a", "b"]))
+        .await;
+    world
+        .permit("h", second, host, Some("b"), &accounts(&["b"]))
+        .await;
+    world
+        .permit("h", third, host, Some("a"), &accounts(&["a"]))
+        .await;
+    world
+        .permit("h", default, host, None, &accounts(&["b"]))
+        .await;
+    // Now only "a" is allowed: "b" must go, the sessions running as "a" stay,
+    // and the default account (any non-empty grant) stays.
+    world
+        .ends
+        .reconcile(2_000, true, &reading(Some(accounts(&["a"]))))
+        .await
+        .unwrap();
+    let due = world.ends.claim_due(2_000, 64).await.unwrap();
+    assert_eq!(
+        due.iter().map(|end| end.session).collect::<Vec<_>>(),
+        vec![Some(second)],
+        "exactly the session running as b"
+    );
+    assert_eq!(world.ends.counts().await.0, 3, "the others keep their rows");
+    // Then nothing is allowed: everything left goes, each by its own session.
+    world
+        .ends
+        .reconcile(2_001, true, &reading(Some(LoginGrant::default())))
+        .await
+        .unwrap();
+    let rest: BTreeSet<_> = world
+        .ends
+        .claim_due(2_001, 64)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|end| end.session)
+        .collect();
+    assert_eq!(rest, BTreeSet::from([first, third, default]));
+    assert_eq!(world.ends.counts().await.0, 0);
+}
+
+/// A read error cuts nothing, and a shell whose own name rule became the same
+/// explicit name keeps running.
+#[tokio::test]
+async fn an_unreadable_rule_cuts_nothing_and_a_same_name_rule_does_not_cut() {
+    let world = World::new().await;
+    world.sign_in("h", 9_000).await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    let own = LoginGrant {
+        own_username: Some("kay".into()),
+        ..LoginGrant::default()
+    };
+    world.permit("h", session, host, Some("kay"), &own).await;
+    world
+        .ends
+        .reconcile(2_000, true, &reading(None))
+        .await
+        .unwrap();
+    assert_eq!(
+        world.ends.counts().await,
+        (1, 0),
+        "unreadable: nothing is cut"
+    );
+    world
+        .ends
+        .reconcile(2_001, true, &reading(Some(accounts(&["kay"]))))
+        .await
+        .unwrap();
+    assert_eq!(
+        world.ends.counts().await,
+        (1, 0),
+        "kay is still allowed as kay"
+    );
+}
+
+/// A closed terminal has no connection left: its row goes without an end. A
+/// permission nobody used (no terminal row) is dropped only after its grace.
+#[tokio::test]
+async fn closed_terminals_and_abandoned_permissions_drop_their_rows_without_ends() {
+    let world = World::new().await;
+    world.sign_in("h", 9_000).await;
+    let host = Uuid::new_v4();
+    let (closed, abandoned, fresh) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(closed).await;
+    sqlx::query("UPDATE terminal_sessions SET closed_at=1")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    for session in [closed, abandoned] {
+        world
+            .permit("h", session, host, None, &accounts(&["x"]))
+            .await;
+    }
+    // `fresh` is issued later than the others (the permit helper stamps 1_000).
+    world
+        .ends
+        .authorize(
+            &Authorization {
+                sign_in: sign_in_id("h"),
+                session: fresh,
+                host,
+                person: &world.person,
+                session_hash: "h",
+                account: None,
+                grant: &accounts(&["x"]),
+                opens: true,
+            },
+            1_000 + ORPHAN_GRACE,
+        )
+        .await
+        .unwrap();
+    world
+        .ends
+        .reconcile(1_000 + ORPHAN_GRACE, false, &reading(None))
+        .await
+        .unwrap();
+    assert_eq!(
+        world.ends.counts().await,
+        (1, 0),
+        "only the permission still inside its grace is kept"
+    );
+    assert!(world.ends.shell_account(closed).await.unwrap().is_none());
+}
+
+/// At the bound a new permission is refused and nothing recorded is dropped; a
+/// permission that replaces an existing row needs no room.
+#[tokio::test]
+async fn at_capacity_a_new_permission_is_refused_and_nothing_is_dropped() {
+    let world = World::new().await;
+    world.sign_in("h", 9_000).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{MAX_AUTHORIZATIONS}) \
+         INSERT INTO node_authorizations(sign_in,session,host,person,session_hash,account,grant_json,created_at) \
+         SELECT randomblob(16),randomblob(16),randomblob(16),'{}','h',NULL,'{{}}',1000 FROM n",
+        world.person
+    )))
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    let before = world.ends.counts().await;
+    let grant = accounts(&["x"]);
+    let new = Authorization {
+        sign_in: sign_in_id("h"),
+        session: Uuid::new_v4(),
+        host: Uuid::new_v4(),
+        person: &world.person,
+        session_hash: "h",
+        account: None,
+        grant: &grant,
+        opens: true,
+    };
+    assert_eq!(world.ends.authorize(&new, 1_000).await, Err(Refused::Full));
+    assert_eq!(
+        world.ends.counts().await,
+        before,
+        "nothing dropped, nothing added"
+    );
+    // Undelivered ends are bounded the same way.
+    sqlx::query("DELETE FROM node_authorizations")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{MAX_ENDS}) \
+         INSERT INTO node_ends(sign_in,session,host,due_at,attempts,give_up_at) \
+         SELECT randomblob(16),randomblob(16),randomblob(16),1000,0,999999 FROM n"
+    )))
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    assert_eq!(world.ends.authorize(&new, 1_000).await, Err(Refused::Full));
+}
+
+/// Pending ends are in the database: a second engine on the same database, as
+/// after a restart, sees them, and an acknowledged one is gone.
+#[tokio::test]
+async fn pending_ends_survive_a_restart_and_an_acknowledged_end_is_forgotten() {
+    let world = World::new().await;
+    world.sign_in("h", 1_500).await;
+    let (session, host) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world
+        .permit("h", session, host, None, &accounts(&["x"]))
+        .await;
+    world
+        .ends
+        .reconcile(2_000, false, &reading(None))
+        .await
+        .unwrap();
+    let restarted = NodeEnds::on(world.pool.clone());
+    let due = restarted.claim_due(2_000, 64).await.unwrap();
+    assert_eq!(due.len(), 1);
+    restarted.finish(&due[0], true, 2_000).await.unwrap();
+    assert!(
+        NodeEnds::on(world.pool.clone())
+            .next_wake()
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A claimed end is hidden from other passes, a failed one waits 5 s, 30 s,
+/// 5 min and then 30 min, and one still undelivered after 24 h is dropped.
+#[tokio::test]
+async fn failed_ends_back_off_and_are_dropped_after_a_day() {
+    let world = World::new().await;
+    world.sign_in("h", 1_500).await;
+    let (session, host) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world
+        .permit("h", session, host, None, &accounts(&["x"]))
+        .await;
+    world
+        .ends
+        .reconcile(2_000, false, &reading(None))
+        .await
+        .unwrap();
+    let mut now = 2_000;
+    let mut end = world.ends.claim_due(now, 64).await.unwrap().remove(0);
+    assert!(
+        world.ends.claim_due(now, 64).await.unwrap().is_empty(),
+        "claimed"
+    );
+    for wait in [5, 30, 300, 1_800, 1_800] {
+        world.ends.finish(&end, false, now).await.unwrap();
+        assert!(
+            world
+                .ends
+                .claim_due(now + wait - 1, 64)
+                .await
+                .unwrap()
+                .is_empty(),
+            "too early"
+        );
+        now += wait;
+        end = world.ends.claim_due(now, 64).await.unwrap().remove(0);
+    }
+    assert!(
+        world
+            .ends
+            .claim_due(2_000 + GIVE_UP_AFTER, 64)
+            .await
+            .unwrap()
+            .is_empty(),
+        "dropped after a day"
+    );
+    assert_eq!(world.ends.counts().await, (0, 0));
+}
+
+/// The engine has one timer: the earliest of the next retry, the earliest expiry of
+/// a tracked sign-in and the grace of an abandoned permission; with nothing
+/// tracked it has none.
+#[tokio::test]
+async fn the_engine_has_one_timer_and_none_when_idle() {
+    let world = World::new().await;
+    assert_eq!(
+        world.ends.next_wake().await,
+        Ok(None),
+        "idle: no wake at all"
+    );
+    world.sign_in("late", 9_000).await;
+    world.sign_in("soon", 5_000).await;
+    let host = Uuid::new_v4();
+    for hash in ["late", "soon"] {
+        let session = Uuid::new_v4();
+        world.terminal(session).await;
+        world
+            .permit(hash, session, host, None, &accounts(&["x"]))
+            .await;
+    }
+    assert_eq!(
+        world.ends.next_wake().await,
+        Ok(Some(5_000)),
+        "the earliest expiry"
+    );
+    sqlx::query("INSERT INTO node_ends(sign_in,session,host,due_at,attempts,give_up_at) VALUES (randomblob(16),randomblob(16),randomblob(16),4000,0,99999)")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        world.ends.next_wake().await,
+        Ok(Some(4_000)),
+        "a nearer retry wins"
+    );
+}
+
+/// A node that never answers delays no other: the second node is told while the
+/// first is still being tried, and the first end stays pending.
+#[tokio::test]
+async fn a_slow_node_does_not_block_another() {
+    let world = World::new().await;
+    world.sign_in("h", 1).await;
+    let (slow, quick) = (Uuid::new_v4(), Uuid::new_v4());
+    for host in [slow, quick] {
+        let session = Uuid::new_v4();
+        world.terminal(session).await;
+        world
+            .permit("h", session, host, None, &accounts(&["x"]))
+            .await;
+    }
+    let (told, mut hear) = tokio::sync::mpsc::unbounded_channel();
+    let send: Sender = Arc::new(move |host, _, _| {
+        let told = told.clone();
+        Box::pin(async move {
+            if host == slow {
+                std::future::pending::<()>().await;
             }
-        },
-        |sign_in, node| {
-            sent.lock().unwrap().push((sign_in, node));
-            async move { sign_in != expired }
-        },
-    )
-    .await;
-    let mut sent = sent.into_inner().unwrap();
-    sent.sort();
-    let mut expected = vec![(expired, node_a), (narrowed, node_a)];
-    expected.sort();
-    assert_eq!(sent, expected);
-    // The expired sign-in's node was unreachable: its end waits for the retry.
-    assert_eq!(permits.due(1_000), Vec::<(Uuid, Uuid)>::new());
-    assert_eq!(permits.due(1_005), vec![(expired, node_a)]);
-    // The narrowed sign-in lost node_a only; the others are intact.
-    let mut held: Vec<_> = permits.held().into_iter().map(|h| h.sign_in).collect();
-    held.sort();
-    let mut intact = vec![widened, unread, kept, narrowed];
-    intact.sort();
-    assert_eq!(held, intact);
+            let _ = told.send(host);
+            true
+        })
+    });
+    let engine = world.ends.clone();
+    let task = tokio::spawn(engine.run(send, reading(None)));
+    let heard = tokio::time::timeout(Duration::from_secs(4), hear.recv())
+        .await
+        .expect("the quick node is told while the slow one hangs");
+    assert_eq!(heard, Some(quick));
+    task.abort();
+}
+
+/// With nothing to do the engine runs its first pass and then waits for an event:
+/// it does not wake by itself, and an event wakes it once.
+#[tokio::test]
+async fn an_idle_engine_wakes_only_for_events() {
+    let world = World::new().await;
+    let send: Sender = Arc::new(|_, _, _| Box::pin(async { true }));
+    let task = tokio::spawn(world.ends.clone().run(send, reading(None)));
+    let wait_for = |passes: u64| {
+        let ends = world.ends.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while ends.passes() < passes {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the pass ran");
+        }
+    };
+    wait_for(1).await;
+    for _ in 0..1_000 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(world.ends.passes(), 1, "no pass without an event");
+    world.ends.poke();
+    wait_for(2).await;
+    for _ in 0..1_000 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(world.ends.passes(), 2);
+    task.abort();
 }

@@ -350,37 +350,86 @@ async fn a_removed_person_gets_no_permission() {
     assert!(fixture.ask(fixture.host, None).await.is_err());
 }
 
-/// A permission names the sign-in it was issued under, and the server remembers
-/// the node, so a logout can tell it; the logout takes that memory (provisional).
+/// A permission names the sign-in it was issued under and is on record before
+/// it is signed, so a sign-out can tell the node: the logout only wakes the
+/// engine, and the end is read from the database (provisional, #580).
 #[tokio::test]
-async fn a_logout_takes_the_nodes_that_hold_a_permission_of_the_sign_in() {
+async fn a_logout_ends_the_sign_in_on_the_node_that_holds_a_permission() {
     let fixture = Fixture::new().await;
     fixture.unlock();
     let sign_in = crate::node_sign_in::sign_in_id(&crate::auth::hash(TOKEN));
     let reply = fixture.ask(fixture.host, None).await.unwrap();
     assert_eq!(fixture.checked(&reply).sign_in, Some(sign_in));
-    // Another sign-in's permissions are remembered apart.
-    let other = crate::node_sign_in::sign_in_id("another-hash");
-    let permits = fixture.hosts.grant_keys().permits();
-    permits.record(
-        other,
-        "someone",
-        "another-hash",
-        fixture.host,
-        &infraternal_plugin_api::login_access::LoginGrant::default(),
-    );
+    let ends = fixture.hosts.grant_keys().ends();
     // The record outlives the permission: it is kept for the sign-in's life.
-    assert_eq!(permits.held().len(), 2);
+    assert_eq!(ends.counts().await, (1, 0));
     fixture.state.auth.logout(TOKEN).await.unwrap();
+    let reader: crate::node_sign_in::GrantReader =
+        std::sync::Arc::new(|_, _| Box::pin(async { None }));
+    ends.reconcile(crate::node_sign_in::unix_now(), false, &reader)
+        .await
+        .unwrap();
+    let due = ends
+        .claim_due(crate::node_sign_in::unix_now(), 64)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1, "the logout queued the end for the node");
     assert_eq!(
-        permits.due(crate::node_sign_in::unix_now()),
-        vec![(sign_in, fixture.host)],
-        "the logout queued the end for the node"
+        (due[0].sign_in, due[0].host, due[0].session),
+        (sign_in, fixture.host, None)
     );
-    let held: Vec<_> = permits
-        .held()
-        .into_iter()
-        .map(|held| held.sign_in)
-        .collect();
-    assert_eq!(held, vec![other], "another sign-in is untouched");
+}
+
+/// A permission that could not be signed leaves no record behind, and a server
+/// at its bound refuses a new permission rather than dropping a record.
+#[tokio::test]
+async fn an_unsigned_permission_leaves_no_record() {
+    let fixture = Fixture::new().await;
+    // No grant key yet: nothing is signed, so nothing may be on record.
+    assert!(fixture.ask(fixture.host, None).await.is_err());
+    assert_eq!(fixture.hosts.grant_keys().ends().counts().await, (0, 0));
+}
+
+/// An attach runs as the account the shell already runs as: when the person's
+/// rules no longer allow that account, no permission is issued even though some
+/// other login access remains.
+#[tokio::test]
+async fn an_attach_is_checked_against_the_accounts_the_shell_runs_as() {
+    let fixture = Fixture::new().await;
+    fixture.unlock();
+    let opened = fixture.ask(fixture.host, None).await.unwrap();
+    let session = Uuid::parse_str(opened["session_id"].as_str().unwrap()).unwrap();
+    // The person may now become only "other"; the shell runs as a named account
+    // that the rules do not allow.
+    sqlx::query("DELETE FROM login_rules WHERE subject=?")
+        .bind(fixture.person.to_string())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO login_rules (subject, account_kind, account, host_id, created_at) VALUES (?, 'named', 'other', NULL, unixepoch())")
+        .bind(fixture.person.to_string())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE node_shells SET account='gone-account' WHERE session=?")
+        .bind(session.as_bytes().as_slice())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE terminal_sessions SET remote_host_id=? WHERE id=?")
+        .bind(fixture.host.as_bytes().as_slice())
+        .bind(session.as_bytes().as_slice())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(
+        fixture.ask(fixture.host, Some(session)).await.is_err(),
+        "the shell's own account is no longer allowed"
+    );
+    sqlx::query("UPDATE node_shells SET account=NULL WHERE session=?")
+        .bind(session.as_bytes().as_slice())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(fixture.ask(fixture.host, Some(session)).await.is_ok());
 }

@@ -283,19 +283,19 @@ impl WebSocketState {
         #[cfg(feature = "release")]
         crate::update_apply::set_session_inventory(inventory.clone());
         let inventory_pool = pool.clone();
-        // A logout tells each node that holds a permission under the sign-in, once
-        // and without waiting (provisional): the node closes its direct
-        // connections, and the shells keep running.
+        // The engine that tells nodes when a sign-in or a session must end
+        // (contracts/node-service.md §7). It reads its work from the database, so
+        // a sign-out only wakes it; it sleeps when nothing is tracked.
         #[cfg(feature = "remote")]
         {
-            let permits = hosts.grant_keys().permits().clone();
-            auth.on_sign_out(Arc::new(move |session_hash: &str| {
-                permits.end(
-                    crate::node_sign_in::sign_in_id(session_hash),
-                    crate::node_sign_in::unix_now(),
-                );
-            }));
-            crate::node_sign_in::spawn_watch(hosts.clone(), pool.clone());
+            let ends = hosts.grant_keys().ends().clone();
+            ends.bind(pool.clone());
+            let wake = ends.clone();
+            auth.on_sign_out(Arc::new(move |_| wake.poke()));
+            tokio::spawn(ends.run(
+                crate::node_sign_in::sender(hosts.clone()),
+                crate::node_sign_in::grant_reader(pool.clone()),
+            ));
         }
         let inventory_auth = auth.clone();
         let inventory_changes = session_changes.clone();

@@ -112,12 +112,31 @@ pub(super) async fn permit(
     if login == LoginGrant::default() {
         return Err(AgentError::OpenRefused(OpenRefusal::Permission));
     }
+    // The account the terminal runs as, once it is known (`None`: the node's default).
+    let mut shell_account: Option<String> = None;
     let grant = if let Some(session) = request.session_id {
         let id = session.into_bytes();
         if session_host_id(&state.pool, user, &id).await != Ok(Some(Some(host)))
             || session_gone(&state.pool, user, &id).await != Ok(false)
         {
             return Err(unavailable());
+        }
+        // An attach runs as the account the shell already runs as: the person's
+        // current rules must allow that account, not merely some login. A shell
+        // this server did not open directly has no recorded account; it needs a
+        // non-empty grant, which is checked above.
+        let recorded = state
+            .remote_hosts
+            .grant_keys()
+            .ends()
+            .shell_account(session)
+            .await
+            .map_err(|()| unavailable())?;
+        if let Some(account) = &recorded {
+            shell_account.clone_from(account);
+            if !crate::node_sign_in::allows_account(&login, account.as_deref()) {
+                return Err(AgentError::OpenRefused(OpenRefusal::Permission));
+            }
         }
         Grant::TerminalAttach { session }
     } else {
@@ -132,6 +151,7 @@ pub(super) async fn permit(
         .map_err(|_| unavailable())?;
         #[cfg(not(feature = "ssh"))]
         let account = None;
+        shell_account.clone_from(&account);
         Grant::TerminalOpen {
             session: Uuid::new_v4(),
             account,
@@ -161,33 +181,42 @@ pub(super) async fn permit(
         .min(issued_at.saturating_add(MAX_LIFETIME));
     let opens = matches!(grant, Grant::TerminalOpen { .. });
     let sign_in = crate::node_sign_in::sign_in_id(&crate::auth::hash(token));
-    // Sign before recording: a locked server that never held a grant key must
-    // leave no session row behind.
-    let signed = state
-        .remote_hosts
-        .grant_keys()
-        .sign(
-            Permission::new(
-                Subject::Person(person),
-                host,
-                grant,
-                vec![Scope::Read, Scope::Write],
-                key,
-                issued_at,
-                expires_at,
-            )
-            .under_sign_in(sign_in),
+    // Recorded before signing, so a permission that exists is always on record
+    // (what a sign-out or a rule change must cut), and refused when the record is
+    // full: nothing recorded is ever dropped to make room. A server that cannot
+    // sign takes the row back.
+    let ends = state.remote_hosts.grant_keys().ends();
+    let hash = crate::auth::hash(token);
+    ends.authorize(
+        &crate::node_sign_in::Authorization {
+            sign_in,
+            session,
+            host,
+            person: user,
+            session_hash: &hash,
+            account: shell_account.as_deref(),
+            grant: &login,
+            opens,
+        },
+        issued_at,
+    )
+    .await
+    .map_err(|_| unavailable())?;
+    let Some(signed) = state.remote_hosts.grant_keys().sign(
+        Permission::new(
+            Subject::Person(person),
+            host,
+            grant,
+            vec![Scope::Read, Scope::Write],
+            key,
+            issued_at,
+            expires_at,
         )
-        .ok_or_else(unavailable)?;
-    // Remembered for as long as the sign-in lives, so a sign-out, an expired
-    // session or a narrowed login rule can tell this node (provisional).
-    state.remote_hosts.grant_keys().permits().record(
-        sign_in,
-        user,
-        &crate::auth::hash(token),
-        host,
-        &login,
-    );
+        .under_sign_in(sign_in),
+    ) else {
+        ends.withdraw(sign_in, session, host).await;
+        return Err(unavailable());
+    };
     let roots = signed
         .roots
         .iter()

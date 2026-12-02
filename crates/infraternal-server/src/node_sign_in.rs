@@ -1,42 +1,97 @@
-//! Telling nodes that a sign-in ended or lost access, so they close the direct
-//! connections admitted under it (contracts/node-service.md §7, provisional: J1527).
+//! Telling nodes what a sign-in may no longer do, so they close the direct
+//! connections admitted under it (contracts/node-service.md §7, D426, #580).
 //!
-//! A sign-in is named to nodes by an id derived from its stored hash, never from
-//! the token. When the coordinator issues a permission it remembers which node
-//! got one under which sign-in, for as long as that sign-in lives: an admitted
-//! connection outlives the permission that admitted it (expiry limits admission
-//! only), so forgetting at the permission's expiry would leave it unreachable.
+//! # What is remembered, and where
 //!
-//! Three things end a sign-in on a node, and all use the same `node.sign_in.end`
-//! call: a sign-out, a sign-in whose session no longer exists (expiry, removal of
-//! the person), and a login rule or person change that took away something the
-//! permission was issued for (D242: removing access cuts open use at once).
-//! An undelivered end stays in a retry list, tried again after 5 s, 30 s, 5 min
-//! and then every 30 min, until delivered or until 24 h have passed (the node
-//! forgets an end after the same time). The memory is the server process's: a
-//! restart forgets it, and then only the permission's own expiry bounds new
-//! connections while an open connection stays until it ends.
+//! Everything lives in the server's database, so a restart loses nothing:
+//!
+//! * `node_authorizations`: one row for every (sign-in, terminal, node) a
+//!   permission was issued for, with the account the shell runs as. A row is
+//!   kept while the sign-in lives and the terminal runs: an admitted connection
+//!   outlives its permission, so forgetting at the permission's expiry would
+//!   leave it unreachable.
+//! * `node_shells`: the account each shell runs as, so a later attach by
+//!   another sign-in is checked against the shell's own account.
+//! * `node_ends`: ends a node has not acknowledged, retried after 5 s, 30 s,
+//!   5 min and then every 30 min, for 24 h (the node forgets an end after the
+//!   same time).
+//!
+//! # What ends a connection
+//!
+//! All three use the one `node.sign_in.end` call:
+//!
+//! 1. The sign-in's session is gone (sign-out, expiry, removal of the person):
+//!    the end names the whole sign-in on each node that holds a row of it.
+//! 2. A login rule or person change took away the account a session runs as:
+//!    the end names that session only. Every admitted session is checked on its
+//!    own, so a session an earlier, wider rule still allows is never cut, and a
+//!    session the rules no longer allow is cut even when a later permission of
+//!    the same sign-in was issued under a narrower grant.
+//! 3. Nothing else: a closed terminal just drops its row.
+//!
+//! # Work is driven by events
+//!
+//! The engine has no poll. It sleeps until something wakes it (a sign-out, a
+//! rule change, a new row, a finished send) or until the single earliest time
+//! that matters: the next retry, the earliest expiry of a tracked sign-in, or the
+//! end of an abandoned permission's grace. With nothing tracked it never wakes.
+//! Because the ends are derived from the database (a missing session, a closed
+//! terminal, the rules read now), a missed or failed notification only delays
+//! the work to the next pass; it is never lost.
+//!
+//! # Bounds
+//!
+//! The number of rows is capped. At the cap a new permission is refused (before
+//! it is signed) instead of an old row being dropped. Ends are sent at most
+//! [`IN_FLIGHT`] at a time, each with its own timeout, so one slow node delays
+//! no other.
 
 use infraternal_plugin_api::login_access::LoginGrant;
 use sha2::{Digest, Sha256};
+use sqlx::{Row, SqlitePool};
 use std::{
-    collections::HashMap,
     future::Future,
-    sync::{Mutex, PoisonError},
+    pin::Pin,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
 };
+use tokio::sync::{Notify, Semaphore};
 use uuid::Uuid;
 
-/// The most sign-ins remembered at once.
-const MAX_SIGN_INS: usize = 4_096;
-/// The most nodes remembered for one sign-in.
-const MAX_NODES: usize = 64;
+/// The most (sign-in, terminal, node) rows kept.
+pub(crate) const MAX_AUTHORIZATIONS: i64 = 16_384;
 /// The most undelivered ends kept.
-const MAX_PENDING: usize = 65_536;
+pub(crate) const MAX_ENDS: i64 = 16_384;
+/// The most ends in flight at once.
+const IN_FLIGHT: usize = 16;
+/// The most ends claimed in one pass.
+const BATCH: i64 = 64;
 /// Seconds to wait before each further delivery attempt; the last repeats.
 const RETRY_AFTER: [u64; 4] = [5, 30, 300, 1_800];
 /// Seconds after which an undelivered end is dropped: the node's own memory of
 /// an end lasts the same time, so a later delivery would change nothing.
 const GIVE_UP_AFTER: u64 = 86_400;
+/// How long one delivery may take before it counts as failed.
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Seconds a claimed end is hidden from other passes (longer than a send).
+const CLAIM: u64 = 15;
+/// Seconds a permission may wait for its terminal row before it counts as abandoned.
+const ORPHAN_GRACE: u64 = 1_800;
+/// Seconds before a pass that failed on a database error is tried again.
+const RETRY_PASS: u64 = 5;
+/// The session value that stands for a whole sign-in.
+const WHOLE: [u8; 16] = [0; 16];
+
+/// A boxed future.
+pub(crate) type Boxed<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+/// Delivers one end to a node: `(host, sign_in, session)`; `true` when the node
+/// acknowledged it (it is then durable on the node).
+pub(crate) type Sender = Arc<dyn Fn(Uuid, Uuid, Option<Uuid>) -> Boxed<bool> + Send + Sync>;
+/// Reads a person's login grant on a node now; `None` when it cannot be read.
+pub(crate) type GrantReader = Arc<dyn Fn(String, Uuid) -> Boxed<Option<LoginGrant>> + Send + Sync>;
 
 /// The id nodes know a sign-in by: the first 16 bytes of a domain-separated
 /// SHA-256 of its stored hash, so a node learns nothing it could present as the
@@ -50,224 +105,18 @@ pub(crate) fn sign_in_id(session_hash: &str) -> Uuid {
     Uuid::from_bytes(id)
 }
 
-/// Whether everything `old` allows, `new` allows too. Conservative for a changed
-/// own-username: that counts as something lost.
-fn within(old: &LoginGrant, new: &LoginGrant) -> bool {
-    new.any_account
-        || (!old.any_account
-            && old.accounts.is_subset(&new.accounts)
-            && (old.own_username.is_none() || old.own_username == new.own_username))
-}
-
-/// What the server remembers of one sign-in.
-struct SignIn {
-    /// The person who signed in.
-    person: String,
-    /// The stored session hash, to ask whether the session still exists.
-    session_hash: String,
-    /// The nodes that hold a permission of it, with the grant it was issued for.
-    nodes: HashMap<Uuid, LoginGrant>,
-}
-
-/// One undelivered end.
-struct Pending {
-    /// Attempts made so far.
-    attempts: usize,
-    /// Unix second of the next attempt.
-    next_at: u64,
-    /// Unix second after which the end is dropped.
-    give_up_at: u64,
-}
-
-/// A remembered (sign-in, node) pair, as the periodic check sees it.
-pub(crate) struct Held {
-    /// The sign-in's node-facing id.
-    pub(crate) sign_in: Uuid,
-    /// The person.
-    pub(crate) person: String,
-    /// The stored session hash.
-    pub(crate) session_hash: String,
-    /// The node.
-    pub(crate) node: Uuid,
-    /// The grant the permission was issued for.
-    pub(crate) grant: LoginGrant,
-}
-
-/// The sign-ins and the ends still to deliver.
-#[derive(Default)]
-struct State {
-    live: HashMap<Uuid, SignIn>,
-    pending: HashMap<(Uuid, Uuid), Pending>,
-}
-
-/// The nodes that hold a permission of each sign-in, and the ends to deliver.
-#[derive(Default)]
-pub(crate) struct NodePermits(Mutex<State>);
-
-impl NodePermits {
-    /// The state, usable even after a panic elsewhere (the data stays consistent).
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Remember that `node` got a permission under `sign_in` for `grant`. It is
-    /// kept until the sign-in ends; nothing forgets it at the permission's expiry.
-    pub(crate) fn record(
-        &self,
-        sign_in: Uuid,
-        person: &str,
-        session_hash: &str,
-        node: Uuid,
-        grant: &LoginGrant,
-    ) {
-        let mut state = self.state();
-        if state.live.len() >= MAX_SIGN_INS && !state.live.contains_key(&sign_in) {
-            return;
+/// Whether `grant` lets the person run a shell as `account` (`None`: the node's
+/// default account, which any non-empty grant reaches). The own-username rule
+/// counts by name here: the node resolves it to an ordinary account, and a shell
+/// that runs as that name was opened under it.
+pub(crate) fn allows_account(grant: &LoginGrant, account: Option<&str>) -> bool {
+    match account {
+        Some(name) => {
+            grant.any_account
+                || grant.accounts.contains(name)
+                || grant.own_username.as_deref() == Some(name)
         }
-        let entry = state.live.entry(sign_in).or_insert_with(|| SignIn {
-            person: person.to_owned(),
-            session_hash: session_hash.to_owned(),
-            nodes: HashMap::new(),
-        });
-        if entry.nodes.len() < MAX_NODES || entry.nodes.contains_key(&node) {
-            // A later permission replaces the grant: the node now holds that one.
-            entry.nodes.insert(node, grant.clone());
-        }
-    }
-
-    /// End `sign_in` on every node that holds it: they move to the delivery list.
-    pub(crate) fn end(&self, sign_in: Uuid, now: u64) {
-        let mut state = self.state();
-        if let Some(entry) = state.live.remove(&sign_in) {
-            for node in entry.nodes.into_keys() {
-                Self::queue(&mut state, sign_in, node, now);
-            }
-        }
-    }
-
-    /// End `sign_in` on `node` only (the others keep theirs).
-    pub(crate) fn end_node(&self, sign_in: Uuid, node: Uuid, now: u64) {
-        let mut state = self.state();
-        let Some(entry) = state.live.get_mut(&sign_in) else {
-            return;
-        };
-        if entry.nodes.remove(&node).is_some() {
-            if entry.nodes.is_empty() {
-                state.live.remove(&sign_in);
-            }
-            Self::queue(&mut state, sign_in, node, now);
-        }
-    }
-
-    /// Put an end on the delivery list unless it is already there.
-    fn queue(state: &mut State, sign_in: Uuid, node: Uuid, now: u64) {
-        if state.pending.len() < MAX_PENDING {
-            state.pending.entry((sign_in, node)).or_insert(Pending {
-                attempts: 0,
-                next_at: now,
-                give_up_at: now.saturating_add(GIVE_UP_AFTER),
-            });
-        }
-    }
-
-    /// Every remembered pair, for the periodic check.
-    pub(crate) fn held(&self) -> Vec<Held> {
-        self.state()
-            .live
-            .iter()
-            .flat_map(|(sign_in, entry)| {
-                entry.nodes.iter().map(|(node, grant)| Held {
-                    sign_in: *sign_in,
-                    person: entry.person.clone(),
-                    session_hash: entry.session_hash.clone(),
-                    node: *node,
-                    grant: grant.clone(),
-                })
-            })
-            .collect()
-    }
-
-    /// The ends to try now; ones past their give-up time are dropped.
-    pub(crate) fn due(&self, now: u64) -> Vec<(Uuid, Uuid)> {
-        let mut state = self.state();
-        state.pending.retain(|_, end| end.give_up_at > now);
-        state
-            .pending
-            .iter()
-            .filter(|(_, end)| end.next_at <= now)
-            .map(|(pair, _)| *pair)
-            .collect()
-    }
-
-    /// The node took the end: forget it.
-    pub(crate) fn delivered(&self, sign_in: Uuid, node: Uuid) {
-        self.state().pending.remove(&(sign_in, node));
-    }
-
-    /// The node could not be told: try again later.
-    pub(crate) fn failed(&self, sign_in: Uuid, node: Uuid, now: u64) {
-        if let Some(end) = self.state().pending.get_mut(&(sign_in, node)) {
-            let wait = RETRY_AFTER[end.attempts.min(RETRY_AFTER.len() - 1)];
-            end.attempts += 1;
-            end.next_at = now.saturating_add(wait);
-        }
-    }
-}
-
-/// One periodic pass: end what lost its session or its access, then try every
-/// end that is due. `alive` says whether a stored session hash still names a
-/// signed-in session of the person, `grant` reads the person's grant on a node
-/// now (`None` when it cannot be read: nothing is cut on a read error), and
-/// `send` delivers one end and says whether the node took it.
-pub(crate) async fn tick<A, AF, G, GF, S, SF>(
-    permits: &NodePermits,
-    now: u64,
-    alive: A,
-    grant: G,
-    send: S,
-) where
-    A: Fn(String, String) -> AF,
-    AF: Future<Output = Option<bool>>,
-    G: Fn(String, Uuid) -> GF,
-    GF: Future<Output = Option<LoginGrant>>,
-    S: Fn(Uuid, Uuid) -> SF,
-    SF: Future<Output = bool>,
-{
-    let mut grants: HashMap<(String, Uuid), Option<LoginGrant>> = HashMap::new();
-    let mut sessions: HashMap<String, bool> = HashMap::new();
-    for held in permits.held() {
-        let session_alive = if let Some(known) = sessions.get(&held.session_hash) {
-            *known
-        } else {
-            // A read error counts as alive: nothing is cut on a failed read.
-            let known = alive(held.person.clone(), held.session_hash.clone())
-                .await
-                .unwrap_or(true);
-            sessions.insert(held.session_hash.clone(), known);
-            known
-        };
-        if !session_alive {
-            permits.end(held.sign_in, now);
-            continue;
-        }
-        let key = (held.person.clone(), held.node);
-        let current = if let Some(known) = grants.get(&key) {
-            known.clone()
-        } else {
-            let read = grant(held.person.clone(), held.node).await;
-            grants.insert(key, read.clone());
-            read
-        };
-        if current.is_some_and(|now_grant| !within(&held.grant, &now_grant)) {
-            permits.end_node(held.sign_in, held.node, now);
-        }
-    }
-    for (sign_in, node) in permits.due(now) {
-        if send(sign_in, node).await {
-            permits.delivered(sign_in, node);
-        } else {
-            permits.failed(sign_in, node, now);
-        }
+        None => *grant != LoginGrant::default(),
     }
 }
 
@@ -278,72 +127,596 @@ pub(crate) fn unix_now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// How often the server checks sign-ins and delivers ends.
-const TICK_SECONDS: u64 = 5;
-/// How long one delivery may take before it counts as failed.
-const SEND_TIMEOUT_SECONDS: u64 = 5;
-
-/// Start the periodic pass on the server's own pool and node registry. It stops
-/// with the runtime.
-pub(crate) fn spawn_watch(hosts: crate::remote_runtime::RemoteHosts, pool: sqlx::SqlitePool) {
-    tokio::spawn(async move {
-        let permits = hosts.grant_keys().permits().clone();
-        let mut every = tokio::time::interval(std::time::Duration::from_secs(TICK_SECONDS));
-        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            every.tick().await;
-            if permits.held().is_empty() && permits.due(unix_now()).is_empty() {
-                continue;
-            }
-            tick(
-                &permits,
-                unix_now(),
-                |person, hash| {
-                    let pool = pool.clone();
-                    async move {
-                        sqlx::query_scalar::<_, bool>(
-                            "SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
-                             WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 \
-                             AND s.expires>unixepoch() AND u.removed_at IS NULL)",
-                        )
-                        .bind(hash)
-                        .bind(person)
-                        .fetch_one(&pool)
-                        .await
-                        .ok()
-                    }
-                },
-                |person, node| {
-                    let pool = pool.clone();
-                    async move {
-                        crate::login_access::grant(&pool, &person, Some(node))
-                            .await
-                            .ok()
-                    }
-                },
-                |sign_in, node| {
-                    let hosts = hosts.clone();
-                    async move {
-                        let Some(actor) = hosts.actor(node).await else {
-                            return false;
-                        };
-                        let input = serde_json::to_vec(&serde_json::json!({"sign_in": sign_in}))
-                            .unwrap_or_default();
-                        tokio::time::timeout(
-                            std::time::Duration::from_secs(SEND_TIMEOUT_SECONDS),
-                            actor.call("node.sign_in.end".to_owned(), input),
-                        )
-                        .await
-                        .is_ok_and(|reply| reply.is_ok())
-                    }
-                },
-            )
-            .await;
-        }
-    });
+/// Why a permission cannot be recorded.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// The bounds are reached; the client uses the server path.
+    Full,
+    /// The database could not be written.
+    Unavailable,
 }
 
-/// Tests of the id, the memory and the periodic pass.
+/// One permission about to be signed.
+pub(crate) struct Authorization<'a> {
+    /// The sign-in's node-facing id.
+    pub(crate) sign_in: Uuid,
+    /// The terminal.
+    pub(crate) session: Uuid,
+    /// The node.
+    pub(crate) host: Uuid,
+    /// The person.
+    pub(crate) person: &'a str,
+    /// The stored session hash, to ask whether the session still lives.
+    pub(crate) session_hash: &'a str,
+    /// The account the shell runs as (`None`: the node's default).
+    pub(crate) account: Option<&'a str>,
+    /// The login grant the permission was issued under.
+    pub(crate) grant: &'a LoginGrant,
+    /// Whether this permission opens the shell (it then records its account).
+    pub(crate) opens: bool,
+}
+
+/// One end to deliver, as claimed from the table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct End {
+    /// The sign-in.
+    pub(crate) sign_in: Uuid,
+    /// The terminal; `None` for the whole sign-in.
+    pub(crate) session: Option<Uuid>,
+    /// The node.
+    pub(crate) host: Uuid,
+    /// Attempts made so far.
+    attempts: u32,
+}
+
+/// The durable record of what each sign-in may do on each node, and the engine
+/// that tells the nodes. Created empty; [`NodeEnds::bind`] gives it the pool.
+#[derive(Default)]
+pub(crate) struct NodeEnds {
+    /// The server's database.
+    pool: OnceLock<SqlitePool>,
+    /// Wakes the engine; one stored wake covers any number of events.
+    wake: Notify,
+    /// Set when the login rules or a person changed since the last pass.
+    rules: AtomicBool,
+    /// Passes the engine has run (tests read it).
+    passes: AtomicU64,
+}
+
+/// SQL: the rows (alias `a`) whose sign-in session no longer lives; `?1` is now.
+macro_rules! dead {
+    () => {
+        "NOT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
+         WHERE s.token_hash=a.session_hash AND s.user_id=a.person AND s.unlocked=1 \
+         AND s.expires>?1 AND u.removed_at IS NULL)"
+    };
+}
+
+impl NodeEnds {
+    /// Give the engine the server's database. A second call is ignored.
+    pub(crate) fn bind(&self, pool: SqlitePool) {
+        let _ = self.pool.set(pool);
+    }
+
+    /// An engine on `pool` (tests, and the server once it has its pool).
+    pub(crate) fn on(pool: SqlitePool) -> Arc<Self> {
+        let ends = Self::default();
+        ends.bind(pool);
+        Arc::new(ends)
+    }
+
+    /// The pool, or the refusal when none is bound.
+    fn pool(&self) -> Result<&SqlitePool, Refused> {
+        self.pool.get().ok_or(Refused::Unavailable)
+    }
+
+    /// Wake the engine: something that may need ending happened (a sign-out,
+    /// an expiry, a removal). The ends are derived from the database, so
+    /// nothing is passed.
+    pub(crate) fn poke(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Wake the engine because the login rules or a person changed: every
+    /// admitted session is checked against the rules as they are now.
+    pub(crate) fn rules_changed(&self) {
+        self.rules.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    /// How many passes the engine has run.
+    #[cfg(test)]
+    pub(crate) fn passes(&self) -> u64 {
+        self.passes.load(Ordering::SeqCst)
+    }
+
+    /// Record what a permission relies on, before it is signed, and refuse it
+    /// when the bounds are reached: nothing already recorded is ever dropped to
+    /// make room. A row that exists already (a permission for the same sign-in,
+    /// terminal and node) is replaced, which needs no room.
+    ///
+    /// # Errors
+    /// [`Refused::Full`] at the bounds, [`Refused::Unavailable`] on a database
+    /// error.
+    pub(crate) async fn authorize(
+        &self,
+        authorization: &Authorization<'_>,
+        now: u64,
+    ) -> Result<(), Refused> {
+        let pool = self.pool()?;
+        let failed = |_| Refused::Unavailable;
+        let mut tx = pool.begin().await.map_err(failed)?;
+        let (sign_in, session, host) = (
+            authorization.sign_in.as_bytes().to_vec(),
+            authorization.session.as_bytes().to_vec(),
+            authorization.host.as_bytes().to_vec(),
+        );
+        let known: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM node_authorizations WHERE sign_in=? AND session=? AND host=?)",
+        )
+        .bind(&sign_in)
+        .bind(&session)
+        .bind(&host)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(failed)?;
+        if !known {
+            let held: i64 = sqlx::query_scalar("SELECT count(*) FROM node_authorizations")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(failed)?;
+            let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM node_ends")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(failed)?;
+            if held >= MAX_AUTHORIZATIONS || pending >= MAX_ENDS {
+                return Err(Refused::Full);
+            }
+        }
+        let grant = serde_json::to_string(authorization.grant).map_err(|_| Refused::Unavailable)?;
+        let created = i64::try_from(now).map_err(|_| Refused::Unavailable)?;
+        sqlx::query(
+            "INSERT OR REPLACE INTO node_authorizations \
+             (sign_in,session,host,person,session_hash,account,grant_json,created_at) \
+             VALUES (?,?,?,?,?,?,?,?)",
+        )
+        .bind(&sign_in)
+        .bind(&session)
+        .bind(&host)
+        .bind(authorization.person)
+        .bind(authorization.session_hash)
+        .bind(authorization.account)
+        .bind(grant)
+        .bind(created)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        if authorization.opens {
+            sqlx::query(
+                "INSERT OR IGNORE INTO node_shells (session,host,person,account,created_at) \
+                 VALUES (?,?,?,?,?)",
+            )
+            .bind(&session)
+            .bind(&host)
+            .bind(authorization.person)
+            .bind(authorization.account)
+            .bind(created)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        }
+        tx.commit().await.map_err(failed)?;
+        Ok(())
+    }
+
+    /// Take back a row whose permission could not be signed. Failing to delete
+    /// is harmless: the row names no connection and the pass drops it with its
+    /// terminal.
+    pub(crate) async fn withdraw(&self, sign_in: Uuid, session: Uuid, host: Uuid) {
+        let Ok(pool) = self.pool() else { return };
+        let _ =
+            sqlx::query("DELETE FROM node_authorizations WHERE sign_in=? AND session=? AND host=?")
+                .bind(sign_in.as_bytes().as_slice())
+                .bind(session.as_bytes().as_slice())
+                .bind(host.as_bytes().as_slice())
+                .execute(pool)
+                .await;
+    }
+
+    /// The account the shell `session` runs as: `Some(account)` when this
+    /// server recorded it (`account` itself `None` for the node's default),
+    /// `None` when it did not (a shell opened on the server path, or before
+    /// this record existed).
+    ///
+    /// # Errors
+    /// Reports a database error; the caller refuses.
+    pub(crate) async fn shell_account(&self, session: Uuid) -> Result<Option<Option<String>>, ()> {
+        let pool = self.pool().map_err(|_| ())?;
+        let row = sqlx::query("SELECT account FROM node_shells WHERE session=?")
+            .bind(session.as_bytes().as_slice())
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ())?;
+        Ok(row.map(|row| row.get::<Option<String>, _>("account")))
+    }
+
+    /// Record the account a shell opened on the server path runs as.
+    pub(crate) async fn note_shell(
+        &self,
+        session: Uuid,
+        host: Uuid,
+        person: &str,
+        account: Option<&str>,
+        now: u64,
+    ) {
+        let Ok(pool) = self.pool() else { return };
+        let _ = sqlx::query(
+            "INSERT OR IGNORE INTO node_shells (session,host,person,account,created_at) \
+             VALUES (?,?,?,?,?)",
+        )
+        .bind(session.as_bytes().as_slice())
+        .bind(host.as_bytes().as_slice())
+        .bind(person)
+        .bind(account)
+        .bind(i64::try_from(now).unwrap_or(i64::MAX))
+        .execute(pool)
+        .await;
+    }
+
+    /// One pass over what can end: sign-ins whose session is gone, terminals that
+    /// closed, and (when `rules` is set) sessions the rules no longer allow.
+    /// `grants` reads a person's grant on a node now. Nothing is cut on a read
+    /// error; a database error is reported so the caller tries again.
+    ///
+    /// # Errors
+    /// Reports a database error; no half-done change is kept.
+    pub(crate) async fn reconcile(
+        &self,
+        now: u64,
+        rules: bool,
+        grants: &GrantReader,
+    ) -> Result<(), ()> {
+        let pool = self.pool().map_err(|_| ())?;
+        let at = i64::try_from(now).map_err(|_| ())?;
+        let give_up = i64::try_from(now.saturating_add(GIVE_UP_AFTER)).map_err(|_| ())?;
+        let grace = i64::try_from(now.saturating_sub(ORPHAN_GRACE)).map_err(|_| ())?;
+        let mut tx = pool.begin().await.map_err(|_| ())?;
+        // Sign-ins that ended: one end for the whole sign-in on each node, in the
+        // same transaction that drops the rows, so nothing is lost between them.
+        sqlx::query(concat!(
+            "INSERT OR IGNORE INTO node_ends(sign_in,session,host,due_at,attempts,give_up_at) \
+             SELECT DISTINCT a.sign_in,?2,a.host,?1,0,?3 FROM node_authorizations a WHERE ",
+            dead!()
+        ))
+        .bind(at)
+        .bind(WHOLE.as_slice())
+        .bind(give_up)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ())?;
+        sqlx::query(concat!(
+            "DELETE FROM node_authorizations AS a WHERE ",
+            dead!()
+        ))
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ())?;
+        // A terminal that closed has no connection left to cut; one whose row
+        // never appeared (a permission nobody used) is dropped after a grace.
+        macro_rules! drop_finished {
+            ($table:literal) => {
+                sqlx::query(concat!(
+                    "DELETE FROM ",
+                    $table,
+                    " WHERE \
+                     EXISTS(SELECT 1 FROM terminal_sessions t WHERE t.id=",
+                    $table,
+                    ".session AND t.closed_at IS NOT NULL) \
+                     OR (NOT EXISTS(SELECT 1 FROM terminal_sessions t WHERE t.id=",
+                    $table,
+                    ".session) AND created_at<=?)"
+                ))
+                .bind(grace)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| ())?
+            };
+        }
+        drop_finished!("node_authorizations");
+        drop_finished!("node_shells");
+        tx.commit().await.map_err(|_| ())?;
+        if rules {
+            self.narrow(grants, now).await?;
+        }
+        Ok(())
+    }
+
+    /// Cut exactly the admitted sessions the rules, read now, no longer allow.
+    async fn narrow(&self, grants: &GrantReader, now: u64) -> Result<(), ()> {
+        let pool = self.pool().map_err(|_| ())?;
+        let at = i64::try_from(now).map_err(|_| ())?;
+        let give_up = i64::try_from(now.saturating_add(GIVE_UP_AFTER)).map_err(|_| ())?;
+        let pairs = sqlx::query("SELECT DISTINCT person,host FROM node_authorizations")
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ())?;
+        for pair in pairs {
+            let person: String = pair.get("person");
+            let host: Vec<u8> = pair.get("host");
+            let Ok(node) = Uuid::from_slice(&host) else {
+                continue;
+            };
+            // Read outside any transaction; an unreadable grant cuts nothing.
+            let Some(grant) = grants(person.clone(), node).await else {
+                continue;
+            };
+            let mut tx = pool.begin().await.map_err(|_| ())?;
+            let rows = sqlx::query(
+                "SELECT sign_in,session,account FROM node_authorizations WHERE person=? AND host=?",
+            )
+            .bind(&person)
+            .bind(&host)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|_| ())?;
+            for row in rows {
+                let account: Option<String> = row.get("account");
+                if allows_account(&grant, account.as_deref()) {
+                    continue;
+                }
+                let sign_in: Vec<u8> = row.get("sign_in");
+                let session: Vec<u8> = row.get("session");
+                sqlx::query(
+                    "INSERT OR IGNORE INTO node_ends(sign_in,session,host,due_at,attempts,give_up_at) \
+                     VALUES (?,?,?,?,0,?)",
+                )
+                .bind(&sign_in)
+                .bind(&session)
+                .bind(&host)
+                .bind(at)
+                .bind(give_up)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| ())?;
+                sqlx::query(
+                    "DELETE FROM node_authorizations WHERE sign_in=? AND session=? AND host=?",
+                )
+                .bind(&sign_in)
+                .bind(&session)
+                .bind(&host)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| ())?;
+            }
+            tx.commit().await.map_err(|_| ())?;
+        }
+        Ok(())
+    }
+
+    /// Claim the ends due at `now` (up to `limit`): they are hidden from other
+    /// passes for [`CLAIM`] seconds, and come back through [`Self::finish`].
+    /// Ends past their give-up time are dropped.
+    ///
+    /// # Errors
+    /// Reports a database error.
+    pub(crate) async fn claim_due(&self, now: u64, limit: i64) -> Result<Vec<End>, ()> {
+        let pool = self.pool().map_err(|_| ())?;
+        let at = i64::try_from(now).map_err(|_| ())?;
+        let hidden = i64::try_from(now.saturating_add(CLAIM)).map_err(|_| ())?;
+        let mut tx = pool.begin().await.map_err(|_| ())?;
+        sqlx::query("DELETE FROM node_ends WHERE give_up_at<=?")
+            .bind(at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ())?;
+        let rows = sqlx::query(
+            "SELECT sign_in,session,host,attempts FROM node_ends WHERE due_at<=? ORDER BY due_at LIMIT ?",
+        )
+        .bind(at)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| ())?;
+        let mut due = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (sign_in, session, host): (Vec<u8>, Vec<u8>, Vec<u8>) =
+                (row.get("sign_in"), row.get("session"), row.get("host"));
+            sqlx::query("UPDATE node_ends SET due_at=? WHERE sign_in=? AND session=? AND host=?")
+                .bind(hidden)
+                .bind(&sign_in)
+                .bind(&session)
+                .bind(&host)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| ())?;
+            let (Ok(sign_in), Ok(host)) = (Uuid::from_slice(&sign_in), Uuid::from_slice(&host))
+            else {
+                continue;
+            };
+            due.push(End {
+                sign_in,
+                session: Uuid::from_slice(&session)
+                    .ok()
+                    .filter(|session| session.as_bytes() != &WHOLE),
+                host,
+                attempts: u32::try_from(row.get::<i64, _>("attempts")).unwrap_or(u32::MAX),
+            });
+        }
+        tx.commit().await.map_err(|_| ())?;
+        Ok(due)
+    }
+
+    /// Record the outcome of one delivery: an acknowledged end is forgotten, an
+    /// unacknowledged one is tried again after its next wait.
+    ///
+    /// # Errors
+    /// Reports a database error; the claim then lapses and the end is retried.
+    pub(crate) async fn finish(&self, end: &End, delivered: bool, now: u64) -> Result<(), ()> {
+        let pool = self.pool().map_err(|_| ())?;
+        let session = end.session.map_or(WHOLE, Uuid::into_bytes);
+        if delivered {
+            sqlx::query("DELETE FROM node_ends WHERE sign_in=? AND session=? AND host=?")
+                .bind(end.sign_in.as_bytes().as_slice())
+                .bind(session.as_slice())
+                .bind(end.host.as_bytes().as_slice())
+                .execute(pool)
+                .await
+                .map_err(|_| ())?;
+        } else {
+            let wait = RETRY_AFTER[usize::try_from(end.attempts)
+                .unwrap_or(usize::MAX)
+                .min(RETRY_AFTER.len() - 1)];
+            sqlx::query(
+                "UPDATE node_ends SET attempts=attempts+1, due_at=? WHERE sign_in=? AND session=? AND host=?",
+            )
+            .bind(i64::try_from(now.saturating_add(wait)).map_err(|_| ())?)
+            .bind(end.sign_in.as_bytes().as_slice())
+            .bind(session.as_slice())
+            .bind(end.host.as_bytes().as_slice())
+            .execute(pool)
+            .await
+            .map_err(|_| ())?;
+        }
+        Ok(())
+    }
+
+    /// The earliest Unix second the engine has something to do, or `None` when it
+    /// has nothing: the next retry, the earliest end of a tracked sign-in's
+    /// session, or the end of an abandoned permission's grace.
+    ///
+    /// # Errors
+    /// Reports a database error.
+    pub(crate) async fn next_wake(&self) -> Result<Option<u64>, ()> {
+        let pool = self.pool().map_err(|_| ())?;
+        let wake: Option<i64> = sqlx::query_scalar(
+            "SELECT MIN(at) FROM (\
+               SELECT MIN(due_at) AS at FROM node_ends \
+               UNION ALL SELECT MIN(s.expires) FROM sessions s \
+                 WHERE s.token_hash IN (SELECT session_hash FROM node_authorizations) \
+               UNION ALL SELECT MIN(a.created_at)+?1 FROM node_authorizations a \
+                 WHERE NOT EXISTS(SELECT 1 FROM terminal_sessions t WHERE t.id=a.session))",
+        )
+        .bind(i64::try_from(ORPHAN_GRACE).map_err(|_| ())?)
+        .fetch_one(pool)
+        .await
+        .map_err(|_| ())?;
+        Ok(wake.map(i64::unsigned_abs))
+    }
+
+    /// How many rows and undelivered ends are held (tests).
+    #[cfg(test)]
+    pub(crate) async fn counts(&self) -> (i64, i64) {
+        let pool = self.pool().unwrap();
+        (
+            sqlx::query_scalar("SELECT count(*) FROM node_authorizations")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            sqlx::query_scalar("SELECT count(*) FROM node_ends")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+        )
+    }
+
+    /// The engine: run passes on events and at the single earliest time that
+    /// matters, delivering ends concurrently (at most [`IN_FLIGHT`], each with its
+    /// own timeout). It stops with the runtime.
+    pub(crate) async fn run(self: Arc<Self>, send: Sender, grants: GrantReader) {
+        let slots = Arc::new(Semaphore::new(IN_FLIGHT));
+        loop {
+            self.passes.fetch_add(1, Ordering::SeqCst);
+            let now = unix_now();
+            let rules = self.rules.swap(false, Ordering::SeqCst);
+            let mut failed = false;
+            if self.reconcile(now, rules, &grants).await.is_err() {
+                // Check the rules again with the retry.
+                self.rules.fetch_or(rules, Ordering::SeqCst);
+                failed = true;
+            }
+            match self.claim_due(now, BATCH).await {
+                Ok(batch) => {
+                    for end in batch {
+                        let Ok(slot) = slots.clone().acquire_owned().await else {
+                            return;
+                        };
+                        let (engine, send) = (self.clone(), send.clone());
+                        tokio::spawn(async move {
+                            let delivered = tokio::time::timeout(
+                                SEND_TIMEOUT,
+                                send(end.host, end.sign_in, end.session),
+                            )
+                            .await
+                            .unwrap_or(false);
+                            // A failed write leaves the claim to lapse: the end is retried.
+                            let _ = engine.finish(&end, delivered, unix_now()).await;
+                            drop(slot);
+                            engine.wake.notify_one();
+                        });
+                    }
+                }
+                Err(()) => failed = true,
+            }
+            let next = if failed {
+                Some(unix_now().saturating_add(RETRY_PASS))
+            } else {
+                self.next_wake()
+                    .await
+                    .unwrap_or(Some(unix_now().saturating_add(RETRY_PASS)))
+            };
+            let notified = self.wake.notified();
+            match next {
+                Some(at) => {
+                    let wait = Duration::from_secs(at.saturating_sub(unix_now()));
+                    tokio::select! {
+                        () = notified => {}
+                        () = tokio::time::sleep(wait) => {}
+                    }
+                }
+                None => notified.await,
+            }
+        }
+    }
+}
+
+/// The delivery used by the server: one `node.sign_in.end` call on the node's
+/// control channel, acknowledged only when the node stored the end durably.
+pub(crate) fn sender(hosts: crate::remote_runtime::RemoteHosts) -> Sender {
+    Arc::new(move |host, sign_in, session| {
+        let hosts = hosts.clone();
+        Box::pin(async move {
+            let Some(actor) = hosts.actor(host).await else {
+                return false;
+            };
+            let mut input = serde_json::json!({"sign_in": sign_in});
+            if let Some(session) = session {
+                input["session"] = serde_json::json!(session);
+            }
+            let Ok(input) = serde_json::to_vec(&input) else {
+                return false;
+            };
+            actor
+                .call("node.sign_in.end".to_owned(), input)
+                .await
+                .is_ok()
+        })
+    })
+}
+
+/// Reads a person's login grant on a node from the login rules.
+pub(crate) fn grant_reader(pool: SqlitePool) -> GrantReader {
+    Arc::new(move |person, node| {
+        let pool = pool.clone();
+        Box::pin(async move {
+            crate::login_access::grant(&pool, &person, Some(node))
+                .await
+                .ok()
+        })
+    })
+}
+
+/// Tests of the id, the rows, the cuts and the engine.
 #[cfg(test)]
 #[path = "node_sign_in_tests.rs"]
 mod tests;
