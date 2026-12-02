@@ -54,9 +54,23 @@ Every timer in `pair_path.rs` names the engine timer it depends on:
 | Any | `readdress(addresses)` | `on && addresses.contains(&endpoint)` | Direct | Prunes `backoff` entries not in `addresses`; updates `others`. `endpoint` and `epoch` stay intact. |
 | Any | `readdress(addresses)` | `!on` or `!addresses.contains(&endpoint)` | Relayed | Prunes `backoff` entries not in `addresses`. If `on`, leaves direct (`on = false`, `epoch += 1`, caller resets selector). Sets `endpoint = addresses[0]`, resets `samples`/`answered`/`heard`, updates `others`. |
 
+## What proves a direct move
+
+`direct_proof.rs` runs the proof for both engine workers. A completed handshake counts only if:
+
+- it answers an initiation that this move sent. Two fresh initiations replace both that the
+  engine remembers, so it refuses the reply to an older one;
+- its reply did not come from the relay shim the pair left (`HeldReplies`);
+- the engine's confirmed endpoint is then the expected address.
+
+Any other answer points the engine at the address again and asks once more, until
+`DIRECT_PROOF_WAIT` ends. A later endpoint write by the worker, or a caller that stops waiting,
+ends the proof.
+
 ## Invariants
 
 1. **No permanent ban.** Every failed-proof back-off expires at `now >= until` (30 s to 10 min) on every OS, even when no network-change event arrives.
 2. **No stale proof can revert or back off a newer state.** Any network change, return to relay, address replacement leaving `endpoint`, or new direct move bumps `epoch`.
 3. **A node never probes or answers itself.** `DirectProbes` ignores pings whose token is in its own `in_flight` map, and `probe_round` filters out `is_own_address(target, wg_port)`.
-4. **One proof covers two handshake attempts.** `DIRECT_PROOF_WAIT` (12 s) exceeds two `REKEY_TIMEOUT` intervals with max jitter (10.666 s).
+4. **An old or relayed reply proves nothing.** See "What proves a direct move".
+5. **One proof covers two handshake attempts.** `DIRECT_PROOF_WAIT` (12 s) exceeds two `REKEY_TIMEOUT` intervals with max jitter (10.666 s).

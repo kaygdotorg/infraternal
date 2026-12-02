@@ -121,6 +121,7 @@ use tokio::sync::RwLock;
 
 use crate::{
     direct_probe::{self, DirectProbes},
+    direct_proof::HeldReplies,
     policy::model::PublicKey,
     underlay_announce::CoalescedWake,
 };
@@ -690,6 +691,8 @@ pub struct PeerAdmission {
     /// The node's direct-path probes, once the engine socket exists (see [`crate::direct_probe`]).
     /// The receive task consumes probe-shaped datagrams here before `GotaTun` sees them.
     probes: Option<DirectProbes>,
+    /// Relay shims whose handshake replies wait out a running direct proof.
+    held: Arc<HeldReplies>,
     /// Key agreements this guard has run, counted in tests only, so a test can prove that a
     /// refused initiation never reached X25519 instead of inferring it from the verdict.
     #[cfg(any(test, feature = "test-support"))]
@@ -715,6 +718,7 @@ impl PeerAdmission {
             configured_limit: RESERVED_BUDGET,
             budget: Mutex::default(),
             probes: None,
+            held: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             key_agreements: std::sync::atomic::AtomicU32::new(0),
         }
@@ -856,6 +860,12 @@ impl PeerAdmission {
         Arc::clone(&self.sources)
     }
 
+    /// The relay shims whose handshake replies this guard holds during a direct proof.
+    #[must_use]
+    pub fn held_replies(&self) -> Arc<HeldReplies> {
+        Arc::clone(&self.held)
+    }
+
     /// Replace the local identity after `GotaTun` accepts a key rotation.
     pub fn set_private_key(&mut self, private_key: StaticSecret) {
         self.public_key = X25519PublicKey::from(&private_key);
@@ -986,6 +996,8 @@ pub struct PeerAdmissionUdpReceiver {
     sources: Option<SourceCursor>,
     /// The guard's probes, copied on the first datagram together with `sources`.
     probes: Option<DirectProbes>,
+    /// The guard's held handshake replies, copied on the first datagram too.
+    held: Option<Arc<HeldReplies>>,
 }
 
 impl PeerAdmissionUdpReceiver {
@@ -996,6 +1008,7 @@ impl PeerAdmissionUdpReceiver {
             admission,
             sources: None,
             probes: None,
+            held: None,
         }
     }
 
@@ -1020,6 +1033,12 @@ impl PeerAdmissionUdpReceiver {
             probes.handle(packet.as_ref(), source, known).await;
             return false;
         }
+        // A reply over the relay must not complete a running proof of the direct path.
+        if packet.as_ref().first() == Some(&WgPacketType::HandshakeResp.0)
+            && self.held.as_ref().is_some_and(|held| held.holds(source))
+        {
+            return false;
+        }
         let admitted = !PeerAdmission::needs_admission(packet)
             || self
                 .admission
@@ -1040,6 +1059,7 @@ impl PeerAdmissionUdpReceiver {
         } else {
             let admission = self.admission.read().await;
             self.probes.clone_from(&admission.probes);
+            self.held = Some(admission.held_replies());
             self.sources = Some(SourceCursor::new(admission.sources()));
         }
     }

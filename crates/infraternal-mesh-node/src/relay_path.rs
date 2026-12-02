@@ -94,6 +94,7 @@ use std::{
     future::pending,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
     sync::{
         Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -1291,9 +1292,9 @@ type UseDirect = Arc<dyn Fn() -> io::Result<Option<DirectProof>> + Send + Sync>;
 /// Every direct address of a peer paired with the callback that moves the engine there.
 type DirectMoves = Vec<(SocketAddr, UseDirect)>;
 
-/// Waits, blocking, for the handshake started over a new direct path; `false` when none
-/// completed within [`crate::pair_path::DIRECT_PROOF_WAIT`].
-pub type DirectProof = Box<dyn FnOnce() -> bool + Send>;
+/// Waits for the handshake started over a new direct path; `false` when none completed within
+/// [`crate::pair_path::DIRECT_PROOF_WAIT`]. Dropping it ends the engine's work for it.
+pub type DirectProof = Pin<Box<dyn Future<Output = bool> + Send>>;
 
 /// Moves a peer to the direct address it was made for and starts a handshake there.
 pub type DirectMove = Arc<dyn Fn() -> io::Result<DirectProof> + Send + Sync>;
@@ -2992,7 +2993,7 @@ fn apply_network_change(shared: &Shared, woke: bool) {
 fn await_proof(shared: &Arc<Shared>, peer: &Arc<Peer>, token: ProofToken, proof: DirectProof) {
     let (shared, peer) = (shared.clone(), peer.clone());
     tokio::spawn(async move {
-        let succeeded = tokio::task::spawn_blocking(proof).await.unwrap_or(false);
+        let succeeded = proof.await;
         let outcome = lock(&peer.state).finish_direct_proof(token, succeeded, shared.now());
         if matches!(outcome, ProofOutcome::Rejected { left_direct: true }) {
             tracing::warn!("A direct path answered probes but no handshake; back to the relay");

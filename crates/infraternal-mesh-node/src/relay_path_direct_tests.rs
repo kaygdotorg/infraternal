@@ -54,20 +54,24 @@ impl EndpointUpdater for Moves {
                 return Err(io::Error::other("simulated direct move failure"));
             }
             let mode = mode.clone();
-            let proof: DirectProof = Box::new(move || match mode {
-                ProofMode::None | ProofMode::Error => true,
-                ProofMode::Immediate(proven) => proven,
-                ProofMode::Gated(gate) => {
-                    let (state, wake) = &*gate;
-                    let mut guard = state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    while guard.is_none() {
-                        guard = wake
-                            .wait(guard)
+            let proof: DirectProof = Box::pin(async move {
+                match mode {
+                    ProofMode::None | ProofMode::Error => true,
+                    ProofMode::Immediate(proven) => proven,
+                    ProofMode::Gated(gate) => tokio::task::spawn_blocking(move || {
+                        let (state, wake) = &*gate;
+                        let mut guard = state
+                            .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    }
-                    guard.unwrap_or(false)
+                        while guard.is_none() {
+                            guard = wake
+                                .wait(guard)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        guard.unwrap_or(false)
+                    })
+                    .await
+                    .unwrap_or(false),
                 }
             });
             Ok(proof)

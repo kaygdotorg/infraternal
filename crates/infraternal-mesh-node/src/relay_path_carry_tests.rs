@@ -695,7 +695,7 @@ async fn direct_move_wins_over_queued_relay_rehandshake() {
         let moves = moves.clone();
         Arc::new(move || {
             moves.fetch_add(1, Ordering::SeqCst);
-            Ok(Some(Box::new(|| true)))
+            Ok(Some(Box::pin(async { true })))
         })
     }));
     let turn = peer.publishing.lock().await;

@@ -35,6 +35,9 @@ pub mod candidate_walks;
 /// Send and receive direct-path probes on the mesh UDP socket.
 #[cfg(all(unix, feature = "engine"))]
 pub mod direct_probe;
+/// Prove that a move to a direct address reached the peer there.
+#[cfg(all(unix, feature = "engine"))]
+pub mod direct_proof;
 /// Limit handshake work and admit installed identities.
 #[cfg(all(unix, feature = "engine"))]
 pub mod handshake_admission;
