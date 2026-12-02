@@ -872,14 +872,11 @@ fn on_path(name: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-// Exclude the trusted leg-B descriptor at direct exec. Anonymous images need
-// /proc/self/exe to resolve before any intermediate program replaces the image.
-// CLOEXEC also preserves Command's private exec-error pipe if it occupies fd3.
+/// Start helpers with standard handles only. Direct exec preserves anonymous images
+/// such as /proc/self/exe, and the allowlist keeps the private spawn-error pipe usable.
 pub(crate) fn isolated(program: &Path) -> Command {
-    // Exclude borrowed leg-B at fresh exec without an extra shell process.
-    // The audited helper preserves Command's error pipe and signal policy.
     let mut command = Command::new(program);
-    infraternal_shim::prepare_isolated_child(command.as_std_mut());
+    infraternal_shim::prepare_child(command.as_std_mut());
     command.stdin(Stdio::null());
     command
 }
@@ -1126,11 +1123,8 @@ async fn launch_configured(
             .arg(exe);
         command
     };
-    // The shim (and its launcher) inherit only the standard handles plus what
-    // the login handoff below admits by name; never a stray agent descriptor,
-    // such as a shim or plugin connection authenticated as root (#328 P1).
-    infraternal_shim::inherit_only_standard_descriptors(command.as_std_mut());
-    // ...and only the allow-listed environment: never the agent's DYLD_*,
+    // In addition to the descriptor allowlist installed by `isolated`, pass
+    // only the allow-listed environment: never the agent's DYLD_*,
     // LD_*, BASH_ENV, ENV, PATH or other inherited variables (#328 J215 P3-1).
     // Locale values are added again below from the host's locale files.
     command
@@ -1696,7 +1690,7 @@ async fn prove_detached_dead(parts: &Parts, retry: Duration) -> bool {
 fn new_lifeline(command: &mut Command) -> io::Result<std::os::fd::OwnedFd> {
     let (read, write) =
         nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).map_err(io::Error::from)?;
-    let number = infraternal_shim::inherit_lifeline(command.as_std_mut(), &write)?;
+    let number = infraternal_shim::inherit_child_descriptor(command.as_std_mut(), &write)?;
     command.arg("--lifeline-fd").arg(number.to_string());
     Ok(read)
 }

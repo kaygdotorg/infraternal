@@ -839,6 +839,7 @@ fn prepare_provider_files(
     })
 }
 
+/// Start the reviewed proxy image using only its configured handles and environment.
 fn spawn_proxy_command(
     prepared: PreparedChildFiles,
     rootful: bool,
@@ -875,7 +876,6 @@ fn spawn_proxy_command(
     } else {
         None
     };
-    infraternal_shim::prepare_child_without_control(&mut command);
     #[cfg(target_os = "linux")]
     infraternal_shim::prepare_parent_bound_child(&mut command);
     infraternal_shim::prepare_proxy_child(

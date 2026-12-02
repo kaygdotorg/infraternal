@@ -8,7 +8,7 @@ brackets). The contracts in `contracts/` are written before S1 code starts.
    browser, PWA,             identity, roles,              one per host              local, or SSH
    CLI, MCP                  audit, state, API,            (rootful or rootless)     on the LAN
                              routing, SQLite
-                             └─ embedded agent (subprocess, `agent --fd 3`)
+                             └─ embedded agent (subprocess, `agent --fd <descriptor>`)
 ```
 
 - **Leg A** (browser ↔ server): WebSocket [63]. This is where most latency and
