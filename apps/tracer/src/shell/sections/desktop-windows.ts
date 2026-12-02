@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Lists live desktop sources and mounts the product's shared app or screen stream. */
 import { createGroupedList, type ListGroup } from "../../../../../packages/ui/src/grouped-list";
-import { ICONS } from "../../../../../packages/ui/src/icons";
 import type { AppWindowsAdapter } from "../../canvas/appwin/adapter";
 import { entryTitle, type Entry } from "../../canvas/appwin/inventory";
 import { ICON, lineIcon, SECTION_ICON } from "../../canvas/views/icons";
@@ -90,10 +89,6 @@ function mountInventory(context: ViewContext, machines: Machines, sessions: Sess
     onOpen: open,
     activateOnClick: true,
     onExit: (direction) => { if (direction === "right") open(list.selected); },
-    actions: (id) => {
-      const target = targets.get(id);
-      return target ? [{ id: "separate", label: "Open in separate window", icon: ICONS.expandPage, run: () => context.open(target, "separate") }] : [];
-    },
     wheelSwipe: false,
   });
   context.body.append(heading, refresh, notice, list.root);

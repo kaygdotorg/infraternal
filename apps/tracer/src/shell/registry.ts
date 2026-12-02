@@ -15,7 +15,7 @@ export interface WindowTarget {
 }
 
 /** Where to place a target opened from a view or palette. */
-export type WindowPlacement = "current" | "beside" | "separate";
+export type WindowPlacement = "current" | "beside";
 
 /** Maps a reference to the unescaped route suffix in its section. */
 export interface WindowRoute {

@@ -103,7 +103,7 @@ interface ViewContext {
   focus(): void;
   close(): void;
   replaceTarget(target: WindowTarget): void;
-  open(target: WindowTarget, where?: "current" | "beside" | "separate"): void;
+  open(target: WindowTarget, where?: "current" | "beside"): void;
   link(target: WindowTarget): string | undefined;
   setCapture(active: boolean): void;
 }
@@ -172,9 +172,10 @@ the platform supports it. The phone bar stays within the same horizontal
 viewport, shows up to four chosen sections plus Settings, and keeps Search
 as a separate action.
 
-For palette actions, Return focuses or opens the target in place,
-Cmd+Return opens it beside the focused window and Option+Return opens the
-canonical link separately. Search uses the existing palette entry and
+For palette actions, Return focuses or opens the target in place and
+Cmd+Return opens it beside the focused window. Standard web links retain
+their browser actions. D428 reserves second product windows for Mac.
+Search uses the existing palette entry and
 uses the D425 search worker. The backdrop mounts once
 below the shell frame. The frame and persistent subscriptions own no idle
 render loop. Input, resize, focus, theme, stream and store events can wake

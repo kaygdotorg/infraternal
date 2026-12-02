@@ -199,11 +199,6 @@ export function mountShell(options: ShellOptions): Shell {
   const open = (target: WindowTarget, where: WindowPlacement = "current"): void => {
     const definition = registry.get(target);
     if (!definition) return;
-    if (where === "separate") {
-      const url = link(target);
-      if (url) window.open(url, "_blank", "popup,noopener");
-      return;
-    }
     const place = layout.current().current;
     if (where === "current" && "section" in place && target.section !== place.section) {
       layout.commit({ type: "open", place: { section: target.section } });

@@ -107,7 +107,6 @@ function mountInventory(context: ViewContext, { sessions, inventory, authority }
           item: { id: target.ref, title: session.name, mark: hostIconMarkup(host.os ?? "unknown", "ui-host-mark"), trailing: session.state === "open" ? "Open" : "Detached" },
           run: () => context.open(target, "beside"),
           actions: () => [
-            { id: "separate", label: "Open in separate window", icon: ICONS.expandPage, run: () => context.open(target, "separate") },
             ...(inventory.can?.end ? [{
               id: "end",
               label: "End session…",
