@@ -27,10 +27,9 @@ fn vector() -> Value {
 
 /// A 32-byte value written as lowercase hex in the vector.
 fn key(v: &Value, field: &str) -> [u8; 32] {
-    base16ct::lower::decode_vec(v[field].as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap()
+    let mut out = [0u8; 32];
+    base16ct::lower::decode(v[field].as_str().unwrap(), &mut out).unwrap();
+    out
 }
 
 /// The wrap stored under `kind` in the vector.
