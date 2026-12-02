@@ -51,8 +51,10 @@ export function createWindowFrame(
   const edge = definition.interactive ? undefined : attachEdge(body, {
     side: "top",
     shield: true,
-    size: () => card.header.offsetHeight,
-    run: () => card.header.offsetHeight,
+    fadeOnly: true,
+    inset: () => card.header.offsetHeight,
+    size: () => Number.parseFloat(getComputedStyle(document.documentElement).fontSize) * (card.header.offsetHeight ? 2 : 3),
+    run: () => Number.parseFloat(getComputedStyle(document.documentElement).fontSize) * (card.header.offsetHeight ? 2 : 3),
   });
   if (edge) edge.root.classList.add("sh-header-edge");
 
@@ -81,7 +83,7 @@ export function createWindowFrame(
         icon: ICONS.terminal,
         run: () => context.setCapture(!capture),
       });
-      menu = openWindowMenu(stage, card.pill, items, source, () => { menu = undefined; }, { align: "start", withinWindow: false, maxWidth: 320 });
+      menu = openWindowMenu(stage, card.pill, items, source, () => { menu = undefined; }, { align: "start", withinWindow: false, hug: true, maxWidth: Math.max(240, stage.clientWidth - 24) });
     }, () => undefined).finally(() => { menuLoading = false; });
   };
   card.pill.setAttribute("aria-haspopup", "menu");

@@ -35,6 +35,8 @@ export interface EdgeOptions {
    * traps a scroll. Only while content is beyond that side.
    */
   shield?: boolean;
+  /** Uses a content mask with no painted glass layer or frame sampling. */
+  fadeOnly?: boolean;
 }
 
 /** A laid edge. `update` places it again after the layout around it changed. */
@@ -90,10 +92,12 @@ export function attachEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
   const root = document.createElement("div");
   root.className = "ui-edge";
   root.dataset.side = options.side;
+  root.hidden = options.fadeOnly === true;
   root.setAttribute("aria-hidden", "true");
   for (let i = 0; i < LAYERS; i++) root.append(document.createElement("i"));
   scroller.after(root);
   scroller.dataset[options.side === "top" ? "edgeTop" : "edgeBottom"] = "";
+  if (options.fadeOnly) scroller.dataset.edgeFade = "";
   let size = 0;
   const show = (): void => {
     const beyond = options.side === "top" ? scroller.scrollTop > 0.5 : scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 0.5;
@@ -145,7 +149,11 @@ export function attachEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
       if (Math.abs(v) > 0.05) glide = requestAnimationFrame(step);
     }, { passive: true });
   }
-  const onScroll = (): void => { show(); sample(document.documentElement); };
+  /** A fixed fade needs only the scroll position. */
+  const onScroll = (): void => {
+    show();
+    if (!options.fadeOnly) sample(document.documentElement);
+  };
   scroller.addEventListener("scroll", onScroll, { passive: true });
   const sizes = new ResizeObserver(update);
   sizes.observe(scroller);

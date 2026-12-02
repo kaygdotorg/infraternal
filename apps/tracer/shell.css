@@ -87,7 +87,7 @@
 .sh-root[data-sidebar-closed] .sh-sidebar-open { display: grid; }
 /* The Inbox's count, on the toggle that opens the sidebar. */
 .sh-badge { position: absolute; top: calc(var(--sh-space-4) * -1); right: calc(var(--sh-space-4) * -1); display: grid; place-items: center; min-width: var(--sh-icon); height: var(--sh-icon); padding-inline: var(--sh-space-4); border-radius: var(--r-pill); background: var(--accent); color: var(--bg); font: 600 var(--text-caption)/1 var(--font-ui); font-variant-numeric: tabular-nums; pointer-events: none; }
-.sh-root[data-sidebar-closed] .sh-column:first-child > .ui-window:first-child > .ui-window-head { padding-left: calc(var(--sh-inset) + var(--sh-icon-button) + var(--sh-space-8)); }
+.sh-root[data-sidebar-closed] .sh-window-column:first-child > .ui-window:first-child > .ui-window-head { padding-left: calc(var(--sh-inset) + var(--sh-icon-button) + var(--sh-space-8)); }
 
 /* Window controls */
 .sh-root .ui-window-actions { gap: 0; padding-inline: var(--sh-space-2); }
@@ -111,13 +111,13 @@
   -webkit-backdrop-filter: blur(var(--look-card-blur, 16px));
   backdrop-filter: blur(var(--look-card-blur, 16px));
 }
-.terminal-screen[data-shell][data-shader-bg] .sh-column > .ui-window {
+.terminal-screen[data-shell][data-shader-bg] .sh-window-column > .ui-window {
   background: color-mix(in oklab, var(--bg) calc(var(--gradient-window-tint, var(--look-tint, 0.5)) * 100%), transparent);
   -webkit-backdrop-filter: blur(var(--look-blur, 12px));
   backdrop-filter: blur(var(--look-blur, 12px));
   color: var(--gradient-window-fg, var(--fg));
 }
-:root[data-look-gradient] .terminal-screen[data-shell][data-shader-bg] .sh-column > .ui-window {
+:root[data-look-gradient] .terminal-screen[data-shell][data-shader-bg] .sh-window-column > .ui-window {
   --fg: var(--gradient-window-fg);
   --fg-2: var(--gradient-window-fg2);
   --accent: var(--gradient-window-accent);
@@ -139,9 +139,9 @@
 .sh-root .ui-window-head { position: absolute; z-index: calc(var(--z-content) + 2); inset-block-start: 0; inset-inline: 0; padding: var(--sh-head-top) var(--sh-inset) 0; gap: var(--sh-space-8); }
 .sh-root .ui-window-body { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; }
 .sh-root :is(.sh-content, .sh-live-body) { box-sizing: border-box; flex: 1; min-height: 0; min-width: 0; isolation: isolate; }
-.sh-root .sh-live-body { display: flex; flex-direction: column; padding-block-start: var(--sh-head-block); overflow: hidden; }
+.sh-root .sh-live-body { display: flex; flex-direction: column; padding-block-start: calc(var(--sh-head-block) + var(--sh-content-gap)); overflow: hidden; }
 .sh-root .sh-live-body .terminal-host { flex: 1; min-block-size: 0; }
-.sh-root .sh-content { padding: var(--sh-head-block) var(--sh-inset) var(--sh-inset); overflow: hidden auto; overscroll-behavior-y: contain; }
+.sh-root .sh-content { padding: calc(var(--sh-head-block) + var(--sh-content-gap)) var(--sh-inset) var(--sh-inset); overflow: hidden auto; overscroll-behavior-y: contain; }
 .sh-root .sh-content > .sh-h1 { padding-inline: 0; margin: 0 0 var(--sh-content-gap); }
 .sh-root .sh-header-edge::after { content: none; }
 .sh-root .sh-header-edge { z-index: calc(var(--z-content) + 1); }
@@ -173,3 +173,9 @@
 .sh-root[data-phone] .sh-h1 { white-space: normal; overflow-wrap: anywhere; }
 .sh-root[data-phone] :is(.sh-content, .sh-live-body) { overscroll-behavior-x: none; }
 .sh-root .ui-window-mark > svg.is-line { fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; }
+
+.sh-main[data-style="lines"] .sh-window-column > .ui-window { border-radius: 0; }
+.sh-main[data-style="lines"] .ui-window[data-active] .ui-window-pill { border-color: var(--accent); background: var(--accent-soft); }
+.sh-main[data-style="cards"] .sh-window-column > .ui-window { border-radius: var(--sh-radius-window); }
+.sh-main[data-style="cards"] .ui-window[data-active] { border-color: color-mix(in oklab, var(--accent) 55%, transparent); }
+.sh-main[data-covering] .sh-window-column > .ui-window { background: var(--bg); backdrop-filter: none; }

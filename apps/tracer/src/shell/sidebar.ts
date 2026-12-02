@@ -91,7 +91,7 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
     action: { label: "Search", icon: ICONS.search, run: () => options.core.showPalette() },
   });
   root.append(brand, wrap, foot.root);
-  const edges = (["top", "bottom"] as const).map((side) => attachEdge(scroll, { side, size: () => 24, run: () => 24 }));
+  const edges = (["top", "bottom"] as const).map((side) => attachEdge(scroll, { side, size: () => side === "top" ? 20 : 30, run: () => side === "top" ? 20 : 30, fadeOnly: true }));
   const baseline = options.shell.style.getPropertyValue("--sh-sidebar");
   const split = createSplitHandle({
     axis: "x", label: "Sidebar width", variant: "faded",
