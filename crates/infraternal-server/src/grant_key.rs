@@ -25,7 +25,11 @@ struct Current {
 /// The signing handle every permission goes through. Empty until a grant key is
 /// installed.
 #[derive(Clone, Default)]
-pub(crate) struct GrantKeys(Arc<RwLock<Option<Current>>>);
+pub(crate) struct GrantKeys(
+    Arc<RwLock<Option<Current>>>,
+    /// The nodes that hold a permission of each sign-in, to tell when it ends.
+    Arc<crate::node_sign_in::NodePermits>,
+);
 
 /// A signed permission and what the client needs beside it.
 // A build without the mesh has no node to permit.
@@ -40,6 +44,11 @@ pub(crate) struct Signed {
 }
 
 impl GrantKeys {
+    /// The nodes that hold a permission of each sign-in.
+    pub(crate) fn permits(&self) -> &crate::node_sign_in::NodePermits {
+        &self.1
+    }
+
     /// Sign with `identity` from now on; `roots` are the machine CA's public
     /// certificates.
     pub(crate) fn install(&self, identity: Identity, roots: Vec<X509>) {

@@ -283,6 +283,36 @@ impl WebSocketState {
         #[cfg(feature = "release")]
         crate::update_apply::set_session_inventory(inventory.clone());
         let inventory_pool = pool.clone();
+        // A logout tells each node that holds a permission under the sign-in, once
+        // and without waiting (provisional): the node closes its direct
+        // connections, and the shells keep running.
+        #[cfg(feature = "remote")]
+        {
+            let hosts = hosts.clone();
+            auth.on_sign_out(Arc::new(move |session_hash: &str| {
+                let sign_in = crate::node_sign_in::sign_in_id(session_hash);
+                let nodes = hosts.grant_keys().permits().take(sign_in);
+                if nodes.is_empty() {
+                    return;
+                }
+                let hosts = hosts.clone();
+                tokio::spawn(async move {
+                    for node in nodes {
+                        let Some(actor) = hosts.actor(node).await else {
+                            continue;
+                        };
+                        let input = serde_json::to_vec(&serde_json::json!({"sign_in": sign_in}))
+                            .unwrap_or_default();
+                        // Best effort: an unreachable node keeps what it has until it ends.
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            actor.call("node.sign_in.end".to_owned(), input),
+                        )
+                        .await;
+                    }
+                });
+            }));
+        }
         let inventory_auth = auth.clone();
         let inventory_changes = session_changes.clone();
         tokio::spawn(async move {

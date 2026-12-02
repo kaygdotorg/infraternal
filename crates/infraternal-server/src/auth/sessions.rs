@@ -575,6 +575,12 @@ impl Auth {
         }
     }
 
+    /// Have `observer` told the stored hash of every sign-in a logout ends, once
+    /// per server; a second registration is ignored (#580, provisional).
+    pub(crate) fn on_sign_out(&self, observer: super::SignOutObserver) {
+        let _ = self.sign_out_observer.set(observer);
+    }
+
     /// Revoke the current session immediately.
     pub async fn logout(&self, token: &str) -> Result<()> {
         self.revoke_session(token, None).await
@@ -585,6 +591,7 @@ impl Auth {
         let session_hash = hash(token);
         let account = account.map(str::to_owned);
         let revocations = self.revocations.clone();
+        let sign_out_observer = self.sign_out_observer.clone();
         // Pool waiters remain cancellable. Only work that already owns a connection
         // is detached, so the pool also bounds unfinished logout tasks.
         let mut connection = self.pool.acquire().await?;
@@ -604,6 +611,9 @@ impl Auth {
             .fetch_all(&mut *connection)
             .await?;
             if let Some(user) = users.pop() {
+                if let Some(observer) = sign_out_observer.get() {
+                    observer(&session_hash);
+                }
                 revocations.publish(&user, Some(session_hash));
             }
             Ok(())

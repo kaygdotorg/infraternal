@@ -160,21 +160,31 @@ pub(super) async fn permit(
         .map_err(|_| unavailable())?
         .min(issued_at.saturating_add(MAX_LIFETIME));
     let opens = matches!(grant, Grant::TerminalOpen { .. });
+    let sign_in = crate::node_sign_in::sign_in_id(&crate::auth::hash(token));
     // Sign before recording: a locked server that never held a grant key must
     // leave no session row behind.
     let signed = state
         .remote_hosts
         .grant_keys()
-        .sign(Permission::new(
-            Subject::Person(person),
-            host,
-            grant,
-            vec![Scope::Read, Scope::Write],
-            key,
-            issued_at,
-            expires_at,
-        ))
+        .sign(
+            Permission::new(
+                Subject::Person(person),
+                host,
+                grant,
+                vec![Scope::Read, Scope::Write],
+                key,
+                issued_at,
+                expires_at,
+            )
+            .under_sign_in(sign_in),
+        )
         .ok_or_else(unavailable)?;
+    // Remembered so a sign-out can tell this node (provisional).
+    state
+        .remote_hosts
+        .grant_keys()
+        .permits()
+        .record(sign_in, host, signed.expires_at, issued_at);
     let roots = signed
         .roots
         .iter()

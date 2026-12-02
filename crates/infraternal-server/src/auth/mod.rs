@@ -239,6 +239,9 @@ impl Pending {
     }
 }
 
+/// What is told the stored hash of a sign-in that a logout just ended.
+pub(crate) type SignOutObserver = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Shared auth library state. Configure the public HTTPS origin explicitly; proxy headers cannot change it.
 #[derive(Clone)]
 pub struct Auth {
@@ -251,6 +254,8 @@ pub struct Auth {
     db: Option<infraternal_db::Database>,
     webauthn: Arc<Webauthn>,
     origin: String,
+    /// Told the stored hash of each sign-in that a logout ended (#580, provisional).
+    sign_out_observer: Arc<std::sync::OnceLock<SignOutObserver>>,
     system_service: bool,
     pending: Arc<Mutex<Pending>>,
     ingress: Arc<Mutex<http::Ingress>>,
@@ -359,6 +364,7 @@ impl Auth {
             db,
             webauthn: Arc::new(webauthn),
             origin: url.origin().ascii_serialization(),
+            sign_out_observer: Arc::default(),
             system_service: false,
             pending: Arc::default(),
             ingress: Arc::default(),

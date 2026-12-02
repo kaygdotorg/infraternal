@@ -349,3 +349,36 @@ async fn a_removed_person_gets_no_permission() {
         .unwrap();
     assert!(fixture.ask(fixture.host, None).await.is_err());
 }
+
+/// A permission names the sign-in it was issued under, and the server remembers
+/// the node, so a logout can tell it; the logout takes that memory (provisional).
+#[tokio::test]
+async fn a_logout_takes_the_nodes_that_hold_a_permission_of_the_sign_in() {
+    let fixture = Fixture::new().await;
+    fixture.unlock();
+    let sign_in = crate::node_sign_in::sign_in_id(&crate::auth::hash(TOKEN));
+    let reply = fixture.ask(fixture.host, None).await.unwrap();
+    assert_eq!(fixture.checked(&reply).sign_in, Some(sign_in));
+    // Another sign-in's permissions are remembered apart.
+    let other = crate::node_sign_in::sign_in_id("another-hash");
+    fixture
+        .hosts
+        .grant_keys()
+        .permits()
+        .record(other, fixture.host, now() + 60, now());
+    fixture.state.auth.logout(TOKEN).await.unwrap();
+    assert!(
+        fixture
+            .hosts
+            .grant_keys()
+            .permits()
+            .take(sign_in)
+            .is_empty(),
+        "the logout took the node"
+    );
+    assert_eq!(
+        fixture.hosts.grant_keys().permits().take(other),
+        vec![fixture.host],
+        "another sign-in is untouched"
+    );
+}

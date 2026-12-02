@@ -160,6 +160,9 @@ mod grant_key;
 /// Process-bound readiness for the local server relocation transaction.
 #[cfg(target_os = "linux")]
 pub mod move_health;
+/// Telling nodes a person signed out, so they close direct connections (#580, provisional).
+#[cfg(feature = "remote")]
+mod node_sign_in;
 #[cfg(feature = "remote")]
 mod remote_link;
 #[cfg(all(test, feature = "mesh", feature = "remote"))]
