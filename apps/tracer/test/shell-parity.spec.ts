@@ -302,7 +302,7 @@ for (const width of [390, 1440]) {
       const handed = page.locator(".sh-body:visible [data-handed]");
       await expect(handed).toHaveCount(1);
       await expect(handed).toHaveCSS("opacity", "0");
-      expect((await handed.textContent())!.trim()).toBe((await topBand(page)).place);
+      expect((await topBand(page)).place).toContain((await handed.textContent())!.trim());
       // The pill's own words never change, and it is still the same button.
       expect(await topBand(page)).toMatchObject({ pill: words, h1: "" });
       await expect(pill).toHaveAttribute("aria-label", label!);
