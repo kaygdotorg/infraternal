@@ -354,6 +354,8 @@ impl SecretsUnlock {
             }
             #[cfg(test)]
             service.pause_before_audit().await;
+            // The queries above can wait too: the row takes a clock read of its own.
+            let now = super::http::current_time(&auth)?;
             let recorded =
                 audit(&mut tx, &session, "secrets.unlock.approve", &request, now).await?;
             // The row says when the approval happened. Judge the deadline on that
