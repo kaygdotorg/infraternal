@@ -88,9 +88,13 @@ export function createWindowFrame(
   const run = (): number => rem("--sh-edge-run");
   /** How much of the end something covers: the end padding, when that is more than the page's own inset. */
   const under = (): number => { const end = Number.parseFloat(getComputedStyle(body).paddingBottom) || 0; return end > rem("--sh-inset") + 1 ? end : 0; };
+  /** Where the header ends, from the page's top: zero on a phone, whose windows have no header. */
+  const headEnd = (): number => card.header.getClientRects().length ? Math.max(0, card.header.getBoundingClientRect().bottom - body.getBoundingClientRect().top) : 0;
+  body.toggleAttribute("data-edge-head", !definition.interactive);
   const edges = definition.interactive ? [] : [
-    // Short and soft (D432): one run at the top edge, so that what stands at the header's end is nearly sharp.
-    attachEdge(body, { side: "top", shield: true, run, size: run }),
+    // Short and soft (D432): rows are gone (shell.css masks them) before they touch the pill or the heading in its place, and
+    // the blur ramps over one run below the header.
+    attachEdge(body, { side: "top", inset: headEnd, shield: true, run, size: run }),
     attachEdge(body, { side: "bottom", shield: true, run, size: () => { const covered = under(); return covered ? covered + run() : 0; } }),
   ];
   stage.addEventListener("sh:edges", () => { for (const edge of edges) edge.update(); }, { signal });
@@ -99,6 +103,8 @@ export function createWindowFrame(
   // is under the header it stands in the pill's place, then each group heading that passes; only the top brings the pill
   // back. Transform and opacity only, and nothing runs at rest.
   let passed: string | undefined;
+  /** The heading whose words stand in the pill's place. It is not drawn meanwhile, so the words are on screen once. */
+  let handed: HTMLElement | undefined;
   /** The gap under the heading in pixels, read once per UI size: a style read in each scroll event costs a frame. */
   let contentGap: number | undefined;
   window.addEventListener(UI_SIZE_EVENT, () => { contentGap = undefined; }, { signal });
@@ -109,17 +115,22 @@ export function createWindowFrame(
     const travel = Math.max(1, height + (contentGap ??= rem("--sh-content-gap")));
     const part = Math.min(1, scrolled / travel);
     const line = card.header.getBoundingClientRect().bottom + 2;
-    let next: string | undefined;
+    let from: HTMLElement | undefined;
     if (scrolled > 8) {
+      // A heading takes the pill's place once it is mostly under the header; the last one past the line is it.
       const top = page.getBoundingClientRect().top + heading.offsetTop - scrolled;
-      if (height && top + height * 0.5 <= line) next = heading.textContent ?? undefined;
-      // The last group can never reach the header, so the end of the page names it.
-      const atEnd = scrolled + body.clientHeight >= body.scrollHeight - 2;
+      if (height && top + height * 0.5 <= line - 12) from = heading;
       for (const group of body.querySelectorAll<HTMLElement>(".sh-group > h2, .ui-ts-title, h2.ui-kv-group, .doc h1, .doc-body > h2")) {
         if (!group.getClientRects().length) continue;
-        if (atEnd || group.getBoundingClientRect().top <= line) next = group.textContent ?? undefined;
+        if (group.getBoundingClientRect().top <= line - 14) from = group;
         else break;
       }
+    }
+    const next = from?.textContent ?? undefined;
+    if (handed !== from) {
+      handed?.removeAttribute("data-handed");
+      from?.setAttribute("data-handed", "");
+      handed = from;
     }
     heading.style.transform = scrolled > 0 ? `translateY(${-scrolled}px)` : "";
     heading.style.opacity = scrolled > 0 ? String(1 - part) : "";
@@ -128,6 +139,11 @@ export function createWindowFrame(
     pill.setHeading(next);
   };
   if (!definition.interactive && !definition.quietHeading) body.addEventListener("scroll", followHeading, { passive: true, signal });
+  // A wheel over the header scrolls the page under it.
+  if (!definition.interactive) card.header.addEventListener("wheel", (event) => {
+    body.scrollBy({ left: event.deltaX, top: event.deltaY });
+    event.preventDefault();
+  }, { passive: false, signal });
 
   let title = definition.title;
   let detail: string | undefined;

@@ -196,9 +196,14 @@
 .sh-root .ui-window-pill { position: relative; }
 .sh-pill-heading { position: absolute; inset-inline-start: 0; top: 50%; translate: 0 -50%; max-width: calc(100cqw - 8.5rem); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); font: var(--sh-type-h1); letter-spacing: var(--ui-tracking); opacity: 0; pointer-events: none; transition: opacity var(--t-press) var(--ease-out); }
 .sh-root .ui-window-pill > :not(.sh-pill-heading) { transition: opacity var(--t-press) var(--ease-out); }
-.sh-root .ui-window .ui-window-pill[data-heading] { border-color: transparent !important; background: transparent !important; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+.sh-root .ui-window .ui-window-pill[data-heading] { border-color: transparent !important; background: transparent !important; box-shadow: none !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
 .sh-root .ui-window-pill[data-heading] > .sh-pill-heading { opacity: 1; }
 .sh-root .ui-window-pill[data-heading] > :not(.sh-pill-heading) { opacity: 0; }
+/* The heading whose words are in the pill's place is not drawn, but stays for assistive technology (frame.ts). */
+.sh-root [data-handed] { opacity: 0 !important; }
+/* Rows are gone before they touch the header: the page's mask is clear down to the header's end and ramps in over one run. */
+.sh-root [data-edge-head][data-edge-top-on] { -webkit-mask-image: linear-gradient(transparent calc(var(--ui-edge-top, 0px) - var(--ui-edge-top-run, 0px)), #000 var(--ui-edge-top, 0px)); mask-image: linear-gradient(transparent calc(var(--ui-edge-top, 0px) - var(--ui-edge-top-run, 0px)), #000 var(--ui-edge-top, 0px)); }
+.ui-follow-mark .ui-host-mark { width: 100%; height: 100%; fill: currentColor; stroke: none; overflow: visible; } /* the machine's filled mark */
 .sh-root .sh-body > .sh-content { box-sizing: border-box; flex: 1; min-width: 0; min-height: 0; padding: var(--sh-clear) var(--sh-inset) var(--sh-inset); overflow: hidden auto; overscroll-behavior-y: contain; isolation: isolate; outline: none; }
 /* A documentation page: the reader's text on the shell's inset, title scale and edges. The content box is its container. */
 .sh-root .sh-docs { container-type: inline-size; }

@@ -295,9 +295,14 @@ for (const width of [390, 1440]) {
     const pill = page.locator(".ui-window-pill:visible").first();
     const label = await pill.getAttribute("aria-label");
     const words = (await topBand(page)).pill;
-    for (const [top, want] of [[120, "Themes"], [400, "Colour"], [99_999, "Fonts"]] as const) {
+    for (const [top, want] of [[120, "Themes"], [400, "Colour"], [99_999, ""]] as const) {
       await scrollTo(top);
       await expect.poll(async () => (await topBand(page)).place, String(top)).toContain(want);
+      // The words are on screen once: the heading they came from is not drawn, but stays in the page.
+      const handed = page.locator(".sh-body:visible [data-handed]");
+      await expect(handed).toHaveCount(1);
+      await expect(handed).toHaveCSS("opacity", "0");
+      expect((await handed.textContent())!.trim()).toBe((await topBand(page)).place);
       // The pill's own words never change, and it is still the same button.
       expect(await topBand(page)).toMatchObject({ pill: words, h1: "" });
       await expect(pill).toHaveAttribute("aria-label", label!);
@@ -307,8 +312,18 @@ for (const width of [390, 1440]) {
     await pill.click();
     await expect(page.getByRole("menuitem").first()).toBeVisible();
     await page.keyboard.press("Escape");
+    // Rows are gone before they touch the header, which hands its wheel on to the page.
+    const gone = await body.evaluate((el) => Number.parseFloat(getComputedStyle(el).getPropertyValue("--ui-edge-top")) - Number.parseFloat(getComputedStyle(el).getPropertyValue("--ui-edge-top-run")));
+    const header = (await page.locator(".ui-window-head:visible").first().boundingBox())!;
+    expect(Math.abs((await body.boundingBox())!.y + gone - header.y - header.height)).toBeLessThanOrEqual(1);
+    await expect(body).toHaveCSS("mask-image", /linear-gradient/);
+    await scrollTo(400);
+    await page.mouse.move(header.x + header.width / 2, header.y + header.height / 2);
+    await page.mouse.wheel(0, -80);
+    await expect.poll(() => body.evaluate((el) => el.scrollTop)).toBeLessThan(400);
     await scrollTo(0);
     await expect.poll(async () => (await topBand(page)).place).toBe("");
+    await expect(page.locator("[data-handed]")).toHaveCount(0);
     await expect(heading).toHaveCSS("opacity", "1");
     await context.close();
   });
