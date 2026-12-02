@@ -5,7 +5,10 @@
 //! retaining another intent or opening descriptors; the authoritative server
 //! keeps that person's durable intent unconfirmed and retries. Unrelated people
 //! remain permitted. Accepted work survives caller cancellation and retries until
-//! durable. Idle registries retain no worker, descriptors or retry timer.
+//! durable. A registry with nothing queued retains no worker, descriptors or retry timer.
+//! A person whose revocation never resolves keeps the one worker alive with a single timer
+//! (at most one wake every 30 s for that person) and one attempt per wake, until the
+//! attempt succeeds: the person stays denied, and nothing else wakes for them.
 //!
 //! A failed person waits before the next attempt, longer each time up to a cap, and
 //! only that person waits: the worker takes the next person whose wait is over, and
@@ -129,6 +132,15 @@ enum Step {
 }
 
 impl State {
+    /// Count one more failed attempt for `person`, queue it again after its wait, and return the count.
+    fn failed(&mut self, person: uuid::Uuid) -> u32 {
+        let failures = self.retries.get(&person).map_or(0, |(count, _)| *count) + 1;
+        self.retries
+            .insert(person, (failures, Instant::now() + retry_delay(failures)));
+        self.queue.push_back(person);
+        failures
+    }
+
     /// Take the first queued person whose wait is over, so one person's backoff never delays another.
     fn next(&mut self, now: Instant) -> Step {
         let mut earliest: Option<Instant> = None;
@@ -273,10 +285,48 @@ async fn submit_with(
     }
 }
 
+/// Keeps the single worker alive if an attempt panics.
+///
+/// Without this a panic in the attempt would end the worker with `running` still set, and no
+/// later request would ever start another. The person being revoked stays denied (its intent is
+/// still pending), counts the panic as a failed attempt, and a new worker takes over.
+struct Worker {
+    /// The registry whose worker this is.
+    registry: Arc<Registry>,
+    /// The person whose attempt is running, so a panic can be charged to them.
+    inflight: Option<uuid::Uuid>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let Some(person) = self.inflight.take() else {
+            return;
+        };
+        {
+            let mut state = self
+                .registry
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.pending.contains_key(&person) {
+                state.failed(person);
+            }
+        }
+        // `running` stays set: the replacement is the worker.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            drop(runtime.spawn(run(Arc::clone(&self.registry))));
+        }
+    }
+}
+
 /// Drain retained refusals on reserved capacity; failed attempts rotate and retry.
 /// The owner holds the registry until refusal and cleanup are durable, even when
 /// every receipt has been dropped or all finite callers have exhausted retries.
 async fn run(registry: Arc<Registry>) {
+    let mut worker = Worker {
+        registry: Arc::clone(&registry),
+        inflight: None,
+    };
     loop {
         #[cfg(test)]
         registry
@@ -313,6 +363,7 @@ async fn run(registry: Arc<Registry>) {
             state.pending.get(&person).cloned()
         };
         let Some(intent) = intent else { continue };
+        worker.inflight = Some(person);
         let result = (registry.hooks.execute)(
             registry.root.clone(),
             intent.manager,
@@ -321,6 +372,7 @@ async fn run(registry: Arc<Registry>) {
             intent.report,
         )
         .await;
+        worker.inflight = None;
         // Remove a completed intent before waking callers: an immediate explicit
         // restoration must observe completed cleanup. Disk is already durable.
         let mut message = None;
@@ -330,11 +382,7 @@ async fn run(registry: Arc<Registry>) {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Err(error) = &result {
-                let failures = state.retries.get(&person).map_or(0, |(count, _)| *count) + 1;
-                state
-                    .retries
-                    .insert(person, (failures, Instant::now() + retry_delay(failures)));
-                state.queue.push_back(person);
+                let failures = state.failed(person);
                 let unprovable = super::UnprovableLogin::of(error);
                 if (unprovable || failures >= UNRESOLVED_AFTER) && state.reported.insert(person) {
                     // The person stays denied; the host's administrator may need to act.
@@ -530,5 +578,135 @@ mod tests {
             "waits stop growing at the cap"
         );
         assert!(denied(&root, stuck));
+    }
+
+    /// What the scripted attempt does for each person, in order: `f` fails, `p` panics, anything else succeeds.
+    static SCRIPT: LazyLock<Mutex<HashMap<uuid::Uuid, VecDeque<char>>>> =
+        LazyLock::new(Mutex::default);
+    /// When the scripted attempt ran, per person.
+    static TIMES: Mutex<Vec<(uuid::Uuid, Instant)>> = Mutex::new(Vec::new());
+    /// Messages the scripted run's reporter received.
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// Follow the person's script.
+    fn scripted(
+        _: PathBuf,
+        _: Manager,
+        person: uuid::Uuid,
+        _: bool,
+        _: bool,
+    ) -> Pin<Box<dyn Future<Output = io::Result<crate::logins::Revoked>> + Send>> {
+        Box::pin(async move {
+            TIMES.lock().unwrap().push((person, Instant::now()));
+            let step = SCRIPT
+                .lock()
+                .unwrap()
+                .get_mut(&person)
+                .and_then(VecDeque::pop_front);
+            match step {
+                Some('f') => Err(io::Error::other("terminal exit cannot be proved")),
+                Some('p') => panic!("the attempt panicked"),
+                _ => Ok(crate::logins::Revoked::default()),
+            }
+        })
+    }
+
+    /// Record what is reported, without failing.
+    fn recording_reporter(message: &str) {
+        SAID.lock().unwrap().push(message.to_owned());
+    }
+
+    /// The scripted attempt with a quiet reporter.
+    const SCRIPTED: Hooks = Hooks {
+        execute: scripted,
+        report: recording_reporter,
+    };
+
+    /// When `person` was attempted.
+    fn attempts(person: uuid::Uuid) -> Vec<Instant> {
+        TIMES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(who, _)| *who == person)
+            .map(|(_, at)| *at)
+            .collect()
+    }
+
+    /// A person who fails, then succeeds, then fails again starts over: the wait restarts at
+    /// 100 ms and the unresolved report can appear again.
+    #[tokio::test(start_paused = true)]
+    async fn a_success_resets_the_backoff_and_the_report() {
+        let root = PathBuf::from(format!("/nonexistent/revocations-{}", uuid::Uuid::new_v4()));
+        let person = uuid::Uuid::new_v4();
+        let mut script: VecDeque<char> = "ffffffo".chars().collect();
+        script.extend("ffffffo".chars());
+        SCRIPT.lock().unwrap().insert(person, script);
+        // Another person who never resolves keeps the registry (and its failure counts) alive, as
+        // on a real host; without one the registry is rebuilt between the two runs.
+        let keeper = uuid::Uuid::new_v4();
+        SCRIPT
+            .lock()
+            .unwrap()
+            .insert(keeper, "f".repeat(500).chars().collect());
+        let _ = submit_with(&root, SCRIPTED, Manager::Detached, keeper, true, true).await;
+        for _ in 0..2 {
+            let _ = submit_with(&root, SCRIPTED, Manager::Detached, person, true, true).await;
+            // Past the sixth failure and the success that ends this run.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert!(!denied(&root, person), "the revocation completed");
+        }
+        let times = attempts(person);
+        assert_eq!(times.len(), 14);
+        for run in times.chunks(7) {
+            for (index, pair) in run.windows(2).enumerate() {
+                let failures = u32::try_from(index).unwrap() + 1;
+                assert_eq!(
+                    pair[1] - pair[0],
+                    retry_delay(failures),
+                    "run restarts at 100 ms"
+                );
+            }
+        }
+        let said = SAID
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|message| message.contains(&person.simple().to_string()))
+            .count();
+        assert_eq!(said, 2, "each stuck run is reported once");
+    }
+
+    /// An attempt that panics does not end revocation: the person stays denied, a new worker
+    /// retries, and later requests are still served.
+    #[tokio::test(start_paused = true)]
+    async fn a_panicking_attempt_does_not_end_the_worker() {
+        let root = PathBuf::from(format!("/nonexistent/revocations-{}", uuid::Uuid::new_v4()));
+        let (hurt, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        SCRIPT.lock().unwrap().insert(hurt, VecDeque::from(['p']));
+        let hurt_run = tokio::spawn({
+            let root = root.clone();
+            async move { submit_with(&root, SCRIPTED, Manager::Detached, hurt, true, true).await }
+        });
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(denied(&root, hurt), "denial survives the panic");
+        tokio::time::timeout(Duration::from_secs(5), hurt_run)
+            .await
+            .expect("the retry completes")
+            .unwrap()
+            .expect("the replacement worker revokes the person");
+        assert!(!denied(&root, hurt));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            submit_with(&root, SCRIPTED, Manager::Detached, other, true, true),
+        )
+        .await
+        .expect("later requests are served")
+        .unwrap();
+        assert_eq!(
+            attempts(hurt).len(),
+            2,
+            "the panic counted as one failed attempt"
+        );
     }
 }
