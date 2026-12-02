@@ -71,11 +71,16 @@ impl LaunchProof {
         Ok(Self { file, path })
     }
 
-    /// Withdraw pre-PTY proof durably before creating any process that could outlive the shim.
+    /// Withdraw pre-PTY proof before creating any process that could outlive the shim.
+    ///
+    /// The removal is not synced to disk. A crash of this process or of the infraternal agent
+    /// leaves the unlink visible to every later reader. Only a crash of the whole machine can
+    /// bring the marker back, and then no terminal child survives either, so retiring the
+    /// launch from the returned marker stays correct. Syncing the directory (a full flush on
+    /// macOS) measured about 1.35 ms per terminal open against 10 us for the unlink alone (#629).
     pub(crate) fn begin_pty(&self) -> io::Result<()> {
         matches_path(&self.path, &self.file)?;
-        fs::remove_file(&self.path)?;
-        File::open(self.path.parent().ok_or(io::ErrorKind::InvalidInput)?)?.sync_all()
+        fs::remove_file(&self.path)
     }
 }
 
