@@ -20,9 +20,31 @@ const PUBLIC_IDS: &str = "public_ids.rs";
 /// The `ring::rand` items that are the operating-system source, not the seeded generator.
 const OS_SOURCE_ITEMS: &[&str] = &["SystemRandom", "SecureRandom"];
 
+/// Removes whitespace, except one space kept between two word characters, so that
+/// `use rand::Rng` stays `use rand::Rng` while `rand :: rng ( )` becomes `rand::rng()`.
+fn squeeze(text: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_whitespace() {
+            out.push(c);
+        } else if !out.ends_with(' ')
+            && out.chars().next_back().is_some_and(word)
+            && chars[i..]
+                .iter()
+                .find(|n| !n.is_whitespace())
+                .is_some_and(|&n| word(n))
+        {
+            out.push(' ');
+        }
+    }
+    out
+}
+
 /// The paths in `sources` that use the seeded generator outside `PUBLIC_IDS`, with the spelling found.
 ///
-/// Whole-line comments are skipped. Whitespace is removed next, so `rand :: rng ( )` is caught too. Any
+/// Whole-line comments are skipped. Whitespace is squeezed next (see `squeeze`), so `rand :: rng ( )` is caught too. Any
 /// `rand::` path counts unless it names a `ring` source item (`SystemRandom`,
 /// `SecureRandom`) or follows `ring::`. A `.fill_bytes(` call counts too: the
 /// operating-system draw never uses it.
@@ -38,7 +60,7 @@ fn violations(sources: &[(String, String)]) -> Vec<String> {
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n");
-        let squeezed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        let squeezed = squeeze(&code);
         for (at, _) in squeezed.match_indices("rand::") {
             let part_of_a_longer_name = squeezed[..at]
                 .chars()
