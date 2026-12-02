@@ -308,7 +308,12 @@ impl Drop for Worker {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.pending.contains_key(&person) {
+            if let Some(intent) = state.pending.get(&person) {
+                // A caller waiting on this attempt hears about it; the retry still follows.
+                intent.reply.send_replace(Some(Err((
+                    io::ErrorKind::Other,
+                    "the revocation attempt failed unexpectedly; retrying".to_owned(),
+                ))));
                 state.failed(person);
             }
         }
@@ -697,12 +702,19 @@ mod tests {
         // sleep: the test clock is paused, so this advances virtual time only; nothing really waits.
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert!(denied(&root, hurt), "denial survives the panic");
-        tokio::time::timeout(Duration::from_secs(5), hurt_run)
+        // The waiting caller is told at once, while the person stays denied and a retry follows.
+        let first = tokio::time::timeout(Duration::from_secs(5), hurt_run)
             .await
-            .expect("the retry completes")
-            .unwrap()
-            .expect("the replacement worker revokes the person");
-        assert!(!denied(&root, hurt));
+            .expect("the caller is not left waiting")
+            .unwrap();
+        assert!(first.is_err());
+        assert!(denied(&root, hurt), "denial survives the panic");
+        // sleep: the test clock is paused, so this advances virtual time only; nothing really waits.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !denied(&root, hurt),
+            "the replacement worker revoked the person"
+        );
         tokio::time::timeout(
             Duration::from_secs(5),
             submit_with(&root, SCRIPTED, Manager::Detached, other, true, true),
