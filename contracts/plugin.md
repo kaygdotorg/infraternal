@@ -206,7 +206,7 @@ original input/output references and exact permission alternatives. Node-side
 host-facts descriptors use the same adapter with host-scoped authority.
 Hosted CLI commands return the shared unavailable result until an authenticated
 CLI device-session transport exists; the server UI keeps the working handlers.
-MCP generation is not implemented. Discovery reads these declarations even while
+MCP offers only the governed actions (§10). Discovery reads these declarations even while
 the feature is disabled. The plugin API's `socket-host` Cargo feature contains
 its async reply queues and transactional freshness helper; pure descriptors,
 node-side routing and CLI contracts do not pull Tokio or SQLx.
@@ -241,3 +241,79 @@ id. Core checks this typed lifecycle metadata without parsing snapshot JSON.
 Only declared plugin topics are routed to workers; `auth.*` topics remain core
 owned regardless of descriptor claims. The control worker remains available
 to re-enable compiled features.
+
+## 10. Governed actions (#686)
+
+The server's update actions (`release.update.status`, `check`, `apply`,
+`rollback`, `cancel`, `history`, `settings`) and the publish node assignment
+(`mesh.publish.assignment.list`, `mark`, `unmark`) have one handler each and
+run only through one authority check (D318, D333, D400, D410). So do the
+signed-in browser's `release.latest` and `release.latest.cancel`, the Mac
+release check (#685): the owner or an administrator, a read with no tap, one check at a time per
+connection, and no API scope. The `server release latest` command reads the
+private database itself and asks for no Mac check.
+
+**Declaration.** The `ActionDef` names the id, input schema, target, effect,
+permission and `api_scope` (`settings:read`/`settings:write`,
+`mesh:read`/`mesh:write`, D371). The proof follows from it: a read needs a
+live caller; a change needs the browser's 15-minute admin window, or an
+in-scope key with no further tap; `fresh_passkey` actions are never admitted
+through this check.
+
+**A key's roll back.** `release.update.rollback` discards what was written
+since the database copy (D295) and a key needs no tap, so a call from the
+remote command, the HTTP API or MCP must send `version`, equal to the plan's
+`rollback.to`. The web canvas and the local operator may send it; it must then
+match. The MCP tool carries `destructiveHint: true`.
+
+**Who may act.** The update actions and the Mac release check need the owner
+or a People administrator (D410, #643): the `ServerAdmin` grant. The publish
+node actions also admit a Mesh role, as other node edits do
+([mesh-api.md](mesh-api.md)). A removed account holds neither.
+
+**Dispatch.** The handler calls `authority::dispatch`. The caller's
+`SocketHost::admit` asks the server's check; the default refuses. The handler
+holds the `Admission`, asks again after slow work and inside the committing
+transaction, and names the resolved target. The check asks, in order: is the
+caller live; does the person hold the grant on the target (a key also needs
+the scope); is the proof enough. The local operator, identified by the
+kernel's peer credentials as root or the server's account, needs neither a
+grant nor a proof (D400).
+
+**Surfaces.**
+
+| Surface | Carried by | Recorded as |
+|---|---|---|
+| Command on the server machine | the private control socket | `local` |
+| Web canvas | the browser socket | `web` |
+| HTTP API | `POST /v1/actions/{action_id}` with a bearer key | `api` |
+| Command with `--server` | the same route, `infraternal-surface: cli` | `cli` |
+| `infraternal mcp` | the same route, `infraternal-surface: mcp` | `mcp` |
+
+The surface header is the client's own label for the record. It grants
+nothing, and no value of it names the local operator or the web canvas.
+
+**Refusal wording.** A governed action that is refused says `not permitted`
+on every surface, whether the grant or the admin window was missing; the
+audit entry tells them apart. The commands print `The server refused: not
+permitted.` and the next step.
+
+**HTTP results.** 200 with the action's output. 400 `{"error": …}` for a
+refusal by the handler. Every 403 on this route, for any action, is
+`{"error":"not permitted"}`: an unknown, ended or unscoped key, or the check.
+401, 429 and 404 as for every key action, with no body.
+
+**Audit.** Each attempt leaves one `action_audit` entry: surface, actor kind
+and one-way id, person, action, resolved target, state (`pending`,
+`complete`, `denied`, `failed`) and a fixed result. A change has its own row.
+Reads and refusals are counted per caller, action, target, outcome and
+minute (at most 16 distinct targets per caller and minute; further ones are
+counted with an empty target); a read that was cancelled or lost its connection counts as `failed`,
+`abandoned`. Rows live 90 days; only counted reads also have a row cap. Calls refused before
+the check (an unknown key, a key over its rate limit, a feature switched off)
+are recorded as before, not here.
+
+**MCP.** `infraternal mcp` serves these entries as tools over standard input
+and output, named by the id with `_` for `.`. It speaks the 2026-07-28
+revision (`server/discover`, per-request `_meta`) and the `initialize`
+revisions up to 2025-11-25. The D314 `sessions` tools will join it.

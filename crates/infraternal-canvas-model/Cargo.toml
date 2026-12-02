@@ -11,4 +11,4 @@ workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-uuid.workspace = true
+uuid = { version = "1", features = ["serde"] }

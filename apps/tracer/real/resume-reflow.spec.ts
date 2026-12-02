@@ -4,17 +4,17 @@
  * J745 reopened a tab at a different pane width and saw a prompt line's wrapped tail written over its start: the shim
  * replayed raw PTY bytes laid out for the old width into the new one. These specs drive the real server, shim and a
  * production tracer build. They type a line that wraps at width A, leave the page, and come back at width B. Then they
- * check, from the browser's own WebSocket frames, that the reopened screen is a host repaint taken after the tab's
- * Resize, which the shim's engine has reflowed. A same-size reopen must keep the raw replay with no repaint, and a live
- * resize with no reconnect must keep streaming. Each case logs a timing receipt: AttachTerm to the replay fence, and to
- * the last repaint. Screenshots go under the tracer evidence directory for review at 393 px and 1440 px.
+ * check that the tab takes the PTY size once the old typist has left (D74), and that the host repaints after its
+ * Resize. A same-size reopen whose replay crosses an earlier resize needs an exact repaint (#521). A live resize
+ * keeps streaming. Each case logs a timing receipt from AttachTerm to the fence and last repaint. Screenshots go
+ * under the tracer evidence directory for review at 393 px and 1440 px.
  */
 import { expect, test, type Page } from "playwright/test";
 import { WebSocketFrameDecoder } from "../../../packages/protocol/src/codec";
 import { installFrameSampler } from "./frame-sampler";
 import { enrol } from "./layout-devices";
 import { watchLayout } from "./layout-observer";
-import { startRealServer } from "./server";
+import { startRealServer, type RealServer } from "./server";
 import { tracerEvidencePath } from "../test/evidence-path";
 
 /** What one terminal WebSocket carried, in order, with the browser-side arrival time of each event. */
@@ -68,6 +68,25 @@ function sizes(connection: Connection): string[] {
   return connection.order.filter((step) => step.startsWith("resize:"));
 }
 
+/** Reports the live PTY grid on SIGWINCH, without typing into the reopened viewer. */
+async function watchPtySize(page: Page, server: RealServer): Promise<() => string | undefined> {
+  const program = [
+    "import os, signal",
+    "report = lambda *_: print('j752-grid:%dx%d' % os.get_terminal_size())",
+    "signal.signal(signal.SIGWINCH, report)",
+    "report()",
+    "exec('while True:\\n signal.pause()')",
+  ].join("; ");
+  await page.keyboard.type(`python3 -u -c '${program.replaceAll("'", "'\\''")}'`);
+  await page.keyboard.press("Enter");
+  const latest = () => {
+    const output = server.bridges.flatMap((bridge) => [...bridge.output.values()]).join("");
+    return [...output.matchAll(/j752-grid:(\d+x\d+)/g)].at(-1)?.[1];
+  };
+  await expect.poll(latest).toBeDefined();
+  return latest;
+}
+
 /** Content-free timing receipt: milliseconds from AttachTerm to the replay fence and to the last repaint. */
 function timing(connection: Connection): { fenceMs?: number; repaintMs?: number } {
   const since = (at?: number) => (at === undefined || connection.attachAt === undefined ? undefined : Math.round((at - connection.attachAt) * 10) / 10);
@@ -114,30 +133,36 @@ for (const [from, to] of [[393, 1440], [1440, 393]] as const) test(`a session re
   const { server, context, page, connections } = await wrappedSession(browser, from);
   try {
     await page.screenshot({ path: tracerEvidencePath(`j751-typed-${from}.png`) });
+    const liveGrid = await watchPtySize(page, server);
+    const original = liveGrid();
     const current = await reopen(page, connections, to);
-    console.log("J751_REOPEN_RECEIPT", JSON.stringify({ from, to, ...timing(current), snapshots: current.snapshots, approximate: current.approximate, order: current.order }));
+    const requested = sizes(current).at(-1)?.slice("resize:".length);
+    expect(requested).toBeDefined();
+    expect(requested).not.toBe(original);
+    await expect.poll(liveGrid).toBe(requested);
+    console.log("J751_REOPEN_RECEIPT", JSON.stringify({ from, to, original, liveGrid: liveGrid(), ...timing(current), snapshots: current.snapshots, approximate: current.approximate, order: current.order }));
     await page.screenshot({ path: tracerEvidencePath(`j751-reopened-${from}-to-${to}.png`) });
     const resize = current.order.indexOf(sizes(current)[0]!);
     expect(resize).toBeGreaterThanOrEqual(0);
-    if (to > from) {
-      // The last thing that painted the screen is a host repaint taken after the tab reported its new size.
-      expect(current.order.lastIndexOf("snapshot")).toBeGreaterThan(resize);
-    } else {
-      // The old tab typed last, so it still owns the session's wider size and this tab's size is only staged (D74).
-      // A repaint at the wider size would pile up in this tab's last column, and D74's scale-to-fit does not exist
-      // yet, so the replay stays as before (#521).
-      expect(current.snapshots).toBe(0);
-    }
+    // The fence describes the link's opening grid. The PTY report above proves which Resize took effect.
+    expect(current.order.lastIndexOf("snapshot")).toBeGreaterThan(resize);
   } finally { await context.close(); await server.dispose(); }
 });
 
-test("a session reopened at the same size keeps the raw replay", async ({ browser }) => {
+test("a same-size reopen repaints exactly when replay crosses an earlier resize", async ({ browser }) => {
   test.setTimeout(120_000);
   const { server, context, page, connections } = await wrappedSession(browser, 1440);
   try {
-    const current = await reopen(page, connections, 1440);
-    console.log("J751_SAME_SIZE_RECEIPT", JSON.stringify({ ...timing(current), snapshots: current.snapshots, order: current.order }));
-    expect(current.snapshots).toBe(0);
+    const liveGrid = await watchPtySize(page, server);
+    const beforeResize = liveGrid();
+    await page.setViewportSize({ width: 393, height: 852 });
+    await expect.poll(liveGrid).not.toBe(beforeResize);
+    const requested = liveGrid();
+    const current = await reopen(page, connections, 393);
+    expect(sizes(current).at(-1)).toBe(`resize:${requested}`);
+    console.log("J751_SAME_SIZE_RECEIPT", JSON.stringify({ beforeResize, requested, ...timing(current), snapshots: current.snapshots, approximate: current.approximate, order: current.order }));
+    expect(current.snapshots).toBe(1);
+    expect(current.approximate).toBe(0);
   } finally { await context.close(); await server.dispose(); }
 });
 
@@ -171,7 +196,7 @@ test("the repaint after a wider reopen replaces the screen within one painted fr
     await page.setViewportSize({ width: 1440, height: 852 });
     await page.goto(url);
     // The canvas exists once the terminal mounts; sample every frame from there, before the replay and the repaint.
-    await page.locator('.cl[data-view="console"] .terminal-host canvas').waitFor();
+    await page.locator('.cl[data-view="console"] .terminal-host canvas').first().waitFor();
     await installFrameSampler(page, 1);
     await page.evaluate(() => window.__repaintFrames!.arm(1));
     await expect.poll(() => connections.length).toBeGreaterThan(before);

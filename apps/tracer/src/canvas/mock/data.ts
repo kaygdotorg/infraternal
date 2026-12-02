@@ -16,9 +16,6 @@ export type Role = "viewer" | "operator" | "new" | "asha";
 export const usernameOf = (role: Role): string => (role === "asha" ? "asha" : "kayg");
 /** The people the test double knows, for the sharing directory. */
 export const PEOPLE = ["kayg", "asha", "ravi"];
-/** The groups the test double knows, with their members. */
-export const GROUPS: Record<string, string[]> = { ops: ["kayg", "asha"], sre: ["ravi", "asha"] };
-
 /** The hosts of the test double's world. */
 export const HOST_NAMES = ["build-01", "edge-arm", "nix-cache", "studio-mac"] as const;
 /** Hosts a viewer's grants cover. */

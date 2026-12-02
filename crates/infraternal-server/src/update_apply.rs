@@ -221,6 +221,49 @@ impl ServerApplier {
             artifact,
         }
     }
+
+    /// Prepare the manual undo under the update lock. Check authority before changing
+    /// files and again before publishing the pointer. Call this from a blocking task.
+    ///
+    /// # Errors
+    /// A public reason if the target changed, authority ended, or preparation failed.
+    pub(crate) fn prepare_rollback(
+        &self,
+        admission: &dyn infraternal_plugin_api::authority::Admission,
+        target: &str,
+        copy_id: &str,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Undo, &'static str> {
+        let running = std::fs::File::open("/proc/self/exe")
+            .map_err(|_| "the running image could not be read")?;
+        let own = apply::digest(&running)?;
+        let runtime = tokio::runtime::Handle::current();
+        apply::begin_manual_rollback(
+            &self.data,
+            self.artifact,
+            infraternal_plugin_api::VERSION,
+            &own,
+            |previous, copy| {
+                if cancelled() {
+                    return Err("the roll back request ended");
+                }
+                if previous != target {
+                    return Err(infraternal_plugin_release::service::OTHER_VERSION);
+                }
+                if copy != copy_id {
+                    return Err(infraternal_plugin_release::service::OTHER_COPY);
+                }
+                let grant = infraternal_plugin_api::authority::ServerAdmin;
+                runtime
+                    .block_on(admission.recheck(&grant))
+                    .map_err(<&str>::from)?;
+                if cancelled() {
+                    return Err("the roll back request ended");
+                }
+                Ok(())
+            },
+        )
+    }
 }
 
 impl infraternal_plugin_release::applier::UpdateApplier for ServerApplier {
@@ -255,58 +298,30 @@ impl infraternal_plugin_release::applier::UpdateApplier for ServerApplier {
     /// [`SwitchRequest::Undo`]). No passkey is needed because the CA frame travels with the exec.
     fn rollback(
         &self,
+        admission: Arc<dyn infraternal_plugin_api::authority::Admission>,
+        review: infraternal_plugin_release::applier::RollbackReview,
     ) -> infraternal_plugin_api::Operation<
         '_,
         Result<infraternal_plugin_release::applier::Started, &'static str>,
     > {
         Box::pin(async move {
-            let plan = infraternal_plugin_release::apply::rollback_plan(
-                &self.data,
-                infraternal_plugin_api::VERSION,
-                self.artifact,
-            )
-            .ok_or("there is no earlier version to go back to")?;
-            let (data, artifact) = (self.data.clone(), self.artifact);
-            let undo = tokio::task::spawn_blocking(move || {
-                let running = std::fs::File::open("/proc/self/exe")
-                    .map_err(|_| "the running image could not be read")?;
-                let own = apply::digest(&running)?;
-                let undo = apply::begin_manual_rollback(
-                    &data,
-                    artifact,
-                    infraternal_plugin_api::VERSION,
-                    &own,
-                )?;
-                restore_cli_link(&data, artifact);
-                Ok::<_, &'static str>(undo)
-            })
-            .await
-            .map_err(|_| "the roll back could not be prepared")??;
-            let sender = SWITCHES
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let Some(sender) = sender else {
-                cancel_manual_rollback_with_cli(self.data.clone(), self.artifact).await;
-                return Err("the restart control refused the roll back");
-            };
-            // Nothing new may be acknowledged to a shim between the copy and the exec (J1085).
-            crate::update_activity::freeze(true);
-            let (reply, answer) = oneshot::channel();
-            if sender
-                .send(SwitchRequest::Undo { undo, reply })
-                .await
-                .is_err()
-                || !matches!(answer.await, Ok(Ok(())))
-            {
-                crate::update_activity::freeze(false);
-                cancel_manual_rollback_with_cli(self.data.clone(), self.artifact).await;
-                return Err("the restart control refused the roll back");
-            }
-            Ok(infraternal_plugin_release::applier::Started {
-                to: plan.to_version,
-                lost_since: Some(plan.copy_taken_at),
-            })
+            let applier = Self::new(&self.data, self.artifact);
+            let (waiting, cancelled) = oneshot::channel();
+            let task = tokio::spawn(async move {
+                let result = applier
+                    .run_rollback(admission.clone(), review, cancelled)
+                    .await;
+                if let Ok(started) = &result {
+                    admission.name_target(started.to.clone());
+                }
+                admission
+                    .finish(result.as_ref().map(|_| ()).map_err(|reason| *reason))
+                    .await;
+                result
+            });
+            let result = task.await.map_err(|_| "the roll back could not finish")?;
+            drop(waiting);
+            result
         })
     }
 
@@ -315,8 +330,76 @@ impl infraternal_plugin_release::applier::UpdateApplier for ServerApplier {
             |plan| infraternal_plugin_release::applier::RollbackPlan {
                 to: plan.to_version,
                 copy_taken_at: plan.copy_taken_at,
+                copy_id: plan.copy_id,
             },
         )
+    }
+}
+
+impl ServerApplier {
+    /// Own the switch from preparation through restart or cleanup. Before publication
+    /// callers can cancel by dropping their waiter. After publication this task must
+    /// finish the handoff or put the running version back.
+    async fn run_rollback(
+        &self,
+        admission: Arc<dyn infraternal_plugin_api::authority::Admission>,
+        review: infraternal_plugin_release::applier::RollbackReview,
+        mut cancelled: oneshot::Receiver<()>,
+    ) -> Result<infraternal_plugin_release::applier::Started, &'static str> {
+        let plan = infraternal_plugin_release::apply::rollback_plan(
+            &self.data,
+            infraternal_plugin_api::VERSION,
+            self.artifact,
+        )
+        .ok_or("there is no earlier version to go back to")?;
+        let applier = Self::new(&self.data, self.artifact);
+        let target = review.version.unwrap_or_else(|| plan.to_version.clone());
+        let copy_id = review.copy_id.unwrap_or_else(|| plan.copy_id.clone());
+        let caller = admission.clone();
+        let undo = tokio::task::spawn_blocking(move || {
+            let undo = applier.prepare_rollback(caller.as_ref(), &target, &copy_id, || {
+                !matches!(
+                    cancelled.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                )
+            })?;
+            let runtime = tokio::runtime::Handle::current();
+            if let Err(refusal) =
+                runtime.block_on(caller.recheck(&infraternal_plugin_api::authority::ServerAdmin))
+            {
+                apply::cancel_manual_rollback(&applier.data, infraternal_plugin_api::VERSION)?;
+                return Err(refusal.message());
+            }
+            restore_cli_link(&applier.data, applier.artifact);
+            Ok::<_, &'static str>(undo)
+        })
+        .await
+        .map_err(|_| "the roll back could not be prepared")??;
+        let sender = SWITCHES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(sender) = sender else {
+            cancel_manual_rollback_with_cli(self.data.clone(), self.artifact).await;
+            return Err("the restart control refused the roll back");
+        };
+        // Nothing new may be acknowledged to a shim between the copy and the exec (J1085).
+        crate::update_activity::freeze(true);
+        let (reply, answer) = oneshot::channel();
+        if sender
+            .send(SwitchRequest::Undo { undo, reply })
+            .await
+            .is_err()
+            || !matches!(answer.await, Ok(Ok(())))
+        {
+            crate::update_activity::freeze(false);
+            cancel_manual_rollback_with_cli(self.data.clone(), self.artifact).await;
+            return Err("the restart control refused the roll back");
+        }
+        Ok(infraternal_plugin_release::applier::Started {
+            to: plan.to_version,
+            lost_since: Some(plan.copy_taken_at),
+        })
     }
 }
 
@@ -607,11 +690,15 @@ impl Timing {
 /// Resolve the quiet window for one apply decision: the test/staging override when set,
 /// otherwise the owner's saved `quiet_minutes` setting (falling back to [`QUIET`] when
 /// none is saved or the saved value is out of range).
-async fn effective_quiet(pool: &sqlx::SqlitePool, quiet_override: Option<Duration>) -> Duration {
+async fn effective_quiet(
+    pool: &sqlx::SqlitePool,
+    quiet_override: Option<Duration>,
+    saved: Option<u32>,
+) -> Duration {
     if let Some(quiet) = quiet_override {
         return quiet;
     }
-    let minutes = infraternal_plugin_release::service::quiet_minutes(pool).await;
+    let minutes = infraternal_plugin_release::service::quiet_minutes(pool, saved).await;
     Duration::from_mins(u64::from(minutes))
 }
 
@@ -626,7 +713,13 @@ async fn quiet_window(
 ) {
     quiet_window_with(
         data,
-        || effective_quiet(pool, quiet_override),
+        || {
+            effective_quiet(
+                pool,
+                quiet_override,
+                update::status(data, infraternal_plugin_api::VERSION).quiet_minutes,
+            )
+        },
         crate::update_activity::idle_for,
         |window| switch_once(updater, pool, data, artifact, window),
     )

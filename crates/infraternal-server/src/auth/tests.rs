@@ -928,6 +928,7 @@ async fn sessions_slide_but_fresh_tap_does_not_and_device_keys_are_scoped() {
     assert!(f.auth.session(&f.session, NOW).await.is_err());
 }
 
+/// Every scope a client can request is accepted and shown for review exactly; nothing broader is.
 #[tokio::test]
 async fn device_keys_accept_declared_action_scopes_without_broadening_to_unknown_scopes() {
     let _guard = SERIAL.lock().await;
@@ -939,6 +940,12 @@ async fn device_keys_accept_declared_action_scopes_without_broadening_to_unknown
         "status:read",
         "terminal:connect",
         "actions:dry-run",
+        "people:read",
+        "people:write",
+        "settings:read",
+        "settings:write",
+        "mesh:read",
+        "mesh:write",
     ];
     let approval = f
         .auth
@@ -960,7 +967,14 @@ async fn device_keys_accept_declared_action_scopes_without_broadening_to_unknown
         json!(scopes),
         "the browser must review the exact requested grants"
     );
-    for scope in ["admin", "hosts:*", "*", "session:write"] {
+    for scope in [
+        "admin",
+        "hosts:*",
+        "settings:*",
+        "mesh",
+        "*",
+        "session:write",
+    ] {
         assert!(
             f.auth
                 .device_start("cli", vec![scope.to_owned()], TEST_SOURCE, NOW)

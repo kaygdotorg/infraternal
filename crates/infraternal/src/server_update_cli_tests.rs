@@ -110,9 +110,17 @@ fn arguments_parse_as_documented() {
     let (_, _, quiet, ..) =
         parse(&["server", "update", "settings", "--quiet-minutes", "30"]).unwrap();
     assert_eq!(quiet, Some(30));
-    // settings with no value parses (the input check refuses it), rollback takes no version, and quiet minutes are whole numbers.
+    // A roll back may name the version it goes back to; another machine's key must.
+    let (_, version, ..) =
+        parse(&["server", "update", "rollback", "edge-20261122T013516Z"]).unwrap();
+    assert_eq!(version.as_deref(), Some("edge-20261122T013516Z"));
+    assert_eq!(
+        input("rollback", version.as_deref(), None, None).unwrap(),
+        json!({"version": "edge-20261122T013516Z"})
+    );
+
+    // settings with no value parses (the input check refuses it), and quiet minutes are whole numbers.
     assert!(parse(&["server", "update", "settings", "--automatic"]).is_err());
-    assert!(parse(&["server", "update", "rollback", "edge-20261122T013516Z"]).is_err());
     assert!(parse(&["server", "update", "settings", "--quiet-minutes", "five"]).is_err());
     assert!(parse(&["server", "update", "status", "--no-wait"]).is_err());
 }
@@ -166,7 +174,8 @@ fn failures_map_to_their_exit_codes() {
     );
     let refused = Failure::from_call(&CallError::NotAllowed);
     assert_eq!(refused.exit, Exit::NotAllowed);
-    assert!(refused.message.contains("root"));
+    assert_eq!(refused.message, "The server refused: not permitted.");
+    assert!(refused.next.contains("root"), "{}", refused.next);
     assert_eq!(
         Failure::from_call(&CallError::Closed).exit,
         Exit::Unreachable
@@ -332,4 +341,25 @@ fn switch_outcomes_are_read_from_the_status() {
         report.message,
         "Back on edge-20261121T000000Z. Changes made after 2025-11-22 02:53 UTC were lost."
     );
+}
+
+/// `--no-wait` from another machine reports an unanswered request as unknown, with the partial exit
+/// code: it may never have run. On the server machine the warm restart closes the connection, and an
+/// answer from either side means the switch has started (J1494 S4).
+#[test]
+fn an_unanswered_remote_switch_is_unknown() {
+    let target = "edge-20261123T000000Z";
+    let unknown = left_running(true, None, target);
+    assert_eq!(unknown.state, CommandState::Unknown);
+    assert_eq!(unknown.exit, Exit::Partial);
+    assert!(unknown.message.contains("unknown"), "{}", unknown.message);
+    for (remote, started) in [
+        (false, None),
+        (false, Some(json!({"to": target}))),
+        (true, Some(json!({"to": target}))),
+    ] {
+        let report = left_running(remote, started, target);
+        assert_eq!(report.state, CommandState::Ready);
+        assert_eq!(report.exit, Exit::Ok);
+    }
 }

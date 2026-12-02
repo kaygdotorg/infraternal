@@ -20,7 +20,7 @@ version=0.17.1
 archive="zig-$host-$version.tar.xz"
 checksum="$(awk -v file="$archive" '$2 == file { print $1 }' "$root/scripts/zig.sha256")"
 [[ -n "$checksum" ]] || { printf 'no pinned checksum for %s\n' "$archive" >&2; exit 1; }
-target_root="${CARGO_TARGET_DIR:-$root/target}"
+target_root="${CARGO_TARGET_DIR:-${INFRATERNAL_BUILD_TARGET_DIR:-$root/target}}"
 [[ "$target_root" = /* ]] || target_root="$root/$target_root"
 destination="$target_root/auth-tools/zig"
 if [[ -x "$destination/zig" && "$("$destination/zig" version)" == "$version" ]]; then
