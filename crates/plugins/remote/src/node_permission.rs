@@ -379,6 +379,11 @@ pub fn verify_grant_key(certificate: &X509, roots: &[X509], now: u64) -> Result<
 const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
 /// `extKeyUsage` (2.5.29.37) as DER object identifier content.
 const OID_EXTENDED_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
+/// `keyUsage` (2.5.29.15) as DER object identifier content.
+const OID_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
+/// A `keyUsage` value that sets only `digitalSignature`: a bit string of one
+/// byte with seven unused bits.
+const ONLY_DIGITAL_SIGNATURE: &[u8] = &[0x03, 0x02, 0x07, 0x80];
 /// A `basicConstraints` value that says "not a CA": an empty sequence, because
 /// `cA` defaults to false and DER leaves a default out.
 const NOT_A_CA: &[u8] = &[0x30, 0x00];
@@ -412,6 +417,11 @@ fn der_element(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 /// The value of the one extension of `der` (a certificate) whose identifier is
 /// `oid`: `None` when it is missing, repeated or the certificate is malformed.
 fn extension_value<'a>(der: &'a [u8], oid: &[u8]) -> Option<&'a [u8]> {
+    extension(der, oid).map(|(_, value)| value)
+}
+
+/// Like [`extension_value`], with whether the extension is marked critical.
+fn extension<'a>(der: &'a [u8], oid: &[u8]) -> Option<(bool, &'a [u8])> {
     let (_, certificate, _) = der_element(der)?;
     let (_, mut fields, _) = der_element(certificate)?;
     // The extensions are the `[3]` element of the signed part.
@@ -433,23 +443,25 @@ fn extension_value<'a>(der: &'a [u8], oid: &[u8]) -> Option<&'a [u8]> {
         }
         // An optional `critical` flag sits between the name and the value.
         let (tag, content, rest) = der_element(rest)?;
-        let (tag, content) = if tag == 0x01 {
-            let (tag, content, _) = der_element(rest)?;
-            (tag, content)
+        let (critical, tag, content) = if tag == 0x01 {
+            let (tag, value, _) = der_element(rest)?;
+            (content == [0xff], tag, value)
         } else {
-            (tag, content)
+            (false, tag, content)
         };
-        if tag != 0x04 || found.replace(content).is_some() {
+        if tag != 0x04 || found.replace((critical, content)).is_some() {
             return None;
         }
     }
     found
 }
 
-/// Whether the certificate in `der` says it is not a CA and may only sign
-/// documents, as every grant key does.
+/// Whether the certificate in `der` says it is not a CA, may only sign
+/// documents, and has a critical `keyUsage` of `digitalSignature` alone, as
+/// every grant key does (contracts/node-service.md §1).
 fn has_grant_key_constraints(der: &[u8]) -> bool {
     extension_value(der, OID_BASIC_CONSTRAINTS) == Some(NOT_A_CA)
+        && extension(der, OID_KEY_USAGE) == Some((true, ONLY_DIGITAL_SIGNATURE))
         && extension_value(der, OID_EXTENDED_KEY_USAGE) == Some(ONLY_DOCUMENT_SIGNING)
 }
 

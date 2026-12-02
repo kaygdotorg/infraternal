@@ -153,10 +153,11 @@ fn a_certificate_with_other_constraints_is_not_a_grant_key() {
     let host = Uuid::new_v4();
     let permission = fixture.permission(host);
     let signing = GRANT_KEY_USAGE_OID;
-    let shapes: [(&str, node_fixtures::Shape<'_>); 8] = [
+    let shapes: [(&str, node_fixtures::Shape<'_>); 11] = [
         (
             "a CA",
             node_fixtures::Shape {
+                key_usage: node_fixtures::KeyUsageShape::Signature,
                 ca: true,
                 usages: &[signing],
             },
@@ -164,6 +165,7 @@ fn a_certificate_with_other_constraints_is_not_a_grant_key() {
         (
             "no extended key usage",
             node_fixtures::Shape {
+                key_usage: node_fixtures::KeyUsageShape::Signature,
                 ca: false,
                 usages: &[],
             },
@@ -171,6 +173,7 @@ fn a_certificate_with_other_constraints_is_not_a_grant_key() {
         (
             "server authentication added",
             node_fixtures::Shape {
+                key_usage: node_fixtures::KeyUsageShape::Signature,
                 ca: false,
                 usages: &[signing, "serverAuth"],
             },
@@ -178,6 +181,7 @@ fn a_certificate_with_other_constraints_is_not_a_grant_key() {
         (
             "client authentication added",
             node_fixtures::Shape {
+                key_usage: node_fixtures::KeyUsageShape::Signature,
                 ca: false,
                 usages: &[signing, "clientAuth"],
             },
@@ -185,6 +189,7 @@ fn a_certificate_with_other_constraints_is_not_a_grant_key() {
         (
             "any usage added",
             node_fixtures::Shape {
+                key_usage: node_fixtures::KeyUsageShape::Signature,
                 ca: false,
                 usages: &[signing, "anyExtendedKeyUsage"],
             },
@@ -192,6 +197,7 @@ fn a_certificate_with_other_constraints_is_not_a_grant_key() {
         (
             "another unknown usage added",
             node_fixtures::Shape {
+                key_usage: node_fixtures::KeyUsageShape::Signature,
                 ca: false,
                 usages: &[signing, "1.3.6.1.4.1.99999.1"],
             },
@@ -199,6 +205,7 @@ fn a_certificate_with_other_constraints_is_not_a_grant_key() {
         (
             "server authentication only",
             node_fixtures::Shape {
+                key_usage: node_fixtures::KeyUsageShape::Signature,
                 ca: false,
                 usages: &["serverAuth"],
             },
@@ -206,8 +213,33 @@ fn a_certificate_with_other_constraints_is_not_a_grant_key() {
         (
             "another unknown usage only",
             node_fixtures::Shape {
+                key_usage: node_fixtures::KeyUsageShape::Signature,
                 ca: false,
                 usages: &["1.3.6.1.4.1.99999.1"],
+            },
+        ),
+        (
+            "no key usage",
+            node_fixtures::Shape {
+                key_usage: node_fixtures::KeyUsageShape::Missing,
+                ca: false,
+                usages: &[signing],
+            },
+        ),
+        (
+            "key usage not critical",
+            node_fixtures::Shape {
+                key_usage: node_fixtures::KeyUsageShape::NotCritical,
+                ca: false,
+                usages: &[signing],
+            },
+        ),
+        (
+            "certificate signing added",
+            node_fixtures::Shape {
+                key_usage: node_fixtures::KeyUsageShape::WithCertSign,
+                ca: false,
+                usages: &[signing],
             },
         ),
     ];

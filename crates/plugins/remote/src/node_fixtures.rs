@@ -64,10 +64,25 @@ pub fn root() -> Identity {
     }
 }
 
+/// The `keyUsage` extension of a fixture leaf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyUsageShape {
+    /// Critical, `digitalSignature` only: what the contract requires.
+    Signature,
+    /// Left out.
+    Missing,
+    /// `digitalSignature` only, but not marked critical.
+    NotCritical,
+    /// Critical, `digitalSignature` and `keyCertSign`.
+    WithCertSign,
+}
+
 /// How a fixture leaf deviates from the usual shape, for tests that must show a
 /// certificate with a wrong constraint is refused.
 #[derive(Clone, Copy, Debug)]
 pub struct Shape<'a> {
+    /// How the `keyUsage` extension looks.
+    pub key_usage: KeyUsageShape,
     /// Whether the basic constraints say the leaf is itself a CA.
     pub ca: bool,
     /// The extended key usages, each `serverAuth`, `clientAuth` or a dotted OID.
@@ -85,6 +100,7 @@ pub fn leaf(ca: &Identity, usage: &str, uris: &[&str], start: i64, end: i64) -> 
     shaped_leaf(
         ca,
         Shape {
+            key_usage: KeyUsageShape::Signature,
             ca: false,
             usages: &[usage],
         },
@@ -125,14 +141,21 @@ pub fn shaped_leaf(
         constraints.ca();
     }
     cert.append_extension(constraints.build().unwrap()).unwrap();
-    cert.append_extension(
-        KeyUsage::new()
-            .critical()
-            .digital_signature()
-            .build()
-            .unwrap(),
-    )
-    .unwrap();
+    let mut usage = KeyUsage::new();
+    usage.digital_signature();
+    match shape.key_usage {
+        KeyUsageShape::Signature => {
+            usage.critical();
+        }
+        KeyUsageShape::NotCritical => {}
+        KeyUsageShape::WithCertSign => {
+            usage.critical().key_cert_sign();
+        }
+        KeyUsageShape::Missing => {}
+    }
+    if shape.key_usage != KeyUsageShape::Missing {
+        cert.append_extension(usage.build().unwrap()).unwrap();
+    }
     if !shape.usages.is_empty() {
         let mut usages = ExtendedKeyUsage::new();
         for usage in shape.usages {
