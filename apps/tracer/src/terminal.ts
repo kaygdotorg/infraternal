@@ -370,7 +370,8 @@ export class TerminalClient {
   /** A sent AttachTerm is only a request; the ordered, painted replay fence proves recovery. */
   private attachmentConfirmed = false;
   private attachRequested = false;
-  private openCallSent = false;
+  /** Only this attempt may claim a shell or show a refusal after a retry or reconnect. */
+  private openAttempt: symbol | undefined;
   private fitQueued = false;
   private hasAttached = false;
   /** Bumped when the cursors restart, so a write that was in flight does not account for bytes that are gone. */
@@ -1180,7 +1181,7 @@ export class TerminalClient {
         this.attached = false;
         this.attachmentConfirmed = false;
         this.attachRequested = false;
-        this.openCallSent = false;
+        this.openAttempt = undefined;
         this.staleWatch?.reset();
         this.config.hooks?.onDisconnected?.(forced);
         this.setStatus("Connection lost. Reconnecting…");
@@ -1345,15 +1346,16 @@ export class TerminalClient {
 
   /** Asks the server for a new session on this terminal's host. A refusal goes to the window's `onOpenRefused` (its strip), else to the status line. */
   private openSession(): void {
-    if (this.openCallSent || this.closed) return;
+    if (this.openAttempt || this.closed) return;
     const hostId = this.config.hostId ?? new URLSearchParams(location.search).get("host");
     if (hostId && !isCanonicalUuid(hostId)) {
       this.setStatus("That host address is not valid.");
       return;
     }
-    this.openCallSent = true;
+    const attempt = Symbol();
+    this.openAttempt = attempt;
     this.conn.call("ssh.session.open", hostId ? { host_id: hostId } : {}).then((result) => {
-      if (this.closed || this.sessionId) return;
+      if (this.closed || this.openAttempt !== attempt || this.sessionId) return;
       try {
         const sessionId = requireString(result.session_id);
         this.sessionId = uuidBytes(sessionId);
@@ -1365,8 +1367,9 @@ export class TerminalClient {
         this.protocolFailure("terminal.open returned an invalid session id");
       }
     }, (error: unknown) => {
-      this.openCallSent = false;
-      if (!this.closed && this.conn.isOpen) {
+      if (this.closed || this.openAttempt !== attempt) return;
+      this.openAttempt = undefined;
+      if (this.conn.isOpen) {
         const refusal = terminalRefusal(error, this.config.hostName, Boolean(hostId));
         if (!this.config.hooks?.onOpenRefused?.(refusal.message, refusal.sessionList, refusal.action, refusal.calm === true)) this.setStatus(refusal.message);
       }
@@ -1472,6 +1475,8 @@ export class TerminalClient {
 
   /** Moves this terminal to a fresh stream for `sessionId`, or for a new session when there is none. */
   private restartOn(sessionId: Uint8Array | undefined): void {
+    // With no shell to attach to, this window could never have sent the queued input.
+    const keepPendingInput = !sessionId && !this.sessionId;
     this.cancelStreamRetry();
     this.streamRetryAttempt = 0;
     if (this.attachmentConfirmed) this.conn.streamAttached(false);
@@ -1479,7 +1484,7 @@ export class TerminalClient {
     this.attached = false;
     this.attachmentConfirmed = false;
     this.attachRequested = false;
-    this.openCallSent = false;
+    this.openAttempt = undefined;
     this.hasAttached = false;
     this.pendingExit = undefined;
     this.exitReported = false;
@@ -1488,7 +1493,7 @@ export class TerminalClient {
     this.snapshotWriteInFlight = false;
     this.outputWriteInFlight = false;
     this.sessionId = sessionId;
-    this.restartCursors();
+    this.restartCursors(keepPendingInput);
     this.connectionIsResume = sessionId !== undefined;
     this.setStatus("");
     this.streamId = this.conn.openStream(this.streamHandler());
@@ -1524,14 +1529,15 @@ export class TerminalClient {
 
   /**
    * Starts this terminal over for a different session (or none): a fresh writer, and an empty screen whose output
-   * position is zero, so the next attach replays the new session from its start.
+   * position is zero, so the next attach replays the new session from its start. Retrying a pending open keeps
+   * that window's input queue and its offsets at the start of the writer.
    */
-  private restartCursors(): void {
+  private restartCursors(keepPendingInput = false): void {
     this.cursorEpoch += 1;
     this.receivedOutSeq = 0n;
     this.lastOutSeq = 0n;
     this.parsedOutputVersion += 1;
-    this.restartWriter(false);
+    if (!keepPendingInput) this.restartWriter(false);
     this.outputQueue.clear();
     this.replayResponseFence = undefined;
     this.replayCapturedSize = undefined;
