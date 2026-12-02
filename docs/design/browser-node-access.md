@@ -1,7 +1,7 @@
 # How a browser reaches a node directly (design note)
 
 **Job:** J1527 · **Issue:** #580 · **Status:** design note. Nothing here is
-built or decided.
+built. The direction (path 1) is decided by D163; one owner question remains.
 
 Slice 2 built one way into a node: the service listener of
 `contracts/node-service.md`. A native client on the mesh uses it today. A
@@ -36,7 +36,10 @@ The client key can be a WebCrypto Ed25519 key that cannot be exported, one for
 each terminal window, kept for reconnects. Browser support for it must be
 checked on the target devices.
 
-## Path 1: WebAssembly mesh peer (D163, decided direction)
+## Path 1: WebAssembly mesh peer (D163, decided direction, built first)
+
+D163 as amended on 2026-12-01 makes the browser page a mesh peer and builds the
+WebAssembly peer first. J1529 measured it and J1556 builds it.
 
 ```
 page: terminal ─ TLS (WASM) ─ TCP (user-space stack) ─ WireGuard (WASM)
@@ -95,18 +98,15 @@ On the owner's iPhone and one desktop browser, for each path:
 
 ## Open owner questions
 
-**Q-B1. WebRTC and the WebAssembly peer: which one is built for the browser?**
-D128 and D192 decide WebRTC. D163 (newer) decides a WebAssembly mesh peer. Both
-give the browser a path around the server.
-A. Build the WebAssembly peer first and stop the WebRTC path until it is
-measured. B. Build WebRTC first; the peer later. C. Measure both in one short
-spike, then choose.
-Recommendation: **C**. Both need the same admission, and no number exists for
-either in a page.
+**Q-B1 is answered.** D163 (amended 2026-12-01) makes the browser page a mesh
+peer, WebAssembly peer first. WebRTC (D128, D192) is not built first; whether it
+stays as a second path is not decided here.
 
 **Q-B2. May the web app carry a WebAssembly TLS client and mesh engine?**
 D88 and D238 say no WebAssembly bridge for client logic. A mesh peer in the page
 is transport, not product logic, but terminal bytes would cross the boundary,
 which D88 rejected for the codec on cost grounds.
+wasm-bindgen was accepted for Secrets; that does not settle D88 and D238 for a
+mesh peer that carries terminal bytes.
 Recommendation: allow it for the transport only, loaded on demand, if the
 measured cost per frame stays inside the D375 budgets. This amends D88 and D238.
