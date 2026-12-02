@@ -141,6 +141,32 @@ test("a session reopened at the same size keeps the raw replay", async ({ browse
   } finally { await context.close(); await server.dispose(); }
 });
 
+/** A tall tile can exceed the host's 300-row limit while other terminals share its connection (#580). */
+test("a tall terminal fits within the host grid and keeps its sibling live", async ({ browser }) => {
+  const server = await startRealServer();
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, ignoreHTTPSErrors: true });
+  try {
+    const page = watchLayout(await context.newPage());
+    const connections = observe(page);
+    await enrol(page, server);
+    const live = page.locator('.cl[data-view="console"] .ui-window[data-status="live"]');
+    await page.locator(".tab-add").click();
+    await expect(live).toHaveCount(2);
+    const socket = connections[0]!;
+    const active = page.locator('.cl[data-view="console"] .ui-window[data-active] .terminal-host');
+    await active.evaluate((host) => {
+      (host as HTMLElement).style.minHeight = "7000px";
+    });
+    await expect.poll(() => sizes(socket).at(-1), { message: "the fitted grid uses the host's row ceiling" }).toMatch(/x300$/);
+    await expect(active).toHaveAttribute("data-rows", "300");
+    await expect(live).toHaveCount(2);
+    expect(connections).toHaveLength(1);
+  } finally {
+    await context.close();
+    await server.dispose();
+  }
+});
+
 test("a live resize without a reconnect keeps streaming and adds no repaint", async ({ browser }) => {
   test.setTimeout(120_000);
   const { server, context, page, connections } = await wrappedSession(browser, 393);

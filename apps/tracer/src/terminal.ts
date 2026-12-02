@@ -38,6 +38,8 @@ const INITIAL_CREDIT = 1024 * 1024 + 64 * 1024;
 const INPUT_QUEUE_LIMIT = 1024 * 1024;
 const INPUT_RESUME_GUARD = 16 * 1024;
 const INPUT_FRAME_LIMIT = 16 * 1024;
+/** Browser Resize bounds (contracts/wire.md §4). The renderer and the PTY use the same grid. */
+const RESIZE_LIMITS = { cols: 500, rows: 300, pixels: 16_384 };
 const MAX_U64 = 0xffff_ffff_ffff_ffffn;
 const RENDER_IDLE_MS = 700;
 /** Shown while the host link is doubted but kept (`terminal.link_doubt`, D300); recovery clears only this text. */
@@ -536,8 +538,7 @@ export class TerminalClient {
       config.host.dataset.cols = String(cols); config.host.dataset.rows = String(rows);
       this.prediction?.layoutChanged();
       this.wakeTerminal();
-      const rect = config.host.getBoundingClientRect();
-      this.lastSize = { cols, rows, pxW: toU16(rect.width), pxH: toU16(rect.height) };
+      this.lastSize = terminalSize(config.host, cols, rows);
       if (this.attached) this.sendFrame(this.streamId, { type: "Resize", ...this.lastSize });
       this.linkController?.invalidateBuffer();
     });
@@ -2215,9 +2216,9 @@ export class TerminalClient {
   }
 
   /**
-   * Fits the grid to the host element on the next animation frame: whole cells of the current metrics, at least
-   * 20x6. A changed size resizes the terminal, whose resize event reports it to the host. The first fit also marks the
-   * size as real, and reports it directly when the grid already had it, so the attach never sends a default (#521).
+   * Fits whole cells to the host element on the next animation frame, at least 20x6 and within the browser Resize
+   * bounds. A changed grid sends a Resize through the terminal's resize event. The first fit also marks the size
+   * as real, and reports it directly when the grid already had it, so the attach never sends a default (#521).
    * Coalesces repeated calls and does nothing while the window is closed, suspended or frozen.
    */
   private scheduleFit(): void {
@@ -2231,8 +2232,8 @@ export class TerminalClient {
       const width = this.config.host.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
       const height = this.config.host.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
       const metrics = this.cellMetrics();
-      const cols = clamp(Math.floor(width / metrics.width), 20, 0xffff);
-      const rows = clamp(Math.floor(height / metrics.height), 6, 0xffff);
+      const cols = clamp(Math.floor(width / metrics.width), 20, RESIZE_LIMITS.cols);
+      const rows = clamp(Math.floor(height / metrics.height), 6, RESIZE_LIMITS.rows);
       const first = !this.sizeFitted;
       this.sizeFitted = true;
       if (this.terminal.cols !== cols || this.terminal.rows !== rows) {
@@ -2240,8 +2241,7 @@ export class TerminalClient {
         this.terminal.resize(cols, rows);
       } else if (first && this.attached) {
         // The grid already had the fitted size, so no resize event follows: report it here, once.
-        const rect = this.config.host.getBoundingClientRect();
-        this.lastSize = { cols, rows, pxW: toU16(rect.width), pxH: toU16(rect.height) };
+        this.lastSize = terminalSize(this.config.host, cols, rows);
         this.sendFrame(this.streamId, { type: "Resize", ...this.lastSize });
       }
     });
@@ -3065,8 +3065,15 @@ export class TerminalClient {
   }
 }
 
-function toU16(value: number): number {
-  return clamp(Math.round(value), 0, 0xffff);
+/** Measures pixels for an already fitted grid. The cached size is safe to send again on reattach. */
+function terminalSize(host: HTMLElement, cols: number, rows: number): ScreenSize & { pxW: number; pxH: number } {
+  const { width, height } = host.getBoundingClientRect();
+  return {
+    cols,
+    rows,
+    pxW: clamp(Math.round(width), 0, RESIZE_LIMITS.pixels),
+    pxH: clamp(Math.round(height), 0, RESIZE_LIMITS.pixels),
+  };
 }
 
 function terminalBufferText(terminal: Terminal, maxRows: number): string {
