@@ -2,19 +2,20 @@
 use super::{
     ApprovalSource, Auth, Command, CommandGrant, Error, PeopleCommands, Result, State, Value, hash,
 };
-use crate::auth::VerifiedPasskey;
+use crate::{auth::VerifiedPasskey, plugins::MeshApprovalRuntime};
 use infraternal_plugin_api::{
     Operation,
     authority::{ActionCall, Challenge, ChallengeEvent, Refusal, Surface},
 };
 use infraternal_plugin_mesh::{
-    api::{ManageMeshMember, MeshApiError, MeshDeletionApproval, MeshDeletionTarget, MeshService},
+    api::{ManageMeshMember, MeshApiError, MeshDeletionApproval, MeshDeletionTarget},
     descriptor::DELETE_NODE,
 };
 use sqlx::{Sqlite, Transaction};
 
 /// The only production proof that the Mesh member writer accepts.
 struct ApprovedMemberDeletion {
+    mesh: std::sync::Arc<MeshApprovalRuntime>,
     target: MeshDeletionTarget,
     grant: CommandGrant,
     approver: String,
@@ -34,28 +35,17 @@ impl MeshDeletionApproval for ApprovedMemberDeletion {
         now: i64,
     ) -> Operation<'a, std::result::Result<(), MeshApiError>> {
         Box::pin(async move {
-            let person = &self.grant.person;
-            for token in [&self.grant.key, &self.approver] {
-                super::super::require_live_session_tx(tx, token, person, now)
-                    .await
-                    .map_err(|_| MeshApiError::Denied)?;
-            }
-            let live: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM passkeys WHERE user_id=? AND id=?)
-                   AND ?>MAX(?,unixepoch()) AND ?>MAX(?,unixepoch())",
-            )
-            .bind(person)
-            .bind(self.verified.credential())
-            .bind(self.grant.expires)
-            .bind(now)
-            .bind(self.verified.expires())
-            .bind(now)
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(|_| MeshApiError::Storage)?;
-            if !live || self.verified.user() != person {
+            if !self.mesh.active() {
                 return Err(MeshApiError::Denied);
             }
+            let person = &self.grant.person;
+            super::super::require_live_session_tx(tx, &self.grant.key, person, now)
+                .await
+                .map_err(|_| MeshApiError::Denied)?;
+            self.grant
+                .authorize_approver(tx, &self.approver, &self.verified, now)
+                .await
+                .map_err(|_| MeshApiError::Denied)?;
             for phase in ["approval.approved", "approval.run"] {
                 self.grant
                     .audit(&mut **tx, phase, &self.grant.target, now)
@@ -71,7 +61,7 @@ impl Auth {
     /// Admit a signed-in Mesh call and bind its resolved member to a passkey request.
     pub(crate) async fn request_mesh_member_deletion(
         &self,
-        service: MeshService,
+        mesh: MeshApprovalRuntime,
         token: &str,
         node: u64,
         address: Option<std::net::IpAddr>,
@@ -104,7 +94,8 @@ impl Auth {
             Err(error) => return Err(error),
             Ok(_) => return Err(Refusal::NotPermitted),
         };
-        let intent = service
+        let intent = mesh
+            .service
             .preview_member_deletion(&session.user_id, node)
             .await
             .map_err(|error| {
@@ -123,7 +114,7 @@ impl Auth {
                 session.device,
                 Command::MeshMemberRemove {
                     intent,
-                    mesh: std::sync::Arc::new(service),
+                    mesh: std::sync::Arc::new(mesh),
                 },
                 ApprovalSource {
                     address,
@@ -152,40 +143,35 @@ impl PeopleCommands {
     ) -> Result<Value> {
         let session = auth.session(token, now).await?;
         let request = hash(request);
-        let (mesh, proof) = {
+        let proof = {
             let mut pending = self.0.lock().await;
             let entry = pending
                 .get_mut(&request)
-                .filter(|entry| {
-                    entry.grant.person == session.user_id
-                        && entry.grant.expires > now
-                        && matches!(entry.state, State::Pending)
-                })
+                .filter(|entry| entry.pending_for(&session, now))
                 .ok_or(Error::Denied)?;
             let Command::MeshMemberRemove { intent, mesh } = &entry.command else {
                 return Err(Error::Denied);
             };
-            entry.state = State::Running;
-            let proof = ApprovedMemberDeletion {
+            entry.state.advance(State::Running)?;
+            ApprovedMemberDeletion {
+                mesh: std::sync::Arc::clone(mesh),
                 target: intent.clone(),
                 grant: entry.grant.clone(),
                 approver: hash(token),
                 verified,
-            };
-            (std::sync::Arc::clone(mesh), proof)
+            }
         };
         let store = self.clone();
         let auth = auth.clone();
         tokio::spawn(async move {
-            let result = mesh.delete_approved_member(&proof, now).await;
-            if result.is_err() {
-                proof
-                    .grant
-                    .audit(&auth.pool, "approval.refused", &proof.grant.target, now)
-                    .await?;
-            }
-            store.0.lock().await.remove(&request);
-            auth.join_approval_changes.publish(&request, None);
+            let result = tokio::select! {
+                biased;
+                () = proof.mesh.retired() => Err(MeshApiError::Denied),
+                result = proof.mesh.service.delete_approved_member(&proof, now) => result,
+            };
+            store
+                .settle_run(&auth, &proof.grant, result.is_err(), now)
+                .await?;
             match result {
                 Ok(revision) => Ok(serde_json::json!({"ok": true, "revision": revision})),
                 Err(MeshApiError::Conflict) => Err(Error::Conflict),

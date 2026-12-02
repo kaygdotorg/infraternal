@@ -4117,7 +4117,7 @@ impl SocketHost for PluginHost {
             let mesh = self
                 .state
                 .plugins
-                .mesh_service()
+                .mesh_approval_runtime()
                 .ok_or(Refusal::NotPermitted)?;
             let now = unix_seconds().map_err(|()| Refusal::Unavailable)?;
             self.state

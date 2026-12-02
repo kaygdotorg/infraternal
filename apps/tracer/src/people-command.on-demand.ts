@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Review the exact action and approve or refuse it in the existing sign-in card. */
-import { checkSession, finishActionApproval, refuseActionApproval, reviewActionApproval, startActionApproval, type ActionApprovalReview, type AuthStart } from "./auth";
+import { ActionApprovalCancelled, checkSession, finishActionApproval, refuseActionApproval, reviewActionApproval, startActionApproval, type ActionApprovalReview, type AuthStart } from "./auth";
 import { BRAND_MARK, KEY_MARK } from "./auth-marks";
 import { mountOnboarding, safeAuthMessage } from "./onboarding";
 
@@ -12,7 +12,6 @@ function describe(action: ActionApprovalReview["action"]): string {
     case "role": return `Make ${action.username} ${role}?`;
     case "cancel": return `Cancel the invite for ${action.username}?`;
     case "remove": return `Remove ${action.username} from this server?`;
-    case "ssh.root.install": return `Install as root on ${typeof action.target === "object" ? action.target.value : "this host"}?`;
     case "remote.host.remove": return `Remove ${action.host ?? "this host"}?`;
     case "mesh.node.delete": return `Remove ${action.target ?? "this host"} from Mesh?`;
   }
@@ -90,6 +89,10 @@ export async function mountActionApproval(host: HTMLElement, token: string): Pro
         await finishActionApproval(token, start);
         show();
       } catch (error: unknown) {
+        if (error instanceof ActionApprovalCancelled) {
+          show(undefined, undefined, undefined, true);
+          return;
+        }
         alert.textContent = safeAuthMessage(error);
         approve.disabled = cancel.disabled = false;
       }

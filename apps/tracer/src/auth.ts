@@ -537,7 +537,7 @@ export interface ActionApprovalReview {
   user_code: string;
   expires: number;
   action: {
-    kind: "invite" | "role" | "cancel" | "remove" | "ssh.root.install" | "remote.host.remove" | "mesh.node.delete";
+    kind: "invite" | "role" | "cancel" | "remove" | "remote.host.remove" | "mesh.node.delete";
     username?: string;
     role?: "admin" | "member";
     host?: string;
@@ -565,17 +565,36 @@ export async function finishActionApproval<T>(token: string, start: AuthStart): 
     assertion = await navigator.credentials.get({ publicKey: requestOptions(start.options.publicKey) });
   } catch (error) {
     if (error instanceof DOMException && error.name === "NotAllowedError") {
-      throw new AuthError("Passkey confirmation was cancelled or timed out.");
+      return cancelActionApproval(token);
     }
     throw error;
   }
-  if (!(assertion instanceof PublicKeyCredential)) throw new AuthError("Passkey approval was cancelled.");
+  if (!(assertion instanceof PublicKeyCredential)) return cancelActionApproval(token);
   return post<T>("action-approve-finish", { token, ceremony: start.ceremony, proof: credentialProof(assertion) });
+}
+
+/** The platform ended the prompt and the server released the untouched approval. */
+export class ActionApprovalCancelled extends AuthError {}
+
+/** Refuse before submitting a proof. A failed finish reply can still refer to a committed action. */
+async function cancelActionApproval(token: string): Promise<never> {
+  await refuseActionApproval(token);
+  throw new ActionApprovalCancelled("Passkey confirmation was cancelled or timed out.");
 }
 
 /** End the pending request without spending a passkey or running its action. */
 export function refuseActionApproval(token: string): Promise<{ state: "refused" }> {
   return post("action-approval-refuse", { token });
+}
+
+/** Read the safe receipt of a managed removal started by this browser session. */
+export function readHostApprovalReceipt(token: string): Promise<{
+  state: string;
+  action: string;
+  target: string;
+  audit_id: number;
+}> {
+  return post("action-approval-result", { token });
 }
 
 /** Completes a UV-required passkey login and verifies its DEK envelope locally. */

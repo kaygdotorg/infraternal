@@ -1727,6 +1727,24 @@ async fn managed_host_removal_routes_cannot_start_a_writer_without_approval() {
         .await
         .unwrap();
     assert_eq!(result["host_id"], host_id);
+    let first = f
+        .auth
+        .action_approvals
+        .browser_host_result(&f.auth, &f.session, request, NOW)
+        .await
+        .unwrap();
+    assert_eq!(first["target"], host_id);
+    assert!(first["audit_id"].is_i64());
+    let mut restarted = f.auth.clone();
+    restarted.action_approvals = Default::default();
+    assert_eq!(
+        restarted
+            .action_approvals
+            .browser_host_result(&restarted, &f.session, request, NOW)
+            .await
+            .unwrap(),
+        first
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM remote_host_removals")
             .fetch_one(&f.auth.pool)
@@ -1811,11 +1829,17 @@ async fn completed_host_removals_leave_room_for_new_approvals() {
             .unwrap();
         assert_eq!(result["host_id"], host_id);
         if offset == 0 {
-            first = Some((request.to_owned(), host_id));
+            let fresh = f
+                .auth
+                .action_approvals
+                .result_scoped(&f.auth, &bearer, request, true, now)
+                .await
+                .unwrap();
+            first = Some((request.to_owned(), host_id, fresh));
         }
     }
 
-    let (request, target) = first.unwrap();
+    let (request, target, fresh) = first.unwrap();
     let first_receipt = f
         .auth
         .action_approvals
@@ -1834,4 +1858,16 @@ async fn completed_host_removals_leave_room_for_new_approvals() {
         .await
         .unwrap();
     assert_eq!(retry, first_receipt);
+    assert_eq!(
+        fresh, first_receipt,
+        "receipt changed when its cached detail was evicted"
+    );
+    let mut restarted = f.auth.clone();
+    restarted.action_approvals = Default::default();
+    let recovered = restarted
+        .action_approvals
+        .result_scoped(&restarted, &bearer, &request, true, NOW + 15)
+        .await
+        .unwrap();
+    assert_eq!(fresh, recovered);
 }

@@ -111,6 +111,32 @@ struct Entry {
     epoch: AtomicU64,
     tasks: Mutex<Vec<Arc<Task>>>,
 }
+
+/// The Mesh instance that reviewed an approval. Switching Mesh off retires it.
+#[cfg(all(feature = "mesh", feature = "remote"))]
+#[derive(Clone)]
+pub(crate) struct MeshApprovalRuntime {
+    /// The service that publishes changes to the instance's live watchers.
+    pub(crate) service: infraternal_plugin_mesh::api::MeshService,
+    entry: Arc<Entry>,
+    epoch: u64,
+    changes: watch::Receiver<()>,
+}
+
+#[cfg(all(feature = "mesh", feature = "remote"))]
+impl MeshApprovalRuntime {
+    /// Only the generation that issued the review can delete its member.
+    pub(crate) fn active(&self) -> bool {
+        self.entry.enabled.load(Ordering::Acquire)
+            && self.entry.epoch.load(Ordering::Acquire) == self.epoch
+    }
+
+    /// End the wait as soon as the original writer's feature generation retires.
+    pub(crate) async fn retired(&self) {
+        let mut changes = self.changes.clone();
+        while self.active() && changes.changed().await.is_ok() {}
+    }
+}
 // Wake socket lifecycle delivery even when a worker returns, panics or is cancelled.
 struct WorkerWake(watch::Sender<()>);
 impl Drop for WorkerWake {
@@ -256,12 +282,16 @@ impl PluginRuntime {
     }
     /// Use the Mesh plugin's own service so deletion wakes its live watchers.
     #[cfg(all(feature = "mesh", feature = "remote"))]
-    pub(crate) fn mesh_service(&self) -> Option<infraternal_plugin_mesh::api::MeshService> {
-        let enabled = self.inner.entries.iter().any(|entry| {
-            entry.plugin.descriptor().id == infraternal_plugin_mesh::descriptor::DESCRIPTOR.id
-                && entry.enabled.load(Ordering::Acquire)
-        });
-        self.inner.mesh.as_ref().filter(|_| enabled).cloned()
+    pub(crate) fn mesh_approval_runtime(&self) -> Option<MeshApprovalRuntime> {
+        let changes = self.inner.changed.subscribe();
+        let entry = self.device_mesh_entry()?;
+        let runtime = MeshApprovalRuntime {
+            service: self.inner.mesh.clone()?,
+            entry: entry.clone(),
+            epoch: entry.epoch.load(Ordering::Acquire),
+            changes,
+        };
+        runtime.active().then_some(runtime)
     }
     /// Restore durable switches before sharing a newly constructed runtime.
     ///

@@ -24,6 +24,7 @@ export async function routeHostApproval(
   name: (host: string) => string,
   finish: (host: string) => unknown | Promise<unknown>,
   asked: (host: string) => void = () => {},
+  refused: (host: string) => void = () => {},
 ): Promise<void> {
   const pending = new Map<string, string>();
   let sequence = 0;
@@ -53,7 +54,11 @@ export async function routeHostApproval(
   });
   await page.route("**/auth/action-approval-refuse", (route) => {
     const { token } = route.request().postDataJSON() as { token: string };
-    return pending.delete(token) ? route.fulfill({ json: { state: "refused" } }) : route.fulfill({ status: 403 });
+    const host = pending.get(token);
+    if (!host) return route.fulfill({ status: 403 });
+    pending.delete(token);
+    refused(host);
+    return route.fulfill({ json: { state: "refused" } });
   });
   await page.route("**/auth/action-approve-finish", async (route) => {
     const { token, ceremony, proof } = route.request().postDataJSON() as { token: string; ceremony: string; proof?: object };

@@ -701,13 +701,18 @@ async fn execute(
         }
         #[cfg(feature = "remote")]
         "action-approval-result" => {
-            let key = people_command_bearer(headers)?;
             let b: ApprovalPoll = body(value)?;
-            if b.wait {
+            if !headers.contains_key(header::AUTHORIZATION) {
+                auth.action_approvals
+                    .browser_host_result(auth, cookie(headers)?, &b.token, now)
+                    .await?
+            } else if b.wait {
+                let key = people_command_bearer(headers)?;
                 auth.action_approvals
                     .wait_for_result(auth, key, &b.token, true, now)
                     .await?
             } else {
+                let key = people_command_bearer(headers)?;
                 auth.action_approvals
                     .result_scoped(auth, key, &b.token, true, now)
                     .await?
@@ -1280,15 +1285,15 @@ async fn ingress(
     now: i64,
     session_admitted: bool,
 ) -> super::Result<()> {
-    // CLI approval polling uses its own bearer capability, never a browser cookie.
-    if !matches!(
-        action,
-        "device-start"
-            | "device-redeem"
-            | "people-command-start"
-            | "people-command-result"
-            | "action-approval-result"
-    ) && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(auth.origin())
+    // A browser receipt uses the original session and the installed Origin check.
+    let scoped_receipt =
+        action == "action-approval-result" && headers.contains_key(header::AUTHORIZATION);
+    if !scoped_receipt
+        && !matches!(
+            action,
+            "device-start" | "device-redeem" | "people-command-start" | "people-command-result"
+        )
+        && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(auth.origin())
     {
         return Err(Error::Denied);
     }

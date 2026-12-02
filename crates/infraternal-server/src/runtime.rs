@@ -1539,6 +1539,9 @@ fn browser_admission_token<'a>(
         return None;
     }
     let lane = match request.uri().path() {
+        "/auth/action-approval-result" if !request.headers().contains_key(header::AUTHORIZATION) => {
+            BrowserSessionLane::Approval
+        }
         "/auth/device-inspect"
         | "/auth/device-approve-start"
         | "/auth/device-approve-finish"

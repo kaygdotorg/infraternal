@@ -190,6 +190,8 @@ export interface ConfirmTipOptions {
   secondary?: { label: string; onSelect(): void };
   onConfirm(): void;
   onCancel?(): void;
+  /** Settle work tied to this card when another confirmation takes its place. */
+  onReplace?(): void;
   /**
    * Where focus goes when a centred card (no anchor) is dismissed with Escape or "Keep". An anchored card hands focus back to its
    * trigger; a centred one has none, so the caller that knows where the person was (the terminal the palette was opened from) says so.
@@ -207,7 +209,7 @@ const MAX_BUTTON_LABEL = 28;
 /** A button label as drawn: whole when short, cut with an ellipsis past `MAX_BUTTON_LABEL`. */
 function capLabel(label: string): string { return label.length > MAX_BUTTON_LABEL ? `${label.slice(0, MAX_BUTTON_LABEL - 1)}…` : label; }
 
-let activeConfirmTip: ConfirmTipController | undefined;
+let activeConfirmTip: { controller: ConfirmTipController; onReplace: (() => void) | undefined } | undefined;
 let confirmTipSerial = 0;
 
 /** Mounts a single reusable, trigger-anchored confirmation for a reversible choice. */
@@ -218,7 +220,9 @@ export function mountConfirmTip(anchorOrNull: HTMLElement | null, options: Confi
   // A centred question has no trigger to hand focus back to, so it returns to whatever held focus when it opened (the
   // terminal the palette was opened from): without this, Escape would drop focus to the page body.
   const previouslyFocused = centred && document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
-  activeConfirmTip?.close(false);
+  const replaced = activeConfirmTip;
+  replaced?.controller.close(false);
+  replaced?.onReplace?.();
   buildStyleOnly();
 
   const tip = document.createElement("div");
@@ -370,12 +374,12 @@ export function mountConfirmTip(anchorOrNull: HTMLElement | null, options: Confi
         if (centred && options.returnFocus) options.returnFocus();
         else { const returnTo = centred ? previouslyFocused : anchor; if (returnTo?.isConnected) returnTo.focus({ preventScroll: true }); }
       }
-      if (activeConfirmTip === controller) activeConfirmTip = undefined;
+      if (activeConfirmTip?.controller === controller) activeConfirmTip = undefined;
       window.setTimeout(() => { tip.remove(); }, 190);
     },
   };
   controller = instance;
-  activeConfirmTip = instance;
+  activeConfirmTip = { controller: instance, onReplace: options.onReplace };
 
   cancel.addEventListener("click", () => { instance.close(true); options.onCancel?.(); });
   confirm.addEventListener("click", () => { instance.close(false); options.onConfirm(); });

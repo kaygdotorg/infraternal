@@ -10,9 +10,6 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
-/// The registry action that owns a root install intent.
-const ROOT_ACTION: &str = "ssh.start";
-
 /// The same request store binds managed-host deletion to its shared writer.
 #[path = "managed_host_approval.rs"]
 mod managed_host;
@@ -22,10 +19,6 @@ pub(crate) use managed_host::{ApprovedHostRemoval, HostRemoveActor, HostRemoveIn
 #[cfg(feature = "mesh")]
 #[path = "mesh_member_approval.rs"]
 mod mesh_member;
-
-/// Hosts scope that can ask for the root install. The owner still supplies the proof.
-#[cfg(feature = "ssh")]
-const ROOT_SCOPE: &str = "hosts:write";
 
 /// Limit temporary requests per administrator, regardless of the number of keys they hold.
 const PER_PERSON: usize = 2;
@@ -137,12 +130,7 @@ enum Command {
     MeshMemberRemove {
         intent: infraternal_plugin_mesh::api::MeshDeletionTarget,
         #[serde(skip)]
-        mesh: Arc<infraternal_plugin_mesh::api::MeshService>,
-    },
-    /// The exact root SSH target awaiting an owner tap (D339).
-    #[cfg(feature = "ssh")]
-    RootInstall {
-        target: infraternal_plugin_ssh::model::Target,
+        mesh: Arc<crate::plugins::MeshApprovalRuntime>,
     },
 }
 
@@ -157,8 +145,6 @@ impl Command {
             Self::HostRemove { .. } => managed_host::HOST_REMOVE_ACTION,
             #[cfg(feature = "mesh")]
             Self::MeshMemberRemove { .. } => infraternal_plugin_mesh::descriptor::DELETE_NODE.id,
-            #[cfg(feature = "ssh")]
-            Self::RootInstall { .. } => ROOT_ACTION,
         }
     }
 
@@ -170,8 +156,6 @@ impl Command {
             Self::HostRemove { intent } => intent.host.to_string(),
             #[cfg(feature = "mesh")]
             Self::MeshMemberRemove { intent, .. } => intent.node.to_string(),
-            #[cfg(feature = "ssh")]
-            Self::RootInstall { target } => target.id.clone(),
         }
     }
 
@@ -201,18 +185,10 @@ impl Command {
                 "target": intent.name,
                 "effect": format!("The host loses Mesh access. {} access rules will be removed.", intent.dependent_grants),
             }),
-            #[cfg(feature = "ssh")]
-            Self::RootInstall { target } => json!({
-                "kind":"ssh.root.install",
-                "target":target.address,
-                "target_id":target.id,
-                "mode":"root",
-                "effect":"Install and run infraternal as a system service.",
-            }),
         }
     }
 
-    /// Only People and root admission require the account's People role.
+    /// Host and Mesh writers check the grant for their own target.
     fn requires_people_role(&self) -> bool {
         match self {
             Self::HostRemove { .. } => false,
@@ -254,8 +230,6 @@ impl Command {
             Self::HostRemove { .. } => Err(Error::Denied),
             #[cfg(feature = "mesh")]
             Self::MeshMemberRemove { .. } => Err(Error::Denied),
-            #[cfg(feature = "ssh")]
-            Self::RootInstall { .. } => Err(Error::Denied),
         }
     }
 }
@@ -266,14 +240,48 @@ enum State {
     Pending,
     /// The one write is in progress.
     Running,
-    /// The exact root install can proceed after checking the live approver again.
-    #[cfg(feature = "ssh")]
-    RootApproved {
-        session_hash: String,
-        passkey: super::VerifiedPasskey,
-    },
     /// A specialized invite link or refusal reply can be delivered once.
     Finished(Zeroizing<String>),
+}
+
+impl State {
+    /// Only a request waiting for a proof or a claim can still expire.
+    fn may_expire(&self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    /// A claim runs once. Terminal public receipts live in the writer's audit.
+    fn advance(&mut self, next: Self) -> Result<()> {
+        let allowed = matches!(
+            (&*self, &next),
+            (Self::Pending, Self::Running) | (Self::Running, Self::Finished(_))
+        );
+        if !allowed {
+            return Err(Error::Conflict);
+        }
+        *self = next;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn approval_state_model_excludes_duplicate_claims_and_late_expiry() {
+    let mut state = State::Pending;
+    assert!(state.may_expire());
+    assert!(
+        state
+            .advance(State::Finished(Zeroizing::new(String::new())))
+            .is_err()
+    );
+    state.advance(State::Running).unwrap();
+    assert!(!state.may_expire());
+    assert!(state.advance(State::Running).is_err());
+    state
+        .advance(State::Finished(Zeroizing::new(String::new())))
+        .unwrap();
+    assert!(!state.may_expire());
+    assert!(state.advance(State::Running).is_err());
 }
 
 /// Trusted request address and the client-reported surface shown in the review.
@@ -292,13 +300,17 @@ struct Entry {
     device: String,
     /// Source information captured at the scoped request boundary.
     source: ApprovalSource,
-    /// Recover the same approval link when the root requester retries its exact input.
-    #[cfg(feature = "ssh")]
-    link_code: Zeroizing<String>,
-    /// Digest of the typed arguments, independent of the unique link code.
-    #[cfg(feature = "ssh")]
-    argument_hash: String,
     state: State,
+}
+
+impl Entry {
+    /// The original account can review or settle a live, unclaimed request.
+    fn pending_for(&self, session: &super::Session, now: i64) -> bool {
+        self.grant.person == session.user_id
+            && self.grant.expires > now
+            && self.state.may_expire()
+            && (!self.command.requires_people_role() || session.people_admin)
+    }
 }
 
 /// Information the event route attaches to a checked challenge.
@@ -334,14 +346,25 @@ impl ApprovalDelivery {
 #[derive(Clone, Default)]
 pub(super) struct PeopleCommands(Arc<Mutex<HashMap<String, Entry>>>);
 
-/// The same approval store checks the root SSH runner boundary (D339).
-#[cfg(feature = "ssh")]
-#[path = "root_install_approval.rs"]
-mod root_install;
-#[cfg(feature = "ssh")]
-pub(crate) use root_install::{RootClaim, RootDecision};
-
 impl PeopleCommands {
+    /// Release one completed claim and wake its requester even when audit storage failed.
+    async fn settle_run(
+        &self,
+        auth: &Auth,
+        grant: &CommandGrant,
+        refused: bool,
+        now: i64,
+    ) -> Result<()> {
+        let receipt = if refused {
+            grant.audit_refusal_if_unfinished(&auth.pool, now).await
+        } else {
+            Ok(())
+        };
+        self.0.lock().await.remove(&grant.request);
+        auth.join_approval_changes.publish(&grant.request, None);
+        receipt
+    }
+
     /// Start a request in a fixture with no network address.
     #[cfg(test)]
     pub(super) async fn start(
@@ -436,11 +459,11 @@ impl PeopleCommands {
             "infraternal/approval/v1|{request}|{argument_hash}"
         ));
         let action = command.action();
-        let expires = now + if action == ROOT_ACTION { 600 } else { CEREMONY };
+        let expires = now + CEREMONY;
         let mut pending = self.0.lock().await;
         for entry in pending
             .values()
-            .filter(|entry| entry.grant.expires <= now && matches!(entry.state, State::Pending))
+            .filter(|entry| entry.grant.expires <= now && entry.state.may_expire())
         {
             let mut tx = auth.pool.begin_with("BEGIN IMMEDIATE").await?;
             Self::mark_expired(&mut tx, &entry.grant.person, &entry.grant.request, now).await?;
@@ -459,31 +482,11 @@ impl PeopleCommands {
             };
             deadline > now
         });
-        #[cfg(feature = "ssh")]
-        if action == ROOT_ACTION
-            && let Some(entry) = pending
-                .values()
-                .find(|entry| entry.grant.key == key && entry.argument_hash == argument_hash)
-        {
-            if !matches!(entry.state, State::Pending | State::RootApproved { .. }) {
-                return Err(Error::Conflict);
-            }
-            return Ok(Self::approval_needed(
-                auth,
-                &entry.link_code,
-                action,
-                entry.grant.expires,
-            ));
-        }
-        // A managed removal stores its terminal receipt in the writer transaction.
-        // The detailed reply can stay cached, but it must not occupy a live slot.
-        let host_receipt = |entry: &Entry| {
-            matches!(entry.command, Command::HostRemove { .. })
-                && matches!(entry.state, State::Finished(_))
-        };
+        // Transient People replies can be evicted ahead of any live request.
+        let has_reply = |entry: &Entry| matches!(entry.state, State::Finished(_));
         if pending
             .values()
-            .filter(|entry| entry.grant.person == person && !host_receipt(entry))
+            .filter(|entry| entry.grant.person == person && !has_reply(entry))
             .count()
             >= PER_PERSON
         {
@@ -492,7 +495,7 @@ impl PeopleCommands {
         if pending.len() >= MAX {
             let oldest = pending
                 .iter()
-                .filter(|(_, entry)| host_receipt(entry))
+                .filter(|(_, entry)| has_reply(entry))
                 .min_by_key(|(_, entry)| entry.grant.expires)
                 .map(|(request, _)| request.clone())
                 .ok_or(Error::Throttled)?;
@@ -520,10 +523,6 @@ impl PeopleCommands {
                 command,
                 device,
                 source,
-                #[cfg(feature = "ssh")]
-                link_code: Zeroizing::new(secret),
-                #[cfg(feature = "ssh")]
-                argument_hash,
                 state: State::Pending,
             },
         );
@@ -550,7 +549,7 @@ impl PeopleCommands {
                 let Some(entry) = pending.get(&request) else {
                     return;
                 };
-                if matches!(entry.state, State::Running | State::Finished(_)) {
+                if !entry.state.may_expire() {
                     return;
                 }
                 if !deadline_elapsed {
@@ -613,12 +612,7 @@ impl PeopleCommands {
         let pending = self.0.lock().await;
         let entry = pending
             .get(&key)
-            .filter(|entry| {
-                (session.people_admin || !entry.command.requires_people_role())
-                    && entry.grant.person == session.user_id
-                    && entry.grant.expires > now
-                    && matches!(entry.state, State::Pending)
-            })
+            .filter(|entry| entry.pending_for(&session, now))
             .ok_or(Error::Denied)?;
         Ok(json!({
             "request": entry.grant.binding,
@@ -690,12 +684,6 @@ impl PeopleCommands {
                 .approve_mesh_member(auth, token, request, verified, now)
                 .await;
         }
-        #[cfg(feature = "ssh")]
-        if review["action"]["kind"] == "ssh.root.install" {
-            self.approve_root(auth, token, request, verified, now)
-                .await?;
-            return Ok(json!({"ok":true}));
-        }
         self.apply(auth, removal, token, request, Some(verified), now)
             .await?;
         Ok(json!({"ok":true}))
@@ -729,17 +717,12 @@ impl PeopleCommands {
             let mut pending = self.0.lock().await;
             let entry = pending
                 .get_mut(&request)
-                .filter(|entry| {
-                    session.people_admin
-                        && entry.grant.person == session.user_id
-                        && entry.grant.expires > now
-                        && matches!(entry.state, State::Pending)
-                })
+                .filter(|entry| entry.pending_for(&session, now))
                 .ok_or(Error::Denied)?;
-            if entry.grant.action == ROOT_ACTION || !entry.command.requires_people_role() {
+            if !entry.command.requires_people_role() {
                 return Err(Error::Denied);
             }
-            entry.state = State::Running;
+            entry.state.advance(State::Running)?;
             let mut grant = entry.grant.clone();
             grant.verified = verified.map(Arc::new);
             (entry.command.clone(), grant)
@@ -750,31 +733,21 @@ impl PeopleCommands {
         let token = Zeroizing::new(token.to_owned());
         tokio::spawn(async move {
             let result = command.apply(&auth, &removal, &token, now, &grant).await;
-            let receipt = match &result {
-                Ok(value) => json!({"state":"done","value":value}),
-                Err(Error::Conflict) => {
-                    json!({"state":"refused","message":"That username is already in use."})
+            if let Ok(value) = &result
+                && grant.action == "people.invite.request"
+            {
+                // The invitation link is the only private result. Its safe
+                // receipt survives when the caller reads or loses that link.
+                let receipt = Zeroizing::new(json!({"state":"done","value":value}).to_string());
+                if let Some(entry) = service.0.lock().await.get_mut(&request) {
+                    entry.state.advance(State::Finished(receipt))?;
                 }
-                Err(Error::PeopleLastCaAdmin) => {
-                    json!({"state":"refused","message":"Another admin must set up server unlock before you can make this change."})
-                }
-                Err(Error::PeopleFull) => {
-                    json!({"state":"refused","message":"All six places are taken."})
-                }
-                Err(_) => {
-                    json!({"state":"refused","message":"The server refused the People change."})
-                }
-            };
-            if result.is_err() {
-                grant.audit(&auth.pool, "approval.refused", &grant.target, now).await?;
+                auth.join_approval_changes.publish(&request, None);
+            } else {
+                service
+                    .settle_run(&auth, &grant, result.is_err(), now)
+                    .await?;
             }
-            let mut pending = service.0.lock().await;
-            if result.is_ok() && grant.action != "people.invite.request" {
-                pending.remove(&request);
-            } else if let Some(entry) = pending.get_mut(&request) {
-                entry.state = State::Finished(Zeroizing::new(serde_json::to_string(&receipt)?));
-            }
-            auth.join_approval_changes.publish(&request, None);
             result.map(drop)
         })
         .await
@@ -794,14 +767,22 @@ impl PeopleCommands {
         let mut pending = self.0.lock().await;
         let entry = pending
             .get(&request)
-            .filter(|entry| {
-                entry.grant.person == session.user_id
-                    && entry.grant.expires > now
-                    && matches!(entry.state, State::Pending)
-            })
+            .filter(|entry| entry.pending_for(&session, now))
             .ok_or(Error::Denied)?;
         let mut tx = auth.pool.begin_with("BEGIN IMMEDIATE").await?;
         super::require_live_session_tx(&mut tx, &hash(token), &session.user_id, now).await?;
+        let live: bool = sqlx::query_scalar("SELECT ?>MAX(?,unixepoch())")
+            .bind(entry.grant.expires)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !live {
+            Self::mark_expired(&mut tx, &entry.grant.person, &request, now).await?;
+            tx.commit().await?;
+            pending.remove(&request);
+            auth.join_approval_changes.publish(&request, None);
+            return Err(Error::Denied);
+        }
         if entry.command.requires_people_role() {
             Self::check_people_role(&mut tx, &session.user_id).await?;
         }
@@ -881,17 +862,39 @@ impl PeopleCommands {
         self.result_scoped(auth, bearer, request, false, now).await
     }
 
+    /// Recover a managed-host receipt using the exact session that asked for it.
+    pub(super) async fn browser_host_result(
+        &self,
+        auth: &Auth,
+        token: &str,
+        request: &str,
+        now: i64,
+    ) -> Result<Value> {
+        let session = auth.session(token, now).await?;
+        let requester = hash(token);
+        let request = hash(request);
+        let mut tx = infraternal_plugin_api::storage::begin_immediate(&auth.pool).await?;
+        super::require_live_session_tx(&mut tx, &requester, &session.user_id, now).await?;
+        let receipt =
+            Self::safe_receipt(&mut tx, &session.user_id, &requester, &request, true, now).await?;
+        if receipt["action"] != managed_host::HOST_REMOVE_ACTION {
+            return Err(Error::Denied);
+        }
+        tx.commit().await?;
+        Ok(receipt)
+    }
+
     /// Read the receipt through its original area scope and exact requesting key.
     pub(super) async fn result_scoped(
         &self,
         auth: &Auth,
         bearer: &str,
         request: &str,
-        root: bool,
+        host_scope: bool,
         now: i64,
     ) -> Result<Value> {
         let key = hash(bearer);
-        let scope = if root { "hosts:write" } else { SCOPE };
+        let scope = if host_scope { "hosts:write" } else { SCOPE };
         let request = hash(request);
         let mut pending = self.0.lock().await;
         let mut tx = auth.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -902,14 +905,15 @@ impl PeopleCommands {
             tx.commit().await?;
             return Err(Error::Denied);
         };
-        if !root {
+        if !host_scope {
             Self::check_people_role(&mut tx, &person).await?;
         }
         let Some(entry) = pending
             .get(&request)
             .filter(|entry| entry.grant.expires > now)
         else {
-            let receipt = Self::safe_receipt(&mut tx, &person, &key, &request, root, now).await;
+            let receipt =
+                Self::safe_receipt(&mut tx, &person, &key, &request, host_scope, now).await;
             tx.commit().await?;
             if pending
                 .get(&request)
@@ -921,19 +925,13 @@ impl PeopleCommands {
         };
         if entry.grant.key != key
             || entry.grant.person != person
-            || matches!(
-                entry.grant.action,
-                ROOT_ACTION | managed_host::HOST_REMOVE_ACTION
-            ) != root
+            || (entry.grant.action == managed_host::HOST_REMOVE_ACTION) != host_scope
         {
             return Err(Error::Denied);
         }
         tx.commit().await?;
         match &entry.state {
             State::Pending | State::Running => Ok(json!({"state":"pending"})),
-            #[cfg(feature = "ssh")]
-            State::RootApproved { .. } => Ok(json!({"state":"approved"})),
-            State::Finished(receipt) if root => Ok(serde_json::from_str(receipt)?),
             State::Finished(_) => {
                 let Some(Entry {
                     state: State::Finished(receipt),
@@ -962,7 +960,7 @@ impl PeopleCommands {
                AND json_extract(asked.detail_json,'$.expires')<=MAX(?,unixepoch())
                AND NOT EXISTS(SELECT 1 FROM mesh_audit AS settled
                  WHERE settled.user_id=asked.user_id AND settled.resource=asked.resource
-                 AND settled.action IN ('approval.run','approval.refused','approval.expired','approval.claimed'))",
+                 AND settled.action IN ('approval.run','approval.refused','approval.expired'))",
         )
         .bind(now)
         .bind(person)
@@ -979,7 +977,7 @@ impl PeopleCommands {
         person: &str,
         key: &str,
         request: &str,
-        root: bool,
+        host_scope: bool,
         now: i64,
     ) -> Result<Value> {
         Self::mark_expired(database, person, request, now).await?;
@@ -987,18 +985,17 @@ impl PeopleCommands {
             "SELECT id,json_extract(detail_json,'$.action'),json_extract(detail_json,'$.target'),
                     action,json_extract(detail_json,'$.expires')
              FROM mesh_audit WHERE user_id=? AND resource=?
-             AND action IN ('approval.run','approval.refused','approval.asked','approval.expired','approval.claimed')
+             AND action IN ('approval.run','approval.refused','approval.asked','approval.expired')
              AND json_extract(detail_json,'$.key')=?
-             AND (json_extract(detail_json,'$.action') IN (?,?))=?
+             AND (json_extract(detail_json,'$.action')=?)=?
              AND json_extract(detail_json,'$.expires')+?>MAX(?,unixepoch())
              ORDER BY id DESC LIMIT 1",
         )
         .bind(person)
         .bind(request)
         .bind(key)
-        .bind(ROOT_ACTION)
         .bind(managed_host::HOST_REMOVE_ACTION)
-        .bind(root)
+        .bind(host_scope)
         .bind(super::people::APPROVAL_RETRY_SECONDS)
         .bind(now)
         .fetch_optional(&mut *database)
@@ -1008,7 +1005,6 @@ impl PeopleCommands {
             "approval.run" => ("done", "success"),
             "approval.refused" => ("refused", "refused"),
             "approval.expired" => ("expired", "expired"),
-            "approval.claimed" => ("checking", "outcome_not_recorded"),
             _ => ("ask_again", "pending_request_lost"),
         };
         Ok(json!({

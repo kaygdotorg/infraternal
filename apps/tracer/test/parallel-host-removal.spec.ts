@@ -45,7 +45,7 @@ async function open(page: Page, options: { held?: boolean; theme: string }): Pro
     gone.add(id);
     push?.();
     return { state: "removed", host_id: id, host_cleanup: "done", message: `${name(id)} was removed.` };
-  }, (id) => calls.push(`finish:${id}`));
+  }, (id) => calls.push(`finish:${id}`), (id) => calls.push(`refused:${id}`));
   await page.routeWebSocket(/\/v1\/ws(?:\?|$)/, (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((message) => {
@@ -145,3 +145,41 @@ for (const [width, theme] of [[1440, "ink"], [1440, "paper"], [393, "ink"], [393
     });
   });
 }
+
+test("a cancelled system passkey prompt releases the exact removal", async ({ page }) => {
+  const fixture = await open(page, { theme: "ink" });
+  // The platform rejects a cancelled request with NotAllowedError.
+  await page.evaluate(() => {
+    const get = navigator.credentials.get.bind(navigator.credentials);
+    navigator.credentials.get = () => {
+      navigator.credentials.get = get;
+      return Promise.reject(new DOMException("Cancelled by the test", "NotAllowedError"));
+    };
+  });
+  const host = HOSTS[0];
+  await remove(page, host.name);
+  await page.getByRole("button", { name: "Confirm with passkey", exact: true }).click();
+  await expect.poll(() => fixture.calls).toContain(`refused:${host.id}`);
+  await remove(page, host.name);
+  await page.getByRole("button", { name: "Confirm with passkey", exact: true }).click();
+  await expect.poll(() => fixture.calls).toContain(`approved:${host.id}`);
+});
+
+test("overlapping preparations settle both host confirmations", async ({ page }) => {
+  const fixture = await open(page, { theme: "ink" });
+  const waiting: (() => void)[] = [];
+  await page.route("**/auth/action-approve-start", async (route) => {
+    await new Promise<void>((resolve) => waiting.push(resolve));
+    await route.fallback();
+  });
+  await remove(page, HOSTS[0].name);
+  await expect.poll(() => waiting.length).toBe(1);
+  await remove(page, HOSTS[1].name);
+  await expect.poll(() => waiting.length).toBe(2);
+  waiting[0]!();
+  await expect(page.getByText(`Remove ${HOSTS[0].name}?`, { exact: true })).toBeVisible();
+  waiting[1]!();
+  const prompt = page.getByRole("dialog", { name: `Remove ${HOSTS[1].name}?`, exact: true });
+  await prompt.getByRole("button", { name: "Keep host", exact: true }).click();
+  for (const host of HOSTS) await expect.poll(() => fixture.calls).toContain(`refused:${host.id}`);
+});

@@ -11,7 +11,6 @@ use crate::auth::VerifiedPasskey;
 use serde::Serialize;
 use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 /// The managed deletion action, for every requester surface.
 pub(crate) const HOST_REMOVE_ACTION: &str = infraternal_plugin_remote::REMOVE.id;
@@ -86,7 +85,9 @@ impl ApprovedHostRemoval {
         now: i64,
     ) -> Result<Option<i64>> {
         let person = self.grant.person.as_str();
-        super::super::require_live_session_tx(tx, &self.approver, person, now).await?;
+        self.grant
+            .authorize_approver(tx, &self.approver, &self.verified, now)
+            .await?;
         let audit_id = match self.intent.actor {
             HostRemoveActor::Session => {
                 super::super::require_live_session_tx(tx, &self.grant.key, person, now).await?;
@@ -106,20 +107,13 @@ impl ApprovedHostRemoval {
         };
         let live: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM remote_hosts h JOIN users u ON u.id=h.owner_id
-               JOIN passkeys p ON p.user_id=u.id
-             WHERE h.id=? AND u.id=? AND u.removed_at IS NULL AND h.revoked_at IS NULL
-               AND p.id=?) AND ?>MAX(?,unixepoch()) AND ?>MAX(?,unixepoch())",
+             WHERE h.id=? AND u.id=? AND u.removed_at IS NULL AND h.revoked_at IS NULL)",
         )
         .bind(self.intent.host.as_bytes().as_slice())
         .bind(person)
-        .bind(self.verified.credential())
-        .bind(self.grant.expires)
-        .bind(now)
-        .bind(self.verified.expires())
-        .bind(now)
         .fetch_one(&mut **tx)
         .await?;
-        if !live || self.verified.user() != person {
+        if !live {
             return Err(Error::Denied);
         }
         self.grant
@@ -180,16 +174,12 @@ impl PeopleCommands {
             let mut pending = self.0.lock().await;
             let entry = pending
                 .get_mut(&request)
-                .filter(|entry| {
-                    entry.grant.person == session.user_id
-                        && entry.grant.expires > now
-                        && matches!(entry.state, State::Pending)
-                })
+                .filter(|entry| entry.pending_for(&session, now))
                 .ok_or(Error::Denied)?;
             let Command::HostRemove { intent } = &entry.command else {
                 return Err(Error::Denied);
             };
-            entry.state = State::Running;
+            entry.state.advance(State::Running)?;
             ApprovedHostRemoval {
                 intent: intent.clone(),
                 grant: entry.grant.clone(),
@@ -203,19 +193,11 @@ impl PeopleCommands {
         tokio::spawn(async move {
             let grant = proof.grant.clone();
             let result = removal.apply_approval(proof, now).await;
-            if result.is_err() {
-                grant
-                    .audit(&auth.pool, "approval.refused", &grant.target, now)
-                    .await?;
-            }
-            let mut pending = service.0.lock().await;
-            if let (Some(entry), Ok(value)) = (pending.get_mut(&request), &result) {
-                let result = serde_json::json!({"state":"done","value":value});
-                entry.state = State::Finished(Zeroizing::new(result.to_string()));
-            } else {
-                pending.remove(&request);
-            }
-            auth.join_approval_changes.publish(&request, None);
+            // The writer records the safe result with the revocation. Use
+            // that row for the first and every later requester read.
+            service
+                .settle_run(&auth, &grant, result.is_err(), now)
+                .await?;
             result
         })
         .await

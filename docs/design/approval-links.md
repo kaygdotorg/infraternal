@@ -366,3 +366,14 @@ fall through to the embedded node's descriptor list.
 The local `unpublish` command uses node authority. It does not go through
 this browser route. The generic socket does not reach the SSH bootstrap
 runner or the People, passkey, recovery or CA approval writers.
+
+### Scoped root follow-up
+
+The approval fixes land with the J1613 scoped root stop before the SSH
+runner. A scoped root call creates no approval link and has no runnable
+claim on this branch. Machine-local recovery and browser SSH setup keep
+their existing paths. The scoped root follow-up is `j1615-root-readiness`.
+It owns dedicated key readiness, the live owner proof at the runner and
+invitation writer, restart recovery using the exact setup attempt, the
+MCP tool, and the disposable-guest walk. OIDC continuation still has no
+entry point.

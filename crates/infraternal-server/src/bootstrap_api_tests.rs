@@ -336,24 +336,8 @@ async fn scoped_root_uses_the_same_action_challenge_on_api_and_cli() {
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            let mut event: serde_json::Value =
+            let event: serde_json::Value =
                 serde_json::from_str(response.to_text().unwrap()).unwrap();
-            if consent {
-                let delivery = event.as_object_mut().unwrap();
-                let id = delivery.remove("request_id").unwrap();
-                let request = id.as_str().unwrap();
-                assert!(infraternal_sign_in::server_capability_has_shape(
-                    request, 43
-                ));
-                assert_eq!(delivery.remove("user_code").unwrap(), &request[..8]);
-                let url = delivery.remove("approval_url").unwrap();
-                assert!(
-                    url.as_str()
-                        .unwrap()
-                        .ends_with(&format!("#action-approval={request}"))
-                );
-                assert!(delivery.remove("expires").unwrap().as_i64().unwrap() > now);
-            }
             assert_eq!(event, expected, "{surface}");
         }
         let _ = socket.close(None).await;

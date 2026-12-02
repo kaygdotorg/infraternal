@@ -5,6 +5,24 @@ use super::*;
 #[cfg(feature = "remote")]
 #[tokio::test]
 async fn review_mesh_delete_requires_fresh_passkey_tap() {
+    mesh_delete_with_plugin_change(&[]).await;
+}
+
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn a_pending_mesh_delete_is_refused_after_disable() {
+    mesh_delete_with_plugin_change(&[false]).await;
+}
+
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn a_pending_mesh_delete_is_refused_after_disable_and_enable() {
+    mesh_delete_with_plugin_change(&[false, true]).await;
+}
+
+/// The same approved operation must fail when the issuing Mesh generation ends.
+#[cfg(feature = "remote")]
+async fn mesh_delete_with_plugin_change(changes: &[bool]) {
     let _guard = SERIAL.lock().await;
     let (mut f, address, server) = socket_fixture().await;
     sqlx::query("UPDATE sessions SET fresh=0")
@@ -152,7 +170,30 @@ async fn review_mesh_delete_requires_fresh_passkey_tap() {
         EmbeddedAgent::unavailable(),
         crate::remote_runtime::RemoteHosts::default(),
     );
-    f.auth
+    for enabled in changes {
+        let input = serde_json::to_vec(&json!({"plugin": "mesh", "enabled": enabled})).unwrap();
+        client_ws_send(
+            &mut socket,
+            0,
+            &Frame::Call {
+                call_id: 85,
+                action_id: "plugins.set_enabled",
+                input_json: &input,
+            },
+        )
+        .await;
+        let response = read_client_frame(&mut socket).await;
+        assert!(matches!(
+            decode_muxed_frame(&response).unwrap().frame,
+            Frame::Result {
+                call_id: 85,
+                ok: true,
+                ..
+            }
+        ));
+    }
+    let finished = f
+        .auth
         .action_approvals
         .approval_finish(
             &f.auth,
@@ -164,13 +205,21 @@ async fn review_mesh_delete_requires_fresh_passkey_tap() {
             proof,
             now,
         )
-        .await
-        .unwrap();
+        .await;
     let after: i64 = sqlx::query_scalar("SELECT count(*) FROM mesh_nodes")
         .fetch_one(&f.auth.pool)
         .await
         .unwrap();
-    assert_eq!(after, 0);
+    if changes.is_empty() {
+        assert!(finished.is_ok());
+        assert_eq!(after, 0);
+    } else {
+        assert_eq!(
+            after, 1,
+            "a request from the retired Mesh generation deleted the member"
+        );
+        assert!(finished.is_err());
+    }
     client_ws_send(
         &mut socket,
         0,

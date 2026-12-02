@@ -8,7 +8,7 @@
  */
 import { ICON_INFO } from "../../../../packages/ui/src/icons";
 import { mountConfirmTip } from "../../../../packages/ui/src/tooltip";
-import { finishActionApproval, recoveryAuth as auth, refuseActionApproval, reviewActionApproval, startActionApproval, type AuthStart } from "../auth";
+import { ActionApprovalCancelled, finishActionApproval, readHostApprovalReceipt, recoveryAuth as auth, refuseActionApproval, reviewActionApproval, startActionApproval, type AuthStart } from "../auth";
 import { confirmHostForget, confirmHostRemoval } from "./host-removal-confirm";
 import type { CoreScreen } from "../core-screen";
 import type { RemovalOutcome } from "./context";
@@ -116,16 +116,27 @@ async function removeReviewed(id: string): Promise<Result> {
     || !host || !effect) throw new Error("Host confirmation changed. Try again.");
   const ceremony = await startActionApproval(event.request_id);
   return new Promise<Result>((resolve, reject) => {
+    const refuse = (): void => {
+      void refuseActionApproval(event.request_id).then(
+        () => reject(new Error("Host removal was refused.")), reject,
+      );
+    };
     mountConfirmTip(null, {
       titleNode: Object.assign(document.createElement("span"), { textContent: `Remove ${host}?` }),
       effect,
       named: true, confirmLabel: "Confirm with passkey", cancelLabel: "Keep host",
-      onCancel: () => {
-        void refuseActionApproval(event.request_id).then(
-          () => reject(new Error("Host removal was refused.")), reject,
-        );
+      onCancel: refuse,
+      onReplace: refuse,
+      onConfirm: () => {
+        void finishActionApproval<Result>(event.request_id, ceremony).catch(async (error: unknown) => {
+          if (error instanceof ActionApprovalCancelled) throw error;
+          const receipt = await readHostApprovalReceipt(event.request_id).catch(() => undefined);
+          if (receipt?.state !== "done" || receipt.action !== "remote.host.remove"
+            || receipt.target !== id || !Number.isSafeInteger(receipt.audit_id)) throw error;
+          // The durable receipt confirms revocation. Cleanup can still change as the host reconnects.
+          return { state: "pending", host_id: id, host_cleanup: "unknown", message: "Access revoked. Refresh the host list to check cleanup." };
+        }).then(resolve, reject);
       },
-      onConfirm: () => { void finishActionApproval<Result>(event.request_id, ceremony).then(resolve, reject); },
     });
   });
 }
@@ -213,7 +224,7 @@ export async function createHostRemoval(core: CoreScreen, removed: (id: string) 
           } else {
             core.toast.show({ message: result.message, duration: 5000, ...(result.state === "pending" ? { icon: ICON_INFO } : {}) });
           }
-          return { state: result.state === "removed" ? "removed" : "pending", message: result.up_install ? result.message : asking ? `${name}: access revoked. It uninstalls infraternal as soon as it connects.` : result.state === "pending" ? `${name}: access revoked. The uninstall is still pending.` : `${name} was removed.` };
+          return { state: result.state === "removed" ? "removed" : "pending", message: result.up_install || result.host_cleanup === "unknown" ? result.message : asking ? `${name}: access revoked. It uninstalls infraternal as soon as it connects.` : result.state === "pending" ? `${name}: access revoked. The uninstall is still pending.` : `${name} was removed.` };
         } catch (error) {
           const message = error instanceof Error ? error.message : "Host removal failed. Try again.";
           if (!(error instanceof Error) || !toasted.has(error)) core.toast.show({ message, tone: "error", duration: 6000 });

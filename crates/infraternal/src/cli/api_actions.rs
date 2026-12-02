@@ -1238,9 +1238,10 @@ fn setup_socket_request(server: &Url, api_key: &str) -> Result<Request<()>, Acti
         .map_err(|()| ActionFailure::new(Exit::Failed, "The saved server key is invalid."))?;
     bearer.set_sensitive(true);
     request.headers_mut().insert(AUTHORIZATION, bearer);
-    request
-        .headers_mut()
-        .insert(SURFACE_HEADER, HeaderValue::from_static(Surface::Cli.label()));
+    request.headers_mut().insert(
+        SURFACE_HEADER,
+        HeaderValue::from_static(Surface::Cli.label()),
+    );
     Ok(request)
 }
 
@@ -1267,7 +1268,7 @@ fn success_message(action_id: &str) -> &'static str {
         "people.role.request" => "Role changed.",
         "people.cancel.request" => "Invite cancelled.",
         "people.remove.request" => "Person removed.",
-        "remote.host.remove" => "The host was removed.",
+        "remote.host.remove" => "Access was revoked. Check the host list for cleanup.",
         "remote.host.forget" => "The host was forgotten here.",
         "ssh.start" => "Host setup completed.",
         _ => "The hosted action completed.",

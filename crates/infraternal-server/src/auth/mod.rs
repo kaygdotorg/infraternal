@@ -32,8 +32,6 @@ mod people_command;
 pub(crate) use people_command::{
     ApprovalDelivery, ApprovedHostRemoval, HostRemoveActor, HostRemoveIntent,
 };
-#[cfg(all(feature = "remote", feature = "ssh"))]
-pub(crate) use people_command::{RootClaim, RootDecision};
 /// Account retirement and durable host login cleanup.
 #[cfg(feature = "remote")]
 mod people_removal;
@@ -320,86 +318,6 @@ impl Auth {
                 people_command::ApprovalSource { address, surface },
                 now,
             )
-            .await
-    }
-
-    /// Subscribe only to the exact pending action. Notification never grants authority.
-    #[cfg(all(feature = "remote", feature = "ssh"))]
-    pub(crate) fn action_approval_events(&self, request: &str) -> AccountSubscription {
-        self.join_approval_changes.subscribe(&hash(request))
-    }
-
-    /// Write the runner's final receipt under its original request ID.
-    #[cfg(all(feature = "remote", feature = "ssh"))]
-    pub(crate) async fn finish_scoped_root_install(
-        &self,
-        request: &str,
-        succeeded: bool,
-        now: i64,
-    ) -> Result<()> {
-        self.action_approvals
-            .finish_root(self, request, succeeded, now)
-            .await
-    }
-
-    /// Issue the delivery for the common event route's scoped root challenge.
-    #[cfg(all(feature = "remote", feature = "ssh"))]
-    pub(crate) async fn request_scoped_root_install(
-        &self,
-        identity: &crate::api_actions::AuthorizedKey,
-        target: &infraternal_plugin_ssh::model::Target,
-        address: Option<std::net::IpAddr>,
-        surface: infraternal_plugin_api::authority::Surface,
-        now: i64,
-    ) -> Result<ApprovalDelivery> {
-        self.action_approvals
-            .issue_root(
-                self,
-                identity,
-                target,
-                people_command::ApprovalSource { address, surface },
-                now,
-            )
-            .await
-    }
-
-    /// Retry only the request that woke this stream. Refusal cannot mint a replacement.
-    #[cfg(all(feature = "remote", feature = "ssh"))]
-    pub(crate) async fn resume_scoped_root_install(
-        &self,
-        identity: &crate::api_actions::AuthorizedKey,
-        target: &infraternal_plugin_ssh::model::Target,
-        request: &str,
-        now: i64,
-    ) -> Result<RootDecision> {
-        self.action_approvals
-            .admit_root(
-                self,
-                identity,
-                target,
-                people_command::ApprovalSource {
-                    address: None,
-                    surface: infraternal_plugin_api::authority::Surface::Api,
-                },
-                Some(request),
-                now,
-            )
-            .await
-    }
-
-    /// Require the existing action approval before one key can start root SSH work.
-    #[cfg(all(feature = "remote", feature = "ssh"))]
-    pub(crate) async fn admit_scoped_root_install(
-        &self,
-        identity: &crate::api_actions::AuthorizedKey,
-        target: &infraternal_plugin_ssh::model::Target,
-        address: Option<std::net::IpAddr>,
-        surface: infraternal_plugin_api::authority::Surface,
-        now: i64,
-    ) -> Result<RootDecision> {
-        let source = people_command::ApprovalSource { address, surface };
-        self.action_approvals
-            .admit_root(self, identity, target, source, None, now)
             .await
     }
 
