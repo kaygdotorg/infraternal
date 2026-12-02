@@ -5984,3 +5984,253 @@ access (#341 B19).
        traffic. not that we consider server as compromised. it's more about
        never caring if the server is compromised or not! it's trusted for now
        and we are slowly moving to an untrusted design."
+
+425. **Approval links on every surface, additive rules, one search core, the
+     test server (owner, 2026-12-02, #686, #580, #691):**
+     - **No surface skips a passkey check (extends D371, D333).** "every action
+       on every surface for MCP, API, CLI, and apps, all of them should have a
+       proper verified way to pass on authorization links for highly destructive
+       actions. So, for the things that we ask for a passkey to tap on the web
+       UI, those will be converted to a QR code sign-in link that requires a
+       passkey to go." "through MCP CLI API or the apps, it doesn't mean that
+       they get to bypass that check."
+     - **Rules only add (changes D216).** "rules should be additive in nature
+       only yes". Adding a rule never takes access away. The options text the
+       owner answered: a visible starter rule holds the open Community default,
+       and narrowing replaces that rule in a separate, reviewed step.
+     - **Search.** "a 100 times yes!" to our own Rust search core for lists and
+       the palette on web, Mac and iPhone; in a browser it runs as WebAssembly
+       in a worker.
+     - **The test server** takes builds without asking the owner: "who cares
+       about the test server and why are you even asking? just do it".
+     - **The shell mockup** may be ported now, in parallel: "it is mostly really
+       good btw so you can already start parallely porting it".
+
+426. **Direct terminals, the extension, backgrounds, phone removal (owner,
+     2026-12-02, #580, #691):**
+     - **Sign-out** closes direct terminals at once: "agreed, ofc the program
+       keeps running, everything runs in our multiplexer remember?"
+     - **Permit length.** "if the server is out the last rules should still
+       apply so 15 mins is fine". How a machine applies its last rules to new
+       terminals in an outage is still open.
+     - **Reconnect** to your own terminal without a fresh permit: "agreed".
+     - **Browser client.** A public domain and your own node serve the same
+       signed files ("agreed"). Mesh names in ordinary tabs use published HTTPS
+       links or the native app ("agreed").
+     - **Extension.** It connects when needed and sleeps after: "yes, very
+       resource efficient". Pause stops it, sign-out revokes it ("agreed").
+       Installing: "relaeses on our website now with reliable auto-update and
+       public store listings once stable".
+     - **Background movement:** "slow movement while on charge, still while on
+       battery".
+     - **Removing a phone from the mesh:** "I should be able to remove it from
+       any device where i am admin and is a "ui" node".
+     - **iPhone left edge** stays iOS Back until the owner has tried it
+       ("sure").
+
+427. **Grill answers: server browser, extension, rules, keys, untrusted server,
+     the shell (owner, 2026-12-02, #580, #686, #691):** the owner agreed to the
+     recommended option unless a quote says otherwise.
+     - **One event route, several adapters.** "remember one event route,
+       multiple adapters." A passkey tap or an OIDC sign-in is one typed
+       challenge, and each adapter (web, CLI, API, MCP, apps) knows how to pass
+       it on: "this is why we need ways to relay what a passkey tap or an oidc
+       login means for every adapter through our event routes". Deleting a
+       host, removing a person and wiping data need a tap each time.
+     - **Server out.** Machines apply their last rules to new terminals for at
+       most 7 days (the grant key). The listener is on, on the mesh address
+       only.
+     - **Removing a device:** "i think it should be one button for any
+       device!" It ends mesh access and the Console sign-in.
+     - **Skills** must work for small models: "you should try with the latest
+       haiku, luna and older gemini models with reasoning turned off."
+     - **Server-side browser.** First use: a NAS page on one Linux host.
+       Reach: "it may reach anything, its just a browser that the user
+       controls! and later we can audit/log". Its own UI (tabs, address) syncs
+       state; only web pages are streamed: "we should sync state rather than
+       stream picture - of course webpages have to be streamed". Viewing and
+       driving come under "one umbrella" with app windows. AI agents: "it can
+       definitely act as me or use its own browser". Closing the window stops
+       the video and suspends the browser after 10 minutes. Text clipboard and
+       files first.
+     - **Extension.** Firefox from our site; Chrome through a private store
+       listing now. Clipboard: "should be automatically on".
+     - **Rules.** The word is "rule". An action is picked first. No duplicates:
+       "we must not allow adding dupes". Whoever may edit a rule edits its note.
+       End dates are Community; requests are Enterprise.
+     - **Keys and Owner.** CLI, API and MCP first. Revoking your own key needs
+       one confirmation. Manual mesh enrol goes. Only the Owner seat moves in a
+       transfer.
+     - **Untrusted server.** In an outage open shells continue and new root,
+       Secrets and Publish use expires. "why through the server? the server
+       should see nothing": no path may show the server any traffic. Recordings:
+       "only the people admins choose". The owner approves stable releases.
+     - **The shell.** "we shouldn't have a two row top band ever!": the pill
+       becomes the heading, the heading changes with the section scrolled to,
+       and the machine pill returns only at the very top. Progressive blur stays.
+       Section headings start at the card's edge and are larger than row text.
+       "please make sure every animation is 120 fps (8.3 ms)". The port to the
+       product is checked detail by detail by a Claude job with a UI audit at
+       several widths.
+
+428. **The follow terminal and second windows (owner, 2026-12-02, #691):**
+     the owner agreed to the recommended option unless a quote says otherwise.
+     - **Shape:** "floating card, make it resizeable with min and max sizes,
+       automatically remembers last arrangement and opsition". One at a time,
+       with a switcher, and "we need to also figure out how to quickly dock it.
+       opening a floating / quick terminal from search pallette should morph it
+       into th eterminral". The palette's top and bottom use the shared edge.
+     - It works over other apps on Mac, opens with Ctrl+` (rebindable; the Mac
+       global key is off until chosen), sleeps 10 seconds after it is hidden,
+       opens on the iPhone with a right-edge swipe ("love it!"), and "Dock here"
+       makes it a normal window ("Open in Console" is in the menu).
+     - **Second windows on Mac:** a full window with the sidebar closed. Each
+       section and workspace opens in one window; one-off windows stay on the
+       device. Cmd+W on the last item closes the window unless it is the last
+       one. Opening comes first, dragging between windows next.
+     - **No such feature on the web:** "we already have windows inside
+       infraternal on the web? i don't see the point of having in built
+       functinoality to open a new tab or a windwo?" This drops the Option-click
+       new window on the web.
+
+429. **Community and Enterprise, the line (owner, 2026-12-02, #643; amends D32,
+     D216, D411):** the owner agreed to the recommended option unless a quote
+     says otherwise.
+     - **"All features" is wrong.** "that's incorrect, we must make money!" The
+       wording is now: Community is the full product for one person and small
+       teams of up to six, "with unlimited hosts and tags". Enterprise is
+       control, proof and continuity for organisations. The text does not name
+       a private repository.
+     - **The rule.** One person works fully for free. Controlling other people
+       is paid. What that includes is still being settled with the owner.
+     - **Six people** stays, "but we must make it hard to remove". How is open.
+     - **The `ee` build flag** goes. An open or restricted first rule set is an
+       ordinary setting.
+     - **Screens.** Paid licence expiry and organisation "doesn't make sense
+       here" and leave the public repo. Whether a licence line stays is open.
+     - **Roles.** Owner, Admin and Member are free. Custom roles are paid.
+     - **Remote screen and server browser.** Use is free; team control is paid
+       (recording, forced view-only, approvals; shared profiles, site lists,
+       central policy). The website gets "a clear matrix".
+     - **Scale.** Running your own relays is free; managing a fleet is paid.
+       All HA stays paid (D416).
+     - **Extension.** First use is the toolbar button. A link opens in the
+       server browser on the machine chosen once per site, then remembered
+       (extends D427).
+
+430. **Community and Enterprise, round 2 (owner, 2026-12-02, #643; amends D147,
+     D235, D375; follows D411, D425, D429):** the owner agreed to the
+     recommended option unless a quote says otherwise.
+     - **Licence of the code.** "stay AGPL, we already have an enterprise tier".
+       This closes how hard the six-person limit is made (D429).
+     - **Controlling other people is paid, all nine:** forcing a rule on people;
+       groups and directory sync; approving another person's request; watching,
+       recording or replaying another person's session; hiding machines or
+       sessions from people; custom roles; long history and export; recovering
+       another person's secrets; rules for other people's devices. "please
+       clearly segrgate and make sure nothing enterprise reaches community!"
+       Live code on this list is audited first (J1639); none moves unasked.
+     - **Free:** invite, remove, Admin and Member, rules with end dates, sharing,
+       stopping a session on your own machine, "ask me first" rules.
+     - **Signing in through your own identity provider stays free** (D30,
+       "didn't we decide no oidc tax?").
+     - **Paid code is a separate program.** CE and EE builds are both published;
+       EE needs a licence before it works. A 30-day trial licence is by request.
+     - **End of a licence.** An offline licence file carries its end date, with
+       payment reminders and a deadline. After 14 days the first six people keep
+       access (D411); paid features go read-only, readable and exportable.
+     - **Who counts.** People with a passkey sign-in. Scripts, API keys, AI
+       agents and machines do not.
+     - **AI agents.** Your own agents are free; company-wide control is paid.
+     - **History.** Changes stay 90 days. Connections stay 30 days for your own;
+       an admin's view of everybody's is paid.
+     - **Reports to us** are opt-in: most used features, frame drops and traces,
+       and feedback for bug reports and new features (D281).
+     - **Order.** Enterprise earns the money. Second-admin approval and access
+       requests are built first.
+     - **Rules.** A more specific rule that does not ask beats a wider rule that
+       asks, with a warning. A removal applies now and shows offline machines
+       as pending. Asking yourself is free; someone else agreeing is paid. The
+       Owner's device signs the full set of rules.
+     - **Taps.** Promoting a machine to root: one tap per machine (D139). An API
+       key may revoke only its own account's keys, when ticked. Uninstall on the
+       machine itself needs no tap. The approval page has Refuse.
+     - **Roles of nodes.** Relay and coordinator stay separate (D416).
+     - **Secrets.** "let's get the human side working first!": import and AutoFill.
+     - **Docs** carry a matrix of what Community and Enterprise can do.
+     - **Job names** start with CE or EE.
+
+431. **Screen sharing is the umbrella name (owner, 2026-12-02, #580, #146;
+     extends D421, D427; renames "app windows" and "remote screen" for people):**
+     the feature, the machine's switch and the action in rules are called
+     **Screen sharing**. Its three kinds are **Screen** (the whole screen),
+     **App** (one app's window) and **Browser** (the server browser). They open
+     in Console beside terminals. Older decisions keep their words.
+
+432. **Secrets import, screen sharing, the browser, two paths, shell answers
+     (owner, 2026-12-02, #609, #223, #580, #140, #686, #691, #643; amends D292,
+     D422, D426, D427, D428):** the owner agreed to the recommended option
+     unless a quote says otherwise.
+     - **Secrets import.** The ZIP reader is rawzip 0.5.3 with the decompressor
+       already in the product, plus our own checks (duplicate names, overlapping
+       entries, limits). A real import locks its memory and refuses when the
+       system refuses the lock.
+     - **VNC to a machine without our agent.** When the line drops after Secrets
+       locked, the person unlocks again before it reconnects ("agreed but how do
+       we associate one with the other?", still to be answered). An open session
+       stays open when Secrets locks. Text clipboard is automatic under its own
+       permission (amends the Send and Get of D292).
+     - **macOS first.** "please just target in-built macos screen sharing for
+       now". A dropped viewer: "we should make it extremely easy, with auto
+       reconnect".
+     - **Server browser.** Private Wayland with VP9 is the direction: "i think we
+       should measure a bit more though before fully deciding since a lot of
+       people would love to run browsers on vpses or headless machines".
+     - **Two paths.** "relay or direct should be the two paths and relays are
+       e2ee". The path through the server is deleted once every client we ship
+       works directly and nobody fell back for 14 days. While a machine cannot
+       be reached, sign-out ends its open connection when it is reachable again
+       or the pass runs out.
+     - **Approvals.** Deleting a published service needs only the admin window.
+       A release rollback is not a wipe (D410).
+     - **Workspaces.** After a restore (D295) the restored view opens and offers
+       this device's newer edits for recovery.
+     - **Floating terminal (amends D428).** No animation for keyboard actions:
+       "'keyboard picks open at once' is correct". The dock key is Ctrl+Shift+`,
+       rebindable. Its place is remembered per narrow and wide window.
+     - **Headings (clarifies D424, D427).** An information page shows its H1
+       under the pill at the top. While scrolling, "the pill should get replaced
+       by the header" (no text change inside the pill); "only scrolling all the
+       way to the top should restore the pill". The H1 at the top behaves
+       "exactly like the machine pill though: drag and drop, overflow menu,
+       etc".
+     - **Blur.** "the blur band is too long vertically, can we make the
+       progressive blur more like iOS 26 and less like iOS 27".
+     - **Backgrounds (amends D426).** Shaders get their own tab. "shaders should
+       be always moving and an info panel should appear that it results in
+       increased usage with a toggle that says 'Animate only on power'". "there
+       should also be an option to add/upload pictures."
+     - **Cheat sheet** (Cmd+/ or ?): it must not morph back to the top when it
+       closes.
+     - **Port.** "please make sure that the port is faithful to the mockup by
+       auditing as previously mentioned".
+     - **Docs-only changes** keep the full gate for now.
+     - **Editions (D430).** Approving a device by a tap is free; automatic
+       approval is paid. Sending events is paid. Personal keys are free;
+       organisation keys are paid (that concept does not exist yet). The device
+       health notice is free; rules on it are paid.
+
+433. **Own machines by default, the Mac viewer, pictures (owner, 2026-12-02,
+     #686, #223, #691; amends D216, builds on D421 and D425):**
+     - **Default rule.** "the default rule must be that everybody can reach their
+       own machine on all ports". Machines of different people: "own machines
+       only"; they reach nothing of each other until a rule is added. This
+       replaces the open-to-every-member default of D216.
+     - **No compatibility code.** "no backwads compat nedeed". There is one rule
+       engine. Access that an existing narrowing rule gives today stays the
+       same ("agreed"); the orchestrator checks the owner's own mesh by hand.
+     - **Screen sharing.** Our viewer connects to the built-in Screen Sharing of
+       macOS ("yyes i meant that"). Displays are chosen inside our viewer
+       ("agreed").
+     - **Background pictures** sync to the account, end to end encrypted
+       ("agreed, can just use the same logic as attachments in keepass right?").
