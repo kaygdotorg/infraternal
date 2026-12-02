@@ -14,6 +14,7 @@ mod replay;
 #[cfg(feature = "fuzz")]
 pub use replay::replay;
 #[cfg(test)]
+/// Catalogue matching, ranking and size-limit tests.
 mod tests;
 #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
 /// Browser binding used by the dedicated search worker.

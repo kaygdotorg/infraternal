@@ -38,6 +38,7 @@ const plugins: BunPlugin[] = [...(docsDataset ? [docsDatasetPlugin] : []), ...(c
       builder.onLoad({ filter: /.*/, namespace: "left-out" }, () => ({ contents: "export const mountMockup = undefined; export const mountAddHostPrototype = undefined; export const mountCanvas = undefined; export const mountPerfHud = undefined; export const createLayoutReviewDouble = undefined;", loader: "js" }));
     },
   }])];
+/** Emit the page and independent worker entries for the browser. */
 const build = await Bun.build({
   // The app-window decode worker is an on-demand entry: its file name ends in `.on-demand.ts`, so the transfer gate counts it
   // with the other on-demand code and not with the first screen (chunk-classes.ts).
