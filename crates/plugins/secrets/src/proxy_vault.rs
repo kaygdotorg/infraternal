@@ -99,7 +99,8 @@ pub enum HostDecision {
 
 /// Encode spent approvals as bounded rows rather than non-string JSON map keys.
 mod spent_choices {
-    use super::*;
+    use serde::{Deserialize, Serialize};
+    use std::collections::BTreeMap;
     /// Store the ID and original deadline together.
     pub(super) fn serialize<S: serde::Serializer>(
         choices: &BTreeMap<[u8; 16], i64>,

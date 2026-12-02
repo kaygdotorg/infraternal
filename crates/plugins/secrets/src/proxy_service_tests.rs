@@ -544,6 +544,7 @@ async fn cancelled_use_records_a_terminal_result() {
                 assert_eq!(rows[0].request, rows[1].request);
                 break;
             }
+            // sleep: poll for the detached audit write without blocking the test runtime.
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
