@@ -721,3 +721,8 @@ pub(crate) fn grant_reader(pool: SqlitePool) -> GrantReader {
 #[cfg(test)]
 #[path = "node_sign_in_tests.rs"]
 mod tests;
+
+/// The exhaustive model the implementation follows.
+#[cfg(test)]
+#[path = "node_sign_in_model_tests.rs"]
+mod model;
