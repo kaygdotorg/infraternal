@@ -12,7 +12,7 @@ fail() { printf 'the Mac Console needs a matching Developer ID app provisioning 
 import plistlib, re, sys
 app, team, output = sys.argv[1:]
 try:
-    profile = plistlib.load(sys.stdin.buffer)
+    profile = plistlib.loads(sys.stdin.buffer.read())
     with open(app + "/Contents/Info.plist", "rb") as file:
         bundle = plistlib.load(file)["CFBundleIdentifier"]
     app_id = profile["Entitlements"]["com.apple.application-identifier"]
