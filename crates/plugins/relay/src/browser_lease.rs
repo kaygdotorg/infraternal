@@ -102,6 +102,8 @@ pub struct BrowserLeasePayload {
     pub relay_audience: String,
     /// Authenticated account identifier this browser session belongs to.
     pub account_id: [u8; 16],
+    /// Signed sign-in session identifier binding the lease to one live browser session.
+    pub session_id: [u8; 16],
     /// Authorized target node identifier the browser may connect to.
     pub target_host_id: HostId,
     /// Single authorized opaque relay pair token this lease may link.
@@ -131,13 +133,15 @@ impl BrowserLeasePayload {
             return Err(LeaseError::Malformed);
         }
         let audience_len = u16::try_from(audience.len()).map_err(|_| LeaseError::Malformed)?;
-        let mut out =
-            Vec::with_capacity(1 + 16 + 2 + audience.len() + 16 + 16 + 16 + 16 + 32 + 32 + 16 + 16);
+        let mut out = Vec::with_capacity(
+            1 + 16 + 2 + audience.len() + 16 + 16 + 16 + 16 + 16 + 32 + 32 + 16 + 16,
+        );
         out.push(LEASE_VERSION);
         out.extend_from_slice(&self.deployment_id);
         out.extend_from_slice(&audience_len.to_be_bytes());
         out.extend_from_slice(audience);
         out.extend_from_slice(&self.account_id);
+        out.extend_from_slice(&self.session_id);
         out.extend_from_slice(&self.target_host_id.0);
         out.extend_from_slice(&self.pair_token);
         out.extend_from_slice(&self.peer_id.0);
@@ -163,7 +167,7 @@ impl BrowserLeasePayload {
         if audience_len == 0 || audience_len > MAX_AUDIENCE_LEN {
             return Err(LeaseError::Malformed);
         }
-        let fixed_after_audience = 16 + 16 + 16 + 16 + 32 + 32 + 16 + 8 + 8;
+        let fixed_after_audience = 16 + 16 + 16 + 16 + 16 + 32 + 32 + 16 + 8 + 8;
         let expected_len = 19 + audience_len + fixed_after_audience;
         if bytes.len() != expected_len {
             return Err(LeaseError::Malformed);
@@ -175,25 +179,27 @@ impl BrowserLeasePayload {
         let tail = &bytes[audience_end..];
         let mut account_id = [0_u8; 16];
         account_id.copy_from_slice(&tail[0..16]);
+        let mut session_id = [0_u8; 16];
+        session_id.copy_from_slice(&tail[16..32]);
         let mut target_host_id = [0_u8; 16];
-        target_host_id.copy_from_slice(&tail[16..32]);
+        target_host_id.copy_from_slice(&tail[32..48]);
         let mut pair_token = [0_u8; 16];
-        pair_token.copy_from_slice(&tail[32..48]);
+        pair_token.copy_from_slice(&tail[48..64]);
         let mut peer_id = [0_u8; 16];
-        peer_id.copy_from_slice(&tail[48..64]);
+        peer_id.copy_from_slice(&tail[64..80]);
         let mut wg_public_key = [0_u8; 32];
-        wg_public_key.copy_from_slice(&tail[64..96]);
+        wg_public_key.copy_from_slice(&tail[80..112]);
         let mut sign_public_key = [0_u8; 32];
-        sign_public_key.copy_from_slice(&tail[96..128]);
+        sign_public_key.copy_from_slice(&tail[112..144]);
         let mut lease_id = [0_u8; 16];
-        lease_id.copy_from_slice(&tail[128..144]);
+        lease_id.copy_from_slice(&tail[144..160]);
         let issued_at = i64::from_be_bytes(
-            tail[144..152]
+            tail[160..168]
                 .try_into()
                 .map_err(|_| LeaseError::Malformed)?,
         );
         let expires_at = i64::from_be_bytes(
-            tail[152..160]
+            tail[168..176]
                 .try_into()
                 .map_err(|_| LeaseError::Malformed)?,
         );
@@ -201,6 +207,7 @@ impl BrowserLeasePayload {
             deployment_id,
             relay_audience,
             account_id,
+            session_id,
             target_host_id: HostId(target_host_id),
             pair_token,
             peer_id: HostId(peer_id),
@@ -288,6 +295,7 @@ impl BrowserLeaseIssuer {
     pub fn issue(
         &self,
         account_id: [u8; 16],
+        session_id: [u8; 16],
         target_host_id: HostId,
         pair_token: [u8; 16],
         peer_id: HostId,
@@ -307,6 +315,7 @@ impl BrowserLeaseIssuer {
             deployment_id: self.deployment_id,
             relay_audience: self.relay_audience.clone(),
             account_id,
+            session_id,
             target_host_id,
             pair_token,
             peer_id,
@@ -339,12 +348,18 @@ impl BrowserLeaseIssuer {
     }
 }
 
+/// Replay table protected by a monotonic prune floor so wall-clock jumps cannot evict live leases.
+struct ReplayTable {
+    entries: HashMap<[u8; 16], i64>,
+    prune_floor: i64,
+}
+
 /// Relay-side verifier enforcing signature, scope, expiry, challenge proof, and single-use replay.
 pub struct BrowserLeaseVerifier {
     issuer_public_key: [u8; 32],
     deployment_id: [u8; 16],
     relay_audience: String,
-    replay: Mutex<HashMap<[u8; 16], i64>>,
+    replay: Mutex<ReplayTable>,
 }
 
 impl BrowserLeaseVerifier {
@@ -359,7 +374,10 @@ impl BrowserLeaseVerifier {
             issuer_public_key,
             deployment_id,
             relay_audience,
-            replay: Mutex::new(HashMap::new()),
+            replay: Mutex::new(ReplayTable {
+                entries: HashMap::new(),
+                prune_floor: 0,
+            }),
         }
     }
 
@@ -432,20 +450,22 @@ impl BrowserLeaseVerifier {
             .verify(&challenge_msg, challenge_signature)
             .map_err(|_| LeaseError::InvalidChallengeProof)?;
 
-        // 4. Enforce single-use `lease_id` in the bounded replay table.
-        let mut seen = self
+        // 4. Enforce single-use `lease_id` in the bounded replay table with a monotonic prune floor.
+        let mut table = self
             .replay
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        seen.retain(|_, expiry| *expiry > now_secs);
-        if seen.contains_key(&payload.lease_id) {
+        let effective_now = now_secs.max(table.prune_floor);
+        table.prune_floor = effective_now;
+        table.entries.retain(|_, expiry| *expiry > effective_now);
+        if table.entries.contains_key(&payload.lease_id) {
             return Err(LeaseError::Replayed);
         }
-        if seen.len() >= MAX_REPLAY_ENTRIES {
+        if table.entries.len() >= MAX_REPLAY_ENTRIES {
             return Err(LeaseError::ReplayCacheFull);
         }
-        seen.insert(payload.lease_id, payload.expires_at);
-        drop(seen);
+        table.entries.insert(payload.lease_id, payload.expires_at);
+        drop(table);
 
         Ok(payload)
     }
@@ -516,6 +536,7 @@ mod tests {
         let (payload, lease_wire) = issuer
             .issue(
                 [0xaa; 16],
+                [0xab; 16],
                 HostId([0xbb; 16]),
                 [0xcc; 16],
                 HostId([1; 16]),
@@ -549,6 +570,7 @@ mod tests {
         let (payload, mut lease_wire) = issuer
             .issue(
                 [0xaa; 16],
+                [0xab; 16],
                 HostId([0xbb; 16]),
                 [0xcc; 16],
                 HostId([3; 16]),

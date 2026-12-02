@@ -39,7 +39,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{mpsc, watch},
+    sync::{Notify, mpsc, watch},
 };
 
 const QUEUE_ACCOUNTING_UNIT_BYTES: usize = 1024;
@@ -79,6 +79,18 @@ impl Default for Limits {
             handshake: Duration::from_secs(5),
         }
     }
+}
+
+/// Verified account and sign-in session scope passed by the entrance to [`StreamAcceptor::serve_browser`].
+///
+/// The relay checks that the coordinator-signed [`crate::browser_lease::BrowserLeasePayload`]
+/// matches both `account_id` and `session_id` before admitting the stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BrowserAdmissionScope {
+    /// Authenticated account identifier bound to the browser's live WebSocket session.
+    pub account_id: [u8; 16],
+    /// Authenticated sign-in session identifier bound to the browser's live WebSocket session.
+    pub session_id: [u8; 16],
 }
 
 /// Decides whether a verified host may use this relay (membership, revocation).
@@ -262,9 +274,11 @@ impl Host {
 
 /// A nonblocking byte budget. Reservations travel with queued `Bytes` owners,
 /// so a capacity limit reflects memory still retained by Quinn's send queue.
+/// Async stream senders can wait on `released` when a slow receiver temporarily fills a budget.
 struct QueueBudget {
     max_units: usize,
     queued_units: AtomicUsize,
+    released: Notify,
 }
 
 impl QueueBudget {
@@ -272,6 +286,7 @@ impl QueueBudget {
         Self {
             max_units,
             queued_units: AtomicUsize::new(0),
+            released: Notify::new(),
         }
     }
 
@@ -316,6 +331,7 @@ impl Drop for QueueReservation {
             .queued_units
             .fetch_sub(self.units, Ordering::Relaxed);
         debug_assert!(previous >= self.units, "queue reservation released twice");
+        self.budget.released.notify_waiters();
     }
 }
 
@@ -365,6 +381,8 @@ type LinkEnds = [(HostId, Connection); 2];
 struct Link {
     ends: LinkEnds,
     datagrams: Arc<QueueBudget>,
+    /// Flips to `true` the instant this link is withdrawn so blocked async sends abort immediately.
+    ended: watch::Sender<bool>,
 }
 
 /// Every table of the relay, behind one lock.
@@ -377,6 +395,8 @@ struct Table {
     hosts: HashMap<HostId, Host>,
     links: HashMap<LinkId, Link>,
     requesters: HashMap<Token, Vec<HostId>>,
+    /// Optional target-host constraint required by a browser peer lease (`(browser, token) -> target`).
+    expected_peers: HashMap<(HostId, Token), HostId>,
     pairs: HashMap<Token, [Option<LinkId>; 2]>,
     retired_datagrams: HashMap<Token, Weak<QueueBudget>>,
     retired_host_datagrams: HashMap<HostId, Weak<QueueBudget>>,
@@ -479,6 +499,7 @@ impl Table {
 
     /// Forget one logical request, regardless of the number of carriers that held it.
     fn remove_requester(&mut self, host: HostId, token: Token) {
+        self.expected_peers.remove(&(host, token));
         if let Some(requesters) = self.requesters.get_mut(&token) {
             requesters.retain(|requester| *requester != host);
             if requesters.is_empty() {
@@ -507,6 +528,17 @@ impl Table {
         let Some(&[a, b]) = self.requesters.get(&token).map(Vec::as_slice) else {
             return [None, None];
         };
+        if self
+            .expected_peers
+            .get(&(a, token))
+            .is_some_and(|expected| *expected != b)
+            || self
+                .expected_peers
+                .get(&(b, token))
+                .is_some_and(|expected| *expected != a)
+        {
+            return [None, None];
+        }
         let first = self.hosts[&a].legs_for(token);
         let second = self.hosts[&b].legs_for(token);
         let mut same = std::array::from_fn(|slot| {
@@ -553,7 +585,9 @@ impl Table {
                     notify(leg, Notice::Unlinked { token });
                 }
             }
-            self.links.remove(&old_id);
+            if let Some(removed) = self.links.remove(&old_id) {
+                removed.ended.send_replace(true);
+            }
             *id = None;
         }
         if desired.iter().all(Option::is_none) {
@@ -571,11 +605,13 @@ impl Table {
                         notify(leg, Notice::Linked { token, id: linked });
                     }
                 }
+                let (ended, _) = watch::channel(false);
                 self.links.insert(
                     linked,
                     Link {
                         ends,
                         datagrams: budget.clone(),
+                        ended,
                     },
                 );
                 *id = Some(linked);
@@ -698,8 +734,20 @@ impl Shared {
         true
     }
 
-    /// Apply an opaque pair request to the carrier that sent it.
+    /// Apply an opaque pair request to the carrier that sent it, optionally binding the expected
+    /// remote peer identity (used by browser leases to enforce `target_host_id`).
     fn request(&self, host: HostId, connection: ConnectionId, request: Request) -> bool {
+        self.request_with_target(host, connection, request, None)
+    }
+
+    /// Apply a pair request with an optional `expected_target` host constraint.
+    fn request_with_target(
+        &self,
+        host: HostId,
+        connection: ConnectionId,
+        request: Request,
+        expected_target: Option<HostId>,
+    ) -> bool {
         let mut table = self.write();
         let Some(slot) = table
             .current(host, connection)
@@ -719,6 +767,9 @@ impl Shared {
                 }
                 // Two identities own a token, regardless of the number of carriers.
                 if table.add_requester(host, token) {
+                    if let Some(target) = expected_target {
+                        table.expected_peers.insert((host, token), target);
+                    }
                     if let Some(entry) = table.hosts.get_mut(&host) {
                         entry.wants.insert(token, mask | (1 << slot));
                     }
@@ -776,9 +827,10 @@ impl Shared {
 
     /// Forward one datagram with async backpressure when the peer leg is a bounded stream carrier.
     ///
-    /// Reserving the stream channel permit before holding any queue budget ensures multi-segment
-    /// bursts (up to 4 MiB) apply backpressure to the sender instead of silently dropping fragments
-    /// once the 64-slot stream queue fills.
+    /// Waits for both a stream channel permit and forwarding budget release under slow-receiver
+    /// pressure (zero silent drops), wakes immediately if the link is withdrawn or the target
+    /// closes, and re-verifies under the table read lock that `id` still links `connection` to
+    /// `target` before enqueueing so no queued send can ever outlive link withdrawal.
     async fn forward_async(&self, connection: ConnectionId, datagram: bytes::Bytes) -> bool {
         let Some((id, _)) = wire::split(&datagram) else {
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
@@ -796,13 +848,19 @@ impl Shared {
                     return None;
                 };
                 let host_budget = table.hosts.get(&source)?.datagrams.clone();
-                Some((host_budget, target.clone(), link.datagrams.clone()))
+                Some((
+                    host_budget,
+                    target.clone(),
+                    link.datagrams.clone(),
+                    link.ended.subscribe(),
+                ))
             })
         };
-        let Some((host_budget, target, pair_budget)) = lookup else {
+        let Some((host_budget, target, pair_budget, mut link_ended)) = lookup else {
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         };
+        let target_id = target.stable_id();
         let forwarded = match target {
             Connection::Quic(conn) => {
                 queue_forward_datagram(&self.datagrams, &host_budget, &pair_budget, datagram)
@@ -812,7 +870,17 @@ impl Shared {
                 datagrams, close, ..
             } => {
                 let mut closing = close.subscribe();
+                // 1. Wait for a bounded stream slot, aborting immediately on link withdrawal or close.
                 let permit = tokio::select! {
+                    biased;
+                    _ = link_ended.wait_for(|ended| *ended) => {
+                        self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                        return false;
+                    }
+                    _ = closing.wait_for(|closed| *closed) => {
+                        self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                        return false;
+                    }
                     reserved = datagrams.reserve() => {
                         if let Ok(permit) = reserved {
                             permit
@@ -821,19 +889,57 @@ impl Shared {
                             return false;
                         }
                     }
-                    _ = closing.wait_for(|closed| *closed) => {
+                };
+                // 2. Wait for queue budget capacity under slow-receiver pressure without dropping.
+                let frame = loop {
+                    if *link_ended.borrow() || *closing.borrow() {
                         self.counters.dropped.fetch_add(1, Ordering::Relaxed);
                         return false;
                     }
+                    let pair_wait = pair_budget.released.notified();
+                    let host_wait = host_budget.released.notified();
+                    let global_wait = self.datagrams.released.notified();
+                    if let Some(frame) = queue_forward_datagram(
+                        &self.datagrams,
+                        &host_budget,
+                        &pair_budget,
+                        datagram.clone(),
+                    ) {
+                        break frame;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = link_ended.wait_for(|ended| *ended) => {
+                            self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                            return false;
+                        }
+                        _ = closing.wait_for(|closed| *closed) => {
+                            self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                            return false;
+                        }
+                        () = pair_wait => {}
+                        () = host_wait => {}
+                        () = global_wait => {}
+                    }
                 };
-                if let Some(frame) =
-                    queue_forward_datagram(&self.datagrams, &host_budget, &pair_budget, datagram)
-                {
-                    permit.send(frame);
-                    true
-                } else {
-                    false
+                // 3. Re-verify link liveness under the table read lock right before enqueueing so
+                // a frame can never outlive link withdrawal.
+                let still_linked = {
+                    let table = self.read();
+                    table.links.get(&id).is_some_and(|link| {
+                        let [(_, first), (_, second)] = &link.ends;
+                        (first.stable_id() == connection && second.stable_id() == target_id)
+                            || (second.stable_id() == connection && first.stable_id() == target_id)
+                    })
+                };
+                if !still_linked || *link_ended.borrow() || *closing.borrow() {
+                    drop(frame);
+                    drop(permit);
+                    self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                    return false;
                 }
+                permit.send(frame);
+                true
             }
         };
         let counter = if forwarded {
@@ -1372,6 +1478,7 @@ impl StreamAcceptor {
         carrier: &mut (impl AsyncRead + AsyncWrite + Unpin),
         source: IpAddr,
         verifier: &crate::browser_lease::BrowserLeaseVerifier,
+        scope: BrowserAdmissionScope,
         mut revoked: watch::Receiver<bool>,
         on_admitted: impl FnOnce(),
     ) -> Result<(), crate::browser_lease::LeaseError> {
@@ -1431,10 +1538,25 @@ impl StreamAcceptor {
             Ok(Err(error)) => return Err(error),
             Err(_) => return Err(LeaseError::Expired),
         };
-        if *revoked.borrow() || !(shared.admission)(payload.peer_id) {
+        if *revoked.borrow()
+            || payload.account_id != scope.account_id
+            || payload.session_id != scope.session_id
+            || !(shared.admission)(payload.peer_id)
+        {
             return Err(LeaseError::ScopeMismatch);
         }
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(0);
+        let remaining_secs = payload.expires_at.saturating_sub(now_secs);
+        if remaining_secs <= 0 {
+            return Err(LeaseError::Expired);
+        }
+        let lease_deadline = Duration::from_secs(u64::try_from(remaining_secs).unwrap_or(1));
         let bound_token = Token(payload.pair_token);
+        let expected_target = payload.target_host_id;
 
         let (notices, queue) = mpsc::channel(stream::CONTROL_QUEUE);
         let (datagrams, outgoing) = mpsc::channel(stream::DATAGRAM_QUEUE);
@@ -1477,12 +1599,19 @@ impl StreamAcceptor {
                             if !token_matches {
                                 break;
                             }
-                            if !shared.request(payload.peer_id, stable_id, request) {
+                            if !shared.request_with_target(
+                                payload.peer_id,
+                                stable_id,
+                                request,
+                                Some(expected_target),
+                            ) {
                                 break;
                             }
                         }
                         Frame::Datagram(bytes) => {
-                            let _ = shared.forward_async(stable_id, bytes).await;
+                            if !shared.forward_async(stable_id, bytes).await {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1496,6 +1625,7 @@ impl StreamAcceptor {
         tokio::select! {
             _ = io => {}
             _ = closing.changed() => {}
+            _ = tokio::time::sleep(lease_deadline) => {}
             _ = revoked.wait_for(|is_revoked| *is_revoked) => {}
         }
         Ok(())
@@ -1555,6 +1685,13 @@ impl LocalRelayPeer {
     pub fn link(&self, token: Token) -> bool {
         self.shared
             .request(self.host, self.id, Request::Link(token))
+    }
+
+    /// Withdraw a relay link for opaque pair `token`.
+    #[must_use]
+    pub fn unlink(&self, token: Token) -> bool {
+        self.shared
+            .request(self.host, self.id, Request::Unlink(token))
     }
 
     /// Forward one `WireGuard` ciphertext datagram over an established `link_id`.
@@ -1878,18 +2015,24 @@ mod browser_relay_tests {
         (pair, public_key)
     }
 
-    /// Verify >64 fragments (twice the stream queue depth) deliver 100% with zero drops via async
-    /// backpressure instead of silently dropping fragments 65+.
+    /// Verify a slow receiver that stalls until backpressure engages still receives every
+    /// 1,024-byte fragment of a burst exceeding both the 64-slot stream queue and the 256 KiB
+    /// pair budget with zero drops.
     #[tokio::test]
-    async fn browser_relay_backpressure_delivers_over_queue_depth_without_drops() {
+    async fn browser_relay_slow_receiver_delivers_burst_over_pair_budget_with_zero_drops() {
         let acceptor = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
         let issuer = BrowserLeaseIssuer::generate([1; 16], "relay.test".to_owned()).unwrap();
         let verifier = Arc::new(issuer.verifier());
         let (signer, sign_pub) = browser_keypair();
         let pair_token = [0x42; 16];
+        let scope = BrowserAdmissionScope {
+            account_id: [0x11; 16],
+            session_id: [0x1a; 16],
+        };
         let (payload, lease_wire) = issuer
             .issue(
-                [0x11; 16],
+                scope.account_id,
+                scope.session_id,
                 HostId([0x22; 16]),
                 pair_token,
                 HostId([0x33; 16]),
@@ -1902,7 +2045,8 @@ mod browser_relay_tests {
         let mut node_peer = acceptor.attach_local_peer(HostId([0x22; 16])).unwrap();
         assert!(node_peer.link(Token(pair_token)));
 
-        let (mut client, mut server_carrier) = tokio::io::duplex(4 * 1024);
+        // Small duplex buffer forces the writer to stall when the receiver stops reading.
+        let (mut client, mut server_carrier) = tokio::io::duplex(2 * 1024);
         let (_revoked_tx, revoked_rx) = watch::channel(false);
         let server_acceptor = acceptor.clone();
         let server_verifier = verifier.clone();
@@ -1912,6 +2056,7 @@ mod browser_relay_tests {
                     &mut server_carrier,
                     "192.0.2.10".parse().unwrap(),
                     &server_verifier,
+                    scope,
                     revoked_rx,
                     || {},
                 )
@@ -1931,34 +2076,150 @@ mod browser_relay_tests {
             Some(Notice::Linked { id, .. }) if id == link_id
         ));
 
-        let total_frames = stream::DATAGRAM_QUEUE * 3;
+        // 320 * 1,024 B = 320 KiB > 256 KiB pair budget and 5x the 64-slot stream queue.
+        let total_frames = 320_usize;
+        let sent_count = Arc::new(AtomicUsize::new(0));
+        let sent_counter = Arc::clone(&sent_count);
         let sender_task = tokio::spawn(async move {
             for seq in 0..total_frames {
-                let mut ciphertext = vec![0_u8; 512];
+                let mut ciphertext = vec![0_u8; 1_024];
                 let tag = u32::try_from(seq).unwrap().to_be_bytes();
                 ciphertext[..4].copy_from_slice(&tag);
                 assert!(
                     node_peer.send_datagram_async(link_id, &ciphertext).await,
                     "frame {seq} must forward via backpressure without dropping"
                 );
+                sent_counter.fetch_add(1, Ordering::Release);
             }
             node_peer
         });
+
+        // Let the sender fill the duplex buffer and the 64-slot stream queue until backpressure
+        // blocks it before the slow receiver begins draining.
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            sent_count.load(Ordering::Acquire) < total_frames,
+            "sender must block on backpressure while receiver is stalled"
+        );
 
         for seq in 0..total_frames {
             match Frame::read(&mut client).await.unwrap() {
                 Frame::Datagram(bytes) => {
                     let (got_id, body) = wire::split(&bytes).unwrap();
                     assert_eq!(got_id, link_id);
-                    assert_eq!(body.len(), 512);
+                    assert_eq!(body.len(), 1_024);
                     assert_eq!(&body[..4], &u32::try_from(seq).unwrap().to_be_bytes());
                 }
                 Frame::Control(_) => panic!("unexpected control frame at seq {seq}"),
+            }
+            if seq % 16 == 0 {
+                tokio::task::yield_now().await;
             }
         }
 
         let _node_peer = sender_task.await.unwrap();
         assert_eq!(acceptor.stats().dropped, 0);
+        drop(client);
+        server_task.await.unwrap().unwrap();
+    }
+
+    /// Verify a queued send blocked on backpressure aborts immediately when its link is withdrawn
+    /// and never enqueues a frame after link removal.
+    #[tokio::test]
+    async fn browser_relay_queued_send_does_not_outlive_link_withdrawal() {
+        let acceptor = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
+        let issuer = BrowserLeaseIssuer::generate([4; 16], "relay.test".to_owned()).unwrap();
+        let verifier = Arc::new(issuer.verifier());
+        let (signer, sign_pub) = browser_keypair();
+        let pair_token = [0x43; 16];
+        let scope = BrowserAdmissionScope {
+            account_id: [0x14; 16],
+            session_id: [0x1b; 16],
+        };
+        let (payload, lease_wire) = issuer
+            .issue(
+                scope.account_id,
+                scope.session_id,
+                HostId([0x25; 16]),
+                pair_token,
+                HostId([0x36; 16]),
+                [0x47; 32],
+                sign_pub,
+                60,
+            )
+            .unwrap();
+
+        let mut node_peer = acceptor.attach_local_peer(HostId([0x25; 16])).unwrap();
+        assert!(node_peer.link(Token(pair_token)));
+
+        let (mut client, mut server_carrier) = tokio::io::duplex(2 * 1024);
+        let (_revoked_tx, revoked_rx) = watch::channel(false);
+        let server_acceptor = acceptor.clone();
+        let server_verifier = verifier.clone();
+        let server_task = tokio::spawn(async move {
+            server_acceptor
+                .serve_browser(
+                    &mut server_carrier,
+                    "192.0.2.13".parse().unwrap(),
+                    &server_verifier,
+                    scope,
+                    revoked_rx,
+                    || {},
+                )
+                .await
+        });
+
+        let link_id = admit_and_link(
+            &mut client,
+            &lease_wire,
+            &payload.lease_id,
+            &signer,
+            Token(pair_token),
+        )
+        .await;
+        assert!(matches!(
+            node_peer.recv_notice().await,
+            Some(Notice::Linked { id, .. }) if id == link_id
+        ));
+
+        let blocked_notify = Arc::new(Notify::new());
+        let blocked_signal = Arc::clone(&blocked_notify);
+        let node_peer = Arc::new(node_peer);
+        let sender_peer = Arc::clone(&node_peer);
+        let sender_task = tokio::spawn(async move {
+            let mut failed_after_unlink = false;
+            for seq in 0..(stream::DATAGRAM_QUEUE * 3) {
+                if seq == stream::DATAGRAM_QUEUE + 4 {
+                    blocked_signal.notify_one();
+                }
+                let ok = sender_peer
+                    .send_datagram_async(link_id, &[0xaa; 1_024])
+                    .await;
+                if !ok {
+                    failed_after_unlink = true;
+                    break;
+                }
+            }
+            failed_after_unlink
+        });
+
+        // Wait until the sender is past the initial slots and blocked on backpressure, then unlink.
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert!(node_peer.unlink(Token(pair_token)));
+
+        let aborted = tokio::time::timeout(Duration::from_secs(2), sender_task)
+            .await
+            .expect("blocked send must abort promptly on link withdrawal")
+            .unwrap();
+        assert!(
+            aborted,
+            "send blocked on backpressure must return false when link is withdrawn"
+        );
+
         drop(client);
         server_task.await.unwrap().unwrap();
     }
@@ -1971,9 +2232,14 @@ mod browser_relay_tests {
         let verifier = Arc::new(issuer.verifier());
         let (signer, sign_pub) = browser_keypair();
         let pair_token = [0x55; 16];
+        let scope = BrowserAdmissionScope {
+            account_id: [0x12; 16],
+            session_id: [0x1c; 16],
+        };
         let (payload, lease_wire) = issuer
             .issue(
-                [0x12; 16],
+                scope.account_id,
+                scope.session_id,
                 HostId([0x23; 16]),
                 pair_token,
                 HostId([0x34; 16]),
@@ -1996,6 +2262,7 @@ mod browser_relay_tests {
                     &mut server_carrier,
                     "192.0.2.11".parse().unwrap(),
                     &server_verifier,
+                    scope,
                     revoked_rx,
                     || {},
                 )
@@ -2022,72 +2289,197 @@ mod browser_relay_tests {
         assert_eq!(acceptor.stats().hosts, 1);
     }
 
-    /// Verify a browser peer cannot link a pair token different from the one signed into its lease.
+    /// Verify the relay enforces account_id, session_id, target_host_id, and pair_token binding.
     #[tokio::test]
-    async fn browser_relay_refuses_mismatched_pair_token() {
+    async fn browser_relay_refuses_mismatched_account_session_target_and_pair_token() {
         let acceptor = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
         let issuer = BrowserLeaseIssuer::generate([3; 16], "relay.test".to_owned()).unwrap();
         let verifier = Arc::new(issuer.verifier());
         let (signer, sign_pub) = browser_keypair();
         let bound_token = [0x66; 16];
         let wrong_token = [0x77; 16];
-        let (payload, lease_wire) = issuer
-            .issue(
-                [0x13; 16],
-                HostId([0x24; 16]),
-                bound_token,
-                HostId([0x35; 16]),
-                [0x46; 32],
-                sign_pub,
-                60,
-            )
-            .unwrap();
+        let real_scope = BrowserAdmissionScope {
+            account_id: [0x13; 16],
+            session_id: [0x1d; 16],
+        };
+        let wrong_account_scope = BrowserAdmissionScope {
+            account_id: [0x99; 16],
+            session_id: real_scope.session_id,
+        };
+        let wrong_session_scope = BrowserAdmissionScope {
+            account_id: real_scope.account_id,
+            session_id: [0x88; 16],
+        };
 
-        let (mut client, mut server_carrier) = tokio::io::duplex(4 * 1024);
-        let (_revoked_tx, revoked_rx) = watch::channel(false);
-        let server_acceptor = acceptor.clone();
-        let server_verifier = verifier.clone();
-        let server_task = tokio::spawn(async move {
-            server_acceptor
-                .serve_browser(
-                    &mut server_carrier,
-                    "192.0.2.12".parse().unwrap(),
-                    &server_verifier,
-                    revoked_rx,
-                    || {},
+        // 1. Mismatched account_id is refused with ScopeMismatch.
+        {
+            let (payload, lease_wire) = issuer
+                .issue(
+                    real_scope.account_id,
+                    real_scope.session_id,
+                    HostId([0x24; 16]),
+                    bound_token,
+                    HostId([0x35; 16]),
+                    [0x46; 32],
+                    sign_pub,
+                    60,
                 )
+                .unwrap();
+            let (mut client, mut server_carrier) = tokio::io::duplex(4 * 1024);
+            let (_revoked_tx, revoked_rx) = watch::channel(false);
+            let server_acceptor = acceptor.clone();
+            let server_verifier = verifier.clone();
+            let server_task = tokio::spawn(async move {
+                server_acceptor
+                    .serve_browser(
+                        &mut server_carrier,
+                        "192.0.2.12".parse().unwrap(),
+                        &server_verifier,
+                        wrong_account_scope,
+                        revoked_rx,
+                        || {},
+                    )
+                    .await
+            });
+            let mut challenge_msg = [0_u8; 33];
+            client.read_exact(&mut challenge_msg).await.unwrap();
+            let challenge: [u8; 32] = challenge_msg[1..33].try_into().unwrap();
+            let sig = signer.sign(&challenge_signing_input(&challenge, &payload.lease_id));
+            let mut response = Vec::with_capacity(3 + lease_wire.len() + 64);
+            response.push(HANDSHAKE_RESPONSE);
+            response.extend_from_slice(&u16::try_from(lease_wire.len()).unwrap().to_be_bytes());
+            response.extend_from_slice(&lease_wire);
+            response.extend_from_slice(sig.as_ref());
+            client.write_all(&response).await.unwrap();
+            client.flush().await.unwrap();
+            assert_eq!(
+                server_task.await.unwrap(),
+                Err(crate::browser_lease::LeaseError::ScopeMismatch)
+            );
+        }
+
+        // 2. Mismatched session_id is refused with ScopeMismatch.
+        {
+            let (payload, lease_wire) = issuer
+                .issue(
+                    real_scope.account_id,
+                    real_scope.session_id,
+                    HostId([0x24; 16]),
+                    bound_token,
+                    HostId([0x35; 16]),
+                    [0x46; 32],
+                    sign_pub,
+                    60,
+                )
+                .unwrap();
+            let (mut client, mut server_carrier) = tokio::io::duplex(4 * 1024);
+            let (_revoked_tx, revoked_rx) = watch::channel(false);
+            let server_acceptor = acceptor.clone();
+            let server_verifier = verifier.clone();
+            let server_task = tokio::spawn(async move {
+                server_acceptor
+                    .serve_browser(
+                        &mut server_carrier,
+                        "192.0.2.12".parse().unwrap(),
+                        &server_verifier,
+                        wrong_session_scope,
+                        revoked_rx,
+                        || {},
+                    )
+                    .await
+            });
+            let mut challenge_msg = [0_u8; 33];
+            client.read_exact(&mut challenge_msg).await.unwrap();
+            let challenge: [u8; 32] = challenge_msg[1..33].try_into().unwrap();
+            let sig = signer.sign(&challenge_signing_input(&challenge, &payload.lease_id));
+            let mut response = Vec::with_capacity(3 + lease_wire.len() + 64);
+            response.push(HANDSHAKE_RESPONSE);
+            response.extend_from_slice(&u16::try_from(lease_wire.len()).unwrap().to_be_bytes());
+            response.extend_from_slice(&lease_wire);
+            response.extend_from_slice(sig.as_ref());
+            client.write_all(&response).await.unwrap();
+            client.flush().await.unwrap();
+            assert_eq!(
+                server_task.await.unwrap(),
+                Err(crate::browser_lease::LeaseError::ScopeMismatch)
+            );
+        }
+
+        // 3. Wrong target host requesting bound_token cannot link with the browser, and requesting
+        // a different pair_token closes the stream.
+        {
+            let wrong_target = acceptor.attach_local_peer(HostId([0xfe; 16])).unwrap();
+            assert!(wrong_target.link(Token(bound_token)));
+
+            let (payload, lease_wire) = issuer
+                .issue(
+                    real_scope.account_id,
+                    real_scope.session_id,
+                    HostId([0x24; 16]),
+                    bound_token,
+                    HostId([0x35; 16]),
+                    [0x46; 32],
+                    sign_pub,
+                    60,
+                )
+                .unwrap();
+
+            let (mut client, mut server_carrier) = tokio::io::duplex(4 * 1024);
+            let (_revoked_tx, revoked_rx) = watch::channel(false);
+            let server_acceptor = acceptor.clone();
+            let server_verifier = verifier.clone();
+            let server_task = tokio::spawn(async move {
+                server_acceptor
+                    .serve_browser(
+                        &mut server_carrier,
+                        "192.0.2.12".parse().unwrap(),
+                        &server_verifier,
+                        real_scope,
+                        revoked_rx,
+                        || {},
+                    )
+                    .await
+            });
+
+            let mut challenge_msg = [0_u8; 33];
+            client.read_exact(&mut challenge_msg).await.unwrap();
+            let challenge: [u8; 32] = challenge_msg[1..33].try_into().unwrap();
+            let sig = signer.sign(&challenge_signing_input(&challenge, &payload.lease_id));
+            let mut response = Vec::with_capacity(3 + lease_wire.len() + 64);
+            response.push(HANDSHAKE_RESPONSE);
+            response.extend_from_slice(&u16::try_from(lease_wire.len()).unwrap().to_be_bytes());
+            response.extend_from_slice(&lease_wire);
+            response.extend_from_slice(sig.as_ref());
+            client.write_all(&response).await.unwrap();
+            client.flush().await.unwrap();
+            let mut admitted = [0_u8; 1];
+            client.read_exact(&mut admitted).await.unwrap();
+            assert_eq!(admitted[0], HANDSHAKE_ADMITTED);
+
+            // Linking bound_token must NOT link with wrong_target (0xfe != expected 0x24).
+            let ok_link = Request::Link(Token(bound_token)).encode();
+            Frame::Control(bytes::Bytes::copy_from_slice(&ok_link))
+                .write(&mut client)
                 .await
-        });
+                .unwrap();
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(acceptor.stats().links, 0);
 
-        let mut challenge_msg = [0_u8; 33];
-        client.read_exact(&mut challenge_msg).await.unwrap();
-        let mut challenge = [0_u8; 32];
-        challenge.copy_from_slice(&challenge_msg[1..]);
-        let sig = signer.sign(&challenge_signing_input(&challenge, &payload.lease_id));
-        let lease_len = u16::try_from(lease_wire.len()).unwrap();
-        let mut response = Vec::with_capacity(3 + lease_wire.len() + 64);
-        response.push(HANDSHAKE_RESPONSE);
-        response.extend_from_slice(&lease_len.to_be_bytes());
-        response.extend_from_slice(&lease_wire);
-        response.extend_from_slice(sig.as_ref());
-        client.write_all(&response).await.unwrap();
-        client.flush().await.unwrap();
-        let mut admitted = [0_u8; 1];
-        client.read_exact(&mut admitted).await.unwrap();
-        assert_eq!(admitted[0], HANDSHAKE_ADMITTED);
+            // Requesting a different pair token must close the stream without forming a link.
+            let bad_link = Request::Link(Token(wrong_token)).encode();
+            Frame::Control(bytes::Bytes::copy_from_slice(&bad_link))
+                .write(&mut client)
+                .await
+                .unwrap();
 
-        // Requesting a different pair token must close the stream without forming a link.
-        let bad_link = Request::Link(Token(wrong_token)).encode();
-        Frame::Control(bytes::Bytes::copy_from_slice(&bad_link))
-            .write(&mut client)
-            .await
-            .unwrap();
-
-        tokio::time::timeout(Duration::from_secs(2), server_task)
-            .await
-            .expect("mismatched pair token must terminate stream")
-            .unwrap()
-            .unwrap();
-        assert_eq!(acceptor.stats().links, 0);
+            tokio::time::timeout(Duration::from_secs(2), server_task)
+                .await
+                .expect("mismatched pair token must terminate stream")
+                .unwrap()
+                .unwrap();
+            assert_eq!(acceptor.stats().links, 0);
+        }
     }
 }

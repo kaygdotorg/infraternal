@@ -976,17 +976,14 @@ async fn build_router_core(
     );
     #[cfg(not(feature = "remote"))]
     let auth_api = auth::router(auth.clone());
-    #[cfg(feature = "mesh")]
-    let browser_mesh_api =
-        crate::browser_mesh::router(auth.clone()).map_err(ServerError::Listener)?;
+    // Browser mesh routes stay unmounted until J1527 node session authority and the separate
+    // relay role are wired (CE J1689 P1 #1, #580).
     let app = Router::new()
         .route("/healthz", get(health))
         .with_state(pool)
         .merge(auth_api)
         .merge(websocket::router(ws_state))
         .merge(ca_api);
-    #[cfg(feature = "mesh")]
-    let app = app.merge(browser_mesh_api);
     #[cfg(feature = "remote")]
     let app = app.merge(remote_api).merge(action_api);
     #[cfg(all(feature = "ssh", feature = "remote"))]
