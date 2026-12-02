@@ -4,6 +4,7 @@ import { entityChip, type EntityRef } from "../../../../../packages/ui/src/entit
 import { createGroupedList, type GroupedList } from "../../../../../packages/ui/src/grouped-list";
 import { createImpactReview, type ImpactReview } from "../../../../../packages/ui/src/impact-review";
 import { ICONS } from "../../../../../packages/ui/src/icons";
+import { PaneStepper } from "../../../../../packages/ui/src/pane-stepper";
 import { createSettingRow, type SettingRow } from "../../../../../packages/ui/src/setting-row";
 import { el } from "../../canvas/dom";
 import { derivedGrantName, type MeshSource } from "../../canvas/mesh/source";
@@ -23,7 +24,11 @@ type Step = typeof STEPS[number];
 /** Each endpoint carries the live label and its exact server identity. */
 interface Choice { id: string; chip: EntityRef; endpoint: RuleEndpoint }
 /** Answers for the current window. Drafts never go into the URL or workspace store. */
-interface Draft { from?: string; to?: string; name: string; both: boolean; port: string; protocol: "Tcp" | "Udp" }
+interface Draft {
+  from?: string; to?: string; name: string; both: boolean; port: string; protocol: "Tcp" | "Udp";
+  /** The step that was just left, as a picture, and the step it was. The next mount slides it away and forgets it. */
+  leaving?: { pane: HTMLElement; step: Step };
+}
 /** The Access entry the flow replaces with the saved rule. */
 interface Location { section: "mesh" | "settings"; kind: string; prefix: string }
 
@@ -72,6 +77,20 @@ function button(label: string, run: () => void, primary = false): HTMLButtonElem
   return control;
 }
 
+/**
+ * A lifeless copy of a step for the slide: no names for assistive technology or scripts, and no listeners. Each step is an
+ * address that mounts its window anew, so the real pane is gone when the next one arrives.
+ */
+function pictureOf(pane: HTMLElement): HTMLElement {
+  const copy = pane.cloneNode(true) as HTMLElement;
+  const fields = pane.querySelectorAll("input");
+  copy.querySelectorAll("input").forEach((field, index) => { field.value = fields[index]!.value; });
+  for (const named of copy.querySelectorAll("[id], [name]")) { named.removeAttribute("id"); named.removeAttribute("name"); }
+  copy.setAttribute("aria-hidden", "true");
+  copy.inert = true;
+  return copy;
+}
+
 /** Draw one step and keep the selected rule exactly as it will be sent to the server. */
 function mountAdd(context: ViewContext, mesh: MeshSource, actions: AccessActions, draft: Draft, step: Step,
   stepTarget: (step: Step) => WindowTarget, listTarget: WindowTarget, forget: () => void, canEdit: () => boolean) {
@@ -94,13 +113,19 @@ function mountAdd(context: ViewContext, mesh: MeshSource, actions: AccessActions
     item.append(pill);
     steps.append(item);
   }
-  body.append(steps, content, status);
+  // The panes of two steps overlap here while one slides in for the other, as in the mockup (#691).
+  const viewport = el("div", "sh-step-viewport");
+  const stepper = new PaneStepper(viewport);
+  body.append(steps, viewport, status);
   let picker: GroupedList | undefined;
   let pickerSearch: ReturnType<typeof createListSearch> | undefined;
   let review: ImpactReview | undefined;
   let settings: SettingRow[] = [];
   let rendered = false;
-  const go = (next: Step): void => context.replaceTarget(stepTarget(next));
+  const go = (next: Step): void => {
+    draft.leaving = { pane: pictureOf(content), step };
+    context.replaceTarget(stepTarget(next));
+  };
   const cancel = (): void => { forget(); context.replaceTarget(listTarget); };
 
   /** Clear the old pane and release its input listeners. */
@@ -312,5 +337,11 @@ function mountAdd(context: ViewContext, mesh: MeshSource, actions: AccessActions
   }, { signal, passive: true });
   const off = mesh.onChange(update);
   update();
+  const { leaving } = draft;
+  delete draft.leaving;
+  if (leaving && leaving.step !== step) {
+    stepper.show(leaving.pane, 0);
+    stepper.show(content, STEPS.indexOf(leaving.step) < at ? 1 : -1);
+  } else stepper.show(content, 0);
   return { dispose: () => { off(); clear(); } };
 }
