@@ -333,6 +333,187 @@ async fn stop_live(path: &Path, id: [u8; 16]) -> io::Result<()> {
     Ok(())
 }
 
+/// Rootless Mac launch proofs use a private state directory and never change the host login.
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Prepare a private login state with a launcher and the current server's grant.
+    fn fixture(
+        script: &[u8],
+    ) -> (
+        infraternal_test_support::SocketTempDir,
+        PathBuf,
+        PathBuf,
+        uuid::Uuid,
+    ) {
+        assert!(!nix::unistd::Uid::effective().is_root());
+        let directory = infraternal_test_support::SocketTempDir::new(
+            "state/sessions/00000000000000000000000000000000.stop",
+        )
+        .unwrap();
+        let root = sessions::state(Some(directory.path().join("state"))).unwrap();
+        let launcher = root.join("fixture-launcher");
+        fs::write(&launcher, script).unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let person = uuid::Uuid::new_v4();
+        crate::logins::synchronize(&root, person).unwrap();
+        (directory, root, launcher, person)
+    }
+
+    /// A spawned launcher that exits before creating a shim must leave revocation possible.
+    #[tokio::test]
+    async fn failed_mac_shim_launch_leaves_login_revocable() {
+        let (_directory, root, launcher, person) = fixture(b"#!/bin/sh\nexit 23\n");
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let error = launch(&launcher, &root, Manager::Detached, person, uid, 80, 24)
+            .await
+            .err()
+            .expect("fixture exited after spawn");
+        assert!(error.to_string().contains("exit status: 23"), "{error}");
+
+        let records = root.join("infraternal-login-locks");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fs::read_dir(&records).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "terminal")
+            }) {
+                // sleep: wait for the runtime to deliver the fixture launcher's pipe EOF.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("failed launch record is retired");
+        crate::logins::revoke(&root, Manager::Detached, person)
+            .await
+            .expect("revocation acknowledges the retired terminal");
+    }
+
+    /// Cancellation leaves a live shim attributable, so revocation can stop just that shim.
+    #[tokio::test]
+    async fn cancelled_mac_launch_keeps_its_live_shim_revocable() {
+        let (_directory, root, launcher, person) = fixture(
+            br#"#!/bin/sh
+while [ "$#" -gt 1 ]; do
+    case "$1" in
+        --session) session=$2; shift ;;
+        --state) state=$2; shift ;;
+    esac
+    shift
+done
+# The detached stand-in retains the launcher's writer until the stop request.
+/bin/sleep 20 &
+printf '%s %s\n' "$!" "$session" > "$state/holder.new"
+/bin/mv "$state/holder.new" "$state/holder"
+"#,
+        );
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let marker = root.join("holder");
+        let mut launching = Box::pin(launch(
+            &launcher,
+            &root,
+            Manager::Detached,
+            person,
+            uid,
+            80,
+            24,
+        ));
+        let marker = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut launching => panic!("shim returned before cancellation: {:?}", result.err()),
+                marker = async {
+                    loop {
+                        match fs::read_to_string(&marker) {
+                            Ok(marker) => break marker,
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => panic!("{error}"),
+                        }
+                        // sleep: wait until the private fixture's holder starts.
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                } => marker,
+            }
+        })
+        .await
+        .expect("the launcher starts the holder");
+        drop(launching);
+        let (pid, id) = marker.trim().split_once(' ').unwrap();
+        let pid = nix::unistd::Pid::from_raw(pid.parse().unwrap());
+        let id = uuid::Uuid::parse_str(id).unwrap();
+        let mut exits = crate::process_exits::ProcessExits::default();
+        assert!(
+            exits
+                .watch(id.into_bytes(), u32::try_from(pid.as_raw()).unwrap())
+                .unwrap()
+        );
+        let owned = root.join("infraternal-login-locks").join(format!(
+            "{}-{}.terminal",
+            person.simple(),
+            id.simple()
+        ));
+        assert!(owned.exists());
+        let endpoint = sessions::rendezvous(&root, id.into_bytes()).with_extension("stop");
+        let listener = tokio::net::UnixListener::bind(endpoint).unwrap();
+
+        let unrelated = uuid::Uuid::new_v4();
+        let other_id = uuid::Uuid::new_v4();
+        crate::logins::synchronize(&root, unrelated).unwrap();
+        let guard = crate::logins::rootless_launch_guard(&root, unrelated)
+            .await
+            .unwrap();
+        let other_record = reserve(&root, unrelated, other_id, guard)
+            .await
+            .unwrap()
+            .spawned()
+            .unwrap();
+        let other_socket = sessions::rendezvous(&root, other_id.into_bytes());
+        let _unrelated = tokio::net::UnixListener::bind(&other_socket).unwrap();
+
+        let proof = async {
+            use tokio::io::AsyncReadExt;
+            let (mut peer, _) = listener.accept().await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), b'!');
+            nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+            assert_eq!(exits.changed().await.unwrap(), [id.into_bytes()]);
+            sessions::send(
+                &mut peer,
+                &Frame::Hello {
+                    version: 1,
+                    caps: SHELL_CLEANUP,
+                    session: id.into_bytes(),
+                    pid: std::process::id(),
+                    cols: 80,
+                    rows: 24,
+                    created: 0,
+                    head: 0,
+                    start: 0,
+                },
+            )
+            .await
+            .unwrap();
+            sessions::send(&mut peer, &Frame::ShellStopped)
+                .await
+                .unwrap();
+        };
+        let ((), revoked) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                proof,
+                crate::logins::revoke(&root, Manager::Detached, person)
+            )
+        })
+        .await
+        .expect("revocation reaches the surviving fixture shim");
+        revoked.unwrap();
+        assert!(!owned.exists());
+        assert!(other_record.exists());
+        assert!(other_socket.exists());
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     //! Linux-only cleanup coverage refuses unsupported peers without inventing exit proof.

@@ -1068,8 +1068,8 @@ pub(crate) async fn launch_rootless_person(
 }
 
 /// Launch one shim and return its first authenticated session. The ordered authentication, launch and
-/// handshake setup stays together; on Linux a failure or cancellation after the spawn hands the launch to
-/// its own cleanup (`Launch`).
+/// handshake setup stays together. A failure or cancellation after spawn leaves proof of the launch's
+/// lifetime with its cleanup.
 /// A rootless reservation retains its person fence through the readiness attempt.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn launch_configured(
@@ -1243,6 +1243,10 @@ async fn launch_configured(
     } else {
         None
     };
+    #[cfg(target_os = "macos")]
+    let lifeline = (detached && reservation.is_some())
+        .then(|| new_lifeline(&mut command))
+        .transpose()?;
     let child = command
         .stdin(if program.is_empty() {
             Stdio::null()
@@ -1260,8 +1264,12 @@ async fn launch_configured(
         .and_then(crate::rootless_sessions::Reservation::spawned);
     #[cfg(target_os = "macos")]
     {
-        // A detached Mac shim stays discoverable by its durable record.
-        drop(record);
+        // Release the parent's duplicated writer before waiting for the shim.
+        drop(command);
+        let mut proof = MacLaunchProof {
+            rendezvous: &path,
+            lifeline: lifeline.zip(record),
+        };
         let mut child = child;
         if !program.is_empty() {
             child
@@ -1271,8 +1279,11 @@ async fn launch_configured(
                 .write_all(&program_bytes)
                 .await?;
         }
-        drop(command);
         let session = await_launch(&path, id, &watch, &mut child, detached).await;
+        if session.is_ok() {
+            // A successful terminal uses its normal authenticated retirement.
+            proof.lifeline = None;
+        }
         // Scope launchers and directly owned login shims live until terminal exit.
         // Reap independently; waiting here would hold terminal.open until close.
         tokio::spawn(async move {
@@ -1324,6 +1335,73 @@ async fn launch_configured(
         }
         Ok(session)
     }
+}
+
+/// Keeps an abandoned Mac launch attributable until its last process closes the lifeline.
+#[cfg(target_os = "macos")]
+struct MacLaunchProof<'a> {
+    /// The abandoned launch's own socket and stop endpoint.
+    rendezvous: &'a Path,
+    /// The read end and record, present only after an attributed launch has spawned.
+    lifeline: Option<(std::os::fd::OwnedFd, PathBuf)>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacLaunchProof<'_> {
+    /// Retire an already dead launch now, or wait for its pipe to close without polling.
+    fn drop(&mut self) {
+        use nix::errno::Errno;
+
+        let Some((reader, record)) = self.lifeline.take() else {
+            return;
+        };
+        let mut byte = [0];
+        match nix::unistd::read(&reader, &mut byte) {
+            Ok(0) => retire_mac_launch(self.rendezvous, &record),
+            Err(Errno::EAGAIN | Errno::EINTR) => {
+                let Ok(reader) = Registration::read_only(reader) else {
+                    return;
+                };
+                let rendezvous = self.rendezvous.to_owned();
+                tokio::spawn(async move {
+                    if mac_lifeline_closed(&reader).await {
+                        retire_mac_launch(&rendezvous, &record);
+                    }
+                });
+            }
+            // A read error or unexpected data provides no exit proof.
+            _ => {}
+        }
+    }
+}
+
+/// Wait on read readiness until the pipe proves exit. Other outcomes leave the record live.
+#[cfg(target_os = "macos")]
+async fn mac_lifeline_closed(reader: &Registration<std::os::fd::OwnedFd>) -> bool {
+    while let Ok(mut ready) = reader.readable().await {
+        match ready.try_io(|fd| nix::unistd::read(fd, &mut [0]).map_err(io::Error::from)) {
+            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
+                tokio::task::yield_now().await;
+            }
+            Ok(result) => return matches!(result, Ok(0)),
+            Err(_would_block) => {}
+        }
+    }
+    false
+}
+
+/// Remove only the failed launch's files after its last writer has exited.
+#[cfg(target_os = "macos")]
+fn retire_mac_launch(rendezvous: &Path, record: &Path) {
+    for path in [rendezvous.to_owned(), rendezvous.with_extension("stop")] {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            // Keep ownership if a leftover socket could not be removed.
+            Err(_) => return,
+        }
+    }
+    let _ = fs::remove_file(record);
 }
 
 /// A launch whose process has started and whose Hello has not yet been accepted.
@@ -1692,10 +1770,20 @@ async fn prove_detached_dead(parts: &Parts, retry: Duration) -> bool {
 
 /// A fresh lifeline for `command`'s child: returns the read end to keep here. The write end reaches the
 /// child by number (`--lifeline-fd`) and is not held by this process once the command is dropped.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn new_lifeline(command: &mut Command) -> io::Result<std::os::fd::OwnedFd> {
+    #[cfg(target_os = "linux")]
     let (read, write) =
         nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).map_err(io::Error::from)?;
+    #[cfg(target_os = "macos")]
+    let (read, write) = {
+        let (read, write) = std::io::pipe()?;
+        nix::fcntl::fcntl(
+            &read,
+            nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+        )?;
+        (read.into(), write)
+    };
     let number = infraternal_shim::inherit_lifeline(command.as_std_mut(), &write)?;
     command.arg("--lifeline-fd").arg(number.to_string());
     Ok(read)
