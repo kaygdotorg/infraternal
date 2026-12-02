@@ -310,11 +310,19 @@ impl SecretsUnlock {
         finished(tokio::spawn(async move {
             // Held across the writes, so a request is answered once.
             let mut relay = service.0.relay.lock().await;
+            // The proof check and the waits for the relay and the writer can each
+            // take long enough to cross the request's 60 s deadline, so the clock is
+            // read again after each wait and the checks run on the new time.
+            let now = super::http::current_time(&auth)?;
+            relay
+                .check_approval(caller(&session), &approval, now)
+                .map_err(Error::SecretsUnlock)?;
+            let mut tx = infraternal_plugin_api::storage::begin_immediate(&auth.pool).await?;
+            let now = super::http::current_time(&auth)?;
             let request = relay
                 .check_approval(caller(&session), &approval, now)
                 .map_err(Error::SecretsUnlock)?
                 .clone();
-            let mut tx = infraternal_plugin_api::storage::begin_immediate(&auth.pool).await?;
             require_live_session_tx(&mut tx, &session_hash, &session.user_id, now).await?;
             let registered: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM passkeys WHERE id=? AND user_id=?)",

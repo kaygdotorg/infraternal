@@ -727,6 +727,57 @@ async fn a_signed_out_phone_approves_nothing() {
     assert_eq!(audit_rows(&b.f.auth).await, Vec::new());
 }
 
+/// An approval that waits for the database writer while the request's 60 s
+/// deadline passes gets no answer and no audit row: the checks run on a clock
+/// read after the wait, not on the time the call came in (#751).
+#[tokio::test]
+async fn an_approval_that_waits_past_the_deadline_is_refused_and_not_audited() {
+    let _guard = SERIAL.lock().await;
+    let mut b = browsers().await;
+    let (service, device, record) = service_request(&b).await;
+    let phone_id = session_label(&b.f.auth, &b.phone).await;
+    let approval = sealed(&b, &device, &record, &phone_id);
+    let start = service
+        .approve_start(
+            &b.f.auth,
+            &b.phone,
+            &record.request_id,
+            &approval.digest(),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let proof = b.f.software.login(&start, ORIGIN, true);
+    // Hold the writer, so the approval has to wait for it after its proof is checked.
+    let writer = infraternal_plugin_api::storage::begin_immediate(&b.f.auth.pool)
+        .await
+        .unwrap();
+    let finishing = tokio::spawn({
+        let (service, auth, phone) = (service.clone(), b.f.auth.clone(), b.phone.clone());
+        let ceremony = ceremony_id(&start).to_owned();
+        async move {
+            service
+                .approve_finish(&auth, &phone, &ceremony, proof, approval, NOW)
+                .await
+        }
+    });
+    // sleep: the spawned approval must reach its wait for the held writer; nothing
+    // observable marks that moment, and a longer wait only makes the test slower.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !finishing.is_finished(),
+        "the approval did not wait for the writer"
+    );
+    b.f.auth.set_test_http_time(NOW + 61);
+    drop(writer);
+    let result = finishing.await.unwrap();
+    assert!(
+        matches!(result, Err(Error::SecretsUnlock(RelayError::Unavailable))),
+        "{result:?}"
+    );
+    assert_eq!(audit_rows(&b.f.auth).await, Vec::new());
+}
+
 /// Starts a request on a service of its own, which a test can look into.
 async fn service_request(b: &Browsers) -> (SecretsUnlock, QrNewDevice, QrRequest) {
     let service = SecretsUnlock::default();
