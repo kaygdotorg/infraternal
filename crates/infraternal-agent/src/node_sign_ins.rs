@@ -99,6 +99,9 @@ struct Inner {
     live: HashMap<Key, watch::Sender<Option<u64>>>,
     /// Where the list is kept, when it is kept.
     file: Option<PathBuf>,
+    /// Whether an end may be acknowledged without a file. Only a list built for
+    /// tests may; the process's list never acknowledges before its file is attached.
+    memory_only: bool,
 }
 
 impl Inner {
@@ -130,10 +133,20 @@ impl Denials {
     /// infraternal agent attaches its state directory).
     #[must_use]
     pub fn in_memory() -> Self {
+        let denials = Self::unattached();
+        denials.lock().memory_only = true;
+        denials
+    }
+
+    /// A list with no file yet: it enforces an end in memory but refuses to
+    /// acknowledge it until [`Self::attach`] gives it a place to keep it.
+    #[must_use]
+    pub fn unattached() -> Self {
         Self(Mutex::new(Inner {
             ended: HashMap::new(),
             live: HashMap::new(),
             file: None,
+            memory_only: false,
         }))
     }
 
@@ -219,7 +232,13 @@ impl Denials {
             through,
             learned: now,
         });
-        denial.through = denial.through.max(through);
+        // A cut that reaches further is a new fact with its own retention: it must
+        // outlive the permits of the generations it adds, so it is not dated from
+        // the first cut.
+        if through > denial.through {
+            denial.through = through;
+            denial.learned = now;
+        }
         // Enforce first, then make it durable: a failed write never weakens the denial.
         let woken: Vec<Key> = inner
             .live
@@ -237,7 +256,12 @@ impl Denials {
             }
         }
         let Some(file) = inner.file.clone() else {
-            return Ok(());
+            // Enforced in memory, but never acknowledged: a restart would forget it.
+            return if inner.memory_only {
+                Ok(())
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::NotConnected))
+            };
         };
         let stored: Vec<Stored> = inner
             .ended
@@ -341,7 +365,14 @@ fn write_durably(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// The process's denials; the infraternal agent attaches its state directory at start.
-static DENIALS: LazyLock<Denials> = LazyLock::new(Denials::in_memory);
+static DENIALS: LazyLock<Denials> = LazyLock::new(|| {
+    // Tests drive the process list without a state directory.
+    if cfg!(test) {
+        Denials::in_memory()
+    } else {
+        Denials::unattached()
+    }
+});
 
 /// Keep this process's denials in `directory` from now on.
 ///

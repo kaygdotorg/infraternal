@@ -225,3 +225,53 @@ async fn an_end_never_falls_between_the_check_and_the_registration() {
         ender.join().unwrap();
     }
 }
+
+/// A list with no file is never acknowledged: the end is enforced in memory but
+/// the coordinator keeps it and retries, because a restart would forget it
+/// (J1668 round 5, P1).
+#[test]
+fn an_end_is_not_acknowledged_before_a_file_is_attached() {
+    let denials = Denials::unattached();
+    let (sign_in, session) = (Uuid::new_v4(), Uuid::new_v4());
+    assert!(denials.end(sign_in, Some(session), 3).is_err());
+    assert!(denials.ended(sign_in, Some(session), 3), "still enforced");
+    let directory = std::env::temp_dir().join(format!("j1527-unattached-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    denials.attach(&directory).unwrap();
+    assert!(denials.end(sign_in, Some(session), 3).is_ok());
+    assert!(directory.join(Denials::FILE).exists());
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// A cut that reaches further is dated from now, not from the first cut, so it
+/// is retained for the full window; a repeat or a lower cut keeps its date.
+#[test]
+fn a_newer_cut_is_retained_from_its_own_time() {
+    let directory = std::env::temp_dir().join(format!("j1527-retain-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let (sign_in, session) = (Uuid::new_v4(), Uuid::new_v4());
+    let old = unix_now() - ENDED_FOR.as_secs() + 100;
+    let stored = vec![Stored {
+        sign_in,
+        session,
+        through: 1,
+        learned: old,
+    }];
+    std::fs::write(
+        directory.join(Denials::FILE),
+        serde_json::to_vec(&stored).unwrap(),
+    )
+    .unwrap();
+    let denials = Denials::open(&directory).unwrap();
+    let learned = || -> u64 {
+        let kept: Vec<Stored> =
+            serde_json::from_slice(&std::fs::read(directory.join(Denials::FILE)).unwrap()).unwrap();
+        kept[0].learned
+    };
+    denials.end(sign_in, Some(session), 1).unwrap();
+    assert_eq!(learned(), old, "a repeat does not renew");
+    denials.end(sign_in, Some(session), 5).unwrap();
+    assert!(learned() >= unix_now() - 5, "a higher cut renews");
+    assert!(denials.ended(sign_in, Some(session), 5));
+    let _ = std::fs::remove_dir_all(&directory);
+}
