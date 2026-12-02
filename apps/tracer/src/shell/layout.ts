@@ -121,6 +121,7 @@ export interface ShellLayout {
   restore(view: ShellView): void;
   open(target: ShellTarget, where?: OpenWindowWhere, options?: { persist?: boolean }): LayoutChange;
   provisional(target: ShellTarget, where?: OpenWindowWhere): string | undefined;
+  /** Commit the result of a local-only flow at its original stable anchor, with its existing window ID. */
   promote(id: string, target: ShellTarget): LayoutChange;
   cancelProvisional(id: string): void;
   step(forward: boolean): boolean;
@@ -210,8 +211,12 @@ export function createShellLayout(): ShellLayout {
     const place = saved.current;
     const operation = insertion(arrangement(saved), target, where);
     if (pending && [...drafts.values()].some((draft) => draft.pending && samePlace(draft.place, place))) return undefined;
-    // Keep the current durable mount alive while a session is being created.
-    const preview = operation.type === "jump" ? { ...operation, type: "insert" as const, to: { type: "end" as const } } : operation;
+    // Keep the current durable mount alive while a session is being created. A routeable flow uses the selected slot.
+    const preview = pending && operation.type === "jump" ? { ...operation, type: "insert" as const, to: { type: "end" as const } } : operation;
+    const previous = draftFocus ? drafts.get(draftFocus) : undefined;
+    if (!pending && where === "current" && previous && !previous.pending && samePlace(previous.place, place)) {
+      drafts.delete(previous.insertion.id);
+    }
     drafts.set(operation.id, { place, insertion: operation, preview, pending });
     draftFocus = operation.id;
     paint();
@@ -245,7 +250,7 @@ export function createShellLayout(): ShellLayout {
     provisional: (target, where = "current") => addDraft(target, where, true),
     promote(id, target) {
       const draft = drafts.get(id);
-      if (!draft?.pending) return { changed: false };
+      if (!draft) return { changed: false };
       drafts.delete(id);
       if (draftFocus === id) draftFocus = undefined;
       const result = commit({ type: "arrange", place: draft.place, operation: { ...draft.insertion, target } });

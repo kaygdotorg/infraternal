@@ -38,7 +38,7 @@ test("a live-only window never appears in any saved stack or commit", () => {
   let commits = 0;
   layout.onCommit(() => { commits++; });
   const screen = { section: "app-windows", kind: "screen", ref: "live" };
-  layout.open(screen, "current", { persist: false });
+  layout.open(screen, "beside", { persist: false });
   const slot = layout.active().focus!;
   expect(windowOrder(layout.active()).find(({ id }) => id === slot)?.target).toEqual(screen);
   expect(layout.saved()).toBe(saved);
@@ -48,6 +48,17 @@ test("a live-only window never appears in any saved stack or commit", () => {
   expect(layout.step(true)).toBe(true);
   expect(layout.active().focus).toBe(slot);
   expect(commits).toBe(0);
+});
+
+test("a guided local flow becomes its durable result at the same window ID", () => {
+  const layout = createShellLayout();
+  layout.open(terminal("first"));
+  layout.open({ section: "mesh", kind: "add-host", ref: "" }, "current", { persist: false });
+  const flow = layout.active().focus!;
+  expect(windowOrder(layout.active())).toHaveLength(1);
+  expect(windowOrder(layout.saved().sections.console!)[0]?.target).toEqual(terminal("first"));
+  expect(layout.promote(flow, terminal("joined"))).toEqual({ changed: true });
+  expect(windowOrder(layout.active())).toEqual([{ id: flow, target: terminal("joined"), share: 1 }]);
 });
 
 test("saving a layout copies widths and stack order and keeps phone focus stable", () => {
