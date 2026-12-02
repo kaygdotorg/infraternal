@@ -54,6 +54,7 @@ struct Api {
     ssh_key: Arc<dyn SshKeySource>,
 }
 
+/// Verified bearer identity and the surface used by the bootstrap adapter.
 #[cfg(feature = "remote")]
 #[derive(Clone)]
 struct ApiKeyCaller {
@@ -201,6 +202,7 @@ impl ConfirmationAuthority for LiveConfirmation {
     }
 }
 
+/// Authenticate the caller before opening the bounded bootstrap socket.
 async fn upgrade(
     State(api): State<Arc<Api>>,
     headers: HeaderMap,
