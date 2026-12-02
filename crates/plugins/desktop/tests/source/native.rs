@@ -465,7 +465,23 @@ async fn known_session_reconnect_keeps_capture_resize_sequence_and_input_clock_r
         .iter()
         .position(|event| event["kind"] == 7)
         .expect("the new lane needs a decodable picture");
-    assert!(release < repair, "input must be released before reattach");
+    let parked = events
+        .iter()
+        .position(|event| event["kind"] == 11 && event["body"]["active"] == false)
+        .expect("relay loss must park encoding and withdraw resize authority");
+    let resumed = events
+        .iter()
+        .position(|event| event["kind"] == 11 && event["body"]["active"] == true)
+        .expect("the same capture must resume on reattach");
+    assert!(release < parked && parked < resumed && resumed < repair);
+    assert_eq!(
+        events[parked..repair]
+            .iter()
+            .filter(|event| event["kind"] == 3)
+            .count(),
+        0,
+        "reattaching must not give the helper a new viewer Size"
+    );
     assert!(events.iter().any(|event| event["kind"] == 4
         && event["body"]["x"] == 640.0
         && event["body"]["y"] == 360.0));

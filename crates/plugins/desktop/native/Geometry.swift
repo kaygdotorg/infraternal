@@ -107,8 +107,8 @@ final class WindowGeometry {
     private(set) var closed = false
     /// A rebuilt source follows native geometry until a fresh viewer Size grants ownership.
     private var resizeEnabled: Bool
-    /// Whether this source started passive (no resizing until a fresh viewer Size).
-    private let passive: Bool
+    /// Whether late Accessibility may enable resize without a fresh viewer Size.
+    private var passive: Bool
     /// Monotonic seconds of the last check for a late Accessibility grant; checks are once a second.
     private var accessibilityCheckedAt = -Double.infinity
     /// Frames where clicks may go: the window and its overlapping popups. Gaps between them are excluded.
@@ -209,6 +209,13 @@ final class WindowGeometry {
         // A viewer resize after a late Accessibility grant binds the window first, so it can follow (#615).
         bindAccessibilityIfGranted()
         try setOutput(size, activateResize: true)
+    }
+
+    /// Withdraws the last viewer's resize authority. An attach or late
+    /// Accessibility grant cannot restore it. A fresh viewer Size can.
+    func suspendResize() {
+        passive = true
+        resizeEnabled = false
     }
 
     /// Configures encoder dimensions and updates the capture rectangle at the current native frame.

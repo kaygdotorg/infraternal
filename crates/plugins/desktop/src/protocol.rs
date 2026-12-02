@@ -49,6 +49,8 @@ pub enum Kind {
     Congested = 9,
     /// Take or give up input control (body: `{"active": bool}`).
     Control = 10,
+    /// Attach or detach the viewer without stopping its capture.
+    Viewer = 11,
     /// Reply: the window and display inventory.
     Windows = 65,
     /// Reply: the actual captured area.
@@ -76,6 +78,7 @@ impl TryFrom<u8> for Kind {
             8 => Ok(Self::ReleaseInput),
             9 => Ok(Self::Congested),
             10 => Ok(Self::Control),
+            11 => Ok(Self::Viewer),
             65 => Ok(Self::Windows),
             66 => Ok(Self::Geometry),
             67 => Ok(Self::InputResult),
@@ -404,7 +407,7 @@ impl List {
 /// Validate commands before any native side effect.
 ///
 /// `payload` must be a JSON object shaped for `kind`: [`Start`], [`Size`],
-/// [`Input`], `{"active": bool}` for control, `{}` or `{"known_icons": [...]}`
+/// [`Input`], `{"active": bool}` for control or viewer changes, `{}` or `{"known_icons": [...]}`
 /// for a window list, or `{}` for the other argument-less requests. Reply kinds and video are never valid commands.
 /// # Errors
 /// Refuses response kinds as requests and invalid/malformed control bodies.
@@ -419,7 +422,7 @@ pub fn validate_command(kind: Kind, payload: &[u8]) -> io::Result<()> {
         Kind::Start => serde_json::from_slice::<Start>(payload)
             .map_err(|_| invalid())?
             .validate()?,
-        Kind::Control => {
+        Kind::Control | Kind::Viewer => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Control {

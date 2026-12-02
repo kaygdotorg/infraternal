@@ -251,7 +251,7 @@ private final class Session {
     /// Accessibility/event-posting access (see
     /// `RemoteControl.inject`); 5 stops; 6 refreshes geometry and stamps the time; 7 asks the surface
     /// capture for a keyframe; 8 lets go of held input; 9 reports congestion; 10 turns control on or
-    /// off.
+    /// off; 11 changes whether the capture has a viewer.
     func command(_ kind: UInt8, _ body: [String: Any]) throws -> (UInt8, [String: Any]) {
         switch kind {
         case 1: return (65,try inventory(knownIcons: body["known_icons"]))
@@ -321,6 +321,10 @@ private final class Session {
             guard geometry != nil || screen != nil, let active = body["active"] as? Bool else { throw HelperFailure.invalid }
             try control.setActive(active)
             return (68,["state":"on","control":active,"control_visible":control.controlVisible])
+        case 11:
+            guard let active = body["active"] as? Bool else { throw HelperFailure.invalid }
+            if !active { geometry?.suspendResize() }
+            return (68,["state":"on","viewer":active])
         case 9:
             // `kbit_s` is the server's measurement of the viewer's link, when it has one.
             let linkRate = (body["kbit_s"] as? Int).map { $0 * 1000 }

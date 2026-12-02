@@ -285,6 +285,14 @@ async fn serve_attachments(
             None,
         )
         .await?;
+        forward(
+            helper,
+            &mut pending,
+            Kind::Viewer,
+            br#"{"active":false}"#,
+            None,
+        )
+        .await?;
         if !matches!(
             detached(helper, leg, &mut pending, expires, false).await?,
             Detached::Ready
@@ -300,6 +308,14 @@ async fn serve_attachments(
             return Ok(());
         };
         *attachment = Some(next);
+        forward(
+            helper,
+            &mut pending,
+            Kind::Viewer,
+            br#"{"active":true}"#,
+            None,
+        )
+        .await?;
         // No delta from the detached interval can be decoded on the replacement lane.
         forward(helper, &mut pending, Kind::Keyframe, b"{}", None).await?;
     }

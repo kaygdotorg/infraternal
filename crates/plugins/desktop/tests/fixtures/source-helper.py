@@ -185,6 +185,8 @@ try:
                     gate.connect(gate_path)
                     assert gate.recv(1) == b"\x01"
             send(68, {"state": "on", "control": body["active"]})
+        elif kind == 11:
+            send(68, {"state": "on", "viewer": body["active"]})
         elif kind == 9:
             # This is a routing fixture, not a hardware/quality measurement.
             send(68, {"state": "on"})
