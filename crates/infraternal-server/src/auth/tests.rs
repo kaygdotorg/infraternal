@@ -3358,8 +3358,8 @@ async fn native_sign_in_security_invariants() {
     let second_tok = random();
     let expired_tok = random();
     sqlx::query(
-        "INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked,native_console) \
-         VALUES (?1,?4,'First',?5,0,1,1),(?2,?4,'Second',?5,0,1,1),(?3,?4,'Expired',?6,0,1,1)",
+        "INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked,native_console,login_sequence) \
+         VALUES (?1,?4,'First',?5,0,1,1,10),(?2,?4,'Second',?5,0,1,1,20),(?3,?4,'Expired',?6,0,1,1,30)",
     )
     .bind(hash(&first_tok))
     .bind(hash(&second_tok))
