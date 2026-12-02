@@ -1698,6 +1698,16 @@ async fn managed_host_removal_routes_cannot_start_a_writer_without_approval() {
         0,
     );
     let request = str_field(&reviewed, "request_id");
+    let live = f
+        .auth
+        .action_approvals
+        .browser_host_result(&f.auth, &f.session, request, NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        live["state"], "pending",
+        "a live browser request must not be lost"
+    );
     let start = f
         .auth
         .action_approvals
@@ -1870,4 +1880,62 @@ async fn completed_host_removals_leave_room_for_new_approvals() {
         .await
         .unwrap();
     assert_eq!(fresh, recovered);
+}
+
+/// The requested change and the approval refusal settle together.
+#[tokio::test]
+async fn scoped_host_refusal_finishes_the_requested_action_audit() {
+    use infraternal_plugin_api::authority::Surface;
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let host = owned_host(&f).await;
+    let key_hash = hash(&random());
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'fixture','[\"hosts:write\"]',?,?,?)")
+        .bind(&key_hash).bind(&f.user).bind(NOW).bind(NOW+DAY).bind(NOW+DAY)
+        .execute(&f.auth.pool).await.unwrap();
+    let audit_id: i64 = sqlx::query_scalar(
+        "INSERT INTO api_action_audit(key_id,person_id,action_id,target_id,state,occurred_at)
+         VALUES(?,?,'remote.host.remove',?,'pending',?) RETURNING id",
+    )
+    .bind(&key_hash)
+    .bind(&f.user)
+    .bind(host.to_string())
+    .bind(NOW)
+    .fetch_one(&f.auth.pool)
+    .await
+    .unwrap();
+    let key = crate::api_actions::AuthorizedKey {
+        key_id: key_hash,
+        person_id: f.user.clone(),
+        device: "fixture".to_owned(),
+    };
+    let answer = serde_json::to_value(
+        removal(&f)
+            .request_key_removal(&key, host, audit_id, Surface::Mcp, None, NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    f.auth
+        .action_approvals
+        .refuse(&f.auth, &f.session, str_field(&answer, "request_id"), NOW)
+        .await
+        .unwrap();
+    for after_sweep in [false, true] {
+        if after_sweep {
+            crate::api_actions::prune_audit(&f.auth.pool, NOW + 7200)
+                .await
+                .unwrap();
+        }
+        let row: (String, Option<String>) =
+            sqlx::query_as("SELECT state,result FROM api_action_audit WHERE id=?")
+                .bind(audit_id)
+                .fetch_one(&f.auth.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            row,
+            ("denied".to_owned(), Some("approval_refused".to_owned()))
+        );
+    }
 }

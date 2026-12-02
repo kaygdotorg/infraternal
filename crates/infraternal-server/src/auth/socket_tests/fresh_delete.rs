@@ -240,3 +240,111 @@ async fn mesh_delete_with_plugin_change(changes: &[bool]) {
         "D28 requires fresh passkey authority before deleting an enrolled host"
     );
 }
+
+/// Once the SQLite worker owns COMMIT, disable cannot mask the result or its notification.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn mesh_disable_preserves_an_accepted_deletion_commit() {
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    let now = crate::runtime::unix_seconds().unwrap();
+    sqlx::query("INSERT INTO mesh_nodes(id,name,public_key) VALUES (1,'protected-host',?)")
+        .bind([1_u8; 32].as_slice())
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let state = crate::websocket::WebSocketState::new(
+        f.auth.clone(),
+        f.auth.pool.clone(),
+        EmbeddedAgent::unavailable(),
+    )
+    .await
+    .unwrap();
+    let mesh = state.plugins.mesh_approval_runtime().unwrap();
+    let mut updates = mesh.service.subscribe();
+    let challenge = serde_json::to_value(
+        f.auth
+            .request_mesh_member_deletion(mesh, &f.session, 1, None, now)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let request = str_field(&challenge, "request_id");
+    let start = f
+        .auth
+        .action_approvals
+        .approval_start(&f.auth, &f.session, request, now)
+        .await
+        .unwrap();
+    let proof = f.software.login(&start, ORIGIN, true);
+    let removal = crate::auth::people_removal::PeopleRemoval::new(
+        crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
+        EmbeddedAgent::unavailable(),
+        crate::remote_runtime::RemoteHosts::default(),
+    );
+    let (committing, entered) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    {
+        let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut conn = f.auth.pool.acquire().await.unwrap();
+        let mut handle = conn.lock_handle().await.unwrap();
+        let updated = changed.clone();
+        handle.set_update_hook(move |row| {
+            if row.table == "mesh_nodes" {
+                updated.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+        let mut committing = Some(committing);
+        handle.set_commit_hook(move || {
+            if changed.swap(false, std::sync::atomic::Ordering::AcqRel)
+                && let Some(committing) = committing.take()
+            {
+                let _ = committing.send(());
+                return resume.recv_timeout(Duration::from_secs(5)).is_ok();
+            }
+            true
+        });
+    }
+    let auth = f.auth.clone();
+    let session = f.session.clone();
+    let request = request.to_owned();
+    let approval = tokio::spawn(async move {
+        auth.action_approvals
+            .approval_finish(
+                &auth,
+                &removal,
+                None,
+                &session,
+                &request,
+                str_field(&start, "ceremony"),
+                proof,
+                now,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    let disable = state.plugins.set_enabled("mesh", false);
+    tokio::pin!(disable);
+    let switch = futures_util::poll!(&mut disable);
+    // Give a detached writer an opportunity to observe retirement while COMMIT is held.
+    tokio::task::yield_now().await;
+    release.send(()).unwrap();
+    match switch {
+        std::task::Poll::Ready(result) => result.unwrap(),
+        std::task::Poll::Pending => disable.await.unwrap(),
+    }
+    let answer = approval.await.unwrap();
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM mesh_nodes")
+        .fetch_one(&f.auth.pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0, "the SQLite worker committed the removal");
+    let answer = answer.expect("disable masked a committed deletion");
+    assert_eq!(
+        updates.try_recv().unwrap().revision,
+        answer["revision"].as_i64().unwrap()
+    );
+}

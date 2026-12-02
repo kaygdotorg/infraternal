@@ -37,6 +37,16 @@ async fn publication_call(peer: &mut UnixStream, receive: &mut BytesMut) -> Byte
 
 #[tokio::test]
 async fn published_service_removal_checks_the_window_before_forwarding() {
+    exercise_publication_removal(false).await;
+}
+
+#[tokio::test]
+async fn publication_queued_at_the_node_cannot_outlive_the_window() {
+    exercise_publication_removal(true).await;
+}
+
+/// Exercise both the browser and the embedded node dispatch queues.
+async fn exercise_publication_removal(expire_in_node_queue: bool) {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
     sqlx::query("UPDATE sessions SET fresh=0 WHERE user_id=?")
@@ -45,14 +55,12 @@ async fn published_service_removal_checks_the_window_before_forwarding() {
         .await
         .unwrap();
     let (socket, mut peer) = UnixStream::pair().unwrap();
-    let state = crate::websocket::WebSocketState::new(
-        f.auth.clone(),
-        f.auth.pool.clone(),
-        EmbeddedAgent::from_test_socket(socket),
-    )
-    .await
-    .unwrap()
-    .with_plugin_descriptors(infraternal_agent::plugins::descriptors());
+    let agent = EmbeddedAgent::from_test_socket(socket);
+    let state =
+        crate::websocket::WebSocketState::new(f.auth.clone(), f.auth.pool.clone(), agent.clone())
+            .await
+            .unwrap()
+            .with_plugin_descriptors(infraternal_agent::plugins::descriptors());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -113,6 +121,43 @@ async fn published_service_removal_checks_the_window_before_forwarding() {
         .await
         .unwrap();
     let renewed_input: &[u8] = br#"{"target":"3001"}"#;
+    if expire_in_node_queue {
+        let resume = agent.pause_test_dispatch().await;
+        client_ws_send(&mut browser, 0, &unpublish(2, renewed_input)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !agent.has_queued_test_command() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        sqlx::query("UPDATE sessions SET fresh=0 WHERE user_id=?")
+            .bind(&f.user)
+            .execute(&f.auth.pool)
+            .await
+            .unwrap();
+        resume.send(()).unwrap();
+        let reply = tokio::select! {
+            _ = publication_call(&mut peer, &mut receive) => {
+                server.abort();
+                panic!("expired after browser admission but dispatched to the publication writer");
+            }
+            wire = read_client_frame(&mut browser) => wire,
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("no reply from node dispatch"),
+        };
+        let Frame::Result {
+            call_id: 2,
+            ok: false,
+            json,
+        } = decode_muxed_frame(&reply).unwrap().frame
+        else {
+            panic!("expected node dispatch to refuse");
+        };
+        let body: serde_json::Value = serde_json::from_slice(json).unwrap();
+        assert_eq!(body["code"], "proof_required");
+        server.abort();
+        return;
+    }
     client_ws_send(&mut browser, 0, &unpublish(2, renewed_input)).await;
     let forwarded = tokio::time::timeout(
         Duration::from_secs(5),
@@ -120,13 +165,46 @@ async fn published_service_removal_checks_the_window_before_forwarding() {
     )
     .await
     .unwrap();
-    server.abort();
+    let Frame::Call {
+        call_id,
+        action_id: "proxy.unpublish",
+        input_json,
+    } = decode_muxed_frame(&forwarded).unwrap().frame
+    else {
+        panic!("expected the renewed publication call");
+    };
+    assert_eq!(input_json, renewed_input);
+    leg_b_send(
+        &mut peer,
+        0,
+        &Frame::Result {
+            call_id,
+            ok: true,
+            json: br#"{"data":{"port":3001,"hostname":"service.example.test","public":false}}"#,
+        },
+    )
+    .await;
+    let reply = read_client_frame(&mut browser).await;
     assert!(matches!(
-        decode_muxed_frame(&forwarded).unwrap().frame,
-        Frame::Call {
-            action_id: "proxy.unpublish",
-            input_json,
+        decode_muxed_frame(&reply).unwrap().frame,
+        Frame::Result {
+            call_id: 2,
+            ok: true,
             ..
-        } if input_json == renewed_input
+        }
     ));
+    let rows: Vec<(Option<String>, String)> = sqlx::query_as(
+        "SELECT target_id,state FROM action_audit WHERE action_id='proxy.unpublish' AND minute IS NULL",
+    )
+    .fetch_all(&f.auth.pool)
+    .await
+    .unwrap();
+    server.abort();
+    assert_eq!(
+        rows,
+        [(
+            Some("service.example.test".to_owned()),
+            "complete".to_owned()
+        )]
+    );
 }

@@ -839,6 +839,27 @@ impl EmbeddedAgent {
         })
     }
 
+    /// Hold this fixture's dispatcher so callers can enqueue independently.
+    #[cfg(test)]
+    pub(crate) async fn pause_test_dispatch(&self) -> oneshot::Sender<()> {
+        let (entered, reached) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        assert!(
+            self.commands
+                .send(Command::TestDispatchBarrier { entered, resume })
+                .await
+                .is_ok()
+        );
+        assert!(reached.await.is_ok());
+        release
+    }
+
+    /// Observe queued work while the fixture's dispatcher is held.
+    #[cfg(test)]
+    pub(crate) fn has_queued_test_command(&self) -> bool {
+        self.commands.capacity() < self.commands.max_capacity()
+    }
+
     /// Build an embedded supervisor around an already-connected test socket.
     #[cfg(test)]
     pub(crate) fn from_test_socket(stream: UnixStream) -> Self {
@@ -885,6 +906,11 @@ struct PersonLogin {
 
 /// A request to the embedded agent actor, answered on its own reply channel.
 enum Command {
+    #[cfg(test)]
+    TestDispatchBarrier {
+        entered: oneshot::Sender<()>,
+        resume: oneshot::Receiver<()>,
+    },
     #[cfg(all(feature = "remote", feature = "ssh"))]
     InstalledRoute(oneshot::Sender<bool>),
     #[cfg(all(feature = "remote", feature = "ssh"))]
@@ -2162,6 +2188,12 @@ async fn process_command(
     pending: &mut HashMap<u32, PendingCall>,
 ) -> bool {
     match command {
+        #[cfg(test)]
+        Command::TestDispatchBarrier { entered, resume } => {
+            let _ = entered.send(());
+            let _ = resume.await;
+            true
+        }
         // The actor consumes this command before entering ordinary dispatch.
         #[cfg(all(feature = "remote", feature = "ssh"))]
         Command::RetireSsh(_) => false,
