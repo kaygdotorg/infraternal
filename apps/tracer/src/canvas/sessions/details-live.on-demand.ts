@@ -72,12 +72,13 @@ export function createLiveDetails(options: {
       const gone = target.kind === "host" && !facts && offline.has(cacheKey);
       // Mesh status belongs to this server host; never show it for a different added host's window.
       const mesh = server ? meshStatusSnapshot : undefined;
-      const browserMesh = (window as { __infraternalBrowserMeshPeer?: { path: "mesh" | "server" | "sleeping" } }).__infraternalBrowserMeshPeer;
-      const serverReach = browserMesh?.path === "mesh"
+      const browserMeshRoutes = (window as { __infraternalBrowserMeshRoutes?: Record<string, "mesh" | "server" | "sleeping"> }).__infraternalBrowserMeshRoutes;
+      const windowMeshPath = browserMeshRoutes?.[rec.model.id];
+      const serverReach = windowMeshPath === "mesh"
         ? "Mesh peer (WireGuard via relay)"
-        : browserMesh?.path === "sleeping"
+        : windowMeshPath === "sleeping"
           ? "Mesh peer (sleeping while hidden)"
-          : browserMesh?.path === "server"
+          : windowMeshPath === "server"
             ? "Through this server (mesh fallback)"
             : "Directly, over this connection";
       return detailsFacts({

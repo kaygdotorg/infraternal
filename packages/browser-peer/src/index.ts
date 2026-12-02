@@ -55,18 +55,33 @@ const REKEY_CHECK_MS = 120_000;
 /** One-shot follow-up delay after `poll_timer()` emits a rekey/keepalive packet (WireGuard REKEY_TIMEOUT). */
 const REKEY_RETRY_MS = 5_000;
 
-/** Handshake timeout covering relay admission, link notice, and WireGuard Noise exchange. */
+/** Maximum relay control frame payload size in bytes (`CONTROL_LINKED`: 1 + 16 + 4 = 21 B). */
+export const MAX_RELAY_CONTROL_BYTES = 21;
+/** Maximum relay datagram frame payload size in bytes (4-byte `linkId` + 1,500-byte MTU). */
+export const MAX_RELAY_DATAGRAM_BYTES = 1_504;
+/** Maximum reassembled leg-A message size in bytes (4 MiB, matching `infraternal-protocol`). */
+export const MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
+
+/** Handshake timeout covering WASM fetch, keygen, lease fetch, relay admission, and WireGuard Noise exchange. */
 const CONNECT_TIMEOUT_MS = 10_000;
 
 /** Response shape returned by `POST /v1/mesh/browser-lease`. */
 export interface BrowserLeaseResponse {
+  /** Base64-encoded wire bytes of the coordinator-signed browser relay lease. */
   lease: string;
+  /** Base64-encoded 16-byte unique lease identifier used in challenge signing. */
   lease_id: string;
+  /** Base64-encoded 16-byte opaque relay pair token linking browser and target node. */
   pair_token: string;
+  /** Base64-encoded 32-byte `WireGuard` public key of the target node. */
   server_wg_public_key: string;
+  /** Mesh IPv4 address assigned to this browser peer inside the `WireGuard` tunnel. */
   browser_ipv4: string;
+  /** Mesh IPv4 address of the target node inside the `WireGuard` tunnel. */
   server_ipv4: string;
+  /** Same-origin WebSocket path for the browser relay entrance. */
   relay_path: string;
+  /** Unix timestamp in seconds when the lease expires. */
   expires_at: number;
 }
 
@@ -106,8 +121,116 @@ export interface MeshPeerOptions {
   credentials?: RequestCredentials;
   /** Optional `fetch` implementation for extension or worker hosts. */
   fetchImpl?: typeof fetch;
-  /** Optional `AbortSignal` to cancel lease fetch, relay WebSocket admission, and Noise handshake immediately. */
+  /** Optional `AbortSignal` to cancel WASM fetch, lease fetch, relay admission, and Noise handshake immediately. */
   signal?: AbortSignal;
+  /** Optional overall deadline in milliseconds covering WASM fetch, lease fetch, and handshake (defaults to 10,000 ms). */
+  timeoutMs?: number;
+}
+
+/**
+ * Normalize a WebSocket close code into a valid browser `WebSocket.close()` code (`1000` or
+ * `4000..4999`) so tearing down the relay carrier never throws `InvalidAccessError` on `1006`
+ * or `1011` and leaves the underlying socket open.
+ */
+export function safeCloseCode(code: number): number {
+  if (code === 1000 || (Number.isInteger(code) && code >= 4000 && code <= 4999)) {
+    return code;
+  }
+  if (code === 1006) return 4006;
+  if (code === 1011) return 4011;
+  return 4000;
+}
+
+/**
+ * Convert an `ArrayBuffer` or `ArrayBufferView` (including cross-realm buffers from iframes or
+ * test runners) into a `Uint8Array<ArrayBuffer>`, or return `undefined` for non-binary payloads.
+ */
+export function toUint8Array(data: unknown): Uint8Array<ArrayBuffer> | undefined {
+  if (data instanceof ArrayBuffer) {
+    return new Uint8Array(data);
+  }
+  if (ArrayBuffer.isView(data)) {
+    const copy = new Uint8Array(data.byteLength);
+    copy.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+    return copy;
+  }
+  if (Object.prototype.toString.call(data) === "[object ArrayBuffer]") {
+    return new Uint8Array(data as ArrayBuffer);
+  }
+  return undefined;
+}
+
+/** Decoded relay stream frame returned by {@link parseRelayFrames}. */
+export interface ParsedRelayFrame {
+  /** Frame kind (`0x00` control or `0x01` datagram). */
+  kind: number;
+  /** Validated frame payload slice. */
+  body: Uint8Array<ArrayBuffer>;
+}
+
+/**
+ * Parse zero or more complete relay stream frames (`[kind: 1B][len: u16 BE][body]`) from `buf`,
+ * enforcing strict frame kind and size bounds (`<= 21 B` control, `4..=1504 B` datagram).
+ * Throws an `Error` immediately on any malformed frame so the caller can close the carrier.
+ */
+export function parseRelayFrames(buf: Uint8Array<ArrayBuffer>): {
+  frames: ParsedRelayFrame[];
+  remainder: Uint8Array<ArrayBuffer>;
+} {
+  const frames: ParsedRelayFrame[] = [];
+  let offset = 0;
+  while (offset + 3 <= buf.length) {
+    const kind = buf[offset]!;
+    const len = (buf[offset + 1]! << 8) | buf[offset + 2]!;
+    if (kind === FRAME_CONTROL) {
+      if (len === 0 || len > MAX_RELAY_CONTROL_BYTES) {
+        throw new Error(`Invalid relay control frame length: ${len}`);
+      }
+    } else if (kind === FRAME_DATAGRAM) {
+      if (len < 4 || len > MAX_RELAY_DATAGRAM_BYTES) {
+        throw new Error(`Invalid relay datagram frame length: ${len}`);
+      }
+    } else {
+      throw new Error(`Unknown relay frame kind: ${kind}`);
+    }
+    if (offset + 3 + len > buf.length) break;
+    frames.push({ kind, body: buf.slice(offset + 3, offset + 3 + len) });
+    offset += 3 + len;
+  }
+  const remainder = offset === buf.length ? new Uint8Array(0) : buf.slice(offset);
+  return { frames, remainder };
+}
+
+/** Compare two equal-length byte arrays in constant-length order. */
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a[i]! ^ b[i]!;
+  }
+  return diff === 0;
+}
+
+/** Race `promise` against `signal` so a caller's abort or deadline rejects immediately. */
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortError(signal));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(abortError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 /** Build an `AbortError` from `signal` for immediate handshake cancellation. */
@@ -126,15 +249,21 @@ let wasmModulePromise: Promise<InitOutput> | undefined;
 
 /**
  * Lazily load and instantiate the browser-peer WebAssembly module once per origin/worker.
- * Cleared on failure so a subsequent attempt can retry.
+ * Cleared on failure so a subsequent attempt can retry. Respects `signal` so a stalled WASM fetch
+ * cancels immediately under the caller's shared handshake deadline.
  */
 export function loadBrowserPeerWasm(
   wasmUrlOverride?: string | URL,
   fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
+  signal?: AbortSignal,
 ): Promise<InitOutput> {
+  throwIfAborted(signal);
   if (!wasmModulePromise) {
     const attempt = (async () => {
-      const response = await fetchImpl(String(wasmUrlOverride ?? wasmUrl));
+      const response = await fetchImpl(
+        String(wasmUrlOverride ?? wasmUrl),
+        signal ? { signal } : undefined,
+      );
       if (!response.ok) {
         throw new Error(`Failed to fetch browser mesh WASM: ${response.status}`);
       }
@@ -145,7 +274,7 @@ export function loadBrowserPeerWasm(
       if (wasmModulePromise === attempt) wasmModulePromise = undefined;
     });
   }
-  return wasmModulePromise;
+  return raceWithSignal(wasmModulePromise, signal);
 }
 
 /** Encode bytes to standard base64 without logging or leaking key material. */
@@ -210,17 +339,26 @@ function encodeRelayFrame(kind: number, payload: Uint8Array): Uint8Array<ArrayBu
  * the authenticated WSS relay. Plugs directly into `MuxConnection` via `socketFactory`.
  */
 export class MeshPeerSocket {
+  /** WebSocket readyState constant: connecting. */
   static readonly CONNECTING = 0;
+  /** WebSocket readyState constant: open. */
   static readonly OPEN = 1;
+  /** WebSocket readyState constant: closing. */
   static readonly CLOSING = 2;
+  /** WebSocket readyState constant: closed. */
   static readonly CLOSED = 3;
 
+  /** WebSocket-compatible binary payload type (always `"arraybuffer"`). */
   binaryType: BinaryType = "arraybuffer";
+  /** Current WebSocket-compatible lifecycle state. */
   readyState: number = MeshPeerSocket.OPEN;
   private _onopen: ((event: Event) => void) | null = null;
   private openFired = false;
+  /** Callback invoked for each decrypted leg-A application message. */
   onmessage: ((event: MessageEvent<ArrayBuffer>) => void) | null = null;
+  /** Callback invoked once when the tunnel closes. */
   onclose: ((event: CloseEvent) => void) | null = null;
+  /** Callback invoked when the underlying relay WebSocket reports an error. */
   onerror: ((event: Event) => void) | null = null;
 
   /** Callback invoked when the encrypted tunnel is open; fires immediately if attached after open. */
@@ -261,10 +399,12 @@ export class MeshPeerSocket {
     >,
     initialPending: Uint8Array<ArrayBuffer>,
   ) {
-    this.relayWs.onmessage = (event: MessageEvent<ArrayBuffer>) => {
-      if (this.closed || this.sleeping || !(event.data instanceof ArrayBuffer)) return;
+    this.relayWs.onmessage = (event: MessageEvent<unknown>) => {
+      if (this.closed || this.sleeping) return;
+      const bytes = toUint8Array(event.data);
+      if (!bytes) return;
       this.wsFramesRx += 1;
-      this.ingestRelayBytes(new Uint8Array(event.data));
+      this.ingestRelayBytes(bytes);
     };
     this.relayWs.onclose = (event: CloseEvent) => {
       if (this.sleeping) return;
@@ -352,7 +492,7 @@ export class MeshPeerSocket {
         this.armOneShotTimer(REKEY_RETRY_MS);
       }
     } catch {
-      this.close(1011, "wireguard timer failure");
+      this.close(4011, "wireguard timer failure");
     }
   }
 
@@ -389,16 +529,22 @@ export class MeshPeerSocket {
     this.armOneShotTimer(REKEY_CHECK_MS);
   }
 
-  /** Close the relay WebSocket and free WASM peer and key memory. */
+  /** Close the relay WebSocket using a valid browser close code and free WASM peer and key memory. */
   close(code = 1000, reason = ""): void {
     if (this.closed) return;
     this.readyState = MeshPeerSocket.CLOSING;
+    const wireCode = safeCloseCode(code);
     try {
-      this.relayWs.close(code, reason);
+      this.relayWs.close(wireCode, reason);
     } catch {
-      // Ignore invalid close codes during teardown.
+      // Fallback to 1000 if the host WebSocket rejects even a normalized code.
+      try {
+        this.relayWs.close(1000, reason);
+      } catch {
+        // Ignore teardown errors.
+      }
     }
-    this.finishClose(code, reason);
+    this.finishClose(wireCode, reason);
   }
 
   /** Wrap one WireGuard datagram with the 4-byte relay `linkId` and send as a relay Datagram frame. */
@@ -412,26 +558,35 @@ export class MeshPeerSocket {
     this.relayWs.send(encodeRelayFrame(FRAME_DATAGRAM, payload));
   }
 
-  /** Parse relay stream frames from `chunk` and route WireGuard datagrams to GotaTun. */
+  /** Parse relay stream frames from `chunk` with strict bounds and route WireGuard datagrams to GotaTun. */
   private ingestRelayBytes(chunk: Uint8Array<ArrayBuffer>): void {
     this.rxBuf = this.rxBuf.length === 0 ? chunk : concat(this.rxBuf, chunk);
-    let offset = 0;
-    while (offset + 3 <= this.rxBuf.length) {
-      const kind = this.rxBuf[offset]!;
-      const len = (this.rxBuf[offset + 1]! << 8) | this.rxBuf[offset + 2]!;
-      if (offset + 3 + len > this.rxBuf.length) break;
-      const body = this.rxBuf.subarray(offset + 3, offset + 3 + len);
-      offset += 3 + len;
+    let parsed: { frames: ParsedRelayFrame[]; remainder: Uint8Array<ArrayBuffer> };
+    try {
+      parsed = parseRelayFrames(this.rxBuf);
+    } catch {
+      this.close(4002, "malformed relay frame");
+      return;
+    }
+    this.rxBuf = parsed.remainder;
+    for (const { kind, body } of parsed.frames) {
+      if (this.closed || this.sleeping) return;
       if (kind === FRAME_CONTROL) {
-        if (body.length >= 1 && body[0] === CONTROL_UNLINKED) {
+        if (body[0] === CONTROL_UNLINKED) {
           this.close(1000, "relay peer unlinked");
           return;
         }
-      } else if (kind === FRAME_DATAGRAM && body.length > 4) {
-        this.handleWgDatagram(body.subarray(4));
+      } else if (kind === FRAME_DATAGRAM) {
+        const frameLinkId = new DataView(body.buffer, body.byteOffset, 4).getUint32(0, false);
+        if (frameLinkId !== this.linkId) {
+          this.close(4002, "relay link id mismatch");
+          return;
+        }
+        if (body.length > 4) {
+          this.handleWgDatagram(body.subarray(4));
+        }
       }
     }
-    this.rxBuf = offset === this.rxBuf.length ? new Uint8Array(0) : this.rxBuf.slice(offset);
   }
 
   /** Decrypt one incoming WireGuard datagram and dispatch outbound control packets or leg-A messages. */
@@ -440,7 +595,7 @@ export class MeshPeerSocket {
     try {
       encoded = this.peer.receive_datagram(ciphertext);
     } catch {
-      this.close(1011, "wireguard decrypt failure");
+      this.close(4011, "wireguard decrypt failure");
       return;
     }
     let offset = 0;
@@ -498,32 +653,47 @@ export class MeshPeerSocket {
  * or the WireGuard handshake fails so the caller can fall back to `/v1/ws`.
  */
 export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise<MeshPeerSocket> {
-  const { signal } = options;
-  throwIfAborted(signal);
-  const fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
-  const wasm = await loadBrowserPeerWasm(options.wasmUrl, fetchFn);
-  throwIfAborted(signal);
-  const origin = options.serverOrigin ?? (typeof location !== "undefined" ? location.origin : "");
-  const leasePath = options.leasePath ?? "/v1/mesh/browser-lease";
-  const leaseUrl = origin ? new URL(leasePath, origin).toString() : leasePath;
-  const credentials = options.credentials ?? (options.serverOrigin ? "include" : "same-origin");
+  const timeoutMs = options.timeoutMs ?? CONNECT_TIMEOUT_MS;
+  const combinedController = new AbortController();
+  const onExternalAbort = (): void => {
+    combinedController.abort(abortError(options.signal));
+  };
+  if (options.signal?.aborted) {
+    throw abortError(options.signal);
+  }
+  options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+  const deadlineTimer = globalThis.setTimeout(() => {
+    combinedController.abort(new Error("Browser mesh handshake timed out"));
+  }, timeoutMs);
+  const signal = combinedController.signal;
 
-  // Generate a non-extractable Ed25519 signing key for the relay challenge proof.
-  const signKeyPair = (await crypto.subtle.generateKey(
-    { name: "Ed25519" },
-    false,
-    ["sign", "verify"],
-  )) as CryptoKeyPair;
-  const signPubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", signKeyPair.publicKey));
-  throwIfAborted(signal);
-
-  // Generate the WireGuard X25519 key inside WASM (private key never leaves WASM).
-  const localKey = new LocalKey();
-  const wgPubRaw = localKey.public_bytes();
-
+  let localKey: LocalKey | undefined;
   let peer: BrowserPeer | undefined;
   let ws: WebSocket | undefined;
   try {
+    throwIfAborted(signal);
+    const fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    const wasm = await loadBrowserPeerWasm(options.wasmUrl, fetchFn, signal);
+    throwIfAborted(signal);
+    const origin = options.serverOrigin ?? (typeof location !== "undefined" ? location.origin : "");
+    const leasePath = options.leasePath ?? "/v1/mesh/browser-lease";
+    const leaseUrl = origin ? new URL(leasePath, origin).toString() : leasePath;
+    const credentials = options.credentials ?? (options.serverOrigin ? "include" : "same-origin");
+
+    // Generate a non-extractable Ed25519 signing key for the relay challenge proof.
+    const signKeyPair = (await raceWithSignal(
+      crypto.subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"]) as Promise<CryptoKeyPair>,
+      signal,
+    ));
+    const signPubRaw = new Uint8Array(
+      await raceWithSignal(crypto.subtle.exportKey("raw", signKeyPair.publicKey), signal),
+    );
+    throwIfAborted(signal);
+
+    // Generate the WireGuard X25519 key inside WASM (private key never leaves WASM).
+    localKey = new LocalKey();
+    const wgPubRaw = localKey.public_bytes();
+
     // 1. Request a short-lived signed lease from the coordinator for this signed-in session.
     const leaseStart = performance.now();
     const leaseResp = await fetchFn(leaseUrl, {
@@ -534,12 +704,12 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
         wg_public_key: toBase64(wgPubRaw),
         sign_public_key: toBase64(signPubRaw),
       }),
-      ...(signal ? { signal } : {}),
+      signal,
     });
     if (!leaseResp.ok) {
       throw new Error(`Browser mesh lease refused (${leaseResp.status})`);
     }
-    const leaseData = (await leaseResp.json()) as BrowserLeaseResponse;
+    const leaseData = (await raceWithSignal(leaseResp.json(), signal)) as BrowserLeaseResponse;
     throwIfAborted(signal);
     const leaseMs = performance.now() - leaseStart;
 
@@ -586,7 +756,7 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
     );
   } catch (error) {
     try {
-      ws?.close();
+      ws?.close(1000, "handshake failed");
     } catch {
       // Ignore teardown errors.
     }
@@ -596,11 +766,14 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
       // Ignore teardown errors.
     }
     try {
-      localKey.free();
+      localKey?.free();
     } catch {
       // Ignore teardown errors.
     }
     throw error;
+  } finally {
+    globalThis.clearTimeout(deadlineTimer);
+    options.signal?.removeEventListener("abort", onExternalAbort);
   }
 }
 
@@ -633,13 +806,8 @@ function driveRelayAndWireGuardHandshake(
     };
 
     const cleanup = (): void => {
-      globalThis.clearTimeout(timeoutId);
       signal?.removeEventListener("abort", onAbort);
     };
-
-    const timeoutId = globalThis.setTimeout(() => {
-      fail(new Error("Browser mesh handshake timed out"));
-    }, CONNECT_TIMEOUT_MS);
 
     const fail = (error: Error): void => {
       if (settled) return;
@@ -672,9 +840,11 @@ function driveRelayAndWireGuardHandshake(
     ws.onerror = () => fail(new Error("Browser relay WebSocket error"));
     ws.onclose = (event) => fail(new Error(`Browser relay closed (${event.code})`));
 
-    ws.onmessage = (event: MessageEvent<ArrayBuffer>) => {
-      if (settled || !(event.data instanceof ArrayBuffer)) return;
-      buf = buf.length === 0 ? new Uint8Array(event.data) : concat(buf, new Uint8Array(event.data));
+    ws.onmessage = (event: MessageEvent<unknown>) => {
+      if (settled) return;
+      const bytes = toUint8Array(event.data);
+      if (!bytes) return;
+      buf = buf.length === 0 ? bytes : concat(buf, bytes);
       void advance();
     };
 
@@ -723,15 +893,28 @@ function driveRelayAndWireGuardHandshake(
           }
 
           if (phase === "linking") {
-            if (buf.length < 3) return;
-            const kind = buf[0]!;
-            const len = (buf[1]! << 8) | buf[2]!;
-            if (buf.length < 3 + len) return;
-            const body = buf.slice(3, 3 + len);
-            buf = buf.slice(3 + len);
-            if (kind === FRAME_CONTROL && body.length === 21 && body[0] === CONTROL_LINKED) {
-              const view = new DataView(body.buffer, body.byteOffset + 17, 4);
+            const parsed = parseRelayFrames(buf);
+            if (parsed.frames.length === 0) return;
+            const frame = parsed.frames[0]!;
+            const rest = parsed.frames.slice(1);
+            buf = rest.length === 0
+              ? parsed.remainder
+              : concat(...rest.map((f) => encodeRelayFrame(f.kind, f.body)), parsed.remainder);
+            if (
+              frame.kind === FRAME_CONTROL &&
+              frame.body.length === 21 &&
+              frame.body[0] === CONTROL_LINKED
+            ) {
+              if (!bytesEqual(frame.body.subarray(1, 17), pairToken)) {
+                fail(new Error("Relay Linked notice pair token mismatch"));
+                return;
+              }
+              const view = new DataView(frame.body.buffer, frame.body.byteOffset + 17, 4);
               linkId = view.getUint32(0, false);
+              if (linkId === 0) {
+                fail(new Error("Relay assigned zero link ID"));
+                return;
+              }
               phase = "wg";
               wgStart = performance.now();
               const initDatagram = peer.initiate();
@@ -744,14 +927,20 @@ function driveRelayAndWireGuardHandshake(
           }
 
           if (phase === "wg") {
-            if (buf.length < 3) return;
-            const kind = buf[0]!;
-            const len = (buf[1]! << 8) | buf[2]!;
-            if (buf.length < 3 + len) return;
-            const body = buf.slice(3, 3 + len);
-            buf = buf.slice(3 + len);
-            if (kind !== FRAME_DATAGRAM || body.length <= 4) continue;
-            const encoded = peer.receive_datagram(body.subarray(4));
+            const parsed = parseRelayFrames(buf);
+            if (parsed.frames.length === 0) return;
+            const frame = parsed.frames[0]!;
+            const rest = parsed.frames.slice(1);
+            buf = rest.length === 0
+              ? parsed.remainder
+              : concat(...rest.map((f) => encodeRelayFrame(f.kind, f.body)), parsed.remainder);
+            if (frame.kind !== FRAME_DATAGRAM || frame.body.length <= 4) continue;
+            const frameLinkId = new DataView(frame.body.buffer, frame.body.byteOffset, 4).getUint32(0, false);
+            if (frameLinkId !== linkId) {
+              fail(new Error("Relay datagram link ID mismatch during handshake"));
+              return;
+            }
+            const encoded = peer.receive_datagram(frame.body.subarray(4));
             let offset = 0;
             let sentReply = false;
             while (offset < encoded.length) {

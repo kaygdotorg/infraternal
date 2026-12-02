@@ -36,23 +36,79 @@ export interface BrowserMeshPeerStatus {
 declare global {
   interface Window {
     __infraternalBrowserMeshPeer?: BrowserMeshPeerStatus;
+    __infraternalBrowserMeshRoutes?: Record<string, BrowserMeshPath>;
+  }
+}
+
+/** Options for {@link connectBrowserMeshMux}. */
+export interface ConnectBrowserMeshOptions {
+  /** Terminal window identifier used to scope Connection Details route labels per terminal. */
+  windowId: string;
+  /** Optional `AbortSignal` to cancel an in-flight first join immediately on hide or dispose. */
+  signal?: AbortSignal;
+}
+
+/** Format the Connection Details reach label for one terminal window given its optional mesh path. */
+export function formatBrowserMeshReach(path: BrowserMeshPath | undefined): string {
+  if (path === "mesh") return "Mesh peer (WireGuard via relay)";
+  if (path === "sleeping") return "Mesh peer (sleeping while hidden)";
+  if (path === "server") return "Through this server (mesh fallback)";
+  return "Directly, over this connection";
+}
+
+/** Update the per-terminal route map entry for `windowId`. */
+function setWindowRoute(windowId: string, path: BrowserMeshPath | undefined): void {
+  if (typeof window === "undefined") return;
+  const routes = (window.__infraternalBrowserMeshRoutes ??= {});
+  if (path === undefined) {
+    delete routes[windowId];
+  } else {
+    routes[windowId] = path;
   }
 }
 
 /**
  * Establish a browser mesh peer tunnel and wrap it in a dedicated `MuxConnection` for one
- * terminal session. Manages hidden-tab sleep/wake and silent fallback to `/v1/ws`.
+ * terminal session. Manages hidden-tab sleep/wake, per-terminal route reporting, and silent
+ * fallback to `/v1/ws`.
  */
-export async function connectBrowserMeshMux(): Promise<{
+export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions): Promise<{
   connection: MuxConnection;
   socket: MeshPeerSocket;
   dispose(): void;
 }> {
-  let currentSocket: MeshPeerSocket = await openMeshPeerSocket();
+  const { windowId, signal } = options;
+  if (typeof document !== "undefined" && document.hidden) {
+    throw new DOMException("Browser mesh peer does not join while tab is hidden", "AbortError");
+  }
+  const joinController = new AbortController();
+  const onExternalAbort = (): void => joinController.abort(signal?.reason);
+  if (signal?.aborted) {
+    throw new DOMException("Browser mesh join aborted", "AbortError");
+  }
+  signal?.addEventListener("abort", onExternalAbort, { once: true });
+  const onHideDuringJoin = (): void => {
+    if (document.hidden) joinController.abort(new DOMException("Tab hidden during mesh join", "AbortError"));
+  };
+  document.addEventListener("visibilitychange", onHideDuringJoin, { capture: true });
+
+  let currentSocket: MeshPeerSocket;
+  try {
+    currentSocket = await openMeshPeerSocket({ signal: joinController.signal });
+  } finally {
+    document.removeEventListener("visibilitychange", onHideDuringJoin, { capture: true });
+    signal?.removeEventListener("abort", onExternalAbort);
+  }
   let nextMeshSocket: MeshPeerSocket | undefined = currentSocket;
   let disposed = false;
   let wakeAbort: AbortController | undefined;
   let lastReturnMs: number | undefined;
+
+  const setPath = (path: BrowserMeshPath): void => {
+    status.active = path === "mesh";
+    status.path = path;
+    setWindowRoute(windowId, path);
+  };
 
   const status: BrowserMeshPeerStatus = {
     active: true,
@@ -61,23 +117,22 @@ export async function connectBrowserMeshMux(): Promise<{
     metrics: () => currentSocket.metrics(),
     simulateMeshDrop: () => {
       if (status.path === "mesh") {
-        currentSocket.close(1006, "simulated mesh drop");
+        currentSocket.close(4006, "simulated mesh drop");
       }
     },
   };
+  setWindowRoute(windowId, "mesh");
 
   const connection = new MuxConnection({
     socketFactory: () => {
       if (nextMeshSocket) {
         const sock = nextMeshSocket;
         nextMeshSocket = undefined;
-        status.active = true;
-        status.path = "mesh";
+        setPath("mesh");
         return sock as unknown as WebSocket;
       }
       // Mesh path failed while visible/typing: fall back silently to `/v1/ws` (D422).
-      status.active = false;
-      status.path = "server";
+      setPath("server");
       const protocol = location.protocol === "https:" ? "wss:" : "ws:";
       return new WebSocket(`${protocol}//${location.host}/v1/ws`);
     },
@@ -92,8 +147,7 @@ export async function connectBrowserMeshMux(): Promise<{
       }
       if (status.path === "mesh") {
         // Put the WireGuard peer to sleep: zero timers and zero WS frames while hidden.
-        status.active = false;
-        status.path = "sleeping";
+        setPath("sleeping");
         currentSocket.sleep();
       }
     } else if (status.path === "sleeping" && !wakeAbort) {
@@ -119,8 +173,7 @@ export async function connectBrowserMeshMux(): Promise<{
         if (disposed || document.hidden || controller.signal.aborted) return;
         // Mesh wake failed: fall back silently to `/v1/ws`.
         nextMeshSocket = undefined;
-        status.active = false;
-        status.path = "server";
+        setPath("server");
         sleepingSocket.notifyWakeClose();
         connection.connectNow();
       });
@@ -138,6 +191,7 @@ export async function connectBrowserMeshMux(): Promise<{
       wakeAbort?.abort();
       wakeAbort = undefined;
       document.removeEventListener("visibilitychange", onVisibilityChange, { capture: true });
+      setWindowRoute(windowId, undefined);
       if (window.__infraternalBrowserMeshPeer === status) {
         delete window.__infraternalBrowserMeshPeer;
       }

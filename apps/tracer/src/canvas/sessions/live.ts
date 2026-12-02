@@ -266,6 +266,8 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
     private conn: MuxConnection | undefined;
     /** Cleanup callback when this window owns the slice-1 browser mesh peer connection. */
     private disposeMesh: (() => void) | undefined;
+    /** Abort controller cancelling an in-flight initial mesh join if this window disposes or hides. */
+    private meshJoinAbort: AbortController | undefined;
 
     /** Opens the terminal client for this window (loading it on demand) and wires its hooks: attach, output, disconnects, exit, refusals and session ids. */
     private async start(): Promise<void> {
@@ -322,13 +324,28 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
       };
       // Reserved before the module loads: windows restored together all ask now, and each must count against its socket.
       let terminalConn: MuxConnection = this.conn = pool && !this.disposed ? pool.acquire() : connection;
+      // Load the terminal module concurrently so a slow or failing mesh join never stalls module load.
+      const terminalModulePromise = import("../../terminal");
       // Opt-in browser mesh peer path (Settings → Developer, off by default, D163, #580):
-      // attempts one WireGuard-encrypted terminal over the relay and falls back to /v1/ws on any failure.
-      if (isBrowserMeshPeerEnabled() && !meshTerminalActive && !this.model.hostId && !this.model.sessionId && !this.disposed) {
+      // attempts one WireGuard-encrypted terminal over the relay while visible and falls back to /v1/ws on any failure.
+      if (
+        isBrowserMeshPeerEnabled() &&
+        !document.hidden &&
+        !meshTerminalActive &&
+        !this.model.hostId &&
+        !this.model.sessionId &&
+        !this.disposed
+      ) {
         meshTerminalActive = true;
+        const joinAbort = new AbortController();
+        this.meshJoinAbort = joinAbort;
         try {
           const { connectBrowserMeshMux } = await import("../../browser-peer.on-demand");
-          const mesh = await connectBrowserMeshMux();
+          const mesh = await connectBrowserMeshMux({
+            windowId: this.model.id,
+            signal: joinAbort.signal,
+          });
+          if (this.meshJoinAbort === joinAbort) this.meshJoinAbort = undefined;
           if (this.disposed) {
             mesh.dispose();
             meshTerminalActive = false;
@@ -338,14 +355,15 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
           terminalConn = mesh.connection;
           this.disposeMesh = () => { mesh.dispose(); meshTerminalActive = false; };
         } catch {
+          if (this.meshJoinAbort === joinAbort) this.meshJoinAbort = undefined;
           meshTerminalActive = false;
         }
       }
-      // Capture before the dynamic import too: typing into another surface
+      // Capture before awaiting the terminal module: typing into another surface
       // while the terminal module loads must cancel restore focus permanently.
       const focusIntent = captureFocusIntent(document);
       try {
-        const { TerminalClient } = await import("../../terminal");
+        const { TerminalClient } = await terminalModulePromise;
         if (this.disposed) return;
         const client = await TerminalClient.open({
           // Only the currently selected window may take initial focus. open()
@@ -458,6 +476,8 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
       if (active === this) { active = undefined; core.setActiveTerminal(undefined); }
       this.unregister?.();
       if (pool && this.conn) { pool.release(this.conn); this.conn = undefined; }
+      this.meshJoinAbort?.abort();
+      this.meshJoinAbort = undefined;
       this.disposeMesh?.();
       this.disposeMesh = undefined;
       this.client?.dispose();
