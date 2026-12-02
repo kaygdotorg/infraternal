@@ -618,7 +618,7 @@ impl Admission for Admitted {
     }
 
     fn note_refusal(&self, refusal: Refusal) {
-        let _ = self.note(Err(refusal));
+        let _ = self.note::<()>(Err(refusal));
     }
 
     fn recheck<'a>(&'a self, grant: &'a dyn Grant) -> Operation<'a, Result<(), Refusal>> {

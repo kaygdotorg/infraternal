@@ -1943,14 +1943,27 @@ async fn scoped_host_refusal_finishes_the_requested_action_audit() {
 /// Revoking the requester session during a browser host wait wakes immediately and frees the permit.
 #[tokio::test]
 async fn browser_host_wait_wakes_on_revocation_and_frees_permit() {
+    use infraternal_plugin_api::authority::Surface;
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let host = owned_host(&f).await;
     f.auth.set_test_http_time(NOW);
-    let reviewed = removal(&f)
-        .request_browser_removal(&f.user, &f.session, host, true, NOW)
-        .await
-        .unwrap();
+    let service = removal(&f);
+    let dry_run = service.start(&f.session, host, true, NOW).await.unwrap();
+    let reviewed = serde_json::to_value(
+        service
+            .request_browser_removal(
+                &f.session,
+                host,
+                Some(str_field(&dry_run, "review")),
+                Surface::Web,
+                None,
+                NOW,
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     let request = str_field(&reviewed, "request_id").to_owned();
     let permits_before = f.auth.join_approval_waiters.available_permits();
     let waiter = tokio::spawn({
@@ -1984,14 +1997,27 @@ async fn browser_host_wait_wakes_on_revocation_and_frees_permit() {
 /// Under a paused clock, a browser host wait caps at 15 s and returns the final receipt past deadline.
 #[tokio::test]
 async fn browser_host_wait_returns_on_deadline_under_paused_clock() {
+    use infraternal_plugin_api::authority::Surface;
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let host = owned_host(&f).await;
     f.auth.set_test_http_time(NOW);
-    let reviewed = removal(&f)
-        .request_browser_removal(&f.user, &f.session, host, true, NOW)
-        .await
-        .unwrap();
+    let service = removal(&f);
+    let dry_run = service.start(&f.session, host, true, NOW).await.unwrap();
+    let reviewed = serde_json::to_value(
+        service
+            .request_browser_removal(
+                &f.session,
+                host,
+                Some(str_field(&dry_run, "review")),
+                Surface::Web,
+                None,
+                NOW,
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     let request = str_field(&reviewed, "request_id").to_owned();
     let permits_before = f.auth.join_approval_waiters.available_permits();
     tokio::time::pause();

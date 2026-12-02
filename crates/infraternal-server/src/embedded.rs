@@ -717,7 +717,10 @@ impl EmbeddedAgent {
     ) -> Result<Vec<u8>, AgentError> {
         if action_id.len() > 128 || input_json.len() > infraternal_plugin_api::MAX_ACTION_BYTES {
             if let Some(checked) = publication {
-                checked.admission.finish(Err("publish removal failed")).await;
+                checked
+                    .admission
+                    .finish(Err("publish removal failed"))
+                    .await;
             }
             return Err(AgentError::Rejected);
         }
