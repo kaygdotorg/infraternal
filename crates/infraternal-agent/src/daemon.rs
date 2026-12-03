@@ -1519,9 +1519,12 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
     let mut events = plugins
         .as_ref()
         .map(crate::plugin_control::Registry::subscribe);
+    #[cfg(feature = "mesh")]
     let mut relay_wakes = plugins
         .as_ref()
-        .and_then(crate::plugin_control::Registry::relay_wakes);
+        .map(crate::plugin_control::Registry::relay_wakes);
+    #[cfg(not(feature = "mesh"))]
+    let mut relay_wakes = None::<tokio::sync::broadcast::Receiver<infraternal_protocol::RelayWake>>;
     let mut plugin_calls = plugins
         .as_ref()
         .map(|plugins| crate::plugin_control::Control::new(plugins.clone()));

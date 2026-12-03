@@ -504,13 +504,11 @@ impl Registry {
     }
 
     /// Use a separate lane so private mesh payloads never appear in public plugin events.
+    #[cfg(feature = "mesh")]
     pub(crate) fn relay_wakes(
         &self,
-    ) -> Option<tokio::sync::broadcast::Receiver<infraternal_protocol::RelayWake>> {
-        #[cfg(feature = "mesh")]
-        return Some(self.relay_wakes.subscribe());
-        #[cfg(not(feature = "mesh"))]
-        None
+    ) -> tokio::sync::broadcast::Receiver<infraternal_protocol::RelayWake> {
+        self.relay_wakes.subscribe()
     }
 
     /// Queue a coordinator wake without waiting on the plugin worker or sending a reply.

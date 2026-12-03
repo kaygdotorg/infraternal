@@ -124,7 +124,7 @@ async fn watch(
                 if let Some(deadline) = deadline {
                     tokio::time::sleep_until(deadline).await;
                 } else {
-                    std::future::pending().await
+                    std::future::pending::<()>().await;
                 }
             } => {
                 let now = Instant::now();
@@ -219,7 +219,7 @@ fn accept_answer(pending: &mut BTreeMap<NodeId, Pending>, packet: &DirectPacket)
     node.is_some_and(|node| pending.remove(&node).is_some())
 }
 
-/// Kernel WireGuard cannot answer probes itself. GotaTun's existing response path stays
+/// Kernel `WireGuard` cannot answer probes itself. `GotaTun`'s existing response path stays
 /// the sole responder there. Answer only to an endpoint of an installed, accessible peer.
 fn respond(owner: &Arc<Mutex<Owner>>, seam: &DirectSeam, source: SocketAddr, challenge: u64) {
     let permitted = OwnerUpdater(owner.clone()).with_node(|node| {

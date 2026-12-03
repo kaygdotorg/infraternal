@@ -77,7 +77,7 @@ impl Coordinator {
                         let _ = timeout(PAIR_INTERVAL, self.forward(&store, &*channel, wake)).await;
                     }
                 }
-                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Lagged(_)) => {}
                 Err(RecvError::Closed) => return,
             }
         }

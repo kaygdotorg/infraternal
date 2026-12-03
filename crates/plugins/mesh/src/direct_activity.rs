@@ -153,7 +153,7 @@ pub(crate) async fn next(listener: &Listener, buffer: &mut [u8]) -> io::Result<V
             Err(error) if error.raw_os_error() == Some(nix::libc::ENOBUFS) => continue,
             result => result?,
         };
-        if !sender.is_some_and(|sender| sender.pid() == 0) || length >= buffer.len() {
+        if sender.is_none_or(|sender| sender.pid() != 0) || length >= buffer.len() {
             continue;
         }
         if let Ok(peers) = decode(&buffer[..length], listener.group) {
@@ -203,6 +203,6 @@ mod tests {
         let mut wire = Vec::new();
         netlink::append_request(&mut wire, NFLOG_PACKET, 0, 0, &payload).unwrap();
         assert_eq!(decode(&wire, 0xa001).unwrap(), vec![NodeId(42)]);
-        assert!(decode(&wire, 0xa002).unwrap().is_empty());
+        assert_eq!(decode(&wire, 0xa002).unwrap(), Vec::<NodeId>::new());
     }
 }

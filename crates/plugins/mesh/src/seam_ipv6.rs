@@ -78,7 +78,7 @@ impl DirectSeam {
 }
 
 impl V6 {
-    /// Linux sets HDRINCL when IPPROTO_RAW is chosen. UDP header fields stay
+    /// Linux sets `HDRINCL` when `IPPROTO_RAW` is chosen. UDP header fields stay
     /// in our packet, including the engine's source port.
     fn open(port: u16, magic: [u8; 4], mask: u32) -> io::Result<Self> {
         let raw = Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::from(IPPROTO_RAW)))?;
