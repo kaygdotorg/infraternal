@@ -16,14 +16,42 @@
 
   outputs = { self, nixpkgs, rust-overlay }:
     let
+      # Use the security release while nixpkgs-unstable still packages 1.4.4.
+      bunSecurityRelease = final: prev: {
+        bun = prev.bun.overrideAttrs (_: rec {
+          version = "1.4.5";
+          src = let
+            sources = {
+              aarch64-darwin = {
+                asset = "darwin-aarch64";
+                hash = "sha256-tda8LhPK8U5XyJZh6J79Bz/xYWW0G/5DiCYWQQYJzRA=";
+              };
+              aarch64-linux = {
+                asset = "linux-aarch64";
+                hash = "sha256-GGVqO/DqVkH1eWrkITt1JVV5pwoP3tLzN5M3hVaM34Q=";
+              };
+              x86_64-linux = {
+                asset = "linux-x64-baseline";
+                hash = "sha256-3LI6GKHC//EtV7zvaW27tC62f94p9DgW7LWVRZokxGM=";
+              };
+            };
+            source = sources.${final.stdenvNoCC.hostPlatform.system};
+          in final.fetchurl {
+            url = "https://github.com/oven-sh/bun/releases/download/bun-v${version}/bun-${source.asset}.zip";
+            inherit (source) hash;
+          };
+        });
+      };
+      # Share the compiler and Bun pins between the release and dev builds.
+      overlays = [ rust-overlay.overlays.default bunSecurityRelease ];
       # verify fast targets Linux; on aarch64-darwin, scripts/macos-build-check
       # is the build and portable-test check (#320).
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system:
-        f (import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; }));
+        f (import nixpkgs { inherit system overlays; }));
     in {
       packages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
-        let pkgs = import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; };
+        let pkgs = import nixpkgs { inherit system overlays; };
         in { default = pkgs.callPackage ./nix/package.nix {
           source = self.outPath;
           revision = self.rev or self.dirtyRev or "";
