@@ -352,11 +352,7 @@ fn proxy_input(action: &str, matches: &ArgMatches) -> Result<Value, ActionFailur
         }
         let mut scope: infraternal_plugin_secrets::proxy_policy::GrantScope =
             serde_json::from_slice(&scope_json).map_err(|_| invalid())?;
-        let name = matches
-            .get_one::<String>("program_name")
-            .ok_or_else(invalid)?;
-        scope.program.name.clone_from(name);
-        scope.program.node_name.clear();
+        scope.account.node_name.clear();
         return serde_json::to_value(scope).map_err(|_| invalid());
     }
     if action == "secrets.proxy.grant.revoke" {

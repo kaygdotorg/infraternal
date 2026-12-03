@@ -1,4 +1,4 @@
-//! Runs one request after checking the program grant and the key's host policy (D415).
+//! Runs one request after checking the account grant and the key's host policy (D415).
 
 use crate::{
     proxy_http::{Client, HttpsEndpoint, Outcome},
@@ -32,7 +32,7 @@ const RECENT_USES: usize = 100;
 pub struct Use<'a> {
     /// Peer and current role from trusted transport metadata.
     pub caller: MeshPeer,
-    /// Short program credential presented over the authenticated channel.
+    /// Short account credential presented over the authenticated channel.
     pub credential: &'a Credential,
     /// The requested method and HTTPS URL, checked against the local key policy.
     pub destination: &'a Destination,
@@ -83,11 +83,12 @@ impl From<Outcome> for UseResult {
 pub struct AuditRow {
     /// Joins the admission and result rows of one use.
     pub request: [u8; 16],
-    /// The program named by the selected grant.
-    pub program: [u8; 16],
+    /// The account named by the selected grant.
+    #[serde(default)]
+    pub uid: u32,
     /// Human name chosen at the grant request.
     #[serde(default)]
-    pub program_name: String,
+    pub account_name: String,
     /// Mesh inventory name captured when the grant was requested.
     #[serde(default)]
     pub node_name: String,
@@ -280,7 +281,7 @@ impl Drop for PendingUse {
 pub struct CredentialProxy {
     /// The current mesh node, supplied by the trusted local runtime.
     node: u64,
-    /// Signs short program credentials for this process.
+    /// Signs short account credentials for this process.
     authority: Authority,
     /// Private key store and key-specific destination policies.
     vault: Arc<ProxyVault>,
@@ -316,10 +317,10 @@ impl CredentialProxy {
         Ok(())
     }
 
-    /// Renew a short program credential without prompting for a second passkey.
+    /// Renew a short account credential without prompting for a second passkey.
     ///
     /// # Errors
-    /// Refuses a wrong peer or program proof, closed grant, or unusable local clock.
+    /// Refuses a wrong peer or account proof, closed grant, or unusable local clock.
     pub fn renew(
         &self,
         grant: &Grant,
@@ -353,9 +354,9 @@ impl CredentialProxy {
         let origin = endpoint.as_ref().and_then(HttpsEndpoint::origin);
         let mut audit = AuditRow {
             request: rand::random(),
-            program: grant.program().uid,
-            program_name: grant.program().name.clone(),
-            node_name: grant.program().node_name.clone(),
+            uid: grant.account().uid,
+            account_name: grant.account().name.clone(),
+            node_name: grant.account().node_name.clone(),
             node: request.caller.node,
             key_name: grant.key_name().to_owned(),
             host: origin.clone(),
@@ -514,8 +515,8 @@ pub(crate) fn audit_mode_change(
     let log = Audit::open(path)?;
     let mut row = AuditRow {
         request: rand::random(),
-        program: [0; 16],
-        program_name: "operator".to_owned(),
+        uid: 0,
+        account_name: "operator".to_owned(),
         node_name: String::new(),
         node,
         key_name: name.to_owned(),

@@ -13,10 +13,13 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{Request, header};
 use hyper_util::rt::TokioIo;
-use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
-use std::{net::IpAddr, pin::Pin, time::Duration};
+use rustls::{
+    RootCertStore,
+    pki_types::{CertificateDer, ServerName},
+};
+use std::{net::IpAddr, time::Duration};
 use tokio::net::TcpStream;
-use tokio_openssl::SslStream;
+use tokio_rustls::TlsConnector;
 use url::{Position, Url};
 use zeroize::Zeroizing;
 
@@ -46,7 +49,10 @@ impl HttpsEndpoint {
 
     /// The parsed hostname compared with the vault's policy.
     pub(crate) fn host(&self) -> &str {
-        &self.url[Position::BeforeHost..Position::AfterHost]
+        self.url
+            .host_str()
+            .unwrap_or_default()
+            .trim_matches(['[', ']'])
     }
 }
 
@@ -62,29 +68,27 @@ pub enum Outcome {
 /// HTTPS client using the same protected operating system root store as release downloads.
 pub(crate) struct Client {
     /// TLS policy shared for requests to approved HTTPS hosts.
-    pub(crate) tls: SslConnector,
-    /// The in-process TLS fixture needs an isolated loopback listener.
-    #[cfg(test)]
-    pub(crate) fixture_loopback: bool,
+    pub(crate) tls: TlsConnector,
 }
 
 impl Client {
     /// Load public trust roots once per proxy process.
     pub(crate) fn new() -> Result<Self, Outcome> {
-        let mut tls =
-            SslConnector::builder(SslMethod::tls_client()).map_err(|_| Outcome::UpstreamFailure)?;
-        tls.set_min_proto_version(Some(SslVersion::TLS1_2))
-            .map_err(|_| Outcome::UpstreamFailure)?;
-        tls.set_verify(SslVerifyMode::PEER);
-        tls.set_cert_store(
-            infraternal_plugin_api::tls_roots::public_root_store()
-                .map_err(|_| Outcome::UpstreamFailure)?,
-        );
-        Ok(Self {
-            tls: tls.build(),
-            #[cfg(test)]
-            fixture_loopback: false,
-        })
+        let mut roots = RootCertStore::empty();
+        if let Some(path) = infraternal_plugin_api::tls_roots::first_present() {
+            let bundle = std::fs::read(path).map_err(|_| Outcome::UpstreamFailure)?;
+            let certificates = openssl::x509::X509::stack_from_pem(&bundle)
+                .map_err(|_| Outcome::UpstreamFailure)?
+                .iter()
+                .map(|cert| cert.to_der().map(CertificateDer::from))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| Outcome::UpstreamFailure)?;
+            if roots.add_parsable_certificates(certificates).0 == 0 {
+                return Err(Outcome::UpstreamFailure);
+            }
+        }
+        let tls = crate::proxy_tls::upstream(roots).map_err(|_| Outcome::UpstreamFailure)?;
+        Ok(Self { tls })
     }
 
     /// Open one verified connection and send one request. A redirect ends this operation.
@@ -110,22 +114,17 @@ impl Client {
     ) -> Option<Reply> {
         let host = endpoint.host();
         let port = endpoint.url.port_or_known_default()?;
-        let connector = self.tls.configure().ok()?.into_ssl(host).ok()?;
+        let name = ServerName::try_from(host.to_owned()).ok()?;
         let addresses = tokio::net::lookup_host((host, port)).await.ok()?;
         let mut checked = Vec::new();
         for address in addresses {
-            #[cfg(test)]
-            let fixture = self.fixture_loopback && address.ip().is_loopback();
-            #[cfg(not(test))]
-            let fixture = false;
-            if !(fixture || public_endpoint(address.ip())) || checked.len() == 32 {
+            if !unicast_endpoint(address.ip()) || checked.len() == 32 {
                 return None;
             }
             checked.push(address);
         }
         let socket = TcpStream::connect(checked.as_slice()).await.ok()?;
-        let mut stream = SslStream::new(connector, socket).ok()?;
-        Pin::new(&mut stream).connect().await.ok()?;
+        let stream = self.tls.connect(name, socket).await.ok()?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .ok()?;
@@ -138,33 +137,14 @@ impl Client {
     }
 }
 
-/// Refuse private, special-use and translated destinations before opening a socket.
-fn public_endpoint(ip: IpAddr) -> bool {
+/// Community accepts public and private unicast targets. Never dial an unspecified or group address.
+fn unicast_endpoint(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            !matches!(
-                (a, b, c),
-                (0 | 10 | 127 | 224..=255, _, _)
-                    | (100, 64..=127, _)
-                    | (169, 254, _)
-                    | (172, 16..=31, _)
-                    | (192, 0, 0 | 2)
-                    | (192, 88, 99)
-                    | (192, 168, _)
-                    | (198, 18 | 19, _)
-                    | (198, 51, 100)
-                    | (203, 0, 113)
-            )
-        }
-        IpAddr::V6(ip) => {
-            if let Some(mapped) = ip.to_ipv4_mapped() {
-                return public_endpoint(mapped.into());
-            }
-            let [a, b, ..] = ip.segments();
-            matches!(a, 0x2000..=0x3fff)
-                && !matches!((a, b), (0x2001, 0..=0x1ff | 0xdb8) | (0x2002 | 0x3fff, _))
-        }
+        IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast(),
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or_else(
+            || !ip.is_unspecified() && !ip.is_multicast(),
+            |v4| unicast_endpoint(v4.into()),
+        ),
     }
 }
 

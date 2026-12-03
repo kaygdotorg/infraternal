@@ -3,13 +3,14 @@
 use super::*;
 use crate::{
     VaultId, VaultKey,
-    proxy_policy::{GrantScope, Program},
+    proxy_policy::{Account, GrantScope},
     proxy_vault::{HostPolicy, Injection, KeyPolicy},
 };
 
 /// Configure the sole host list for the synthetic key.
 fn key_policy(host: &str) -> KeyPolicy {
     let mut host_policy = HostPolicy::default();
+    host_policy.mode = HostMode::Listed;
     host_policy.hosts.insert(
         host.to_owned(),
         crate::proxy_vault::HostDecision::Initial(true),
@@ -31,8 +32,8 @@ fn recent_audit_ignores_records_outside_the_recent_page() {
     for time in 0..100 {
         let row = AuditRow {
             request: [1; 16],
-            program: [2; 16],
-            program_name: "fixture".into(),
+            uid: 2,
+            account_name: "fixture".into(),
             node_name: "fixture-node".into(),
             node: 1,
             key_name: "fixture-key".into(),
@@ -50,7 +51,7 @@ fn recent_audit_ignores_records_outside_the_recent_page() {
     assert_eq!(rows.last().map(|row| row.time), Some(99));
 }
 
-/// A new host waits for approval, and revocation blocks the same program.
+/// A new host waits for approval, and revocation blocks the same account.
 #[tokio::test]
 async fn admission_audits_refusals_with_only_configured_metadata() {
     let scratch = tempfile::tempdir().unwrap();
@@ -61,9 +62,9 @@ async fn admission_audits_refusals_with_only_configured_metadata() {
     let approved = Grant::from_approval(GrantScope {
         id: [2; 16],
         proxy_node: 7,
-        program: Program {
+        account: Account {
             node: 1,
-            uid: [4; 16],
+            uid: 4,
             name: "ci-bot".into(),
             node_name: "build-01".into(),
         },
@@ -73,6 +74,7 @@ async fn admission_audits_refusals_with_only_configured_metadata() {
         host_approval: None,
         host_decision: None,
         proxy_identity: None,
+        device_approval: None,
     })
     .unwrap();
     let vault = ProxyVault::new(
@@ -127,7 +129,7 @@ async fn admission_audits_refusals_with_only_configured_metadata() {
     assert_eq!(rows[0].key_name, "release");
     assert!(rows.iter().all(
         |row| row.host.as_deref() == Some("https://api.example.com:443")
-            && row.program_name == "ci-bot"
+            && row.account_name == "ci-bot"
             && row.node_name == "build-01"
     ));
 }
@@ -154,9 +156,7 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
     let (heard, confirmed) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (socket, _) = loopback.accept().await.unwrap();
-        let ssl = openssl::ssl::Ssl::new(acceptor.context()).unwrap();
-        let mut stream = tokio_openssl::SslStream::new(ssl, socket).unwrap();
-        std::pin::Pin::new(&mut stream).accept().await.unwrap();
+        let stream = acceptor.accept(socket).await.unwrap();
         let heard = Mutex::new(Some(heard));
         let serve =
             hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
@@ -199,9 +199,9 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
     let grant = Grant::from_approval(GrantScope {
         id: [5; 16],
         proxy_node: 7,
-        program: Program {
+        account: Account {
             node: 1,
-            uid: [4; 16],
+            uid: 4,
             name: "ci-bot".into(),
             node_name: "build-01".into(),
         },
@@ -211,6 +211,7 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
         host_approval: None,
         host_decision: None,
         proxy_identity: None,
+        device_approval: None,
     })
     .unwrap();
     let mut proxy = CredentialProxy::new(7, vault, scratch.path().join("audit.jsonl")).unwrap();
@@ -261,56 +262,20 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
 }
 
 /// Trust a throwaway certificate for this fixture only.
-fn tls_fixture() -> (openssl::ssl::SslAcceptor, Client) {
-    use openssl::{
-        asn1::Asn1Time,
-        bn::BigNum,
-        ec::{EcGroup, EcKey},
-        hash::MessageDigest,
-        nid::Nid,
-        pkey::PKey,
-        ssl::{SslAcceptor, SslConnector, SslMethod, SslVerifyMode},
-        x509::{X509, X509NameBuilder, extension::SubjectAlternativeName},
-    };
-    let key = PKey::from_ec_key(
-        EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap(),
-    )
-    .unwrap();
-    let mut name = X509NameBuilder::new().unwrap();
-    name.append_entry_by_text("CN", "localhost").unwrap();
-    let name = name.build();
-    let mut certificate = X509::builder().unwrap();
-    certificate.set_version(2).unwrap();
-    certificate
-        .set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
+fn tls_fixture() -> (tokio_rustls::TlsAcceptor, Client) {
+    let key = crate::proxy_tls::new_key().unwrap();
+    let cert = crate::proxy_tls::certificate(&key, "localhost").unwrap();
+    let server = crate::proxy_tls::server(&key, &cert).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(
+            cert.to_der().unwrap(),
+        ))
         .unwrap();
-    certificate.set_subject_name(&name).unwrap();
-    certificate.set_issuer_name(&name).unwrap();
-    certificate.set_pubkey(&key).unwrap();
-    certificate
-        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
-        .unwrap();
-    certificate
-        .set_not_after(&Asn1Time::days_from_now(1).unwrap())
-        .unwrap();
-    let san = SubjectAlternativeName::new()
-        .dns("localhost")
-        .build(&certificate.x509v3_context(None, None))
-        .unwrap();
-    certificate.append_extension(san).unwrap();
-    certificate.sign(&key, MessageDigest::sha256()).unwrap();
-    let certificate = certificate.build();
-    let mut server = SslAcceptor::mozilla_modern_v5(SslMethod::tls_server()).unwrap();
-    server.set_certificate(&certificate).unwrap();
-    server.set_private_key(&key).unwrap();
-    let mut client = SslConnector::builder(SslMethod::tls_client()).unwrap();
-    client.set_verify(SslVerifyMode::PEER);
-    client.cert_store_mut().add_cert(certificate).unwrap();
     (
-        server.build(),
+        server,
         Client {
-            tls: client.build(),
-            fixture_loopback: true,
+            tls: crate::proxy_tls::upstream(roots).unwrap(),
         },
     )
 }
@@ -322,7 +287,7 @@ async fn request_latency_fixture() {
     use crate::proxy_vault::StoredKey;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use hyper_util::rt::TokioIo;
-    use std::{convert::Infallible, pin::Pin, time::Instant};
+    use std::{convert::Infallible, time::Instant};
     use tokio::net::TcpListener;
     use zeroize::Zeroizing;
 
@@ -337,9 +302,7 @@ async fn request_latency_fixture() {
     let server = tokio::spawn(async move {
         loop {
             let (socket, _) = listener.accept().await.unwrap();
-            let ssl = openssl::ssl::Ssl::new(acceptor.context()).unwrap();
-            let mut stream = tokio_openssl::SslStream::new(ssl, socket).unwrap();
-            Pin::new(&mut stream).accept().await.unwrap();
+            let stream = acceptor.accept(socket).await.unwrap();
             let service = hyper::service::service_fn(|_request| async {
                 let mut response = Response::new(Full::new(Bytes::new()));
                 *response.status_mut() = StatusCode::NO_CONTENT;
@@ -369,9 +332,9 @@ async fn request_latency_fixture() {
     let grant = Grant::from_approval(GrantScope {
         id: [3; 16],
         proxy_node: 7,
-        program: Program {
+        account: Account {
             node: 1,
-            uid: [4; 16],
+            uid: 4,
             name: "ci-bot".into(),
             node_name: "build-01".into(),
         },
@@ -381,6 +344,7 @@ async fn request_latency_fixture() {
         host_approval: None,
         host_decision: None,
         proxy_identity: None,
+        device_approval: None,
     })
     .unwrap();
     let mut proxy = CredentialProxy::new(7, vault, scratch.path().join("audit.jsonl")).unwrap();
@@ -442,8 +406,8 @@ async fn request_latency_fixture() {
         let warm = start.elapsed().as_micros();
         let row = AuditRow {
             request: rand::random(),
-            program: [4; 16],
-            program_name: "ci-bot".into(),
+            uid: 4,
+            account_name: "ci-bot".into(),
             node_name: "build-01".into(),
             node: 1,
             key_name: "latency".into(),
@@ -455,16 +419,9 @@ async fn request_latency_fixture() {
         proxy.append(&row).await.unwrap();
         let audit = start.elapsed().as_micros();
         let socket = tokio::net::TcpStream::connect(address).await.unwrap();
-        let ssl = proxy
-            .client
-            .tls
-            .configure()
-            .unwrap()
-            .into_ssl("localhost")
-            .unwrap();
-        let mut stream = tokio_openssl::SslStream::new(ssl, socket).unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         let start = Instant::now();
-        Pin::new(&mut stream).connect().await.unwrap();
+        let stream = proxy.client.tls.connect(name, socket).await.unwrap();
         let tls = start.elapsed().as_micros();
         drop(stream);
         let sample_body = Response::new(Full::new(Bytes::from(vec![b'.'; 4096])));
@@ -522,8 +479,8 @@ async fn cancelled_use_records_a_terminal_result() {
     let audit = Arc::new(Audit::open(scratch.path().join("audit.jsonl")).unwrap());
     let started = AuditRow {
         request: [7; 16],
-        program: [8; 16],
-        program_name: "ci-bot".into(),
+        uid: 8,
+        account_name: "ci-bot".into(),
         node_name: "fixture".into(),
         node: 1,
         key_name: "fixture".into(),

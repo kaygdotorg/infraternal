@@ -794,6 +794,7 @@ impl Store {
             sqlx::query_scalar(
                 "SELECT g.scope_json FROM credential_proxy_grants g
                  WHERE g.proxy_node=? AND g.approved_at IS NOT NULL AND g.revoked_at IS NULL
+                   AND json_type(g.scope_json, '$.account.uid')='integer'
                    AND (g.expires_at IS NULL OR g.expires_at>unixepoch())
                    AND NOT EXISTS (SELECT 1 FROM credential_proxy_nodes r WHERE r.node_id=g.program_node)
                    AND 2=(SELECT COUNT(*) FROM mesh_nodes n JOIN remote_hosts h

@@ -2,12 +2,12 @@
 
 use super::*;
 use infraternal_plugin_secrets::proxy_policy::{
-    GrantScope, HostApproval, HostChoice, Program, RenewalKey,
+    Account, GrantScope, HostApproval, HostChoice, RenewalKey,
 };
 
 /// A scoped CLI key can stage, but only the app's exact tap can approve a standing grant.
 #[tokio::test]
-async fn the_app_tap_is_required_and_a_standing_program_cannot_become_a_proxy() {
+async fn app_tap_is_required_and_a_standing_caller_cannot_become_a_proxy() {
     let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let key = zeroize::Zeroizing::new(random());
@@ -38,9 +38,9 @@ async fn the_app_tap_is_required_and_a_standing_program_cannot_become_a_proxy() 
             GrantScope {
                 id: [0; 16],
                 proxy_node: 102,
-                program: Program {
+                account: Account {
                     node: 101,
-                    uid: [4; 16],
+                    uid: 4,
                     name: "ci-bot".into(),
                     node_name: "untrusted label".into(),
                 },
@@ -50,17 +50,22 @@ async fn the_app_tap_is_required_and_a_standing_program_cannot_become_a_proxy() 
                 host_approval: None,
                 host_decision: None,
                 proxy_identity: None,
+                device_approval: None,
             },
             NOW,
         )
         .await
         .unwrap();
+    let device_approval = infraternal_plugin_secrets::proxy_approval::DeviceApproval {
+        device: f.auth.session(&f.session, NOW).await.unwrap().device,
+        signature: "synthetic-device-proof".into(),
+    };
     let code = str_field(&request, "request");
     let pending = f.auth.proxy_grant_result(&key, code, NOW).await.unwrap();
     assert_eq!(pending["state"], "pending");
     assert!(matches!(
         f.auth
-            .proxy_grant_approve(&f.session, code, None, NOW)
+            .proxy_grant_approve(&f.session, code, None, Some(device_approval.clone()), NOW)
             .await,
         Err(Error::Denied)
     ));
@@ -70,10 +75,10 @@ async fn the_app_tap_is_required_and_a_standing_program_cannot_become_a_proxy() 
         .await
         .unwrap();
     assert!(shown["scope"]["expires_at"].is_null());
-    assert_eq!(shown["scope"]["program"]["name"], "ci-bot");
-    assert_eq!(shown["scope"]["program"]["node_name"], "program");
-    assert_eq!(pending["program_name"], "ci-bot");
-    assert_eq!(pending["node_name"], "program");
+    assert_eq!(shown["scope"]["account"]["name"], "ci-bot");
+    assert_eq!(shown["scope"]["account"]["node_name"], "account");
+    assert_eq!(pending["account_name"], "ci-bot");
+    assert_eq!(pending["node_name"], "account");
     let host_approval = HostApproval {
         origin: "https://api.example.com:443".into(),
         choice: HostChoice::Once,
@@ -95,13 +100,25 @@ async fn the_app_tap_is_required_and_a_standing_program_cannot_become_a_proxy() 
         .unwrap();
     assert!(matches!(
         f.auth
-            .proxy_grant_approve(&tapped_session, code, None, NOW)
+            .proxy_grant_approve(
+                &tapped_session,
+                code,
+                None,
+                Some(device_approval.clone()),
+                NOW
+            )
             .await,
         Err(Error::Denied)
     ));
     let approval = f
         .auth
-        .proxy_grant_approve(&tapped_session, code, Some(host_approval), NOW)
+        .proxy_grant_approve(
+            &tapped_session,
+            code,
+            Some(host_approval),
+            Some(device_approval),
+            NOW,
+        )
         .await
         .unwrap();
     let approved = f.auth.proxy_grant_result(&key, code, NOW).await.unwrap();
@@ -154,11 +171,11 @@ async fn cross_account_proxy_changes_are_refused() {
     let scope = GrantScope {
         id: *grant_id.as_bytes(),
         proxy_node: 102,
-        program: Program {
+        account: Account {
             node: 101,
-            uid: [4; 16],
+            uid: 4,
             name: "fixture".into(),
-            node_name: "program".into(),
+            node_name: "account".into(),
         },
         key_name: "fixture-key".into(),
         expires_at: None,
@@ -166,6 +183,7 @@ async fn cross_account_proxy_changes_are_refused() {
         host_approval: None,
         host_decision: None,
         proxy_identity: None,
+        device_approval: None,
     };
     sqlx::query(
         "INSERT INTO credential_proxy_grants
@@ -190,7 +208,7 @@ async fn cross_account_proxy_changes_are_refused() {
 
 /// Create a caller and a proxy tied to the same person’s approved machines.
 async fn enroll_proxy_test_nodes(pool: &sqlx::SqlitePool, owner: &str) {
-    for (node, name) in [(101, "program"), (102, "proxy")] {
+    for (node, name) in [(101, "account"), (102, "proxy")] {
         let host = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved)

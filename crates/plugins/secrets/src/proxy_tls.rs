@@ -9,17 +9,24 @@ use openssl::{
     hash::MessageDigest,
     nid::Nid,
     pkey::{PKey, Private},
-    ssl::SslAcceptor,
-    x509::{X509, X509NameBuilder},
+    x509::{X509NameBuilder, extension::SubjectAlternativeName},
 };
 use openssl::{
     error::ErrorStack,
     pkey::{HasPublic, PKeyRef},
-    ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion},
+    x509::X509,
 };
-use std::{io, net::SocketAddr, pin::Pin};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, Error, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{CryptoProvider, aws_lc_rs, verify_tls12_signature, verify_tls13_signature},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
+use std::{io, net::SocketAddr, sync::Arc};
 use tokio::net::TcpStream;
-use tokio_openssl::SslStream;
+#[cfg(any(test, target_os = "linux"))]
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsConnector, client::TlsStream};
 
 /// Parse a canonical SHA-256 public-key fingerprint from an approved grant.
 #[must_use]
@@ -45,65 +52,158 @@ pub(crate) fn new_key() -> Result<PKey<Private>, ErrorStack> {
     PKey::from_ec_key(EcKey::generate(&group)?)
 }
 
-/// Build a TLS listener and the key fingerprint reported over the node channel.
-///
-/// # Errors
-/// Returns an error if the TLS configuration or certificate cannot be built.
+/// Build a TLS certificate from the role's existing persistent private key.
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) fn acceptor(key: &PKeyRef<Private>) -> Result<(SslAcceptor, String), ErrorStack> {
-    let mut name = X509NameBuilder::new()?;
-    name.append_entry_by_text("CN", "infraternal credential proxy")?;
-    let name = name.build();
+pub(crate) fn certificate(key: &PKeyRef<Private>, name: &str) -> Result<X509, ErrorStack> {
+    let mut subject = X509NameBuilder::new()?;
+    subject.append_entry_by_text("CN", name)?;
+    let subject = subject.build();
     let mut cert = X509::builder()?;
     cert.set_version(2)?;
     let mut serial = BigNum::new()?;
     serial.rand(128, openssl::bn::MsbOption::ONE, false)?;
     let serial = serial.to_asn1_integer()?;
     cert.set_serial_number(&serial)?;
-    cert.set_issuer_name(&name)?;
-    cert.set_subject_name(&name)?;
+    cert.set_issuer_name(&subject)?;
+    cert.set_subject_name(&subject)?;
     cert.set_pubkey(key)?;
     let from = Asn1Time::days_from_now(0)?;
     let until = Asn1Time::days_from_now(3650)?;
     cert.set_not_before(&from)?;
     cert.set_not_after(&until)?;
+    let alternative = SubjectAlternativeName::new()
+        .dns(name)
+        .build(&cert.x509v3_context(None, None))?;
+    cert.append_extension(alternative)?;
     cert.sign(key, MessageDigest::sha256())?;
-    let mut tls = SslAcceptor::mozilla_modern_v5(SslMethod::tls_server())?;
-    tls.set_certificate(&cert.build())?;
-    tls.set_private_key(key)?;
-    tls.check_private_key()?;
-    Ok((tls.build(), URL_SAFE_NO_PAD.encode(digest(key)?)))
+    Ok(cert.build())
 }
 
-/// Verify the grant's proxy key in the TLS handshake, before returning a writable stream.
+/// Configure the proxy's TLS server explicitly with AWS-LC.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn server(key: &PKeyRef<Private>, cert: &X509) -> io::Result<TlsAcceptor> {
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    let certificate = CertificateDer::from(cert.to_der().map_err(io::Error::other)?);
+    let secret = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        key.private_key_to_pkcs8().map_err(io::Error::other)?,
+    ));
+    let config =
+        rustls::ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(io::Error::other)?
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], secret)
+            .map_err(io::Error::other)?;
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+/// Build the listener and report its public key fingerprint over the node channel.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn acceptor(key: &PKeyRef<Private>) -> io::Result<(TlsAcceptor, String)> {
+    let cert = certificate(key, "credential-proxy").map_err(io::Error::other)?;
+    let pin = digest(key).map_err(io::Error::other)?;
+    Ok((server(key, &cert)?, URL_SAFE_NO_PAD.encode(pin)))
+}
+
+/// Use AWS-LC to validate upstream TLS with the proxy machine's protected trust roots.
+pub(crate) fn upstream(roots: rustls::RootCertStore) -> Result<TlsConnector, Error> {
+    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+/// The grant pins the end-entity key. AWS-LC still verifies handshake key possession.
+#[derive(Debug)]
+struct PinnedCertificate {
+    /// SHA-256 of the public key in the approved grant.
+    pin: [u8; 32],
+    /// Algorithm mapping for TLS handshake signatures.
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for PinnedCertificate {
+    /// Compare the leaf's key with the approved proxy identity.
+    fn verify_server_cert(
+        &self,
+        certificate: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        let key = X509::from_der(certificate.as_ref())
+            .and_then(|cert| cert.public_key())
+            .and_then(|key| digest(&key));
+        if key.is_ok_and(|key| openssl::memcmp::eq(&key, &self.pin)) {
+            return Ok(ServerCertVerified::assertion());
+        }
+        Err(Error::InvalidCertificate(
+            rustls::CertificateError::ApplicationVerificationFailure,
+        ))
+    }
+
+    /// Use the provider's certificate signature checking at the TLS boundary.
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            signature,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    /// Verify the peer owns the approved key during the handshake.
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            signature,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    /// Publish the provider's supported signature schemes.
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Verify the grant's proxy key in the TLS handshake before any proof can be written.
 ///
 /// # Errors
 /// Refuses an unreachable socket or a peer whose TLS key differs from the approved pin.
-pub async fn connect(address: SocketAddr, pin: [u8; 32]) -> io::Result<SslStream<TcpStream>> {
-    let tls_error = |_| io::Error::from(io::ErrorKind::PermissionDenied);
-    let mut tls = SslConnector::builder(SslMethod::tls_client()).map_err(tls_error)?;
-    tls.set_min_proto_version(Some(SslVersion::TLS1_3))
-        .map_err(tls_error)?;
-    // Trust the end-entity key in the app grant. The certificate is self-signed.
-    tls.set_verify_callback(SslVerifyMode::PEER, move |_, context| {
-        context.error_depth() == 0
-            && context
-                .current_cert()
-                .and_then(|cert| cert.public_key().ok())
-                .and_then(|key| digest(&key).ok())
-                .is_some_and(|actual| openssl::memcmp::eq(&actual, &pin))
+pub async fn connect(address: SocketAddr, pin: [u8; 32]) -> io::Result<TlsStream<TcpStream>> {
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let verifier = Arc::new(PinnedCertificate {
+        pin,
+        provider: Arc::clone(&provider),
     });
-    let mut config = tls.build().configure().map_err(tls_error)?;
-    config.set_verify_hostname(false);
-    config.set_use_server_name_indication(false);
-    let ssl = config.into_ssl("proxy").map_err(tls_error)?;
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
     let socket = TcpStream::connect(address).await?;
-    let mut stream = SslStream::new(ssl, socket).map_err(tls_error)?;
-    Pin::new(&mut stream)
-        .connect()
+    let name = ServerName::IpAddress(address.ip().into());
+    TlsConnector::from(Arc::new(config))
+        .connect(name, socket)
         .await
-        .map_err(|_| io::ErrorKind::PermissionDenied)?;
-    Ok(stream)
+        .map_err(|_| io::ErrorKind::PermissionDenied.into())
 }
 
 /// Test pinned transport without creating or sending any private program proof.
@@ -121,16 +221,12 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            let ssl = openssl::ssl::Ssl::new(tls.context()).unwrap();
-            let mut stream = SslStream::new(ssl, socket).unwrap();
-            if Pin::new(&mut stream).accept().await.is_ok() {
+            if let Ok(mut stream) = tls.accept(socket).await {
                 let mut byte = [0];
                 assert!(!matches!(stream.read(&mut byte).await, Ok(1)));
             }
             let (socket, _) = listener.accept().await.unwrap();
-            let ssl = openssl::ssl::Ssl::new(tls.context()).unwrap();
-            let mut stream = SslStream::new(ssl, socket).unwrap();
-            Pin::new(&mut stream).accept().await.unwrap();
+            tls.accept(socket).await.unwrap();
         });
         let mut different = pin;
         different[0] ^= 1;

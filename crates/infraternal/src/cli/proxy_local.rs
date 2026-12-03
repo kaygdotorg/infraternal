@@ -23,10 +23,10 @@ const MAX_POLICY: u64 = 64 * 1024;
 /// Highest credential size accepted by the local vault, plus its line ending.
 const MAX_INPUT: u64 = 4098;
 
-/// Send program commands to the program adapter and keep vault commands on the system node.
+/// Send account commands to the caller adapter and keep vault commands on the system node.
 pub fn run(command: &str, matches: &ArgMatches, json_output: bool) -> ExitCode {
-    // Program commands run on the caller's node and must work without a local proxy vault.
-    if matches!(command, "secrets program init" | "secrets use") {
+    // Account commands run on the caller's node and must work without a local proxy vault.
+    if matches!(command, "secrets identity init" | "secrets use") {
         return super::proxy_program::run(command, matches, json_output);
     }
     let state =
@@ -113,6 +113,7 @@ fn key_mode(state: &Path, matches: &ArgMatches) -> io::Result<()> {
         .get_one::<String>("name")
         .ok_or(io::ErrorKind::InvalidInput)?;
     let mode = match matches.get_one::<String>("mode").map(String::as_str) {
+        Some("any") => HostMode::Any,
         Some("listed") => HostMode::Listed,
         Some("deny-all") => HostMode::DenyAll,
         _ => return Err(io::ErrorKind::InvalidInput.into()),
@@ -137,15 +138,14 @@ fn answer(
         use std::fmt::Write as _;
         let mut lines = String::new();
         for row in rows {
-            let program = match row["program_name"].as_str().filter(|name| !name.is_empty()) {
-                Some(name) => name.to_owned(),
-                None => serde_json::from_value::<[u8; 16]>(row["program"].clone()).map_or_else(
-                    |_| "unknown".to_owned(),
-                    |id| uuid::Uuid::from_bytes(id).to_string(),
-                ),
-            };
-            let node = row["node_name"].as_str().filter(|name| !name.is_empty());
-            let label = node.map_or_else(|| program.clone(), |node| format!("{program} on {node}"));
+            let account = row["account_name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .map_or_else(|| row["uid"].to_string(), str::to_owned);
+            let label = row["node_name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .map_or_else(|| account.clone(), |node| format!("{account} on {node}"));
             let _ = writeln!(
                 lines,
                 "{}  {}  {}  {}  {}",

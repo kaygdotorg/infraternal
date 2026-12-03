@@ -115,7 +115,6 @@ fn review_requires_a_canonical_https_target() {
         ("GET", "https://api.example.com/v1?next=another.example.com"),
         ("GET", "https://api.example.com/v1#token"),
         ("GET", "https://api.example.com/v1/../debug"),
-        ("GET", "https://127.0.0.1/v1"),
     ] {
         assert!(
             HttpsEndpoint::new(Destination {
@@ -219,26 +218,29 @@ async fn an_unstored_host_still_receives_only_an_acknowledgment() {
     );
 }
 
-/// Only public resolved endpoints are eligible while private destinations await a decision.
+/// Check address admission as data. The fixture opens no socket to these addresses.
 #[test]
-fn resolver_enforces_address_policy_before_connect() {
+fn community_allows_public_and_private_unicast_addresses() {
+    for address in [
+        "0.0.0.0",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::",
+        "ff02::1",
+        "::ffff:0.0.0.0",
+    ] {
+        assert!(!unicast_endpoint(address.parse().unwrap()));
+    }
     for address in [
         "127.0.0.1",
+        "192.168.1.42",
         "10.1.2.3",
-        "100.64.0.1",
-        "192.0.2.1",
-        "169.254.169.254",
-        "::1",
-        "::ffff:10.0.0.1",
         "fd00::1",
-        "fe80::1",
-        "2001:db8::1",
-        "64:ff9b::a00:1",
+        "8.8.8.8",
+        "2606:4700:4700::1111",
     ] {
-        assert!(!public_endpoint(address.parse().unwrap()));
+        assert!(unicast_endpoint(address.parse().unwrap()));
     }
-    assert!(public_endpoint("8.8.8.8".parse().unwrap()));
-    assert!(public_endpoint("2606:4700:4700::1111".parse().unwrap()));
 }
 
 /// A success response with large upstream metadata fails before forwarding.

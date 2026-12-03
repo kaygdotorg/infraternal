@@ -333,8 +333,15 @@ impl MeshNodePlugin {
                     })
                     .collect(),
             });
-        let accepted =
-            NodeProxy::apply(&mut self.credential_proxy, &path, mesh.as_ref(), assignment).is_ok();
+        // Only local enrolled device keys may verify scopes. The coordinator carries proofs.
+        let accepted = NodeProxy::apply(
+            &mut self.credential_proxy,
+            &path,
+            mesh.as_ref(),
+            assignment,
+            None,
+        )
+        .is_ok();
         let proxy_identity = self
             .credential_proxy
             .as_ref()

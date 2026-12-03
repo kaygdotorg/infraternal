@@ -57,9 +57,10 @@ pub enum Injection {
 #[serde(rename_all = "snake_case")]
 pub enum HostMode {
     /// Unknown hosts ask for an app approval.
-    #[default]
-    #[serde(alias = "any")]
     Listed,
+    /// Community default. A valid grant can reach any HTTPS origin unless explicitly denied.
+    #[default]
+    Any,
     /// Refuse every use of this key.
     DenyAll,
 }
@@ -630,6 +631,9 @@ impl KeyPolicy {
             } else {
                 Err(VaultFailure::HostDenied)
             };
+        }
+        if self.host_policy.mode == HostMode::Any {
+            return Ok((true, None));
         }
         self.host_policy.spent.retain(|_, expires| *expires > now);
         match approval {

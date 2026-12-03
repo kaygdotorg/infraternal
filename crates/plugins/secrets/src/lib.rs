@@ -20,6 +20,9 @@ pub(crate) mod os_random;
 /// Static plugin descriptor, node-role agent implementation, and CLI action metadata.
 #[cfg(feature = "host")]
 pub mod plugin;
+/// Canonical device approval proof for credential proxy grants.
+#[cfg(feature = "credential-proxy")]
+pub mod proxy_approval;
 /// Reviewed HTTPS delivery and local acknowledgements for the credential proxy.
 pub mod proxy_http;
 /// Keeps the credential proxy bound to its assigned Linux mesh node.

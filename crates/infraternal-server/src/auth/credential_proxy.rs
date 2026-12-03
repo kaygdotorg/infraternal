@@ -1,10 +1,11 @@
 //! Coordinator records for the credential proxy and its app-only standing grants (D415).
 //!
 //! The CLI can submit a draft with a scoped key. The app spends a passkey tap
-//! for that exact immutable draft. The record excludes program proof bytes and
+//! for that exact immutable draft. The record excludes account proof bytes and
 //! the credential that the proxy will use upstream.
 
 use super::{Auth, Error, Result, TapAction, crypto, hash, random, require_tap_tx};
+use infraternal_plugin_secrets::proxy_approval::DeviceApproval;
 use infraternal_plugin_secrets::proxy_policy::{
     Grant, GrantScope, HostApproval, HostDecisionStamp,
 };
@@ -30,13 +31,16 @@ impl Auth {
         now: i64,
     ) -> Result<Value> {
         let key = hash(bearer);
-        if scope.host_approval.is_some() || scope.host_decision.is_some() {
+        if scope.host_approval.is_some()
+            || scope.host_decision.is_some()
+            || scope.device_approval.is_some()
+        {
             return Err(Error::Denied);
         }
         let id = Uuid::new_v4();
         scope.id = *id.as_bytes();
         let proxy_node = checked_node(scope.proxy_node)?;
-        let program_node = checked_node(scope.program.node)?;
+        let program_node = checked_node(scope.account.node)?;
         let expires_at = scope.expires_at;
         if expires_at.is_some_and(|expiry| expiry <= now) {
             return Err(Error::Invalid);
@@ -49,7 +53,7 @@ impl Auth {
         require_separate_nodes(&mut tx, proxy_node, program_node).await?;
         scope.proxy_identity = Some(registered_proxy_identity(&mut tx, proxy_node).await?);
         // The node label comes from enrolled inventory. Only its numeric ID authorizes a request.
-        scope.program.node_name = sqlx::query_scalar("SELECT name FROM mesh_nodes WHERE id=?")
+        scope.account.node_name = sqlx::query_scalar("SELECT name FROM mesh_nodes WHERE id=?")
             .bind(program_node)
             .fetch_one(&mut *tx)
             .await?;
@@ -120,6 +124,7 @@ impl Auth {
         cookie: &str,
         code: &str,
         host_approval: Option<HostApproval>,
+        device_approval: Option<DeviceApproval>,
         now: i64,
     ) -> Result<Value> {
         crypto::valid_secret(code)?;
@@ -127,6 +132,9 @@ impl Auth {
         if !session.people_admin {
             return Err(Error::Denied);
         }
+        let device_approval = device_approval
+            .filter(|proof| proof.is_bounded() && proof.device == session.device)
+            .ok_or(Error::Denied)?;
         let request = hash(code);
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
         let row = sqlx::query(
@@ -159,6 +167,7 @@ impl Auth {
         }
         let generation = bump_generation(&mut tx, row.get("proxy_node")).await?;
         scope.host_approval = host_approval.clone();
+        scope.device_approval = Some(device_approval);
         scope.host_decision = host_approval.as_ref().map(|_| HostDecisionStamp {
             generation,
             once_until: scope
@@ -166,7 +175,7 @@ impl Auth {
                 .unwrap_or(i64::MAX)
                 .min(now.saturating_add(DRAFT_SECS)),
         });
-        let detail = program_detail(&scope);
+        let detail = account_detail(&scope);
         let serialized_scope = serde_json::to_string(&scope)?;
         Grant::from_approval(scope).map_err(|_| Error::Invalid)?;
         let active_bytes: i64 = sqlx::query_scalar(
@@ -256,7 +265,7 @@ impl Auth {
         .ok_or(Error::Denied)?;
         tx.commit().await?;
         let scope: GrantScope = serde_json::from_str(row.get("scope_json"))?;
-        let mut receipt = program_detail(&scope);
+        let mut receipt = account_detail(&scope);
         if row.get::<Option<i64>, _>("approved_at").is_some() {
             receipt["state"] = json!("done");
             receipt["grant"] = json!(row.get::<&str, _>("id"));
@@ -278,7 +287,7 @@ impl Auth {
         let id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?.to_string();
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
         let actor = self.proxy_operator(&mut tx, &hash(bearer)).await?;
-        let (requester, proxy, program): (String, i64, i64) = sqlx::query_as(
+        let (requester, proxy, account): (String, i64, i64) = sqlx::query_as(
             "SELECT requester,proxy_node,program_node FROM credential_proxy_grants WHERE id=?",
         )
         .bind(&id)
@@ -289,7 +298,7 @@ impl Auth {
             return Err(Error::Denied);
         }
         require_own_node(&mut tx, &actor, proxy).await?;
-        require_own_node(&mut tx, &actor, program).await?;
+        require_own_node(&mut tx, &actor, account).await?;
         let revoked: Option<(i64, String)> = sqlx::query_as(
             "UPDATE credential_proxy_grants SET revoked_at=MAX(?,unixepoch())
              WHERE id=? AND approved_at IS NOT NULL AND revoked_at IS NULL RETURNING proxy_node,scope_json",
@@ -308,7 +317,7 @@ impl Auth {
                 "secrets.proxy.revoke",
                 &id,
                 now,
-                &program_detail(&scope),
+                &account_detail(&scope),
             )
             .await?;
             Some((node, version))
@@ -474,7 +483,7 @@ async fn registered_proxy_identity(tx: &mut Transaction<'_, Sqlite>, proxy: i64)
 async fn require_separate_nodes(
     tx: &mut Transaction<'_, Sqlite>,
     proxy: i64,
-    program: i64,
+    account: i64,
 ) -> Result<()> {
     let allowed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM credential_proxy_nodes WHERE node_id=? AND active=1)
@@ -482,7 +491,7 @@ async fn require_separate_nodes(
              NOT EXISTS(SELECT 1 FROM credential_proxy_nodes r WHERE r.node_id=n.id))",
     )
     .bind(proxy)
-    .bind(program)
+    .bind(account)
     .fetch_one(&mut **tx)
     .await?;
     if !allowed {
@@ -499,11 +508,12 @@ async fn bump_generation(tx: &mut Transaction<'_, Sqlite>, node: i64) -> Result<
 }
 
 /// Public identity shared by approval receipts and audit events.
-fn program_detail(scope: &GrantScope) -> Value {
+fn account_detail(scope: &GrantScope) -> Value {
     json!({
-        "program_name": scope.program.name,
-        "node_name": scope.program.node_name,
-        "program_node": scope.program.node,
+        "account_name": scope.account.name,
+        "uid": scope.account.uid,
+        "node_name": scope.account.node_name,
+        "program_node": scope.account.node,
         "key_name": scope.key_name,
     })
 }

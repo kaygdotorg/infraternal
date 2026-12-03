@@ -447,8 +447,8 @@ fn secrets_plugin() -> PluginDefinition {
     let plugin = extend_secrets_plugin(plugin, proxy_local_commands())
         .with_group("secrets key", "Manage keys held by this credential proxy.")
         .with_group(
-            "secrets program",
-            "Set up a program to use a credential proxy.",
+            "secrets identity",
+            "Set up a Unix account to use a credential proxy.",
         );
     plugin
 }
@@ -504,8 +504,8 @@ fn proxy_local_commands() -> Vec<ActionDefinition> {
     ];
     actions.push(
         ActionDefinition::new(
-            ["secrets", "program", "init"],
-            "Create a private renewal identity for an AI program.",
+            ["secrets", "identity", "init"],
+            "Create a private renewal identity for this Unix account.",
             "Run as the account that will make proxy requests.",
             [
                 "Keep the proof file private. Use the public verifier in a grant request.",
@@ -523,7 +523,7 @@ fn proxy_local_commands() -> Vec<ActionDefinition> {
             ActionContract::new(
                 ActionTarget::Global,
                 ActionEffect::Write,
-                "secrets.proxy.program",
+                "secrets.proxy.use",
                 DryRun::Unsupported,
             ),
         )
@@ -536,13 +536,13 @@ fn proxy_local_commands() -> Vec<ActionDefinition> {
             ["secrets", "key", "mode"],
             "Set the audited global host policy for this key.",
             "Run as root on the assigned credential proxy node.",
-            ["Use listed to follow the key's approved hosts, or deny-all to block every host."],
+            ["Use any for public or private origins, listed for approved origins, or deny-all to block this key."],
             JsonSchema::object(
                 vec![
                     ("name".to_owned(), JsonSchema::string("Local key name.")),
                     (
                         "mode".to_owned(),
-                        JsonSchema::string("Set the key to listed or deny-all."),
+                        JsonSchema::string("Set the key to any, listed, or deny-all."),
                     ),
                 ],
                 vec!["name".to_owned(), "mode".to_owned()],
@@ -565,23 +565,23 @@ fn proxy_local_commands() -> Vec<ActionDefinition> {
             "proxy_identity",
             "Proxy TLS fingerprint from the approved grant receipt.",
         ),
-        ("proof_file", "Private program identity file."),
+        ("proof_file", "Private Unix account proof file."),
         ("method", "HTTP method for the upstream request."),
-        ("url", "The HTTPS URL on an approved host."),
+        ("url", "The HTTPS URL to call from the proxy."),
     ];
     let use_positionals = use_fields.map(|(name, _)| name);
     actions.push(
         ActionDefinition::new(
             ["secrets", "use"],
             "Make one HTTPS request through the credential proxy.",
-            "Run on the program node named by a live grant.",
+            "Run on the enrolled machine and Unix account named by a live grant.",
             ["Use the approved receipt’s proxy fingerprint. Pipe a request body on standard input when needed."],
             JsonSchema::object(
                 use_fields.map(|(name, description)| (name.to_owned(), JsonSchema::string(description))),
                 use_positionals.map(str::to_owned),
             ),
             JsonSchema::command_result(),
-            ActionContract::new(ActionTarget::Global, ActionEffect::Write, "secrets.proxy.program", DryRun::Unsupported),
+            ActionContract::new(ActionTarget::Global, ActionEffect::Write, "secrets.proxy.use", DryRun::Unsupported),
         )
         .with_cli_positionals(use_positionals)
         .with_cli_handler(CliHandler::CredentialProxyLocal),
@@ -642,17 +642,15 @@ fn proxy_commands() -> impl Iterator<Item = ActionDefinition> {
         definition.effect = infraternal_plugin_api::Effect::Write;
         definition.input = infraternal_plugin_api::SchemaRef("SecretsProxyCommand");
         definition.output = infraternal_plugin_api::SchemaRef("SecretsProxyReceipt");
-        let mut fields = vec![(argument.to_owned(), JsonSchema::string(label))];
-        let mut required = vec![argument.to_owned()];
-        if id == "secrets.proxy.grant.request" {
-            fields.push((
-                "program_name".to_owned(),
-                JsonSchema::string("A label for the AI program, such as ci-bot."),
-            ));
-            required.push("program_name".to_owned());
-        }
-        hosted_action(definition, command, JsonSchema::object(fields, required))
-            .with_cli_positionals([argument])
+        hosted_action(
+            definition,
+            command,
+            JsonSchema::object(
+                [(argument.to_owned(), JsonSchema::string(label))],
+                [argument.to_owned()],
+            ),
+        )
+        .with_cli_positionals([argument])
     })
 }
 

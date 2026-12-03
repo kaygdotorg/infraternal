@@ -1,4 +1,4 @@
-//! Program identity and request commands for the credential proxy (D415).
+//! account identity and request commands for the credential proxy (D415).
 
 use crate::cli::output::{CommandResult, CommandState, Exit, emit};
 use clap::ArgMatches;
@@ -18,10 +18,10 @@ use uuid::Uuid;
 #[cfg(feature = "remote")]
 use zeroize::Zeroizing;
 
-/// Handle program commands separately from the proxy node's root operator commands.
+/// Handle account commands separately from the proxy node's root operator commands.
 pub(super) fn run(command: &str, matches: &ArgMatches, json_output: bool) -> ExitCode {
     let result = match command {
-        "secrets program init" => identity(matches),
+        "secrets identity init" => identity(matches),
         #[cfg(feature = "remote")]
         "secrets use" => request(matches),
         _ => Err(io::ErrorKind::InvalidInput.into()),
@@ -55,15 +55,15 @@ pub(super) fn run(command: &str, matches: &ArgMatches, json_output: bool) -> Exi
         Err(error) => {
             let (exit, message) = match error.kind() {
                 io::ErrorKind::AlreadyExists => {
-                    (Exit::Failed, "That program identity file exists.")
+                    (Exit::Failed, "That account identity file exists.")
                 }
                 io::ErrorKind::PermissionDenied => (
                     Exit::NotAllowed,
-                    "The proxy refused this program or request.",
+                    "The proxy refused this account or request.",
                 ),
                 io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => (
                     Exit::Usage,
-                    "Provide a mesh proxy address, approved grant, and private program identity.",
+                    "Provide a mesh proxy address, approved grant, and private account identity.",
                 ),
                 io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut => {
                     (Exit::Unreachable, "The credential proxy did not answer.")
@@ -96,7 +96,7 @@ fn identity(matches: &ArgMatches) -> io::Result<Value> {
     let file = matches
         .get_one::<String>("proof_file")
         .ok_or(io::ErrorKind::InvalidInput)?;
-    let id = Uuid::new_v4();
+    let uid = nix::unistd::Uid::effective().as_raw();
     let proof = RenewalKey::generate();
     let mut identity = OpenOptions::new()
         .write(true)
@@ -104,13 +104,13 @@ fn identity(matches: &ArgMatches) -> io::Result<Value> {
         .mode(0o600)
         .custom_flags(nix::libc::O_NOFOLLOW)
         .open(file)?;
-    identity.write_all(id.as_bytes())?;
+    identity.write_all(&uid.to_be_bytes())?;
     identity.write_all(proof.as_bytes())?;
     identity.sync_all()?;
-    Ok(json!({"uid":id.as_bytes(),"renewal_verifier":proof.verifier()}))
+    Ok(json!({"uid":uid,"renewal_verifier":proof.verifier()}))
 }
 
-/// Load exactly one user's owner-only, non-linked program identity file.
+/// Load exactly one user's owner-only, non-linked account identity file.
 #[cfg(feature = "remote")]
 fn read_proof(path: &Path) -> io::Result<RenewalKey> {
     let mut file = OpenOptions::new()
@@ -119,15 +119,18 @@ fn read_proof(path: &Path) -> io::Result<RenewalKey> {
         .open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file()
-        || metadata.len() != 48
+        || metadata.len() != 36
         || metadata.nlink() != 1
         || metadata.uid() != nix::unistd::Uid::effective().as_raw()
         || metadata.mode() & 0o077 != 0
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let mut id = [0; 16];
-    file.read_exact(&mut id)?;
+    let mut uid = [0; 4];
+    file.read_exact(&mut uid)?;
+    if u32::from_be_bytes(uid) != nix::unistd::Uid::effective().as_raw() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     let mut proof = Zeroizing::new([0; 32]);
     file.read_exact(proof.as_mut())?;
     Ok(RenewalKey::from_bytes(*proof))
@@ -255,7 +258,7 @@ fn parse_credential(encoded: &[u8]) -> Option<Credential> {
     Credential::decode(std::str::from_utf8(encoded).ok()?).ok()
 }
 
-/// Reuse one short credential per private program identity.
+/// Reuse one short credential per private account identity.
 #[cfg(feature = "remote")]
 impl ProxyTarget {
     /// Use one sibling cache file, with the grant and proxy pin bound in its first 48 bytes.

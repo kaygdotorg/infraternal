@@ -302,16 +302,13 @@ With no default features the CLI keeps the action contracts and registry, while
 Tokio and SQLx in the plugin API are enabled only by `socket-host`. Node-side
 plugin descriptors and bounded action routing do not need those dependencies.
 
-## Credential proxy program grants
+## Credential proxy grants
 
-`secrets program init` creates a proof file readable only by its Unix account.
-Use its public verifier to request a named grant. The proxy checks that the
-request comes from the enrolled machine and that the caller holds the proof.
-
-The name identifies the grant in receipts and audit records. The grant does not
-verify the running executable, its hash, or its process ID. Any process on the
-same machine that can read the proof can use the grant, including another
-process under the same Unix account.
+Run `secrets identity init` as the Unix user who will use the proxy. The
+command creates a private proof file and prints the numeric Unix user ID and
+public verifier for the grant request. The app device signs the key, machine and
+user. The proxy needs a trusted device verifier to activate the grant. The proxy checks the enrolled machine and the private proof. All
+processes with access to that user's proof can share the grant.
 
 Use the grant ID and proxy TLS fingerprint from the approved receipt:
 
@@ -323,10 +320,10 @@ The CLI checks the fingerprint before sending any proof. It saves the short
 credential beside the proof file with owner-only access and renews it when
 needed. The proof file and its cache need the same access controls.
 
-Each key approves explicit HTTPS origins. An origin includes the effective
-port. For example, `https://api.example.com:443` and
-`https://api.example.com:8443` need separate decisions. The proxy currently
-connects only to public IP addresses returned for an approved origin.
+New Community keys can reach public and private HTTPS origins by default.
+The proxy verifies the server certificate, including for a private address.
+The proxy operator can set a key to `listed` to require explicit origin
+approval, or to `deny-all` to block use. An origin includes the effective port.
 
 ## Saved-session automation (D314, #251)
 

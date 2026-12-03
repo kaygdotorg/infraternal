@@ -227,6 +227,8 @@ struct ProxyGrantApproval {
     token: String,
     /// Exact choice shown when the tap started.
     host_approval: Option<infraternal_plugin_secrets::proxy_policy::HostApproval>,
+    /// The approving device's signature over the exact scope.
+    device_approval: Option<infraternal_plugin_secrets::proxy_approval::DeviceApproval>,
 }
 
 /// Set a coordinator-owned proxy role assignment by stable mesh ID.
@@ -725,8 +727,14 @@ async fn execute(
         #[cfg(feature = "credential-proxy")]
         "proxy-grant-approve" => {
             let request: ProxyGrantApproval = body(value)?;
-            auth.proxy_grant_approve(cookie(headers)?, &request.token, request.host_approval, now)
-                .await?
+            auth.proxy_grant_approve(
+                cookie(headers)?,
+                &request.token,
+                request.host_approval,
+                request.device_approval,
+                now,
+            )
+            .await?
         }
         #[cfg(feature = "credential-proxy")]
         "proxy-grant-result" => {

@@ -1,4 +1,4 @@
-//! Tests for the credential proxy program and grant boundary.
+//! Tests for the credential proxy account and grant boundary.
 
 use super::*;
 
@@ -13,14 +13,14 @@ fn credential_resolves_one_key_for_the_named_program() {
         authority.authorize(&grant, caller, &credential, 101),
         Ok("release")
     );
-    assert_eq!(grant.program().name, "ci-bot");
+    assert_eq!(grant.account().name, "ci-bot");
 }
 
-/// A program label must fit safely in the CLI and audit output.
+/// A account label must fit safely in the CLI and audit output.
 #[test]
-fn an_invalid_program_name_cannot_be_approved() {
+fn an_invalid_account_name_cannot_be_approved() {
     let mut scope = test_grant(None).scope;
-    scope.program.name = "ci\nbot".to_owned();
+    scope.account.name = "ci\nbot".to_owned();
     assert!(matches!(
         Grant::from_approval(scope),
         Err(Refusal::Destination)
@@ -40,14 +40,14 @@ fn refuses_wrong_node_and_same_node() {
         );
     }
     let mut scope = grant.scope;
-    scope.program.node = scope.proxy_node;
+    scope.account.node = scope.proxy_node;
     assert!(matches!(
         Grant::from_approval(scope),
         Err(Refusal::Identity)
     ));
 }
 
-/// A different program on the same node cannot renew a grant with its own proof.
+/// A different account on the same node cannot renew a grant with its own proof.
 #[test]
 fn renewal_requires_the_approved_program_key() {
     let authority = Authority::new();
@@ -63,7 +63,7 @@ fn renewal_requires_the_approved_program_key() {
     assert!(authority.renew(&grant, caller, &enrollment, 100).is_ok());
 }
 
-/// A second credential proxy node may neither renew nor use a program grant.
+/// A second credential proxy node may neither renew nor use a account grant.
 #[test]
 fn refuses_a_program_node_that_holds_the_proxy_role() {
     let grant = test_grant(None);
@@ -198,14 +198,14 @@ fn test_key() -> RenewalKey {
     RenewalKey::from_bytes([4; 32])
 }
 
-/// Build a grant for one named program and key.
+/// Build a grant for one named account and key.
 fn test_grant(expires_at: Option<i64>) -> Grant {
     Grant::from_approval(GrantScope {
         id: [2; 16],
         proxy_node: 2,
-        program: Program {
+        account: Account {
             node: 1,
-            uid: [1; 16],
+            uid: 1,
             name: "ci-bot".into(),
             node_name: "build-01".into(),
         },
@@ -215,6 +215,39 @@ fn test_grant(expires_at: Option<i64>) -> Grant {
         host_approval: None,
         host_decision: None,
         proxy_identity: None,
+        device_approval: None,
     })
     .unwrap()
+}
+
+/// The proxy checks a device's original scope before activating a grant.
+#[test]
+fn device_approval_cannot_be_reused_for_another_user_or_key() {
+    use crate::proxy_approval::{CONTEXT, DeviceApproval, DeviceVerifier, approval_bytes};
+
+    /// Compare approved bytes using synthetic test data.
+    struct Witness(Vec<u8>);
+    impl DeviceVerifier for Witness {
+        /// The local fixture trusts only the original device and payload.
+        fn verify(&self, context: &str, approved: &[u8], proof: &DeviceApproval) -> bool {
+            context == CONTEXT && approved == self.0 && proof.device == "fixture-device"
+        }
+    }
+
+    let mut scope = test_grant(None).scope;
+    let witness = Witness(approval_bytes(&scope).unwrap());
+    assert!(matches!(
+        Grant::from_device_approval(test_grant(None).scope, &witness),
+        Err(Refusal::Approval)
+    ));
+    scope.device_approval = Some(DeviceApproval {
+        device: "fixture-device".into(),
+        signature: "fixture-proof".into(),
+    });
+    let mut scope = Grant::from_device_approval(scope, &witness).unwrap().scope;
+    scope.account.uid += 1;
+    assert!(matches!(
+        Grant::from_device_approval(scope, &witness),
+        Err(Refusal::Approval)
+    ));
 }

@@ -1,4 +1,4 @@
-//! Credential proxy grant and program credential checks (D415).
+//! Credential proxy grant and account credential checks (D415).
 //!
 //! The app's approval service supplies live grant records. The request
 //! transport supplies the authenticated mesh node. The local key's vault
@@ -10,7 +10,7 @@ use ring::hmac;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
-/// A program credential is valid for at most five minutes.
+/// A account credential is valid for at most five minutes.
 pub const CREDENTIAL_TTL_SECS: i64 = 300;
 
 /// Private mesh control action that applies a coordinator's proxy snapshot.
@@ -72,14 +72,14 @@ pub async fn await_applied(node: u64, generation: i64) -> bool {
     .is_ok_and(|result| result.is_ok())
 }
 
-/// One program registered on a mesh node.
+/// One account registered on a mesh node.
 #[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub struct Program {
+pub struct Account {
     /// Authenticated mesh node.
     pub node: u64,
-    /// Program identifier within the node.
-    pub uid: [u8; 16],
-    /// Human name chosen when the CLI requests the grant.
+    /// Effective Unix user ID within the enrolled node.
+    pub uid: u32,
+    /// Unix account label for display. The grant is bound to the numeric ID.
     #[serde(default)]
     pub name: String,
     /// Display name copied from coordinator inventory, never used as identity.
@@ -89,8 +89,8 @@ pub struct Program {
 
 /// Source and role supplied by the authenticated mesh transport and control plane.
 ///
-/// Do not deserialize this type from a program request. Source and current
-/// role come from outside the program's control.
+/// Do not deserialize this type from a account request. Source and current
+/// role come from outside the account's control.
 #[derive(Clone, Copy)]
 pub struct MeshPeer {
     /// Authenticated mesh node identifier.
@@ -99,7 +99,7 @@ pub struct MeshPeer {
     pub credential_proxy: bool,
 }
 
-/// Long-lived enrollment proof held by the program on its own node.
+/// Long-lived enrollment proof held by the account on its own node.
 ///
 /// The passkey approval covers its verifier. This value can renew a short
 /// credential on that node while the grant is live. It cannot make an HTTP
@@ -107,7 +107,7 @@ pub struct MeshPeer {
 pub struct RenewalKey(Zeroizing<[u8; 32]>);
 
 impl RenewalKey {
-    /// Generate a fresh program enrollment proof.
+    /// Generate a fresh account enrollment proof.
     #[must_use]
     pub fn generate() -> Self {
         let mut proof = Zeroizing::new([0; 32]);
@@ -115,7 +115,7 @@ impl RenewalKey {
         Self(proof)
     }
 
-    /// Take the program's proof from private storage or an authenticated request.
+    /// Take the account's proof from private storage or an authenticated request.
     #[must_use]
     pub fn from_bytes(proof: [u8; 32]) -> Self {
         Self(Zeroizing::new(proof))
@@ -136,7 +136,7 @@ impl RenewalKey {
         verifier
     }
 
-    /// Check the proof against the verifier approved for this program.
+    /// Check the proof against the verifier approved for this account.
     fn matches(&self, verifier: &[u8; 32]) -> bool {
         hmac::verify(&self.hmac_key(), RENEWAL_DOMAIN, verifier).is_ok()
     }
@@ -170,8 +170,8 @@ impl Destination {
         (url.scheme() == "https"
             && (url.as_str() == self.url
                 || url.port().is_none()
-                    && self.url == format!("https://{}:443{}", url.domain()?, url.path()))
-            && url.domain().is_some()
+                    && self.url == format!("https://{}:443{}", url.host_str()?, url.path()))
+            && https_origin(&url).is_some()
             && url.username().is_empty()
             && url.password().is_none()
             && url.query().is_none()
@@ -184,18 +184,12 @@ impl Destination {
     }
 }
 
-/// Represent a DNS HTTPS origin with its effective port, including the default.
+/// Represent an HTTPS origin with its effective port, including the default.
 pub(crate) fn https_origin(url: &url::Url) -> Option<String> {
-    let host = url.domain()?;
+    let host = url.host_str()?;
     let port = url.port_or_known_default()?;
-    (url.scheme() == "https"
-        && port != 0
-        && !host.is_empty()
-        && host.len() <= 253
-        && host
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.')))
-    .then(|| format!("https://{host}:{port}"))
+    (url.scheme() == "https" && port != 0 && host.len() <= 253)
+        .then(|| format!("https://{host}:{port}"))
 }
 
 /// Validate that the approval displays a canonical origin, without a path or credentials.
@@ -267,15 +261,15 @@ pub struct GrantScope {
     pub id: [u8; 16],
     /// Node hosting this proxy.
     pub proxy_node: u64,
-    /// Program that can renew and use this grant.
-    pub program: Program,
+    /// Account that can renew and use this grant.
+    pub account: Account,
     /// Vault entry named by the approver.
     pub key_name: String,
     /// Exclusive deadline in UTC seconds, or no deadline for a standing grant.
     pub expires_at: Option<i64>,
-    /// Public verifier for the program's private renewal proof.
+    /// Public verifier for the account's private renewal proof.
     pub renewal_verifier: [u8; 32],
-    /// One key-host decision made by the app, independent of the program's draft.
+    /// One key-host decision made by the app, independent of the account's draft.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_approval: Option<HostApproval>,
     /// Coordinator metadata for replay ordering, never supplied by the requesting CLI.
@@ -284,6 +278,9 @@ pub struct GrantScope {
     /// Public TLS key fingerprint of the proxy named in this approved scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_identity: Option<String>,
+    /// Signature sent by the approving app device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_approval: Option<crate::proxy_approval::DeviceApproval>,
 }
 
 /// Immutable scope and current revocation state of an app-approved grant.
@@ -300,12 +297,13 @@ impl Grant {
     /// # Errors
     /// Refuses malformed scopes and programs on the proxy node.
     pub fn from_approval(scope: GrantScope) -> Result<Self, Refusal> {
-        if scope.program.node == scope.proxy_node {
+        if scope.account.node == scope.proxy_node {
             return Err(Refusal::Identity);
         }
         if !crate::auth::is_safe_identifier(&scope.key_name)
-            || scope.program.name.len() > 64
-            || !crate::auth::is_safe_identifier(&scope.program.name)
+            || scope.account.name.len() > 64
+            || !scope.account.name.is_empty()
+                && !crate::auth::is_safe_identifier(&scope.account.name)
             || scope
                 .host_approval
                 .as_ref()
@@ -315,6 +313,27 @@ impl Grant {
         }
         let (revoked, _) = watch::channel(false);
         Ok(Self { scope, revoked })
+    }
+
+    /// Activate a grant only after checking its proof from a trusted device.
+    ///
+    /// # Errors
+    /// Refuses an unknown device, missing proof or changes to the approved scope.
+    pub fn from_device_approval(
+        scope: GrantScope,
+        verifier: &dyn crate::proxy_approval::DeviceVerifier,
+    ) -> Result<Self, Refusal> {
+        use crate::proxy_approval::{CONTEXT, approval_bytes};
+        let proof = scope
+            .device_approval
+            .as_ref()
+            .filter(|proof| proof.is_bounded())
+            .ok_or(Refusal::Approval)?;
+        let bytes = approval_bytes(&scope).map_err(|_| Refusal::Approval)?;
+        if !verifier.verify(CONTEXT, &bytes, proof) {
+            return Err(Refusal::Approval);
+        }
+        Self::from_approval(scope)
     }
 
     /// Compare this grant's approved identity to the listener that will serve it.
@@ -350,9 +369,9 @@ impl Grant {
         self.scope.proxy_node
     }
 
-    /// The program named in the grant, for the trusted audit writer.
-    pub(crate) fn program(&self) -> &Program {
-        &self.scope.program
+    /// The account named in the grant, for the trusted audit writer.
+    pub(crate) fn account(&self) -> &Account {
+        &self.scope.account
     }
 
     /// The local vault name that the app approved.
@@ -382,9 +401,9 @@ impl Grant {
         Some(poll_write())
     }
 
-    /// Check source identity and current node separation before considering program proof.
+    /// Check source identity and current node separation before considering account proof.
     fn check_peer(&self, caller: MeshPeer) -> Result<(), Refusal> {
-        if caller.node != self.scope.program.node
+        if caller.node != self.scope.account.node
             || caller.node == self.scope.proxy_node
             || caller.credential_proxy
         {
@@ -409,13 +428,13 @@ impl Grant {
         Ok(())
     }
 
-    /// Authenticate the grant, node, program and deadline under a dedicated domain.
+    /// Authenticate the grant, node, account and deadline under a dedicated domain.
     fn claims(&self, expires_at: i64) -> Vec<u8> {
-        let mut claims = b"infraternal/credential-proxy/program-credential/v1".to_vec();
+        let mut claims = b"infraternal/credential-proxy/account-credential/v1".to_vec();
         claims.extend_from_slice(&self.scope.id);
         claims.extend_from_slice(&self.scope.proxy_node.to_be_bytes());
-        claims.extend_from_slice(&self.scope.program.node.to_be_bytes());
-        claims.extend_from_slice(&self.scope.program.uid);
+        claims.extend_from_slice(&self.scope.account.node.to_be_bytes());
+        claims.extend_from_slice(&self.scope.account.uid.to_be_bytes());
         claims.extend_from_slice(&expires_at.to_be_bytes());
         claims.extend_from_slice(self.scope.key_name.as_bytes());
         claims
@@ -425,7 +444,9 @@ impl Grant {
 /// Refusal reason for internal audit records.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// The node or program did not match the grant.
+    /// The grant lacks an approval verified by a trusted device.
+    Approval,
+    /// The node or account did not match the grant.
     Identity,
     /// A grant contains malformed key or host approval metadata.
     Destination,
@@ -437,7 +458,7 @@ pub enum Refusal {
     Credential,
 }
 
-/// Opaque program credential for one grant on one authenticated mesh node.
+/// Opaque account credential for one grant on one authenticated mesh node.
 ///
 /// The deadline is public. The MAC is a bearer value. Avoid generic debug
 /// output or serialization and send the bytes only over the protected channel.
@@ -514,10 +535,10 @@ impl Authority {
         Self { key }
     }
 
-    /// Issue a short credential following an authenticated program renewal.
+    /// Issue a short credential following an authenticated account renewal.
     ///
     /// # Errors
-    /// Refuses a different program or node, as well as an expired or revoked grant.
+    /// Refuses a different account or node, as well as an expired or revoked grant.
     pub fn renew(
         &self,
         grant: &Grant,
@@ -544,7 +565,7 @@ impl Authority {
         Ok(Credential { expires_at, tag })
     }
 
-    /// Authenticate the program and resolve its key under the current grant.
+    /// Authenticate the account and resolve its key under the current grant.
     ///
     /// # Errors
     /// Refuses a wrong node or credential, or a grant that has expired or been revoked.

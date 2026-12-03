@@ -119,7 +119,10 @@ fn an_existing_name_cannot_be_reassigned() {
 
 /// Configure the approved host for a synthetic key.
 fn key_policy(host: Option<&str>) -> KeyPolicy {
-    let mut host_policy = HostPolicy::default();
+    let mut host_policy = HostPolicy {
+        mode: HostMode::Listed,
+        ..HostPolicy::default()
+    };
     if let Some(host) = host {
         host_policy.hosts.insert(
             host.to_owned(),
@@ -183,9 +186,9 @@ fn once_is_durable_without_trusting_the_hosts_replies() {
     ));
 }
 
-/// The key rejects an unrestricted mode and can deny every approved host.
+/// An explicit list and deny-all override the Community default.
 #[test]
-fn deny_all_overrides_stored_hosts_and_any_fails_closed() {
+fn explicit_policy_can_restrict_the_community_default() {
     let scratch = tempfile::tempdir().unwrap();
     let vault = ProxyVault::new(
         scratch.path().join("vaults"),
@@ -204,7 +207,7 @@ fn deny_all_overrides_stored_hosts_and_any_fails_closed() {
         .add("release", &key_policy(Some("api.example.com")), &value, 100)
         .unwrap();
     let legacy: HostMode = serde_json::from_str(r#""any""#).unwrap();
-    assert_eq!(legacy, HostMode::Listed);
+    assert_eq!(legacy, HostMode::Any);
     assert!(matches!(
         vault.for_destination("release", &other, None, 102),
         Err(VaultFailure::HostApprovalRequired)
@@ -315,4 +318,31 @@ fn spent_review_capacity_recovers_without_replaying_an_expired_choice() {
         policy.use_host(origin, Some(([4; 16], 600)), 301),
         Ok((false, Some(HostChoice::Once)))
     );
+}
+
+/// A new Community key works at private HTTPS origins without an origin review.
+#[test]
+fn community_key_defaults_to_open_destinations() {
+    let scratch = tempfile::tempdir().unwrap();
+    let vault = ProxyVault::new(
+        scratch.path().join("vaults"),
+        VaultId::generate(),
+        VaultKey::generate(),
+    )
+    .unwrap();
+    let policy = KeyPolicy {
+        injection: Injection::Bearer,
+        host_policy: HostPolicy::default(),
+    };
+    vault.add("release", &policy, "synthetic", 100).unwrap();
+    for url in [
+        "https://nas.example.test/status",
+        "https://192.168.4.8:8443/status",
+        "https://[fd00::8]/status",
+    ] {
+        let key = vault
+            .for_destination("release", &endpoint("GET", url), None, 101)
+            .unwrap();
+        assert!(key.pass_response);
+    }
 }

@@ -6,6 +6,7 @@
 
 use crate::{
     VaultId, VaultKey,
+    proxy_approval::DeviceVerifier,
     proxy_policy::{Assignment, Credential, Destination, Grant, GrantScope, MeshPeer, RenewalKey},
     proxy_service::{AuditRow, CredentialProxy, Use},
     proxy_tls,
@@ -52,7 +53,7 @@ pub const PORT: u16 = 7445;
 const CONNECTION_LIMIT: usize = 32;
 /// Total time for one inbound connection, including request and upstream delivery.
 const CONNECTION_TTL: Duration = Duration::from_secs(25);
-/// A program can submit a small request body to an approved HTTPS service.
+/// A account can submit a small request body to an approved HTTPS service.
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 /// Local root-only state directory within the installed node state directory.
 const DIRECTORY: &str = "credential-proxy";
@@ -60,7 +61,7 @@ const DIRECTORY: &str = "credential-proxy";
 const ROLE_MARKER: &str = "assigned";
 /// Private file holding a random ID and the KDBX key.
 const VAULT_IDENTITY: &str = "vault.identity";
-/// Stable TLS private key published before any approved program can connect.
+/// Stable TLS private key published before any approved account can connect.
 const TLS_IDENTITY: &str = "tls.identity";
 /// Use metadata kept on the proxy node.
 const AUDIT: &str = "audit.jsonl";
@@ -157,7 +158,7 @@ impl State {
     }
 
     /// Load or initialize the TLS private key under the proxy state lock.
-    fn tls(&self) -> io::Result<(openssl::ssl::SslAcceptor, String)> {
+    fn tls(&self) -> io::Result<(tokio_rustls::TlsAcceptor, String)> {
         let path = self.directory.join(TLS_IDENTITY);
         let mut bytes = Zeroizing::new(Vec::with_capacity(513));
         let tls_error = |_| io::Error::from(io::ErrorKind::InvalidData);
@@ -178,7 +179,7 @@ impl State {
             }
             Err(error) => return Err(error),
         };
-        proxy_tls::acceptor(&key).map_err(tls_error)
+        proxy_tls::acceptor(&key)
     }
 
     /// Load or initialize the one private vault. The caller holds the state lock.
@@ -335,6 +336,7 @@ impl NodeProxy {
         node_state: &Path,
         mesh: Option<&MeshView>,
         assignment: Assignment,
+        verifier: Option<&dyn DeviceVerifier>,
     ) -> io::Result<()> {
         if !assignment.assigned {
             *current = None;
@@ -352,7 +354,7 @@ impl NodeProxy {
             .find(|address| address.is_ipv4())
             .map(|address| SocketAddr::new(*address, PORT))
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
-        let mut active = match Active::from_mesh(mesh, assignment.grants) {
+        let mut active = match Active::from_mesh(mesh, assignment.grants, verifier) {
             Ok(active) => active,
             Err(error) => {
                 *current = None;
@@ -453,14 +455,23 @@ struct Active {
 
 impl Active {
     /// Build a fresh view and refuse duplicate IDs or grants for a different proxy.
-    fn from_mesh(mesh: &MeshView, scopes: Vec<GrantScope>) -> io::Result<Self> {
+    fn from_mesh(
+        mesh: &MeshView,
+        scopes: Vec<GrantScope>,
+        verifier: Option<&dyn DeviceVerifier>,
+    ) -> io::Result<Self> {
         let mut grants = HashMap::new();
         for scope in scopes {
             if scope.proxy_node != mesh.node {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             let id = Uuid::from_bytes(scope.id);
-            let grant = Grant::from_approval(scope).map_err(|_| io::ErrorKind::InvalidData)?;
+            // A snapshot only carries scopes. It cannot supply the verification authority.
+            let Some(grant) =
+                verifier.and_then(|verify| Grant::from_device_approval(scope, verify).ok())
+            else {
+                continue;
+            };
             if grants.insert(id, Arc::new(grant)).is_some() {
                 return Err(io::ErrorKind::InvalidData.into());
             }
@@ -498,7 +509,7 @@ impl Active {
     fn get(&self, source: IpAddr, id: Uuid) -> Option<(MeshPeer, Arc<Grant>)> {
         let node = *self.peers.get(&source)?;
         let grant = Arc::clone(self.grants.get(&id)?);
-        // The coordinator admits a program node to a grant only while that node
+        // The coordinator admits a account node to a grant only while that node
         // has no proxy role. That check and role assignment share one transaction.
         Some((
             MeshPeer {
@@ -545,7 +556,7 @@ async fn serve(
     active: Arc<RwLock<Active>>,
     proxy: Arc<CredentialProxy>,
     role: watch::Receiver<bool>,
-    tls: Arc<openssl::ssl::SslAcceptor>,
+    tls: Arc<tokio_rustls::TlsAcceptor>,
 ) {
     let slots = Arc::new(Semaphore::new(CONNECTION_LIMIT));
     let mut connections = JoinSet::new();
@@ -577,14 +588,10 @@ async fn serve(
                         }
                     });
                     let connection = async {
-                        let Ok(ssl) = openssl::ssl::Ssl::new(tls.context()) else { return };
                         let socket = DeliverySocket {
                             socket, role: role.clone(), delivery: Arc::clone(&delivery),
                         };
-                        let Ok(mut stream) = tokio_openssl::SslStream::new(ssl, socket) else { return };
-                        if Pin::new(&mut stream).accept().await.is_err() {
-                            return;
-                        }
+                        let Ok(stream) = tls.accept(socket).await else { return };
                         let _ = hyper::server::conn::http1::Builder::new()
                             .keep_alive(false).serve_connection(TokioIo::new(stream), handler).await;
                     };
@@ -700,7 +707,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for DeliverySocket<S> {
     }
 }
 
-/// The renew path returns only a program credential. The request path sends only an authorized body.
+/// The renew path returns only a account credential. The request path sends only an authorized body.
 async fn dispatch(
     active: &RwLock<Active>,
     proxy: &CredentialProxy,
@@ -773,7 +780,7 @@ fn one_header<'a>(headers: &'a hyper::HeaderMap, name: &'static str) -> Option<&
     iter.next().is_none().then_some(first)
 }
 
-/// Send a local response with no cacheable program credential.
+/// Send a local response with no cacheable account credential.
 fn response(status: StatusCode, bytes: Bytes) -> Response<Full<Bytes>> {
     let mut reply = Response::new(Full::new(bytes));
     *reply.status_mut() = status;
@@ -808,12 +815,12 @@ mod tests {
             )]
             .into(),
         };
-        let scope = GrantScope {
+        let mut scope = GrantScope {
             id: [5; 16],
             proxy_node: 2,
-            program: crate::proxy_policy::Program {
+            account: crate::proxy_policy::Account {
                 node: 1,
-                uid: [4; 16],
+                uid: 4,
                 name: "ci-bot".into(),
                 node_name: "build-01".into(),
             },
@@ -823,13 +830,31 @@ mod tests {
             host_approval: None,
             host_decision: None,
             proxy_identity: None,
+            device_approval: None,
         };
-        let mut state = Active::from_mesh(&mesh, vec![scope]).unwrap();
+        scope.device_approval = Some(crate::proxy_approval::DeviceApproval {
+            device: "test-device".into(),
+            signature: "test-proof".into(),
+        });
+        /// Accept only the synthetic proof for this fixture.
+        struct FixtureVerifier;
+        impl DeviceVerifier for FixtureVerifier {
+            /// Match the fixture proof without requiring a cryptographic implementation.
+            fn verify(
+                &self,
+                _: &str,
+                _: &[u8],
+                proof: &crate::proxy_approval::DeviceApproval,
+            ) -> bool {
+                proof.device == "test-device" && proof.signature == "test-proof"
+            }
+        }
+        let mut state = Active::from_mesh(&mesh, vec![scope], Some(&FixtureVerifier)).unwrap();
         let id = Uuid::from_bytes([5; 16]);
         let (_, connection) = state.get(source, id).unwrap();
         let revocations = connection.revocations();
         assert!(!*revocations.borrow());
-        state.replace(Active::from_mesh(&mesh, vec![]).unwrap());
+        state.replace(Active::from_mesh(&mesh, vec![], None).unwrap());
         assert!(*revocations.borrow());
         assert!(state.get(source, id).is_none());
     }
@@ -842,11 +867,11 @@ mod tests {
         let grant = Grant::from_approval(GrantScope {
             id: [1; 16],
             proxy_node: 2,
-            program: crate::proxy_policy::Program {
+            account: crate::proxy_policy::Account {
                 node: 1,
-                uid: [2; 16],
+                uid: 2,
                 name: "ci-bot".into(),
-                node_name: "program".into(),
+                node_name: "account".into(),
             },
             key_name: "test".into(),
             expires_at: None,
@@ -854,6 +879,7 @@ mod tests {
             host_approval: None,
             host_decision: None,
             proxy_identity: None,
+            device_approval: None,
         })
         .unwrap();
         let grant = Arc::new(grant);
