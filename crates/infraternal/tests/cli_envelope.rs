@@ -208,6 +208,13 @@ fn component_commands_fail_in_the_envelope_when_the_agent_is_not_there() {
         );
         assert!(output.stderr.is_empty(), "{label}");
     }
+    if !nix::unistd::Uid::effective().is_root() {
+        let output = status_in(&missing, &["mesh", "status", "--json"]);
+        assert_eq!(output.status.code(), Some(5));
+        let found = envelopes("mesh status with no runtime directory", &output);
+        let hint = found[0]["next_step"].as_str().expect("runtime advice");
+        assert!(hint.contains("--state"), "{hint}");
+    }
 }
 
 #[test]
@@ -272,6 +279,8 @@ fn status_in(home: &std::path::Path, args: &[&str]) -> Output {
 ))]
 #[test]
 fn publish_commands_report_the_missing_agent_in_json() {
+    use std::os::unix::fs::PermissionsExt;
+
     // A root invocation could use the real system socket instead of XDG_RUNTIME_DIR.
     if nix::unistd::Uid::effective().is_root() {
         return;
@@ -289,7 +298,23 @@ fn publish_commands_report_the_missing_agent_in_json() {
         let reply = &envelopes(command, &output)[0];
         assert_eq!(reply["command"], command);
         assert_eq!(reply["error"]["code"], "unreachable");
+        let hint = reply["next_step"].as_str().expect("runtime advice");
+        assert!(hint.contains("login session"), "{hint}");
+        assert!(!hint.contains("--state"), "{hint}");
         assert_eq!(output.stderr.len(), 0, "{command}");
+    }
+    std::fs::create_dir_all(home.join("run")).expect("private runtime fixture");
+    std::fs::set_permissions(home.join("run"), std::fs::Permissions::from_mode(0o700))
+        .expect("private runtime permissions");
+    let results = ["publish", "unpublish"].map(|command| {
+        let output = status_in(&home, &[command, "18741", "--json"]);
+        (command, output)
+    });
+    std::fs::remove_dir_all(home).expect("remove private runtime fixture");
+    for (command, output) in results {
+        assert_eq!(output.status.code(), Some(5), "{command}");
+        let reply = &envelopes(command, &output)[0];
+        assert_eq!(reply["next_step"], "infraternal status");
     }
 }
 

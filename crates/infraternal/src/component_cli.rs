@@ -49,6 +49,7 @@ pub(crate) fn run_action(
 ) -> ExitCode {
     let definition = action;
     let command = definition.command.join(" ");
+    let accepts_state = definition.input_schema.properties.contains_key("state");
     let Some(action) = action.hosted else {
         return ExitCode::FAILURE;
     };
@@ -78,8 +79,7 @@ pub(crate) fn run_action(
             json!({})
         };
         add_cli_values(definition, arguments, &mut input)?;
-        let explicit_state = properties
-            .contains_key("state")
+        let explicit_state = accepts_state
             .then(|| arguments.get_one::<String>("state"))
             .flatten()
             .map(PathBuf::from);
@@ -115,7 +115,7 @@ pub(crate) fn run_action(
     })();
     match result {
         Ok(exit) => ExitCode::from(exit.code()),
-        Err(error) => refuse(json_output, &command, &error),
+        Err(error) => refuse(json_output, &command, accepts_state, &error),
     }
 }
 
@@ -186,7 +186,7 @@ fn component_error_result(command: &str, value: &Value) -> Option<(CommandResult
 mod tests;
 
 /// Say which of the possible causes it was, and the one thing to do about it.
-fn refuse(json_output: bool, command: &str, error: &io::Error) -> ExitCode {
+fn refuse(json_output: bool, command: &str, accepts_state: bool, error: &io::Error) -> ExitCode {
     let cause = error
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<Cause>());
@@ -194,7 +194,11 @@ fn refuse(json_output: bool, command: &str, error: &io::Error) -> ExitCode {
         (Some(Cause::NoRuntimeDirectory), _) => (
             "The infraternal agent's runtime directory could not be found.",
             "XDG_RUNTIME_DIR is not set, or it is not a private directory of this account.",
-            "Run this command in a login session of the account that runs the infraternal agent, or pass --state.",
+            if accepts_state {
+                "Run this command in a login session of the account that runs the infraternal agent, or pass --state."
+            } else {
+                "Run this command in a login session of the account that runs the infraternal agent."
+            },
             Exit::Unreachable,
         ),
         (Some(Cause::UntrustedSystemUnit), _) => (
