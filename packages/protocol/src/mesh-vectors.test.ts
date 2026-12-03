@@ -64,6 +64,7 @@ async function readManifest(): Promise<MeshManifest> {
   return JSON.parse(await Bun.file(manifestUrl).text()) as MeshManifest;
 }
 
+/** Send a shared contract vector through the public Mesh client. */
 async function invoke(client: MeshClient, vector: ActionVector): Promise<void> {
   const input = vector.input;
   switch (vector.action) {
@@ -104,7 +105,7 @@ async function invoke(client: MeshClient, vector: ActionVector): Promise<void> {
       await client.moveGrant(input as unknown as Parameters<MeshClient["moveGrant"]>[0]);
       break;
     case "mesh.grant.delete":
-      await client.deleteGrant(input.name as string);
+      await client.deleteGrant(input.name as string, input.review as string);
       break;
     case "mesh.grant.rename":
       await client.renameGrant(input.name as string, input.new_name as string);
