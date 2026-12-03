@@ -74,9 +74,6 @@ const IN_FLIGHT: usize = 16;
 const BATCH: i64 = 64;
 /// Seconds to wait before each further delivery attempt; the last repeats.
 const RETRY_AFTER: [u64; 4] = [5, 30, 300, 1_800];
-/// Seconds after which an undelivered end is dropped: 8 days. A connection on a
-/// node runs at most 7 days without the coordinator's word (D432), and the node
-/// keeps a denial 8 days, so after this nothing an end could still cut remains.
 /// What a signed permission says about the connection bound it carries, so [`NodeEnds::issue`]
 /// can store the deadline the node holds and not the one that was asked for.
 pub(crate) trait SignedDeadline {
@@ -104,6 +101,9 @@ impl SignedDeadline for u64 {
     }
 }
 
+/// Seconds after which an undelivered end is dropped: 8 days. A connection on a
+/// node runs at most 7 days without the coordinator's word (D432), and the node
+/// keeps a denial 8 days, so after this nothing an end could still cut remains.
 const GIVE_UP_AFTER: u64 = 8 * 86_400;
 /// How long one delivery may take before it counts as failed.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
