@@ -1397,14 +1397,17 @@ mod tests {
         let registry = crate::cli::actions::registry().expect("action metadata");
         for registered in registry.actions() {
             let command = registered.action.command.join(" ");
-            let data = sample_data(&command);
-            let result = CommandResult::new(
-                command.clone(),
-                CommandState::Ready,
-                "Schema fixture result.",
-                data,
-            );
-            let value = serde_json::to_value(result).expect("serialize command result");
+            let value = if command == "mcp" {
+                json!({"jsonrpc":"2.0", "id":1, "result":{"tools":[]}})
+            } else {
+                let result = CommandResult::new(
+                    command.clone(),
+                    CommandState::Ready,
+                    "Schema fixture result.",
+                    sample_data(&command),
+                );
+                serde_json::to_value(result).expect("serialize command result")
+            };
             assert!(
                 matches_schema(&registered.action.output_schema, &value),
                 "result for `{command}` must conform to its registered output schema: {value}"
@@ -1456,6 +1459,15 @@ mod tests {
                 "features": [{"name": "mesh", "state": "disabled"}]
             }),
             "server setup-token" => json!({"token": "synthetic-test-value"}),
+            "publish" => json!({
+                "message": "1 published service.",
+                "services": [{
+                    "port": 3000, "hostname": "port-3000.mesh.example.org",
+                    "url": "https://port-3000.mesh.example.org", "public": false,
+                    "reachable": true, "access": "mesh grant", "certificate": "*.mesh.example.org"
+                }],
+                "containment": {"kind":"fixture", "detail":"Fixture containment."}
+            }),
             _ => json!({}),
         }
     }
