@@ -125,15 +125,31 @@ impl Client {
         }
         let socket = TcpStream::connect(checked.as_slice()).await.ok()?;
         let stream = self.tls.connect(name, socket).await.ok()?;
+        let hybrid = stream
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .is_some_and(|group| group.name() == rustls::NamedGroup::X25519MLKEM768);
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .ok()?;
-        let _connection = AbortConnection(tokio::spawn(async move {
-            let _ = connection.await;
-        }));
         let request = request(&endpoint.url, &endpoint.destination.method, &key, body)?;
-        let response = sender.send_request(request).await.ok()?;
-        Some(Reply::from_upstream(response, &key).await)
+        let receive = async {
+            let response = sender.send_request(request).await.ok()?;
+            let mut reply = Reply::from_upstream(response, &key).await;
+            if !hybrid {
+                reply.mark_classical_tls();
+            }
+            Some(reply)
+        };
+        // Both futures own the socket within this call. A revoke or timeout
+        // drops the driver in place, without waiting for a spawned task to stop.
+        tokio::pin!(receive);
+        tokio::select! {
+            biased;
+            reply = &mut receive => reply,
+            _ = connection => receive.await,
+        }
     }
 }
 
@@ -145,16 +161,6 @@ fn unicast_endpoint(ip: IpAddr) -> bool {
             || !ip.is_unspecified() && !ip.is_multicast(),
             |v4| unicast_endpoint(v4.into()),
         ),
-    }
-}
-
-/// Dropping delivery on revocation or timeout also closes its socket driver.
-struct AbortConnection(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortConnection {
-    /// Stop the one request's HTTP connection.
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }
 

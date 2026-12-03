@@ -79,7 +79,16 @@ pub(crate) fn certificate(key: &PKeyRef<Private>, name: &str) -> Result<X509, Er
     Ok(cert.build())
 }
 
-/// Configure the proxy's TLS server explicitly with AWS-LC.
+/// Restrict product hops to the D434 hybrid group.
+fn mesh_provider() -> Arc<CryptoProvider> {
+    let mut provider = aws_lc_rs::default_provider();
+    provider
+        .kx_groups
+        .retain(|group| group.name() == rustls::NamedGroup::X25519MLKEM768);
+    Arc::new(provider)
+}
+
+/// Configure the proxy's TLS server explicitly with AWS-LC and the D434 hybrid group.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) fn server(key: &PKeyRef<Private>, cert: &X509) -> io::Result<TlsAcceptor> {
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -87,13 +96,12 @@ pub(crate) fn server(key: &PKeyRef<Private>, cert: &X509) -> io::Result<TlsAccep
     let secret = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         key.private_key_to_pkcs8().map_err(io::Error::other)?,
     ));
-    let config =
-        rustls::ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(io::Error::other)?
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate], secret)
-            .map_err(io::Error::other)?;
+    let config = rustls::ServerConfig::builder_with_provider(mesh_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], secret)
+        .map_err(io::Error::other)?;
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
@@ -187,7 +195,7 @@ impl ServerCertVerifier for PinnedCertificate {
 /// # Errors
 /// Refuses an unreachable socket or a peer whose TLS key differs from the approved pin.
 pub async fn connect(address: SocketAddr, pin: [u8; 32]) -> io::Result<TlsStream<TcpStream>> {
-    let provider = Arc::new(aws_lc_rs::default_provider());
+    let provider = mesh_provider();
     let verifier = Arc::new(PinnedCertificate {
         pin,
         provider: Arc::clone(&provider),
@@ -232,7 +240,26 @@ mod tests {
         different[0] ^= 1;
         assert!(matches!(connect(address, different).await, Err(error)
             if error.kind() == io::ErrorKind::PermissionDenied));
-        assert!(connect(address, pin).await.is_ok());
+        let stream = connect(address, pin).await.unwrap();
+        assert_eq!(
+            stream
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
         server.await.unwrap();
+    }
+
+    /// Neither end of the controlled hop offers a classical-only group.
+    #[test]
+    fn mesh_tls_has_no_classical_fallback() {
+        let groups = mesh_provider();
+        assert_eq!(groups.kx_groups.len(), 1);
+        assert_eq!(
+            groups.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
     }
 }

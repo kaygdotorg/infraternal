@@ -21,6 +21,8 @@ use zeroize::Zeroizing;
 pub const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 /// RFC names, values and trailers together must fit in this upstream metadata budget.
 const MAX_METADATA_BYTES: usize = 32 * 1024;
+/// This response header belongs to the proxy and cannot be set by an upstream.
+pub const TLS_NOTICE: &str = "infraternal-upstream-tls";
 
 /// Locally checked response and credential-use result.
 pub(crate) struct Reply {
@@ -91,6 +93,14 @@ impl Reply {
     /// Give the caller only the checked or locally generated HTTP response.
     pub(crate) fn into_response(self) -> Response<Full<Bytes>> {
         self.response
+    }
+
+    /// Report D434 fallback when an external peer negotiated a classical exchange.
+    pub(crate) fn mark_classical_tls(&mut self) {
+        self.response.headers_mut().insert(
+            TLS_NOTICE,
+            header::HeaderValue::from_static("not post-quantum"),
+        );
     }
 }
 
@@ -169,6 +179,7 @@ fn end_to_end_headers(mut headers: HeaderMap) -> HeaderMap {
         "trailer",
         "transfer-encoding",
         "upgrade",
+        TLS_NOTICE,
     ] {
         headers.remove(name);
     }

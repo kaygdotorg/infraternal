@@ -208,7 +208,7 @@ fn request(matches: &ArgMatches) -> io::Result<Value> {
         } else {
             None
         };
-        let (status, body) = if let Some(reply) = response {
+        let (status, body, classical_tls) = if let Some(reply) = response {
             reply
         } else {
             let proof = read_proof(proof_file)?;
@@ -231,12 +231,17 @@ fn request(matches: &ArgMatches) -> io::Result<Value> {
             use_request(credential, body).await?
         };
         let status = status.as_u16();
-        Ok(match std::str::from_utf8(&body) {
+        let mut output = match std::str::from_utf8(&body) {
             Ok(text) => json!({"status":status,"body":text}),
             Err(_) => json!({
                 "status":status,"body_base64":base64::engine::general_purpose::STANDARD.encode(&*body),
             }),
-        })
+        };
+        if classical_tls {
+            output["upstream_tls"] = json!("not post-quantum");
+            eprintln!("The external service connection is not post-quantum.");
+        }
+        Ok(output)
     })
 }
 
@@ -331,7 +336,7 @@ impl ProxyTarget {
         scheme: &str,
         proof: &str,
         body: bytes::Bytes,
-    ) -> io::Result<(hyper::StatusCode, Zeroizing<Vec<u8>>)> {
+    ) -> io::Result<(hyper::StatusCode, Zeroizing<Vec<u8>>, bool)> {
         use http_body_util::{BodyExt as _, Full, Limited};
         use hyper::{Request, header};
         use hyper_util::rt::TokioIo;
@@ -374,12 +379,16 @@ impl ProxyTarget {
                     .await
                     .map_err(|_| io::ErrorKind::Other)?;
                 let status = reply.status();
+                let classical_tls = reply
+                    .headers()
+                    .get(infraternal_plugin_secrets::proxy_reply::TLS_NOTICE)
+                    .is_some_and(|value| value == "not post-quantum");
                 let body = Limited::new(reply.into_body(), max_body)
                     .collect()
                     .await
                     .map_err(|_| io::ErrorKind::InvalidData)?
                     .to_bytes();
-                Ok((status, Zeroizing::new(body.to_vec())))
+                Ok((status, Zeroizing::new(body.to_vec()), classical_tls))
             }
             .await;
             driver.abort();
