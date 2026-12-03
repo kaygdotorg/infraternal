@@ -18,9 +18,9 @@
 //!   ([`relay_path::direct_failed`]) and records why. This is the slice-1 backstop: the
 //!   hard-NAT prediction (D402 Q6) and fast failover (Q7) build on it.
 //!
-//! Idle cost (D81): no timer runs for a pair after its one deadline, and no relay connection
-//! exists until a pair is relayed; from then on the relay paths keep one QUIC connection per
-//! listed relay with its keep-alive (see `tls::KEEP_ALIVE`).
+//! Idle cost (D81): outbound traffic starts an in-flight check or retries pending recovery.
+//! Without a check in flight there is no monitor timer. Relay connections start only when a
+//! pair requests one and use their existing keep-alive (see `tls::KEEP_ALIVE`).
 
 use super::Owner;
 /// Event-driven Linux direct-path health checks.

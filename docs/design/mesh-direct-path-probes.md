@@ -90,28 +90,30 @@ relay manager. The observer uses a kernel rate limit and copies metadata only.
 No packet bytes leave the kernel through this observer. Both Linux engines use
 the same trigger. WireGuard keepalives do not pass through it.
 
-After the existing 5.5-second install grace, outbound data can start a
-same-port probe with a random challenge. The install deadline makes the first
-path decision and enables later traffic to trigger checks. It sends no probe
-on its own. Three copies
-share one challenge and one 800 ms deadline. A reply must match the challenge
-and the endpoint. Only pending probes set a deadline. The existing userspace
-probe handler answers on GotaTun. The kernel engine answers via its filtered
-packet socket. It sends one same-size reply for a known, accessible endpoint.
+After the 5.5-second install grace, an outbound sample starts an 800 ms
+window for receive progress. The monitor reads the current peer's WireGuard
+receive counter at the start and end of the window. Real progress keeps
+the direct path. A change of peer, endpoint, or engine counter invalidates
+the old check. The packet tap continues to answer peer latency probes,
+which can arrive before input filtering and do not decide silent loss.
 
-The first unanswered probe starts the local relay request. It also sends a
-private wake over the authenticated coordinator connection. The message has
-two opaque fields, a selector derived from the mesh public keys and the
-existing relay session token. The coordinator checks the current pair access
-and limits wakes per node and pair. It sends no result to the caller. The
-receiver checks the selector against its applied configuration and verifies
-the token before asking the relay. It does not send another wake.
+Receive silence starts a local relay request and sends a private wake
+over the authenticated coordinator connection. The message carries a
+selector derived from the mesh public keys and the existing relay session
+token. The coordinator checks pair access and limits notices per node and
+pair. The receiver checks its applied configuration and verifies the token.
 
-When the coordinator is unreachable, two peers with outbound traffic each
-request the relay on their own. A passive peer stays on the direct path. That
-one-sided case needs the home-relay wake described in D166, D285 and D313 Q2. The
-namespace proof covers both cases with `--direct-case two-sided-offline` and
-`--direct-case one-sided-offline`.
+Setup remains pending until a relay link is installed in the engine.
+Later outbound samples retry pending setup and repeat a needed notice.
+The retry delay doubles from 250 ms to a four-second cap. It sets the
+earliest time a sample can retry and arms no timer. Both sending peers
+can recover while the coordinator is down. A passive peer can join when
+a later notice reaches it. A confirmed return to direct clears the relay
+marker and enables checks for the next outage.
+
+The namespace proof covers `ingress`, `check-only-loss`,
+`coordinator-resumes`, and `second-cut`, in addition to the original
+one-sided and two-sided cases.
 
 [nftables log and rate limit rules](https://netfilter.org/projects/nftables/manpage.html)
 and [Linux NFLOG metadata mode](https://github.com/torvalds/linux/blob/master/include/uapi/linux/netfilter/nfnetlink_log.h)
