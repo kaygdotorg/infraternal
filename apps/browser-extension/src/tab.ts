@@ -5,6 +5,9 @@ import { EXTENSION_CHANNEL, isMuxBuffer, isProfileId, record, type Request } fro
 /** Configuration and account actions available through the browser profile. */
 export type ProfileRequest = Exclude<Request, { type: "open" }>;
 
+/** The enrolling document knows this ID before it asks the worker to commit. */
+let enrollmentReceipt: string | undefined;
+
 /** Open a one-use channel only when a product action needs the extension. */
 function requestPort(request: Request): MessagePort {
   const { port1, port2 } = new MessageChannel();
@@ -14,7 +17,9 @@ function requestPort(request: Request): MessagePort {
 
 /** Run an explicit profile action with a deadline for tabs without the extension content script. */
 export function requestBrowserProfile(request: ProfileRequest): Promise<unknown> {
-  const port = requestPort(request);
+  const scoped = (request.type === "pause" || request.type === "signed-out") &&
+    request.id === undefined && enrollmentReceipt ? { ...request, id: enrollmentReceipt } : request;
+  const port = requestPort(scoped);
   return new Promise((resolve, reject) => {
     // This one-shot deadline exists only while a user action is waiting for its response.
     const deadline = setTimeout(() => finish(new Error("Browser extension unavailable")), 2500);
@@ -29,9 +34,13 @@ export function requestBrowserProfile(request: ProfileRequest): Promise<unknown>
     port.onmessage = ({ data }) => {
       const message = record(data);
       if (request.type === "redeem" && message?.type === "prepared" && isProfileId(message.id)) {
+        // Keep this receipt if the worker closes before the final reply reaches the page.
+        enrollmentReceipt = message.id;
         port.postMessage({ type: "confirm", id: message.id });
-      } else if (message?.type === "result") finish(undefined, message.result);
-      else finish(new Error("Browser profile action refused"));
+      } else if (message?.type === "result") {
+        if (scoped.type === "signed-out" && scoped.id === enrollmentReceipt) enrollmentReceipt = undefined;
+        finish(undefined, message.result);
+      } else finish(new Error("Browser profile action refused"));
     };
   });
 }

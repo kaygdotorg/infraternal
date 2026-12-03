@@ -12,11 +12,13 @@ const terminals = new Map<() => void, string>();
 /** Serialize profile writes from multiple tabs so pause and sign-out cannot be lost. */
 let profileChange: Promise<unknown> = Promise.resolve();
 
+/** Pair a prepared profile with the installation that asked for it. */
 interface EnrollmentReceipt {
   readonly id: string;
   readonly publicKey: string;
 }
 
+/** Keep cancellation and the prepared identity together until the write settles. */
 interface Enrollment {
   readonly controller: AbortController;
   receipt?: EnrollmentReceipt;
@@ -81,7 +83,8 @@ async function control(message: Request, receipt?: EnrollmentReceipt): Promise<u
       // An ID-less stop can arrive after this enrollment committed but before
       // the app received its ID. Match only the generation observed by the stop.
       const matches = message.id === profile?.id ||
-        (receipt && profile?.id === receipt.id && profile.publicKey === receipt.publicKey);
+        (receipt && profile && profile.publicKey === receipt.publicKey &&
+          (profile.id === undefined || profile.id === receipt.id));
       if (message.type === "signed-out") {
         if (matches) await saveProfile();
         return {};
@@ -262,9 +265,12 @@ function accept(port: Port): void {
 
     let stoppedReceipt: EnrollmentReceipt | undefined;
     if (request.type === "pause" || request.type === "signed-out") {
-      const pending = request.id === undefined ? enrollment : undefined;
-      stoppedReceipt = pending?.receipt;
-      pending?.controller.abort();
+      const pending = enrollment;
+      if (pending && (request.id === undefined || request.id === pending.receipt?.id)) {
+        // A product tab can stop its own enrollment by the prepared ID before commit.
+        stoppedReceipt = pending.receipt;
+        pending.controller.abort();
+      }
       const id = request.id ?? stoppedReceipt?.id;
       if (id !== undefined) stopTerminals(id);
     }

@@ -138,6 +138,16 @@ for (const type of ["pause", "signed-out"] as const) {
   });
 }
 
+test("sign-out with its prepared ID cancels a confirmation that has not committed", async () => {
+  const tab = await preparedEnrollment();
+  const signOut = port();
+  signOut.send({ type: "signed-out", id: profileId });
+  tab.send({ type: "confirm", id: profileId });
+  expect(await signOut.response).toEqual({ type: "result", result: {} });
+  await drain();
+  expect(stored).toBeUndefined();
+});
+
 test("a lost committed reply keeps the identity for explicit recovery with a fresh approval", async () => {
   const first = port();
   first.send({ type: "redeem", ticket });
