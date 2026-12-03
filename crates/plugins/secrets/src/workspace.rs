@@ -9,7 +9,6 @@ use aes_gcm::{
     aead::{Aead, Payload},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
-use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -101,6 +100,9 @@ pub enum Error {
     /// The snapshot or journal failed AEAD authentication.
     #[error("workspace authentication failed")]
     Authentication,
+    /// The operating system could not supply random bytes.
+    #[error("workspace randomness is unavailable")]
+    RandomUnavailable,
     /// An authenticated snapshot contradicts a previously observed head.
     #[error("workspace history moved backwards or changed at a known revision")]
     Rollback,
@@ -235,8 +237,7 @@ impl<'a> WorkspaceKey<'a> {
         if plaintext.len() > limit {
             return Err(Error::TooLarge);
         }
-        let mut prefix = [0; PREFIX];
-        rand::rng().fill_bytes(&mut prefix);
+        let prefix = crate::os_random::array::<PREFIX>().map_err(|_| Error::RandomUnavailable)?;
         let (salt, nonce) = prefix.split_at(WRAP_SALT_BYTES);
         let nonce = <[u8; WRAP_NONCE_BYTES]>::try_from(nonce).map_err(|_| Error::Invalid)?;
         let cipher =

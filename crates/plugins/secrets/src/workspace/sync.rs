@@ -24,6 +24,13 @@ const MAX_ENCRYPTED_JOURNAL_BYTES: usize = MAX_CACHE_BYTES + MAX_HISTORY_BYTES +
 /// Persistent random identity, serialized as decimal digits in the journal.
 type WriterId = u128;
 
+/// Draw a new writer identity from the same source as the Secrets vault IDs.
+fn new_writer() -> Result<WriterId, Error> {
+    crate::os_random::array()
+        .map(u128::from_le_bytes)
+        .map_err(|_| Error::RandomUnavailable)
+}
+
 /// An authenticated receipt confirms a contiguous sequence from one writer.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Receipt {
@@ -218,13 +225,16 @@ pub struct Recovery<I, T> {
     pub initial_view: T,
 }
 
-impl<I: Serialize> Default for Sync<I> {
+impl<I: Serialize> Sync<I> {
     /// Create a new writer only when there is no existing journal for it.
-    fn default() -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// Returns an error if the operating system cannot supply a writer ID.
+    pub fn new() -> Result<Self, Error> {
+        Ok(Self {
             state: Journal {
                 head: None,
-                writer: rand::random(),
+                writer: new_writer()?,
                 first: 1,
                 pending: VecDeque::new(),
                 attempt: None,
@@ -232,7 +242,7 @@ impl<I: Serialize> Default for Sync<I> {
             },
             history: History::empty(),
             checkpoint: None,
-        }
+        })
     }
 }
 
@@ -350,6 +360,7 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
     ///
     /// # Errors
     /// Refuses unauthenticated or contradictory heads and unwritable journals.
+    /// Replacing a retired writer also requires fresh random bytes.
     pub fn accept<T: DeserializeOwned>(
         &mut self,
         key: &WorkspaceKey<'_>,
@@ -400,7 +411,7 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         } else if self.state.first > 1 {
             // A retired writer's confirmed sequence is gone. Its remaining
             // edits can get a new identity once we know none were applied.
-            (rand::random(), 1, 0)
+            (new_writer()?, 1, 0)
         } else {
             (writer, 1, 0)
         };
@@ -459,6 +470,7 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
     ///
     /// # Errors
     /// Refuses invalid data, an oversized result, or a writer awaiting recovery.
+    /// Also returns an error if the snapshot cannot be sealed.
     pub fn prepare<T: Default + Serialize + DeserializeOwned>(
         &mut self,
         key: &WorkspaceKey<'_>,
@@ -494,6 +506,7 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
     ///
     /// # Errors
     /// Refuses an unsolicited reset or unauthenticated coordinator state.
+    /// Also fails if the operating system cannot supply fresh random bytes.
     pub fn recover<T: Default + DeserializeOwned>(
         &self,
         key: &WorkspaceKey<'_>,
@@ -504,7 +517,7 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         if !self.state.blocked {
             return Err(Error::Invalid);
         }
-        let mut current = Self::default();
+        let mut current = Self::new()?;
         current.accept::<T>(key, coordinator)?;
         let initial_view = match view {
             RestoreView::Coordinator => current.offline(key, apply)?,
@@ -640,8 +653,8 @@ mod tests {
     fn offline_restart_and_conflict_merge_keep_each_intent_once() {
         let dek = AccountDek::generate();
         let key = WorkspaceKey::new("alice", &dek).unwrap();
-        let mut a = Sync::default();
-        let mut b = Sync::default();
+        let mut a = Sync::new().unwrap();
+        let mut b = Sync::new().unwrap();
         a.queue(1).unwrap();
         let a1 = a.prepare(&key, APPEND).unwrap().unwrap();
         let journal = a.journal(&key).unwrap();
@@ -673,8 +686,8 @@ mod tests {
     fn local_checkpoint_rejects_a_replayed_or_forked_snapshot() {
         let dek = AccountDek::generate();
         let key = WorkspaceKey::new("alice", &dek).unwrap();
-        let mut a = Sync::default();
-        let mut b = Sync::default();
+        let mut a = Sync::new().unwrap();
+        let mut b = Sync::new().unwrap();
         a.queue(1).unwrap();
         b.queue(2).unwrap();
         let b1 = b.prepare(&key, APPEND).unwrap().unwrap();
@@ -712,7 +725,7 @@ mod tests {
     fn retired_writers_make_room_and_ambiguous_retries_keep_the_journal() {
         let dek = AccountDek::generate();
         let key = WorkspaceKey::new("alice", &dek).unwrap();
-        let mut delayed = Sync::default();
+        let mut delayed = Sync::new().unwrap();
         delayed.queue(1).unwrap();
         let mut head = delayed.prepare(&key, APPEND).unwrap().unwrap();
         let journal = delayed.journal(&key).unwrap();
@@ -721,7 +734,7 @@ mod tests {
             .accept::<Vec<u32>>(&key, Some(head.clone()))
             .unwrap();
         for intent in 2..=140 {
-            let mut writer = Sync::default();
+            let mut writer = Sync::new().unwrap();
             writer.accept::<Vec<u32>>(&key, Some(head)).unwrap();
             writer.queue(intent).unwrap();
             head = writer.prepare(&key, APPEND).unwrap().unwrap();
@@ -758,7 +771,7 @@ mod tests {
     fn restored_coordinator_opens_with_the_old_journal_available_for_recovery() {
         let dek = AccountDek::generate();
         let key = WorkspaceKey::new("alice", &dek).unwrap();
-        let mut writer = Sync::default();
+        let mut writer = Sync::new().unwrap();
         writer.queue(1).unwrap();
         let backup = writer.prepare(&key, APPEND).unwrap().unwrap();
         writer
@@ -811,7 +824,7 @@ mod tests {
     fn size_refusal_preserves_pending_edits_and_the_checkpoint() {
         let dek = AccountDek::generate();
         let key = WorkspaceKey::new("alice", &dek).unwrap();
-        let mut writer = Sync::default();
+        let mut writer = Sync::new().unwrap();
         writer.queue("q".repeat(100 * 1024)).unwrap();
         let last = writer.journal(&key).unwrap();
         assert_eq!(
