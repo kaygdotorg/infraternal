@@ -102,6 +102,17 @@ for (const form of forms) {
       ignoreHTTPSErrors: true, viewport: form.viewport, deviceScaleFactor: 2, hasTouch: form.touch,
       ...(form.touch && ENGINE !== "firefox" ? { isMobile: true } : {}),
     });
+    // Counts every animation-frame request and timer the page schedules, so the walk can prove an idle page schedules none.
+    await context.addInitScript(() => {
+      const counts = { raf: 0, timeout: 0, interval: 0 };
+      (window as unknown as { __idleCounts: typeof counts }).__idleCounts = counts;
+      const raf = window.requestAnimationFrame.bind(window);
+      window.requestAnimationFrame = (callback) => { counts.raf += 1; return raf(callback); };
+      const timeout = window.setTimeout.bind(window) as (...args: unknown[]) => number;
+      (window as unknown as { setTimeout: unknown }).setTimeout = (...args: unknown[]) => { counts.timeout += 1; return timeout(...args); };
+      const interval = window.setInterval.bind(window) as (...args: unknown[]) => number;
+      (window as unknown as { setInterval: unknown }).setInterval = (...args: unknown[]) => { counts.interval += 1; return interval(...args); };
+    });
     const page = await context.newPage();
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(`pageerror: ${error.message}`));
@@ -147,6 +158,22 @@ for (const form of forms) {
         ["developer", "#/settings/developer"],
         ["settings", "#/settings"],
       ] as const) await visit(page, form.name, label, hash, steps, problems);
+
+      // Idle: on a page with no terminal, three quiet seconds schedule no animation frame (battery rule); timers are reported.
+      for (const hash of ["#/mesh", "#/settings"]) {
+        await page.evaluate((next) => { location.hash = next; }, hash);
+        // sleep: let the page finish its own entrance before the quiet window starts
+        await page.waitForTimeout(1500);
+        const idle = await page.evaluate(async () => {
+          const counts = (window as unknown as { __idleCounts: { raf: number; timeout: number; interval: number } }).__idleCounts;
+          const before = { ...counts };
+          // sleep: the measurement itself is the wait; nothing may happen during it
+          await new Promise((done) => { window.setTimeout(done, 3000); });
+          return { raf: counts.raf - before.raf, timeout: counts.timeout - before.timeout - 1, interval: counts.interval - before.interval };
+        });
+        steps.push({ page: `idle ${hash}`, heading: "", overflow: 0, ok: idle.raf === 0, note: `3 s idle: ${idle.raf} animation frames, ${idle.timeout} timers, ${idle.interval} intervals` });
+        if (idle.raf !== 0) problems.push(`${form.name} idle ${hash}: ${idle.raf} animation frames in 3 s`);
+      }
 
       // Every Settings page the overview lists, opened from the list the way a person does.
       await page.evaluate(() => { location.hash = "#/settings"; });
