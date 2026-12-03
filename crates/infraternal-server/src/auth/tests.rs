@@ -275,6 +275,7 @@ async fn fixture_with_bootstrap(auth: Auth, token: String) -> Fixture {
     fixture_with_auth(auth, token).await
 }
 
+/// Register the owner on `auth` through the real flow and return the signed-in fixture.
 async fn fixture_with_auth(auth: Auth, token: String) -> Fixture {
     // Tests run on the synthetic clock `NOW`, so the key prune is anchored there, as a server
     // that had stored Activity at `NOW` before it started would be.

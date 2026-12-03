@@ -185,8 +185,8 @@ pub(super) enum RecoveryCredential {
 
 #[allow(clippy::missing_errors_doc)]
 impl Auth {
-    // Obtain the writer lock before sampling uptime, including any database wait.
-    // No wall clock is used by production recovery authority.
+    /// Obtain the writer lock before sampling uptime, including any database wait.
+    /// No wall clock is used by production recovery authority.
     async fn recovery_time(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -283,8 +283,8 @@ impl Auth {
         Ok((token, ready))
     }
 
-    // HTTP supplies a live clock; deterministic library callers supply their own time.
-    // Sample it only after the writer lock so every verification/database await is covered.
+    /// HTTP supplies a live clock; deterministic library callers supply their own time.
+    /// Sample it only after the writer lock so every verification/database await is covered.
     pub(super) async fn recovery_start_clock(
         &self,
         user: &str,
