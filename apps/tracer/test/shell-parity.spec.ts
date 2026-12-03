@@ -125,7 +125,8 @@ for (const width of [390, 1440]) {
       const a = el.getBoundingClientRect();
       return [...document.querySelectorAll("button, a, input, [role=switch]")].filter((other) => {
         const b = other.getBoundingClientRect();
-        return b.width > 0 && getComputedStyle(other).visibility !== "hidden" && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+        // A box that takes no touches (the phone's sticky row) is not covered in any way a person can feel.
+        return b.width > 0 && getComputedStyle(other).visibility !== "hidden" && getComputedStyle(other).pointerEvents !== "none" && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
       }).map((other) => other.getAttribute("aria-label") ?? other.textContent);
     });
     expect(covered).toEqual([]);
@@ -286,9 +287,10 @@ for (const width of [390, 1440]) {
     await expect(heading).toHaveCSS("opacity", "1");
     // The blur is one short run at the very top: what stands at the header's end is nearly sharp.
     await scrollTo(200);
-    const edge = page.locator('.sh-body > .ui-edge[data-side="top"][data-on]').first();
+    // A phone's page edge is not drawn (shell.css, as in the mockup): the sticky row's own band is the blur, one short run as tall as the row (18 px + 44 px).
+    const edge = width < PHONE ? page.locator(".sh-compact-title[data-on] .sh-compact-band").first() : page.locator('.sh-body > .ui-edge[data-side="top"][data-on]').first();
     await expect(edge).toBeVisible();
-    expect((await edge.boundingBox())!.height).toBeLessThanOrEqual(width < PHONE ? 48 : 32);
+    expect((await edge.boundingBox())!.height).toBeLessThanOrEqual(width < PHONE ? 64 : 32);
     if (width < PHONE) {
       // A phone has no pill: the dock names the page, and scrolling does not change its words.
       await expect(page.locator(".sh-dock-name").first()).toContainText("Themes");

@@ -336,6 +336,8 @@
 .sh-root :is(.ui-setting-reset, .ui-theme[data-selected] .ui-theme-tick, .ui-sp-tick, .ui-theme-meta) { display: none; }
 /* The ticks are not drawn, so the column they would take at a row's end is not kept either: a colour row's circles end where every other row's values do. */
 .sh-root .ui-sp[data-ticks] { --ui-sp-end: 0px; }
+/* The shared rule gives a card's row the tick column INSTEAD of its inset at the end, so with no ticks the circles ran to the card's edge: the end keeps the same inset as the start. */
+.sh-root .ui-sp[data-ticks] .ui-row-card > .ui-sp-row { padding-right: var(--ui-row-separator-inset); }
 .sh-root .ui-theme-strip { padding-top: var(--sh-space-4); }
 .sh-root .ui-setting[data-found] { animation-duration: 300ms; }
 @media (pointer: coarse) { .sh-root .ui-row-card > .ui-setting { min-height: var(--sh-row-two); } }
