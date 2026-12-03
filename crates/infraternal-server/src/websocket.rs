@@ -817,6 +817,11 @@ async fn run_socket(
     // Without remote hosts nothing is ever applied: a closed channel disables the arm.
     #[cfg(not(feature = "remote"))]
     let mut rules_applied = tokio::sync::watch::channel(0_i64).1;
+    // A rule revision whose verdict for some stream could not be read stays pending:
+    // the socket looks again after a growing wait, and not at all once every verdict
+    // has been read (no periodic reads once settled).
+    let mut recheck_at: Option<tokio::time::Instant> = None;
+    let mut recheck_wait = RECHECK_FIRST;
     let mut ended = EndedStreams::default();
     let mut loop_result = Ok(());
     let mut teardown_reason = crate::stream_close::SERVER_PROCESSING_FAILED;
@@ -1073,11 +1078,22 @@ async fn run_socket(
                     }
                 }
                 Ok(()) = rules_applied.changed() => {
-                    if while_authorized(&state, &user_id, &session_token, true,
+                    recheck_wait = RECHECK_FIRST;
+                    let Ok(pending) = while_authorized_value(&state, &user_id, &session_token, true,
                         cut_streams_the_rules_no_longer_allow(
                             &state, &user_id, &mut attachments, &mut ended, &mut sink, &mut encode,
                         )
-                    ).await.is_err() { break; }
+                    ).await else { break; };
+                    recheck_at = pending.then(|| tokio::time::Instant::now() + recheck_wait);
+                }
+                () = tokio::time::sleep_until(recheck_at.unwrap_or_else(tokio::time::Instant::now)), if recheck_at.is_some() => {
+                    recheck_wait = (recheck_wait * 2).min(RECHECK_LAST);
+                    let Ok(pending) = while_authorized_value(&state, &user_id, &session_token, true,
+                        cut_streams_the_rules_no_longer_allow(
+                            &state, &user_id, &mut attachments, &mut ended, &mut sink, &mut encode,
+                        )
+                    ).await else { break; };
+                    recheck_at = pending.then(|| tokio::time::Instant::now() + recheck_wait);
                 }
                 output = output_rx.recv(), if output_open => {
                     let Some((stream_id, output)) = output else {
@@ -3549,6 +3565,42 @@ async fn refusal_words(_state: &WebSocketState, _session: [u8; 16]) -> &'static 
     ACCESS_ENDED_REASON
 }
 
+/// What reading one stream's account verdict after a rule change means.
+#[derive(Debug, PartialEq, Eq)]
+enum RuleRead {
+    /// The rules still allow the account.
+    Allowed,
+    /// The rules no longer allow it: the stream is cut.
+    Withdrawn,
+    /// The verdict could not be read: nothing is cut, and the look is owed again.
+    Owed,
+}
+
+impl RuleRead {
+    /// Classify a verdict (`None` when it could not be read).
+    const fn of(verdict: Option<bool>) -> Self {
+        match verdict {
+            Some(true) => Self::Allowed,
+            Some(false) => Self::Withdrawn,
+            None => Self::Owed,
+        }
+    }
+}
+
+/// An unreadable verdict is never settled: the revision stays owed for that stream.
+#[cfg(test)]
+#[test]
+fn an_unreadable_verdict_is_owed_again_and_never_consumed() {
+    assert_eq!(RuleRead::of(None), RuleRead::Owed);
+    assert_eq!(RuleRead::of(Some(false)), RuleRead::Withdrawn);
+    assert_eq!(RuleRead::of(Some(true)), RuleRead::Allowed);
+}
+
+/// The first wait before a stream whose rule verdict could not be read is looked at again.
+const RECHECK_FIRST: std::time::Duration = std::time::Duration::from_secs(2);
+/// The longest wait between those looks.
+const RECHECK_LAST: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Without remote hosts no rule revision is ever applied.
 #[cfg(not(feature = "remote"))]
 async fn cut_streams_the_rules_no_longer_allow<K>(
@@ -3558,15 +3610,15 @@ async fn cut_streams_the_rules_no_longer_allow<K>(
     _ended: &mut EndedStreams,
     _sink: &mut K,
     _encode: &mut Vec<u8>,
-) -> Result<(), ()> {
-    Ok(())
+) -> Result<bool, ()> {
+    Ok(false)
 }
 
 /// A rule revision was applied: close each of this socket's terminal streams
 /// whose shell now runs as an account the person's rules no longer allow. The
 /// stream gets the final session-gone Close an attach-time refusal gets; the
-/// shell keeps running. A verdict that cannot be read closes nothing, and a
-/// widening rule closes nothing. Only this socket's own streams are examined.
+/// shell keeps running. A verdict that cannot be read closes nothing and is
+/// reported as pending, so the caller looks again; a widening rule closes nothing. Only this socket's own streams are examined.
 #[cfg(feature = "remote")]
 async fn cut_streams_the_rules_no_longer_allow<K>(
     state: &WebSocketState,
@@ -3575,10 +3627,11 @@ async fn cut_streams_the_rules_no_longer_allow<K>(
     ended: &mut EndedStreams,
     sink: &mut K,
     encode: &mut Vec<u8>,
-) -> Result<(), ()>
+) -> Result<bool, ()>
 where
     K: futures_util::Sink<Message, Error = axum::Error> + Unpin,
 {
+    let mut pending = false;
     let candidates: Vec<(u32, uuid::Uuid, [u8; 16])> = attachments
         .iter()
         .filter_map(|(stream, attachment)| {
@@ -3586,8 +3639,14 @@ where
         })
         .collect();
     for (stream, host, session) in candidates {
-        if shell_account_verdict(state, user_id, host, session).await != Some(false) {
-            continue;
+        match RuleRead::of(shell_account_verdict(state, user_id, host, session).await) {
+            RuleRead::Withdrawn => {}
+            // A verdict that could not be read cuts nothing and stays owed.
+            RuleRead::Owed => {
+                pending = true;
+                continue;
+            }
+            RuleRead::Allowed => continue,
         }
         let Some(attachment) = attachments.get(&stream) else {
             continue;
@@ -3611,7 +3670,7 @@ where
         )
         .await?;
     }
-    Ok(())
+    Ok(pending)
 }
 
 /// The browser identifies the session. Only the account's persisted row selects its host.

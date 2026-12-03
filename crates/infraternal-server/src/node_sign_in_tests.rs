@@ -1018,19 +1018,35 @@ async fn a_signed_in_person_gets_the_end_of_an_open_connection_renewed() {
         .await
         .unwrap();
     let cap = now + 100 * day;
-    let due = world.ends.claim_renewals(now, 64, cap).await.unwrap();
+    let due = world
+        .ends
+        .claim_renewals(now, 64, cap, world.ends.revision().await.unwrap())
+        .await
+        .unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].until, now + 7 * day, "seven days from now at most");
     assert_eq!(due[0].account.as_deref(), Some("a"));
     // Hidden while out.
-    let none = world.ends.claim_renewals(now + 1, 64, cap).await.unwrap();
+    let none = world
+        .ends
+        .claim_renewals(now + 1, 64, cap, world.ends.revision().await.unwrap())
+        .await
+        .unwrap();
     assert_eq!(none.len(), 0, "nothing is due yet");
     // A refusal is retried later; an acceptance stores the end and schedules the next.
     world.ends.renewed(&due[0], None, now).await.unwrap();
-    let none = world.ends.claim_renewals(now + 60, 64, cap).await.unwrap();
+    let none = world
+        .ends
+        .claim_renewals(now + 60, 64, cap, world.ends.revision().await.unwrap())
+        .await
+        .unwrap();
     assert_eq!(none.len(), 0, "nothing is due yet");
     let later = now + 3_700;
-    let again = world.ends.claim_renewals(later, 64, cap).await.unwrap();
+    let again = world
+        .ends
+        .claim_renewals(later, 64, cap, world.ends.revision().await.unwrap())
+        .await
+        .unwrap();
     assert_eq!(again.len(), 1);
     world
         .ends
@@ -1047,7 +1063,12 @@ async fn a_signed_in_person_gets_the_end_of_an_open_connection_renewed() {
     // The key's end caps what is promised; a sign-in that ends sooner caps it too.
     let capped = world
         .ends
-        .claim_renewals(again[0].until - day, 64, again[0].until)
+        .claim_renewals(
+            again[0].until - day,
+            64,
+            again[0].until,
+            world.ends.revision().await.unwrap(),
+        )
         .await
         .unwrap();
     assert!(
@@ -1075,7 +1096,12 @@ async fn a_renewal_does_not_touch_a_row_a_newer_generation_replaced() {
         .unwrap();
     let due = world
         .ends
-        .claim_renewals(now, 64, now + 30 * 86_400)
+        .claim_renewals(
+            now,
+            64,
+            now + 30 * 86_400,
+            world.ends.revision().await.unwrap(),
+        )
         .await
         .unwrap()
         .remove(0);
@@ -1139,4 +1165,107 @@ async fn the_engine_delivers_a_due_renewal() {
     assert_eq!(renewal.session, session);
     assert!(renewal.until >= now + 6 * 86_400);
     task.abort();
+}
+
+/// A signer that shortens the connection bound to its certificate's end is stored
+/// as signed: the row, and the renewal scheduled from it, follow what the node holds.
+struct Shortened(u64);
+impl crate::node_sign_in::SignedDeadline for Shortened {
+    fn stream_until(&self, _requested: u64) -> u64 {
+        self.0
+    }
+}
+
+/// The record of a permission keeps the deadline that was signed, not the one that
+/// was asked for, in the same transaction, and the first renewal is scheduled from it.
+#[tokio::test]
+async fn the_record_keeps_the_deadline_the_signer_shortened_it_to() {
+    let world = World::new().await;
+    world.sign_in("h", 4_000_000_000).await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    let revision = world.ends.revision().await.unwrap();
+    let grant = accounts(&["a"]);
+    let day = 86_400;
+    let asked = 1_000 + 7 * day;
+    let signed = 1_000 + 2 * day;
+    world
+        .ends
+        .issue(
+            &Authorization {
+                sign_in: sign_in_id("h"),
+                session,
+                host,
+                person: &world.person,
+                session_hash: "h",
+                account: Some("a"),
+                grant: &grant,
+                opens: true,
+                stream_until: asked,
+            },
+            revision,
+            1_000,
+            |_| Some(Shortened(signed)),
+        )
+        .await
+        .unwrap();
+    let (stored, renew_at): (i64, i64) =
+        sqlx::query_as("SELECT stream_until, renew_at FROM node_authorizations")
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stored,
+        i64::try_from(signed).unwrap(),
+        "the signed bound is stored"
+    );
+    assert!(
+        renew_at < i64::try_from(signed).unwrap(),
+        "the first renewal is due before the node's own end, not before the asked one"
+    );
+}
+
+/// A renewal is fenced to current authority: with a newer rule revision committed
+/// than the one the engine applied, nothing is claimed.
+#[tokio::test]
+async fn no_renewal_is_claimed_while_a_newer_rule_revision_waits() {
+    let world = World::new().await;
+    let now = 2_000_000;
+    let day = 86_400;
+    world
+        .sign_in("h", i64::try_from(now + 30 * day).unwrap())
+        .await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world
+        .permit("h", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    sqlx::query("UPDATE node_authorizations SET stream_until=?, renew_at=?")
+        .bind(i64::try_from(now + day / 2).unwrap())
+        .bind(i64::try_from(now).unwrap())
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let cap = now + 100 * day;
+    let applied = world.ends.revision().await.unwrap();
+    world.rules_changed().await;
+    assert!(
+        world
+            .ends
+            .claim_renewals(now, 64, cap, applied)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a newer revision may have withdrawn the access: no extension"
+    );
+    let current = world.ends.revision().await.unwrap();
+    assert_eq!(
+        world
+            .ends
+            .claim_renewals(now, 64, cap, current)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }

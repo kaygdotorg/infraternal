@@ -47,7 +47,9 @@
 //! no other.
 
 use infraternal_plugin_api::login_access::LoginGrant;
-use infraternal_plugin_remote::node_permission::MAX_STREAM;
+use infraternal_plugin_remote::node_permission::{
+    self, Grant, MAX_STREAM, Permission, Scope, Subject,
+};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
 use std::{
@@ -75,6 +77,33 @@ const RETRY_AFTER: [u64; 4] = [5, 30, 300, 1_800];
 /// Seconds after which an undelivered end is dropped: 8 days. A connection on a
 /// node runs at most 7 days without the coordinator's word (D432), and the node
 /// keeps a denial 8 days, so after this nothing an end could still cut remains.
+/// What a signed permission says about the connection bound it carries, so [`NodeEnds::issue`]
+/// can store the deadline the node holds and not the one that was asked for.
+pub(crate) trait SignedDeadline {
+    /// The signed `stream_until`, given the one that was requested.
+    fn stream_until(&self, requested: u64) -> u64;
+}
+
+impl SignedDeadline for crate::grant_key::Signed {
+    fn stream_until(&self, _requested: u64) -> u64 {
+        self.stream_until
+    }
+}
+
+/// A signer that returns nothing about the bound (tests) keeps the requested one.
+impl SignedDeadline for () {
+    fn stream_until(&self, requested: u64) -> u64 {
+        requested
+    }
+}
+
+/// A stand-in signature that only counts generations (tests).
+impl SignedDeadline for u64 {
+    fn stream_until(&self, requested: u64) -> u64 {
+        requested
+    }
+}
+
 const GIVE_UP_AFTER: u64 = 8 * 86_400;
 /// How long one delivery may take before it counts as failed.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -116,6 +145,9 @@ pub(crate) struct Renewal {
     pub(crate) generation: i64,
     /// The new end, Unix seconds.
     pub(crate) until: u64,
+    /// The person's login access as the permission recorded it; the signed renewal
+    /// names it so the node binds the renewal to the same terminal and account.
+    pub(crate) grant: LoginGrant,
 }
 /// Sends a renewal; the end the node accepted, or `None` when it did not (a cut
 /// refuses it, an unreachable node fails it).
@@ -371,7 +403,7 @@ impl NodeEnds {
     /// # Errors
     /// [`Refused::Full`] at the bounds, [`Refused::Unavailable`] when the revision
     /// moved, `sign` refused or the database failed.
-    pub(crate) async fn issue<T>(
+    pub(crate) async fn issue<T: SignedDeadline>(
         &self,
         authorization: &Authorization<'_>,
         revision: i64,
@@ -468,6 +500,26 @@ impl NodeEnds {
         // Signing is CPU work inside the transaction; a refusal rolls everything back.
         let signed = sign(u64::try_from(generation).map_err(|_| Refused::Unavailable)?)
             .ok_or(Refused::Unavailable)?;
+        // The row keeps the deadline the node will hold, which the signer may have
+        // shortened to its certificate's end, and the first renewal is scheduled from it.
+        let held = signed.stream_until(authorization.stream_until);
+        if held != authorization.stream_until {
+            sqlx::query(
+                "UPDATE node_authorizations SET stream_until=?, renew_at=? \
+                 WHERE sign_in=? AND session=? AND host=?",
+            )
+            .bind(i64::try_from(held).map_err(|_| Refused::Unavailable)?)
+            .bind(
+                i64::try_from(held.saturating_sub(RENEW_BEFORE).max(now))
+                    .map_err(|_| Refused::Unavailable)?,
+            )
+            .bind(&sign_in)
+            .bind(&session)
+            .bind(&host)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        }
         tx.commit().await.map_err(failed)?;
         self.wake.notify_one();
         Ok(signed)
@@ -804,7 +856,9 @@ impl NodeEnds {
     /// Claim the renewals due at `now` (up to `limit`): the open connections of a
     /// terminal whose sign-in still lives, whose end can be moved later. Each is
     /// hidden from other passes for [`CLAIM`] seconds and comes back through
-    /// [`Self::renewed`]. `cap` is the latest end the current grant key allows.
+    /// [`Self::renewed`]. `cap` is the latest end the current grant key allows, and
+    /// `revision` the rule revision the caller has just applied completely: a claim
+    /// made while a newer revision is committed returns nothing.
     ///
     /// # Errors
     /// Reports a database error.
@@ -813,12 +867,24 @@ impl NodeEnds {
         now: u64,
         limit: i64,
         cap: u64,
+        revision: i64,
     ) -> Result<Vec<Renewal>, ()> {
         let pool = self.pool().map_err(|_| ())?;
         let at = i64::try_from(now).map_err(|_| ())?;
         let mut tx = pool.begin().await.map_err(|_| ())?;
+        // Fenced to current authority: only while the revision the caller reconciled
+        // completely is still the committed one. A newer revision, not yet applied,
+        // may have withdrawn the access this renewal would extend.
+        let current: i64 =
+            sqlx::query_scalar("SELECT revision FROM node_rule_state WHERE singleton=1")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| ())?;
+        if current != revision {
+            return Ok(Vec::new());
+        }
         let rows = sqlx::query(
-            "SELECT a.sign_in,a.session,a.host,a.person,a.named_account,a.generation,a.stream_until,s.expires \
+            "SELECT a.sign_in,a.session,a.host,a.person,a.named_account,a.generation,a.stream_until,a.grant_json,s.expires \
              FROM node_authorizations a JOIN sessions s \
                ON s.token_hash=a.session_hash AND s.user_id=a.person AND s.unlocked=1 AND s.expires>?1 \
              WHERE a.renew_at<=?1 ORDER BY a.renew_at LIMIT ?2",
@@ -853,6 +919,10 @@ impl NodeEnds {
             .await
             .map_err(|_| ())?;
             let person: String = row.get("person");
+            let Ok(grant) = serde_json::from_str::<LoginGrant>(&row.get::<String, _>("grant_json"))
+            else {
+                continue;
+            };
             let (Ok(sign_in), Ok(session), Ok(host), Ok(person)) = (
                 Uuid::from_slice(&sign_in),
                 Uuid::from_slice(&session),
@@ -870,6 +940,7 @@ impl NodeEnds {
                     account: row.get("named_account"),
                     generation: row.get("generation"),
                     until,
+                    grant,
                 });
             }
         }
@@ -981,9 +1052,14 @@ impl NodeEnds {
                 }
                 Err(()) => failed = true,
             }
-            if let Some(renewals) = self.renewals.get() {
+            // A renewal extends access, so it runs only after a pass that read every
+            // grant and applied the committed revision; an unreadable rule leaves
+            // the held deadline as it is, neither extended nor cut.
+            if let (Some(renewals), true, Some(revision)) =
+                (self.renewals.get(), complete, revision)
+            {
                 match self
-                    .claim_renewals(unix_now(), BATCH, (renewals.cap)())
+                    .claim_renewals(unix_now(), BATCH, (renewals.cap)(), revision)
                     .await
                 {
                     Ok(batch) => {
@@ -1073,20 +1149,36 @@ pub(crate) fn renewer(hosts: crate::remote_runtime::RemoteHosts) -> Renewer {
         let hosts = hosts.clone();
         Box::pin(async move {
             let actor = hosts.actor(renewal.host).await?;
+            // The coordinator signs the renewal with the grant key: the node moves
+            // nothing on the control channel's word alone (D432).
+            let issued_at = unix_now();
+            let signed = hosts.grant_keys().sign_renewal(
+                Permission::new(
+                    Subject::Person(renewal.person),
+                    renewal.host,
+                    Grant::TerminalOpen {
+                        session: renewal.session,
+                        account: renewal.account.clone(),
+                        login: renewal.grant.clone(),
+                    },
+                    vec![Scope::Read],
+                    [0; 32],
+                    issued_at,
+                    issued_at.saturating_add(node_permission::MAX_LIFETIME),
+                )
+                .under_sign_in(renewal.sign_in)
+                .at_generation(u64::try_from(renewal.generation).ok()?)
+                .with_stream_until(renewal.until),
+            )?;
             let input = serde_json::to_vec(&serde_json::json!({
-                "sign_in": renewal.sign_in,
-                "session": renewal.session,
-                "generation": renewal.generation,
-                "person": renewal.person,
-                "account": renewal.account,
-                "until": renewal.until,
+                "renewal": format!("{:x}", base16ct::HexDisplay(&signed.bytes)),
             }))
             .ok()?;
             actor
                 .call("node.sign_in.renew".to_owned(), input)
                 .await
                 .ok()
-                .map(|_| renewal.until)
+                .map(|_| signed.stream_until)
         })
     })
 }

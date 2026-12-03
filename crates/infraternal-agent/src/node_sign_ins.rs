@@ -22,7 +22,7 @@
 //! The list of resumable permissions stays in memory: after a restart a client
 //! needs a new permission.
 
-use infraternal_plugin_remote::node_permission::{Grant, MAX_STREAM, Permission};
+use infraternal_plugin_remote::node_permission::{self, Grant, MAX_STREAM, Permission};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -450,6 +450,9 @@ impl Denials {
                 && open.stream.person == Some(person)
                 && (open.stream.account.is_none() || open.stream.account.as_deref() == account)
                 && !inner.denied(sign_in, Some(session), open.generation)
+                // A deadline that has already passed is final: a late renewal never
+                // revives a connection the node is closing.
+                && *open.ends_at.borrow() > boot_now()
             {
                 open.ends_at.send_if_modified(|current| {
                     let later = ends_at > *current;
@@ -617,6 +620,70 @@ pub fn renew(
     until: u64,
 ) -> bool {
     DENIALS.renew(sign_in, session, generation, person, account, until)
+}
+
+/// The machine CA certificates and host id a signed renewal is checked against; set
+/// when the listener starts, because the control channel that carries a renewal has
+/// no other way to reach them.
+static RENEWAL_TRUST: std::sync::RwLock<Option<(Uuid, Vec<openssl::x509::X509>)>> =
+    std::sync::RwLock::new(None);
+
+/// Remember what a signed renewal is verified against (the listener's node).
+pub fn trust_renewals(host: Uuid, roots: &[openssl::x509::X509]) {
+    *RENEWAL_TRUST
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((host, roots.to_vec()));
+}
+
+/// Verify a signed renewal and, only if it checks out, move the end of the open
+/// connections it names (D432). The coordinator's signature binds the sign-in, the
+/// person, this node, the terminal, the account, the generation and the new
+/// deadline, and the certificate that signed it is chained to the pinned CA, so a
+/// renewal can neither come from anyone else nor name another stream. The new end
+/// is the least of seven days from now, the signed deadline and the signing
+/// certificate's end. Returns whether it was accepted.
+#[must_use]
+pub fn renew_signed(bytes: &[u8]) -> bool {
+    let trust = RENEWAL_TRUST
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((host, roots)) = trust.as_ref() else {
+        return false;
+    };
+    renew_signed_with(*host, roots, bytes, crate::node_service::now())
+}
+
+/// [`renew_signed`] for an explicit node and CA, at Unix second `now`.
+#[must_use]
+pub fn renew_signed_with(
+    host: Uuid,
+    roots: &[openssl::x509::X509],
+    bytes: &[u8],
+    now: u64,
+) -> bool {
+    let Ok(permission) = node_permission::verify_renewal(bytes, roots, host, now) else {
+        return false;
+    };
+    let (Some(sign_in), node_permission::Subject::Person(person)) =
+        (permission.sign_in, permission.subject)
+    else {
+        return false;
+    };
+    let Ok(certificate_end) = node_permission::grant_key_end(bytes) else {
+        return false;
+    };
+    let account = match &permission.grant {
+        Grant::TerminalOpen { account, .. } => account.clone(),
+        Grant::TerminalAttach { .. } => None,
+    };
+    renew(
+        sign_in,
+        session_of(&permission.grant),
+        permission.generation,
+        person,
+        account.as_deref(),
+        permission.stream_until.min(certificate_end),
+    )
 }
 
 /// The terminal a grant names.

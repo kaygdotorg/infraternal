@@ -1875,24 +1875,16 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                             #[derive(Deserialize)]
                             #[serde(deny_unknown_fields)]
                             struct SignInRenew {
-                                sign_in: uuid::Uuid,
-                                session: uuid::Uuid,
-                                generation: u64,
-                                person: uuid::Uuid,
-                                #[serde(default)]
-                                account: Option<String>,
-                                until: u64,
+                                /// The signed renewal, lowercase hexadecimal.
+                                renewal: String,
                             }
                             let ok = input_json.len() <= infraternal_plugin_api::channel::MAX_CONTROL_JSON
                                 && serde_json::from_slice::<SignInRenew>(input_json).is_ok_and(|input| {
-                                    crate::node_sign_ins::renew(
-                                        input.sign_in,
-                                        input.session,
-                                        input.generation,
-                                        input.person,
-                                        input.account.as_deref(),
-                                        input.until,
+                                    crate::node_service::unhex(
+                                        &input.renewal,
+                                        infraternal_plugin_remote::node_permission::MAX_PERMISSION,
                                     )
+                                    .is_some_and(|bytes| crate::node_sign_ins::renew_signed(&bytes))
                                 });
                             reply(&control, Message::Result(stream, call_id, ok, b"{}".to_vec()))?;
                         }

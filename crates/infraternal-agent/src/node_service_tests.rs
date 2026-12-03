@@ -1002,3 +1002,81 @@ async fn an_admitted_connection_ends_at_its_local_bound_without_the_coordinator(
         "the person is told access ended"
     );
 }
+
+/// A renewal moves the end of an open connection only when the grant key signed it
+/// as a renewal: a permission's signature, a signature for another sign-in, person
+/// or generation, and an unsigned word all leave the end where it was (D432).
+#[tokio::test]
+async fn only_a_signed_renewal_for_the_same_stream_moves_its_end() {
+    let fixture = Fixture::new().await;
+    let sign_in = Uuid::new_v4();
+    let wall = now();
+    let mut client = fixture
+        .admit(
+            &fixture.sign(
+                &fixture
+                    .permit_between(wall, 60, Some(sign_in))
+                    .at_generation(3)
+                    .with_stream_until(wall + 2),
+            ),
+            &fixture.client,
+            fixture.session,
+        )
+        .await
+        .unwrap();
+    let roots = vec![fixture.ca.certificate.clone()];
+    let renewal = |edit: &dyn Fn(Permission) -> Permission| {
+        let permission = edit(
+            fixture
+                .permit_between(wall, 900, Some(sign_in))
+                .at_generation(3)
+                .with_stream_until(wall + 3600),
+        );
+        node_permission::sign_renewal(&permission, &fixture.grant.certificate, &fixture.grant.key)
+            .unwrap()
+    };
+    let accept =
+        |bytes: &[u8]| crate::node_sign_ins::renew_signed_with(fixture.host, &roots, bytes, wall);
+    // A permission signature is not a renewal.
+    let as_permission = fixture.sign(
+        &fixture
+            .permit_between(wall, 900, Some(sign_in))
+            .at_generation(3)
+            .with_stream_until(wall + 3600),
+    );
+    assert!(!accept(&as_permission));
+    // Another person, another generation, another sign-in: each verifies but names no
+    // open connection of this stream, so nothing moves.
+    assert!(accept(&renewal(&|p| Permission {
+        subject: Subject::Person(Uuid::new_v4()),
+        ..p
+    })));
+    assert!(accept(&renewal(&|p| p.at_generation(4))));
+    assert!(accept(&renewal(&|p| p.under_sign_in(Uuid::new_v4()))));
+    assert_eq!(
+        closed(&mut client).await,
+        Some(infraternal_protocol::CLOSE_ACCESS_ENDED),
+        "none of those moved the end: the connection ended at its signed bound"
+    );
+    // The right one, in time, moves it: a new connection survives its first bound.
+    let mut second = fixture
+        .admit(
+            &fixture.sign(
+                &fixture
+                    .permit_between(wall, 60, Some(sign_in))
+                    .at_generation(3)
+                    .with_stream_until(wall + 2),
+            ),
+            &fixture.client,
+            fixture.session,
+        )
+        .await
+        .unwrap();
+    assert!(accept(&renewal(&|p| p)));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(4), closed(&mut second))
+            .await
+            .is_err(),
+        "the signed renewal moved the end later"
+    );
+}

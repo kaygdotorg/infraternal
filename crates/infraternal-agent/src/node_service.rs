@@ -326,7 +326,7 @@ pub(crate) fn now() -> u64 {
 }
 
 /// Decode `text` of at most `bound` bytes of hexadecimal.
-fn unhex(text: &str, bound: usize) -> Option<Vec<u8>> {
+pub(crate) fn unhex(text: &str, bound: usize) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) || text.len() / 2 > bound {
         return None;
     }
@@ -346,6 +346,7 @@ impl NodeService {
     /// [`NodeService::serve`] or [`NodeService::accept_on`] runs.
     #[must_use]
     pub fn new(node: Node, handlers: Vec<Arc<dyn Handler>>) -> Arc<Self> {
+        crate::node_sign_ins::trust_renewals(node.host, &node.roots);
         Arc::new(Self {
             node,
             handlers,

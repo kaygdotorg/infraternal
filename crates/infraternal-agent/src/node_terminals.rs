@@ -221,42 +221,58 @@ impl Terminals {
         if !admitted.permission.allows(Scope::Read) {
             return Err(refused("the permission does not allow viewing"));
         }
-        let session = match &admitted.permission.grant {
-            Grant::TerminalAttach { session } => {
-                // An attach needs a shell that is alive and not ended; the
-                // coordinator signed the permission only for its owner.
-                self.require_live(*session)?;
-                *session
-            }
-            Grant::TerminalOpen { session, .. } if admitted.resumed => {
-                // A permission that expired may only reconnect to the shell it
-                // opened. It never creates one, so an expired open cannot start a
-                // shell that was never started or that has ended.
-                self.require_live(*session)?;
-                *session
-            }
-            Grant::TerminalOpen {
-                session,
-                account,
-                login,
-            } => {
-                let size = serde_json::from_value(admitted.request.clone())
-                    .map_err(|_| refused("a new terminal needs its size"))?;
-                self.open(
-                    &admitted.permission,
-                    person,
-                    *session,
-                    account.clone(),
-                    login.clone(),
-                    size,
-                )
+        // Everything that spends authority (finding or creating the shell and
+        // accepting the connection) runs against the connection's cut and bound: the
+        // moment either resolves, the work stops and nothing more is admitted or
+        // created. The same watcher then guards the served connection below.
+        let setup = async {
+            let session = match &admitted.permission.grant {
+                Grant::TerminalAttach { session } => {
+                    // An attach needs a shell that is alive and not ended; the
+                    // coordinator signed the permission only for its owner.
+                    self.require_live(*session)?;
+                    *session
+                }
+                Grant::TerminalOpen { session, .. } if admitted.resumed => {
+                    // A permission that expired may only reconnect to the shell it
+                    // opened. It never creates one, so an expired open cannot start a
+                    // shell that was never started or that has ended.
+                    self.require_live(*session)?;
+                    *session
+                }
+                Grant::TerminalOpen {
+                    session,
+                    account,
+                    login,
+                } => {
+                    let size = serde_json::from_value(admitted.request.clone())
+                        .map_err(|_| refused("a new terminal needs its size"))?;
+                    self.open(
+                        &admitted.permission,
+                        person,
+                        *session,
+                        account.clone(),
+                        login.clone(),
+                        size,
+                    )
+                    .await?;
+                    *session
+                }
+            };
+            admitted
+                .accept(&serde_json::json!({ "session_id": session }))
                 .await?;
-                *session
-            }
+            io::Result::Ok(session)
         };
-        admitted
-            .accept(&serde_json::json!({ "session_id": session }))
-            .await?;
+        let session = match admitted.signed_out.clone() {
+            Some(mut watch) => {
+                tokio::select! {
+                    result = setup => result?,
+                    _ = watch.ended() => return Err(refused("access ended, sign in again")),
+                }
+            }
+            None => setup.await?,
+        };
         let Admitted {
             permission,
             mut connection,

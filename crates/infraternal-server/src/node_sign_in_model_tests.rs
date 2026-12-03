@@ -67,6 +67,16 @@ enum Fault {
     RestoreOnlyOnDial,
     /// Nothing renews the end of an open connection.
     NoRenewal,
+    /// The server stores the deadline it asked for, not the one the signer
+    /// shortened it to, and schedules the renewal from it.
+    StoreRequestedDeadline,
+    /// A renewal is sent while the rule pass is incomplete or a revision waits.
+    RenewUnfenced,
+    /// A revision whose server-route viewer verdict could not be read is
+    /// consumed with no retry.
+    ViewerReadConsumes,
+    /// The node keeps serving a connection for a grace after a cut.
+    GraceServes,
 }
 
 /// The whole state of the triple, server, node and client.
@@ -84,6 +94,19 @@ struct M {
     /// down to what time interacts with. Together they cover every rule; neither
     /// alone fits in a test run.
     timed: bool,
+    /// Within the time scope, the narrower one that explores the stored deadline
+    /// against a rotating certificate, an unreadable rule pass and the grace.
+    fence: bool,
+    /// The end of the grant key's certificate now; a rotation moves it later.
+    cert_end: u8,
+    /// Rotations of the certificate so far.
+    rotations: u8,
+    /// Whether the rules cannot be read now (a failed read; it recovers).
+    unreadable: bool,
+    /// Failed-read episodes so far.
+    flaky: u8,
+    /// Ghost: a renewal was sent while the rule pass was incomplete.
+    bad_renewal: bool,
     /// Whether the node's server link is HTTPS only (no endpoint to dial).
     https_only: bool,
     /// Whether the rules allow the account now.
@@ -187,10 +210,17 @@ struct Snap {
 
 impl M {
     /// The start: rules allow, the session lives, nothing issued, node just started.
-    fn new(fault: Fault, https_only: bool, timed: bool) -> Self {
+    fn new(fault: Fault, https_only: bool, scope: Scope) -> Self {
+        let (timed, fence) = (scope != Scope::Authority, scope == Scope::Fence);
         Self {
             fault,
             timed,
+            fence,
+            cert_end: if fence { 3 } else { CERT_END },
+            rotations: 0,
+            unreadable: false,
+            flaky: 0,
+            bad_renewal: false,
             https_only,
             allowed: true,
             rev: 1,
@@ -239,7 +269,7 @@ impl M {
     /// The end a connection admitted or renewed now would get: the least of the
     /// maximum stream, the sign-in's end and the key's end (all boot-clock ticks).
     fn end_now(&self, signed: u8) -> u8 {
-        (self.t + MAXS).min(signed).min(CERT_END)
+        (self.t + MAXS).min(signed).min(self.cert_end)
     }
 
     /// Whether a renewal step is enabled (the server's timer has fired).
@@ -254,10 +284,12 @@ impl M {
             || !self.link_up
             || self.renewing.is_some()
             || self.t + RENEW_BEFORE < until
+            || (self.fault != Fault::RenewUnfenced
+                && (self.done_rev != self.rev || self.snap.is_some() || self.unreadable))
         {
             return None;
         }
-        let new = (self.t + MAXS).min(self.signin_end).min(CERT_END);
+        let new = (self.t + MAXS).min(self.signin_end).min(self.cert_end);
         (new > until).then_some((generation, new))
     }
 
@@ -270,15 +302,24 @@ impl M {
             s.issuing = None;
             if s.rev == read && s.alive {
                 s.issued += 1;
-                let until = (s.t + MAXS).min(s.signin_end).min(CERT_END);
-                s.row = Some((s.issued, read, until, s.t));
+                let until = (s.t + MAXS).min(s.signin_end).min(s.cert_end);
+                // The record keeps the signed deadline; the broken variant keeps the
+                // one that was asked for, before the certificate shortened it.
+                let stored = if s.fault == Fault::StoreRequestedDeadline {
+                    (s.t + MAXS).min(s.signin_end)
+                } else {
+                    until
+                };
+                s.row = Some((s.issued, read, stored, s.t));
                 s.permits.insert((s.issued, s.t, until));
                 s.issues += 1;
             }
             next.push(s);
         }
         // Engine, first read: the rows (the design) or the grant (the broken order).
-        if self.snap.is_none() && (self.done_rev < self.rev || (!self.alive && self.row.is_some()))
+        if self.snap.is_none()
+            && !self.unreadable
+            && (self.done_rev < self.rev || (!self.alive && self.row.is_some()))
         {
             let mut s = self.clone();
             s.snap = Some(if self.fault == Fault::GrantBeforeRows {
@@ -300,6 +341,7 @@ impl M {
         }
         // Engine, second read: the grant (the design) or the rows (the broken order).
         if let Some(snap) = self.snap
+            && !self.unreadable
             && (snap.row_gen.is_none() || snap.allowed.is_none())
         {
             let mut s = self.clone();
@@ -320,6 +362,7 @@ impl M {
             allowed: Some(allowed),
             alive,
         }) = self.snap
+            && (!self.unreadable || self.fault == Fault::ViewerReadConsumes)
         {
             let mut s = self.clone();
             s.snap = None;
@@ -340,7 +383,8 @@ impl M {
                     }
                 }
                 // The server route is cut by the same pass, through the same revision.
-                if s.fault != Fault::NoViewerCut {
+                let verdict_unread = s.unreadable && s.fault == Fault::ViewerReadConsumes;
+                if s.fault != Fault::NoViewerCut && !verdict_unread {
                     s.viewer = false;
                 }
             }
@@ -350,6 +394,9 @@ impl M {
         // Renewal: the server's timer fires and tells the node a later end.
         if let Some((generation, new)) = self.renewal_due() {
             let mut s = self.clone();
+            if s.done_rev != s.rev || s.snap.is_some() || s.unreadable {
+                s.bad_renewal = true;
+            }
             s.renewing = Some((generation, new));
             next.push(s);
         }
@@ -515,14 +562,16 @@ impl M {
         }
         self.high_cut = self.high_cut.max(through);
         let denied = self.denied;
-        self.conns.retain(|&(generation, ..)| generation > denied);
+        if self.fault != Fault::GraceServes {
+            self.conns.retain(|&(generation, ..)| generation > denied);
+        }
     }
 
     /// Every step, including the world's choices.
     fn steps(&self) -> Vec<Self> {
         let mut next = self.system_steps();
         // A rule commit flips the rules and bumps the revision atomically.
-        if self.toggles < 3 {
+        if self.toggles < if self.fence { 2 } else { 3 } {
             let mut s = self.clone();
             s.allowed = !s.allowed;
             if s.fault != Fault::NoRevisionBump {
@@ -549,6 +598,7 @@ impl M {
         // seven days; the model lets it move only before the first permit, where
         // it can still change what that permit is signed for.
         if self.timed
+            && !self.fence
             && self.alive
             && self.extensions < 1
             && self.issues == 0
@@ -598,8 +648,22 @@ impl M {
             s.listening = false;
             next.push(s);
         }
+        // The grant key's certificate is replaced by one that ends later.
+        if self.fence && self.rotations < 1 {
+            let mut s = self.clone();
+            s.cert_end = CERT_END;
+            s.rotations += 1;
+            next.push(s);
+        }
+        // The rules cannot be read for a while: a failed read, which recovers.
+        if (self.fence || !self.timed) && self.flaky < 2 {
+            let mut s = self.clone();
+            s.unreadable = !s.unreadable;
+            s.flaky += 1;
+            next.push(s);
+        }
         // The coordinator's link to the node goes down or comes back.
-        if self.timed && self.link_flips < 1 {
+        if self.timed && !self.fence && self.link_flips < 1 {
             let mut s = self.clone();
             s.link_up = !s.link_up;
             s.link_flips += 1;
@@ -616,7 +680,7 @@ impl M {
             next.push(s);
         }
         // The wall clock jumps; the boot clock does not.
-        if self.timed && self.jumps < 1 {
+        if self.timed && !self.fence && self.jumps < 1 {
             for jump in [-2_i8, 2] {
                 let mut s = self.clone();
                 s.skew += jump;
@@ -637,6 +701,8 @@ impl M {
         let mut s = self.clone();
         s.t += 1;
         let (t, skew, fault) = (s.t, s.skew, s.fault);
+        let denied = s.denied;
+        s.conns.retain(|&(generation, ..)| generation > denied);
         s.conns.retain(|&(_, end, _, wend)| {
             if fault == Fault::WallClockBound {
                 i16::from(wend) > i16::from(t) + i16::from(skew)
@@ -705,6 +771,10 @@ impl M {
             "S: a connection outlived its bound on the boot clock: {self:?}"
         );
         assert!(
+            !self.bad_renewal,
+            "S2: a renewal was sent while the rule pass was incomplete: {self:?}"
+        );
+        assert!(
             !self.stale_cut,
             "R: a pass cut a permission issued under rules newer than the ones it read: {self:?}"
         );
@@ -723,6 +793,8 @@ impl M {
     /// no time passing, acknowledgements arrive) and check where it comes to rest.
     fn quiesce(&self) {
         let mut state = self.clone();
+        // A failed read recovers; the rest is what the system owes by then.
+        state.unreadable = false;
         for _ in 0..64 {
             // The last step first: an acknowledgement before a resend.
             let Some(next) = state.system_steps().pop() else {
@@ -763,7 +835,7 @@ impl M {
             && state.link_up
             && let Some((generation, ..)) = state.row
         {
-            let extendable = (state.t + MAXS).min(state.signin_end).min(CERT_END);
+            let extendable = (state.t + MAXS).min(state.signin_end).min(state.cert_end);
             for &(g, end, ..) in &state.conns {
                 assert!(
                     !(g == generation && state.t + RENEW_BEFORE >= end && extendable > end),
@@ -779,15 +851,27 @@ fn wall_end(end: u8, skew: i8) -> i8 {
     i8::try_from(i16::from(end) + i16::from(skew)).unwrap_or(i8::MAX)
 }
 
+/// Which part of the rules a run explores.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Scope {
+    /// Rules, snapshots, cuts, crashes, the account, the viewer and the restart.
+    Authority,
+    /// Ends, renewals, retention, give-up, the wall clock and a down link.
+    Time,
+    /// The stored deadline, a rotating certificate, an unreadable rule pass and
+    /// the grace after a cut, with the rest cut down.
+    Fence,
+}
+
 /// Explore every reachable state of `fault`'s variant; the number of states, or
 /// the first violated invariant.
-fn explore(fault: Fault, timed: bool) -> Result<usize, String> {
+fn explore(fault: Fault, scope: Scope) -> Result<usize, String> {
     let run = || {
         let mut seen = HashSet::new();
         let mut queue = VecDeque::new();
         let mut next_report = 5_000_000;
         for https_only in [false, true] {
-            let start = M::new(fault, https_only, timed);
+            let start = M::new(fault, https_only, scope);
             seen.insert(start.clone());
             queue.push_back(start);
         }
@@ -797,7 +881,7 @@ fn explore(fault: Fault, timed: bool) -> Result<usize, String> {
             if seen.len() >= next_report {
                 next_report += 5_000_000;
                 eprintln!(
-                    "MODEL progress {fault:?} timed={timed}: {} seen, {} queued",
+                    "MODEL progress {fault:?} {scope:?}: {} seen, {} queued",
                     seen.len(),
                     queue.len()
                 );
@@ -823,7 +907,7 @@ fn explore(fault: Fault, timed: bool) -> Result<usize, String> {
 /// correctly, in the authority scope and in the time scope.
 #[test]
 fn every_order_of_issue_cut_end_crash_and_restore_keeps_the_invariants() {
-    match explore(Fault::None, false) {
+    match explore(Fault::None, Scope::Authority) {
         Ok(states) => {
             eprintln!("MODEL authority scope: {states} states, every invariant holds");
             assert!(states > 10_000, "the exploration was too small: {states}");
@@ -836,9 +920,22 @@ fn every_order_of_issue_cut_end_crash_and_restore_keeps_the_invariants() {
 /// link and a wall-clock jump.
 #[test]
 fn every_order_of_time_renewal_retention_and_give_up_keeps_the_invariants() {
-    match explore(Fault::None, true) {
+    match explore(Fault::None, Scope::Time) {
         Ok(states) => {
             eprintln!("MODEL time scope: {states} states, every invariant holds");
+            assert!(states > 10_000, "the exploration was too small: {states}");
+        }
+        Err(violation) => panic!("the design violates an invariant: {violation}"),
+    }
+}
+
+/// The fence scope: the signed deadline kept as signed against a rotating
+/// certificate, no renewal while the rule pass is incomplete, and no service after a cut.
+#[test]
+fn every_order_of_deadline_fence_and_grace_keeps_the_invariants() {
+    match explore(Fault::None, Scope::Fence) {
+        Ok(states) => {
+            eprintln!("MODEL fence scope: {states} states, every invariant holds");
             assert!(states > 10_000, "the exploration was too small: {states}");
         }
         Err(violation) => panic!("the design violates an invariant: {violation}"),
@@ -851,21 +948,25 @@ fn every_order_of_time_renewal_retention_and_give_up_keeps_the_invariants() {
 #[test]
 fn every_broken_variant_turns_the_model_red() {
     let faults = [
-        (Fault::GrantBeforeRows, false, "R:"),
-        (Fault::NoRevisionBump, false, "Q1:"),
-        (Fault::LoseQueuedEnd, false, "Q1:"),
-        (Fault::FallbackToRoot, false, "A:"),
-        (Fault::NoViewerCut, false, "Q1:"),
-        (Fault::AckBeforeDurable, false, "Q1:"),
-        (Fault::RestoreOnlyOnDial, false, "Q5:"),
-        (Fault::ShortRetention, true, "Q1:"),
-        (Fault::InheritedDenialDate, true, "Q1:"),
-        (Fault::InheritedGiveUp, true, "D:"),
-        (Fault::WallClockBound, true, "S:"),
-        (Fault::NoRenewal, true, "Q6:"),
+        (Fault::GrantBeforeRows, Scope::Authority, "R:"),
+        (Fault::NoRevisionBump, Scope::Authority, "Q1:"),
+        (Fault::LoseQueuedEnd, Scope::Authority, "Q1:"),
+        (Fault::FallbackToRoot, Scope::Authority, "A:"),
+        (Fault::NoViewerCut, Scope::Authority, "Q1:"),
+        (Fault::AckBeforeDurable, Scope::Authority, "Q1:"),
+        (Fault::RestoreOnlyOnDial, Scope::Authority, "Q5:"),
+        (Fault::ShortRetention, Scope::Time, "Q1:"),
+        (Fault::InheritedDenialDate, Scope::Time, "Q1:"),
+        (Fault::InheritedGiveUp, Scope::Time, "D:"),
+        (Fault::WallClockBound, Scope::Time, "S:"),
+        (Fault::NoRenewal, Scope::Time, "Q6:"),
+        (Fault::ViewerReadConsumes, Scope::Authority, "Q1:"),
+        (Fault::StoreRequestedDeadline, Scope::Fence, "Q6:"),
+        (Fault::RenewUnfenced, Scope::Fence, "S2:"),
+        (Fault::GraceServes, Scope::Fence, "I1:"),
     ];
-    for (fault, timed, expected) in faults {
-        match explore(fault, timed) {
+    for (fault, scope, expected) in faults {
+        match explore(fault, scope) {
             Ok(states) => panic!("{fault:?} stayed green over {states} states"),
             Err(violation) => {
                 let head: String = violation.chars().take(200).collect();

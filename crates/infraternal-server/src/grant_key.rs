@@ -39,6 +39,10 @@ pub(crate) struct Signed {
     pub(crate) bytes: Vec<u8>,
     /// Its expiry, which the grant key's own end may have shortened.
     pub(crate) expires_at: u64,
+    /// The connection bound as signed, which the grant key's own end may have
+    /// shortened. The record of the permission keeps this value, not the one asked
+    /// for, so the renewal is scheduled from what the node actually holds.
+    pub(crate) stream_until: u64,
     /// The CA certificates a client verifies the node's certificate against.
     pub(crate) roots: Vec<X509>,
 }
@@ -70,7 +74,19 @@ impl GrantKeys {
     /// certificate's own end. `None` when there is no key a node would accept at
     /// the permission's issue time, or the permission would already be over.
     #[cfg_attr(not(any(feature = "mesh", test)), allow(dead_code))]
-    pub(crate) fn sign(&self, mut permission: Permission) -> Option<Signed> {
+    pub(crate) fn sign(&self, permission: Permission) -> Option<Signed> {
+        self.sign_as(permission, false)
+    }
+
+    /// Sign `permission` as a renewal (its own signature domain, so it can never
+    /// be presented as a permission). Shortened by the key's end as [`Self::sign`] does.
+    #[cfg_attr(not(any(feature = "mesh", test)), allow(dead_code))]
+    pub(crate) fn sign_renewal(&self, permission: Permission) -> Option<Signed> {
+        self.sign_as(permission, true)
+    }
+
+    /// The signing shared by permissions and renewals.
+    fn sign_as(&self, mut permission: Permission, renewal: bool) -> Option<Signed> {
         let current = self.0.read().unwrap_or_else(PoisonError::into_inner);
         let current = current.as_ref()?;
         node_permission::verify_grant_key(
@@ -88,7 +104,12 @@ impl GrantKeys {
         if permission.expires_at <= permission.issued_at {
             return None;
         }
-        let bytes = node_permission::sign(
+        let sign = if renewal {
+            node_permission::sign_renewal
+        } else {
+            node_permission::sign
+        };
+        let bytes = sign(
             &permission,
             &current.identity.certificate,
             &current.identity.key,
@@ -97,6 +118,7 @@ impl GrantKeys {
         Some(Signed {
             bytes,
             expires_at: permission.expires_at,
+            stream_until: permission.stream_until,
             roots: current.roots.clone(),
         })
     }

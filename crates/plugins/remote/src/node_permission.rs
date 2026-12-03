@@ -61,6 +61,10 @@ pub const MAX_PERMISSION: usize = 2 + MAX_CERTIFICATE + SIGNATURE + MAX_PAYLOAD;
 const SIGNATURE: usize = 64;
 /// Domain separation for the grant key's signature.
 const PERMISSION_DOMAIN: &[u8] = b"infraternal.node-permission.v1\0";
+/// Domain separation for the grant key's signature on a renewal. A renewal is the
+/// same statement as a permission, but its signature never verifies as one and a
+/// permission's never verifies as a renewal, so neither can be replayed as the other.
+const RENEWAL_DOMAIN: &[u8] = b"infraternal.node-renewal.v1\0";
 /// Domain separation for the client's proof of possession.
 const PROOF_DOMAIN: &[u8] = b"infraternal.node-proof.v1\0";
 
@@ -262,13 +266,39 @@ pub fn sign(
     certificate: &X509,
     key: &PKey<Private>,
 ) -> Result<Vec<u8>, Refused> {
+    sign_in_domain(PERMISSION_DOMAIN, permission, certificate, key)
+}
+
+/// Sign a renewal: the statement that the person named in `permission` still holds
+/// access to the terminal and generation it names, so the node may move the end of
+/// its open connections to `permission.stream_until`. It carries the same fields as a
+/// permission (sign-in, person, node, terminal, account, generation, deadline) and
+/// is signed in its own domain.
+///
+/// # Errors
+/// As [`sign`].
+pub fn sign_renewal(
+    permission: &Permission,
+    certificate: &X509,
+    key: &PKey<Private>,
+) -> Result<Vec<u8>, Refused> {
+    sign_in_domain(RENEWAL_DOMAIN, permission, certificate, key)
+}
+
+/// Sign `permission` under `domain`.
+fn sign_in_domain(
+    domain: &[u8],
+    permission: &Permission,
+    certificate: &X509,
+    key: &PKey<Private>,
+) -> Result<Vec<u8>, Refused> {
     let payload = serde_json::to_vec(permission).map_err(|_| Refused::Malformed)?;
     let certificate = certificate.to_der().map_err(|_| Refused::GrantKey)?;
     if payload.len() > MAX_PAYLOAD || certificate.len() > MAX_CERTIFICATE {
         return Err(Refused::Malformed);
     }
     let signature = Signer::new_without_digest(key)
-        .and_then(|mut signer| signer.sign_oneshot_to_vec(&signed_message(&payload)))
+        .and_then(|mut signer| signer.sign_oneshot_to_vec(&signed_message(domain, &payload)))
         .map_err(|_| Refused::Signature)?;
     if signature.len() != SIGNATURE {
         return Err(Refused::Signature);
@@ -282,8 +312,8 @@ pub fn sign(
 }
 
 /// The bytes the grant key signs for `payload`.
-fn signed_message(payload: &[u8]) -> Vec<u8> {
-    [PERMISSION_DOMAIN, payload].concat()
+fn signed_message(domain: &[u8], payload: &[u8]) -> Vec<u8> {
+    [domain, payload].concat()
 }
 
 /// Check a permission as the node `host` does at Unix second `now`, against its
@@ -294,7 +324,21 @@ fn signed_message(payload: &[u8]) -> Vec<u8> {
 /// # Errors
 /// The first check that fails.
 pub fn verify(bytes: &[u8], roots: &[X509], host: Uuid, now: u64) -> Result<Permission, Refused> {
-    check(bytes, roots, host, Some(now))
+    check(PERMISSION_DOMAIN, bytes, roots, host, Some(now))
+}
+
+/// Check a renewal as the node `host` does at Unix second `now`: the same checks as
+/// [`verify`], against the renewal signature domain.
+///
+/// # Errors
+/// The first check that fails.
+pub fn verify_renewal(
+    bytes: &[u8],
+    roots: &[X509],
+    host: Uuid,
+    now: u64,
+) -> Result<Permission, Refused> {
+    check(RENEWAL_DOMAIN, bytes, roots, host, Some(now))
 }
 
 /// Check a permission as it was on the second it was issued: the signer, the
@@ -306,12 +350,13 @@ pub fn verify(bytes: &[u8], roots: &[X509], host: Uuid, now: u64) -> Result<Perm
 /// # Errors
 /// The first check that fails.
 pub fn verify_at_issue(bytes: &[u8], roots: &[X509], host: Uuid) -> Result<Permission, Refused> {
-    check(bytes, roots, host, None)
+    check(PERMISSION_DOMAIN, bytes, roots, host, None)
 }
 
 /// The checks of [`verify`], at `now`, or at the permission's own issue second
 /// when `now` is `None`.
 fn check(
+    domain: &[u8],
     bytes: &[u8],
     roots: &[X509],
     host: Uuid,
@@ -344,7 +389,9 @@ fn check(
     verify_grant_key(&certificate, roots, at)?;
     let key = certificate.public_key().map_err(|_| Refused::GrantKey)?;
     let signed = Verifier::new_without_digest(&key)
-        .and_then(|mut verifier| verifier.verify_oneshot(signature, &signed_message(payload)))
+        .and_then(|mut verifier| {
+            verifier.verify_oneshot(signature, &signed_message(domain, payload))
+        })
         .map_err(|_| Refused::Signature)?;
     if !signed {
         return Err(Refused::Signature);
