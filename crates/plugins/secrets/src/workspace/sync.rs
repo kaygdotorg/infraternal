@@ -1113,7 +1113,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            archive.recovery_edits(recovered.common).next().unwrap().len(),
+            archive
+                .recovery_edits(recovered.common)
+                .next()
+                .unwrap()
+                .len(),
             100 * 1024
         );
     }
