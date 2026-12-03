@@ -94,6 +94,10 @@ and the resting state after running the system's own steps to completion.
   server-route viewer, sign-out, a crash of each side, ack loss, the account
   fallback, the offline restart with and without a configured endpoint): about
   2.9 million states.
+- **Fence scope** (the stored deadline against a certificate that rotates, a rule
+  pass that cannot read, the grace after a cut): the signed deadline is what is
+  stored and scheduled from, a renewal is sent only after a complete pass at the
+  committed revision, and a cut leaves no connection serving.
 - **Time scope** (boot-clock ends, renewals, retention, give-up, a down link, a
   wall-clock jump, resume with an expired permission): about 35 million states.
 
@@ -101,7 +105,8 @@ Both hold in every state. Each named broken variant turns the model red:
 `GrantBeforeRows` (R), `NoRevisionBump`, `LoseQueuedEnd`, `NoViewerCut`,
 `AckBeforeDurable` (Q1), `FallbackToRoot` (A), `RestoreOnlyOnDial` (Q5),
 `ShortRetention` and `InheritedDenialDate` (Q1), `InheritedGiveUp` (D),
-`WallClockBound` (S), `NoRenewal` (Q6). The model found one design fault before
+`WallClockBound` (S), `NoRenewal` (Q6), `StoreRequestedDeadline` (Q6),
+`RenewUnfenced` (S2), `ViewerReadConsumes` (Q1), `GraceServes` (I1). The model found one design fault before
 the code did: a renewal of the newest generation also moved an older
 connection whose cut was still owed, past the cut's give-up time. A renewal now
 moves only the exact generation it names.

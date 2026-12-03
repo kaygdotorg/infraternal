@@ -269,13 +269,29 @@ usable meanwhile, and each item can be changed without touching the rest.
   column of the sign-in's row (`sessions.expires`), read in
   `websocket/session_permit.rs` when it signs; it slides to 30 days from now on
   activity (`SESSION`, `auth/mod.rs`; `renewal_due` and `SQL_RENEW`,
-  `auth/sessions.rs`). While the coordinator reaches the node and the sign-in
-  lives it renews a day before the end with `node.sign_in.renew`, the same
-  signed source and the same sign-in, person, machine, account and generation.
-  A renewal moves only connections of exactly that generation, to at most 7 days
-  from the renewal, never beyond the signed bound or the certificate, and is
-  refused once a cut covers that generation. A renewal of the certificate itself
-  neither shortens nor extends an open connection.
+  `auth/sessions.rs`). The coordinator stores the deadline the grant key actually
+  signed (its certificate may have shortened it) in the same transaction as the
+  permission's record, and schedules the first renewal a day before that
+  deadline. While the coordinator reaches the node and the sign-in lives, it
+  renews with `node.sign_in.renew {"renewal": <hex>}`: a **signed renewal**, made
+  by the grant key in its own signature domain (it never verifies as a
+  permission), that binds the sign-in, the person, this node, the terminal, the
+  account, the generation and the new `stream_until`. The node verifies the
+  signature and the certificate chain against its pinned CA before it moves
+  anything, and moves only open connections of exactly that stream and
+  generation, to the least of seven days from now, the signed deadline and the
+  signing certificate's end. It never moves a deadline that has already passed
+  and refuses once a cut covers the generation. The coordinator sends a renewal
+  only after a rule pass that read every grant and applied the committed
+  revision, and claims it only while that revision is still current; a rule that
+  cannot be read leaves the held deadline as it is. A renewal of the certificate
+  itself neither shortens nor extends an open connection.
+- **A cut stops the connection first.** When a cut or the deadline resolves, the
+  node stops creating shells, accepting the connection and serving terminal
+  input and output at once; it keeps the transport only to write the close frame.
+- **A server-route viewer whose rule verdict cannot be read stays owed.** After a
+  rule revision the socket looks again, after a growing wait, until every
+  attached stream has a verdict; nothing is read periodically once they have.
 - **Authorizations are ordered.** Each permission carries a per-terminal
   `generation`, recorded with its row in one transaction under an unchanged rule
   revision. A cut says "through generation N": the node refuses and closes

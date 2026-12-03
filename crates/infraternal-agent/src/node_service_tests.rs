@@ -1015,7 +1015,7 @@ async fn only_a_signed_renewal_for_the_same_stream_moves_its_end() {
         .admit(
             &fixture.sign(
                 &fixture
-                    .permit_between(wall, 60, Some(sign_in))
+                    .permit_between(wall, 1, Some(sign_in))
                     .at_generation(3)
                     .with_stream_until(wall + 2),
             ),
@@ -1063,7 +1063,7 @@ async fn only_a_signed_renewal_for_the_same_stream_moves_its_end() {
         .admit(
             &fixture.sign(
                 &fixture
-                    .permit_between(wall, 60, Some(sign_in))
+                    .permit_between(wall, 1, Some(sign_in))
                     .at_generation(3)
                     .with_stream_until(wall + 2),
             ),
