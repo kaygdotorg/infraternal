@@ -2999,7 +2999,7 @@ dependencies = [
 [[package]]
 name = "keepass"
 version = "0.0.0-placeholder-version"
-source = "git+https://github.com/kaygdotorg/keepass-rs?rev=3a1a0337ab1937ec894fc0088218147f2936a627#3a1a0337ab1937ec894fc0088218147f2936a627"
+source = "git+https://github.com/kaygdotorg/keepass-rs?rev=7f78e90a15651d4a6210b0f10f292557d33c9304#7f78e90a15651d4a6210b0f10f292557d33c9304"
 dependencies = [
  "aes",
  "base64 0.23.1",

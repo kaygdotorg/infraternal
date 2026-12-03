@@ -21,7 +21,6 @@ use keepass::{
     db::{CustomDataItem, CustomDataValue, Entry, EntryId, History, fields},
 };
 use serde::{Deserialize, Serialize};
-use std::io::Cursor;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -357,8 +356,8 @@ pub fn open_kdbx_bytes(bytes: &[u8], vault_key: &VaultKey) -> Result<Database, K
 /// errors as [`open_kdbx_bytes`].
 pub(crate) fn read_kdbx_bytes(bytes: &[u8], vault_key: &VaultKey) -> Result<Database, KdbxError> {
     let db_key = database_key_from_vault_key(vault_key);
-    let mut cursor = Cursor::new(bytes);
-    Database::open_with_limits(&mut cursor, db_key, safe_open_limits())
+    // The fallback reader copies its input. Borrow the caller's wiping buffer instead.
+    Database::parse_with_limits(bytes, db_key, safe_open_limits())
         .map_err(|_| KdbxError::OpenFailed)
 }
 
