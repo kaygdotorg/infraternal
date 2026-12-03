@@ -7,13 +7,13 @@ jobs:
   fast:
     runs-on: docker
     container:
-      image: node:22-bookworm
+      image: node:22.23.5-bookworm
     steps:
       - name: Check out source
-        uses: https://data.forgejo.org/actions/checkout@v4
+        uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Restore Cargo caches when the runner supports them
-        uses: https://data.forgejo.org/actions/cache@v4
+        uses: https://data.forgejo.org/actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         continue-on-error: true
         with:
           path: |
@@ -33,7 +33,7 @@ jobs:
           curl --proto '=https' --tlsv1.2 --silent --show-error --fail https://sh.rustup.rs \
             | sh -s -- --yes --no-modify-path --profile minimal
           export PATH="$HOME/.cargo/bin:$PATH"
-          rustup toolchain install 1.99.1 \
+          rustup toolchain install 1.100.1 \
             --profile minimal \
             --component rustfmt \
             --component clippy \
@@ -41,7 +41,7 @@ jobs:
             --target aarch64-unknown-linux-musl \
             --target aarch64-apple-darwin \
             --target x86_64-pc-windows-msvc
-          cargo install cargo-deny --version 0.20.2 --locked
+          cargo install cargo-deny --version 0.22.3 --locked
           scripts/auth-toolchain
           export PATH="$PWD/target/auth-tools/zig:$PATH"
           # verify fetches checksum-pinned Zig for both musl C targets. The CLI

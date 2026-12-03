@@ -18,7 +18,7 @@ source and dependency archives, SHA-256 pins (`scripts/libghostty-vt.sha256`) an
 minisign key that the native engine builds from (`scripts/build-vt`), so the server
 and the browser run one revision of the terminal engine. `build.sh` downloads both
 archives, checks the hashes and signatures, and builds the WebAssembly offline from
-the dependency archive (`--system`). The build uses Bun 1.4.4 and Zig 0.17.1 (the
+the dependency archive (`--system`). The build uses Bun 1.4.5 and Zig 0.17.1 (the
 versions the development shell provides); `build.sh` checks these exact versions, and
 Git fetches the ghostty-web commit by its immutable SHA.
 

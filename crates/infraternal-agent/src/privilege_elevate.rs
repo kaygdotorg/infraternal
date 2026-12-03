@@ -1025,13 +1025,11 @@ mod tests {
         }
         let uid = nix::unistd::getuid().as_raw();
         let names = || -> std::collections::HashSet<std::ffi::OsString> {
-            std::fs::read_dir("/dev/pts")
-                .map(|entries| {
-                    entries
-                        .filter_map(|entry| entry.ok().map(|e| e.file_name()))
-                        .collect()
-                })
-                .unwrap_or_default()
+            std::fs::read_dir("/dev/pts").map_or_default(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok().map(|e| e.file_name()))
+                    .collect()
+            })
         };
         let before = names();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
@@ -1344,8 +1342,7 @@ mod tests {
             while !watching.load(Ordering::Acquire) {
                 for pid in children() {
                     let name = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                        .map(|name| name.trim().to_owned())
-                        .unwrap_or_default();
+                        .map_or_default(|name| name.trim().to_owned());
                     // The program is read before and after the descriptor
                     // table: a child may execute su (and close to this
                     // account) in between, which leaves no name to read.

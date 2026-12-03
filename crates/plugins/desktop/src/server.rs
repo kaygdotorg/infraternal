@@ -547,23 +547,19 @@ impl Plugin for DesktopServer {
     /// the finished records.
     fn stopped(&self) -> Operation<'_, ()> {
         Box::pin(async {
-            let workers: Vec<_> = self
-                .state
-                .lock()
-                .map(|state| {
-                    state
-                        .records
-                        .values()
-                        .map(|record| {
-                            (
-                                record.worker.clone(),
-                                record.host.clone(),
-                                record.session.id(),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let workers: Vec<_> = self.state.lock().map_or_default(|state| {
+                state
+                    .records
+                    .values()
+                    .map(|record| {
+                        (
+                            record.worker.clone(),
+                            record.host.clone(),
+                            record.session.id(),
+                        )
+                    })
+                    .collect()
+            });
             for (worker, host, id) in workers {
                 let _ = worker.join(host.as_ref(), id).await;
             }

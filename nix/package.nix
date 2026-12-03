@@ -139,7 +139,7 @@ let
     outputHashAlgo = "sha256";
     # Refresh this hash when either Bun input changes: a cached fixed output
     # can otherwise retain an older dependency tree without rebuilding it.
-    outputHash = "sha256-P6gdqajvR34Ax5Z7uI3Y7LB5kfFvRD0BKgtCSYJJrnk=";
+    outputHash = "sha256-VmsqcXV40ZHATvT4wg83KnTU+KFObmJoe/Lgna4IW5U=";
     dontFixup = true;
   };
   rustupShim = writeShellScriptBin "rustup" ''

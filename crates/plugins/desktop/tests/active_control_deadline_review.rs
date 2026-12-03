@@ -60,8 +60,7 @@ async fn wait_for_marker_json(
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             let detail = last_parse_error
-                .map(|error| format!(": last JSON read was incomplete ({error})"))
-                .unwrap_or_default();
+                .map_or_default(|error| format!(": last JSON read was incomplete ({error})"));
             return Err(format!(
                 "marker {} was not ready within {} ms{detail}",
                 path.display(),

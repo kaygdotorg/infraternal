@@ -369,8 +369,7 @@ impl Distribution {
         let value = |key: &str| {
             text.lines()
                 .find_map(|line| line.strip_prefix(key))
-                .map(|value| value.trim().trim_matches(['"', '\'']))
-                .unwrap_or_default()
+                .map_or_default(|value| value.trim().trim_matches(['"', '\'']))
         };
         std::iter::once(value("ID="))
             .chain(value("ID_LIKE=").split_ascii_whitespace())
@@ -1171,9 +1170,8 @@ pub(crate) async fn settle_join<E>(
 /// Not `$HOSTNAME`: shells keep it unexported, so every machine showed the
 /// fallback name (#263, J134 P2-3).
 fn local_hostname() -> String {
-    let name = nix::unistd::gethostname()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let name =
+        nix::unistd::gethostname().map_or_default(|name| name.to_string_lossy().into_owned());
     shown_hostname(&name)
 }
 
@@ -2654,7 +2652,7 @@ mod tests {
         sudo.current_dir(fixture);
         // End libtest's status line before the CLI emits its JSON envelope.
         println!();
-        super::with_cancellation(
+        let _ = super::with_cancellation(
             |cancelled| async move {
                 invoke_sudo(sudo, b"", true, &cancelled).await?;
                 Ok(std::process::ExitCode::SUCCESS)

@@ -795,8 +795,7 @@ impl PeerState {
     fn probe_targets(&self, now: Duration) -> Vec<SocketAddr> {
         self.direct
             .as_ref()
-            .map(|direct| direct.probe_targets(now))
-            .unwrap_or_default()
+            .map_or_default(|direct| direct.probe_targets(now))
     }
 
     /// Whether a probe answer from canonical address `from` belongs to this pair's direct
@@ -1836,8 +1835,7 @@ impl RelayPaths {
                     state
                         .direct
                         .as_ref()
-                        .map(PairDirectState::all_addresses)
-                        .unwrap_or_default(),
+                        .map_or_default(PairDirectState::all_addresses),
                     state.on_direct(),
                 )
             };
@@ -2095,18 +2093,15 @@ impl RelayPaths {
     /// `None` where it has no link or no answered probe yet. For diagnostics and fixtures.
     #[must_use]
     pub fn rtt(&self, peer: HostId) -> Vec<Option<Duration>> {
-        read(&self.shared.peers)
-            .get(&peer)
-            .map(|shim| {
-                let state = lock(&shim.state);
-                state
-                    .links
-                    .iter()
-                    .zip(&state.rtt)
-                    .map(|(link, samples)| link.and(samples.median()))
-                    .collect()
-            })
-            .unwrap_or_default()
+        read(&self.shared.peers).get(&peer).map_or_default(|shim| {
+            let state = lock(&shim.state);
+            state
+                .links
+                .iter()
+                .zip(&state.rtt)
+                .map(|(link, samples)| link.and(samples.median()))
+                .collect()
+        })
     }
 
     /// Ask relay `index` which public address it sees for this node's

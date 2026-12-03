@@ -449,10 +449,7 @@ async fn hostname_migration_upgrades_release6_copy_without_changing_canvas_or_ch
     println!(
         "RELEASE7_MIGRATION before=28 applied={} last_version={} preserved_checksums=28 canvas_revision=7 receipt_count=0 placeholder=host-000000 integrity=ok",
         after.len(),
-        after
-            .last()
-            .map(|(version, _)| *version)
-            .unwrap_or_default()
+        after.last().map_or_default(|(version, _)| *version)
     );
 }
 
