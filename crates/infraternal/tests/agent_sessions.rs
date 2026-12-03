@@ -73,22 +73,37 @@ fn write_wrapper(path: &Path, script: &str) {
 }
 
 /// Read contiguous PTY output through `marker`, skipping input acknowledgments that may arrive first.
+///
+/// A timeout reports only counts and timing, never screen contents: how much
+/// output arrived during this wait, in how many frames, how long into the
+/// wait the last output came, and how many input replies arrived (#754).
+/// Output that stopped early points at a stalled shell or shim; output that
+/// kept coming points at a missing marker.
 async fn until(peer: &mut UnixStream, cursor: &mut u64, marker: &[u8]) {
     let mut reader = Reader::default();
     let mut tail = Vec::new();
-    timeout(Duration::from_secs(10), async {
+    let started = std::time::Instant::now();
+    let mut last_output = None;
+    let (mut frames, mut received, mut replies) = (0_usize, 0_usize, 0_usize);
+    let waited = timeout(Duration::from_secs(10), async {
         loop {
             let (seq, bytes) = match reader.read(peer).await.unwrap() {
                 Frame::Output(seq, bytes) => (seq, bytes),
                 // The shim queues an input acknowledgment as soon as the PTY accepts input;
                 // under concurrent load that independent reply can precede the shell's output.
-                Frame::InputAck(_) | Frame::InputState(_, _) => continue,
+                Frame::InputAck(_) | Frame::InputState(_, _) => {
+                    replies += 1;
+                    continue;
+                }
                 frame => panic!("expected raw shim output, got {frame:?}"),
             };
             assert_eq!(
                 seq, *cursor,
                 "replay must be contiguous without duplication"
             );
+            frames += 1;
+            received += bytes.len();
+            last_output = Some(started.elapsed());
             *cursor += u64::try_from(bytes.len()).unwrap();
             tail.extend_from_slice(&bytes);
             if tail.windows(marker.len()).any(|part| part == marker) {
@@ -101,14 +116,14 @@ async fn until(peer: &mut UnixStream, cursor: &mut u64, marker: &[u8]) {
             }
         }
     })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "timed out awaiting {} at offset {}",
-            String::from_utf8_lossy(marker),
-            cursor
-        )
-    });
+    .await;
+    assert!(
+        waited.is_ok(),
+        "timed out awaiting {} at offset {}: {received} output bytes in {frames} frames \
+         during the wait, last one {last_output:?} after it began, {replies} input replies",
+        String::from_utf8_lossy(marker),
+        cursor
+    );
 }
 
 /// Discovers a detached shim and resumes only after the new peer's read request is ordered.
