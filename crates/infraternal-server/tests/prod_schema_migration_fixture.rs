@@ -457,7 +457,14 @@ async fn device_host_mode_refuses_rows_in_test_deployment_order() {
     let original = FixtureCopy::new("original-device-mode");
     append_reported_os_last(original.path());
     let pool = open_sqlx_pool(original.path()).await;
-    sqlx::migrate!("./migrations")
+    // Stop at the historical rewrite so later migrations never see the corrupt
+    // row this half of the test deliberately creates.
+    let mut historical = sqlx::migrate!("./migrations");
+    historical
+        .migrations
+        .to_mut()
+        .retain(|migration| migration.version <= DEVICE_HOST_MODE_VERSION);
+    historical
         .run(&pool)
         .await
         .expect("old guard accepts the alternate column order");

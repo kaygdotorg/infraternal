@@ -25,10 +25,20 @@ struct InfraternalApp: App {
         UITabBar.appearance().standardAppearance = bar
     }
 
-    /// Opens the device's Mesh and Settings tabs.
+    /// Opens the Console and Mesh tabs.
+    /// Console uses a person session that ends when this enrolled device is removed (D427).
     var body: some Scene {
         WindowGroup {
-            ContentView(model: model)
+            TabView {
+                NativeConsole(
+                    server: model.server,
+                    enrollment: model.consoleEnrollment
+                )
+                    .tabItem { Label("Console", systemImage: "terminal") }
+                ContentView(model: model)
+                    .tabItem { Label("Mesh", systemImage: "network") }
+            }
+            .task { await model.loadExistingProfile() }
         }
     }
 }
@@ -71,6 +81,8 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     @Published private(set) var forgetFailure: String?
     /// Whether Connect is reading or saving the VPN settings.
     @Published private(set) var preparingConnect = false
+    /// Whether the initial VPN profile read has completed (J1722 P2-D).
+    @Published private(set) var profileLoaded = false
 #if INFRATERNAL_RELAY_DIAGNOSTICS
     /// The last reading from the extension, refreshed by a diagnostics action.
     @Published private(set) var diagnostics: ExtensionDiagnostics?
@@ -87,6 +99,15 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     /// Where this phone stands, which decides what the screen offers.
     var standing: DeviceStanding {
         DeviceStanding.of(keepsJoin: kept != nil, joining: busy, tunnelUp: tunnelUp, forgetting: forgetting)
+    }
+
+    /// Enrollment state for the Console tab: unknown until the VPN profile has been loaded (J1722 P2-D).
+    var consoleEnrollment: ConsoleEnrollment {
+        guard profileLoaded else { return .unknown }
+        if kept != nil || report?.keepsJoin == true {
+            return .enrolled(hostId: kept?.hostId ?? report?.hostId)
+        }
+        return .notEnrolled
     }
 
     /// Read the server connection separately from the peer list.
@@ -196,10 +217,13 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                 report = MeshReport(
                     keepsJoin: latest.keepsJoin,
                     signedIn: latest.signedIn,
-                    peers: latest.peers ?? report?.peers
+                    peers: latest.peers ?? report?.peers,
+                    hostId: latest.hostId ?? report?.hostId
                 )
                 // A join the app lost track of, as after an update, is still kept.
-                if latest.keepsJoin && kept == nil { rememberJoin() }
+                if latest.keepsJoin && (kept == nil || (kept?.hostId == nil && latest.hostId != nil)) {
+                    rememberJoin(hostId: latest.hostId)
+                }
             }
             try? await Task.sleep(for: .seconds(2))
         }
@@ -263,14 +287,15 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
 #endif
 
     /// Records that the extension keeps a join under the current VPN profile.
-    private func rememberJoin() {
+    private func rememberJoin(hostId: String? = nil) {
         guard let profile = Self.profileID(of: manager),
               let configuration = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
         else { return }
         let join = KeptJoin(
             server: configuration["server"] as? String ?? server,
             deviceName: configuration["hostname"] as? String ?? deviceName,
-            profile: profile
+            profile: profile,
+            hostId: hostId ?? kept?.hostId
         )
         join.save(to: .standard)
         kept = join
@@ -358,7 +383,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                 } else if end == .savedEnrolmentUnreadable, self.kept == nil {
                     // The extension holds a join this app lost track of. Show it,
                     // so the person can connect or forget it.
-                    self.rememberJoin()
+                    self.rememberJoin(hostId: self.report?.hostId)
                 }
                 self.status = "Disconnected"
                 self.detail = end.message
@@ -373,6 +398,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             // The system returns only this app's own profiles.
             manager = managers.first
             kept = KeptJoin.load(from: .standard, profile: Self.profileID(of: manager))
+            profileLoaded = true
             guard let connection = manager?.connection else { return }
             tunnelUp = Self.isUp(connection.status)
             if tunnelUp {
@@ -405,6 +431,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             let (tunnel, wasRunning) = try await startExtension(deviceName: deviceName)
             if !wasRunning { startedHere = tunnel }
             let facts = try await sendProviderMessage(tunnel, command: "enrolment")
+            let enrolledHostId = (try? JSONDecoder().decode([String: String].self, from: facts))?["host_id"]
             if let bytes = try? await sendProviderMessage(tunnel, command: "memory"),
                let reading = try? JSONDecoder().decode(JoinResult.self, from: bytes),
                !reading.memorySamples.isEmpty {
@@ -448,7 +475,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             guard payload.status == "Connected" else {
                 throw JoinFlowError.provider(payload.failure ?? "The server connection did not open.")
             }
-            rememberJoin()
+            rememberJoin(hostId: enrolledHostId)
             tunnelUp = true
             status = "Signed in · no peer path yet"
             detail = "The server accepted this device."
@@ -468,7 +495,9 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             }
             if keptByExtension {
                 // The extension already holds a join: show it instead of replacing it.
-                rememberJoin()
+                let existingHostId = (try? await sendProviderMessage(tunnel, command: "report"))
+                    .flatMap { try? JSONDecoder().decode(MeshReport.self, from: $0) }?.hostId
+                rememberJoin(hostId: existingHostId ?? report?.hostId)
                 tunnelUp = true
                 status = "VPN on"
                 detail = "This device is already joined."

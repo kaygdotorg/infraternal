@@ -46,7 +46,7 @@
 	<array>
 		<dict>
 			<key>CFBundleURLSchemes</key>
-			<array><string>infraternal</string></array>
+			<array><string>infraternal</string><string>org.infraternal.auth</string></array>
 		</dict>
 	</array>
 	<key>InfraternalTunnelBundleIdentifier</key>

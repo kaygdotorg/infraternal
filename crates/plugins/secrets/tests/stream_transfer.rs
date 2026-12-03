@@ -142,7 +142,7 @@ fn descriptor_declares_read_and_write_streams_within_8k_action_limit() {
 
     // Control request and response messages stay well below MAX_ACTION_BYTES.
     let (_dir, issuer, store) = test_store("secrets-stream-desc-");
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let dek = VaultKey::from_bytes([0x41u8; 32]);
     let env = seal_vault_envelope(&vault_id, 1, &dek, "req-init", b"hello stream").expect("seal");
     let raw = serde_json::to_vec(&env).expect("json");
@@ -199,7 +199,7 @@ fn descriptor_declares_read_and_write_streams_within_8k_action_limit() {
 #[test]
 fn read_stream_is_snapshot_isolated_across_concurrent_write() {
     let (_dir, issuer, store) = test_store("secrets-stream-iso-");
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let dek = VaultKey::from_bytes([0x52u8; 32]);
     let now = 1_700_000_000i64;
 
@@ -280,7 +280,7 @@ fn read_stream_enforces_mid_stream_role_disable_expiry_timeouts_and_concurrency(
     };
 
     let (_dir, issuer, store) = test_store("secrets-stream-read-lim-");
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let dek = VaultKey::from_bytes([0x61u8; 32]);
     let now = 1_700_000_000i64;
     let plain = vec![0x44u8; 256 * 1024];
@@ -371,7 +371,7 @@ fn read_stream_enforces_mid_stream_role_disable_expiry_timeouts_and_concurrency(
 #[test]
 fn write_stream_enforces_staged_file_limits_expiry_and_drop_cleanup() {
     let (_dir, issuer, store) = test_store("secrets-stream-limits-");
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let now = 1_700_000_000i64;
 
     // 1. Zero and oversized total_bytes are rejected before creating any staging file.
@@ -571,7 +571,7 @@ fn write_stream_sweeps_crash_orphans_expired_temps_and_shares_chunk_budget() {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 
     let (dir, issuer, store) = test_store("secrets-stream-p2-1-");
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let now = 1_700_000_000i64;
 
     // 1. Crash-orphaned `.stream.*.tmp` file is swept automatically when `set_role_enabled(true)` runs.
@@ -672,7 +672,7 @@ fn write_stream_sweeps_crash_orphans_expired_temps_and_shares_chunk_budget() {
 #[test]
 fn tcp_loopback_15mib_stream_round_trip_and_bench() {
     let (_dir, issuer, store) = test_store("secrets-stream-tcp-");
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let dek = VaultKey::from_bytes([0x74u8; 32]);
     let now = 1_700_000_000i64;
 
@@ -915,7 +915,7 @@ fn commit_small_vault(
 #[test]
 fn expired_read_stream_releases_its_file_descriptor() {
     let (dir, issuer, store) = test_store("secrets-read-fd-");
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let now = 1_700_000_000i64;
     commit_small_vault(&issuer, &store, &vault_id, now);
     let grant = issue_read_grant(&issuer, "actor-r", &vault_id, "req-r", now + 600);
@@ -950,7 +950,7 @@ fn expired_read_stream_releases_its_file_descriptor() {
 #[test]
 fn status_sweep_and_role_disable_close_read_stream_descriptors() {
     let (dir, issuer, store) = test_store("secrets-read-close-");
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let now = 1_700_000_000i64;
     commit_small_vault(&issuer, &store, &vault_id, now);
     let grant = issue_read_grant(&issuer, "actor-r", &vault_id, "req-r", now + 600);
@@ -975,7 +975,7 @@ fn status_sweep_and_role_disable_close_read_stream_descriptors() {
 #[test]
 fn status_sweep_and_role_disable_close_write_stream_files() {
     let (dir, issuer, store) = test_store("secrets-write-close-");
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let now = 1_700_000_000i64;
     let plugin = SecretsAgentPlugin::new(store.clone());
 
@@ -1014,7 +1014,7 @@ fn stage_chunks(
     now: i64,
 ) {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let grant = issue_write_grant(issuer, actor_id, &vault_id, 0, request_id, now + 600);
     for index in 0..chunks {
         let request = serde_json::to_vec(&PutChunkRequest {
@@ -1041,7 +1041,7 @@ fn stream_frames_until_refused(
     actor_id: &str,
     now: i64,
 ) -> usize {
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let frame = vec![0xAAu8; STREAM_FRAME_BYTES];
     let mut streams: Vec<VaultWriteStream> = ["req-fill-1", "req-fill-2"]
         .into_iter()
@@ -1107,7 +1107,7 @@ fn expired_chunk_upload_frees_the_shared_budget() {
 #[test]
 fn reenabling_role_never_removes_an_active_write_stream_temp() {
     let (_dir, issuer, store) = test_store("secrets-sweep-race-");
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     let now = 1_700_000_000i64;
     let done = std::sync::atomic::AtomicBool::new(false);
     let missing = thread::scope(|scope| {
@@ -1136,7 +1136,7 @@ fn reenabling_role_never_removes_an_active_write_stream_temp() {
 #[test]
 fn role_enable_sweeps_leftover_write_temp_files() {
     let (dir, issuer, store) = test_store("secrets-temp-sweep-");
-    let vault_id = VaultId::generate();
+    let vault_id = VaultId::generate().expect("os random");
     commit_small_vault(&issuer, &store, &vault_id, 1_700_000_000);
     let leftover = dir
         .path()

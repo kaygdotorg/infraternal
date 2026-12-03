@@ -507,6 +507,7 @@ impl RemoteBackend {
             .remove(&host);
         Ok(())
     }
+    /// Reserve one host identity and destination for this exact setup batch.
     fn reserve_attempt(
         &self,
         authority: &Authority,
@@ -518,16 +519,18 @@ impl RemoteBackend {
         let mut attempts = self.attempts.lock().map_err(|_| unavailable())?;
         // Preflight can overlap while a key is prepared; reserve at publication
         // so only one concurrent attempt can issue for this destination.
-        if attempts.values().any(|attempt| {
-            attempt.owner == authority.owner
-                && attempt
-                    .destination
-                    .as_ref()
-                    .is_some_and(|(pending, trust)| {
-                        pending == address
-                            || lookup.is_some_and(|value| trust.as_deref() == Some(value))
-                    })
-        }) {
+        if attempts.contains_key(&host)
+            || attempts.values().any(|attempt| {
+                attempt.owner == authority.owner
+                    && attempt
+                        .destination
+                        .as_ref()
+                        .is_some_and(|(pending, trust)| {
+                            pending == address
+                                || lookup.is_some_and(|value| trust.as_deref() == Some(value))
+                        })
+            })
+        {
             return Err(being_added());
         }
         if attempts.len() >= 1600 {
@@ -1350,32 +1353,13 @@ async fn confirm_preferred_login(
             "The host connected, but its preferred account login could not open. Check the host login path and try again."))
 }
 
+/// Restore the approved owner's login before declaring the SSH installation ready.
 async fn restore_login_access(actor: &EmbeddedAgent, person: Uuid) -> Result<(), Failure> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Restored {
-        restored: bool,
-    }
-    let unavailable = || {
+    actor.restore_login(person).await.map_err(|_| {
         Failure::install(
             "The host's login access could not be restored. Check its service and add the host again.",
         )
-    };
-    let input =
-        serde_json::to_vec(&serde_json::json!({"person": person})).map_err(|_| unavailable())?;
-    let reply = tokio::time::timeout(
-        Duration::from_secs(10),
-        actor.call("terminal.login.restore".into(), input),
-    )
-    .await
-    .map_err(|_| unavailable())?
-    .map_err(|_| unavailable())?;
-    if reply.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{')
-        || !serde_json::from_slice::<Restored>(&reply).is_ok_and(|reply| reply.restored)
-    {
-        return Err(unavailable());
-    }
-    Ok(())
+    })
 }
 
 fn cookie(authority: &Authority) -> Result<&str, Failure> {

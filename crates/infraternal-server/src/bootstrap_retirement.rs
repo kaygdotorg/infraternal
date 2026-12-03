@@ -106,6 +106,8 @@ impl EnrollmentStore {
         let mut transaction = self.0.begin().await?;
         let unfinished: Vec<(Vec<u8>, String)> = sqlx::query_as("SELECT id,owner_id FROM remote_hosts WHERE id IN (SELECT host_id FROM remote_bootstrap_retirement_intents) AND NOT EXISTS(SELECT 1 FROM terminal_sessions s WHERE s.remote_host_id=remote_hosts.id AND s.user_id=remote_hosts.owner_id AND s.closed_at IS NULL)")
             .fetch_all(&mut *transaction).await?;
+        let now = crate::runtime::unix_seconds().unwrap_or(0);
+        let mut revoked_consoles = Vec::new();
         for (host, owner) in unfinished {
             if Uuid::parse_str(&owner).is_ok() {
                 // Startup has no live transport to drain. Persist denial before
@@ -117,13 +119,25 @@ impl EnrollmentStore {
                 sqlx::query("UPDATE remote_hosts SET revoked_at=COALESCE(revoked_at,MAX(created_at,unixepoch())) WHERE id=?")
                     .bind(&host).execute(&mut *transaction).await?;
             }
+            if let Ok(host_uuid) = Uuid::from_slice(&host) {
+                let revoked = crate::auth::Auth::revoke_host_console_sessions_tx(
+                    &mut transaction,
+                    host_uuid,
+                    now,
+                )
+                .await
+                .map_err(|_| sqlx::Error::Protocol("console session revocation failed".into()))?;
+                revoked_consoles.extend(revoked);
+            }
         }
         // A published session belongs to its person across server restart.
         // Keep its setup obligation; never apply unpublished-host retirement.
         sqlx::query("DELETE FROM remote_bootstrap_retirement_intents WHERE host_id IN (SELECT id FROM remote_hosts WHERE revoked_at IS NOT NULL)")
             .execute(&mut *transaction)
             .await?;
-        transaction.commit().await
+        transaction.commit().await?;
+        self.publish_console_revocations(revoked_consoles);
+        Ok(())
     }
 
     /// Proven installation completion releases the restart retirement obligation.

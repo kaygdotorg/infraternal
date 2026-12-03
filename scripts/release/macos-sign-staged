@@ -19,6 +19,8 @@
 # notarytool, as in scripts/macos-release. Nothing secret is printed or placed in another
 # program's arguments, and the signer's name and team identifier are kept out of the
 # output.
+# INFRATERNAL_MAC_APP_PROFILE names the Developer ID app provisioning profile
+# that authorizes the Mac Console's private Keychain group.
 #
 # The one change to this account's settings: on macOS 26 codesign answers "no identity
 # found" for a keychain that is not on the user's search list, even with --keychain
@@ -223,7 +225,10 @@ for piece in infraternal infraternal-desktop-helper InfraternalCaptureHelper.app
     /usr/bin/ditto "$release/$piece" "$app/Contents/Helpers/$piece"
 done
 chmod -R u+rwX,go+rX,go-w "$app"
-sign "$app"
+entitlements="$work/app-entitlements.plist"
+"$(dirname -- "${BASH_SOURCE[0]}")/macos-console-entitlements" "${INFRATERNAL_MAC_APP_PROFILE:-}" \
+    "$app" "$team" "$entitlements"
+signing "sign ${app##*/}" --force --options runtime --timestamp --entitlements "$entitlements" "$app"
 apple "verify app" /usr/bin/codesign --verify --deep --strict "$app"
 [[ "$(team_of "$app")" = "$team" ]] || { printf 'team mismatch in the app\n' >&2; exit 1; }
 require kayg.infraternal "$app/Contents/Helpers/infraternal"

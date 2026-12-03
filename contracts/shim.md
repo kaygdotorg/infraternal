@@ -421,3 +421,43 @@ error.
 ### Readiness probe lifetime (test-only override, #355)
 
 A readiness probe ends 10 s after it starts. Debug builds only read an optional `<state>/test-readiness-lifetime-ms` (decimal milliseconds) to hold a probe longer for integration oracles; release builds never read it.
+
+### Program status (#209)
+
+A connection that selects capability bit 9 reads retained OSC 7501 records.
+It cannot select a writer or read PTY output. Send an empty request (0x25)
+after Hello and Attach. The reply (0x26) is a JSON array of up to 64 records
+in order of last update. The empty id is the terminal's root record. A reply
+includes the nearest inherited app when the record has none of its own.
+Metadata follows the live PTY and survives viewer detach and infraternal
+agent restart as long as the shim survives. The capture buffer and retained
+records have a combined 64 KiB heap limit. The shim drops the oldest record
+when it needs room for a new one.
+
+The shim keeps one fixed capability reply for an OSC 7501 query in a separate
+slot. Queued and deferred typing go first. The shim checks the foreground
+process group again before sending the reply. It also reads the terminal mode
+and drops the reply unless canonical input and echo are both off, so a reply
+never joins a typed line or fills the kernel's line buffer. A program must
+enter raw mode before it asks. Repaint and raw replay cannot
+produce a reply or update retained state. RIS clears all records. OSC 133 A
+and owned process exit clear working and blocked records. A queued status
+response can drain before the shim retires, up to the existing exit deadline.
+All text comes from the terminal program. Consumers display it as plain text.
+
+### Foreground session label (D236, #178)
+
+A connection that selects capability bit 10 reads short labels from the
+session's PTY. Send an empty request (0x27) after Hello and Attach. A reply
+(0x28) starts with a presence byte. Zero is the whole payload when a sample
+is unavailable. One is followed by the program's byte length (u8), its
+executable basename (zero bytes when a program label is unavailable), and the
+directory basename through the end of the frame. Both strings use UTF-8 and
+are at most 240 bytes. The first request returns the current sample and
+subscribes to changes. The shim samples again after live output and sends
+only changes. All peers share the same limit of one sample attempt per
+second. An update that falls inside that interval waits for another live
+output batch or request. No timer runs between events. The sample never
+reads arguments. Only the session owner receives the OS-derived label.
+A missing account home affects only the `~` form of the folder. Consumers
+prefer a chosen name, then the program, then the folder.

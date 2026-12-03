@@ -1,35 +1,45 @@
-/**
- * Mockup sharing: the test double's `/__mock/shares` transport behind the `SharingAdapter` interface. A person who
- * can receive polls it while signed in as them.
- */
-import type { ViewModel } from "../model/types";
-import { GROUPS, PEOPLE, usernameOf } from "./data";
+/** Connects the preview's one-time layout copies to the test double's event stream. */
+import { PEOPLE, usernameOf } from "./data";
 import type { IncomingShare, SharingAdapter } from "../sharing/adapter";
 import { allowedHosts, type MockWorld } from "./world";
 
-/** Makes the sharing adapter over the test double's `/__mock/shares` endpoints. It polls every 1.5 seconds, and only while the signed-in role is "asha", the one who receives. */
-export function createMockSharing(world: MockWorld): SharingAdapter {
+/** The preview refreshes the incoming stream after it rebuilds the selected person's canvas. */
+interface MockSharing extends SharingAdapter {
+  refresh(): void;
+}
+
+/** Opens an incoming stream only for the preview person who can receive copies. */
+export function createMockSharing(world: MockWorld): MockSharing {
   const me = (): string => usernameOf(world.role);
+  let events: EventSource | undefined;
+  let receive: ((shares: IncomingShare[]) => void) | undefined;
+
+  /** Reconnect after the canvas resets its inbox, and stop when it switches to a sender. */
+  const refresh = (): void => {
+    events?.close();
+    events = undefined;
+    if (!receive || world.role !== "asha") return;
+    const next = new EventSource(`/__mock/shares?for=${encodeURIComponent(me())}`);
+    events = next;
+    next.onmessage = (message) => {
+      if (events === next) receive?.((JSON.parse(message.data) as { shares: IncomingShare[] }).shares);
+    };
+  };
+
   return {
     me,
-    directory: () => ({ people: PEOPLE, groups: GROUPS }),
-    canPublish: () => world.role === "operator",
+    directory: () => PEOPLE,
     allowedHosts: () => allowedHosts(world.role),
     async send(message) {
-      const r = await fetch("/__mock/shares", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ from: me(), ...message }) });
-      return (await r.json()) as { id: string };
-    },
-    async update(id, key, snapshot: ViewModel) {
-      await fetch("/__mock/shares/update", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id, key, snapshot }) });
+      const response = await fetch("/__mock/shares", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ from: me(), ...message }) });
+      if (!response.ok) throw new Error("The preview could not send the layout.");
+      return (await response.json()) as { id: string };
     },
     subscribe(listener) {
-      const poll = async (): Promise<void> => {
-        if (world.role !== "asha") return;
-        try { listener(((await (await fetch(`/__mock/shares?for=${me()}`, { credentials: "same-origin" })).json()) as { shares: IncomingShare[] }).shares); } catch { /* the double may be restarting */ }
-      };
-      const timer = window.setInterval(() => { void poll(); }, 1500);
-      void poll();
-      return () => window.clearInterval(timer);
+      receive = listener;
+      refresh();
+      return () => { receive = undefined; refresh(); };
     },
+    refresh,
   };
 }

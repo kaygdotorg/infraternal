@@ -421,3 +421,25 @@ mod link_groups {
         );
     }
 }
+
+/// Check OSC 7501 record validity and identical effects under arbitrary chunking.
+#[doc(hidden)]
+pub fn verify_program_status_sample(data: &[u8]) {
+    use crate::status_scanner::StatusScanner;
+
+    let chunk = data.first().map_or(1, |value| usize::from(*value) + 1);
+    let output = [b"\x1b]7501;state=working:".as_slice(), data, b"\x07"].concat();
+    let mut whole = StatusScanner::default();
+    let mut split = StatusScanner::default();
+    let mut whole_queries = 0;
+    let mut split_queries = 0;
+    whole.process(&output, || whole_queries += 1);
+    for bytes in output.chunks(chunk) {
+        split.process(bytes, || split_queries += 1);
+    }
+    assert_eq!(whole_queries, split_queries);
+    assert_eq!(whole.records.records(), split.records.records());
+    let records = whole.records.records();
+    assert!(records.len() <= crate::program_status::MAX_RECORDS);
+    assert!(records.iter().all(crate::program_status::Record::valid));
+}

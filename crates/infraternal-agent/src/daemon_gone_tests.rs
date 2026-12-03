@@ -8,6 +8,7 @@
 use super::*;
 use infraternal_protocol::{CLOSE_SESSION_GONE, decode_muxed_frame, encode_muxed_frame_into};
 use infraternal_test_support::SocketTempDir;
+use socket2::{Domain, SockAddr, Socket as UnixSocket, Type};
 use std::os::fd::IntoRawFd;
 use tokio::io::AsyncReadExt;
 
@@ -110,7 +111,10 @@ async fn a_vanished_session_gets_a_final_close_and_the_channel_stays_up() {
     .await
     .expect("the infraternal agent did not start");
     let path = sessions::rendezvous(&state, refused);
-    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    // Bind without listening. A parallel test can fork while a listener is open
+    // and keep its fd alive until exec, making a connect succeed and then reset.
+    let rendezvous_fd = UnixSocket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+    rendezvous_fd.bind(&SockAddr::unix(&path).unwrap()).unwrap();
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
 
     let mut wire = Vec::new();

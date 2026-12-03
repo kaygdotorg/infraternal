@@ -71,6 +71,9 @@ pub struct Changes {
     pub released: Vec<NodeId>,
     /// Schedule one check for each new pair and its generation.
     pub due: Vec<(NodeId, u64)>,
+    /// Kept pairs whose peer lists other direct addresses now: their relay paths, if
+    /// any, must probe those without restarting the relay (#580).
+    pub redirected: Vec<(NodeId, Peer)>,
 }
 
 impl Schedule {
@@ -110,6 +113,9 @@ impl Schedule {
                         )
             };
             if keep {
+                if peer.endpoint != pair.peer.endpoint || peer.candidates != pair.peer.candidates {
+                    changes.redirected.push((*node, (*peer).clone()));
+                }
                 pair.peer = (*peer).clone();
             } else {
                 // Also retire a shim created by a judge that is still awaiting its relay.
@@ -175,5 +181,81 @@ mod tests {
         assert!(!live_session(Some(&counters(0)), at(100)));
         assert!(!live_session(None, at(100)));
         assert!(!live_session(Some(&counters(1_000)), at(900)));
+    }
+
+    /// J1481 finding 10: a relayed pair whose peer lists new candidate addresses is kept
+    /// relayed and reported in `Changes::redirected` so its relay paths probe the new
+    /// addresses without restarting the relay.
+    #[test]
+    fn a_relayed_pair_with_new_addresses_is_redirected() {
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+        let peer_a = Peer {
+            key: crate::policy::model::PublicKey([2_u8; 32]),
+            previous_key: None,
+            previous_active: false,
+            addresses: crate::policy::model::Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 2),
+                ipv6: Ipv6Addr::new(0xfd01, 0, 0, 0, 0, 0, 0, 2),
+            },
+            endpoint: Some(SocketAddr::from(([198, 51, 100, 2], 51820))),
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: false,
+        };
+        let mut peer_b = peer_a.clone();
+        peer_b.candidates = vec![SocketAddr::from(([192, 0, 2, 9], 51820))];
+
+        let now = SystemTime::now();
+        let mut schedule = Schedule::default();
+        schedule.pairs.insert(
+            NodeId(2),
+            Pair {
+                peer: peer_a,
+                installed: now,
+                relayed: Some(Reason::NoHandshake),
+                generation: 1,
+            },
+        );
+        let mut peers = BTreeMap::new();
+        peers.insert(
+            NodeId(2),
+            crate::dataplane::PeerPolicy {
+                peer: peer_b,
+                inbound: crate::policy::rules::TrafficPolicy::All,
+                outbound: crate::policy::rules::TrafficPolicy::All,
+                access_ssh: None,
+                networks: crate::dataplane::PeerNetworks::default(),
+            },
+        );
+        let config = Config {
+            local_key: None,
+            server: None,
+            authority_epoch: None,
+            rotation_operation: None,
+            node: NodeId(1),
+            #[cfg(feature = "mesh-dns")]
+            name: None,
+            #[cfg(feature = "mesh-dns")]
+            dns_suffix: String::new(),
+            version: 1,
+            addresses: crate::policy::model::Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 1),
+                ipv6: Ipv6Addr::new(0xfd01, 0, 0, 0, 0, 0, 0, 1),
+            },
+            default_policy: crate::dataplane::DefaultPolicy::Allow,
+            exposure: None,
+            peers,
+            #[cfg(feature = "mesh-dns")]
+            peer_names: BTreeMap::new(),
+        };
+
+        let changes = schedule.apply(&config, now, now, None);
+        assert_eq!(changes.released, Vec::<NodeId>::new());
+        let redirected: Vec<_> = changes.redirected.iter().map(|(node, _)| *node).collect();
+        assert_eq!(redirected, vec![NodeId(2)]);
+        assert_eq!(
+            schedule.pairs.get(&NodeId(2)).and_then(|pair| pair.relayed),
+            Some(Reason::NoHandshake)
+        );
     }
 }

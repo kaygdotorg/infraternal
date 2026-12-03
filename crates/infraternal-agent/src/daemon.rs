@@ -1364,11 +1364,9 @@ pub async fn run_with_mesh_state(
     state: Option<PathBuf>,
     mesh_state: Option<PathBuf>,
 ) -> io::Result<()> {
-    // The launch isolation wrapper closes fd 3 before exec. Other inherited
-    // descriptors need their own audited CLOEXEC boundary before being supported.
-    if fd != 3 {
-        return Err(sessions::invalid("embedded leg B requires fd 3"));
-    }
+    // The launcher reserved this slot without colliding with the exec-error
+    // pipe. Seal the original handle before starting any host helper.
+    infraternal_shim::protect_inherited_child_descriptor(fd)?;
     let socket = Socket::inherited(fd)?;
     let state = sessions::state(state)?;
     let service = match mesh_state.as_deref() {

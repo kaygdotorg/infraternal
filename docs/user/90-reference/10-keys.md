@@ -21,7 +21,7 @@ Most of these keys you never see. They renew by themselves while a host is onlin
 | Recovery words | No expiry | New words after each use | Works |
 | First-owner setup code | 24 hours, one use | A new one at each server start, until an owner exists | Works |
 | CLI sign-in code | 10 minutes, one use | Not renewable | Works |
-| CLI sign-in API key | [Keys last](#keys-last) | Renewed silently when used | Issued and stored; no CLI command uses it yet |
+| CLI sign-in API key | [Keys last](#keys-last) | Renewed silently when used | Works |
 | Host join token | [Add link lasts](#add-link-lasts), one use | Not renewable | Works |
 | `up` join code | [Join code lasts](#join-code-lasts), one use | Not renewable | Works |
 | Host certificate | 7 days | At half-life, 3.5 days | Works. Renewal after expiry is planned |
@@ -41,6 +41,16 @@ Most of these keys you never see. They renew by themselves while a host is onlin
 ## Signing in
 
 These are the keys that get you into Infraternal, and back in when something goes wrong.
+
+### List or revoke an API key
+
+Sign in with `--scope keys:read` to run `infraternal keys list`.
+Add `--json` for scripts. The list shows active keys on your account.
+If there are more keys, pass the next cursor with `--after`.
+
+Sign in with `--scope keys:write` to run `infraternal keys revoke ID`.
+Check the name at the prompt. Use `--dry-run` to preview the revoke and
+`--yes` in scripts after checking the key ID. Apps using that key lose access as soon as it is revoked.
 
 ### Browser sign-in
 
@@ -109,8 +119,10 @@ The server renews a valid key silently when it is used, writing the renewal at m
 
 A key that expires needs `infraternal sign-in <server>` again. Revoking it in the app takes effect immediately; recovery removes all keys. Existing keys receive their first lifetime when the server is upgraded. Nothing renews while the CLI is offline or unused.
 
-> [!WARNING] Under review
-> No CLI command uses these stored sign-in keys yet. Sign-in issues and stores them; authenticated remote actions are planned. The Settings → Security control for the lifetime is planned too. Their expiry and renewal are enforced by the server whenever a caller uses a key.
+Commands that take `--server` and the [MCP server](/docs/reference/remote-actions/) use these keys. A key does only what its approved scopes allow, and only what your account may do. The server checks its expiry, renewal and revocation on every use.
+
+> [!WARNING] Planned
+> The Settings → Security control for the lifetime is planned.
 
 ### Keys last
 

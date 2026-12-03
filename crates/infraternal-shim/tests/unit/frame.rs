@@ -330,6 +330,7 @@ fn deferred_frame_keeps_its_borrowed_storage_and_ordered_trailing_bytes() {
 }
 
 #[test]
+/// Pause and retry a maximum-sized frame without growing the decoder.
 fn maximum_deferred_frame_retries_without_growing_storage() {
     let wire = Frame::SequencedInput(0, vec![0; MAX_FRAME - 9])
         .encode()
@@ -353,7 +354,7 @@ fn maximum_deferred_frame_retries_without_growing_storage() {
         32 * capacity
     );
     decoder.feed_until(&[], |_| Ok(true)).unwrap();
-    assert_eq!(decoder.bytes, []);
+    assert_eq!(decoder.bytes, [] as [u8; 0]);
 }
 
 #[test]
@@ -537,10 +538,11 @@ fn query_reply_extension_is_bounded_and_fragment_safe() {
 }
 
 #[test]
+/// Every role and extension uses a distinct capability bit.
 fn capability_bits_are_distinct() {
     use crate::frame::{
-        APPROXIMATE_SNAPSHOT, CLOSE_SESSION, MULTI_WRITER, QUERY_REPLIES, SEQUENCED_INPUT,
-        SESSION_OWNER, SHARED_WRITER, SHELL_CLEANUP,
+        APPROXIMATE_SNAPSHOT, CLOSE_SESSION, MULTI_WRITER, PROGRAM_STATUS, QUERY_REPLIES,
+        SEQUENCED_INPUT, SESSION_LABEL, SESSION_OWNER, SHARED_WRITER, SHELL_CLEANUP,
     };
     let capabilities = [
         SEQUENCED_INPUT,
@@ -551,6 +553,9 @@ fn capability_bits_are_distinct() {
         QUERY_REPLIES,
         CLOSE_SESSION,
         SHELL_CLEANUP,
+        crate::frame::ECHO_STATE,
+        PROGRAM_STATUS,
+        SESSION_LABEL,
     ];
     for (index, capability) in capabilities.iter().enumerate() {
         assert_eq!((*capability).count_ones(), 1, "capability must use one bit");
@@ -562,4 +567,31 @@ fn capability_bits_are_distinct() {
     assert_eq!(QUERY_REPLIES, 32, "preserve the shipped query-reply bit");
     assert_eq!(CLOSE_SESSION, 64, "preserve the shipped close-session bit");
     assert_eq!(SHELL_CLEANUP, 128, "keep cleanup on the next free bit");
+}
+
+/// A D236 report keeps its boundaries through arbitrary fragmentation.
+#[test]
+fn session_label_has_canonical_bounded_fields() {
+    let report = Frame::SessionLabel(Some(crate::frame::SessionLabel {
+        program: Some("top".into()),
+        folder: "work".into(),
+    }));
+    let wire = report.encode().unwrap();
+    assert_eq!(&wire[4..], b"\x28\x01\x03topwork");
+    for split in 0..=wire.len() {
+        let mut decoder = Decoder::default();
+        let mut frames = decoder.feed(&wire[..split]).unwrap();
+        frames.extend(decoder.feed(&wire[split..]).unwrap());
+        assert_eq!(frames, vec![report.clone()]);
+    }
+    for raw in [
+        b"\x28\x00x".as_slice(),
+        b"\x28\x01\x05top",
+        b"\x28\x01\x00",
+        b"\x28\x01\x00\xff",
+        b"\x28\x01\x00break\n",
+        b"\x28\x02",
+    ] {
+        assert!(Frame::decode(raw).is_err());
+    }
 }

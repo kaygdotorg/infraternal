@@ -391,7 +391,6 @@
 .cl-share-body { display: grid; gap: 0.375rem; padding: 0 0.875rem 0.25rem; }
 .cl-share-label { margin: 0.375rem 0 0; color: var(--ui-text-secondary); font: var(--ui-type-eyebrow); letter-spacing: 0.02em; text-transform: uppercase; }
 .cl-share-views { display: flex; flex-wrap: wrap; gap: 0.375rem; }
-.cl-share-publish { display: flex; align-items: center; justify-content: space-between; min-height: var(--ui-control-h, 2rem); font: var(--ui-type-label); letter-spacing: var(--ui-tracking); }
 .cl-share-note { margin: 0.25rem 0 0; color: var(--ui-text-secondary); font: var(--ui-type-label); font-size: var(--text-secondary); letter-spacing: var(--ui-tracking); }
 .cl-share-foot { display: flex; justify-content: flex-end; padding: 0.375rem 0.625rem 0.625rem; }
 .cl-share-send { --pill-h: var(--ui-control-h, 1.875rem); color: var(--accent); }

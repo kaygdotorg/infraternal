@@ -15,6 +15,8 @@ pub use action::{
 };
 
 pub mod admission;
+/// The one authority check every caller of a governed action passes (D318, D333, #686).
+pub mod authority;
 pub mod channel;
 /// Plain-language explanations printed before interactive `sudo` prompts (#616).
 pub mod elevation_prompt;
@@ -154,6 +156,58 @@ pub const CORE_API_ACTIONS: &[ActionDef] = &[
         fresh_passkey: false,
     },
 ];
+/// List your own active API keys without exposing bearer secrets (#741).
+pub const KEYS_LIST: ActionDef = ActionDef {
+    id: "keys.list",
+    summary: "List your active API keys.",
+    instructions: &["Read key IDs, names, scopes and effective expiry for your account."],
+    input: SchemaRef(
+        r#"{"type":"object","additionalProperties":false,"properties":{"after":{"type":"integer","minimum":0}}}"#,
+    ),
+    output: SchemaRef("keys.list"),
+    permission: Permission::One("authenticated"),
+    effect: Effect::Read,
+    target: Target::Global,
+    dry_run: DryRun::Unsupported,
+    opens: None,
+    api_scope: Some("keys:read"),
+    fresh_passkey: false,
+};
+
+/// Revoke one of your API keys after reviewing its name and effect (#741).
+pub const KEYS_REVOKE: ActionDef = ActionDef {
+    id: "keys.revoke",
+    summary: "Revoke one of your API keys.",
+    instructions: &[
+        "First call with the key ID and dry_run true to get the name and effect.",
+        "Confirm the named key with the person. Then call with the same ID, dry_run false and the returned review_token.",
+    ],
+    input: SchemaRef(concat!(
+        r#"{"type":"object","required":["id","dry_run"],"additionalProperties":false,"properties":{"#,
+        r#""id":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},"dry_run":{"type":"boolean"},"review_token":{"type":"string"}}}"#,
+    )),
+    output: SchemaRef("keys.revoke"),
+    permission: Permission::One("authenticated"),
+    effect: Effect::Destructive,
+    target: Target::Global,
+    dry_run: DryRun::Required,
+    opens: None,
+    api_scope: Some("keys:write"),
+    fresh_passkey: false,
+};
+
+/// Shared API key actions for the CLI, API and MCP catalogues (#741).
+pub const KEY_ACTIONS: &[ActionDef] = &[KEYS_LIST, KEYS_REVOKE];
+
+/// A key ID is a 32-byte digest encoded as unpadded base64url.
+#[must_use]
+pub fn is_api_key_id(id: &str) -> bool {
+    id.len() == 43
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Read visibility may follow any management action without introducing a view-only role [187].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Permission {
@@ -228,6 +282,18 @@ pub trait SocketHost: Send + Sync {
     fn live(&self) -> Operation<'_, bool>;
     /// The host checks owner and fresh session authority at a feature switch.
     fn may_configure(&self) -> Operation<'_, bool>;
+    /// Admit one governed action for this caller: the single authority check (D318).
+    ///
+    /// Only the host knows how it authenticated its caller, so only the host can ask the
+    /// question. The default refuses: an adapter that does not implement admission reaches no
+    /// governed handler.
+    #[cfg(feature = "socket-host")]
+    fn admit<'a>(
+        &'a self,
+        _call: &'a authority::ActionCall<'_>,
+    ) -> Operation<'a, Result<Arc<dyn authority::Admission>, authority::Refusal>> {
+        Box::pin(async { Err(authority::Refusal::NotPermitted) })
+    }
 }
 /// Fixed slots include queued subscriptions; admission is bounded independently of workers.
 pub const MAX_SUBSCRIPTIONS: usize = 32;

@@ -1000,7 +1000,15 @@ mod tests {
     /// Saves with the full-vault choice switched on, adopting the result.
     fn save_with_choice_on(db: &mut Database) -> Result<(), KdbxError> {
         let key = VaultKey::from_bytes([9; 32]);
-        seal_with_full_vault_choice(db, &VaultId::generate(), 0, &key, "req", true)?.adopt();
+        seal_with_full_vault_choice(
+            db,
+            &VaultId::generate().expect("os random"),
+            0,
+            &key,
+            "req",
+            true,
+        )?
+        .adopt();
         Ok(())
     }
 

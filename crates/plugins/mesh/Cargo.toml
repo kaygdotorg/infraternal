@@ -8,7 +8,6 @@ license.workspace = true
 [features]
 default = ["server", "mesh-dns"]
 server = ["dep:uuid", "dep:tracing", "dep:url", "dep:nix", "dep:libc"]
-ee = ["infraternal-mesh-node/ee"]
 # Diagnostic stage logging is removable and never enabled by a shipping role.
 cutoff-measure = ["nix?/time"]
 agent = [

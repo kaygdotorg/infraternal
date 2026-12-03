@@ -33,7 +33,6 @@ use aes_gcm::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use hkdf::Hkdf;
-use rand::Rng as _;
 use ring::{agreement, rand::SystemRandom};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -425,19 +424,17 @@ impl QrNewDevice {
         validate_id(device_id)?;
         validate_device_name(device_name)?;
         let (private_key, public_key) = one_time_key()?;
-        let mut request_id = [0u8; REQUEST_ID_BYTES];
         let mut secret = SecretBytes::zeroed();
-        rand::rng().fill_bytes(&mut request_id);
         // Straight from the operating system: the seeded generator keeps what it
         // draws, and the state that can draw it again, in memory.
-        ring::rand::SecureRandom::fill(&SystemRandom::new(), secret.as_mut_slice())
-            .map_err(|_| UnlockError::CryptoFailed)?;
+        crate::os_random::fill(secret.as_mut_slice()).map_err(|_| UnlockError::CryptoFailed)?;
         Ok(Self {
             account_id: account_id.to_owned(),
             device_id: device_id.to_owned(),
             message: QrStart {
                 purpose: QrPurpose::VaultUnlock,
-                request_id: B64.encode(request_id),
+                request_id: crate::os_random::base64url::<REQUEST_ID_BYTES>()
+                    .map_err(|_| UnlockError::CryptoFailed)?,
                 device_name: device_name.to_owned(),
                 public_key: B64.encode(public_key),
             },
@@ -805,8 +802,8 @@ impl QrApprover {
             )
         })
         .map_err(|_| UnlockError::InvalidPublicKey)??;
-        let mut nonce = [0u8; WRAP_NONCE_BYTES];
-        rand::rng().fill_bytes(&mut nonce);
+        let nonce =
+            crate::os_random::array::<WRAP_NONCE_BYTES>().map_err(|_| UnlockError::CryptoFailed)?;
         Ok(QrApproval {
             request_id: record.request_id.clone(),
             public_key: B64.encode(public_key),

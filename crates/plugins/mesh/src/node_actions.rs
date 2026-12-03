@@ -256,8 +256,13 @@ impl MeshNodePlugin {
 
     /// Bind an already restored node with its state directory so it persists and loads the
     /// pushed relay list and runs the relay manager across restarts (D285, D402 Q2).
+    /// Attach the host bus before scheduling work for the restored peers.
     #[must_use]
-    pub fn from_node_at(node: Node, path: &std::path::Path) -> Self {
+    pub fn from_node_at(
+        node: Node,
+        path: &std::path::Path,
+        network_changes: Option<&infraternal_plugin_api::network_change::NetworkChanges>,
+    ) -> Self {
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         let restored = node
             .active()
@@ -270,6 +275,9 @@ impl MeshNodePlugin {
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         let relays = {
             let manager = relays::RelayManager::new(owner.clone(), &crate::relay_list::load(path));
+            if let Some(changes) = network_changes {
+                manager.set_network_changes(changes.clone());
+            }
             if let Some((config, counters)) = restored
                 && manager.has_relays()
             {
@@ -294,26 +302,26 @@ impl MeshNodePlugin {
             proxy_containment: None,
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays,
-            network_changes: None,
+            network_changes: network_changes.cloned(),
             dump: None,
         }
     }
 
     /// Attach the shared host [`infraternal_plugin_api::network_change::NetworkChanges`]
     /// bus to this plugin, its relay manager, and the macOS power-event underlay
-    /// so Slice R and the server link share one event stream (J1552 P2-5, #580).
+    /// so relay recovery, direct recovery and the server link share one event stream (#580).
     #[must_use]
     pub fn with_network_changes(
         mut self,
-        changes: infraternal_plugin_api::network_change::NetworkChanges,
+        changes: &infraternal_plugin_api::network_change::NetworkChanges,
     ) -> Self {
         #[cfg(target_os = "macos")]
         crate::macos_node::underlay::set_network_changes(changes.clone());
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
-        if let Some(relays) = self.relays.as_mut() {
+        if let Some(relays) = &self.relays {
             relays.set_network_changes(changes.clone());
         }
-        self.network_changes = Some(changes);
+        self.network_changes = Some(changes.clone());
         self
     }
 
@@ -788,6 +796,10 @@ impl AgentPlugin for MeshNodePlugin {
                         "enforcement": access_enforcement(node),
                         "kernel_guard": kernel_guard_status(node),
                     });
+                    #[cfg(target_os = "linux")]
+                    if !crate::host_firewall::owns_system_listener_policy() {
+                        status["host_firewall_skipped"] = json!(true);
+                    }
                     #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
                     if let Some(relays) = &self.relays {
                         let mut relay = relays.status();

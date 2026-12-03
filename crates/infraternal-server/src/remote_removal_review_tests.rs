@@ -165,3 +165,36 @@ fn pending_mac_removal_offers_the_installed_binary() {
         "Access revoked for host.example. Already uninstalled infraternal? Choose Forget. If it's still installed, run infraternal uninstall --system on host.example."
     );
 }
+
+/// A connected refusal keeps the checked local command for each managed installation.
+#[test]
+fn refused_managed_removal_offers_the_local_command() {
+    for (installation, expected) in [
+        (
+            Installation::Up,
+            "infraternal uninstall --system".to_owned(),
+        ),
+        (
+            Installation::Mac(HOST),
+            "infraternal uninstall --system".to_owned(),
+        ),
+        (
+            Installation::Bootstrap(HOST),
+            format!("/usr/local/bin/infraternal --bootstrap-uninstall {HOST}"),
+        ),
+    ] {
+        let (message, command) = outcome(
+            "refused",
+            "rootful",
+            "host.example",
+            &[],
+            Some(installation),
+            true,
+        );
+        assert!(
+            message.contains("host replied but could not uninstall"),
+            "{message}"
+        );
+        assert_eq!(command, Some(expected));
+    }
+}

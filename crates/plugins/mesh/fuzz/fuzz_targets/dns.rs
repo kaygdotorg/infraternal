@@ -1,17 +1,11 @@
 //! Fuzzes the DNS wire parser and response boundary used by the Linux mesh resolver [#266].
 #![no_main]
 
-pub use infraternal_mesh as policy;
-
-#[allow(dead_code)]
-#[path = "../../src/dataplane.rs"]
-mod dataplane;
-#[allow(dead_code)]
-#[path = "../../src/dns.rs"]
-mod dns;
-
-use dataplane::{Config, DefaultPolicy};
-use infraternal_mesh::model::{Addresses, NodeId};
+use infraternal_mesh_node::{
+    dataplane::{Config, DefaultPolicy},
+    dns,
+    policy::model::{Addresses, NodeId},
+};
 use libfuzzer_sys::fuzz_target;
 use std::{collections::BTreeMap, net::Ipv4Addr, sync::OnceLock};
 

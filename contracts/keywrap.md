@@ -38,6 +38,7 @@ server authentication still requires the server's login challenge.
 Passkey wrapping input key material (IKM) is the 32-byte `prf.results.first`.
 For legacy recovery envelopes only, the 32-byte BIP-39 entropy is IKM.
 New recovery envelopes use the browser-only v2 wrapping sibling specified below.
+The vector `contracts/vectors/secrets/recovery-wrap-v1.json` (made by `generate-recovery-wrap.mjs` with Node's own crypto) holds a recovery wrap and the same key under the passkey kind. The Rust core and the browser module both open it from the 32 bytes (`crates/plugins/secrets/tests/recovery_wrap_vector.rs`, `wasm/tests/exchange.mjs`); the module's `unlockWithRecovery` takes those 32 bytes, not words.
 Neither mnemonic UTF-8 nor BIP-39's PBKDF2 seed is wrapping material. There is
 no optional BIP-39 passphrase. Generate fresh random salt (32 bytes) and nonce
 (12 bytes) for **every wrapping operation**, including rewraps. Never reuse a
@@ -105,10 +106,11 @@ Argon2 work at two simultaneous calls; exhausted capacity fails closed.
 | device-approve-start | `{code}` + session (owner for a machine join; join codes must be inspected first) | passkey `{ceremony,options}` bound to this code and session |
 | device-approve-finish | `{code,ceremony,proof}` + the same session | `{ok:true}`; one tap approves exactly this request, once (#263) |
 | device-redeem | `{token:poll_token}` | `{api_key}` once |
-| api-list | `{}` + session | device/scopes and nonsecret revocation `id` |
+| api-list | `{after?}` + live unlocked session | Up to 64 active keys with device, scopes, nonsecret ID and expiry, plus `next_cursor` when there are more |
 | security-settings | `{}` + live owner session | `{api_key_lifetime_days}` |
 | security-settings-update | `{api_key_lifetime_days: integer 1..365}` + owner session tapped for `security.settings` with this value | saved `{api_key_lifetime_days}` |
-| api-revoke | `{id}` + fresh session | `{ok:true}` |
+| api-revoke | `{id,dry_run:true}` + live unlocked session | Name and effect, plus a 120-second receipt for this session and key ID |
+| api-revoke | `{id,dry_run:false,review_token}` + same live session | Named key is permanently inactive. Returns key ID and whether this request revoked it |
 | logout | `{}` + session | revoked session and expired cookie |
 
 `setup-check` is additive and read-only. While no owner exists, it compares the
@@ -314,15 +316,16 @@ base64. Domain separation keeps it distinct from the cookie and stored token has
 no additional schema or pending allocation is needed. The browser keeps it only
 in the current page call, never local/session storage, URLs or logs.
 
-Only `unlock-session` identity and `wraps` reads are allowed; ordinary `session`,
+Only the transaction-bound `unlock-session` identity and `wraps` reads are allowed. Ordinary `session`,
 WebSocket upgrade and all other authenticated actions deny pending authority.
 After local AES-GCM unwrap succeeds, the browser calls `unlock-finish` with
 `{pending_transaction}`. The server requires both the exact cookie and its id,
 then atomically consumes the pending flag and begins normal sliding expiry.
-Missing ids fail closed; mismatched, stale, replayed or expired ids return 401
-without activating/deleting another pending row or replacing its cookie.
-Failed-login cleanup sends `logout` with the same id and deletes only that exact
-pending login. Each login stores a server-monotonic sequence with its session row.
+Missing ids fail closed. Mismatched or expired ids return 401 without changing
+another pending row or cookie. If the activation reply is lost, the browser
+retries the same transaction once. A retry on the exact active session succeeds
+without extending the database expiry. Failed-login cleanup sends `logout` with
+the same id and deletes only that exact pending login and its cookie. Each login stores a server-monotonic sequence with its session row.
 Its persistent host-only cookie is named
 `__Host-infraternal-session-<login-sequence>-<database-expiry>` and carries the
 opaque session token as its value. The cookie keeps Secure, HttpOnly,
@@ -331,7 +334,9 @@ the database row. Its name's sequence and expiry are ordering hints only; the
 live database row remains the authority. Older fixed-name cookies are accepted
 only during migration and are retired on a successful authenticated response.
 
-On a successful authenticated HTTP action, the server returns the cookie name
+Until activation, the browser keeps the previous cookie so a failed unwrap can
+return to that session. On a successful authenticated HTTP action with an
+unlocked session, the server returns the cookie name
 for that session's current database deadline and expires older session-cookie
 names seen in the request. Login sequence sorts first, then the absolute expiry;
 Cookie-header order does not choose the session. A delayed reply can restore an

@@ -4,7 +4,7 @@ import Foundation
 
 /// The server's approval for one join. The link is a live capability for a few
 /// minutes: show it only to the person at this Mac and never log it.
-struct Approval: Equatable {
+struct MachineApproval: Equatable {
     /// The server's page that approves this Mac after a passkey.
     let link: URL
     /// The first characters of this Mac's key, which the page shows too.
@@ -18,7 +18,7 @@ enum BridgeEvent: Equatable {
     /// Progress through a join: `requesting` or `joining`.
     case step(String)
     /// The person must approve this Mac on the server's page.
-    case approval(Approval)
+    case approval(MachineApproval)
     /// Every check passed; the command waits for the administrator step.
     case helperNeeded
     /// The command finished; `result` says how. `check` also names the server's
@@ -75,7 +75,7 @@ enum BridgeEvent: Equatable {
             // Only an HTTPS page may be opened for a passkey.
             guard let text = wire.link, let link = URL(string: text), link.scheme == "https",
                   link.host != nil, let key = wire.machine_key else { return nil }
-            self = .approval(Approval(link: link, machineKey: key, expiresInSeconds: wire.expires_in ?? 600))
+            self = .approval(MachineApproval(link: link, machineKey: key, expiresInSeconds: wire.expires_in ?? 600))
         case "done":
             guard let result = wire.result else { return nil }
             self = .done(result: result, server: wire.server)

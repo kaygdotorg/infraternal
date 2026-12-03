@@ -21,6 +21,10 @@ pub(crate) use devices::ApprovedMachineJoin;
 #[cfg(all(feature = "remote", any(test, feature = "parser-checks")))]
 pub(crate) use devices::check_join_machine_sample;
 mod http;
+/// Same-account API key inventory and revocation.
+pub(crate) mod keys;
+/// Passkey handoff from the system web sheet to a native person session.
+mod native_sign_in;
 /// Community invitations and administrator actions.
 mod people;
 /// Retires CA authority when People changes an administrator's role.
@@ -34,6 +38,8 @@ mod people_removal;
 pub(crate) use http::{AdmittedBrowserSession, refresh_api_cookie};
 mod recovery;
 mod recovery_rotation;
+/// Short-lived confirmation receipts for destructive actions.
+pub(crate) mod reviews;
 /// QR unlock of a signed-in device (#609, D419).
 #[cfg(feature = "secrets")]
 mod secrets_unlock;
@@ -269,6 +275,19 @@ pub struct Auth {
     recovery_changes: Arc<account_events::AccountEvents>,
     recovery_clock: Arc<recovery::Clock>,
     revocations: Arc<account_events::AccountEvents>,
+    /// Browser receipts are bound to the session that requested the key review.
+    key_reviews: Arc<Mutex<reviews::Reviews>>,
+    /// Pace key audit pruning on session-only traffic without an idle worker.
+    key_audit_pruned_at: Arc<std::sync::atomic::AtomicI64>,
+    /// Latest wall time this process saw for browser sessions. Only a time given to a session
+    /// check raises it, so a future API-key clock cannot expire a live session. It is not
+    /// persisted: a restart clears a wrong-future reading (see `Auth::session_time`).
+    session_clock_floor: Arc<std::sync::atomic::AtomicI64>,
+    /// Where the next key Activity prune starts reading, and whether one is running.
+    key_prune: Arc<keys::KeyPrune>,
+    /// Latest API-key deadline clock this process saw, including reads. Reads do not write it:
+    /// the next key write persists it to `api_key_time_high_water`.
+    key_clock_floor: Arc<std::sync::atomic::AtomicI64>,
     /// The CA router owns the authority. Auth clones must not keep that router alive.
     #[cfg(feature = "remote")]
     pub(crate) ca_administration:
@@ -360,6 +379,9 @@ impl Auth {
         #[cfg(test)]
         let test_recovery_elapsed = recovery_clock.test_elapsed.clone();
         let (setup_consumed, _) = watch::channel(());
+        // Read before this process writes any Activity: the newest stored row anchors the
+        // key prune's idea of the time (see `keys::KeyPrune`).
+        let key_prune = Arc::new(keys::KeyPrune::at_start(&pool).await?);
         Ok(Self {
             pool,
             db,
@@ -376,6 +398,11 @@ impl Auth {
             recovery_changes: Arc::default(),
             recovery_clock,
             revocations: Arc::default(),
+            key_reviews: Arc::default(),
+            key_audit_pruned_at: Arc::default(),
+            session_clock_floor: Arc::default(),
+            key_prune,
+            key_clock_floor: Arc::default(),
             #[cfg(feature = "remote")]
             ca_administration: Arc::default(),
             setup_consumed: Arc::new(setup_consumed),

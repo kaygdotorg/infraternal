@@ -88,7 +88,7 @@ const SQL_DROP_EXPIRED_PENDING: &str =
 const SQL_RENEW: &str = "UPDATE sessions SET expires=unixepoch()+? WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>unixepoch()";
 /// A live row's cookie ordering and deadline. Binds: token hash, now.
 const SQL_COOKIE_STATE: &str =
-    "SELECT login_sequence,expires FROM sessions WHERE token_hash=? AND expires>?";
+    "SELECT login_sequence,expires,unlocked FROM sessions WHERE token_hash=? AND expires>?";
 /// The indexed admission check requires a live, fully unlocked browser session.
 const SQL_ADMISSION_SESSION: &str =
     "SELECT 1 FROM sessions WHERE token_hash=? AND unlocked=1 AND expires>?";
@@ -246,6 +246,8 @@ pub struct Session {
 pub(super) struct CookieState {
     pub login_sequence: i64,
     pub expires: i64,
+    /// A pending cookie cannot retire the last working browser session.
+    pub unlocked: bool,
 }
 /// Pending recovery discloses only its original deadline, including after bearer expiry.
 #[derive(Serialize)]
@@ -266,15 +268,16 @@ impl Session {
 
 #[allow(clippy::missing_errors_doc)]
 impl Auth {
-    /// Read only setup facts, with authority and account scoping in the same statement.
+    /// Read the role and setup facts, with authority and account scoping in the same statement.
     /// No credential, recovery verifier or ciphertext is selected. Presence is not proof
     /// that the person still holds their recovery key; verification history is unavailable.
     pub(super) async fn account_summary(&self, token: &str, now: i64) -> Result<serde_json::Value> {
-        let row = sqlx::query("SELECT users.id AS user_id,(SELECT COUNT(*) FROM passkeys WHERE user_id=users.id) AS passkeys,(users.recovery_hash<>'' AND EXISTS(SELECT 1 FROM wraps WHERE user_id=users.id AND kind='recovery')) AS recovery_set_up FROM sessions JOIN users ON users.id=sessions.user_id WHERE sessions.token_hash=? AND sessions.unlocked=1 AND sessions.expires>?")
+        let row = sqlx::query("SELECT users.id AS user_id,CASE WHEN users.owner=1 THEN 'owner' WHEN users.admin=1 THEN 'admin' ELSE 'member' END AS role,(SELECT COUNT(*) FROM passkeys WHERE user_id=users.id) AS passkeys,(users.recovery_hash<>'' AND EXISTS(SELECT 1 FROM wraps WHERE user_id=users.id AND kind='recovery')) AS recovery_set_up FROM sessions JOIN users ON users.id=sessions.user_id WHERE sessions.token_hash=? AND sessions.unlocked=1 AND sessions.expires>?")
             .bind(hash(token)).bind(now).fetch_optional(&self.pool).await?.ok_or(Error::Denied)?;
         Ok(serde_json::json!({
             "user_id": row.get::<String, _>("user_id"),
             "session_incarnation": super::session_incarnation(token),
+            "role": row.get::<String, _>("role"),
             "passkeys": row.get::<i64, _>("passkeys"),
             "recovery_set_up": row.get::<bool, _>("recovery_set_up"),
         }))
@@ -301,6 +304,7 @@ impl Auth {
     /// pending login and returns `Denied`. Runs on the D379 pool when `Auth`
     /// has one, else on sqlx (see the module docs, "Read first").
     async fn read_session(&self, token: &str, now: i64, pending: bool) -> Result<Session> {
+        let now = self.session_time(now);
         let token_hash = hash(token);
         let read = self.read_session_row(&token_hash).await?;
         let step = read.as_ref().map_or(NextStep::Refuse, |row| {
@@ -430,6 +434,7 @@ impl Auth {
     /// The session read remains the only expiry write; this indexed lookup only returns the
     /// committed deadline needed for the persistent cookie's absolute Expires attribute.
     pub(super) async fn cookie_state(&self, token: &str, now: i64) -> Result<Option<CookieState>> {
+        let now = self.session_time(now);
         let token_hash = hash(token);
         if let Some(db) = &self.db {
             return Ok(db
@@ -439,6 +444,7 @@ impl Auth {
                             Ok(CookieState {
                                 login_sequence: row.get("login_sequence")?,
                                 expires: row.get("expires")?,
+                                unlocked: row.get("unlocked")?,
                             })
                         })
                         .optional()
@@ -454,6 +460,7 @@ impl Auth {
         Ok(row.map(|row| CookieState {
             login_sequence: row.get("login_sequence"),
             expires: row.get("expires"),
+            unlocked: row.get("unlocked"),
         }))
     }
 
@@ -467,6 +474,7 @@ impl Auth {
         now: i64,
         hold: impl Send + 'static,
     ) -> Result<Option<String>> {
+        let now = self.session_time(now);
         let token_hash = hash(token);
         let live: Option<i64> = if let Some(db) = &self.db {
             let token_hash = token_hash.clone();
@@ -490,10 +498,12 @@ impl Auth {
     }
 
     /// Activate only a still-live pending cookie after the browser confirms successful unwrap.
-    /// The server never receives the plaintext DEK; this is a client completion signal.
+    /// A retry for the same live incarnation succeeds without extending its deadline. The
+    /// browser uses this when the activation reply gets lost. The server never receives the DEK.
     pub async fn unlock_finish(&self, token: &str, transaction: &str, now: i64) -> Result<()> {
         require_pending_transaction(token, transaction)?;
-        let changed = sqlx::query("UPDATE sessions SET unlocked=1,expires=? WHERE token_hash=? AND unlocked=0 AND expires>?")
+        let now = self.session_time(now);
+        let changed = sqlx::query("UPDATE sessions SET expires=CASE WHEN unlocked=0 THEN ? ELSE expires END,unlocked=1 WHERE token_hash=? AND expires>?")
             .bind(now + SESSION).bind(hash(token)).bind(now).execute(&self.pool).await?.rows_affected();
         if changed != 1 {
             return Err(Error::Denied);
@@ -632,6 +642,36 @@ impl Auth {
     /// Wake live sockets on committed revocation without periodic idle database polling.
     pub(crate) fn revocation_events(&self, user: &str) -> super::AccountSubscription {
         self.revocations.subscribe(user)
+    }
+
+    /// The latest wall time this process has seen for browser sessions and review receipts.
+    ///
+    /// A host clock set back never extends a session or a receipt. The floor lives in memory
+    /// only. After a genuine wrong-future reading is corrected, sessions whose deadline lies
+    /// before the wrong time stay refused until the server restarts, and a passkey sign-in
+    /// still works when the wrong reading was under a session lifetime. This is deliberate:
+    /// a persisted floor would make the same mistake permanent. API keys use a separate clock.
+    ///
+    /// Floored: every `Auth` session lookup (`read_session`, `cookie_state`,
+    /// `admission_session`, `unlock_finish`, `recovery_cancel`, key list and revoke) and review
+    /// receipts. Not floored, by design: lookups outside `auth/` that hold no `Auth` (terminal
+    /// writer claim, socket authority, host add and removal, preferred accounts, governed
+    /// actions). They use SQLite's real clock, so after a set-back clock they may still accept a
+    /// session that the floored lookups refuse. This is an accepted limit (#741).
+    pub(super) fn session_time(&self, now: i64) -> i64 {
+        now.max(
+            self.session_clock_floor
+                .fetch_max(now, std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Forget the floors so a test can step the clock back on one `Auth`, as a restart would.
+    #[cfg(test)]
+    pub(super) fn reset_clock_floors(&self) {
+        self.session_clock_floor
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.key_clock_floor
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether a live session read at `now` with this `expiry` is due for its
@@ -786,11 +826,12 @@ pub(super) async fn insert_session(
 }
 
 /// Domain separation keeps this page-memory id distinct from the `HttpOnly` cookie and its stored hash.
-/// The pending flag consumes it atomically; no extra table or per-login heap state is needed.
+/// It also lets the same page resolve a lost activation reply.
 pub(super) fn pending_transaction(token: &str) -> String {
     hash(&format!("infraternal/unlock/v1|{token}"))
 }
-fn require_pending_transaction(token: &str, transaction: &str) -> Result<()> {
+/// Match a page’s login transaction to the selected cookie before using that session.
+pub(super) fn require_pending_transaction(token: &str, transaction: &str) -> Result<()> {
     let expected = pending_transaction(token);
     if transaction.len() != expected.len()
         || !openssl::memcmp::eq(transaction.as_bytes(), expected.as_bytes())

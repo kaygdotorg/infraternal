@@ -35,8 +35,8 @@ pub struct Options {
     /// Keep automation output until the existing bounded exit deadline.
     #[cfg_attr(feature = "cli", arg(long))]
     pub retain_output: bool,
-    /// The launch lifeline: an inherited pipe's write end that every process of the launch holds and
-    /// that this shim holds for its whole life, never passing it to its shell (contracts/shim.md §2).
+    /// Inherited launch proof. Linux uses a pipe and macOS uses a locked pre-PTY marker.
+    /// The descriptor stays within this launch and out of the terminal child.
     #[cfg_attr(feature = "cli", arg(long))]
     pub lifeline_fd: Option<i32>,
 }
@@ -74,9 +74,21 @@ impl Options {
         // Hold the lifeline before forking: the original launcher and the intermediate inherit it and let
         // go when they exit, and the session process keeps it until it exits. An absent descriptor fails
         // closed, because a shim running without it would make the launch's proof of death meaningless.
+        #[cfg(target_os = "linux")]
         if let Some(descriptor) = lifeline_fd {
             crate::hold_lifeline(descriptor)?;
         }
+        #[cfg(target_os = "macos")]
+        let launch_proof = lifeline_fd
+            .map(|descriptor| {
+                crate::launch_proof::LaunchProof::inherit(
+                    state.as_deref().ok_or(std::io::ErrorKind::InvalidInput)?,
+                    id,
+                    descriptor,
+                )
+                .map(std::sync::Arc::new)
+            })
+            .transpose()?;
         if detach && !crate::detach()? {
             return Ok(());
         }
@@ -88,6 +100,10 @@ impl Options {
         config.readiness = readiness;
         config.command = command;
         config.retain_output = retain_output;
+        #[cfg(target_os = "macos")]
+        {
+            config.launch_proof = launch_proof;
+        }
         crate::run_with_retention(config, std::time::Duration::from_millis(exit_retention_ms))
     }
 }

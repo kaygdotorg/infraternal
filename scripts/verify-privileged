@@ -55,7 +55,8 @@ root, which this row refuses to do; they are listed in `NOT_COVERED` and in
 docs/PROCESS.md §11. Browser and passkey flows run against the test server.
 
 How to use it: `scripts/verify fast` runs it as the `privileged integration`
-row; by hand, `scripts/verify-privileged`. It needs Linux with unprivileged
+row; by hand, `scripts/verify-privileged`. For a release gate on dev,
+`VERIFY_PRIVILEGED_ALL=1 scripts/verify fast` selects every area. It needs Linux with unprivileged
 user namespaces and runs inside the flake dev shell (for `nft`, `ip`, cargo).
 """
 import argparse
@@ -1134,9 +1135,13 @@ def main():
 
     Merge qualification must compare against pre-merge dev, not an already
     updated origin/dev; printing the range makes an empty selection visible.
+    Release qualification can select all areas even when HEAD is the base.
     """
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--base', default=os.environ.get('VERIFY_QUICK_BASE', 'origin/dev'))
+    parser.add_argument('--all', action='store_true',
+                        default=os.environ.get('VERIFY_PRIVILEGED_ALL') == '1',
+                        help='run every area even when the comparison diff is empty')
     parser.add_argument('--self-check', action='store_true', help='only prove the sandbox contains planted escapes')
     parser.add_argument('--sandbox-prepare', nargs=3, metavar=('NEW_ROOT', 'SCRATCH', 'HOST_SOCKETS_JSON'),
                         help=argparse.SUPPRESS)
@@ -1162,7 +1167,11 @@ def main():
     paths = [path for path in paths if path]
     print(f'privileged integration: comparison base={args.base} merge-base={base}; '
           f'{len(paths)} changed paths', flush=True)
-    selected = areas(paths, dependency_directories(root, workspace_graph(root)))
+    if args.all:
+        selected = set(GLOBS)
+        print('privileged integration: all areas requested; selection does not depend on the diff', flush=True)
+    else:
+        selected = areas(paths, dependency_directories(root, workspace_graph(root)))
     if not selected:
         print('privileged integration: SKIP (no change to install, proxy, mesh or shim code, or a crate they depend on)')
         # 77 is the gate's "skipped" code, so the summary reads SKIP, not PASS.
@@ -1180,8 +1189,10 @@ def main():
                  for suffix in ('', '-restore')]
         missing = [tool for tool in tools if not os.access(tool, os.X_OK)]
         if missing:
-            print('privileged integration: SKIP (host lacks nf_tables frontend: '
-                  + ', '.join(missing) + '; install the host iptables package)', flush=True)
+            reason = 'host lacks nf_tables frontend: ' + ', '.join(missing) + '; install the host iptables package'
+            if args.all:
+                raise SystemExit('privileged integration: FAIL (' + reason + ')')
+            print('privileged integration: SKIP (' + reason + ')', flush=True)
             raise SystemExit(SKIP_EXIT)
         print('privileged integration: nf_tables frontends executable: '
               + ', '.join(tools), flush=True)

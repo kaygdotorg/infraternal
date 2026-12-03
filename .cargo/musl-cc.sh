@@ -4,7 +4,7 @@ set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 source "$root/.cargo/rust-remap-flags.sh"
 cargo_root="${CARGO_HOME:-$HOME/.cargo}"
-target_root="${CARGO_TARGET_DIR:-$root/target}"
+target_root="${CARGO_TARGET_DIR:-${INFRATERNAL_BUILD_TARGET_DIR:-$root/target}}"
 [[ "$cargo_root" = /* ]] || cargo_root="$root/$cargo_root"
 [[ "$target_root" = /* ]] || target_root="$root/$target_root"
 case "${TARGET:?Cargo must supply the build target}" in
