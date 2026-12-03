@@ -29,8 +29,6 @@ const MAXS: u8 = 2;
 const PERMIT_LIFE: u8 = 1;
 /// How long a node keeps a denial (longer than a permission can be presented).
 const RETENTION: u8 = 3;
-/// How long the server keeps an undelivered cut (longer than a connection can run).
-const GIVE_UP: u8 = 4;
 /// A renewal is due this long before the end.
 const RENEW_BEFORE: u8 = 1;
 /// The last tick of the model's clock.
@@ -266,10 +264,16 @@ impl M {
         }
     }
 
+    /// The most a connection may run: longer in the fence scope, where a certificate
+    /// that ends soon must leave room for a renewal after the permission's life.
+    const fn maxs(&self) -> u8 {
+        if self.fence { 3 } else { MAXS }
+    }
+
     /// The end a connection admitted or renewed now would get: the least of the
     /// maximum stream, the sign-in's end and the key's end (all boot-clock ticks).
     fn end_now(&self, signed: u8) -> u8 {
-        (self.t + MAXS).min(signed).min(self.cert_end)
+        (self.t + self.maxs()).min(signed).min(self.cert_end)
     }
 
     /// Whether a renewal step is enabled (the server's timer has fired).
@@ -289,7 +293,9 @@ impl M {
         {
             return None;
         }
-        let new = (self.t + MAXS).min(self.signin_end).min(self.cert_end);
+        let new = (self.t + self.maxs())
+            .min(self.signin_end)
+            .min(self.cert_end);
         (new > until).then_some((generation, new))
     }
 
@@ -302,11 +308,11 @@ impl M {
             s.issuing = None;
             if s.rev == read && s.alive {
                 s.issued += 1;
-                let until = (s.t + MAXS).min(s.signin_end).min(s.cert_end);
+                let until = (s.t + s.maxs()).min(s.signin_end).min(s.cert_end);
                 // The record keeps the signed deadline; the broken variant keeps the
                 // one that was asked for, before the certificate shortened it.
                 let stored = if s.fault == Fault::StoreRequestedDeadline {
-                    (s.t + MAXS).min(s.signin_end)
+                    (s.t + s.maxs()).min(s.signin_end)
                 } else {
                     until
                 };
@@ -721,7 +727,9 @@ impl M {
             s.denied = 0;
             s.stored = 0;
         }
-        if s.ends != 0 && t >= s.ends_born + GIVE_UP {
+        // The server keeps an undelivered cut longer than a connection can run, counted
+        // from a permission that may still be presented when the cut is made.
+        if s.ends != 0 && t >= s.ends_born + s.maxs() + PERMIT_LIFE + 1 {
             // The cut is dropped; no connection it covers may still be open.
             let ends = s.ends;
             s.lost_cut |= s.conns.iter().any(|&(g, ..)| g <= ends);
@@ -767,7 +775,7 @@ impl M {
         assert!(
             self.conns
                 .iter()
-                .all(|&(_, _, granted, _)| self.t < granted + MAXS),
+                .all(|&(_, _, granted, _)| self.t < granted + self.maxs()),
             "S: a connection outlived its bound on the boot clock: {self:?}"
         );
         assert!(
@@ -836,7 +844,9 @@ impl M {
             && let Some((generation, _, _, issued)) = state.row
             && state.t >= issued + PERMIT_LIFE
         {
-            let extendable = (state.t + MAXS).min(state.signin_end).min(state.cert_end);
+            let extendable = (state.t + state.maxs())
+                .min(state.signin_end)
+                .min(state.cert_end);
             for &(g, end, ..) in &state.conns {
                 assert!(
                     !(g == generation && state.t + RENEW_BEFORE >= end && extendable > end),
