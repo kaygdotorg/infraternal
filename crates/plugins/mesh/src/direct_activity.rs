@@ -19,13 +19,21 @@ use tokio::io::{Interest, unix::AsyncFd};
 
 /// The application-owned table is local to this network namespace.
 const TABLE: &str = "infraternal_direct_activity";
+/// Netlink message kind for a packet notification from the log group.
 const NFLOG_PACKET: u16 = 4 << 8;
+/// Netlink message kind for changing the log group configuration.
 const NFLOG_CONFIG: u16 = NFLOG_PACKET + 1;
+/// Netlink request flag that asks the kernel to acknowledge the change.
 const NETLINK_ACK: u16 = 4;
+/// Configuration attribute that carries a log group command.
 const CONFIG_COMMAND: u16 = 1;
+/// Configuration attribute that sets the packet copy mode.
 const CONFIG_MODE: u16 = 2;
+/// Command value for binding the listener to a log group.
 const CONFIG_BIND: u8 = 1;
+/// Copy mode that reports metadata without copying packet bytes.
 const COPY_METADATA: u8 = 1;
+/// Packet attribute that carries the label set by the sampling rule.
 const ATTR_PREFIX: u16 = 10;
 
 /// Bounded kernel notifications and the nftables transaction that enables them.

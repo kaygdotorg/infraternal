@@ -1375,6 +1375,7 @@ impl AgentConnection {
     }
 }
 
+/// Decoded host messages handled by the embedded connection actor.
 enum Incoming {
     #[cfg(feature = "mesh")]
     RelayWake(infraternal_protocol::RelayWake),

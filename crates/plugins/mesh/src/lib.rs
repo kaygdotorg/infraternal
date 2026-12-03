@@ -50,6 +50,7 @@ pub mod netlink;
 #[cfg(all(feature = "agent", target_os = "linux"))]
 pub mod wireguard;
 
+/// Linux packet notifications used to start link checks on outbound traffic.
 #[cfg(all(feature = "relay", target_os = "linux"))]
 mod direct_activity;
 #[cfg(all(feature = "relay", target_os = "linux"))]
@@ -222,6 +223,7 @@ mod test_caller;
 
 #[cfg(feature = "server")]
 pub mod node_coordination;
+/// Forwards path recovery notices between authorized hosts.
 #[cfg(feature = "server")]
 mod wake_coordinator;
 

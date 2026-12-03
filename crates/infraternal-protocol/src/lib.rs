@@ -860,6 +860,7 @@ fn decode_terminal_body(frame_type: u8, body: &[u8]) -> Result<Frame<'_>, Decode
     }
 }
 
+/// Decode a control frame by type and check that its body has the required fields.
 fn decode_control_body(frame_type: u8, body: &[u8]) -> Result<Frame<'_>, DecodeError> {
     match frame_type {
         0x30 => {
@@ -999,6 +1000,7 @@ fn valid_incarnation(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Compute the encoded body length and reject fields too large for the wire format.
 fn body_len(frame: &Frame<'_>) -> Result<usize, EncodeError> {
     match frame {
         #[cfg(any(test, feature = "desktop"))]
@@ -1113,6 +1115,7 @@ pub fn frame_type(frame: &Frame<'_>) -> u8 {
     }
 }
 
+/// Append the frame payload after its caller writes the header.
 fn append_frame_body(frame: &Frame<'_>, output: &mut Vec<u8>) -> Result<(), EncodeError> {
     match frame {
         #[cfg(any(test, feature = "desktop"))]
@@ -1231,6 +1234,7 @@ fn append_terminal_body(frame: &Frame<'_>, output: &mut Vec<u8>) -> Result<(), E
     Ok(())
 }
 
+/// Append the fields of a control frame in wire order.
 fn append_control_body(frame: &Frame<'_>, output: &mut Vec<u8>) -> Result<(), EncodeError> {
     match frame {
         Frame::Call {

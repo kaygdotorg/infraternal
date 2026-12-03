@@ -53,6 +53,7 @@ type PreparedReply = infraternal_plugin_api::Operation<
 >;
 #[cfg(not(any(test, feature = "native-streams")))]
 type PreparedReply = infraternal_plugin_api::ActionReply;
+/// Work sent to the thread that owns the node plugin registry.
 enum Job {
     #[cfg(feature = "mesh")]
     RelayWake(infraternal_protocol::RelayWake),
@@ -270,6 +271,7 @@ impl Registry {
         let _ = instance.shared.set(shared);
         instance
     }
+    /// Create the control channels and save the optional factory for lazy startup.
     fn from_shared_factory(factory: Option<Factory>) -> Self {
         #[cfg(test)]
         let empty = factory.is_none();
@@ -315,6 +317,7 @@ impl Registry {
     pub(crate) fn ended(&self) -> bool {
         self.sender.is_closed()
     }
+    /// Start the worker once if the registry has any plugins to run.
     fn start(&self) -> Result<(), PluginError> {
         if self.is_empty() {
             return Ok(());
@@ -498,6 +501,7 @@ impl Registry {
     pub(crate) fn server_paths(&self) -> tokio::sync::watch::Receiver<Option<std::net::IpAddr>> {
         self.paths.subscribe()
     }
+    /// Subscribe to public plugin events sent over the host control link.
     #[cfg(any(test, target_os = "linux", target_os = "macos"))]
     pub(crate) fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<u8>> {
         self.events.subscribe()

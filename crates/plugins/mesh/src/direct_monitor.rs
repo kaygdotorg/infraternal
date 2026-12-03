@@ -25,8 +25,11 @@ use tokio::{task::JoinHandle, time::Instant};
 /// A single check tolerates short jitter and isolated datagram drops. The first
 /// unanswered check leaves at least 1.2 seconds of the 2 second budget for relaying.
 const CHECK_TIME: Duration = Duration::from_millis(800);
+/// Sends of the same challenge, so one lost datagram need not fail the check.
 const COPIES: u8 = 3;
+/// Maximum number of peer checks the monitor keeps in flight.
 const OUTSTANDING: usize = 64;
+/// Maximum number of challenges the monitor answers per second.
 const ANSWERS_PER_SECOND: u8 = 64;
 
 /// One filtered kernel subscriber and its sleeping detector for the mesh lifetime.

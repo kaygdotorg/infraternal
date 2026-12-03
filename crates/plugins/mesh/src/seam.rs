@@ -102,6 +102,7 @@ fn instructions_for(port: u16, magic: [u8; 4], mask: u32) -> [(u16, u8, u8, u32)
     ]
 }
 
+/// Build the socket filter for the selected port and masked probe bytes.
 fn program(port: u16, magic: [u8; 4], mask: u32) -> Vec<SockFilter> {
     instructions_for(port, magic, mask)
         .iter()
@@ -325,6 +326,7 @@ mod tests {
         assert!(parse(&v6, 2000).is_none());
     }
 
+    /// Check that jumps stay inside the program and lead to an accept or drop.
     #[test]
     fn every_filter_path_ends_in_a_return() {
         let program = instructions(51_820);

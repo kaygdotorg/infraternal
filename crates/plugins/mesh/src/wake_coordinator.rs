@@ -16,7 +16,9 @@ use tokio::{
 
 /// A node can wake four pairs in a second. Separate pair buckets also suppress duplicate notices.
 const NODE_INTERVAL: Duration = Duration::from_millis(250);
+/// Minimum delay between forwarded notices for the same pair.
 const PAIR_INTERVAL: Duration = Duration::from_millis(500);
+/// Number of expiry slots shared among pairs in the rate table.
 const BUCKETS: usize = 1024;
 
 /// Active authenticated channels and a fixed-size rate table that holds no pair identifiers.
