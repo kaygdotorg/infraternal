@@ -39,7 +39,7 @@ impl Reservation {
     #[cfg(target_os = "macos")]
     pub(crate) fn inherit_proof(&self, command: &mut std::process::Command) -> io::Result<()> {
         let (_, file) = self.proof.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
-        let descriptor = infraternal_shim::inherit_lifeline(command, file)?;
+        let descriptor = infraternal_shim::inherit_child_descriptor(command, file)?;
         command.arg("--lifeline-fd").arg(descriptor.to_string());
         Ok(())
     }
