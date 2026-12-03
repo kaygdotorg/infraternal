@@ -42,7 +42,7 @@ test("a throttled layout startup counts down and retries", async ({ page }, info
   expect(sessionRequests).toBe(1);
   await page.clock.fastForward(2000);
   await page.clock.resume();
-  await expect(page.locator(".cl-viewport")).toBeVisible();
+  await expect(page.locator(".sh-root")).toBeVisible();
   expect(sessionRequests).toBe(2);
 });
 
@@ -60,13 +60,13 @@ test("a controlled layout reload skips duplicate offline warming", async ({ page
     };
   });
   await page.goto("/?mock=1&proto=product&fresh=1");
-  await expect(page.locator(".cl-viewport")).toBeVisible();
+  await expect(page.locator(".sh-root")).toBeVisible();
   await expect(page.locator("html")).toHaveAttribute("data-offline-warm", "seed");
   await page.waitForFunction(async () => Boolean(
     navigator.serviceWorker.controller && await (await caches.open("infraternal-drawing-v1")).match("/"),
   ));
   await page.reload();
-  await expect(page.locator(".cl-viewport")).toBeVisible();
+  await expect(page.locator(".sh-root")).toBeVisible();
   await expect(page.locator("html")).toHaveAttribute("data-offline-warm", "trim-0");
 });
 
