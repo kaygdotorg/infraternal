@@ -2,7 +2,7 @@
 import { keyboardIsOpen, watchKeyboard } from "./keyboard-viewport";
 import { exitStatusText } from "./canvas/status";
 import { keysIn } from "./input-keys";
-import { concatBytes, hasKeepableContent, keepHistoryVt, SKIPPED_OUTPUT_MARKER, withoutLeadingReset } from "./history-keep";
+import { concatBytes, hasKeepableContent, keepHistoryVt, keepHistoryVtSlices, SKIPPED_OUTPUT_MARKER, withoutLeadingReset } from "./history-keep";
 import { mountToast, type ToastController, type ToastMessage } from "../../../packages/ui/src/toast";
 import { ICONS } from "../../../packages/ui/src/icons";
 import { bindingLabel } from "../../../packages/ui/src/shortcuts";
@@ -353,6 +353,15 @@ export class TerminalClient {
   /** One task source per active hidden terminal. No task is posted without work. */
   private hiddenOutputChannel: MessageChannel | undefined;
   private hiddenOutputPosted = false;
+  /** The ordered snapshot owns the parser until its last slice is applied or its session is replaced. */
+  private hiddenSnapshot: {
+    work: Generator<void, void>;
+    finish: (painted: boolean) => void;
+    bytes: Uint8Array;
+    epoch: number;
+  } | undefined;
+  private fitAfterHiddenSnapshot = false;
+  private themeAfterHiddenSnapshot: ITheme | undefined;
   /** Identifies the pending callback for the one atomic mode-2026 write held behind earlier output. */
   private pendingWriteSynchronizedBatch = false;
   /** Synchronous segment writes cannot expose a partial mode-2026 batch through a renderer callback. */
@@ -460,8 +469,9 @@ export class TerminalClient {
     if (this.pageHidesOutput()) {
       this.pauseTerminal();
       this.drainOutput();
-    } else if (this.parsedOutputVersion !== this.renderedOutputVersion) {
-      this.wakeTerminal();
+    } else if (!this.hiddenSnapshot) {
+      if (this.parsedOutputVersion !== this.renderedOutputVersion) this.wakeTerminal();
+      if (this.fitAfterHiddenSnapshot) this.scheduleFit();
     }
   };
   private readonly disposeTouch: () => void;
@@ -1071,6 +1081,7 @@ export class TerminalClient {
 
   /** Updates both Ghostty's option record and renderer palette without rebuilding the session. */
   setTheme(theme: ITheme): void {
+    if (this.hiddenSnapshot) { this.themeAfterHiddenSnapshot = theme; return; }
     if (sameTheme(this.config.theme, theme)) return;
     const optionsTheme = this.terminal.options.theme;
     const themeColors = localThemeColorValues(theme, optionsTheme);
@@ -1125,6 +1136,9 @@ export class TerminalClient {
     this.hiddenOutputChannel?.port1.close();
     this.hiddenOutputChannel?.port2.close();
     this.hiddenOutputChannel = undefined;
+    this.hiddenSnapshot?.work.return();
+    this.hiddenSnapshot?.bytes.fill(0);
+    this.hiddenSnapshot = undefined;
     window.removeEventListener("blur", this.onBlinkEnvironment);
     window.removeEventListener("focus", this.onBlinkEnvironment);
     this.cursorLayer?.dispose();
@@ -1916,12 +1930,16 @@ export class TerminalClient {
   /** Post one task for pending server output. It parses without drawing and yields before the next slice. */
   private postHiddenOutput(): void {
     if (this.hiddenOutputPosted ||
-        (!this.pendingWriteCompletion && !this.pendingSnapshot && this.outputQueue.length === 0)) return;
+        (!this.hiddenSnapshot && !this.pendingWriteCompletion && !this.pendingSnapshot && this.outputQueue.length === 0)) return;
     if (!this.hiddenOutputChannel) {
       const channel = new MessageChannel();
       channel.port1.onmessage = () => {
         this.hiddenOutputPosted = false;
         if (this.closed) return;
+        if (this.hiddenSnapshot) {
+          this.advanceHiddenSnapshot();
+          return;
+        }
         if (!this.pageHidesOutput()) {
           this.drainOutput();
           return;
@@ -1936,11 +1954,89 @@ export class TerminalClient {
     this.hiddenOutputChannel.port2.postMessage(null);
   }
 
+  /** Retain the old canvas until the entire hidden repaint is ready, even if the page returns during it. */
+  private advanceHiddenSnapshot(): void {
+    const snapshot = this.hiddenSnapshot!;
+    if (snapshot.epoch === this.cursorEpoch && !snapshot.work.next().done) {
+      this.postHiddenOutput();
+      return;
+    }
+    const current = snapshot.epoch === this.cursorEpoch;
+    this.hiddenSnapshot = undefined;
+    if (!current) {
+      snapshot.work.return();
+      snapshot.bytes.fill(0);
+    }
+    const theme = this.themeAfterHiddenSnapshot;
+    this.themeAfterHiddenSnapshot = undefined;
+    if (theme) this.setTheme(theme);
+    const visible = !this.pageHidesOutput();
+    if (visible && current) this.repaintAll();
+    snapshot.finish(visible && current && this.renderedOutputVersion === this.parsedOutputVersion);
+    if (visible && this.fitAfterHiddenSnapshot) this.scheduleFit();
+  }
+
+  /** Capture and reapply scrollback a piece at a time before feeding the host's repaint. */
+  private *writeHiddenSnapshot(snapshot: PendingSnapshot): Generator<void, void> {
+    const wasm = this.terminal.wasmTerm;
+    const history = wasm && hasKeepableContent(wasm)
+      ? keepHistoryVtSlices(wasm, { skipped: snapshot.outSeq > this.lastOutSeq, previousScreen: this.lastKeptScreen })
+      : undefined;
+    const chunks: Uint8Array[] = [];
+    let kept = false;
+    try {
+      if (history) {
+        let ms = 0;
+        let bytes = 0;
+        for (;;) {
+          const started = performance.now();
+          const part = history.next();
+          ms += performance.now() - started;
+          if (part.done) {
+            if (part.value) {
+              kept = true;
+              this.lastKeptScreen = part.value.screen;
+              this.lastKeep = { ms, bytes };
+            }
+            break;
+          }
+          if (part.value.byteLength) {
+            bytes += part.value.byteLength;
+            chunks.push(part.value);
+          }
+          yield;
+        }
+      }
+
+      // The pinned renderer's reset clears the canvas. Keep its previous pixels until the new screen can paint.
+      const renderer = this.terminal.renderer;
+      const clear = renderer?.clear;
+      if (renderer) renderer.clear = () => {};
+      try { this.terminal.reset(); } finally { if (renderer && clear) renderer.clear = clear; }
+      for (const chunk of chunks) {
+        this.writeSuppressingTerminalResponses(chunk);
+        chunk.fill(0);
+        yield;
+      }
+      const bytes = kept ? withoutLeadingReset(snapshot.bytes) : snapshot.bytes;
+      for (let offset = 0; offset < bytes.byteLength; offset += HIDDEN_OUTPUT_SLICE / 4) {
+        const chunk = bytes.subarray(offset, offset + HIDDEN_OUTPUT_SLICE / 4);
+        this.requestSymbolsIfNeeded(chunk);
+        this.writeSuppressingTerminalResponses(chunk);
+        if (offset + chunk.byteLength < bytes.byteLength) yield;
+      }
+    } finally {
+      for (const chunk of chunks) chunk.fill(0);
+    }
+  }
+
   /** Return credit after actual paint when shown, or after applying output to the hidden parser (D399). */
   private drainOutput(parseOnly = false): void {
     if (this.closed) return;
     if (!parseOnly) {
       if (this.pageHidesOutput()) {
+        // Hidden completion has no paint callback to report a drained shell's exit.
+        this.finishExit();
         this.postHiddenOutput();
         return;
       }
@@ -1956,24 +2052,8 @@ export class TerminalClient {
       this.snapshotWriteInFlight = true;
       this.prediction?.resetForSnapshot();
       this.parsedOutputVersion += 1;
-      // A repaint replaces the screen, never the history the device already holds (#569, D381, D130). Read the old
-      // rows before `reset()` frees them; they go back in ahead of the repaint, with a marker where output was dropped.
-      const wasm = this.terminal.wasmTerm;
-      const keepStarted = performance.now();
-      const kept = wasm && hasKeepableContent(wasm)
-        ? keepHistoryVt(wasm, { skipped: snapshot.outSeq > this.lastOutSeq, previousScreen: this.lastKeptScreen })
-        : undefined;
-      if (kept) {
-        this.lastKeptScreen = kept.screen;
-        this.lastKeep = { ms: performance.now() - keepStarted, bytes: kept.bytes.byteLength };
-      }
-      this.terminal.reset();
-      const paintBytes = kept ? concatBytes(kept.bytes, withoutLeadingReset(snapshot.bytes)) : snapshot.bytes;
-      kept?.bytes.fill(0);
-      this.requestSymbolsIfNeeded(snapshot.bytes);
-      this.traceRange(snapshot.outSeq, snapshot.bytes.byteLength, "termWrite", performance.now());
+      let paintBytes = snapshot.bytes;
       const epoch = this.cursorEpoch;
-      this.terminalQueries?.reset();
       let completed = false;
       const onSnapshotWritten = (painted = true): void => {
         if (completed || this.closed) return;
@@ -2008,13 +2088,33 @@ export class TerminalClient {
         this.drainOutput();
         this.tryAttach();
       };
-      this.pendingWriteCompletion = onSnapshotWritten;
       this.pendingWriteSynchronizedBatch = false;
-      this.writeSuppressingTerminalResponses(paintBytes, parseOnly ? undefined : onSnapshotWritten);
       if (parseOnly) {
-        onSnapshotWritten(false);
+        this.traceRange(snapshot.outSeq, snapshot.bytes.byteLength, "termWrite", performance.now());
+        this.terminalQueries?.reset();
+        this.hiddenSnapshot = { work: this.writeHiddenSnapshot(snapshot), finish: onSnapshotWritten, bytes: snapshot.bytes, epoch };
+        this.advanceHiddenSnapshot();
         return;
       }
+      // A repaint replaces the screen, never the history the device already holds (#569, D381, D130). Read the old
+      // rows before `reset()` frees them; they go back in ahead of the repaint, with a marker where output was dropped.
+      const wasm = this.terminal.wasmTerm;
+      const keepStarted = performance.now();
+      const kept = wasm && hasKeepableContent(wasm)
+        ? keepHistoryVt(wasm, { skipped: snapshot.outSeq > this.lastOutSeq, previousScreen: this.lastKeptScreen })
+        : undefined;
+      if (kept) {
+        this.lastKeptScreen = kept.screen;
+        this.lastKeep = { ms: performance.now() - keepStarted, bytes: kept.bytes.byteLength };
+      }
+      this.terminal.reset();
+      paintBytes = kept ? concatBytes(kept.bytes, withoutLeadingReset(snapshot.bytes)) : snapshot.bytes;
+      kept?.bytes.fill(0);
+      this.requestSymbolsIfNeeded(snapshot.bytes);
+      this.traceRange(snapshot.outSeq, snapshot.bytes.byteLength, "termWrite", performance.now());
+      this.terminalQueries?.reset();
+      this.pendingWriteCompletion = onSnapshotWritten;
+      this.writeSuppressingTerminalResponses(paintBytes, onSnapshotWritten);
       // #528: `reset()` above wiped the canvas, and the render loop draws only in its own animation-frame callback.
       // During a flood this drain runs from an earlier write's callback, which comes after the render loop in the
       // same frame, so the browser would show the wiped canvas for a frame. Drawing the parsed repaint here, in the
@@ -2296,10 +2396,13 @@ export class TerminalClient {
    * Coalesces repeated calls and does nothing while the window is closed, suspended or frozen.
    */
   private scheduleFit(): void {
+    if (this.hiddenSnapshot) { this.fitAfterHiddenSnapshot = true; return; }
+    this.fitAfterHiddenSnapshot = false;
     if (this.fitQueued || this.closed || this.suspended || this.frozen) return;
     this.fitQueued = true;
     requestAnimationFrame(() => {
       this.fitQueued = false;
+      if (this.hiddenSnapshot) { this.fitAfterHiddenSnapshot = true; return; }
       // A layout update can retire or park this renderer after the frame was queued.
       if (this.closed || this.suspended || this.frozen) return;
       const style = getComputedStyle(this.config.host);
@@ -2794,7 +2897,7 @@ export class TerminalClient {
 
   /** Skips the renderer's cursor draw, and repaints the cursor row once so the cursor it drew is gone (or back). */
   private setRendererCursorHidden(hidden: boolean): void {
-    if (this.synchronizedOutput.holdsPaint || hidden === this.rendererCursorHidden) return;
+    if (this.hiddenSnapshot || this.synchronizedOutput.holdsPaint || hidden === this.rendererCursorHidden) return;
     this.rendererCursorHidden = hidden;
     const renderer = this.ghostty.renderer;
     const buffer = this.terminal.wasmTerm;
@@ -2837,11 +2940,11 @@ export class TerminalClient {
     if (!renderer) return;
     const draw = renderer.renderCursor.bind(renderer);
     renderer.renderCursor = (x, y, line) => {
-      if (!this.synchronizedOutput.holdsPaint && !this.rendererCursorHidden) draw(x, y, line);
+      if (!this.hiddenSnapshot && !this.synchronizedOutput.holdsPaint && !this.rendererCursorHidden) draw(x, y, line);
     };
     const render = renderer.render.bind(renderer);
     renderer.render = (...args) => {
-      if (this.pageHidesOutput() || this.synchronizedOutput.holdsPaint || this.synchronizedBatchWriting) return;
+      if (this.pageHidesOutput() || this.hiddenSnapshot || this.synchronizedOutput.holdsPaint || this.synchronizedBatchWriting) return;
       const changedRows = this.takeChangedLinkRows(args[0], args[1] === true);
       render(...args);
       this.renderedOutputVersion = this.parsedOutputVersion;
