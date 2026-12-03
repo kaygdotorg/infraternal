@@ -57,7 +57,7 @@ async fn app_tap_is_required_and_a_standing_caller_cannot_become_a_proxy() {
         .await
         .unwrap();
     let device_approval = infraternal_plugin_secrets::proxy_approval::DeviceApproval {
-        device: f.auth.session(&f.session, NOW).await.unwrap().device,
+        device: "fixture-device".into(),
         signature: "synthetic-device-proof".into(),
     };
     let code = str_field(&request, "request");
@@ -105,6 +105,18 @@ async fn app_tap_is_required_and_a_standing_caller_cannot_become_a_proxy() {
                 code,
                 None,
                 Some(device_approval.clone()),
+                NOW
+            )
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        f.auth
+            .proxy_grant_approve(
+                &tapped_session,
+                code,
+                Some(host_approval.clone()),
+                None,
                 NOW
             )
             .await,

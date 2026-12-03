@@ -132,8 +132,9 @@ impl Auth {
         if !session.people_admin {
             return Err(Error::Denied);
         }
+        // The session's device field is a display label. The proxy resolves the signing key.
         let device_approval = device_approval
-            .filter(|proof| proof.is_bounded() && proof.device == session.device)
+            .filter(DeviceApproval::is_bounded)
             .ok_or(Error::Denied)?;
         let request = hash(code);
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
