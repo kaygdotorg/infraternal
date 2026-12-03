@@ -211,7 +211,7 @@ fn compare_tables(old: &Connection, new: &Connection) -> Check<(usize, Differenc
     Ok((checked, counts))
 }
 
-/// Compares all history identities, and separately checks every pre-existing history field.
+/// Compares every history identity and requires valid success flags in both copies.
 fn compare_history(
     snapshot: &Connection,
     old: &Connection,
@@ -222,6 +222,8 @@ fn compare_history(
         "SELECT version,description,success,checksum FROM _sqlx_migrations ORDER BY version";
     const COMPLETE: &str = "SELECT version,description,installed_on,success,checksum,execution_time FROM _sqlx_migrations";
     let stable = compare_rows(old, STABLE, new, STABLE).map_err(|_| "history_compare")?;
+    let invalid_old = invalid_migration_success(old)?;
+    let invalid_new = invalid_migration_success(new)?;
     let has_history: bool = snapshot.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='_sqlx_migrations')",
         [], |row| row.get(0)
@@ -233,12 +235,23 @@ fn compare_history(
     };
     let unequal = stable.unequal + carried_differences;
     println!(
-        "history_original={original} history_old={} history_new={} history_retagged={} history_differences={unequal}",
+        "history_original={original} history_old={} history_new={} history_retagged={} history_differences={unequal} history_invalid_old={invalid_old} history_invalid_new={invalid_new}",
         stable.old,
         stable.new,
         usize::from(retagged)
     );
-    Ok(unequal)
+    Ok(unequal + invalid_old + invalid_new)
+}
+
+/// Count flags that cannot represent a successful migration, even when the two copies agree.
+fn invalid_migration_success(connection: &Connection) -> Check<usize> {
+    connection
+        .query_row(
+            "SELECT count(*) FROM _sqlx_migrations WHERE typeof(success) != 'integer' OR success != 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| "history_success")
 }
 
 /// The original rows must retain every value except the exact historical version retag.
@@ -288,6 +301,20 @@ fn integrity(connection: &Connection) -> Check<i64> {
         .map_err(|_| "integrity_check")
 }
 
+/// Counts persisted metadata differences and requires both migrated copies to be in WAL mode.
+fn metadata_differences(old: &Connection, new: &Connection) -> Check<usize> {
+    let pragma = "SELECT user_version,application_id,encoding FROM pragma_user_version,pragma_application_id,pragma_encoding";
+    let header = compare_rows(old, pragma, new, pragma).map_err(|_| "metadata_read")?;
+    let journal_mode = |connection: &Connection| -> Check<String> {
+        connection
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .map_err(|_| "metadata_read")
+    };
+    let old_mode = journal_mode(old)?;
+    let new_mode = journal_mode(new)?;
+    Ok(header.unequal + usize::from(old_mode != "wal" || new_mode != old_mode))
+}
+
 /// Prepares both inputs from one closed snapshot and compares schema, contents and history.
 async fn compare(folder: &Path) -> Check<()> {
     let snapshot_file = folder.join("snapshot.sqlite");
@@ -331,14 +358,13 @@ async fn compare(folder: &Path) -> Check<()> {
         "tables={tables} rows_old={} rows_new={} row_differences={}",
         rows.old, rows.new, rows.unequal
     );
-    let pragma = "SELECT user_version,application_id,encoding FROM pragma_user_version,pragma_application_id,pragma_encoding";
-    let metadata = compare_rows(&old, pragma, &new, pragma).map_err(|_| "metadata_read")?;
-    println!("metadata_differences={}", metadata.unequal);
+    let metadata = metadata_differences(&old, &new)?;
+    println!("metadata_differences={metadata}");
     let history = compare_history(&snapshot, &old, &new, retagged)?;
     if old_integrity != 0
         || new_integrity != 0
         || rows.unequal != 0
-        || metadata.unequal != 0
+        || metadata != 0
         || history != 0
     {
         return Err("difference");
@@ -370,6 +396,52 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Matching malformed history cannot count as successful on either copy.
+    #[test]
+    fn rejects_matching_noncanonical_migration_success() -> Check<()> {
+        let snapshot = Connection::open_in_memory().map_err(|_| "fixture")?;
+        let old = Connection::open_in_memory().map_err(|_| "fixture")?;
+        let new = Connection::open_in_memory().map_err(|_| "fixture")?;
+        for connection in [&snapshot, &old, &new] {
+            connection
+                .execute_batch(
+                    "CREATE TABLE _sqlx_migrations(version,description,installed_on,success,checksum,execution_time);
+                     INSERT INTO _sqlx_migrations VALUES(1,'fixture','fixture',2,x'01',0);",
+                )
+                .map_err(|_| "fixture")?;
+        }
+        assert_ne!(compare_history(&snapshot, &old, &new, false)?, 0);
+        for connection in [&snapshot, &old, &new] {
+            connection
+                .execute_batch("UPDATE _sqlx_migrations SET success='1';")
+                .map_err(|_| "fixture")?;
+        }
+        assert_ne!(compare_history(&snapshot, &old, &new, false)?, 0);
+        Ok(())
+    }
+
+    /// The metadata comparison notices rollback mode and requires WAL on both copies.
+    #[test]
+    fn rejects_journal_mode_difference_and_matching_rollback_mode() -> Check<()> {
+        let folder =
+            infraternal_test_support::SocketTempDir::new("old.sqlite").map_err(|_| "fixture")?;
+        let old = Connection::open(folder.join("old.sqlite")).map_err(|_| "fixture")?;
+        let new = Connection::open(folder.join("new.sqlite")).map_err(|_| "fixture")?;
+        old.execute_batch("PRAGMA journal_mode=WAL;")
+            .map_err(|_| "fixture")?;
+        assert_ne!(metadata_differences(&old, &new)?, 0);
+        new.execute_batch("PRAGMA journal_mode=WAL;")
+            .map_err(|_| "fixture")?;
+        assert_eq!(metadata_differences(&old, &new)?, 0);
+        for connection in [&old, &new] {
+            connection
+                .execute_batch("PRAGMA journal_mode=DELETE;")
+                .map_err(|_| "fixture")?;
+        }
+        assert_ne!(metadata_differences(&old, &new)?, 0);
+        Ok(())
+    }
 
     /// Both runners may initialize a snapshot that has no migration history.
     #[tokio::test]
