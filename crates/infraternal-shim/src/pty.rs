@@ -1364,6 +1364,25 @@ thread_local! {
     static SPAWNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Starts a test fixture process with SIGCHLD already blocked on its first
+/// thread, so every thread it later creates inherits the block (#754).
+///
+/// A test that runs the shim loop inside a re-executed test process needs
+/// this: libtest's main thread exists before any test code runs, and a
+/// thread that accepts SIGCHLD can take and discard the signal the shim's
+/// signalfd waits for. The block is applied in `pre_exec`, after the standard
+/// library resets the child's signal mask; the mask then survives exec.
+#[cfg(test)]
+pub(crate) fn block_sigchld_after_exec(command: &mut Command) {
+    let mut sigchld = nix::sys::signal::SigSet::empty();
+    sigchld.add(Signal::SIGCHLD);
+    // SAFETY: one sigprocmask call on a stack copy; no allocation or lock
+    // after fork.
+    unsafe {
+        command.pre_exec(move || sigchld.thread_block().map_err(errno));
+    }
+}
+
 /// Linux capability syscall header for the calling thread.
 #[cfg(target_os = "linux")]
 #[repr(C)]
