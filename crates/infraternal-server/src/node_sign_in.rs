@@ -304,6 +304,13 @@ impl NodeEnds {
     /// bumps the revision in it ([`bump_rules`]) and is only woken here. If the
     /// process stops before the bump lands, the engine's start owes every revision
     /// again, so nothing is lost.
+    #[cfg_attr(
+        not(all(feature = "ssh", feature = "mesh")),
+        allow(
+            dead_code,
+            reason = "its caller, the mesh SSH hub, is not part of every build"
+        )
+    )]
     pub(crate) fn rules_changed(self: &Arc<Self>) {
         let engine = Arc::clone(self);
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {

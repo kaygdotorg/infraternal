@@ -1571,7 +1571,9 @@ mod tests {
         }
     }
     /// Counts how often the registry asks its plugin for the path it prefers.
+    #[cfg(all(feature = "remote", target_os = "linux"))]
     struct CountsAsks(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    #[cfg(all(feature = "remote", target_os = "linux"))]
     impl AgentPlugin for CountsAsks {
         fn descriptor(&self) -> &'static PluginDescriptor {
             &DESCRIPTOR
@@ -1598,7 +1600,7 @@ mod tests {
     /// A restart restores the node's retained view as the service starts, with no
     /// coordinator and no plugin action: the listener is told what the node
     /// restored before anything dials (D416, J1680).
-    #[cfg(feature = "remote")]
+    #[cfg(all(feature = "remote", target_os = "linux"))]
     #[tokio::test]
     async fn the_service_restores_the_retained_view_when_it_starts_without_any_action() {
         let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
