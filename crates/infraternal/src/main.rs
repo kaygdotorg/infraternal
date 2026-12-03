@@ -837,8 +837,7 @@ fn run_sign_in(_action: &ActionDefinition, matches: &ArgMatches, json_output: bo
         };
         let scopes = matches
             .get_many::<String>("scope")
-            .map(|values| values.map(String::as_str).collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or_default(|values| values.map(String::as_str).collect::<Vec<_>>());
         sign_in::run(server, &scopes, json_output)
     }
     #[cfg(not(feature = "remote"))]

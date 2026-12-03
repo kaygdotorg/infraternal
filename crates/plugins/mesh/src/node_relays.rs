@@ -629,17 +629,13 @@ impl RelayManager {
     /// `mesh.status` and `relay status`.
     pub(super) fn status(&self) -> serde_json::Value {
         let state = lock(&self.state);
-        let names: Vec<&str> = state
-            .paths
-            .as_ref()
-            .map(|paths| {
-                paths
-                    .specs
-                    .iter()
-                    .map(|relay| relay.name.as_str())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let names: Vec<&str> = state.paths.as_ref().map_or_default(|paths| {
+            paths
+                .specs
+                .iter()
+                .map(|relay| relay.name.as_str())
+                .collect()
+        });
         let relayed: Vec<serde_json::Value> = state
             .schedule
             .pairs

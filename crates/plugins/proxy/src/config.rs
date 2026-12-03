@@ -230,7 +230,7 @@ pub fn detect_public_listener_pair(
         };
         ipv4 && ipv6
     };
-    let taken = mesh.map(|pair| [pair.http, pair.https]).unwrap_or_default();
+    let taken = mesh.map_or_default(|pair| [pair.http, pair.https]);
     infraternal_mesh::proxy_ports::MIXED_LISTENER_PAIRS
         .iter()
         .copied()

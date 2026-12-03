@@ -691,10 +691,7 @@ fn bootstrap_event_failure(event: Value) -> ActionFailure {
         ),
         _ => (Exit::Failed, "The server refused the host setup request."),
     };
-    let details = event["error"]
-        .as_str()
-        .map(terminal_safe)
-        .unwrap_or_default();
+    let details = event["error"].as_str().map_or_default(terminal_safe);
     ActionFailure::new(exit, message).with_details(details, event)
 }
 

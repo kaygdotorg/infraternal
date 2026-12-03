@@ -437,10 +437,7 @@ impl Bindings {
     }
 
     fn snapshot(&self) -> Arc<Vec<Lease>> {
-        self.leases
-            .lock()
-            .map(|leases| leases.clone())
-            .unwrap_or_default()
+        self.leases.lock().map_or_default(|leases| leases.clone())
     }
 
     fn learn(&self, lease: Option<u64>, meta: &[RecvMeta]) {

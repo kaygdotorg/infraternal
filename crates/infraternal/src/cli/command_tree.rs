@@ -668,10 +668,7 @@ mod tests {
             if command.is_hide_set() {
                 return;
             }
-            let about = command
-                .get_about()
-                .map(ToString::to_string)
-                .unwrap_or_default();
+            let about = command.get_about().map_or_default(ToString::to_string);
             if about.is_empty() {
                 problems.push(format!("{path}: no description"));
             } else {
@@ -684,10 +681,7 @@ mod tests {
                 {
                     continue;
                 }
-                let help = argument
-                    .get_help()
-                    .map(ToString::to_string)
-                    .unwrap_or_default();
+                let help = argument.get_help().map_or_default(ToString::to_string);
                 words(&help, &format!("{path} --{}", argument.get_id()), problems);
             }
             for child in command.get_subcommands() {

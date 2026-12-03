@@ -368,7 +368,7 @@ async fn execute(
 
     let value = pages.ok_or(io::ErrorKind::InvalidData)?;
     if let Some((result, exit)) = component_error_result(command, &value) {
-        emit(result, json_output, exit);
+        let _ = emit(result, json_output, exit);
         return Ok(exit);
     }
     // Present and write only after every page succeeds, so the envelope describes the whole list.

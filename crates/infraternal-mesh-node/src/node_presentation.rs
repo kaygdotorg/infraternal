@@ -342,15 +342,12 @@ fn render_relays(relay: &Value, rows: &mut Vec<(&str, String)>) {
             ),
         ));
     }
-    let names: Vec<&str> = relay["relays"]
-        .as_array()
-        .map(|relays| {
-            relays
-                .iter()
-                .filter_map(|relay| relay["name"].as_str())
-                .collect()
-        })
-        .unwrap_or_default();
+    let names: Vec<&str> = relay["relays"].as_array().map_or_default(|relays| {
+        relays
+            .iter()
+            .filter_map(|relay| relay["name"].as_str())
+            .collect()
+    });
     if !names.is_empty() {
         rows.push(("Relays", names.join(", ")));
     }

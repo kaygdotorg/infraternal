@@ -596,12 +596,10 @@ impl AgentPlugin for MeshNodePlugin {
                     let lan = match (&identity, candidates) {
                         (Some(identity), true) => {
                             // The node's own mesh addresses are never LAN candidates.
-                            let own: Vec<std::net::IpAddr> = node
-                                .config()
-                                .map(|config| {
+                            let own: Vec<std::net::IpAddr> =
+                                node.config().map_or_default(|config| {
                                     vec![config.addresses.ipv4.into(), config.addresses.ipv6.into()]
-                                })
-                                .unwrap_or_default();
+                                });
                             crate::candidates::lan_addresses(identity.port, &own)
                         }
                         _ => Vec::new(),
@@ -932,8 +930,7 @@ const fn understands_routes(_node: &Node) -> bool {
 #[cfg(target_os = "linux")]
 fn advertised_routes(node: &Node) -> Vec<crate::policy::networks::Network> {
     node.advertised_routes()
-        .map(|networks| networks.into_iter().collect())
-        .unwrap_or_default()
+        .map_or_default(|networks| networks.into_iter().collect())
 }
 
 /// A Mac is a client of subnet routes only; it advertises none.

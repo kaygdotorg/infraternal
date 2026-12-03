@@ -164,15 +164,13 @@ impl Lookup {
     /// The real host: tools under `/`, owned by root.
     pub(crate) fn system() -> Self {
         #[cfg(any(test, feature = "test-support"))]
-        let host_verified = std::env::var(TEST_ROOT_OWNED_TOOLS_ENV)
-            .map(|paths| {
-                paths
-                    .split(':')
-                    .filter(|path| path.starts_with('/'))
-                    .map(PathBuf::from)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let host_verified = std::env::var(TEST_ROOT_OWNED_TOOLS_ENV).map_or_default(|paths| {
+            paths
+                .split(':')
+                .filter(|path| path.starts_with('/'))
+                .map(PathBuf::from)
+                .collect()
+        });
         #[cfg(not(any(test, feature = "test-support")))]
         let host_verified = Vec::new();
         Self {
