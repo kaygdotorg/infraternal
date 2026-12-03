@@ -255,14 +255,8 @@ impl Gate {
             }
             Err(refusal) => {
                 // The commit also keeps the tombstone the key check writes for an expired key.
-                self.record_refusal(
-                    tx,
-                    &call.action,
-                    call.target.as_deref(),
-                    refusal,
-                    now,
-                )
-                .await?;
+                self.record_refusal(tx, &call.action, call.target.as_deref(), refusal, now)
+                    .await?;
                 Err(refusal)
             }
         }
