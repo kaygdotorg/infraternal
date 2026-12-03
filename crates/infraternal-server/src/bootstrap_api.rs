@@ -500,7 +500,7 @@ async fn root_challenge(
         .admit(&ActionCall {
             action,
             target: Some(target_id.to_owned()),
-            grant: &RootInstallOwner,
+            grant: &OwnerGrant,
         })
         .await;
     match result {

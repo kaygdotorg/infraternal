@@ -987,7 +987,7 @@ async fn action(
                         &identity,
                         removal.host_id,
                         audit_id,
-                        surface,
+                        Surface::reported(Some(surface)),
                         source.map(|axum::Extension(source)| source.0),
                         now,
                     )

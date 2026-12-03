@@ -373,7 +373,7 @@ impl Removal {
     ) -> Result<infraternal_plugin_api::authority::ChallengeEvent<'static>, crate::auth::Error>
     {
         let caller = crate::action_authority::Caller::Key {
-            auth: self.auth.clone(),
+            auth: Box::new(self.auth.clone()),
             person: key.person_id.clone(),
             key_hash: key.key_id.clone(),
         };

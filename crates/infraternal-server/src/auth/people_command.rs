@@ -423,7 +423,7 @@ impl PeopleCommands {
             pool: auth.pool.clone(),
             surface: source.surface,
             caller: Caller::Key {
-                auth: auth.clone(),
+                auth: Box::new(auth.clone()),
                 person: person.clone(),
                 key_hash: key.clone(),
             },

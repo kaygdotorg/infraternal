@@ -2533,10 +2533,9 @@ async fn approved_host_removal_ends_native_console_session_and_socket() {
             .unwrap();
     });
     let cookie = format!("__Host-infraternal={console}");
-    let (mut console_ws, _) =
-        tokio_tungstenite::connect_async(test_ws_request(address, &cookie))
-            .await
-            .unwrap();
+    let (mut console_ws, _) = tokio_tungstenite::connect_async(test_ws_request(address, &cookie))
+        .await
+        .unwrap();
     assert_server_hello(&mut console_ws).await;
     let hello = infraternal_protocol::Frame::Hello {
         version: 1,
@@ -2591,7 +2590,10 @@ async fn approved_host_removal_ends_native_console_session_and_socket() {
     assert_eq!(*revocations.borrow_and_update(), Some(hash(&console)));
     let closed = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(frame) = console_ws.next().await {
-            if matches!(frame, Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_)) {
+            if matches!(
+                frame,
+                Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_)
+            ) {
                 return true;
             }
         }
