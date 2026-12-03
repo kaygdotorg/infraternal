@@ -562,6 +562,10 @@
    (canvas/memory.ts sets data-onscreen), because many large blurred windows cost frames and memory. */
 /* The fills and the Frosted blur are literal rules written from WINDOW_LEVELS (themes.ts `installLevelRules`). */
 /* Solid cards paint no blur at all. */
+/* A text caret over frosted glass is steady. Each blink redraws the glass that it stands on, twice a second, for as long as a
+   field has the keys: an open Search cost 12 times the GPU time of one without a caret (#727, #691). A caret that is
+   transparent blinks too, so this also covers the terminal's hidden field. The terminal's own cursor keeps D249's budget. */
+:root:not([data-card="solid"]) { caret-animation: manual; }
 :root[data-card="solid"] .ui-overlay-surface, :root[data-card="solid"] .ui-panel, :root[data-card="solid"] .ui-pill { -webkit-backdrop-filter: none; backdrop-filter: none; }
 .ui-window[data-active] { border-color: color-mix(in oklab, var(--accent) 50%, var(--overlay-line)); }
 .ui-window-head { display: flex; flex: none; align-items: center; gap: 0.5rem; padding: 0.5rem 0.5rem 0 0.5rem; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
@@ -829,6 +833,9 @@
   color: var(--fg); opacity: 0; transition: opacity var(--t-press) var(--ease-out);
 }
 .ui-kv-cell > .ui-copied { inset-inline-start: 0; inline-size: max-content; }
+/* A key's text is a block in its grid cell, so its padding moves its line down (a value's inline run does not): the
+   confirmation takes the same padding, and its words land on the key's own line. */
+.ui-kv-key > .ui-copied { padding-block-start: 0.25rem; }
 .ui-kv-value > .ui-copied[data-inline] { inset-inline: auto 0; }
 /* A stacked value's first letter keeps its left edge as well as its baseline. */
 .ui-kv-value > .ui-copied:not([data-inline]) { flex-direction: row-reverse; }
@@ -1333,7 +1340,8 @@
   letter-spacing: 0; transition: none; animation: none;
 }
 .ui-entity-name { min-width: 0; align-self: baseline; overflow: clip; text-overflow: ellipsis; }
-.ui-entity-glyph { flex: none; width: 0.9em; height: 0.9em; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+/* Named under its chip: a host's mark fills its box everywhere else (canvas.css), and here it must not fill the chip. */
+.ui-entity > .ui-entity-glyph { flex: none; width: 0.9em; height: 0.9em; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .ui-entity-glyph.ui-entity-fill { fill: currentColor; stroke: none; }
 .ui-entity-initial { flex: none; min-width: 0.9em; text-align: center; font-size: 0.9em; font-weight: 600; line-height: 1; }
 .ui-entity-unit { white-space: nowrap; }

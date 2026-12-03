@@ -81,6 +81,8 @@ export interface AnchoredPopoverOptions {
   atBelow?: number;
   /** The y below which the popover must not reach (a key tray's top); read on every placement. */
   bottomLimit?(): number | undefined;
+  /** Positions against the stage when a narrow window would clip the menu. */
+  withinWindow?: boolean;
 }
 
 /** The handle of an open popover: its `root` to fill, `place()` to re-measure, `close()` to dismiss. */
@@ -134,7 +136,7 @@ export function openAnchoredPopover(options: AnchoredPopoverOptions, onClosed: (
     root.style.transformOrigin = `${Math.round(at.x - left)}px ${flip ? "100%" : "0"}`;
   };
   // Inside the anchor's window, unless the popover opens upward from a screen-level anchor (see the header comment).
-  const inside = above || options.at ? null : anchor.closest<HTMLElement>(".ui-window");
+  const inside = above || options.at || options.withinWindow === false ? null : anchor.closest<HTMLElement>(".ui-window");
   const placeBox = (): void => {
     if (options.at) { placeAt(options.at); return; }
     const box = anchor.getBoundingClientRect();

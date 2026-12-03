@@ -53,6 +53,10 @@ const FADE = 160;
 
 let serial = 0;
 
+/**
+ * Turns a row into a question in place: the row's label becomes the question with its two answers, and the row's own
+ * content steps aside until the person answers or cancels. Returns a handle to close it from outside.
+ */
 export function mountRowAsk(row: HTMLElement, leaf: HTMLElement, options: RowAskOptions): RowAsk {
   const id = `ui-row-ask-${++serial}`;
   const ask = document.createElement("div");
@@ -71,7 +75,7 @@ export function mountRowAsk(row: HTMLElement, leaf: HTMLElement, options: RowAsk
   const dot = document.createElement("span");
   dot.className = "ui-row-ask-dot";
   dot.setAttribute("aria-hidden", "true");
-  dot.textContent = "·";
+  // Empty on purpose: no middle dot between the two answers (TASTE); the span only keeps the gap.
   const no = document.createElement("button");
   no.type = "button";
   no.className = "ui-row-ask-no";

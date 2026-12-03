@@ -60,7 +60,8 @@ export function enhanceDoc(root: HTMLElement, scroller: HTMLElement | null): () 
 
   const update = (): void => {
     frame = 0;
-    const top = scroller ? scroller.getBoundingClientRect().top : 0;
+    // A header that floats over the scroller is its top padding; the reading line is under it.
+    const top = scroller ? scroller.getBoundingClientRect().top + (Number.parseFloat(getComputedStyle(scroller).paddingTop) || 0) : 0;
     const scrolled = scroller ? scroller.scrollTop : window.scrollY;
     const room = scroller ? scroller.scrollHeight - scroller.clientHeight : document.documentElement.scrollHeight - window.innerHeight;
     let id: string | undefined;

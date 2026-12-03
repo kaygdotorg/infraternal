@@ -4,7 +4,8 @@
  * On demand (D188): the sidebar, the breadcrumb and the window frames need only where a setting lives (`catalog.ts`), so the wording and
  * the rules load with the first Settings window or the first ⌘K, never with the page.
  */
-import { defaultValue, type SettingValue, type ValueSpec } from "../../../../../packages/ui/src/setting-value";
+import { settingDisplay } from "../../../../../packages/ui/src/setting-row";
+import type { SettingValue, ValueSpec } from "../../../../../packages/ui/src/setting-value";
 
 /** One setting with a value that can be changed: it shows its default, its allowed range, a Reset and one line of help. */
 export interface SettingDef {
@@ -30,7 +31,7 @@ export const SETTING_DEFS: Readonly<Record<string, SettingDef>> = Object.fromEnt
       { id: "join-code", title: "Join code lasts", explain: "How long the short code you type after “up” works.", spec: minutes(10, 1, 30), keywords: "up code join" },
       { id: "install-mode", title: "Install for", explain: "Whether a new machine gets infraternal for the whole system or for one user.", spec: { kind: "choice", options: [{ id: "system", label: "System" }, { id: "user", label: "User" }], default: "system" }, keywords: "install mode root rootless" },
       { id: "sign-in-account", title: "Sign in as", explain: "The account used to sign in to a new machine.", spec: { kind: "choice", options: [{ id: "mine", label: "Mine" }, { id: "root", label: "Root" }], default: "mine" }, keywords: "ssh account user login" },
-      { id: "app-windows", title: "App windows", explain: "Stream macOS app windows from connected Macs in this browser.", spec: { kind: "switch", default: true }, keywords: "desktop remote screen share mac app window stream" },
+      { id: "app-windows", title: "Screen sharing", explain: "Show the screens and apps of connected Macs in this browser.", spec: { kind: "switch", default: true }, keywords: "desktop remote screen share mac app window stream" },
       { id: "join-mesh", title: "Join the mesh", explain: "A new machine joins the mesh as soon as it is added.", spec: { kind: "switch", default: true }, keywords: "mesh automatically" },
 { id: "connection-keys", title: "Connection keys", explain: "How often every machine swaps the keys that encrypt mesh traffic (WireGuard).", spec: days(7, 1, 30), keywords: "wireguard rotation rotate encryption" },
       { id: "machine-identity", title: "Machine identity", explain: "How often each machine replaces the key that proves who it is.", spec: days(7, 1, 90), keywords: "identity rotation rotate key" },
@@ -41,4 +42,4 @@ export const SETTING_DEFS: Readonly<Record<string, SettingDef>> = Object.fromEnt
 ] satisfies SettingDef[]).map((d) => [d.id, d]));
 
 /** The value a setting has until something stores another. */
-export const defaultOf = (s: SettingDef): SettingValue => defaultValue(s.spec);
+export const defaultOf = (s: SettingDef): SettingValue => settingDisplay.defaultValue(s.spec);

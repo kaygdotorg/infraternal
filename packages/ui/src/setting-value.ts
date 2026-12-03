@@ -81,11 +81,11 @@ export function formatValue(spec: ValueSpec, value: SettingValue): string {
   return `${minutes} min`;
 }
 
-/** The caption under a row: what the default is and what is allowed. `Default 30 d · allowed 1 to 90 days`. */
+/** The caption under a row: what the default is and what is allowed. `Default 30 d, allowed 1 to 90 days`. */
 export function captionFor(spec: ValueSpec): string {
   const shown = formatValue(spec, defaultValue(spec));
-  if (spec.kind === "duration" || spec.kind === "number") return `Default ${shown} · allowed ${rangeText(spec)}`;
-  if (spec.kind === "text") return `Default ${spec.default} · ${spec.rule}`;
+  if (spec.kind === "duration" || spec.kind === "number") return `Default ${shown}, allowed ${rangeText(spec)}`;
+  if (spec.kind === "text") return `Default ${spec.default}, ${spec.rule}`;
   return `Default ${shown}`;
 }
 

@@ -125,6 +125,10 @@ const familyBudgets: Record<string, { critical?: number; total: number }> = {
   // D329 (#323), measured the same way (identity bytes of every face, rounded up to the next KB plus about 4 KB). None is fetched until chosen.
   "iosevka": { total: 108 * KB },
   "victor-mono": { total: 105 * KB },
+  // One unchanged 22,496-byte face, loaded only with the selected number font.
+  "departure-mono": { total: 24 * KB },
+  // OpenMono has four static faces. The approved subset totals 100,276 bytes.
+  "openmono": { total: 102 * KB },
   "recursive-mono": { total: 76 * KB },
   "martian-mono": { total: 24 * KB },
   "intel-one-mono": { total: 48 * KB },

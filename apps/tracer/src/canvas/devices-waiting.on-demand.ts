@@ -90,7 +90,7 @@ export interface DevicesWaitingInbox {
 }
 
 /** Start the Inbox source: the first ask after the first paint, then on tab returns and a timer. */
-export function createDevicesWaitingInbox(core: CoreScreen, service: DevicesWaitingService, review: (device: WaitingDevice) => void = openApproval): DevicesWaitingInbox {
+export function createDevicesWaitingInbox(core: CoreScreen, service: DevicesWaitingService, review: (device: WaitingDevice) => void = openApproval, pollWhileVisible = true): DevicesWaitingInbox {
   let stopped = false;
   let disposed = false;
   let running: Promise<void> | undefined;
@@ -112,7 +112,7 @@ export function createDevicesWaitingInbox(core: CoreScreen, service: DevicesWait
   })().finally(() => { running = undefined; });
   const askIfVisible = (): void => { if (document.visibilityState === "visible") void refresh(); };
   const first = window.setTimeout(askIfVisible, FIRST_MS);
-  const poll = window.setInterval(askIfVisible, POLL_MS);
+  const poll = pollWhileVisible ? window.setInterval(askIfVisible, POLL_MS) : undefined;
   document.addEventListener("visibilitychange", askIfVisible);
   return {
     refresh,

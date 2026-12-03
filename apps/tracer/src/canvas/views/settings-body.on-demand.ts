@@ -17,6 +17,7 @@ import type { Ctx } from "../context";
 import { el } from "../dom";
 import { EXTENDED_INFO_EVENT, readExtendedInfo, writeExtendedInfo } from "../windows/extended-info";
 import { PROGRAM_COPY_EVENT, readProgramCopy, writeProgramCopy } from "../../program-copy";
+import type { PanelId } from "../settings-rows/catalog";
 
 /** Account- and instance-level panels. Each returns what to run when its window goes away. */
 export interface SettingsSource {
@@ -33,6 +34,12 @@ export interface SettingsSource {
   backing?(settingId: string): import("./settings-outline").SettingBacking | undefined;
   /** Lists of facts and keys for a group of the table (component id, group id); absent: the group has none. */
   data?(component: string, group: string): import("../settings-rows/catalog").GroupData | undefined;
+}
+
+/** Live services used by a Settings panel on either signed-in surface. */
+export interface SettingsPanelContext extends Pick<Ctx, "core" | "toast"> {
+  /** Services already available from the signed-in product session. */
+  readonly adapters: Pick<Ctx["adapters"], "settings" | "appWindows" | "startupHints" | "authority">;
 }
 
 /** The host-connection lock as a Settings group: plain words for the state, and the button only for an administrator while it is locked. */
@@ -60,6 +67,16 @@ function authorityPref(control: AuthorityControl): StatusActionPref {
 
 /** Fills one Settings window (`section`, such as "terminal.hosts") inside `body` and returns the function that tears it down. */
 export function renderSettingsBody(cx: Ctx, section: string, body: HTMLElement): () => void {
+  return mountSettingsPanel(cx, section, body, () => cx.state.currentView === "settings", (pane) => cx.adapters.settings.render(section, pane, cx));
+}
+
+/** Renders a built-in panel from the shared catalog inside either signed-in surface. */
+export function renderCatalogPanel(cx: SettingsPanelContext, section: PanelId, body: HTMLElement, visible: () => boolean): () => void {
+  return mountSettingsPanel(cx, section, body, visible);
+}
+
+/** Mounts a built-in panel or the canvas's legacy source for a custom section. */
+function mountSettingsPanel(cx: SettingsPanelContext, section: string, body: HTMLElement, isVisible: () => boolean, custom?: (pane: HTMLElement) => (() => void) | void): () => void {
   const { core } = cx;
   // Plain names; the technical detail (the percentage) is in each option's subtitle (the plain-names rule).
   const windowSizes: WindowSizesApi = {
@@ -120,12 +137,12 @@ export function renderSettingsBody(cx: Ctx, section: string, body: HTMLElement):
         const stop = renderAccount(pane, { groups: cx.adapters.settings.accountFacts?.() ?? [], statuses: cx.adapters.settings.accountStatuses?.() ?? [], signOut: (anchor) => { askSignOut(anchor, cx.toast); } });
         // Settings windows are prepared off screen. Fetch only when this one comes into view.
         const visible = new IntersectionObserver((entries) => {
-          if (cx.state.currentView === "settings" && entries.some((entry) => entry.isIntersecting)) cx.adapters.settings.accountRefresh?.();
+          if (isVisible() && entries.some((entry) => entry.isIntersecting)) cx.adapters.settings.accountRefresh?.();
         });
         visible.observe(pane);
         return () => { visible.disconnect(); stop(); };
       }
-      default: return cx.adapters.settings.render(section, pane, cx);
+      default: return custom?.(pane);
     }
   })();
   return () => { done?.(); pane.remove(); };

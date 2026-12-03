@@ -139,7 +139,7 @@ let
     outputHashAlgo = "sha256";
     # Refresh this hash when either Bun input changes: a cached fixed output
     # can otherwise retain an older dependency tree without rebuilding it.
-    outputHash = "sha256-P6gdqajvR34Ax5Z7uI3Y7LB5kfFvRD0BKgtCSYJJrnk=";
+    outputHash = "sha256-IfciYUi+uKapANltzI6KZadlrDaEjDYRezA2Gob75RE=";
     dontFixup = true;
   };
   rustupShim = writeShellScriptBin "rustup" ''
@@ -161,12 +161,16 @@ let
     preUnpack = lowerBuildPriority;
     dontConfigure = true;
     dontFixup = true;
+    allowedReferences = [ "out" ];
     postPatch = "patchShebangs .cargo scripts";
     buildPhase = ''
       export CARGO_HOME="$TMPDIR/cargo" CARGO_TARGET_DIR="$TMPDIR/target"
       export CARGO_BUILD_JOBS="$NIX_BUILD_CORES" CARGO_NET_OFFLINE=true
-      mkdir -p "$CARGO_HOME"
-      sed 's|directory = "cargo-vendor-dir"|directory = "${cargoDeps}"|' \
+      # The Rust wrapper maps registry paths under CARGO_HOME to /cargo.
+      # Keep panic locations in the WASM independent of the Nix store.
+      mkdir -p "$CARGO_HOME/registry/src"
+      cp -RL ${cargoDeps} "$CARGO_HOME/registry/src/vendor"
+      sed "s|directory = \"cargo-vendor-dir\"|directory = \"$CARGO_HOME/registry/src/vendor\"|" \
         ${cargoDeps}/.cargo/config.toml > "$CARGO_HOME/config.toml"
       scripts/build-search-wasm "$TMPDIR/search"
     '';
@@ -248,7 +252,11 @@ in stdenv.mkDerivation {
     rm "$TMPDIR/bundle/SHA256SUMS"
     export INFRATERNAL_BUILD_COMMIT=${lib.escapeShellArg revision}
     export INFRATERNAL_BUILD_DATE="$(date -u -d @${toString epoch} +%Y-%m-%dT%H:%M:%S.000Z)"
-    export TRACER_DIST=dist TRACER_SEARCH_ASSETS=${searchWeb}
+    export TRACER_DIST=dist TRACER_SEARCH_ASSETS="$TMPDIR/search-web"
+    # Bun preserves the source directory mode. Compression needs to write
+    # sidecars next to the copied files in dist/search.
+    cp -R ${searchWeb} "$TRACER_SEARCH_ASSETS"
+    chmod -R u+w "$TRACER_SEARCH_ASSETS"
     cp -R ${bunDeps}/node_modules apps/tracer/node_modules
     chmod -R u+w apps/tracer/node_modules
     (cd apps/tracer && bun run build)

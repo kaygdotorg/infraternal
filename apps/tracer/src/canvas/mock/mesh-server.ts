@@ -128,6 +128,10 @@ export class FakeMeshServer implements MeshTransport {
   /** Calls seen, in order (specs read these to prove what the canvas asked for). */
   readonly calls: Array<{ action: string; input: Record<string, unknown> }> = [];
   revision = 1;
+  /** Answer the rule actions (explain, note, preview) and send the starter rule. Off: a server without them. */
+  includeRules = false;
+  /** The note the rule actions read and write; its version starts at 1. */
+  private ruleNote = { markdown: "Reads **dependencies** from the shared cache.", author_name: "owner", edited_at: 1_764_684_720, version: 1 };
   /** Whether the person is the server's owner, who alone may list and change subnet routes. */
   routeOwner = true;
   private routes: FakeRoute[];
@@ -181,6 +185,7 @@ export class FakeMeshServer implements MeshTransport {
     return {
       revision: this.revision,
       ...(this.includeAccess ? { access: { view: this.access.view, manage_grants: this.access.manageGrants } } : {}),
+      ...(this.includeRules ? { starter_rule: { kind: "starter", open: false } } : {}),
       nodes: slice(nodes, 0),
       tags: slice(tags, nodes.length),
       grants: slice(grants, nodes.length + tags.length),
@@ -377,6 +382,20 @@ export class FakeMeshServer implements MeshTransport {
   /** A host name for a rename (the server's host rule is wider than a grant name's; this fake only bounds it). */
   private hostName(v: unknown): string { if (typeof v !== "string" || !v || v.length > 200) throw new ActionRefused(undefined, "invalid input"); return v; }
 
+  /** The rule actions, in the shapes the Access pages read. */
+  private ruleAnswer(action: string, input: Record<string, unknown>): Record<string, unknown> {
+    const points = (...texts: string[]): { text: string }[] => texts.map((text) => ({ text }));
+    switch (action) {
+      case "mesh.rule.explain": return { edit_stamp: 1, note: this.ruleNote, points: points("build-01 can reach nix-cache on every port.", "1 live connection uses this rule.") };
+      case "mesh.rule.note.edit":
+        if (input.expected_version !== this.ruleNote.version) throw new ActionRefused(undefined, "conflict");
+        this.ruleNote = { ...this.ruleNote, markdown: String(input.markdown), version: this.ruleNote.version + 1 };
+        return this.respond({});
+      case "mesh.rule.preview": return { revision: this.revision, points: points("build-01 loses access to nix-cache."), pairs: [{ points: points("1 live connection ends.") }] };
+      default: throw new ActionRefused(undefined, "unknown action");
+    }
+  }
+
   /** Answers one action, or throws the refusal the server would send. */
   private answer(action: string, input: Record<string, unknown>): Record<string, unknown> {
     if (this.state === "error") throw new Error("connection lost");
@@ -387,6 +406,7 @@ export class FakeMeshServer implements MeshTransport {
       return this.page(c && typeof c.revision === "number" && typeof c.offset === "number" ? { revision: c.revision, offset: c.offset } : undefined, this.pageSize);
     }
     if (action.startsWith("mesh.route.")) return this.routeAnswer(action, input);
+    if (this.includeRules && action.startsWith("mesh.rule.")) return this.ruleAnswer(action, input);
     if (!this.access.manageGrants) throw new ActionRefused(undefined, "forbidden");
     switch (action) {
       case ACTION.create: {

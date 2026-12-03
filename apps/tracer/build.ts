@@ -63,6 +63,10 @@ await Promise.all([
   cp("style.css", `${dist}/style.css`),
   cp("auth.css", `${dist}/auth.css`),
   cp("canvas.css", `${dist}/canvas.css`),
+  cp("shell.css", `${dist}/shell.css`),
+  cp("shell-tokens.css", `${dist}/shell-tokens.css`),
+  cp("shell-workspaces.css", `${dist}/shell-workspaces.css`),
+  cp("../../packages/ui/shell.css", `${dist}/ui-shell.css`),
   cp("clusters.css", `${dist}/clusters.css`),
   cp("mesh.css", `${dist}/mesh.css`),
   cp("sessions.css", `${dist}/sessions.css`),
@@ -101,8 +105,16 @@ const entryName = names.get("main.js")!;
 // The bundler's lists name the entry `main.js`; follow the rename so the chunk classes and the preload hints are about real files.
 /** The bundler's outputs with the entry under its hashed name. */
 const outputs = Object.fromEntries(Object.entries((build as unknown as { metafile: { outputs: Record<string, MetaOutput> } }).metafile.outputs).map(([path, out]) => [path.replace(/^\.\/main\.js$/, `./${entryName}`).replace(/^main\.js$/, entryName), out]));
-/** The first screen and deferred assets, grouped for the transfer budget (D188). */
+/** The transfer gate reads this list of first-screen and deferred chunks (D188). */
 const classes = classifyChunks(outputs);
+// Splitting the Paper texture can leave an empty Bun chunk with no importers.
+// Drop only unreachable empty files. The transfer gate still rejects any unclassified code.
+/** All runtime chunks known to the transfer gate. */
+const classified = new Set([...classes.critical, ...classes.deferred, ...classes.onDemand]);
+for (const output of build.outputs) {
+  const name = output.path.split("/").at(-1)!;
+  if (output.size === 0 && /^chunk-[0-9a-z]{8}\.js$/.test(name) && !classified.has(name)) await rm(output.path);
+}
 // The generated binding is loaded by name from the worker after its first request.
 classes.onDemand.push(SEARCH_LOADER_PATH);
 await Bun.write(`${dist}/chunks.json`, JSON.stringify(classes, null, 1));

@@ -39,6 +39,8 @@ export interface MeshLayout {
 export interface MeshData {
   /** Changes whenever the mesh does; a cache of anything derived from it is valid while this stays. */
   version: number;
+  /** Whether the coordinator’s visible starter rule adds whole-mesh reach (D425). */
+  starterOpen?: boolean;
   nodes: ReadonlyMap<string, WireNode>;
   /** Tag name (no prefix) to member host names. */
   tags: Readonly<Record<string, readonly string[]>>;

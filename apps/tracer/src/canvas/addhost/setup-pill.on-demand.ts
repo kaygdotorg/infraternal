@@ -37,7 +37,7 @@ export interface SetupSource {
 
 /** What `bindSetupPill` needs: the window's card, the host, and the source of setup events. `from` and `tickHold` only shape the animation. */
 export interface SetupPillOptions {
-  card: WindowCard;
+  card: Pick<WindowCard, "root" | "pill">;
   /** What the person calls the host, for the popover's words. */
   host: string;
   hostId: string;

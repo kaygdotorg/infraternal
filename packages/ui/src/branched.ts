@@ -2,7 +2,7 @@
 import { ICON_DETACHED, icon } from "./icons";
 import { onDoubleActivate } from "./double-activate";
 
-import { cssPx } from "./ui-scale";
+import { cssPx, UI_SIZE_EVENT } from "./ui-scale";
 import { triggeredByKeyboard } from "./input-source";
 import { EASE_OUT } from "./motion";
 /** One selectable leaf or group caption inside a branched sidebar section. */
@@ -10,6 +10,8 @@ export interface BranchLeaf {
   id: string;
   label: string;
   glyph?: string;
+  /** A semantic line mark. When supplied, session state remains a separate badge. */
+  line?: string;
   meta?: string;
   disabled?: boolean;
   /**
@@ -34,16 +36,21 @@ export interface BranchLeaf {
   renameLabel?: string;
 }
 
+/** A section of the tree: its head and the leaves under it. */
 export interface BranchSection {
   id: string;
   label: string;
   /** Optional single-colour detected-platform mark (for example, a Simple Icons path). */
   icon?: { path: string; viewBox?: string };
+  /** A semantic line mark for this section. */
+  line?: string;
   meta?: string;
   live?: boolean;
   open?: boolean;
   disabled?: boolean;
   leaves: BranchLeaf[];
+  /** The head opens a place of its own, so it can be pressed with no leaf under it. */
+  goes?: boolean;
 }
 
 export interface BranchedOptions {
@@ -82,6 +89,19 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string): H
   return node;
 }
 
+/** Gives every semantic tree mark the same leading cell. */
+function lineMark(paths: string, state?: BranchLeaf["state"]): HTMLElement {
+  const mark = el("span", "bm-icon bm-line-mark");
+  mark.setAttribute("aria-hidden", "true");
+  mark.innerHTML = icon(paths);
+  if (state) {
+    const badge = el("span", "ui-state-dot bm-line-state");
+    badge.dataset.state = state;
+    mark.append(badge);
+  }
+  return mark;
+}
+
 /** Builds one section of the tree (its header, branch drawing and rows, with a host caption's quiet note where the leaf has one). A `div`: a `section` element may not carry the treeitem role. */
 function makeSection(section: BranchSection): HTMLElement {
   const root = el("div", "bm-sec");
@@ -93,14 +113,15 @@ function makeSection(section: BranchSection): HTMLElement {
 
   const head = el("button", "bm-head");
   head.type = "button";
-  head.disabled = section.disabled || section.leaves.length === 0;
+  head.disabled = section.disabled || (section.leaves.length === 0 && !section.goes);
   head.setAttribute("aria-label", `${section.label}${section.meta ? `, ${section.meta}` : ""}`);
   if (section.live) {
     const dot = el("span", "dot live");
     dot.setAttribute("aria-hidden", "true");
     head.append(dot);
   }
-  if (section.icon) {
+  if (section.line) head.append(lineMark(section.line));
+  else if (section.icon) {
     const icon = el("span", "bm-icon");
     icon.setAttribute("aria-hidden", "true");
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -138,6 +159,7 @@ function makeSection(section: BranchSection): HTMLElement {
       if (leaf.id) {
         const name = el("span", "bm-label");
         name.textContent = leaf.label;
+        if (leaf.line) caption.append(lineMark(leaf.line));
         caption.append(name);
         // A quiet note after the host's name (why it cannot connect), in the same place a leaf's note sits.
         if (leaf.meta) { const note = el("span", "bm-meta"); note.textContent = leaf.meta; caption.append(note); caption.setAttribute("aria-label", `${leaf.label}, ${leaf.meta}`); }
@@ -177,7 +199,7 @@ function makeSection(section: BranchSection): HTMLElement {
       leafMeta.setAttribute("aria-label", DETACHED_NAME);
       leafMeta.innerHTML = icon(ICON_DETACHED);
     } else leafMeta.textContent = leaf.meta ?? "";
-    button.append(glyph, label);
+    button.append(leaf.line ? lineMark(leaf.line, leaf.state) : glyph, label);
     if (leaf.mark) {
       const mark = el("span", "ui-mark");
       mark.dataset.mark = leaf.mark;
@@ -217,11 +239,19 @@ export function branchedMenu(
 
   const marker = host.querySelector<HTMLElement>(".bm-marker")!;
   let active = opts.active;
+  /** Where the marker stands ("" when it is hidden). */
+  let markerAt: string | undefined;
   let disposed = false;
 
   const drawOn = new WeakMap<SVGPathElement, Animation>();
+  // The curve's radius and the stub to the row: `--bm-radius` and `--bm-stub` for a tree with a narrower indent.
+  let radius = RADIUS, stub = STUB;
+  /** The tree's three lengths, resolved once per UI size: resolving one puts a probe in the page and lays it out. */
+  let lengths: { x: number } | undefined;
+  /** What each section was last drawn from: a layout that changes nothing writes nothing (a sidebar drag asks once per frame). */
+  const drawnFrom = new WeakMap<HTMLElement, string>();
   const pathFor = (x: number, center: number): string =>
-    `M ${x} 0 V ${center - RADIUS} Q ${x} ${center} ${x + RADIUS} ${center} H ${x + RADIUS + STUB}`;
+    `M ${x} 0 V ${center - radius} Q ${x} ${center} ${x + radius} ${center} H ${x + radius + stub}`;
 
   /**
    * Two passes, so the browser lays out once: every measurement first (widths, heights, row offsets,
@@ -230,14 +260,13 @@ export function branchedMenu(
    */
   function layout(animate: boolean): void {
     if (disposed) return;
-    let branchX: number | undefined;
     const sections = [...host.querySelectorAll<HTMLElement>(".bm-sec")].map((section) => {
       const list = section.querySelector<HTMLElement>("ul")!;
       const leaves = [...list.querySelectorAll<HTMLElement>(".bm-leaf")];
-      branchX ??= cssPx(list, "--bm-x", 0);
-      const x = branchX;
+      if (!lengths) { radius = cssPx(list, "--bm-radius", RADIUS); stub = cssPx(list, "--bm-stub", STUB); lengths = { x: cssPx(list, "--bm-x", 0) }; }
+      const { x } = lengths;
       return {
-        section, list, leaves, x, width: list.offsetWidth, height: list.offsetHeight,
+        section, list, leaves, x, height: list.offsetHeight,
         centers: leaves.map((leaf) => leaf.parentElement!.offsetTop + leaf.parentElement!.offsetHeight / 2),
       };
     });
@@ -246,18 +275,22 @@ export function branchedMenu(
     const headMetrics = [...heads].map((head) => ({ head, top: head.offsetTop + (head.offsetParent as HTMLElement).offsetTop, height: head.offsetHeight }));
     const markerHeight = marker.offsetHeight;
 
-    for (const { section, leaves, x, width, height, centers } of sections) {
+    for (const { section, leaves, x, height, centers } of sections) {
       const svg = section.querySelector<SVGSVGElement>(".bm-branches")!;
       const dim = svg.querySelector<SVGGElement>(".bm-dim")!;
       const lit = svg.querySelector<SVGPathElement>(".bm-lit")!;
-      svg.setAttribute("width", String(width));
+      const from = [height, x, radius, stub, active, ...centers].join();
+      if (drawnFrom.get(section) === from) continue;
+      drawnFrom.set(section, from);
+      // The box ends where the drawing ends (and the stroke's half width), so the tree's width does not matter to it.
+      svg.setAttribute("width", String(Math.ceil(x + radius + stub + 2)));
       svg.setAttribute("height", String(height));
       // One path for the whole group: a stroke is composited once however much its subpaths overlap. One path per leaf,
       // each running from the top, stacked their translucent strokes, so the line was opaque at the top of a long list
       // and faded toward its end. The vertical run is drawn once, to the last connector; each leaf adds only its curve.
       const dimPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
       dimPath.setAttribute("d", centers.length
-        ? `M ${x} 0 V ${centers.at(-1)! - RADIUS} ${centers.map((center) => `M ${x} ${center - RADIUS} Q ${x} ${center} ${x + RADIUS} ${center} H ${x + RADIUS + STUB}`).join(" ")}`
+        ? `M ${x} 0 V ${centers.at(-1)! - radius} ${centers.map((center) => `M ${x} ${center - radius} Q ${x} ${center} ${x + radius} ${center} H ${x + radius + stub}`).join(" ")}`
         : "");
       dim.replaceChildren(dimPath);
       const mineIndex = leaves.findIndex((leaf) => leaf.dataset.id === active);
@@ -282,10 +315,13 @@ export function branchedMenu(
     // The current section changed above; its head is the marker's row (positions were read before).
     const current = sections.find(({ section }) => section.classList.contains("is-current"));
     const currentHead = current ? headMetrics.find(({ head }) => head.parentElement === current.section) : undefined;
+    const at = currentHead ? `translateY(${Math.round(currentHead.top + (currentHead.height - markerHeight) / 2)}px)` : "";
+    if (at === markerAt) return;
+    markerAt = at;
     marker.style.opacity = currentHead ? "1" : "0";
     if (currentHead) {
       marker.style.transition = animate && !reduced() ? `transform 280ms ${EASE_OUT}` : "none";
-      marker.style.transform = `translateY(${Math.round(currentHead.top + (currentHead.height - markerHeight) / 2)}px)`;
+      marker.style.transform = at;
     }
   }
 
@@ -322,7 +358,18 @@ export function branchedMenu(
   }
 
   // Observe folds as well as the host so branch geometry stays aligned after a fold toggles.
-  const observer = new ResizeObserver(() => layout(false));
+  // Only heights move the branches (rows do not wrap): a drag of the sidebar's edge, which changes widths alone, draws nothing.
+  const heights = new WeakMap<Element, number>();
+  const observer = new ResizeObserver((entries) => {
+    let moved = false;
+    for (const { target, contentRect } of entries) {
+      if (heights.get(target) === contentRect.height) continue;
+      heights.set(target, contentRect.height);
+      moved = true;
+    }
+    if (moved) layout(false);
+  });
+  window.addEventListener(UI_SIZE_EVENT, () => { lengths = undefined; }, { signal: abort.signal });
   observer.observe(host);
   for (const fold of host.querySelectorAll<HTMLElement>(".bm-fold")) observer.observe(fold);
 

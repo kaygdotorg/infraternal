@@ -9,6 +9,11 @@ import { TICK_PATH } from "./tick";
 export const ICONS = {
   search: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/>',
   views: '<rect x="3.5" y="4" width="17" height="6" rx="2"/><rect x="3.5" y="14" width="7.5" height="6" rx="2"/><rect x="14" y="14" width="6.5" height="6" rx="2"/>',
+  restart: '<path d="M19.5 12a7.5 7.5 0 1 1-2.4-5.5"/><path d="M19.5 4.5v4h-4"/>',
+  wider: '<path d="M4 12h16M8 8l-4 4 4 4M16 8l4 4-4 4"/>',
+  narrower: '<path d="M3 12h6M21 12h-6M6 9l3 3-3 3M18 9l-3 3 3 3"/>',
+  up: '<path d="m5 15 7-7 7 7"/>',
+  down: '<path d="m5 9 7 7 7-7"/>',
   previous: '<path d="M15 5l-7 7 7 7"/>',
   next: '<path d="M9 5l7 7-7 7"/>',
   // The canvas: a rounded plane with the dots of its backdrop. The canvas lock toggle draws it, and adds the lock badge when on.
@@ -26,6 +31,14 @@ export const ICONS = {
   newRight: '<rect x="3.5" y="4.5" width="8" height="15" rx="2.5"/><path d="M17 9.5v5M14.5 12h5"/>',
   newBelow: '<rect x="4.5" y="3.5" width="15" height="8" rx="2.5"/><path d="M12 16.5v5M9.5 19h5"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  /** A window of its own, beside the one it came from. */
+  window: '<rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M12 9v6M9 12h6"/>',
+  /** A copied address. */
+  link: '<path d="M10 14a4 4 0 0 0 5.7 0l2.8-2.8a4 4 0 0 0-5.7-5.7L11.5 6.8"/><path d="M14 10a4 4 0 0 0-5.7 0l-2.8 2.8a4 4 0 0 0 5.7 5.7l1.3-1.3"/>',
+  /** Who may reach what: the access rules. */
+  shield: '<path d="M12 3.5 5 6.2v5.1c0 4.4 2.9 7.8 7 9.2 4.1-1.4 7-4.8 7-9.2V6.2z"/><path d="m9 12 2.2 2.2L15.2 10"/>',
+  /** Settings for people who work on the app. */
+  code: '<path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 5l-4 14"/>',
   // A caution triangle: a failure or a lost connection (the shared toast shows it for its error tone).
   warning: '<path d="M10.3 4.6 2.9 17.5A2 2 0 0 0 4.6 20.5h14.8a2 2 0 0 0 1.7-3L13.7 4.6a2 2 0 0 0-3.4 0z"/><path d="M12 9.5v4M12 17h.01"/>',
   sidebar: '<rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M9.5 4.5v15"/>',
@@ -33,6 +46,10 @@ export const ICONS = {
   // Open the whole thing: two corner arrows pointing out (the "?" preview's expand icon, #304).
   expandPage: '<path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/>',
   expand: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
+  // Back from a maximised window to its place: the corner arrows pointing in.
+  restore: '<path d="M4 9.5h5.5V4M20 14.5h-5.5V20M14.5 4v5.5H20M9.5 20v-5.5H4"/>',
+  // Every key goes to the thing in the window.
+  keyboard: '<rect x="3" y="6" width="18" height="12" rx="3"/><path d="M7 10h.01M11 10h.01M15 10h.01M8 14h8"/>',
   // Settings: the gear of the sidebar footer and of the profile menu.
   gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v0a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/>',
   // Sign out: a door with an arrow leaving it. Used by the profile menu and the Account section.

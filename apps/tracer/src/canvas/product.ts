@@ -15,6 +15,7 @@ import { mountToast } from "../../../../packages/ui/src/toast";
 import { ICON_INFO, ICON_PAUSE } from "../../../../packages/ui/src/icons";
 import type { StatusActionPref } from "../../../../packages/ui/src/settings-panels";
 import type { SettingsSource } from "./views/settings-body.on-demand";
+import type { ScopedApproval } from "../action-approval.on-demand";
 import { onDemand, whenIdle } from "../on-demand";
 import { ensureHostMarks, hostPlatformFromOs, type HostPlatform } from "../../../../packages/ui/src/host-icons";
 import { setLinkRoundTrip } from "../../../../packages/ui/src/window-card";
@@ -52,6 +53,10 @@ import { createRowsDocs } from "./settings-rows/docs-adapter";
 import { createProductRows } from "./settings-rows/product-source";
 
 import type { CanvasStore } from "./model/store";
+import { FORMAT, VERSION, type CanvasDocument } from "./model/schema";
+import type { ConnectionSnapshot } from "../shell/sections/connection";
+import type { HostSetupHandoffs } from "../shell/sections/add-host.on-demand";
+import type { EncryptedWorkspaceBinding } from "../shell/workspaces";
 import { watchPendingNotice } from "./pending-notice";
 import { mountStartupNotice, startupProblem, watchStartup } from "./startup-notice";
 import { TAKEOVER_COPY, watchTakeover } from "./takeover-notice";
@@ -61,6 +66,12 @@ const HOSTS_FALLBACK_MS = 2000;
 
 /** Startup options for {@link mountProductCanvas}: host identity, account scope, hooks and deferred-style guard. */
 export interface ProductCanvasOptions {
+  /** The user explicitly enabled the signed-in app shell on this device. */
+  showShell?: boolean;
+  /** A new request link is held only by this signed-in shell. */
+  approval?: ScopedApproval;
+  /** Optional workspace binding derived by the authenticated account lifetime. */
+  workspace?: EncryptedWorkspaceBinding;
   /** The phone toolbar, already loaded alongside the rest of the signed-in screen. */
   phoneContext?: CanvasOptions["phoneContext"];
   /** Isolated preview documents never use the production transport. */
@@ -86,8 +97,9 @@ export interface ProductCanvasOptions {
   person?: { name: string; username: string };
 }
 
+/** The active signed-in surface, its live services and its teardown. */
 export interface ProductCanvas {
-  readonly canvas: CanvasController;
+  readonly canvas?: CanvasController;
   readonly sessions: LiveSessions;
   readonly connection: MuxConnection;
   dispose(): void;
@@ -101,6 +113,13 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   // name, so only root (execution uid 0) can be named; any other account shows the host alone until the server says it.
   const embedded: { name: string; user?: string; os?: HostPlatform } = { name: options.host.name };
   let canvasReady: (() => void) | undefined, osAsked = false;
+  let shellLink: ConnectionSnapshot = { status: "connecting" };
+  const linkListeners = new Set<() => void>();
+  /** Only live transport observations are reported to the Connection page. */
+  const updateShellLink = (snapshot: ConnectionSnapshot): void => {
+    shellLink = snapshot;
+    for (const listener of linkListeners) listener();
+  };
   // Until the layout arrives the page shows only the core screen's placeholder pane; if the first connection cannot be
   // made, this says why in that pane instead of leaving it blank (#523). It ends on the first welcome.
   const startup = watchStartup(mountStartupNotice(core.panes.querySelector<HTMLElement>(".pane-card") ?? core.panes, () => connection.connectNow()));
@@ -143,6 +162,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     ...(options.onRecoveryCompleted ? { onRecoveryCompleted: options.onRecoveryCompleted } : {}),
     onConnectionChange: (connected) => {
       core.setConnection(connected);
+      if (options.showShell) updateShellLink({ status: connected ? "connected" : "offline", ...(connected ? { path: "Via coordinator" } : {}) });
       const skipSessionCheck = sessionKnownValid;
       sessionKnownValid = false;
       if (!connected && !skipSessionCheck) options.onSessionCheck?.();
@@ -159,7 +179,15 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   });
   // The details source is loaded on a pill press, so keep the last sample for its first read.
   let roundTrip: number | undefined;
-  const offRoundTrip = connection.onRoundTrip((ms) => { roundTrip = ms; core.setRoundTrip(ms); setLinkRoundTrip(ms); });
+  const offRoundTrip = connection.onRoundTrip((ms) => {
+    roundTrip = ms;
+    core.setRoundTrip(ms);
+    setLinkRoundTrip(ms);
+    if (options.showShell) {
+      const { status, path } = shellLink;
+      updateShellLink({ status, ...(path ? { path } : {}), ...(ms !== undefined ? { roundTrip: ms } : {}) });
+    }
+  });
   // More windows than one socket takes (the server allows 32 attachments per socket) open on further sockets.
   const pool = new ConnectionPool(connection);
   const inventory = createLiveInventory({
@@ -206,7 +234,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
       }
     }
   });
-  const store = options.previewStore ?? new ServerCanvasStore(connection, options.accountId, (definitive, _delayed, capacity) => {
+  const store: CanvasStore = options.previewStore ?? new ServerCanvasStore(connection, options.accountId, (definitive, _delayed, capacity) => {
     if (disposed) return;
     if (capacity) core.toast.show({ message: "This tab has too many unsaved layout changes. Connect before making more.", tone: "error", duration: 0 });
     else if (definitive) core.toast.show({ message: "That layout change was not saved. The saved layout is back.", tone: "error", duration: 5000 });
@@ -238,11 +266,11 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   let addHostMount: Promise<AddHost | undefined> | undefined;
   const mountAddHostNow = (): Promise<AddHost | undefined> => addHostMount ??= onDemand(() => import("./addhost/mount.on-demand")).then((m) => {
     if (disposed) return undefined;
-    const mounted = m.mountAddHost(core, { service: loadProvisioning, cx: () => canvas.cx, sessions, inventory, setupPendingHostIds, removal, applyIdentities: (hosts) => applyIdentities(hosts) });
+    const mounted = m.mountAddHost(core, { service: loadProvisioning, cx: () => canvas!.cx, sessions, inventory, setupPendingHostIds, removal, applyIdentities: (hosts) => applyIdentities(hosts) });
     core.refreshPalette();
     return mounted;
   }, (error: unknown) => { addHostMount = undefined; throw error; });
-  whenIdle(() => { void mountAddHostNow().catch(() => undefined); }, 1000);
+  if (!options.showShell) whenIdle(() => { void mountAddHostNow().catch(() => undefined); }, 1000);
   const addHost = {
     open(): void { void mountAddHostNow().then((mounted) => mounted?.open(), () => core.toast.show({ message: "The add-host flow couldn't load. Check your connection and try again." })); },
     dispose(): void { void addHostMount?.then((mounted) => mounted?.dispose(), () => undefined); },
@@ -259,7 +287,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   let accessLeftDisposed = false;
   whenIdle(() => {
     void onDemand(() => import("./access-left.on-demand")).then((module) => {
-      if (!accessLeftDisposed) accessLeft = module.createAccessReportInbox(core, module.serverAccessReports(), (listener) => sessions.onChange(listener));
+      if (!accessLeftDisposed) accessLeft = module.createAccessReportInbox(core, module.serverAccessReports(), (listener) => sessions.onChange(listener), !options.showShell);
     }).catch(() => undefined);
   }, 1000);
   const disposeAccessLeft = (): void => { accessLeftDisposed = true; accessLeft?.dispose(); };
@@ -269,10 +297,12 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   let waitingDisposed = false;
   whenIdle(() => {
     void onDemand(() => import("./devices-waiting.on-demand")).then((module) => {
-      if (!waitingDisposed) waiting = module.createDevicesWaitingInbox(core, module.serverDevicesWaiting());
+      if (!waitingDisposed) waiting = module.createDevicesWaitingInbox(core, module.serverDevicesWaiting(), undefined, !options.showShell);
     }).catch(() => undefined);
   }, 1000);
   const disposeWaiting = (): void => { waitingDisposed = true; waiting?.dispose(); };
+  /** Refresh the experimental shell's inbox from user and transport events. */
+  const refreshInbox = (): void => { void accessLeft?.refresh(); void waiting?.refresh(); };
   let welcomedOnce = false;
   const offAuthorityWelcome = connection.onWelcome(() => {
     // A restart can lock the CA while this page retains its old unlocked state.
@@ -282,7 +312,11 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   });
   let readyRemoval: import("./context").Adapters["hostRemoval"];
   const removal: NonNullable<import("./context").Adapters["hostRemoval"]> = { label: () => readyRemoval?.label(), forget: (id, name, anchor, returnFocus) => readyRemoval?.forget?.(id, name, anchor, returnFocus), remove: (id, name, anchor, returnFocus, confirmed) => readyRemoval?.remove(id, name, anchor, returnFocus, confirmed) ?? Promise.resolve({ state: "refused" as const, message: "Host removal is still loading. Try again in a moment." }) };
-  const offStartup = connection.onWelcome(() => startup.welcomed());
+  const offStartup = connection.onWelcome(() => {
+    startup.welcomed();
+    if (options.showShell) updateShellLink({ status: "connected", path: "Via coordinator" });
+  });
+  let canvas: CanvasController | undefined;
   const saved = await store.load();
   offStartup();
   startup.dispose();
@@ -291,6 +325,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   void onDemand(() => import("./host-removal.on-demand")).then((module) => module.createHostRemoval(core, (id) => {
     setupPendingHostIds.delete(id);
     sessions.forgetHost(id);
+    if (!canvas) return;
     for (const view of canvas.cx.views.values()) for (const rec of [...view.wins.values()]) if (rec.model.hostId === id) canvas.cx.win.close(rec);
     canvas.flush();
   })).then((adapter) => { readyRemoval = adapter; });
@@ -303,10 +338,13 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   }
   // Positions the person pinned in the Mesh graph come back from the canvas document (D180).
   const savedMesh = saved?.views.find((v) => v.id === "mesh");
-  const mesh = createLazyMeshApi({ transport: connectionTransport(connection), pins: savedMesh?.layout.type === "graph" ? savedMesh.layout.pinned : {} });
+  const mesh = createLazyMeshApi({
+    transport: connectionTransport(connection, options.showShell ? "welcome" : "terminal"),
+    pins: savedMesh?.layout.type === "graph" ? savedMesh.layout.pinned : {},
+  });
   // A saved layout with a group needs the grouped module before its views are built (D212). Any other canvas starts the
   // fetch in createCanvas and does not wait for it.
-  if (saved && docHasGroups(saved)) await loadGroups();
+  if (!options.showShell && saved && docHasGroups(saved)) await loadGroups();
   // The account model and the Settings → Account rows are their own chunk (#330): they stay out of the critical class. It is
   // fetched with the card's code once the canvas is up, or at once when Settings → Account opens first. The shell rows below
   // are all that Settings needs synchronously: a row whose text is still undefined stays hidden and draws when the chunk lands.
@@ -352,25 +390,104 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   const productRows = createProductRows(() => options.peopleAdmin !== false, {
     call: (actionId, input) => connection.call(actionId, input),
     confirmAndReconnect: () => confirmAndReconnect(),
-  }, options.peopleAdmin === true);
+  }, options.peopleAdmin === true, !options.showShell);
   // Desktop streams and their icon calls have their own lazy socket. A video
   // frame already queued in TCP cannot hold a terminal reply behind it.
   const appWindows = createAppWindowsAdapter(connection, () => new MuxConnection({
     desktop: () => true,
     ...(options.sessionIncarnation ? { sessionIncarnation: options.sessionIncarnation } : {}),
   }));
-  const canvas = createCanvas(core, {
+  const settings: SettingsSource = { sections: [], ...productRows, ...(accountStatuses ? { accountStatuses, accountRefresh: () => {
+    void loadAccount().then((session) => session.model.refresh?.()).catch(() => undefined);
+  } } : {}) };
+  if (options.showShell) {
+    const bridge = lookBridge();
+    let lookDocument: CanvasDocument = store.current?.() ?? saved ?? { format: FORMAT, version: VERSION, revision: 0, views: [] };
+    // Workspaces have their own store. Submit only a look edit against the latest canvas projection.
+    const offLookEdit = bridge?.onChange(() => {
+      const look = bridge.snapshot();
+      if (!look) return;
+      const before = store.current?.() ?? lookDocument;
+      lookDocument = { ...before, look };
+      void store.save(lookDocument, undefined, before);
+    });
+    /** Apply the journal projection and confirm it only once the store has no pending edits. */
+    const readLook = (): void => {
+      lookDocument = store.current?.() ?? lookDocument;
+      bridge?.apply(lookDocument.look);
+      if (store.pending !== true) bridge?.confirmed(lookDocument.look);
+    };
+    const offLookRead = store.subscribe(readLook);
+    readLook();
+    /** The experimental frame uses the existing connection, with independent teardown. */
+    const release = (): void => {
+      disposed = true;
+      offLookEdit?.();
+      offLookRead();
+      store.dispose?.();
+      offShellWelcome();
+      offHosts?.();
+      disposeTakeover(); offPending?.(); pendingWatch.dispose(); pendingNotice.dispose();
+      offRoundTrip(); offSessionInventory(); offAuthorityWelcome(); authority.dispose();
+      disposeAccessLeft(); disposeWaiting(); startupHints.dispose();
+      appWindows.dispose(); mesh.dispose(); inventory.dispose(); sessions.dispose(); pool.dispose(); connection.dispose();
+      linkListeners.clear(); setupPendingHostIds.clear();
+    };
+    startHosts = () => {
+      if (disposed || hostsStarted) return;
+      hostsStarted = true;
+      void import("./sessions/hosts").then(({ syncAdmittedHosts }) => {
+        if (disposed) return;
+        offHosts = syncAdmittedHosts(connection, { replaceHosts(hosts) {
+          for (const host of hosts) setupPendingHostIds.delete(host.id);
+          sessions.replaceHosts(hosts, [...setupPendingHostIds]);
+        } });
+      }, () => { hostsStarted = false; });
+    };
+    const offShellWelcome = connection.onWelcome(() => {
+      updateShellLink({ status: "connected", path: "Via coordinator" });
+      startHosts();
+      refreshInbox();
+    });
+    let dropStyles: (() => void) | undefined;
+    try {
+      const { mountProductShell, loadShellStyles } = await onDemand(() => import("../shell/product.on-demand"));
+      dropStyles = await loadShellStyles();
+      if (options.isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
+      const setupHandoffs: HostSetupHandoffs = new Map();
+      const shell = await mountProductShell({
+        core, connection, mesh, peopleAdmin: options.peopleAdmin === true,
+        ...(options.approval ? { approval: options.approval } : {}),
+        ...(options.person ? { person: options.person } : {}),
+        ...(options.workspace ? { workspace: options.workspace } : {}),
+        console: { sessions, inventory, authority, appWindows, setupHandoffs },
+        addHosts: { core, sessions, setupPendingHostIds, setupHandoffs, removal },
+        settings: { settings, appWindows, startupHints, authority }, rows: productRows, refreshInbox,
+        connectionSource: {
+          read: () => shellLink,
+          subscribe(listener) { linkListeners.add(listener); return () => linkListeners.delete(listener); },
+        },
+      }, options.isCurrent);
+      return { sessions, connection, dispose() { shell.dispose(); dropStyles?.(); release(); } };
+    } catch (error) {
+      dropStyles?.();
+      release();
+      throw error;
+    }
+  }
+  const mountedCanvas = createCanvas(core, {
     ...(options.phoneContext ? { phoneContext: options.phoneContext } : {}),
-    adapters: { teach: (hint) => teachOnce(options.accountId, hint), sessions, activeTerminal: () => sessions.activeClient(), inventory, details, store, ...(lookBridge() ? { look: lookBridge()! } : {}), settings: { sections: [], ...productRows, ...(accountStatuses ? { accountStatuses, accountRefresh: () => { void loadAccount().then((session) => session.model.refresh?.()).catch(() => undefined); } } : {}) }, mesh, docs: createRowsDocs(() => docs), hostRemoval: removal, addHost: () => addHost.open(), authority, appWindows, startupHints },
+    adapters: { teach: (hint) => teachOnce(options.accountId, hint), sessions, activeTerminal: () => sessions.activeClient(), inventory, details, store, ...(lookBridge() ? { look: lookBridge()! } : {}), settings, mesh, docs: createRowsDocs(() => docs), hostRemoval: removal, addHost: () => addHost.open(), authority, appWindows, startupHints },
     float: false,
     persisted: (id) => id !== "settings",
   });
+  canvas = mountedCanvas;
   // The docs: a Docs view with a window per page, and searchable in the palette (#302).
-  const docs = installDocsSource(core, canvas.cx);
-  canvasReady = () => canvas.cx.win.setHostIdentity({ host: embedded.name }, { ...(embedded.os ? { os: embedded.os } : {}), ...(embedded.user ? { user: embedded.user } : {}) });
+  const docs = installDocsSource(core, mountedCanvas.cx);
+  canvasReady = () => mountedCanvas.cx.win.setHostIdentity({ host: embedded.name }, { ...(embedded.os ? { os: embedded.os } : {}), ...(embedded.user ? { user: embedded.user } : {}) });
   // Remote hosts: every open window of a host takes what the list says, whenever the list says it.
   const applyIdentities = (hosts: readonly { id: string; name: string; user?: string; os?: HostPlatform }[]): void => {
-    for (const h of hosts) canvas.cx.win.setHostIdentity({ host: h.name, hostId: h.id }, { ...(h.os ? { os: h.os } : {}), user: h.user });
+    for (const h of hosts) mountedCanvas.cx.win.setHostIdentity({ host: h.name, hostId: h.id }, { ...(h.os ? { os: h.os } : {}), user: h.user });
   };
   const resolve = (target: DocTarget, windowId: string): Partial<WindowModel> | undefined => {
     if (target.type !== "session") return undefined;
@@ -383,7 +500,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     // Historical references can select the known embedded host only.
     return target.host === options.host.name ? { ...reference, ...(embedded.user ? { user: embedded.user } : {}), ...(embedded.os ? { os: embedded.os } : {}) } : undefined;
   };
-  canvas.setViews((m) => {
+  mountedCanvas.setViews((m) => {
     const doc = saved?.views.find((v) => v.id === "console");
     let cols = doc && doc.layout.type === "tiled" ? columnsFromDocument(doc.layout, m, resolve) : [];
     // First run, or nothing left to restore: one new shell.
@@ -395,30 +512,30 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     return [console_, ...recovered, settings];
   });
   // The Mesh view follows the server's answer (D187).
-  const offMeshView = offerMeshView(canvas.cx, mesh, { keep: Boolean(savedMesh) });
+  const offMeshView = offerMeshView(mountedCanvas.cx, mesh, { keep: Boolean(savedMesh) });
   // Settings › Mesh › Networks appears once the server lists subnet routes to this person (its owner), and goes with them (D197 M3).
-  const offRoutes = onRoutesSource(() => rebuildSettingsView(canvas.cx, productRows.map()));
+  const offRoutes = onRoutesSource(() => rebuildSettingsView(mountedCanvas.cx, productRows.map()));
   // Settings › Machines › Updates likewise appears once the server answers this person (the owner or an administrator) with its update state (#211).
-  const offUpdates = onUpdatesSource(() => rebuildSettingsView(canvas.cx, productRows.map()));
+  const offUpdates = onUpdatesSource(() => rebuildSettingsView(mountedCanvas.cx, productRows.map()));
   if (savedMesh) {
-    const view = canvas.cx.views.get("mesh");
+    const view = mountedCanvas.cx.views.get("mesh");
     if (view) { if (savedMesh.layout.type === "graph") view.view.graphPins = savedMesh.layout.pinned; view.view.x = savedMesh.cell.x * CELL; view.view.y = savedMesh.cell.y * CELL; view.sx.set(view.view.x, true); view.sy.set(view.view.y, true); }
   }
   // A touch screen draws wider columns than the layout saved (D309): views they now overlap move clear, for display only.
-  if (canvas.cx.state.metrics.minW > 0) canvas.cx.view.settle(canvas.cx.state.currentView);
+  if (mountedCanvas.cx.state.metrics.minW > 0) mountedCanvas.cx.view.settle(mountedCanvas.cx.state.currentView);
   // The account's look (D322) comes with the document: the one this account saved replaces what this page started with, and an account with none yet is offered this page's.
   const bridge = lookBridge();
   bridge?.apply(saved?.look);
   if (store.pending !== true) bridge?.confirmed(saved?.look);
   // Capture initial structure once; subsequent server paints reset the comparison baseline.
-  if (saved?.views.some((view) => view.id === "console")) canvas.cx.store.reset(); else canvas.cx.store.changed();
+  if (saved?.views.some((view) => view.id === "console")) mountedCanvas.cx.store.reset(); else mountedCanvas.cx.store.changed();
   let paintRevision = 0, paintAfterDrop = false;
   const paintLayout = (): void => {
-    if (canvas.cx.state.movingWindow) { paintAfterDrop = true; return; }
+    if (mountedCanvas.cx.state.movingWindow) { paintAfterDrop = true; return; }
     const revision = ++paintRevision;
-    void reconcile(canvas.cx, () => {
-      canvas.flush();
-      return { document: store.current!(), protectedIds: canvas.cx.store.uncommittedWindows(), protectedViews: canvas.cx.store.uncommittedViews() };
+    void reconcile(mountedCanvas.cx, () => {
+      mountedCanvas.flush();
+      return { document: store.current!(), protectedIds: mountedCanvas.cx.store.uncommittedWindows(), protectedViews: mountedCanvas.cx.store.uncommittedViews() };
     }, resolve, () => !disposed && revision === paintRevision);
   };
   // A canonical update cannot reparent a lifted window in the middle of its gesture.
@@ -435,10 +552,10 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   // Changes can arrive while grouped-layout code loads during mount.
   if (store.current) paintLayout();
   if (saved) inventory.setLayout(saved);
-  canvas.cx.nav.flyView("console", true);
+  mountedCanvas.cx.nav.flyView("console", true);
   canvasReady();
-  const first = [...(canvas.cx.views.get("console")?.wins.values() ?? [])][0];
-  if (first) canvas.cx.win.setActive(first);
+  const first = [...(mountedCanvas.cx.views.get("console")?.wins.values() ?? [])][0];
+  if (first) mountedCanvas.cx.win.setActive(first);
   // Neither inventory code nor its RPC competes with the first terminal frame.
   startHosts = () => {
     if (disposed || hostsStarted) return;
@@ -449,8 +566,8 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
         for (const host of hosts) setupPendingHostIds.delete(host.id);
         const removed = new Set(sessions.replaceHosts(hosts, [...setupPendingHostIds]));
         applyIdentities(hosts);
-        for (const view of canvas.cx.views.values()) for (const rec of [...view.wins.values()]) if (rec.model.hostId && removed.has(rec.model.hostId)) canvas.cx.win.close(rec);
-        if (removed.size) canvas.flush();
+        for (const view of mountedCanvas.cx.views.values()) for (const rec of [...view.wins.values()]) if (rec.model.hostId && removed.has(rec.model.hostId)) mountedCanvas.cx.win.close(rec);
+        if (removed.size) mountedCanvas.flush();
       } });
     }, () => { hostsStarted = false; });
   };
@@ -512,12 +629,12 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   }
 
   return {
-    canvas, sessions, connection,
+    canvas: mountedCanvas, sessions, connection,
     dispose() {
       versionArea?.dispose();
       stopUpdates?.();
       account?.dispose();
-      canvas.flush();
+      mountedCanvas.flush();
       offLook(); offLayout(); offPending?.(); pendingWatch.dispose(); pendingNotice.dispose(); disposeTakeover();
       window.removeEventListener("pointerup", dropped);
       window.removeEventListener("pointercancel", dropped);
@@ -536,7 +653,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
       offMeshView();
       offRoutes(); offUpdates();
       addHost.dispose(); docs.dispose();
-      canvas.dispose();
+      mountedCanvas.dispose();
       appWindows.dispose();
       mesh.dispose();
       inventory.dispose();
@@ -544,5 +661,17 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
       pool.dispose();
       connection.dispose();
     },
+  };
+}
+
+/** Publishes terminal inspection only after the explicit product fixture opens its first PTY. */
+export function exposeProductTerminal(client: TerminalClient, canvas: () => CanvasController | undefined): void {
+  window.__tracerProductTestDouble = {
+    isConnected: () => client.isConnected,
+    dropConnection: () => client.forceDrop(),
+    screenText: () => client.readScreenText(),
+    terminalLinks: () => client.linksOnScreen(),
+    rendererMetrics: () => client.rendererMetrics,
+    currentView: () => canvas()?.cx.state.currentView ?? "",
   };
 }

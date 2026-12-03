@@ -61,6 +61,7 @@ export function createMeshApi(options: MeshApiOptions): MeshSource {
   let status: MeshStatus = "loading";
   let access: WireAccess = { view: false, manageGrants: false };
   let rev = 0;
+  let starterOpen: boolean | undefined;
   let nodes = new Map<string, WireNode>();
   let idOf = new Map<string, number>();
   let tags: Record<string, string[]> = {};
@@ -99,7 +100,7 @@ export function createMeshApi(options: MeshApiOptions): MeshSource {
     // follow the server revision, so a newer retry snapshot can advance it.
     publication += 1;
     if (retryTimer) { window.clearTimeout(retryTimer); retryTimer = 0; }
-    rev = s.rev; access = s.access;
+    rev = s.rev; access = s.access; starterOpen = s.starterOpen;
     if (!access.view) { generation += 1; status = "unavailable"; notify(true); return; }
     // A node that left the mesh takes its pin with it: a pin a drag wrote for it before it went must not outlive it.
     const present = new Set(s.nodes.map((n) => n.name));
@@ -411,7 +412,7 @@ export function createMeshApi(options: MeshApiOptions): MeshSource {
   const end = (name: string): Record<string, unknown> | undefined => endpointJson(name, idOf);
 
   const source: MeshSource = {
-    data: () => ({ version, nodes, tags, pins, networks: drawn }),
+    data: () => ({ version, nodes, tags, pins, networks: drawn, ...(starterOpen === undefined ? {} : { starterOpen }) }),
     grants: () => grants,
     tags: () => Object.fromEntries(Object.entries(tags).map(([k, v]) => [tagNodeId(k), v])),
     status: () => status,
