@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Coordinator storage for the current end-to-end encrypted workspace (D418, D424).
 //! One transaction checks authority, compares the authenticated client's expected
 //! head and commits the new ciphertext. Publication follows successful commits.
@@ -157,12 +159,55 @@ impl Store {
                 })
                 .await?;
             if changed {
+                #[cfg(test)]
+                commit_probe::record(&account);
                 notifications.publish(&account, None);
             }
             Ok(result)
         }))
         .on_runtime(tokio::runtime::Handle::current())
         .await
+    }
+}
+
+/// Fixture-only timestamps at the writer receipt, before reply or publication.
+#[cfg(test)]
+pub(crate) mod commit_probe {
+    use std::{sync::Mutex, time::Instant};
+    use tokio::sync::watch;
+
+    /// Account-scoped probe slot. The measuring socket test is serialized.
+    static ACTIVE: Mutex<Option<(String, watch::Sender<Option<Instant>>)>> = Mutex::new(None);
+
+    /// Owns the probe for the lifetime of one measurement.
+    pub(crate) struct Probe;
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            *ACTIVE.lock().unwrap() = None;
+        }
+    }
+
+    /// Begin recording commit timestamps for this fixture account.
+    pub(crate) fn start(account: &str) -> (Probe, watch::Receiver<Option<Instant>>) {
+        let (sender, receiver) = watch::channel(None);
+        assert!(
+            ACTIVE
+                .lock()
+                .unwrap()
+                .replace((account.to_owned(), sender))
+                .is_none()
+        );
+        (Probe, receiver)
+    }
+
+    /// Report just the time, before the workspace subscriber is signaled.
+    pub(super) fn record(account: &str) {
+        if let Some((requested, sender)) = ACTIVE.lock().unwrap().as_ref()
+            && requested == account
+        {
+            sender.send_replace(Some(Instant::now()));
+        }
     }
 }
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Real authenticated WebSocket coverage for encrypted workspace save and restore.
 
 use super::*;
@@ -7,6 +9,7 @@ use infraternal_plugin_secrets::{
         MAX_WORKSPACE_BYTES, SAVE_ACTION, SaveRequest, SaveResult, StateEvent, WorkspaceKey,
     },
 };
+use std::time::Instant;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 /// Socket used by the normal browser-style authenticated control protocol.
@@ -87,8 +90,17 @@ async fn read_workspace(socket: &mut WorkspaceSocket, id: u32) -> (StateEvent, u
 #[tokio::test]
 async fn workspace_real_socket_save_restore_and_push() {
     let _serial = SERIAL.lock().await;
+    for nodelay in [false, true] {
+        measure_socket(nodelay).await;
+    }
+}
+
+/// Report the same fixture with Nagle enabled and with production `TCP_NODELAY`.
+async fn measure_socket(nodelay: bool) {
     let (f, path) = workspace_fixture().await;
-    let (f, address, server) = socket_fixture_from_fixture(f, Some(Duration::from_secs(10))).await;
+    let (f, address, server) =
+        socket_fixture_with_tcp(f, Some(Duration::from_secs(10)), nodelay).await;
+    let (_probe, mut commits) = crate::workspace_store::commit_probe::start(&f.user);
     let (mut writer, incarnation) = connect(address, &f.session).await;
     let (mut viewer, _) = connect(address, &f.session).await;
     client_ws_send(
@@ -104,7 +116,7 @@ async fn workspace_real_socket_save_restore_and_push() {
     let dek = AccountDek::from_bytes(f.dek);
     let key = WorkspaceKey::new(&f.user, &dek).unwrap();
     let mut head = None;
-    let mut save_us = Vec::new();
+    let mut stages: [Vec<u128>; 6] = std::array::from_fn(|_| Vec::new());
     let mut restore_us = Vec::new();
     let mut bytes = (0, 0);
     let document = vec![42; 4096];
@@ -124,27 +136,49 @@ async fn workspace_real_socket_save_restore_and_push() {
     );
 
     for id in 1..=128 {
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let envelope = key.seal(head, &document).unwrap();
+        let sealed = Instant::now();
         let checkpoint = envelope.checkpoint().unwrap();
         let input = serde_json::to_vec(&SaveRequest {
             session_incarnation: incarnation.clone(),
             envelope,
         })
         .unwrap();
-        let (ok, reply) = plugin_lifecycle::exchange(&mut writer, id, SAVE_ACTION, &input).await;
+        let sent = Instant::now();
+        let ((ok, reply, ack), (event, size, pushed)) = tokio::join!(
+            async {
+                let (ok, reply) =
+                    plugin_lifecycle::exchange(&mut writer, id, SAVE_ACTION, &input).await;
+                (ok, reply, Instant::now())
+            },
+            async {
+                let (event, size) = read_workspace(&mut viewer, 9).await;
+                (event, size, Instant::now())
+            },
+        );
+        commits.changed().await.unwrap();
+        let committed = commits.borrow_and_update().unwrap();
         assert!(ok);
         assert_eq!(
             serde_json::from_value::<SaveResult>(reply).unwrap(),
             SaveResult::Saved { checkpoint }
         );
-        let (event, size) = read_workspace(&mut viewer, 9).await;
         let (received, opened) = key.open(&event.envelope.unwrap()).unwrap();
         assert_eq!(received, checkpoint);
         assert_eq!(*opened, document);
-        save_us.push(start.elapsed().as_micros());
+        for (samples, duration) in stages.iter_mut().zip([
+            sealed - start,
+            sent - sealed,
+            committed - sent,
+            ack - committed,
+            pushed - committed,
+            start.elapsed(),
+        ]) {
+            samples.push(duration.as_micros());
+        }
 
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         // A replacement subscription uses the same initial restore path as a new device.
         let (event, _) = subscribe(&mut viewer, 9).await;
         assert_eq!(key.open(&event.envelope.unwrap()).unwrap().0, checkpoint);
@@ -179,14 +213,16 @@ async fn workspace_real_socket_save_restore_and_push() {
     // sleep: observe a one-second idle window on the real socket.
     let idle = tokio::time::timeout(Duration::from_secs(1), restored.next()).await;
     assert!(idle.is_err());
-    save_us.sort_unstable();
     restore_us.sort_unstable();
-    let p99 = (save_us.len() * 99).div_ceil(100) - 1;
+    let p99 = (restore_us.len() * 99).div_ceil(100) - 1;
+    let [seal_us, json_us, commit_us, reply_us, push_us, total_us] = stages.map(|mut samples| {
+        samples.sort_unstable();
+        samples[p99]
+    });
     eprintln!(
-        "WORKSPACE_SOCKET samples={} document_bytes={} save_and_push_p99_us={} restore_p99_us={} save_json_bytes={} push_wire_bytes={} max_save_json_bytes={} max_push_wire_bytes={} idle_frames_1s=0",
-        save_us.len(),
+        "WORKSPACE_SOCKET nodelay={nodelay} samples={} document_bytes={} seal_p99_us={seal_us} json_p99_us={json_us} request_to_commit_p99_us={commit_us} commit_to_reply_p99_us={reply_us} commit_to_push_p99_us={push_us} save_and_push_p99_us={total_us} restore_p99_us={} save_json_bytes={} push_wire_bytes={} max_save_json_bytes={} max_push_wire_bytes={} idle_frames_1s=0",
+        restore_us.len(),
         document.len(),
-        save_us[p99],
         restore_us[p99],
         bytes.0,
         bytes.1,

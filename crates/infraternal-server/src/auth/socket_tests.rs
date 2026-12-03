@@ -78,6 +78,16 @@ async fn socket_fixture_from_fixture(
     f: Fixture,
     timeout: Option<Duration>,
 ) -> (Fixture, SocketAddr, tokio::task::JoinHandle<()>) {
+    socket_fixture_with_tcp(f, timeout, false).await
+}
+
+/// Select production `TCP_NODELAY` for measurements that also need a Nagle baseline.
+async fn socket_fixture_with_tcp(
+    f: Fixture,
+    timeout: Option<Duration>,
+    nodelay: bool,
+) -> (Fixture, SocketAddr, tokio::task::JoinHandle<()>) {
+    use axum::serve::ListenerExt as _;
     let (socket, _peer) = UnixStream::pair().unwrap();
     let state = crate::websocket::WebSocketState::new(
         f.auth.clone(),
@@ -95,7 +105,12 @@ async fn socket_fixture_from_fixture(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(
+            listener.tap_io(move |stream| stream.set_nodelay(nodelay).unwrap()),
+            app,
+        )
+        .await
+        .unwrap();
     });
     (f, address, server)
 }
