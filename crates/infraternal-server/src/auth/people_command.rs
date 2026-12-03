@@ -942,12 +942,13 @@ impl PeopleCommands {
                 .unwrap_or_default()
                 .min(BROWSER_HOST_WAIT_SECONDS),
         );
-        let closed = tokio::select! {
-            result = changes.changed() => result.is_err(),
-            result = revoked.changed() => result.is_err(),
-            () = tokio::time::sleep(wait) => false,
-        };
-        if closed {
+        tokio::select! {
+            _ = changes.changed() => {},
+            _ = revoked.changed() => {},
+            () = tokio::time::sleep(wait) => {},
+        }
+        // A ready timer or a buffered update can win the select even after a source closes.
+        if changes.has_changed().is_err() || revoked.has_changed().is_err() {
             return Err(Error::Denied);
         }
         let clock = super::http::current_time(auth)?;

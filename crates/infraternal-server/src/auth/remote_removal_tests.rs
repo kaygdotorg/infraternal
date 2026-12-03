@@ -2605,7 +2605,7 @@ async fn approved_host_removal_ends_native_console_session_and_socket() {
     server.abort();
 }
 
-/// P3-1: a closed notification channel in wait_for_browser_host_result returns an error, not instant pending.
+/// A closed notification source wakes a pending browser wait with a denial.
 #[tokio::test]
 async fn browser_host_wait_errors_on_closed_channel() {
     use infraternal_plugin_api::authority::Surface;
@@ -2657,4 +2657,76 @@ async fn browser_host_wait_errors_on_closed_channel() {
         f.auth.join_approval_waiters.available_permits(),
         permits_before
     );
+}
+
+/// A ready timeout and a buffered update cannot hide loss of either notification source.
+#[tokio::test]
+async fn browser_host_wait_denies_closure_with_ready_timeout_and_update() {
+    use infraternal_plugin_api::authority::Surface;
+
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let host = owned_host(&f).await;
+    f.auth.set_test_http_time(NOW);
+    let service = removal(&f);
+    let dry_run = service.start(&f.session, host, true, NOW).await.unwrap();
+    let reviewed = serde_json::to_value(
+        service
+            .request_browser_removal(
+                &f.session,
+                host,
+                Some(str_field(&dry_run, "review")),
+                Surface::Web,
+                None,
+                NOW,
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let request = str_field(&reviewed, "request_id");
+    let permits_before = f.auth.join_approval_waiters.available_permits();
+
+    for (events, key) in [
+        (&f.auth.join_approval_changes, hash(request)),
+        (&f.auth.revocations, f.user.clone()),
+    ] {
+        let source = events.subscribe(&key);
+        let waiter = f
+            .auth
+            .action_approvals
+            .wait_for_browser_host_result(&f.auth, &f.session, request, NOW);
+        tokio::pin!(waiter);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                outcome = &mut waiter => panic!("wait ended before source loss: {outcome:?}"),
+                () = async {
+                    while f.auth.join_approval_waiters.available_permits() == permits_before {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+        })
+        .await
+        .expect("browser wait should acquire a waiter permit");
+
+        // The waiter stays unpolled while both wake sources become ready. A watch can
+        // return its buffered update once even after its sender has closed.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(16)).await;
+        events.publish(&key, None);
+        source.close_source_for_test();
+        tokio::time::resume();
+        let outcome = (&mut waiter).await;
+
+        assert!(
+            matches!(outcome, Err(crate::auth::Error::Denied)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            f.auth.join_approval_waiters.available_permits(),
+            permits_before
+        );
+    }
 }
