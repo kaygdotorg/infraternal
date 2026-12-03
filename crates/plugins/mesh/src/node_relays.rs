@@ -1097,19 +1097,21 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
             return;
         }
     }
-    let old = {
-        let mut state = lock(&state);
-        if !state.matches_start(generation, &relays) {
-            return;
+    if relays.is_empty() {
+        let old = {
+            let mut state = lock(&state);
+            if !state.matches_start(generation, &relays) {
+                return;
+            }
+            state.paths.take()
+        };
+        if let Some(old) = old {
+            old.running.shutdown(true).await;
         }
-        state.paths.take()
-    };
-    if let Some(old) = old {
-        old.running.shutdown(relays.is_empty()).await;
-    }
-    if relays.is_empty() || !lock(&state).matches_start(generation, &relays) {
         return;
     }
+    // Keep the live paths and their registrations through resolution and setup. A failed
+    // replacement leaves both the engine endpoint and the manager's path state usable.
     let specs = resolve(&relays).await;
     if specs.is_empty() {
         tracing::warn!("relay: no transport is reachable for the listed relays");
@@ -1177,24 +1179,27 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
         return;
     };
     let paths = Arc::new(paths);
-    let rejudge = {
+    let installed = {
         let mut locked = lock(&state);
         if locked.matches_start(generation, &relays) {
-            locked.paths = Some(Paths {
+            let old = locked.paths.replace(Paths {
                 running: paths.clone(),
                 specs,
                 generation,
             });
-            Some(take_rejudges(&mut locked))
+            Some((old, take_rejudges(&mut locked)))
         } else {
             None
         }
     };
     // A newer start began meanwhile: it owns the paths, so these close again.
-    let Some(rejudge) = rejudge else {
+    let Some((old, rejudge)) = installed else {
         paths.shutdown(false).await;
         return;
     };
+    if let Some(old) = old {
+        old.running.shutdown(false).await;
+    }
     for (node, pair_generation, _) in rejudge {
         let owner = owner.clone();
         let state = state.clone();
@@ -1364,8 +1369,9 @@ fn notify_peer(owner: &Arc<Mutex<Owner>>, state: &Mutex<State>, node: NodeId, ge
 fn retry_on_traffic(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>, node: NodeId) -> bool {
     let attempt = {
         let mut state = lock(state);
-        let paths_generation = state.paths_generation;
-        refresh_path(&mut state, node, paths_generation);
+        if let Some(generation) = state.paths.as_ref().map(|paths| paths.generation) {
+            refresh_path(&mut state, node, generation);
+        }
         let Some(request) = state.recovery.get(&node) else {
             return false;
         };
@@ -1409,11 +1415,7 @@ async fn attach_relay(
         {
             return;
         }
-        let paths = state
-            .paths
-            .as_ref()
-            .filter(|paths| paths.generation == state.paths_generation)
-            .map(|paths| paths.running.clone());
+        let paths = state.paths.as_ref().map(|paths| paths.running.clone());
         (pair.peer.clone(), paths)
     };
     let Some(paths) = paths else {
@@ -1505,12 +1507,13 @@ async fn record_registration(
 ) {
     let current = {
         let mut state = lock(state);
-        let paths_generation = state.paths_generation;
-        let paths_match = state.paths.as_ref().is_some_and(|current| {
-            current.generation == paths_generation && std::ptr::eq(current.running.as_ref(), paths)
-        });
-        match state.recovery.get_mut(&node) {
-            Some(request) if paths_match && request.generation == generation => {
+        let paths_generation = state
+            .paths
+            .as_ref()
+            .filter(|current| std::ptr::eq(current.running.as_ref(), paths))
+            .map(|current| current.generation);
+        match (state.recovery.get_mut(&node), paths_generation) {
+            (Some(request), Some(paths_generation)) if request.generation == generation => {
                 request.endpoint = Some(endpoint);
                 // A link can publish while the registration future is still returning.
                 refresh_path(&mut state, node, paths_generation);
@@ -1526,9 +1529,11 @@ async fn record_registration(
 
 /// Apply live path state only for the current paths instance and pair registration.
 fn refresh_path(state: &mut State, node: NodeId, paths_generation: u64) {
-    let Some(paths) = state.paths.as_ref().filter(|paths| {
-        paths.generation == paths_generation && state.paths_generation == paths_generation
-    }) else {
+    let Some(paths) = state
+        .paths
+        .as_ref()
+        .filter(|paths| paths.generation == paths_generation)
+    else {
         return;
     };
     let Some(request) = state.recovery.get_mut(&node) else {
