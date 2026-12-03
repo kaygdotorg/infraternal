@@ -184,7 +184,27 @@ pub fn plugin() -> PluginDefinition {
             )],
             ["target".to_owned()],
         ),
-        JsonSchema::command_result(),
+        JsonSchema::command_result_with(JsonSchema::object(
+            [
+                (
+                    "port".to_owned(),
+                    JsonSchema::integer("Local TCP port that was unpublished."),
+                ),
+                (
+                    "hostname".to_owned(),
+                    JsonSchema::string(
+                        "Removed DNS name, or a local port label if no route was active.",
+                    ),
+                ),
+                (
+                    "public".to_owned(),
+                    JsonSchema::boolean(
+                        "Whether the removed publication was configured for internet access.",
+                    ),
+                ),
+            ],
+            std::iter::empty(),
+        )),
         ActionContract::new(
             ActionTarget::Host,
             ActionEffect::Write,

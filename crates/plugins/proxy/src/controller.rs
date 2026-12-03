@@ -1140,6 +1140,7 @@ fn https_url(hostname: &str, port: u16) -> String {
     }
 }
 
+/// Exercises publication changes with a proxy supervisor fixture.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1740,8 +1741,11 @@ mod tests {
         );
     }
 
+    /// The removed route and the result documented by the Unpublish skill agree.
     #[test]
     fn unpublish_by_port_removes_the_route_and_reports_what_is_unreachable() {
+        use infraternal_plugin_api::{AgentPlugin, JsonSchemaType};
+
         let (controller, snapshots) = controller();
         controller
             .set_mesh_context(Some(context(&[(3000, Ipv4Addr::new(10, 254, 0, 3))])))
@@ -1760,7 +1764,30 @@ mod tests {
                 && message.contains("open connections from Mesh peers are closed")
                 && !message.contains("10 seconds")
         }));
-        assert_eq!(value["data"]["port"], 3000);
+        let presented = crate::agent::ProxyAgentPlugin::default()
+            .present("proxy.unpublish", &output, 80)
+            .expect("unpublish presentation");
+        assert_eq!(
+            presented.data,
+            json!({"port": 3000, "hostname": "port-3000.web01.ssh.kayg.org", "public": false})
+        );
+        let actions = crate::cli::plugin();
+        let action = actions
+            .actions
+            .iter()
+            .find(|action| action.command == ["unpublish"])
+            .expect("Unpublish skill action");
+        let data = &action.output_schema.properties["data"];
+        assert_eq!(data.properties.len(), 3, "Unpublish result fields");
+        assert_eq!(data.properties["port"].schema_type, JsonSchemaType::Integer);
+        assert_eq!(
+            data.properties["hostname"].schema_type,
+            JsonSchemaType::String
+        );
+        assert_eq!(
+            data.properties["public"].schema_type,
+            JsonSchemaType::Boolean
+        );
         assert!(
             snapshots
                 .lock()
