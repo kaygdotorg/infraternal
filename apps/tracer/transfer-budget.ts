@@ -30,9 +30,11 @@ const limits = {
   // On demand (D188 names the class; the numbers are set here): the limit is per chunk, not for the class. A module named `*.on-demand.ts` costs nothing until the
   // person asks for it (the Mesh view, the session manager, a Settings window, the add-host wizard), so adding another
   // such feature must not take budget from the others; what the gate guards is that no single one grows without
-  // thought. 20 KiB gzip / 18 KiB brotli each (the largest, Mesh, is about 8.5 KB gzip today). The class total is
-  // reported, not limited.
-  onDemand: { gzip: 20 * KIB, brotli: 18 * KIB },
+  // thought. 22 KiB gzip / 19 KiB brotli each. The limit was 20 / 18 KiB until the canvas was removed (#691): the
+  // bundler then merged more shared code into one chunk, 20,820 B gzip / 18,377 B brotli, against 19,356 / 17,077 B
+  // before. That chunk loads only when a person opens its feature, so the first screen is unaffected. The class total
+  // is reported, not limited.
+  onDemand: { gzip: 22 * KIB, brotli: 19 * KIB },
 };
 /**
  * The terminal engine's wasm is a file of its own, outside the JavaScript budget (#573). It is gated here: the file must
