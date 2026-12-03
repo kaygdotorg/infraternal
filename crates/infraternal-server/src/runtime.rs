@@ -849,11 +849,11 @@ async fn build_router_core(
                 );
                 ServerError::InvalidConfiguration
             })?;
-            EmbeddedAgent::spawn_with_mesh_state(executable, mesh_state)
+            EmbeddedAgent::spawn_for_server(executable, Some(mesh_state), rp_id.to_owned())
         }
         #[cfg(not(target_os = "linux"))]
         {
-            EmbeddedAgent::spawn(executable)
+            EmbeddedAgent::spawn_for_server(executable, None, rp_id.to_owned())
         }
     };
     #[cfg(feature = "remote")]

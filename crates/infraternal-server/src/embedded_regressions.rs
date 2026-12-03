@@ -1301,6 +1301,42 @@ async fn credited_output_queue_at_stream_capacity() {
     );
 }
 
+/// The actual child launch carries the coordinator host in its inherited-fd arguments.
+#[cfg(unix)]
+#[tokio::test]
+async fn child_spawn_hands_off_the_coordinator_hostname() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    let folder = std::env::temp_dir().join(format!("embedded-dns-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&folder)
+        .unwrap();
+    let child = folder.join("agent");
+    std::fs::write(&child, b"#!/bin/bash\nprintf '%s\\n' \"$@\" >&\"$3\"\n").unwrap();
+    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (mut channel, pid) =
+        spawn_socketpair_agent_with_mesh_state(&child, Some(&folder), Some("coordinator.example"))
+            .unwrap();
+    let mut observed = String::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::io::AsyncReadExt::read_to_string(&mut channel, &mut observed),
+    )
+    .await;
+    stop_child(pid.unwrap()).await;
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    result.unwrap().unwrap();
+    assert!(
+        observed
+            .lines()
+            .collect::<Vec<_>>()
+            .ends_with(&["--mesh-server-host", "coordinator.example"])
+    );
+}
+
 /// The embedded child gets its control socket and fresh stdin, with no extra handle.
 #[test]
 fn child_spawn_disposes_inherited_stdin() {

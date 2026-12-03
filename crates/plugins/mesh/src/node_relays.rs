@@ -274,9 +274,38 @@ impl EndpointUpdater for OwnerUpdater {
     }
 }
 
+/// Result of applying a pushed [`RelayList`] to [`RelayManager`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SetListOutcome {
+    /// Whether the relay role accepted the update.
+    pub accepted: bool,
+    /// The UDP port the relay role serves on, when active.
+    pub serving: Option<u16>,
+    /// Whether the local WebSocket stream entrance is listening.
+    pub websocket: bool,
+    /// Whether the relay list entries changed, so the caller should refresh host DNS (#580).
+    pub relays_changed: bool,
+}
+
+impl SetListOutcome {
+    /// Default reply when no relay manager is attached to the plugin.
+    pub(super) const fn unchanged() -> Self {
+        Self {
+            accepted: true,
+            serving: None,
+            websocket: false,
+            relays_changed: false,
+        }
+    }
+}
+
 impl RelayManager {
     /// A manager for `owner`'s node that starts from the relay list saved last (D285).
     pub(super) fn new(owner: Arc<Mutex<Owner>>, saved: &RelayList) -> Self {
+        #[cfg(feature = "mesh-dns")]
+        crate::dns_integration::set_protected_relay_hosts(
+            saved.relays.iter().map(|relay| relay.name.as_str()),
+        );
         let state = State {
             relays: saved.relays.clone(),
             ..State::default()
@@ -316,17 +345,24 @@ impl RelayManager {
     }
 
     /// Take a new list from the coordinator: run, renew or stop the relay role, and restart the
-    /// relay paths when the relays changed. Returns the UDP port the relay role serves on.
+    /// relay paths when the relays changed. Returns the role status and whether the relay entries
+    /// changed so the caller (which already holds `Owner`) can refresh host DNS without
+    /// re-locking `self.owner` (#580).
     pub(super) fn set_list(
         &self,
         list: &RelayList,
         directory: Option<&std::path::Path>,
-    ) -> (bool, Option<u16>, bool) {
-        let reply = self.set_role(list, directory);
+    ) -> SetListOutcome {
+        #[cfg(feature = "mesh-dns")]
+        crate::dns_integration::set_protected_relay_hosts(
+            list.relays.iter().map(|relay| relay.name.as_str()),
+        );
+        let (accepted, serving, websocket) = self.set_role(list, directory);
         let mut state = lock(&self.state);
         // Pairs installed while no relay was listed had no deadline; they get one now.
         let first_relays = state.relays.is_empty() && !list.relays.is_empty();
-        if state.relays != list.relays {
+        let relays_changed = state.relays != list.relays;
+        if relays_changed {
             state.relays.clone_from(&list.relays);
             state.starting = true;
             if list.relays.is_empty() {
@@ -356,7 +392,12 @@ impl RelayManager {
         for (node, generation, wait) in pending {
             self.deadline(node, generation, wait);
         }
-        reply
+        SetListOutcome {
+            accepted,
+            serving,
+            websocket,
+            relays_changed,
+        }
     }
 
     /// Stop pair paths after the node removes its mesh interface and private key.

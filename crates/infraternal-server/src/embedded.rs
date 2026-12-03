@@ -383,19 +383,26 @@ impl EmbeddedAgent {
     }
 
     /// Start the on-demand agent supervisor for the server's own executable.
-    #[cfg(any(not(target_os = "linux"), test))]
+    #[cfg(test)]
     pub fn spawn(executable: PathBuf) -> Self {
-        Self::spawn_inner(executable, None)
+        Self::spawn_inner(executable, None, None)
     }
 
-    /// Start the embedded node with mesh files stored apart from volatile sessions.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn spawn_with_mesh_state(executable: PathBuf, mesh_state: PathBuf) -> Self {
-        Self::spawn_inner(executable, Some(mesh_state))
+    /// Give the embedded node its coordinator hostname before it restores DNS.
+    pub(crate) fn spawn_for_server(
+        executable: PathBuf,
+        mesh_state: Option<PathBuf>,
+        mesh_server_host: String,
+    ) -> Self {
+        Self::spawn_inner(executable, mesh_state, Some(mesh_server_host))
     }
 
     /// Build the on-demand supervisor with its optional Mesh-only state path.
-    fn spawn_inner(executable: PathBuf, mesh_state: Option<PathBuf>) -> Self {
+    fn spawn_inner(
+        executable: PathBuf,
+        mesh_state: Option<PathBuf>,
+        mesh_server_host: Option<String>,
+    ) -> Self {
         let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
         #[cfg(feature = "remote")]
         let (cleanup, cleanup_rx) = mpsc::unbounded_channel();
@@ -406,6 +413,7 @@ impl EmbeddedAgent {
             Source::Embedded {
                 executable,
                 mesh_state,
+                mesh_server_host,
                 initial: None,
                 slot: child_slot(),
             },
@@ -877,6 +885,7 @@ impl EmbeddedAgent {
             Source::Embedded {
                 executable: PathBuf::new(),
                 mesh_state: None,
+                mesh_server_host: None,
                 initial: Some(stream),
                 slot: child_slot(),
             },
@@ -1021,6 +1030,8 @@ enum Source {
     Embedded {
         executable: PathBuf,
         mesh_state: Option<PathBuf>,
+        /// Coordinator hostname from the validated public origin.
+        mesh_server_host: Option<String>,
         initial: Option<UnixStream>,
         /// One permit: the embedded child that may run now (#562). See [`child_slot`].
         slot: Arc<Semaphore>,
@@ -1054,9 +1065,19 @@ impl Source {
             Self::Embedded {
                 executable,
                 mesh_state,
+                mesh_server_host,
                 initial,
                 slot,
-            } => connect_agent(executable, initial.take(), mesh_state.as_deref(), slot).await,
+            } => {
+                connect_agent(
+                    executable,
+                    initial.take(),
+                    mesh_state.as_deref(),
+                    mesh_server_host.as_deref(),
+                    slot,
+                )
+                .await
+            }
             #[cfg(feature = "remote")]
             Self::Remote {
                 incoming,
@@ -1807,6 +1828,7 @@ async fn connect_agent(
     executable: &Path,
     initial: Option<UnixStream>,
     mesh_state: Option<&Path>,
+    mesh_server_host: Option<&str>,
     slot: &Arc<Semaphore>,
 ) -> Result<AgentConnection, AgentError> {
     let child_slot = Arc::clone(slot)
@@ -1816,7 +1838,7 @@ async fn connect_agent(
     let (mut socket, pid) = if let Some(socket) = initial {
         (socket, None)
     } else {
-        spawn_socketpair_agent_with_mesh_state(executable, mesh_state)
+        spawn_socketpair_agent_with_mesh_state(executable, mesh_state, mesh_server_host)
             .map_err(|_| AgentError::Unavailable)?
     };
     let setup = async {
@@ -3705,7 +3727,7 @@ fn decode_session_id(value: &str) -> Option<[u8; 16]> {
 fn spawn_socketpair_agent(
     executable: &std::path::Path,
 ) -> Result<(UnixStream, Option<nix::unistd::Pid>), AgentError> {
-    spawn_socketpair_agent_with_mesh_state(executable, None)
+    spawn_socketpair_agent_with_mesh_state(executable, None, None)
 }
 
 /// Spawn the embedded child with a private Mesh-only state override when present.
@@ -3718,6 +3740,7 @@ fn spawn_socketpair_agent(
 fn spawn_socketpair_agent_with_mesh_state(
     executable: &std::path::Path,
     mesh_state: Option<&std::path::Path>,
+    mesh_server_host: Option<&str>,
 ) -> Result<(UnixStream, Option<nix::unistd::Pid>), AgentError> {
     use std::{
         os::unix::net::UnixStream as StdUnixStream,
@@ -3739,6 +3762,9 @@ fn spawn_socketpair_agent_with_mesh_state(
     command.arg("agent").arg("--fd").arg(control.to_string());
     if let Some(mesh_state) = mesh_state {
         command.arg("--mesh-state").arg(mesh_state);
+    }
+    if let Some(host) = mesh_server_host {
+        command.arg("--mesh-server-host").arg(host);
     }
     if let Some(soft) = infraternal_shim::open_files::launcher_soft_limit() {
         command.env(infraternal_shim::open_files::HANDOFF_ENV, soft.to_string());
@@ -3763,6 +3789,7 @@ fn spawn_socketpair_agent_with_mesh_state(
 fn spawn_socketpair_agent_with_mesh_state(
     _executable: &std::path::Path,
     _mesh_state: Option<&std::path::Path>,
+    _mesh_server_host: Option<&str>,
 ) -> Result<(UnixStream, Option<nix::unistd::Pid>), AgentError> {
     Err(AgentError::Unavailable)
 }

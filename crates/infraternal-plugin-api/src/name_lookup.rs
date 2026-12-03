@@ -28,9 +28,8 @@
 //! resolver that answers nothing holds at most [`THREADS_PER_QUESTION`] threads per
 //! question.
 //!
-//! The system resolver still answers every question, so VPN resolvers, split DNS and the
-//! hosts file behave as for any other program. This is the only module that calls the
-//! system for one family; the standard library cannot ask for one.
+//! Linux resolves links through its native resolver, which keeps the host's split DNS policy.
+//! On macOS, protected link names can bypass the tunnel through a known upstream scope.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -48,6 +47,11 @@ use tokio::{net::TcpStream, sync::mpsc, task::JoinSet, time::Instant};
 /// Names the tests make up, answered in place of the system resolver.
 #[cfg(any(test, feature = "test-resolver"))]
 pub mod test_names;
+
+/// Direct upstream DNS lookup for protected server and relay names, bypassing split DNS (#580).
+#[path = "name_lookup_bypass.rs"]
+mod bypass;
+pub use bypass::set_bypass_hosts;
 
 /// How long the rest of a lookup may take after one family answered with addresses
 /// (RFC 8305, section 3).
@@ -158,14 +162,39 @@ static LATE: LazyLock<LateAnswers> = LazyLock::new(LateAnswers::default);
 /// The name has no address, or [`LOOKUP_TIMEOUT`] passed. Must run inside a Tokio
 /// runtime.
 pub async fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    lookup_name(host, port, bypass::is_bypassed(host)).await
+}
+
+/// Resolves a configured relay or server endpoint using the host's protected lookup path.
+/// # Errors
+/// The name has no address, has no safe upstream scope, or exceeds its lookup budget.
+pub async fn lookup_protected(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    lookup_name(host, port, true).await
+}
+
+/// Uses the same address-family race for the native and protected lookup paths.
+async fn lookup_name(host: &str, port: u16, protected: bool) -> Answer {
     if let Some(literal) = literal(host, port) {
         return Ok(vec![literal]);
     }
     let name = host.to_owned();
-    let ask = move |which| blocking(name.clone(), port, which);
+    let ask = move |which| blocking(name.clone(), port, which, protected);
+    let timeout = if protected && cfg!(any(target_os = "linux", target_os = "macos")) {
+        Duration::from_millis(1500)
+    } else {
+        LOOKUP_TIMEOUT
+    };
+    let protected_answers;
+    let late = if protected {
+        // Keep protected answers for this race only. A redial may use a new DNS scope.
+        protected_answers = LateAnswers::default();
+        &protected_answers
+    } else {
+        &LATE
+    };
     tokio::time::timeout(
-        LOOKUP_TIMEOUT,
-        lookup_with((host.to_owned(), port), &LATE, ask, routable),
+        timeout,
+        lookup_with((host.to_owned(), port), late, ask, routable),
     )
     .await
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
@@ -206,7 +235,10 @@ pub async fn connect(
             tokio::spawn(async move {
                 // Unheard once the dial has ended, which is fine.
                 let _ = answered
-                    .send(blocking(name, port, Some(family)).await)
+                    .send(
+                        blocking(name.clone(), port, Some(family), bypass::is_bypassed(&name))
+                            .await,
+                    )
                     .await;
             });
         }
@@ -285,7 +317,22 @@ fn literal(host: &str, port: u16) -> Option<SocketAddr> {
 
 /// Ask the system resolver one question, on Tokio's blocking threads. A recent one
 /// under way is joined, not asked again.
-async fn blocking(host: String, port: u16, which: Which) -> Answer {
+async fn blocking(host: String, port: u16, which: Which, protected: bool) -> Answer {
+    #[cfg(any(test, feature = "test-resolver"))]
+    if let Some(answer) = test_names::answer(&host, port, which) {
+        return answer;
+    }
+    if protected && cfg!(target_os = "macos") {
+        if which.is_none() {
+            return Ok(Vec::new());
+        }
+        let exchange = crate::upstream_dns::Exchange::admit().ok_or(io::ErrorKind::WouldBlock)?;
+        return tokio::task::spawn_blocking(move || {
+            bypass::resolve_direct(&host, port, which, exchange)
+        })
+        .await
+        .map_err(io::Error::other)?;
+    }
     let key = (host.clone(), port, which);
     ASKING.join(key, move || system(&host, port, which)).await
 }
@@ -418,10 +465,6 @@ impl SingleFlight {
 /// One `getaddrinfo` call for the stream addresses `which` asks for, in the system's
 /// order.
 fn system(host: &str, port: u16, which: Which) -> Answer {
-    #[cfg(any(test, feature = "test-resolver"))]
-    if let Some(answer) = test_names::answer(host, port, which) {
-        return answer;
-    }
     let hints = dns_lookup::AddrInfoHints {
         address: match which {
             Some(Family::V4) => dns_lookup::AddrFamily::Inet.into(),

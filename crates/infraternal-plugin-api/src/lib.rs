@@ -34,6 +34,9 @@ pub mod network_change;
 pub mod node_channel;
 pub mod present;
 pub mod release_version;
+/// Shared upstream DNS transport for split DNS and server-link lookups.
+#[cfg(feature = "upstream-dns")]
+pub mod upstream_dns;
 /// One pipeline-stamped identity shared by reported versions and lockstep downloads [225,226].
 pub const VERSION: &str = env!("INFRATERNAL_VERSION");
 /// Static header avoids a per-download formatting allocation [226].

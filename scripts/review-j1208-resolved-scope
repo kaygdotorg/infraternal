@@ -23,9 +23,11 @@ tests=(
     review_j1208_owned_link_is_addressed_by_index_and_reverted_alone
     review_j1208_unowned_or_missing_link_is_refused
     review_j1208_vanished_link_is_not_reverted
+    review_j1208_server_name_is_not_routed_to_resolved
+    review_j1679_public_suffix_keeps_native_resolver
 )
 cargo_args=(test --locked -p infraternal-plugin-mesh --lib --no-default-features
-    --features server,agent,mesh-dns)
+    --features server,relay,mesh-dns)
 
 if [ "${1:-}" != --inside-namespace ]; then
     selected=${1:-all}
@@ -35,7 +37,10 @@ if [ "${1:-}" != --inside-namespace ]; then
     status=0
     for name in "${selected[@]}"; do
         echo "== $name"
-        unshare -Urnmpf --kill-child --mount-proc bash "$0" --inside-namespace "$name" || status=1
+        unshare -Urnmpf --kill-child --mount-proc bash "$0" --inside-namespace "$name" resolved || status=1
+        if [ "$name" = review_j1679_public_suffix_keeps_native_resolver ]; then
+            unshare -Urnmpf --kill-child --mount-proc bash "$0" --inside-namespace "$name" dnsmasq || status=1
+        fi
     done
     exit "$status"
 fi
@@ -60,14 +65,45 @@ mount --bind /nix/store "$store"
 /usr/bin/mount --bind "$store" /nix/store
 mount -t tmpfs -o mode=755,size=32m tmpfs /etc
 printf '127.0.0.1 localhost\n' > /etc/hosts
+printf 'hosts: files dns\n' > /etc/nsswitch.conf
+if [ "${3:-resolved}" = resolved ]; then
+    printf 'nameserver 127.0.0.53\n' > /etc/resolv.conf
+else
+    printf 'nameserver 127.0.0.1\n' > /etc/resolv.conf
+fi
 
 mkdir -p /tmp/j1208/bin /nix/var/nix/profiles/default/bin
 : > /tmp/j1208/resolvectl.calls
 cat > /nix/var/nix/profiles/default/bin/resolvectl <<'EOF'
 #!/bin/sh
 echo "$*" >> /tmp/j1208/resolvectl.calls
+if [ "$*" = status ] && [ -f /tmp/j1208/resolved.status ]; then cat /tmp/j1208/resolved.status; fi
 exit 0
 EOF
+if [ "${3:-resolved}" = dnsmasq ]; then
+    printf 'exit 1\n' >> /nix/var/nix/profiles/default/bin/resolvectl
+    sed -i '/^exit 0$/d' /nix/var/nix/profiles/default/bin/resolvectl
+    cat > /nix/var/nix/profiles/default/bin/NetworkManager <<'EOF'
+#!/bin/sh
+printf '[main]\ndns=dnsmasq\n'
+EOF
+    cat > /nix/var/nix/profiles/default/bin/nmcli <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+    chmod 755 /nix/var/nix/profiles/default/bin/{NetworkManager,nmcli}
+    mkdir -p /etc/NetworkManager/dnsmasq.d
+    printf '# Managed by infraternal agent.\nserver=/coordinator.example.org/127.0.0.1#1053\n' \
+        > /etc/NetworkManager/dnsmasq.d/infraternal-mesh.conf
+else
+    cat > /tmp/j1208/resolved.status <<'EOF'
+Global
+  DNS Servers: 192.0.2.53
+Link 2 (fixture-uplink)
+  Protocols: +DefaultRoute
+  DNS Servers: 192.0.2.54
+EOF
+fi
 chmod 755 /nix/var/nix/profiles/default/bin/resolvectl
 # The stand-in's comm is its file name ("systemd-resolve", cut to 15 bytes), like the real one.
 cat > /tmp/j1208/bin/systemd-resolved <<'EOF'

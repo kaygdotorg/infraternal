@@ -351,6 +351,10 @@ fn darwin_mesh_plugin(
         infraternal_plugin_mesh::node_actions::set_macos_network_changes(changes.clone());
     }
     eprintln!("Infraternal Mesh daemon restoring local node");
+    // Load saved relay host names before `Node::restore` configures host split DNS (#580).
+    if let Some(state) = state {
+        infraternal_plugin_mesh::node_actions::load_protected_dns_relay_hosts(state);
+    }
     infraternal_plugin_api::startup::mark(infraternal_plugin_api::startup::Step::MeshRestore);
     let node = state
         .map_or_else(

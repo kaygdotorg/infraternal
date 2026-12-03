@@ -4219,6 +4219,18 @@ impl Node {
         resolver.publish(records);
         Ok(())
     }
+
+    #[cfg(all(feature = "mesh-dns", feature = "relay", target_os = "linux"))]
+    /// Re-evaluates host split DNS against the current protected server and relay host names (#580).
+    pub(crate) fn refresh_dns(&mut self) {
+        #[cfg(test)]
+        crate::dns_integration::note_dns_refresh();
+        if let Some(config) = self.config.as_ref()
+            && let Ok(records) = crate::dns::Records::from_config(config)
+        {
+            let _ = self.publish_dns(records);
+        }
+    }
     fn finish_connection_cleanup(&mut self) -> io::Result<()> {
         if self.connection_cleanup_pending {
             // Public intent and the final rules have committed. Never roll

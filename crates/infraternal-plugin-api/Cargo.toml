@@ -15,7 +15,9 @@ native-streams = ["native-wire", "global-work"]
 global-work = []
 native-wire = ["dep:bytes", "dep:tokio"]
 # Name lookups one address family at a time, for the dials that must not wait (#580).
-name-lookup = ["dep:tokio", "dep:dns-lookup"]
+name-lookup = ["dep:tokio", "dep:dns-lookup", "upstream-dns"]
+# Shared DNS exchange for host-name lookups and mesh split DNS.
+upstream-dns = ["dep:hickory-proto", "dep:ring", "dep:socket2"]
 # Lets a test make up names and how they answer; never in a shipped build.
 test-resolver = ["name-lookup"]
 socket-host = ["native-wire", "dep:sqlx"]
@@ -25,6 +27,9 @@ placeholders = []
 [dependencies]
 bytes = { workspace = true, optional = true }
 dns-lookup = { workspace = true, optional = true }
+hickory-proto = { workspace = true, optional = true }
+ring = { workspace = true, optional = true }
+socket2 = { version = "0.6", features = ["all"], optional = true }
 openssl = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

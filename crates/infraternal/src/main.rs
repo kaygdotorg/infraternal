@@ -2393,6 +2393,12 @@ fn run_server_foreground(
             );
         }
     };
+    #[cfg(feature = "remote")]
+    infraternal_plugin_api::name_lookup::set_bypass_hosts([config.public_origin.as_str()]);
+    #[cfg(all(feature = "plugin-mesh", any(target_os = "linux", target_os = "macos")))]
+    infraternal_plugin_mesh::node_actions::set_protected_dns_server_hosts([config
+        .public_origin
+        .as_str()]);
     let output = json!({
         "listen": config.listen.to_string(),
         "public_origin": config.public_origin,

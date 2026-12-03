@@ -10,9 +10,9 @@ default = []
 # The node path is optional so coordinator-only builds can use the wire types.
 engine = ["dep:bytes", "dep:foldhash", "dep:gotatun", "dep:nix", "dep:tokio", "dep:ipnetwork", "dep:tracing", "infraternal-plugin-api/native-wire"]
 # Carries the same optional DNS fields as the mesh plugin.
-mesh-dns = ["dep:hickory-proto"]
+mesh-dns = ["dep:hickory-proto", "infraternal-plugin-api/upstream-dns"]
 # Build relay paths and preserve the subsecond handshake counter they use.
-relay = ["engine", "dep:infraternal-plugin-relay", "dep:tracing", "dep:socket2", "infraternal-mesh/relay", "infraternal-plugin-relay/client-runtime"]
+relay = ["engine", "dep:infraternal-plugin-relay", "dep:tracing", "dep:socket2", "infraternal-mesh/relay", "infraternal-plugin-relay/client-runtime", "infraternal-plugin-api/name-lookup"]
 # Expose the node fixtures needed by the platform plugin's tests.
 test-support = ["infraternal-plugin-relay?/test-support"]
 

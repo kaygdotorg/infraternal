@@ -53,6 +53,9 @@ pub mod tunnel_dns;
 /// Coalesce underlay events for the node worker.
 #[cfg(feature = "engine")]
 pub mod underlay_announce;
+/// Discover and refresh host upstream DNS servers and forward non-mesh queries (#580).
+#[cfg(feature = "mesh-dns")]
+pub mod upstream_dns;
 
 /// Single owner of a peer pair's direct-path state, proof epochs, and expiring back-offs.
 #[cfg(all(unix, feature = "relay"))]
