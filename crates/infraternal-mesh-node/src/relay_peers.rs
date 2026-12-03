@@ -21,7 +21,7 @@ pub const GRACE: Duration = Duration::from_millis(5_500);
 pub enum Reason {
     /// No `WireGuard` handshake within [`GRACE`] of installing the peer.
     NoHandshake,
-    /// Real outbound traffic started a direct probe and it received no answer.
+    /// A direct receive window ended without authenticated traffic reaching the engine.
     NoDirectAnswer,
 }
 
@@ -45,7 +45,7 @@ pub struct Pair {
     pub installed: SystemTime,
     /// The one-shot install deadline has made its initial path decision for this generation.
     pub install_grace_elapsed: bool,
-    /// Set once the pair is relayed, with the reason.
+    /// Set when the relay is active. Clear on return to direct or when the registration is replaced.
     pub relayed: Option<Reason>,
     /// Bumped on every reinstall, so a stale deadline task does nothing.
     pub generation: u64,

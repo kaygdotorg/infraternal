@@ -910,7 +910,8 @@ impl RelayManager {
                     self.state.clone(),
                     self.redirect_lock.clone(),
                 );
-                // On the relay runtime, as the caller still holds the node's lock.
+                // The caller holds no node lock. Redirect on the relay runtime so configuration
+                // can return without waiting for the engine update.
                 // Serialize and re-read the latest peer from `state.schedule.pairs` so rapid
                 // snapshots can never install an older candidate list over a newer one (#580).
                 self.spawn(async move {
