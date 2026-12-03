@@ -114,7 +114,7 @@ for (const hidden of [true, false]) test(`a stale ${hidden ? "hidden task" : "pa
   });
   try {
     globalThis.document = page as Document;
-    globalThis.matchMedia = (() => ({ matches: true })) as typeof matchMedia;
+    globalThis.matchMedia = (() => ({ matches: true })) as unknown as typeof matchMedia;
     globalThis.MessageChannel = class {
       port1 = { onmessage: () => {} };
       port2 = { postMessage: () => tasks.push(() => this.port1.onmessage()) };
