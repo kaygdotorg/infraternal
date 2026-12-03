@@ -2208,6 +2208,14 @@ pub(crate) async fn call_embedded_node(
         .target
         .parse::<std::num::NonZeroU16>()
         .map_or(request.target, |port| port.to_string());
+    // Native Console sessions have no web passkey window to renew; refuse clearly
+    // instead of returning a renew challenge they cannot answer.
+    if gate.is_native_console_session().await.map_err(refused)? {
+        return Err(BrowserCallError::Governed(
+            action.id,
+            ActionError::Handler("Remove published services from the web app."),
+        ));
+    }
     // Subscribe before the durable check so any revocation landing during or after
     // admission is visible to the actor's memory-only guard.
     let revoked = auth.revocation_events(user_id);

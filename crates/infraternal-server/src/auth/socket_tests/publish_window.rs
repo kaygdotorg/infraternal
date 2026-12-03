@@ -530,3 +530,80 @@ async fn exercise_publication_removal(case: QueueCase) {
         )]
     );
 }
+
+/// A native Console session has no web passkey window; refuse Publish removal clearly without a renew challenge.
+#[tokio::test]
+async fn native_console_publish_removal_refuses_without_renew_challenge() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    sqlx::query("UPDATE sessions SET fresh=0, native_console=1 WHERE user_id=?")
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let agent = EmbeddedAgent::from_test_socket(socket);
+    let state =
+        crate::websocket::WebSocketState::new(f.auth.clone(), f.auth.pool.clone(), agent.clone())
+            .await
+            .unwrap()
+            .with_plugin_descriptors(infraternal_agent::plugins::descriptors());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, crate::websocket::router(state))
+            .await
+            .unwrap();
+    });
+    let mut receive = BytesMut::new();
+    let hello = read_leg_b_frame(&mut peer, &mut receive).await.unwrap();
+    assert!(matches!(
+        decode_muxed_frame(&hello).unwrap().frame,
+        Frame::Hello { .. }
+    ));
+    let hello = Frame::Hello {
+        version: 1,
+        caps: 0,
+        client_info: "native-console-publish-fixture",
+    };
+    leg_b_send(&mut peer, 0, &hello).await;
+    let cookie = format!("__Host-infraternal={}", f.session);
+    let (mut browser, _) = connect_async(test_ws_request(address, &cookie))
+        .await
+        .unwrap();
+    assert_server_hello(&mut browser).await;
+    client_ws_send(&mut browser, 0, &hello).await;
+    read_welcome(&mut browser).await;
+    client_ws_send(
+        &mut browser,
+        0,
+        &Frame::Call {
+            call_id: 1,
+            action_id: "proxy.unpublish",
+            input_json: br#"{"target":"3001"}"#,
+        },
+    )
+    .await;
+    let reply = tokio::select! {
+        _ = publication_call(&mut peer, &mut receive) => {
+            server.abort();
+            panic!("native Console session reached the publication writer");
+        }
+        wire = read_client_frame(&mut browser) => wire,
+        // sleep: bound test wait for native Console refusal reply
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("no reply to native Console call"),
+    };
+    let Frame::Result {
+        call_id: 1,
+        ok: false,
+        json,
+    } = decode_muxed_frame(&reply).unwrap().frame
+    else {
+        panic!("expected native Console publish removal to be refused");
+    };
+    let body: serde_json::Value = serde_json::from_slice(json).unwrap();
+    assert_ne!(body["type"], "challenge");
+    assert_ne!(body["code"], "proof_required");
+    assert_eq!(body["error"], "Remove published services from the web app.");
+    server.abort();
+}

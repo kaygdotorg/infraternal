@@ -285,6 +285,25 @@ impl Gate {
         ADMIN_WINDOW_SECONDS
     }
 
+    /// Return whether the caller is a native Console session (which has no web passkey window).
+    ///
+    /// # Errors
+    /// Returns [`Refusal::Unavailable`] on a database error.
+    pub(crate) async fn is_native_console_session(&self) -> Result<bool, Refusal> {
+        let Caller::Session { person, token_hash } = &self.caller else {
+            return Ok(false);
+        };
+        let native: Option<i64> = sqlx::query_scalar(
+            "SELECT native_console FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1",
+        )
+        .bind(token_hash)
+        .bind(person)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        Ok(native == Some(1))
+    }
+
     /// Return the session's remaining admin-window deadline in Unix seconds for memory-only
     /// rechecks after durable admission.
     ///

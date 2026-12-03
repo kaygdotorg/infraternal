@@ -942,10 +942,13 @@ impl PeopleCommands {
                 .unwrap_or_default()
                 .min(BROWSER_HOST_WAIT_SECONDS),
         );
-        tokio::select! {
-            _ = changes.changed() => {}
-            _ = revoked.changed() => {}
-            () = tokio::time::sleep(wait) => {}
+        let closed = tokio::select! {
+            result = changes.changed() => result.is_err(),
+            result = revoked.changed() => result.is_err(),
+            () = tokio::time::sleep(wait) => false,
+        };
+        if closed {
+            return Err(Error::Denied);
         }
         let clock = super::http::current_time(auth)?;
         self.browser_host_result(auth, token, request, clock).await

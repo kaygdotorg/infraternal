@@ -2469,3 +2469,190 @@ async fn console_revocation_publishes_only_after_commit() {
     assert_eq!(*revocations.borrow_and_update(), Some(hash(&console)));
     assert!(f.auth.session(&console, NOW).await.is_err());
 }
+
+/// Approving a host removal ends the host's native Console session and closes its live WebSocket.
+#[tokio::test]
+async fn approved_host_removal_ends_native_console_session_and_socket() {
+    use crate::auth::people_removal::PeopleRemoval;
+    use futures_util::StreamExt as _;
+    use infraternal_plugin_api::authority::Surface;
+
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    let now = crate::runtime::unix_seconds().unwrap();
+    sqlx::query("UPDATE sessions SET expires=?, fresh=? WHERE user_id=?")
+        .bind(now + 3600)
+        .bind(now)
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let host = owned_host(&f).await;
+    let console = random();
+    sqlx::query(
+        "INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked,native_console,host_id,login_sequence) \
+         VALUES(?,?,'Native app',?,0,1,1,?,7)",
+    )
+    .bind(hash(&console))
+    .bind(&f.user)
+    .bind(now + 3600)
+    .bind(host.as_bytes().as_slice())
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    assert!(f.auth.session(&console, now).await.is_ok());
+
+    let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
+    store.set_auth(f.auth.clone());
+    let service = crate::remote_removal::Removal::new(
+        f.auth.clone(),
+        f.auth.pool.clone(),
+        store.clone(),
+        crate::remote_runtime::RemoteHosts::default(),
+        std::env::temp_dir(),
+    );
+    let people = PeopleRemoval::new(
+        store,
+        crate::embedded::EmbeddedAgent::unavailable(),
+        crate::remote_runtime::RemoteHosts::default(),
+    );
+
+    // Open a real WebSocket authenticated by the host's native Console session.
+    let state = crate::websocket::WebSocketState::new(
+        f.auth.clone(),
+        f.auth.pool.clone(),
+        crate::embedded::EmbeddedAgent::unavailable(),
+    )
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, crate::websocket::router(state))
+            .await
+            .unwrap();
+    });
+    let cookie = format!("__Host-infraternal={console}");
+    let (mut console_ws, _) =
+        tokio_tungstenite::connect_async(test_ws_request(address, &cookie))
+            .await
+            .unwrap();
+    assert_server_hello(&mut console_ws).await;
+    let hello = infraternal_protocol::Frame::Hello {
+        version: 1,
+        caps: 0,
+        client_info: "console-removal-fixture",
+    };
+    client_ws_send(&mut console_ws, 0, &hello).await;
+    read_welcome(&mut console_ws).await;
+
+    let mut revocations = f.auth.revocation_events(&f.user);
+    let dry_run = service.start(&f.session, host, true, now).await.unwrap();
+    let reviewed = serde_json::to_value(
+        service
+            .request_browser_removal(
+                &f.session,
+                host,
+                Some(str_field(&dry_run, "review")),
+                Surface::Web,
+                None,
+                now,
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let request = str_field(&reviewed, "request_id");
+    let start = f
+        .auth
+        .action_approvals
+        .approval_start(&f.auth, &f.session, request, now)
+        .await
+        .unwrap();
+    let proof = f.software.login(&start, ORIGIN, true);
+    let _result = f
+        .auth
+        .action_approvals
+        .approval_finish(
+            &f.auth,
+            &people,
+            Some(&service),
+            &f.session,
+            request,
+            str_field(&start, "ceremony"),
+            proof,
+            now,
+        )
+        .await
+        .unwrap();
+
+    assert!(f.auth.session(&console, now).await.is_err());
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(*revocations.borrow_and_update(), Some(hash(&console)));
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = console_ws.next().await {
+            if matches!(frame, Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_)) {
+                return true;
+            }
+        }
+        true
+    })
+    .await
+    .expect("native Console WebSocket must close when its host removal is approved");
+    assert!(closed);
+    server.abort();
+}
+
+/// P3-1: a closed notification channel in wait_for_browser_host_result returns an error, not instant pending.
+#[tokio::test]
+async fn browser_host_wait_errors_on_closed_channel() {
+    use infraternal_plugin_api::authority::Surface;
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let host = owned_host(&f).await;
+    f.auth.set_test_http_time(NOW);
+    let service = removal(&f);
+    let dry_run = service.start(&f.session, host, true, NOW).await.unwrap();
+    let reviewed = serde_json::to_value(
+        service
+            .request_browser_removal(
+                &f.session,
+                host,
+                Some(str_field(&dry_run, "review")),
+                Surface::Web,
+                None,
+                NOW,
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let request = str_field(&reviewed, "request_id").to_owned();
+    let permits_before = f.auth.join_approval_waiters.available_permits();
+    let waiter = tokio::spawn({
+        let auth = f.auth.clone();
+        let session = f.session.clone();
+        async move {
+            auth.action_approvals
+                .wait_for_browser_host_result(&auth, &session, &request, NOW)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.auth.join_approval_waiters.available_permits() == permits_before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    f.auth.revocation_events(&f.user).close_source_for_test();
+    let outcome = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("closed channel must wake the wait immediately")
+        .unwrap();
+    assert!(matches!(outcome, Err(crate::auth::Error::Denied)));
+    assert_eq!(
+        f.auth.join_approval_waiters.available_permits(),
+        permits_before
+    );
+}
