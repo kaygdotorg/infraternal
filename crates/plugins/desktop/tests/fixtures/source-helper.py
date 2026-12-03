@@ -168,7 +168,8 @@ try:
             if clip is not None:
                 assert body["size"]["width"] == 960 and body["size"]["height"] == 600
             send(66, {"capture_rect": {"x": 0, "y": 0, "width": body["size"]["canvas_width"], "height": body["size"]["canvas_height"]}})
-            video()
+            if not os.path.exists(os.path.join(companion, "start-needs-repair")):
+                video()
             active = True
             next_frame = time.monotonic() + 1.0 / replay_fps
         elif kind == 3:
