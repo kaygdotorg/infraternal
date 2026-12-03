@@ -1,7 +1,7 @@
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Rebase ordered edits over authenticated coordinator state and retain an
 //! encrypted recovery journal when the coordinator has been restored.
+
+// SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{Checkpoint, Envelope, Error, MAX_REVISION, MAX_WORKSPACE_BYTES, WorkspaceKey, decode};
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -1059,6 +1059,17 @@ mod tests {
         let dek = AccountDek::generate().unwrap();
         let key = WorkspaceKey::new("alice", &dek).unwrap();
         let mut writer = Sync::new().unwrap();
+        let initial = Document {
+            layout: "",
+            receipts: BTreeMap::new(),
+            retired_through: 0,
+            ancestry: Bounded(VecDeque::new()),
+        };
+        let initial = key
+            .seal(None, &serde_json::to_vec(&initial).unwrap())
+            .unwrap();
+        let stale = initial.checkpoint().unwrap();
+        writer.accept::<String>(&key, Some(initial)).unwrap();
         writer.queue("q".repeat(100 * 1024)).unwrap();
         let last = writer.journal(&key).unwrap();
         assert_eq!(
@@ -1069,16 +1080,16 @@ mod tests {
             layout: "r".repeat(40 * 1024),
             receipts: BTreeMap::new(),
             retired_through: 0,
-            ancestry: Bounded(VecDeque::new()),
+            ancestry: Bounded(VecDeque::from([stale])),
         };
         let envelope = key
-            .seal(None, &serde_json::to_vec(&remote).unwrap())
+            .seal(Some(stale), &serde_json::to_vec(&remote).unwrap())
             .unwrap();
         assert_eq!(
             writer.accept::<String>(&key, Some(envelope.clone())),
             Err(Error::TooLarge)
         );
-        let prior: Sync<String> = Sync::restore(&key, &last, None).unwrap();
+        let prior: Sync<String> = Sync::restore(&key, &last, Some(stale)).unwrap();
         assert_eq!(writer.checkpoint(), prior.checkpoint());
         assert_eq!(writer.state.pending.0, prior.state.pending.0);
         assert!(writer.journal(&key).is_ok());
@@ -1094,6 +1105,17 @@ mod tests {
             .recover(&key, Some(envelope), DEFAULT_RESTORE_VIEW, apply)
             .unwrap();
         assert_eq!(recovered.initial_view, remote.layout);
+        assert_eq!(recovered.common.0, Some(stale));
+        let archive = Sync::<String>::restore(
+            &key,
+            &recovered.archived_journal,
+            recovered.archived_checkpoint,
+        )
+        .unwrap();
+        assert_eq!(
+            archive.recovery_edits(recovered.common).next().unwrap().len(),
+            100 * 1024
+        );
     }
 
     /// Verify account scope, authenticated revisions, randomized encryption, and input limits.

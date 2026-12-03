@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Real authenticated WebSocket coverage for encrypted workspace save and restore.
+
+// SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
 use infraternal_plugin_secrets::{

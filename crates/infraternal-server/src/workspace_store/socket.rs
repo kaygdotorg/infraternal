@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Save and subscribe over the existing authenticated plugin control stream.
+
+// SPDX-License-Identifier: AGPL-3.0-only
 
 use super::Store;
 use bytes::Bytes;

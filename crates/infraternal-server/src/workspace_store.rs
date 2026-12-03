@@ -1,8 +1,8 @@
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Coordinator storage for the current end-to-end encrypted workspace (D418, D424).
 //! One transaction checks authority, compares the authenticated client's expected
 //! head and commits the new ciphertext. Publication follows successful commits.
+
+// SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::{
     auth::{self, account_events::AccountEvents},

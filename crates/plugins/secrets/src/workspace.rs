@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Account-encrypted workspace snapshots for the existing control link (D418, D424).
 //!
 //! The coordinator can compare opaque heads. Only a client holding the account
 //! DEK can authenticate the account, revision, parent and document together.
+
+// SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::unlock::{AccountDek, WRAP_NONCE_BYTES, WRAP_SALT_BYTES, derived_cipher};
 use aes_gcm::{
