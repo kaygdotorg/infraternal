@@ -2,7 +2,8 @@
 //!
 //! A small nftables observer runs after policy filters on the shared mesh interface.
 //! The kernel's token bucket admits the first packet, then at most two samples a
-//! second per peer. NFLOG carries only the local selector. No packet bytes are copied.
+//! second per peer. NFLOG carries the local selector and whether the packet calls for
+//! a reply. No packet bytes are copied.
 
 use crate::{
     dataplane::Config,
@@ -47,6 +48,14 @@ pub(crate) struct Activity {
 pub(crate) struct Listener {
     socket: AsyncFd<OwnedFd>,
     group: u16,
+}
+
+/// An outbound packet that passed policy, with the reply expectation set by its protocol.
+pub(crate) struct Sample {
+    /// The peer that routes the packet.
+    pub(crate) node: NodeId,
+    /// An echo request or an initial TCP SYN, which calls for a reply.
+    pub(crate) expects_reply: bool,
 }
 
 impl Activity {
@@ -121,8 +130,23 @@ fn rules(config: &Config, group: u16) -> String {
         let chain = format!("p{}", node.0);
         let _ = writeln!(
             result,
-            "add chain inet {TABLE} {chain}\nadd rule inet {TABLE} {chain} limit rate 2/second burst 1 packets log prefix \"ifr:{}\" group {group} queue-threshold 1",
-            node.0
+            "add chain inet {TABLE} {chain}\nadd rule inet {TABLE} {chain} limit rate over 2/second burst 1 packets return"
+        );
+        for match_rule in [
+            "icmp type echo-request",
+            "icmpv6 type echo-request",
+            "tcp flags & (syn | ack) == syn",
+        ] {
+            let _ = writeln!(
+                result,
+                "add rule inet {TABLE} {chain} {match_rule} log prefix \"ifr:{}:reply\" group {group} queue-threshold 1 return",
+                node.0,
+            );
+        }
+        let _ = writeln!(
+            result,
+            "add rule inet {TABLE} {chain} log prefix \"ifr:{}\" group {group} queue-threshold 1",
+            node.0,
         );
         let routes = policy
             .peer
@@ -147,7 +171,7 @@ fn rules(config: &Config, group: u16) -> String {
 }
 
 /// Wait for kernel metadata. Control records from userspace are never accepted.
-pub(crate) async fn next(listener: &Listener, buffer: &mut [u8]) -> io::Result<Vec<NodeId>> {
+pub(crate) async fn next(listener: &Listener, buffer: &mut [u8]) -> io::Result<Vec<Sample>> {
     loop {
         let mut ready = listener.socket.readable().await?;
         let received = ready.try_io(|fd| {
@@ -171,7 +195,7 @@ pub(crate) async fn next(listener: &Listener, buffer: &mut [u8]) -> io::Result<V
 }
 
 /// Decode prefix metadata only. A malformed notification starts no probe.
-fn decode(bytes: &[u8], group: u16) -> io::Result<Vec<NodeId>> {
+fn decode(bytes: &[u8], group: u16) -> io::Result<Vec<Sample>> {
     let group = group.to_be_bytes();
     let mut peers = Vec::new();
     for message in netlink::messages(bytes)? {
@@ -185,10 +209,16 @@ fn decode(bytes: &[u8], group: u16) -> io::Result<Vec<NodeId>> {
             if field.kind == ATTR_PREFIX
                 && let Some(peer) = field.payload.strip_prefix(b"ifr:")
                 && let Some(peer) = peer.strip_suffix(&[0])
-                && let Ok(peer) = std::str::from_utf8(peer)
-                && let Ok(peer) = peer.parse()
             {
-                peers.push(NodeId(peer));
+                let reply = peer.strip_suffix(b":reply");
+                if let Ok(peer) = std::str::from_utf8(reply.unwrap_or(peer))
+                    && let Ok(node) = peer.parse()
+                {
+                    peers.push(Sample {
+                        node: NodeId(node),
+                        expects_reply: reply.is_some(),
+                    });
+                }
             }
         }
     }
@@ -207,10 +237,16 @@ mod tests {
     fn stale_activity_never_arms_a_probe() {
         let mut payload = vec![2, 0, 0xa0, 0x01];
         netlink::attribute(&mut payload, ATTR_PREFIX, b"ifr:42\0").unwrap();
+        netlink::attribute(&mut payload, ATTR_PREFIX, b"ifr:44:reply\0").unwrap();
         netlink::attribute(&mut payload, ATTR_PREFIX, b"ifr:43").unwrap();
         let mut wire = Vec::new();
         netlink::append_request(&mut wire, NFLOG_PACKET, 0, 0, &payload).unwrap();
-        assert_eq!(decode(&wire, 0xa001).unwrap(), vec![NodeId(42)]);
-        assert_eq!(decode(&wire, 0xa002).unwrap(), Vec::<NodeId>::new());
+        let samples: Vec<_> = decode(&wire, 0xa001)
+            .unwrap()
+            .into_iter()
+            .map(|sample| (sample.node, sample.expects_reply))
+            .collect();
+        assert_eq!(samples, vec![(NodeId(42), false), (NodeId(44), true)]);
+        assert!(decode(&wire, 0xa002).unwrap().is_empty());
     }
 }

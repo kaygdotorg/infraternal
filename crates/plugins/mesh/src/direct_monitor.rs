@@ -1,4 +1,4 @@
-//! Check direct receive progress only after an application sends to a peer.
+//! Check direct receive progress when an outbound packet calls for a reply.
 
 use super::{Owner, OwnerUpdater, Reason, State, lock, request_relay, retry_on_traffic};
 use crate::{
@@ -16,7 +16,10 @@ use std::{
     collections::BTreeMap,
     io,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{task::JoinHandle, time::Instant};
@@ -32,7 +35,8 @@ const ANSWERS_PER_SECOND: u8 = 64;
 pub(super) struct Monitor {
     activity: Activity,
     task: JoinHandle<()>,
-    pub(super) port: u16,
+    refresh_required: Arc<AtomicBool>,
+    port: u16,
 }
 
 impl Monitor {
@@ -48,12 +52,27 @@ impl Monitor {
         let seam = DirectSeam::open(port).ok();
         let mut activity = Activity::open()?;
         activity.replace(config)?;
-        let task = handle.spawn(watch(owner, state, seam, activity.receiver.clone()));
+        let refresh_required = Arc::new(AtomicBool::new(false));
+        let task = handle.spawn(watch(
+            owner,
+            state,
+            seam,
+            activity.receiver.clone(),
+            refresh_required.clone(),
+        ));
         Ok(Self {
             activity,
             task,
+            refresh_required,
             port,
         })
+    }
+
+    /// Reuse the subscription only while it still reads on the selected port.
+    pub(super) fn can_update(&self, port: u16) -> bool {
+        self.port == port
+            && !self.task.is_finished()
+            && !self.refresh_required.load(Ordering::Acquire)
     }
 
     /// Keep the observer in step with the installed routes.
@@ -82,23 +101,36 @@ struct Pending {
 async fn watch(
     owner: Arc<Mutex<Owner>>,
     state: Arc<Mutex<State>>,
-    seam: Option<DirectSeam>,
+    mut seam: Option<DirectSeam>,
     activity: Arc<direct_activity::Listener>,
+    refresh_required: Arc<AtomicBool>,
 ) {
     let mut pending = BTreeMap::<NodeId, Pending>::new();
     let mut scratch = [0; 8192];
     let mut answer_window = Instant::now();
     let mut answers = 0;
+    let mut sampling = true;
     loop {
         let deadline = pending.values().map(|entry| entry.until).min();
         tokio::select! {
-            sample = direct_activity::next(&activity, &mut scratch) => {
-                let Ok(nodes) = sample else { return; };
-                for node in nodes {
+            sample = direct_activity::next(&activity, &mut scratch), if sampling => {
+                let samples = match sample {
+                    Ok(samples) => samples,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        // Park a broken source until configuration refresh replaces the socket.
+                        // A persistent error must not spin or stop the other source.
+                        sampling = false;
+                        refresh_required.store(true, Ordering::Release);
+                        tracing::warn!(kind = ?error.kind(), "relay: direct traffic listener stopped");
+                        continue;
+                    }
+                };
+                for direct_activity::Sample { node, expects_reply } in samples {
                     if retry_on_traffic(&owner, &state, node) {
                         continue;
                     }
-                    if pending.len() < OUTSTANDING
+                    if expects_reply && pending.len() < OUTSTANDING
                         && !pending.contains_key(&node)
                         && let Some(check) = begin(&owner, &state, node)
                     {
@@ -107,7 +139,16 @@ async fn watch(
                 }
             }
             packet = receive_probe(seam.as_ref()) => {
-                let Ok(packet) = packet else { return; };
+                let packet = match packet {
+                    Ok(packet) => packet,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        seam = None;
+                        refresh_required.store(true, Ordering::Release);
+                        tracing::warn!(kind = ?error.kind(), "relay: optional latency listener stopped");
+                        continue;
+                    }
+                };
                 let now = Instant::now();
                 if now.duration_since(answer_window) >= Duration::from_secs(1) {
                     answer_window = now;

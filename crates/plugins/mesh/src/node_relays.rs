@@ -462,9 +462,9 @@ impl RelayManager {
             monitor.take();
             return;
         };
-        let result = if let Some(monitor) = monitor.as_mut().filter(|monitor| monitor.port == port)
-        {
-            monitor.update(config)
+        let current = monitor.as_mut().filter(|watch| watch.can_update(port));
+        let result = if let Some(current) = current {
+            current.update(config)
         } else {
             monitor.take();
             let Some(handle) = self.handle() else {
