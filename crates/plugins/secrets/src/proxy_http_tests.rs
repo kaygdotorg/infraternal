@@ -24,6 +24,24 @@ fn bearer_headers_use_only_the_reviewed_destination() {
     assert_eq!(request.headers()[header::HOST], "api.example.com");
 }
 
+/// Bytes inside the TLS buffer cannot be sent once the grant is revoked.
+#[tokio::test]
+async fn upstream_socket_fences_writes_and_flushes_after_revocation() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (close, revocation) = watch::channel(false);
+    let (socket, mut peer) = tokio::io::duplex(32);
+    let mut stream = UpstreamSocket { socket, revocation };
+    stream.write_all(b"before").await.unwrap();
+    close.send_replace(true);
+    assert!(stream.write_all(b"after").await.is_err());
+    assert!(stream.flush().await.is_err());
+    drop(stream);
+    let mut observed = Vec::new();
+    peer.read_to_end(&mut observed).await.unwrap();
+    assert_eq!(observed, b"before");
+}
+
 /// Basic authentication encodes the configured account and the original vault value.
 #[test]
 fn basic_authentication_keeps_value_out_of_request_debug() {

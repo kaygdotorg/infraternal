@@ -240,6 +240,7 @@ async fn admission_audits_refusals_with_only_configured_metadata() {
 #[tokio::test]
 async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use http_body_util::BodyExt as _;
     use hyper::header::{AUTHORIZATION, LOCATION};
     use hyper_util::rt::TokioIo;
     use tokio::net::TcpListener;
@@ -266,8 +267,10 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
                 let Some(heard) = heard.lock().unwrap().take() else {
                     unreachable!()
                 };
-                let _ = heard.send(Zeroizing::new(received.as_bytes().to_vec()));
                 async move {
+                    let body = request.into_body().collect().await.unwrap().to_bytes();
+                    assert_eq!(body, Bytes::from_static(b"fixture request"));
+                    let _ = heard.send(Zeroizing::new(received.as_bytes().to_vec()));
                     Ok::<_, std::convert::Infallible>(
                         Response::builder()
                             .status(StatusCode::FOUND)
@@ -330,7 +333,7 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
                 caller,
                 credential: &credential,
                 destination: &destination,
-                body: Bytes::new(),
+                body: Bytes::from_static(b"fixture request"),
             },
         )
         .await;
@@ -477,7 +480,10 @@ async fn request_latency_fixture() {
             pass_response: true,
             applied: None,
         };
-        let outcome = proxy.client.send(&endpoint, key, Bytes::new()).await;
+        let outcome = proxy
+            .client
+            .send(&endpoint, key, Bytes::new(), grant.revocations())
+            .await;
         let base = start.elapsed().as_micros();
         assert_eq!(outcome.outcome, Outcome::Acknowledged);
         proxy

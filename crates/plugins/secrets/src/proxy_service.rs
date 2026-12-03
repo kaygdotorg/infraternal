@@ -453,11 +453,12 @@ impl CredentialProxy {
                 return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
             }
         }
+        let upstream_revocation = revoked.clone();
         let reply = tokio::select! {
             biased;
             _ = revoked.wait_for(|closed| *closed) => Reply::fixed(Outcome::UpstreamFailure),
             () = tokio::time::sleep_until(deadline) => Reply::fixed(Outcome::UpstreamFailure),
-            outcome = self.client.send(&endpoint, key, request.body) => outcome,
+            outcome = self.client.send(&endpoint, key, request.body, upstream_revocation) => outcome,
         };
         tokio::select! {
             biased;

@@ -27,6 +27,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
+    sync::watch,
 };
 use tokio_rustls::TlsConnector;
 use url::{Position, Url};
@@ -106,12 +107,16 @@ impl Client {
         endpoint: &HttpsEndpoint,
         key: StoredKey,
         body: Bytes,
+        revocation: watch::Receiver<bool>,
     ) -> Reply {
-        tokio::time::timeout(OUTBOUND_TIMEOUT, self.exchange(endpoint, key, body))
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| Reply::fixed(Outcome::UpstreamFailure))
+        tokio::time::timeout(
+            OUTBOUND_TIMEOUT,
+            self.exchange(endpoint, key, body, revocation),
+        )
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Reply::fixed(Outcome::UpstreamFailure))
     }
 
     /// The request credential reaches the wire only after TLS has verified the authorized host.
@@ -120,6 +125,7 @@ impl Client {
         endpoint: &HttpsEndpoint,
         key: StoredKey,
         body: Bytes,
+        revocation: watch::Receiver<bool>,
     ) -> Option<Reply> {
         let host = endpoint.host();
         let port = endpoint.url.port_or_known_default()?;
@@ -133,7 +139,11 @@ impl Client {
             checked.push(address);
         }
         let socket = TcpStream::connect(checked.as_slice()).await.ok()?;
-        let stream = self.tls.connect(name, socket).await.ok()?;
+        let stream = self
+            .tls
+            .connect(name, UpstreamSocket { socket, revocation })
+            .await
+            .ok()?;
         let hybrid = stream
             .get_ref()
             .1
@@ -163,6 +173,62 @@ impl Client {
             reply = &mut receive => reply,
             _ = connection => receive.await,
         }
+    }
+}
+
+/// Gate socket writes below TLS so a revoked grant cannot flush buffered records.
+struct UpstreamSocket<S> {
+    /// The one request's socket is owned by its cancellable exchange.
+    socket: S,
+    /// Its read guard and the revoker's write guard serialize socket writes.
+    revocation: watch::Receiver<bool>,
+}
+
+impl<S: AsyncWrite + Unpin> UpstreamSocket<S> {
+    /// Hold the grant open through the actual nonblocking socket poll.
+    fn poll_open<T>(
+        &mut self,
+        poll: impl FnOnce(Pin<&mut S>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        let revoked = self.revocation.borrow();
+        if *revoked {
+            return Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()));
+        }
+        let result = poll(Pin::new(&mut self.socket));
+        drop(revoked);
+        result
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for UpstreamSocket<S> {
+    /// Reject all new TLS records after revocation.
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_open(|socket| socket.poll_write(cx, buf))
+    }
+
+    /// Reject pending record flushes after revocation.
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_open(|socket| socket.poll_flush(cx))
+    }
+
+    /// Drop the revoked transport without sending more protocol bytes.
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_open(|socket| socket.poll_shutdown(cx))
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for UpstreamSocket<S> {
+    /// The owning exchange is cancelled on revocation even when no read is ready.
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_read(cx, buf)
     }
 }
 
