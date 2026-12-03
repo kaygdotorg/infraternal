@@ -37,6 +37,7 @@ access (#341 B19).
 9. **The server never touches a host directly.** All host work happens in an
    agent. The server has an embedded agent: a subprocess of the same binary
    (`infraternal agent --fd 3`) that speaks the same protocol as a remote agent.
+   - *Amended by D436.*
 10. **Always relay.** Traffic goes browser → server → agent. The browser is only
     a viewer.
     - *Amended (owner, 2026-12-01, #580):* terminal and window traffic goes
@@ -141,6 +142,7 @@ access (#341 B19).
         - the signer rollback token;
         - the 1Password service token, read only, to fetch the certificate;
         - the test admin passkey helper, on the test server only.
+    - *Amended by D439.*
 
 ## Identity and access
 
@@ -948,6 +950,7 @@ access (#341 B19).
        reads the key. A terminal reads a value only after a fresh human
        confirmation for that terminal session. Stored SSH secrets for
        installing infraternal agents stay owner-present only.
+     - *Amended by D439.*
 149. **The sidebar is rearrangeable by direct drag and drop:** long-press on
      touch, or press and hold with a mouse, then drag. No drag handles.
 150. **Shared credentials (K6–K7):**
@@ -1207,6 +1210,7 @@ access (#341 B19).
      encrypted packets over WebTransport or a WebSocket to a relay, since a
      browser cannot send UDP. The WebAssembly peer in the browser is built
      first; the extension follows.
+     - *Amended by D434.*
 164. **Mesh membership and access:**
      - **Automatic join:** every infraternal agent joins the mesh.
      - **Deny by default:** a joined node reaches only the server until
@@ -1237,6 +1241,7 @@ access (#341 B19).
        default when the server has no domain. The suffix is changeable to any
        domain (e.g. `vpn.kayg.org`). The infraternal agent's resolver answers
        only mesh suffixes and never takes over the host's DNS.
+     - *Amended by D442.*
 166. **Mesh keys and failure behaviour:**
      - **Rotation:** each node replaces its own key silently every **7
        days** by default (configurable), with no dropped connections.
@@ -1293,6 +1298,7 @@ access (#341 B19).
        close to expiry.
      - *Later (owner, 2026-12-01, #580):* after a coordinator takeover, the CA
        stays locked until one passkey tap (see D416).
+     - *Amended by D434.*
 169. **WireGuard engines (#81, research/mesh-engines):**
      - Linux kernel WireGuard is driven by **our own small typed netlink
        client** (on MIT/Apache crates, chunked peer updates; measured 66 ms
@@ -1371,6 +1377,7 @@ access (#341 B19).
      accepted in D173. The delayed-path row needs a rerun with matched packet
      loss before its exact gap is quoted; it does not affect this choice.
      Next: measure BBR congestion control at the India–Germany latency.
+     - *Amended by D434.*
 177. **Canvas vocabulary, toolbar and locks (owner, 2026-10-08, #89, #91):**
      - **Names:** the *toolbar* is the bottom bar on touch devices, with
        two rows: the *key row* (terminal keys the on-screen keyboard
@@ -1742,6 +1749,7 @@ access (#341 B19).
        deny-by-default first, then NAT traversal and port mapping (D196),
        then TCP/443, then SSH, subnet routes and exit nodes. The UI is
        mocked up as the pieces land.
+     - *Amended by D442.*
 198. **Every role and feature is a plugin you can switch and remove (owner,
      2026-10-09; restates D3, D15, D16):** server, agent, relay, SSH, mesh,
      backup and every later feature are plugins behind
@@ -2201,6 +2209,7 @@ access (#341 B19).
          defeats;
        - the Mac Secure Enclave and the 1Password SSH agent, which need the
          owner for every release.
+     - *Amended by D434.*
 225. **Add-host gets its binary by architecture (owner, 2026-10-10; amends D220):**
      - **Same architecture as the server:** the server copies its own
        running binary to the new host.
@@ -2278,6 +2287,7 @@ access (#341 B19).
        infraternal agent, the same way as every other host, with no SSH to
        itself.
      - *Later (owner, 2026-11-21, #557):* on macOS, D203 C2 (amended 2026-11-20) makes user mode the default; root mode is the opt-in.
+     - *Amended by D436.*
 230. **Account names (owner, 2026-10-11, Q12):** setup asks for a username
      (required; no spaces; it names the passkey and the account) and a
      display name (optional, a real name). Sign-in asks only for the
@@ -2294,6 +2304,7 @@ access (#341 B19).
        with a budget), because this is infrastructure.
      - **SSH to the server's own host stays possible** as an option; its
        design is grilled separately.
+     - *Amended by D436.*
 232. **App-window stream transport (owner, 2026-10-11, T1–T2; extends D104, D107, D185, D214):**
      - **Path (T1):** desktop and app-window streams use the same path
        selection as terminals: direct when measurably faster, the server
@@ -2524,6 +2535,7 @@ access (#341 B19).
        (signing in needs the server anyway).
      - **Address (Q36):** a fixed default loopback port, configurable; if it
        is taken, the next free one, printed by `infra status`.
+     - *Amended by D436.*
 240. **Real logins, one per person per account per host (L1, owner 2026-10-11; settles D229/D231 login mechanics; measured on #159):**
      - Terminals run inside a real PAM login (limits, environment, login
        records, the user's systemd session). The first terminal of a person
@@ -3406,6 +3418,7 @@ access (#341 B19).
        window says which.
      - **Curtain (Q16):** later, shown only where the machine proves it
        works.
+     - *Amended by D444.*
 294. **VNC round 3 (owner, 2026-10-16, #223; extends D293):**
      - **Settings → Remote Desktop (Q11):** General (Quality Auto / Sharp /
        Smooth, Resolution Match window / 1080p / 1440p / 4K / Custom, Frame
@@ -5148,6 +5161,8 @@ access (#341 B19).
      - **Phone popovers** (gear, window picker): inset from the screen edges
        and open below the pill, never covering it, as D385's confirmation
        card does.
+     - *Amended by D440.*
+     - *Amended by D447.*
 
 388. **Website and docs (owner, 2026-11-11, #339; amends D44, D220, D317, D325):**
      - **Context:** J184's grill on #339. infraternal.com served nothing yet;
@@ -5504,6 +5519,7 @@ access (#341 B19).
        is measured against an in-process hand-off on the perf VM; the data
        path goes in-process only if the hop costs something noticeable.
        `relay_path` must build on macOS in slice 1.
+     - *Amended by D441.*
 
 403. **The owner authorizes Publish DNS failover (owner, 2026-11-29,
      #640):**
@@ -5730,6 +5746,7 @@ access (#341 B19).
      - **Node separation.** The AI agent's own machine may never hold the
        proxy role.
      - **Grants.** Grants come from the app only (D410, no exception).
+     - *Amended by D439.*
 
 416. **The server becomes the coordinator role (owner, 2026-12-01, #580;
      extends D163, D197, D402; amends D10, D128, D186, D260; opens HA work under D19, D136):**
@@ -5843,6 +5860,7 @@ access (#341 B19).
        sidebar top and bottom. Drive strength and height from tokens. Under
        Reduce Transparency, switch to a soft fade. The effect must keep
        120/60 fps or fall back to the fade.
+     - *Amended by D447.*
 
 419. **QR unlock, the first slice (owner, 2026-12-01, #609; follows D152, D153
      and D405):**
@@ -5955,6 +5973,7 @@ access (#341 B19).
      - **Browser tab as a mesh peer:** automatic once it measures faster and
        battery stays low; until then behind a Developer switch. "We need to
        discuss the ux of when and how it happens."
+     - *Amended by D447.*
 
 424. **Headings, rule explanations, the joined tab, saved views, the server's
      trust (owner, 2026-12-02, #691, #686, #580):** the owner agreed unless a
@@ -6027,6 +6046,7 @@ access (#341 B19).
        any device where i am admin and is a "ui" node".
      - **iPhone left edge** stays iOS Back until the owner has tried it
        ("sure").
+     - *Amended by D446.*
 
 427. **Grill answers: server browser, extension, rules, keys, untrusted server,
      the shell (owner, 2026-12-02, #580, #686, #691):** the owner agreed to the
@@ -6219,6 +6239,10 @@ access (#341 B19).
        approval is paid. Sending events is paid. Personal keys are free;
        organisation keys are paid (that concept does not exist yet). The device
        health notice is free; rules on it are paid.
+     - *Amended by D438.*
+     - *Amended by D440.*
+     - *Amended by D444.*
+     - *Amended by D447.*
 
 433. **Own machines by default, the Mac viewer, pictures (owner, 2026-12-02,
      #686, #223, #691; amends D216, builds on D421 and D425):**
@@ -6234,3 +6258,170 @@ access (#341 B19).
        ("agreed").
      - **Background pictures** sync to the account, end to end encrypted
        ("agreed, can just use the same logic as attachments in keepass right?").
+
+434. **Post-quantum protection is always on (owner, 2026-12-03, #755;
+     supersedes the TLS provider choice in D176 and the classical-only
+     choices for our mesh and signatures in D163, D168 and D224):**
+     "let's use post quantum cryptography by default everywhere in the
+     product which needs crypto". The owner added, "we should really make
+     post quantum crypto the default and not let the user alter these things.
+     we should have best security practices by default." There is no setting
+     to weaken protection.
+     - **TLS.** Use the non-FIPS build of AWS-LC with the hybrid
+       `X25519MLKEM768` group for TLS over TCP and QUIC.
+     - **One post-quantum core.** Use libcrux for the post-quantum operations
+       in our own protocols. AWS-LC serves TLS. The owner chose libcrux
+       "as long as libcrux is reliable, trusted and maintained".
+     - **Mesh.** Use libcrux ML-KEM-1024 to establish the WireGuard
+       preshared key. The owner approved 1024 "if it's not too slow and
+       you're sure then go ahead". The ARM measurement was 53.9 µs for the
+       sum of the KEM operations, up from 38.4 µs with ML-KEM-768. The
+       handshake adds 864 bytes.
+     - **Signatures.** Use the composite ML-DSA-65 + Ed25519 scheme in
+       [RFC 10073](https://www.rfc-editor.org/rfc/rfc10073.html). Both halves
+       must verify. Use the same implementation for our signers and verifiers.
+     - **Platform limits.** When an outside endpoint cannot use a hybrid
+       exchange, allow the connection with a clear "not post-quantum" note.
+       Recommend the built-in SSH, VNC and app windows where available.
+     - **Rejected:** a weaker setting, retaining ring as the TLS provider,
+       the FIPS build for this slice, and a separate PQ core per protocol.
+
+435. **Infraternal proves the person's identity for its own servers (owner,
+     2026-12-03, #580, #146, #223; extends D197, D235, D293 and D431):**
+     "the authentication should always be handled by us over the network
+     layer, like our mesh, the identity on the infra tunnel". The owner
+     added, "The identity lives with us." Our Screen sharing server (its
+     Screen and App kinds, D431) and mesh SSH use infraternal identity on
+     the mesh or tunnel and check infraternal access rules. The same rule
+     applies to future servers.
+     A client connecting to a machine without our infraternal agent uses
+     that service's own credentials. For VNC this includes the password
+     required by built-in macOS Screen Sharing.
+     - **Rejected:** the earlier proposal to use an OS account password
+       to authenticate to a server we provide.
+
+436. **The server and infraternal agent run as separate services and users
+     (owner, 2026-12-03, #580; amends D9, D229, D231 and D239, follows
+     D197 and D416):** "the server runs on it separately and the agent runs
+     on it separately". Each service runs under its own OS account, even
+     when both run on one machine. The server reaches its own machine
+     through that machine's enrolled infraternal agent.
+     - **Rejected:** running the infraternal agent inside the server service.
+
+437. **A device proves its ID with its enrolment key (owner, 2026-12-03,
+     #580; extends D427 and applies D434):** when a client binds a Console
+     sign-in to an enrolled device, it proves the device ID with a signature
+     from that device's enrolment key. Verify the ML-DSA-65 + Ed25519
+     signature before binding the sign-in. Removing the device also ends the
+     Console sign-in bound to it.
+     - **Rejected:** accepting a device ID on the client's word.
+
+438. **macOS Secrets import can use verified encrypted swap (owner,
+     2026-12-03, #609; amends D432):** a real import on macOS may continue
+     when memory locking is unavailable if the importer confirms that swap
+     is encrypted. Refuse the import if neither protection can be confirmed.
+     - **Rejected:** refusing all imports on Macs that cannot lock memory,
+       or accepting an import on the assumption that swap is encrypted.
+
+439. **The credential proxy is generic and Community destinations are open
+     by default (owner, 2026-12-03, #609, #643; amends D23, D148 and D415;
+     follows D410):** "our credential proxy should be a generic credential
+     proxy and shouldn't care about AI agents". Any program can use it
+     with an approved credential. The proxy verifies the device signature
+     on the approval itself. In Community a program with that approval
+     may send the credential to any destination by default. An allow-list
+     can narrow the destinations. The owner said, "they can exist but by
+     default, at least on CE, the allow-list should include everything".
+     The owner described the edition rule as
+     "trusted by default on community, no trust in EE". Strict Enterprise
+     controls are deferred.
+     - **Rejected:** an AI-specific proxy, a destination allow-list that
+       blocks by default in Community, and trusting the server's word in
+       place of checking the device signature.
+
+440. **A screen session closes on restart and offers a one-tap reconnect
+     (owner, 2026-12-03, #146, #580; amends the reconnect parts of D387 and
+     D432 for a session restart, builds on D208 and D431):** close the
+     session with a clear reason. Offer a reconnect action that takes one
+     tap. Automatic resume after a restart can come later if the product
+     can prove the person is still the same. Full-screen capture is the
+     Screen kind of Screen sharing. App is the kind for one app window.
+     - **Rejected for this slice:** automatic resume across a restart.
+
+441. **Relay permission has no time limit and the directory has its own key
+     (owner, 2026-12-03, #580; amends D402 Q2 and Q3, extends D166 and
+     D416):** the owner asked, "why have a time limit on this at all? what
+     are we protecting against?" Relay permission has no lease expiry.
+     Check permission again on reconnect. The coordinator signs the relay
+     directory with its own dedicated key, certified by the deployment
+     CA. Use the shared signature scheme in D434.
+     - **Rejected:** a seven-day relay permission lease and reusing a key
+       for signing the relay directory.
+
+442. **An unknown split-DNS name fails temporarily if its resolver is
+     unknown (owner, 2026-12-03, #580; amends D165 and the fallback in
+     D197, follows D327):** when a name falls under a split-DNS scope and
+     the node cannot identify the upstream for that scope, reply with DNS
+     `SERVFAIL` so the client can retry. Known mesh names still resolve
+     locally.
+     - **Rejected:** sending the scoped query to the default resolver.
+
+443. **Adding a second address joins the same host after both keys match
+     (owner, 2026-12-03, #580; extends D181 and D416):** the owner answered
+     "yes please". The new address joins the existing host when the
+     machine proves both the same SSH host key and the same infraternal
+     agent key.
+     - **Rejected:** keeping duplicate entries when both keys match, or
+       merging by name, address or only one key.
+
+444. **VNC finds a saved password by address and supports manual links
+     (owner, 2026-12-03, #223, #609; amends D293 and answers D432):**
+     "match by address automatically, easily simple good ux; furthermore
+     the user can associate a secret with a host by themselves by going
+     to the item". The VNC client matches the target address to a saved
+     Secrets item. The person can also link the item to a host from the
+     item itself.
+     - **Rejected:** making people link every saved VNC password by hand.
+
+445. **Everyone a terminal is shared with sees its label (owner,
+     2026-12-03, #209, #178; extends D178 and D187):** the terminal's
+     program and folder label is visible to everyone who has access to
+     the shared terminal.
+     - **Rejected:** showing that label only to the owner or requiring a
+       separate label permission.
+
+446. **Refuse pre-update shells whose account was never recorded (owner,
+     2026-12-03, #580; amends D426's direct reconnect rule and applies
+     D433's update rule):** "no backwards compat needed". Leave the shell
+     running. Tell the person in plain language that the product cannot
+     confirm access to this terminal because it started before the
+     update. Tell them to open a new terminal on the same machine.
+     - **Rejected:** a compatibility path that asks the shim or node to
+       recover the account for an old shell.
+
+447. **The phone shows only the contextual bar while the keyboard is up
+     (owner, 2026-12-03, #691; amends D387, D418, D423 and D432):**
+     - **Controls.** Keep the sidebar button and machine pill fixed.
+       The contextual strip scrolls sideways with small fades at the
+       sides. The owner confirmed that "only navigation actions should be
+       in the strip, other actions in the machine pill". The pill opens
+       machine details and holds the other window actions.
+     - **Edges.** The background covers the phone's safe areas. Make the
+       top progressive blur much softer and keep it clear of the first
+       terminal row. Remove progressive blur under the tab bar and at the
+       bottom.
+     - **Glass.** Remove the separate Lens experiment from the preview.
+     - **Rejected:** keeping the tab bar visible with the keyboard up,
+       a separate overflow button, bottom progressive blur and the Lens
+       experiment.
+
+448. **Claude job models and concurrency (owner, 2026-12-03, #685, #691;
+     extends the UI audit rule in D427):** "Then always use Opus or Sonnet.
+     Medium. never use fable subagents." UI and UX work uses Claude Sonnet
+     5.5 at medium reasoning. Other Claude jobs use Opus 5.5 or Sonnet 5.5
+     at medium reasoning. At most two Claude jobs run at once. For Codex
+     jobs, use GPT-6 Luna at max for simple jobs and GPT-6.2 Sol at medium
+     for complex jobs. Run independent jobs in parallel. A blocked job
+     waits for the owner's answer.
+     - **Rejected:** Fable, other Claude reasoning levels and a third
+       concurrent Claude job.
