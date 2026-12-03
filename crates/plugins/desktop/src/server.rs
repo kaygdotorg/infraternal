@@ -784,13 +784,9 @@ async fn capture(
                     session.close_for(reason);
                     break;
                 }
-                Some(PreparedCapture::PermissionMissing) => {
-                    // The helper already showed the macOS permission request. Close this session
-                    // once so the viewer diagnoses its inventory instead of retrying the lane.
-                    session.close();
-                    break;
-                }
-                Some(PreparedCapture::Withdrawn) => {
+                Some(PreparedCapture::PermissionMissing | PreparedCapture::Withdrawn) => {
+                    // Both responses end this session and leave a new capture
+                    // to an explicit request from the viewer.
                     session.close();
                     break;
                 }

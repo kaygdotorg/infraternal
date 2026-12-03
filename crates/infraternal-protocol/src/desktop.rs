@@ -241,7 +241,7 @@ impl Message<'_> {
     ///
     /// The tag is the byte after the frame length: `0x40` Attach, `0x41` Video, `0x42` Size,
     /// `0x43` Input, `0x44` Repair, `0x45` Fragment, `0x46` Pressure,
-    /// `0x47` AttachAccepted, `0x48` native Fragment.
+    /// `0x47` `AttachAccepted`, `0x48` native Fragment.
     #[must_use]
     pub const fn tag(self) -> u8 {
         match self {
