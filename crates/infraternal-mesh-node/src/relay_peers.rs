@@ -218,6 +218,7 @@ mod tests {
             Pair {
                 peer: peer_a,
                 installed: now,
+                install_grace_elapsed: true,
                 relayed: Some(Reason::NoHandshake),
                 generation: 1,
             },
