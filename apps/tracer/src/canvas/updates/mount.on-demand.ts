@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Brings the owner's Updates controls to the product (#211, S5): once the connection is welcomed it asks the server for its update state; if
- * the server answers (this person is the owner), the live source is registered, so Settings › Machines › Updates and the sidebar's version
- * pill show real facts, and the Inbox item "Update ready · <version>" and the reload after an install start. If the server refuses (anyone
- * but the owner) nothing is registered and the window keeps its "Not available yet" line. Loaded when the browser is idle (D188).
+ * the server answers (this person is the owner or an administrator), the live source is registered, so Settings › Machines › Updates and the sidebar's version
+ * pill show real facts, and the Inbox item "Update ready · <version>" and the reload after an install start. If the server refuses (a member) nothing is registered and the window keeps its "Not available yet" line. Loaded when the browser is idle (D188).
  */
 import type { CoreScreen } from "../../core-screen";
 import { connectUpdates, type UpdatesLink } from "./live";
@@ -34,7 +33,7 @@ export function mountProductUpdates(core: CoreScreen, input: UpdatesMountInput):
       setUpdatesSource(source);
       const stopNotices = mountUpdateNotices(core, source, { idle: () => performance.now() - last > QUIET_MS, reload: () => window.location.reload() });
       teardown = () => { stopNotices(); source.dispose(); };
-    }, () => { asking = false; /* not the owner, or the server has no updater: the window says "Not available yet" */ });
+    }, () => { asking = false; /* a member, or the server has no updater: the window says "Not available yet" */ });
   });
   return () => {
     gone = true;

@@ -371,6 +371,13 @@ fn recording_worker_with_replace_hook(
                     let _ = reply.send(Ok(()));
                 }
                 #[cfg(feature = "relay")]
+                WorkerCommand::MoveDirect {
+                    moved, answered, ..
+                } => {
+                    let _ = moved.send(Ok(()));
+                    let _ = answered.send(true);
+                }
+                #[cfg(feature = "relay")]
                 WorkerCommand::Rehandshake { .. } => {}
                 #[cfg(feature = "relay")]
                 WorkerCommand::RecheckDirect { answered, .. } => {
@@ -385,7 +392,7 @@ fn recording_worker_with_replace_hook(
                     let _ = reply.send(Ok(()));
                     break;
                 }
-                // A recording worker has no guard; dropping the reply tells the asker so.
+                // Dropping the reply tells the caller this recording worker has no guard.
                 WorkerCommand::Admission(_) => {}
             }
         }

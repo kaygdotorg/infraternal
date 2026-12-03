@@ -3,8 +3,8 @@
 # and with --app-dmg the macOS app around them, as a notarized disk image (D238, #580).
 # The helper uses Accessibility APIs that are unavailable to App Sandbox
 # clients; capture, Accessibility and event posting are granted through TCC.
-# No JIT or unsigned-memory exceptions are needed, so all executables use the
-# hardened runtime without entitlements.
+# The hardened runtime needs no JIT or unsigned-memory exceptions. The app's
+# INFRATERNAL_MAC_APP_PROFILE authorizes its private Console Keychain group.
 #
 # Prerequisites, all on the Mac build machine (or streamed into a temporary
 # dedicated keychain) and none in the repository:
@@ -574,8 +574,11 @@ if [[ "$app_dmg" -eq 1 ]]; then
     chmod 0755 "$image_root"
     app="$image_root/Infraternal.app"
     "$root/scripts/macos-app-bundle" "$app" "$release_root" "$version" "$short_commit"
+    app_entitlements="$scratch/app-entitlements.plist"
+    "$root/scripts/release/macos-console-entitlements" "${INFRATERNAL_MAC_APP_PROFILE:-}" \
+        "$app" "$cli_team" "$app_entitlements"
     apple_check "sign macOS app" /usr/bin/codesign --force --options runtime --timestamp --keychain "$keychain" \
-        --sign "$identity" "$app"
+        --entitlements "$app_entitlements" --sign "$identity" "$app"
     printf 'codesign --verify --deep --strict: Infraternal.app\n'
     apple_check "verify macOS app" /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
     [[ "$(team_id_of "$app")" = "$cli_team" ]] || {

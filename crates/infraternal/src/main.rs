@@ -9,8 +9,14 @@ mod cli;
 mod component_cli;
 #[cfg(feature = "plugin-agent")]
 mod embedded_cli;
+/// Where a command sends a governed action: this machine's server or a signed-in one (#686).
+#[cfg(feature = "release")]
+mod governed_channel;
 #[cfg(feature = "remote")]
 mod host_remove;
+/// `infraternal mcp`: the MCP server over the action registry (D318, #686).
+#[cfg(all(feature = "remote", feature = "release"))]
+mod mcp;
 #[cfg(feature = "release")]
 mod release_cli;
 /// `infraternal server update adopt`: move an existing server onto the boot pointer (#211 S6).
@@ -356,7 +362,11 @@ fn run_invocation() -> ExitCode {
             selected.path.first().map(String::as_str),
             Some("up" | "__up-system")
         );
-    if json_output && !scoped_up {
+    // `hosts add` prints its own interrupted envelope when the client-side SSH transport is
+    // built in. This gate must match the one on that transport (`api_actions.rs`), or a
+    // `--json` Ctrl-C prints two envelopes (D305).
+    let direct_setup = cfg!(feature = "ssh") && selected.path == ["hosts", "add"];
+    if json_output && !scoped_up && !direct_setup {
         // One envelope per command, also when Ctrl-C stops it (D303/D305).
         let command = if selected.path.is_empty() {
             "infraternal".to_owned()
@@ -447,6 +457,16 @@ fn dispatch_action(
         }
         CliHandler::Skill => run_skill(registry, matches, json_output),
         CliHandler::SignIn => run_sign_in(action, matches, json_output),
+        CliHandler::Mcp => {
+            #[cfg(all(feature = "remote", feature = "release"))]
+            {
+                mcp::run(matches)
+            }
+            #[cfg(not(all(feature = "remote", feature = "release")))]
+            {
+                run_unavailable(action, json_output)
+            }
+        }
         CliHandler::Uninstall => {
             #[cfg(machine_up)]
             {
@@ -3686,7 +3706,6 @@ fn run_operator_action(action: &ActionDefinition, matches: &ArgMatches, json: bo
                     .map_or("", String::as_str),
                 host,
                 host_remove::Step::from_flags(matches.get_flag("finish")),
-                matches.get_flag("retain"),
                 json,
             );
         }

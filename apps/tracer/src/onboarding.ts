@@ -1,7 +1,7 @@
 /** Renders the discoverable passkey sign-in for the tracer and hands first-run setup to its on-demand module. */
 import { recoveryUiEnabled } from "./recovery-ui";
 import { swapCard } from "./auth-motion";
-import { AuthError, loginWithPasskey } from "./auth";
+import { AuthError, loginWithPasskey, nativeSignIn } from "./auth";
 import { loading, type Loading } from "../../../packages/ui/src/countup";
 import { BRAND_MARK, KEY_MARK } from "./auth-marks";
 import { onDemand } from "./on-demand";
@@ -22,6 +22,11 @@ export function mountOnboarding(
 ): void {
   if (setupRequired) loadSetup(host, message, onAuthenticated, setupTokenCommand);
   else mountSignIn(host, message, onAuthenticated);
+}
+
+/** Reuses the server's sign-in card for the app's passkey-only system sheet. */
+export function mountNativeSignIn(host: HTMLElement, challenge: string): void {
+  mountSignIn(host, "", (callback) => { location.href = callback; }, 0, challenge);
 }
 
 /** The shape of the lazily loaded setup module. */
@@ -74,21 +79,23 @@ function mountSignIn(
   onAuthenticated: (userId: string, firstSetup: boolean, welcomeName?: string, instant?: boolean) => void,
   /** -1 when arriving from the recovery card, so the swap slides the other way. */
   from: 0 | -1 = 0,
+  nativeChallenge?: string,
 ): void {
+  const recovery = nativeChallenge === undefined && recoveryUiEnabled();
   swapCard(host, from, () => { host.innerHTML = `<section class="auth-screen" aria-label="Sign in">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="signin-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
-      <h1 id="signin-title">Welcome back</h1>
+      <h1 id="signin-title">${nativeChallenge === undefined ? "Welcome back" : "Sign in to the app"}</h1>
       <p class="auth-lede">Your passkey is all you need.</p>
       <div class="auth-note"><div><p class="auth-message" id="auth-error" role="alert"></p></div></div>
       <button class="auth-primary auth-login" id="login-passkey" type="button">${KEY_MARK}<span>Continue with passkey</span></button>
-      ${recoveryUiEnabled() ? '<button class="auth-text-button" id="use-recovery" type="button">Use recovery key</button>' : ""}
+      ${recovery ? '<button class="auth-text-button" id="use-recovery" type="button">Use recovery key</button>' : ""}
       <div class="auth-note"><div><p class="auth-loading" id="login-loading" role="status" aria-live="polite"><span class="busy-count" hidden></span></p></div></div>
     </section>
   </section>`; });
   host.querySelector<HTMLElement>("#auth-error")!.textContent = message;
   // Fetch the recovery code while the person is still reading, so pressing the action never waits.
-  if (recoveryUiEnabled()) window.setTimeout(() => { void import("./recovery"); }, 0);
+  if (recovery) window.setTimeout(() => { void import("./recovery"); }, 0);
   const events = new AbortController();
   const button = host.querySelector<HTMLButtonElement>("#login-passkey")!;
   host.querySelector<HTMLButtonElement>("#use-recovery")?.addEventListener("click", () => {
@@ -109,7 +116,7 @@ function mountSignIn(
     void beginLogin(button, host, (...args) => {
       events.abort();
       onAuthenticated(...args);
-    }, event.detail === 0);
+    }, event.detail === 0, nativeChallenge);
   });
 }
 
@@ -123,6 +130,7 @@ async function beginLogin(
   host: HTMLElement,
   onAuthenticated: (userId: string, firstSetup: boolean, welcomeName?: string, instant?: boolean) => void,
   instant: boolean,
+  nativeChallenge?: string,
 ): Promise<void> {
   if (button.disabled) return;
   host.querySelector<HTMLElement>(".auth-card")!.toggleAttribute("data-no-motion", instant);
@@ -131,7 +139,9 @@ async function beginLogin(
   const counter = host.querySelector<HTMLElement>("#login-loading .busy-count")!;
   const waiting: Loading = loading(counter, 400);
   try {
-    const userId = await loginWithPasskey(deviceName());
+    const userId = nativeChallenge === undefined
+      ? await loginWithPasskey(deviceName())
+      : await nativeSignIn(nativeChallenge);
     waiting.done();
     onAuthenticated(userId, false, undefined, instant);
   } catch (error: unknown) {

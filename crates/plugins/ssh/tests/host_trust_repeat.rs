@@ -16,8 +16,9 @@ use infraternal_plugin_ssh::{
     trust::{TrustedOpenSsh, forget_pin},
 };
 use std::{
+    io::Write as _,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     time::Duration,
 };
@@ -48,6 +49,11 @@ fn script(path: &Path, text: &str) {
 /// Creates a private fixture root and a trust store whose SSH refuses an unknown key.
 /// Its key scan returns one fresh key for the confirmation under test.
 fn rig(root: &Path) -> (TrustedOpenSsh, Destination) {
+    rig_with_pins(root, root.join("pins"))
+}
+
+/// Give an independent SSH fixture access to a shared private pin directory.
+fn rig_with_pins(root: &Path, pins: PathBuf) -> (TrustedOpenSsh, Destination) {
     // Short paths use this root directly for credential helpers, whose private-root
     // check predates these tests. A default-mode directory fails before SSH runs;
     // longer paths can hide that fixture error by selecting the private runtime root.
@@ -108,7 +114,7 @@ fn rig(root: &Path) -> (TrustedOpenSsh, Destination) {
             scratch: root.to_path_buf(),
             command_timeout: Duration::from_secs(5),
         },
-        root.join("pins"),
+        pins,
     );
     (trust, Destination::parse("user@repeat.invalid").unwrap())
 }
@@ -383,4 +389,101 @@ async fn confirmations_for_different_hosts_do_not_wait_for_each_other() {
         "host B was held up behind host A for {waited:?}: {b:?}"
     );
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Two processes hold first-contact observations for different keys before either publishes.
+#[tokio::test]
+async fn concurrent_processes_cannot_publish_during_another_processs_pin_write() {
+    let scratch = common::scratch();
+    let shared = scratch.join(format!("pins-{}", uuid::Uuid::new_v4().simple()));
+    let first_root = scratch.join(format!("pin-a-{}", uuid::Uuid::new_v4().simple()));
+    let second_root = scratch.join(format!("pin-b-{}", uuid::Uuid::new_v4().simple()));
+    let (mut first, first_key) = observed_child(&first_root, &shared, false).await;
+    let (mut second, second_key) = observed_child(&second_root, &shared, true).await;
+    assert_ne!(first_key, second_key);
+
+    // Hold the same publication boundary while the first child tries to publish.
+    // Older clients ignore this lock and replace the shared first-contact state.
+    let directory = std::fs::File::open(&shared).unwrap();
+    let locked = nix::fcntl::Flock::lock(directory, nix::fcntl::FlockArg::LockExclusive).unwrap();
+    assert!(release_child(&mut first).await.success());
+    assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 0);
+    drop(locked);
+
+    assert!(release_child(&mut second).await.success());
+    assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 1);
+    for directory in [&first_root, &second_root, &shared] {
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+/// Launch the test binary as an independent client and wait until its observation is ready.
+async fn observed_child(
+    root: &Path,
+    shared: &Path,
+    allow: bool,
+) -> (tokio::process::Child, String) {
+    use tokio::io::AsyncBufReadExt as _;
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "first_contact_process", "--nocapture"])
+        .env("IF_TEST_PIN_ROOT", root)
+        .env("IF_TEST_PIN_SHARED", shared)
+        .env("IF_TEST_PIN_ALLOW", if allow { "yes" } else { "no" })
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let fingerprint = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut line = String::new();
+        loop {
+            assert!(
+                output.read_line(&mut line).await.unwrap() > 0,
+                "child should publish its observation"
+            );
+            if let Some((_, fingerprint)) = line.trim_end().split_once("observed ") {
+                break fingerprint.to_owned();
+            }
+            line.clear();
+        }
+    })
+    .await
+    .unwrap();
+    child.stdout = Some(output.into_inner());
+    (child, fingerprint)
+}
+
+/// Allow just this child to confirm, then wait for its bounded exit.
+async fn release_child(child: &mut tokio::process::Child) -> std::process::ExitStatus {
+    drop(child.stdin.take());
+    tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Child entry point for the publication test. No connection reaches a real SSH peer.
+#[tokio::test]
+async fn first_contact_process() {
+    let Some(root) = std::env::var_os("IF_TEST_PIN_ROOT") else {
+        return;
+    };
+    let shared = PathBuf::from(std::env::var_os("IF_TEST_PIN_SHARED").unwrap());
+    let (trust, destination) = rig_with_pins(Path::new(&root), shared);
+    let (challenge, fingerprint) = observe(&trust, &destination).await;
+    println!("observed {fingerprint}");
+    std::io::stdout().flush().unwrap();
+    // The parent closes stdin once it wants this process to try publication.
+    assert_eq!(
+        std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap(),
+        0
+    );
+    let result = trust
+        .confirm_host_key(destination, &challenge, &fingerprint, &Authority(true))
+        .await;
+    assert_eq!(
+        result.is_ok(),
+        std::env::var("IF_TEST_PIN_ALLOW").as_deref() == Ok("yes")
+    );
 }

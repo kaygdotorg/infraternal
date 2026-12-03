@@ -3,7 +3,10 @@
 #![cfg(feature = "server")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use bytes::Bytes;
-use infraternal_plugin_api::{Operation, Plugin, ReplySender, SocketHost};
+use infraternal_plugin_api::{
+    Operation, Plugin, ReplySender, SocketHost,
+    authority::{ActionCall, Admission as Admitted, Grant, Refusal, Surface},
+};
 use infraternal_plugin_release::{
     ReleasePlugin,
     latest::{DownloadError, ReleaseEngine},
@@ -46,7 +49,33 @@ impl ReleaseEngine for Empty {
         Err("not used")
     }
 }
-/// A socket host that is always live and authorized, signed in as the user it names.
+/// An admitted call that stays permitted.
+struct Allowed;
+impl Admitted for Allowed {
+    fn person(&self) -> Option<&str> {
+        Some("owner")
+    }
+    fn surface(&self) -> Surface {
+        Surface::Web
+    }
+    fn name_target(&self, _: String) {}
+    fn recheck<'a>(&'a self, _: &'a dyn Grant) -> Operation<'a, Result<(), Refusal>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn check<'a>(
+        &'a self,
+        _: &'a mut sqlx::Transaction<'static, sqlx::Sqlite>,
+        _: &'a dyn Grant,
+    ) -> Operation<'a, Result<(), Refusal>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn finish(&self, _: Result<(), &'static str>) -> Operation<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// A socket host that is always live and signed in as the user it names. Its check admits the
+/// owner only, standing in for the server's.
 struct Host(&'static str);
 impl SocketHost for Host {
     fn user_id(&self) -> &str {
@@ -69,6 +98,18 @@ impl SocketHost for Host {
     }
     fn may_configure(&self) -> Operation<'_, bool> {
         Box::pin(async { true })
+    }
+    fn admit<'a>(
+        &'a self,
+        _: &'a ActionCall<'_>,
+    ) -> Operation<'a, Result<Arc<dyn Admitted>, Refusal>> {
+        Box::pin(async move {
+            if self.0 == "owner" {
+                Ok(Arc::new(Allowed) as Arc<dyn Admitted>)
+            } else {
+                Err(Refusal::NotPermitted)
+            }
+        })
     }
 }
 
@@ -122,7 +163,17 @@ async fn owners_get_the_state_now_and_after_each_check_others_are_refused() {
         tx.execute_batch("CREATE TABLE plugin_settings(role TEXT,plugin TEXT,enabled INTEGER,settings TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(role,plugin)); CREATE TABLE users(id TEXT,owner INTEGER,admin INTEGER NOT NULL DEFAULT 0); INSERT INTO users(id,owner) VALUES('owner',1),('member',0); INSERT INTO plugin_settings VALUES('server','release',1,'{\"channel\":\"edge\"}');")?;
         Ok(())
     }).await.unwrap();
-    let service = ReleaseService::new(Arc::new(pool.clone()), Arc::new(Lookup(data.clone())));
+    let authority_pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(data.join("release.sqlite")),
+        )
+        .await
+        .unwrap();
+    let service = ReleaseService::new(
+        authority_pool,
+        Arc::new(pool.clone()),
+        Arc::new(Lookup(data.clone())),
+    );
     for (user, owner) in [("owner", true), ("member", false)] {
         let (requests, receiver) = mpsc::channel(4);
         let (outbound, mut answers) = mpsc::channel(4);

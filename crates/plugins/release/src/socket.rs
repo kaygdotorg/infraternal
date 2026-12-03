@@ -2,7 +2,7 @@
 //! cancellable, authenticated socket lifecycle [16,198]; #211 S3.
 use crate::{
     descriptor::{DESCRIPTOR, LATEST, LATEST_CANCEL, UPDATE_STATUS, UPDATE_TOPIC},
-    service::{ReleaseService, mac_request},
+    service::{ReleaseService, cancel_latest, mac_request},
 };
 use bytes::Bytes;
 use infraternal_plugin_api::{
@@ -50,14 +50,6 @@ impl Drop for MacCheck {
     }
 }
 
-/// The cancellation identifier must match the check that owns it on this connection.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CancelMacCheck {
-    /// The identifier sent with the in-flight call.
-    request: uuid::Uuid,
-}
-
 impl Plugin for ReleasePlugin {
     fn descriptor(&self) -> &'static PluginDescriptor {
         &DESCRIPTOR
@@ -84,19 +76,23 @@ impl Plugin for ReleasePlugin {
                         let Ok(decoded) = decode_muxed_frame(&wire) else { break };
                         match decoded.frame {
                             Frame::Call { call_id, action_id, input_json } if action_id == LATEST_CANCEL.id => {
-                                let Ok(cancel) = serde_json::from_slice::<CancelMacCheck>(input_json) else {
-                                    let result = reply(&replies, call_id, Err("invalid input")).await;
-                                    if result.is_err() { break; }
-                                    continue;
-                                };
-                                if mac.as_ref().is_some_and(|check| check.request == Some(cancel.request))
-                                    && let Some(check) = mac.take()
-                                {
-                                    let original = check.call;
-                                    drop(check);
-                                    if reply(&replies, original, Err("Mac release check cancelled")).await.is_err() { break; }
-                                }
-                                reply(&replies, call_id, Ok(serde_json::json!({}))).await
+                                host.authorized(Box::pin(async {
+                                    let mut stopped = None;
+                                    let answer = cancel_latest(input_json, host.as_ref(), |request| {
+                                        if mac.as_ref().is_some_and(|check| check.request == Some(request))
+                                            && let Some(check) = mac.take()
+                                        {
+                                            // Dropping the check aborts its download.
+                                            stopped = Some(check.call);
+                                        }
+                                    })
+                                    .await;
+                                    if let Some(original) = stopped {
+                                        reply(&replies, original, Err("Mac release check cancelled")).await?;
+                                    }
+                                    reply(&replies, call_id, answer).await
+                                }))
+                                .await
                             }
                             Frame::Call { call_id, action_id, input_json } => {
                                 if action_id == LATEST.id && let Some(input) = mac_request(input_json) {
@@ -108,8 +104,15 @@ impl Plugin for ReleasePlugin {
                                     }
                                 } else {
                                     host.authorized(Box::pin(async {
-                                        let value = service.call(action_id, input_json, Some(host.as_ref())).await;
-                                        reply(&replies, call_id, value).await
+                                        let value = service.call_event(action_id, input_json, Some(host.as_ref())).await;
+                                        if let Err(error) = &value
+                                            && let Some(challenge) = error.challenge_event(action_id)
+                                        {
+                                            let json = serde_json::to_vec(&challenge).map_err(|_| ())?;
+                                            send(&replies, 0, Frame::Result { call_id, ok: false, json: &json }).await
+                                        } else {
+                                            reply(&replies, call_id, value.map_err(infraternal_plugin_api::authority::ActionError::message)).await
+                                        }
                                     }))
                                     .await
                                 }

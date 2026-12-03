@@ -546,6 +546,7 @@ async fn remote_router(
     );
     let mut enrollment_store = crate::enrollment::EnrollmentStore::new(pool.clone());
     enrollment_store.2 = hosts.5.clone();
+    enrollment_store.set_auth(auth.clone());
     // No provisioning batch survives a process restart. Consume its durable
     // retirement intent before any listener can admit the abandoned identity.
     enrollment_store
@@ -1720,6 +1721,17 @@ fn set_private_file(path: &std::path::Path) -> std::io::Result<()> {
 fn set_private_file(_path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
+
+/// Governed actions through the whole server: one authority check and one audit entry (#686).
+#[cfg(all(
+    test,
+    feature = "remote",
+    feature = "release",
+    feature = "mesh",
+    feature = "ssh"
+))]
+#[path = "governed_actions_tests.rs"]
+mod governed_actions_tests;
 
 /// D379 slice 1: the rusqlite runner must accept what this module's sqlx path built.
 #[cfg(test)]

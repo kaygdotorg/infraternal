@@ -313,6 +313,7 @@ async fn busy_revocation(mode: &str) {
     );
 }
 
+/// Pending login reads stay restricted, and an expired idle socket loses authority.
 #[tokio::test(start_paused = true)]
 async fn review3_pending_routes_and_idle_expiry_recovery() {
     let _guard = SERIAL.lock().await;
@@ -329,7 +330,7 @@ async fn review3_pending_routes_and_idle_expiry_recovery() {
     let mut proof = f.software.login(&start, ORIGIN, true);
     proof["response"]["userHandle"] =
         json!(B64.encode(Uuid::parse_str(&f.user).unwrap().as_bytes()));
-    let (_, headers, _) = http_post_json_with_cookie(
+    let (_, headers, login) = http_post_json_with_cookie(
         &app,
         "login-finish",
         json!({"ceremony":start["ceremony"],"proof":proof,"device":"pending"}),
@@ -350,7 +351,7 @@ async fn review3_pending_routes_and_idle_expiry_recovery() {
         ("device-inspect", json!({"code":"unknown"})),
         ("device-approve-start", json!({"code":"unknown"})),
         ("api-list", json!({})),
-        ("api-revoke", json!({"id":"unknown"})),
+        ("api-revoke", json!({"id":"unknown","dry_run":true})),
     ] {
         assert_eq!(
             http_post_json_with_cookie(&app, action, body, cookie)
@@ -361,9 +362,14 @@ async fn review3_pending_routes_and_idle_expiry_recovery() {
         );
     }
     assert_eq!(
-        http_post_json_with_cookie(&app, "unlock-session", json!({}), cookie)
-            .await
-            .0,
+        http_post_json_with_cookie(
+            &app,
+            "unlock-session",
+            json!({"pending_transaction":login["pending_transaction"]}),
+            cookie
+        )
+        .await
+        .0,
         axum::http::StatusCode::OK
     );
     assert_eq!(
@@ -524,16 +530,21 @@ async fn review3_completion_and_cleanup_are_transaction_bound() {
             unreachable!()
         };
         assert!(id_a.is_string() && id_b.is_string() && id_a != id_b);
-        for action in ["unlock-finish", "logout"] {
+        for action in ["unlock-session", "unlock-finish", "logout"] {
             let (status, headers, _) =
                 http_post_json_with_cookie(&app, action, json!({"pending_transaction":id_a}), b)
                     .await;
             assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
             assert!(!headers.contains_key(axum::http::header::SET_COOKIE));
             assert_eq!(
-                http_post_json_with_cookie(&app, "unlock-session", json!({}), b)
-                    .await
-                    .0,
+                http_post_json_with_cookie(
+                    &app,
+                    "unlock-session",
+                    json!({"pending_transaction":id_b}),
+                    b
+                )
+                .await
+                .0,
                 axum::http::StatusCode::OK
             );
             assert_eq!(
@@ -569,7 +580,7 @@ async fn review3_completion_and_cleanup_are_transaction_bound() {
             )
             .await
             .0,
-            axum::http::StatusCode::UNAUTHORIZED
+            axum::http::StatusCode::OK
         );
         assert_eq!(
             http_post_json_with_cookie(
@@ -589,7 +600,7 @@ async fn review3_completion_and_cleanup_are_transaction_bound() {
             assert_eq!(status, axum::http::StatusCode::OK);
             assert!(headers.contains_key(axum::http::header::SET_COOKIE));
         }
-        for action in ["unlock-finish", "logout"] {
+        for action in ["unlock-session", "unlock-finish", "logout"] {
             let (status, headers, _) =
                 http_post_json_with_cookie(&app, action, json!({"pending_transaction":id_a}), b)
                     .await;
@@ -1100,4 +1111,72 @@ async fn review4_slow_open_at_user_capacity() {
         assert_eq!(rows, if revoke { 0 } else { 16 });
         server.abort();
     }
+}
+
+/// Drive a failed unwrap through the real auth routes and reconnect with the preserved session.
+#[tokio::test(start_paused = true)]
+async fn failed_unwrap_preserves_the_previous_browser_cookie() {
+    use axum::http::{StatusCode, header::SET_COOKIE};
+
+    let _guard = SERIAL.lock().await;
+    let _clock = FrozenSocketTime::new().await;
+    let (mut f, addr, server, _peer) = review3_socket().await;
+    let app = router(f.auth.clone());
+    let old = format!("__Host-infraternal={}", f.session);
+    let (_, headers, start) = http_post_json(&app, "login-start", json!({})).await;
+    let binding = headers[SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let mut proof = f.software.login(&start, ORIGIN, true);
+    proof["response"]["userHandle"] =
+        json!(B64.encode(Uuid::parse_str(&f.user).unwrap().as_bytes()));
+    let (status, headers, body) = http_post_json_with_cookie(
+        &app,
+        "login-finish",
+        json!({"ceremony":start["ceremony"],"proof":proof,"device":"failed-unwrap"}),
+        &format!("{old}; {binding}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let pending = headers[SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let jar = format!("{old}; {pending}");
+    let transaction = json!({"pending_transaction":body["pending_transaction"]});
+    assert_eq!(headers.get_all(SET_COOKIE).iter().count(), 1);
+    for (route, payload) in [
+        ("unlock-session", transaction.clone()),
+        ("wraps", json!({})),
+    ] {
+        let (status, headers, _) = http_post_json_with_cookie(&app, route, payload, &jar).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key(SET_COOKIE));
+    }
+    let (status, headers, _) = http_post_json_with_cookie(&app, "logout", transaction, &jar).await;
+    assert_eq!(status, StatusCode::OK);
+    let deleted = headers[SET_COOKIE].to_str().unwrap();
+    assert!(deleted.starts_with(pending.split_once('=').unwrap().0));
+    assert!(deleted.contains("Max-Age=0"));
+    assert_eq!(headers.get_all(SET_COOKIE).iter().count(), 1);
+
+    let (mut socket, _) = connect_async(test_ws_request(addr, &old)).await.unwrap();
+    assert_server_hello(&mut socket).await;
+    client_ws_send(
+        &mut socket,
+        0,
+        &Frame::Hello {
+            version: 1,
+            caps: 0,
+            client_info: "confirmation-reconnect",
+        },
+    )
+    .await;
+    read_welcome(&mut socket).await;
+    server.abort();
 }

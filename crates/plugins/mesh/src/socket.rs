@@ -21,7 +21,7 @@
 //! infraternal agent (see [`MeshPlugin::node_connected`]).
 use crate::{
     api::{MAX_MESH_FRAME_LEN, MeshApiError, MeshChange, MeshFilter, MeshService},
-    descriptor::{DESCRIPTOR, needs_admin_window},
+    descriptor::{DESCRIPTOR, PUBLISH_ACTIONS, needs_admin_window},
 };
 use bytes::Bytes;
 use futures_util::{FutureExt, SinkExt};
@@ -281,7 +281,9 @@ fn mesh_error_event(error: MeshApiError) -> Value {
     let message = match error {
         MeshApiError::InvalidInput => "invalid input",
         MeshApiError::Denied => "forbidden",
+        MeshApiError::NotPermitted => "not permitted",
         MeshApiError::FreshRequired => CONFIRM_AGAIN,
+        MeshApiError::Challenge(challenge) => challenge.message(),
         MeshApiError::NotFound => "not found",
         MeshApiError::Conflict => "conflict",
         MeshApiError::Reserved => "reserved for the server",
@@ -615,7 +617,12 @@ where
             } else {
                 state.mesh.clone()
             };
-            let value = if requires_fresh && !host.fresh(now).await {
+            let value = if PUBLISH_ACTIONS.iter().any(|action| action.id == action_id) {
+                // Every surface shares this entry and its one authority check (D410, #686).
+                service
+                    .publish_assignment(host, action_id, input_json, now)
+                    .await
+            } else if requires_fresh && !host.fresh(now).await {
                 Err(MeshApiError::FreshRequired)
             } else {
                 service.execute(user_id, action_id, input_json, now).await
@@ -639,13 +646,25 @@ where
                     .await
                 }
                 Err(error) => {
+                    let encoded;
+                    let json = if let MeshApiError::Challenge(challenge) = error {
+                        encoded = serde_json::to_vec(
+                            &infraternal_plugin_api::authority::ChallengeEvent::new(
+                                action_id, challenge,
+                            ),
+                        )
+                        .map_err(|_| ())?;
+                        encoded.as_slice()
+                    } else {
+                        error.wire_error()
+                    };
                     send_frame(
                         sink,
                         CONTROL_STREAM,
                         &Frame::Result {
                             call_id,
                             ok: false,
-                            json: error.wire_error(),
+                            json,
                         },
                         encode,
                     )

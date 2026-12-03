@@ -34,9 +34,9 @@ export interface NoticeOptions {
 const POLL_MS = 1500;
 
 /** The Inbox item for a staged version: Update now, and a quiet way to leave it for the quiet window. A refusal is passed to `refused` (the window shows it). */
-export function inboxItemFor(version: string, quietMinutes: number, source: Pick<UpdatesSource, "apply">, refused: (message: string) => void = () => undefined): InboxItem {
+export function inboxItemFor(version: string, quietMinutes: number, source: Pick<UpdatesSource, "apply">, refused: (message: string) => void = () => undefined, automatic = true): InboxItem {
   return {
-    id: "update-ready", icon: ICONS.overview, title: inboxTitle(version), body: inboxBody(version, quietMinutes),
+    id: "update-ready", icon: ICONS.overview, title: inboxTitle(version), body: inboxBody(version, quietMinutes, automatic),
     actions: [{ label: "Update now", primary: true, run: () => { void source.apply().catch((e: unknown) => refused(e instanceof Error ? e.message : "The update did not start.")); } }],
   };
 }
@@ -56,7 +56,7 @@ export function mountUpdateNotices(core: CoreScreen, source: UpdatesSource, opti
   const onChange = (): void => {
     const facts = source.facts();
     const state = facts.state;
-    if (state.kind === "ready") inboxFor(core).set(INBOX_SOURCE, [inboxItemFor(state.version, facts.quietMinutes, source)]);
+    if (state.kind === "ready") inboxFor(core).set(INBOX_SOURCE, [inboxItemFor(state.version, facts.quietMinutes, source, undefined, facts.automatic)]);
     else existingInbox(core)?.set(INBOX_SOURCE, []);
     // A different version is running now: installed, or put back by a roll back. Either way the page is the old build's, so it reloads when idle.
     if (facts.running !== running && state.kind !== "applying") reloadWhenIdle();

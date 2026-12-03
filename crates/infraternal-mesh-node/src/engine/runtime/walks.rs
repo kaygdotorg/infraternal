@@ -40,7 +40,7 @@ pub async fn update_peers<H: HostNet>(
     admitted: &BTreeSet<PublicKey>,
     before: &BTreeMap<PublicKey, EngineEndpoint>,
     relayed: &BTreeMap<PublicKey, SocketAddr>,
-) -> io::Result<()> {
+) -> io::Result<BTreeSet<PublicKey>> {
     let previous = installed_by_key(applied);
     if previous.is_empty() {
         // A device without peers runs no connection: `GotaTun` opens its sockets and starts its
@@ -48,8 +48,10 @@ pub async fn update_peers<H: HostNet>(
         // first one. With no peer installed there is no session to keep, so the full re-install
         // (which resumes) is the right path here.
         let peers = peers_for_config(next, H::side_socket())?;
-        return super::replace_peers::<H>(device, peers).await;
+        super::replace_peers::<H>(device, peers).await?;
+        return Ok(BTreeSet::new());
     }
+    let mut kept = BTreeSet::new();
     let changed = changed_peers(&previous, next)
         .map(|policy| {
             let key = active_peer_key(&policy.peer);
@@ -64,16 +66,23 @@ pub async fn update_peers<H: HostNet>(
             {
                 if let Some(at) = kept_address(&policy.peer, engine, relay) {
                     active.endpoint = Some(at);
+                    kept.insert(key);
                 } else if relay.is_some() && engine.send.is_none() {
                     // Responder was reset by `prepare_handshake` while waiting for the initiator's
                     // relayed handshake; keep it endpoint-less instead of reverting to direct.
                     active.endpoint = None;
+                    kept.insert(key);
                 }
             }
             Ok(peers)
         })
         .collect::<io::Result<Vec<_>>>()?;
     let changed: Vec<WireGuardPeer> = changed.into_iter().flatten().collect();
+    let overwritten: BTreeSet<PublicKey> = changed
+        .iter()
+        .map(|peer| PublicKey(*peer.public_key.as_bytes()))
+        .filter(|key| !kept.contains(key))
+        .collect();
     let retired: Vec<X25519PublicKey> = match applied {
         Some(applied) => installed_keys(&peers_for_config(applied, H::side_socket())?)
             .difference(admitted)
@@ -82,7 +91,7 @@ pub async fn update_peers<H: HostNet>(
         None => Vec::new(),
     };
     if changed.is_empty() && retired.is_empty() {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
     device
         .write(async |device| {
@@ -92,7 +101,8 @@ pub async fn update_peers<H: HostNet>(
             }
         })
         .await
-        .map_err(|_| io::Error::other("WireGuard peers could not be updated."))
+        .map_err(|_| io::Error::other("WireGuard peers could not be updated."))?;
+    Ok(overwritten)
 }
 
 /// The installed peers of `next` that the device must rewrite: new ones, and those whose peer
@@ -310,11 +320,14 @@ impl<H: HostNet> RuntimeState<H> {
     /// Reports an address inside the mesh, a peer the configuration does not install, or a
     /// device that rejected the update.
     pub(super) async fn set_endpoint(
-        &self,
+        &mut self,
         key: PublicKey,
         endpoint: SocketAddr,
         via_relay: bool,
     ) -> io::Result<()> {
+        // This write decides the peer's endpoint now; an earlier proof must not move it back.
+        #[cfg(feature = "relay")]
+        self.proofs.remove(&key);
         let address = endpoint.ip().to_canonical();
         if self.routes.contains(&address) {
             return Err(io::ErrorKind::InvalidInput.into());

@@ -39,6 +39,10 @@ private struct BrowserCommands: Commands {
 private struct RootView: View {
     /// Which step is current.
     @ObservedObject var model: AppModel
+    #if INFRATERNAL_NATIVE_CONSOLE
+    /// Lets a person open the Console before joining this Mac.
+    @State private var showConsole = false
+    #endif
 
     /// The current step, filling the window.
     var body: some View {
@@ -48,6 +52,20 @@ private struct RootView: View {
                 ProgressView().controlSize(.small)
             case .server:
                 ServerStep(model: model)
+                    #if INFRATERNAL_NATIVE_CONSOLE
+                    .safeAreaInset(edge: .bottom) {
+                        Button("Open Console") { showConsole = true }.padding(.bottom)
+                    }
+                    .sheet(isPresented: $showConsole) {
+                        VStack {
+                            NativeConsole(
+                                server: model.serverField,
+                                enrollment: MacStatus.consoleEnrollment(model.status)
+                            )
+                            Button("Close") { showConsole = false }.padding(.bottom)
+                        }.frame(minWidth: 640, minHeight: 440)
+                    }
+                    #endif
             case .setup:
                 SetupStep(model: model)
             case .approving, .joining:
@@ -83,7 +101,14 @@ private struct MainView: View {
         } detail: {
             switch model.section {
             case .console:
+                #if INFRATERNAL_NATIVE_CONSOLE
+                NativeConsole(
+                    server: model.server,
+                    enrollment: MacStatus.consoleEnrollment(model.status)
+                )
+                #else
                 CanvasArea(server: model.server, openInBrowser: model.openInBrowser)
+                #endif
             case .thisMac:
                 ThisMacView(model: model)
             }

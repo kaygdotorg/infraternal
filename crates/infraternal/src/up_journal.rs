@@ -67,7 +67,20 @@ enum Record {
     Uninstalling {
         /// Exact enrollment previously stored in the owned agent directory.
         host: uuid::Uuid,
+        /// A local uninstall selected data preservation.
+        #[serde(default)]
+        keep: bool,
     },
+}
+
+/// Data handling selected in the in-memory view of a removal record.
+#[derive(Default)]
+enum RemovalData {
+    /// The record does not request data preservation.
+    #[default]
+    Remove,
+    /// The record requests data preservation.
+    Keep,
 }
 
 /// A read-only view of the last complete transaction, used by both preflight and recovery.
@@ -85,9 +98,16 @@ pub(super) struct Snapshot {
     pub(super) committed: bool,
     /// Host retained before any local enrollment or service files were removed.
     pub(super) uninstalling: Option<uuid::Uuid>,
+    /// The data handling selected by the recorded removal.
+    removal_data: RemovalData,
 }
 
 impl Snapshot {
+    /// Say whether the recorded removal requests data preservation.
+    pub(super) fn keeps_data(&self) -> bool {
+        matches!(self.removal_data, RemovalData::Keep)
+    }
+
     /// Test ownership against the entry itself; symlink targets never grant deletion rights.
     pub(super) fn owns(&self, path: &Path) -> bool {
         !self.committed && self.recorded_inode(path)
@@ -271,8 +291,15 @@ fn snapshot(file: &mut File, root: &Path) -> io::Result<Snapshot> {
             Record::Committed if begun && !state.committed => {
                 state.committed = true;
             }
-            Record::Uninstalling { host } if state.committed && state.uninstalling.is_none() => {
+            Record::Uninstalling { host, keep }
+                if state.committed && state.uninstalling.is_none() =>
+            {
                 state.uninstalling = Some(host);
+                state.removal_data = if keep {
+                    RemovalData::Keep
+                } else {
+                    RemovalData::Remove
+                };
             }
             _ => return Err(invalid()),
         }
@@ -353,8 +380,22 @@ impl Journal {
         Ok((journal, state))
     }
 
-    /// Save the host before any deletion can remove its enrollment identity.
-    pub(super) fn start_removal(&mut self, host: uuid::Uuid) -> io::Result<()> {
+    /// Make this host's removal durable before acknowledging it or deleting its identity.
+    /// Sync a complete existing record too, in case the previous write's sync failed.
+    pub(super) fn ensure_removal(
+        &mut self,
+        host: uuid::Uuid,
+        state: &Snapshot,
+        keep: bool,
+    ) -> io::Result<()> {
+        if let Some(recorded) = state.uninstalling {
+            if recorded != host || state.keeps_data() != keep {
+                return Err(refused(
+                    "A removal is already in progress with a different data retention choice.",
+                ));
+            }
+            return self.file.sync_all();
+        }
         // Drop an incomplete previous append before the next durable record.
         let mut reader = &self.file;
         reader.seek(SeekFrom::Start(0))?;
@@ -366,7 +407,7 @@ impl Journal {
             .ok_or_else(invalid)?
             + 1;
         self.file.set_len(end as u64)?;
-        self.append(&Record::Uninstalling { host })
+        self.append(&Record::Uninstalling { host, keep })
     }
 
     /// Retire the lock after all owned resources are gone, fencing old openers.

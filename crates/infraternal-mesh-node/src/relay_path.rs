@@ -74,7 +74,8 @@
 use super::relay_socket::ShimSocket;
 use crate::{
     dataplane,
-    direct_probe::{self, Answer, DirectProbes},
+    direct_probe::{self, Answer, DirectProbes, ProbeOwner},
+    pair_path::{PairDirectState, ProofOutcome, ProofToken},
     relay_list::RelayEntry,
 };
 use bytes::{BufMut, BytesMut};
@@ -93,6 +94,7 @@ use std::{
     future::pending,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
     sync::{
         Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -136,8 +138,9 @@ const STANDBY_PROBE_TIMEOUT: Duration = Duration::from_millis(650);
 const MAX_SPARED_PROBES: u8 = 3;
 /// Avoid letting a failed handshake wait through QUIC's longer idle timeout during quick recovery.
 const CONNECT_RECENT: Duration = Duration::from_millis(750);
-/// Recheck Quinn's live application-payload limit for path-MTU changes.
-const RELAY_MTU_POLL: Duration = Duration::from_secs(1);
+/// Least time between two checks of Quinn's live application-payload limit. Traffic starts
+/// them, so an idle relay link checks nothing (D81).
+const RELAY_MTU_CHECK: Duration = Duration::from_secs(1);
 /// How long a new link may still change before the session start (`settle`).
 const SETTLE: Duration = Duration::from_millis(25);
 /// Least time between two probe rounds of one pair. Rounds ride on the pair's traffic, so
@@ -468,11 +471,57 @@ struct Live {
     links: RwLock<HashMap<LinkId, HostId>>,
     /// Relayed datagrams and notices received, for a carrier with no transport counts.
     arrived: AtomicU64,
+    /// Whether [`carry::watch`] waits for the next arrival here.
+    awaited: AtomicBool,
+    /// Milliseconds since [`Shared::epoch`] before which traffic starts no size check.
+    next_mtu_check_ms: AtomicU64,
+    /// Wakes [`watch_relay_mtu`] for a size check.
+    mtu_check: tokio::sync::Notify,
 }
+
+impl Live {
+    /// A connected session on relay slot `index`, with no links yet.
+    fn new(index: usize, client: Session) -> Self {
+        Self {
+            index,
+            client,
+            links: RwLock::default(),
+            arrived: AtomicU64::new(0),
+            awaited: AtomicBool::new(false),
+            next_mtu_check_ms: AtomicU64::new(0),
+            mtu_check: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Traffic used this connection at `now`: check its size limit if none was checked within
+    /// [`RELAY_MTU_CHECK`]. Between checks this is one atomic read.
+    fn note_traffic(&self, now: Duration) {
+        let now_ms = millis(now);
+        let due = self.next_mtu_check_ms.load(Ordering::Relaxed);
+        if now_ms >= due
+            && self
+                .next_mtu_check_ms
+                .compare_exchange(
+                    due,
+                    now_ms.saturating_add(millis(RELAY_MTU_CHECK)),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            self.mtu_check.notify_one();
+        }
+    }
+}
+
+/// Allocate a distinct identity for each pair registration across relay path replacements.
+static NEXT_PROBE_REGISTRATION: AtomicU64 = AtomicU64::new(0);
 
 /// Tracks one peer's relay control state and active path callbacks.
 struct Peer {
     host: HostId,
+    /// Identifies this registration in the engine's shared probe queue.
+    probe_registration: u64,
     /// The peer's mesh public key when it was added.
     key: PeerKey,
     /// Whether this end may start the pair's relayed session whatever the key order.
@@ -487,16 +536,15 @@ struct Peer {
     rehandshake: Arc<dyn Fn() + Send + Sync>,
     /// Updates this peer's route from the live relay MTU, or re-derives its direct-path budget.
     route_mtu_updater: RouteMtuUpdater,
-    /// Moves the engine's endpoint for this peer back to its direct endpoint, keeping the
-    /// session; `None` when the pair has no direct endpoint.
-    use_direct: Option<Arc<dyn Fn() -> io::Result<()> + Send + Sync>>,
+    /// For each direct address of the peer, what moves the engine's endpoint there, keeping
+    /// the session; empty when the pair has no direct address. Replaced when the peer's
+    /// addresses change (see [`RelayPaths::redirect`]).
+    use_direct: Mutex<Vec<(SocketAddr, UseDirect)>>,
     /// Reinstalls the configured peer after these relay paths stop, including an endpoint-less
     /// peer whose last endpoint was the loopback shim.
     restore: Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
     /// Connected loopback socket for receiving engine traffic and injecting relay traffic.
     socket: Arc<ShimSocket>,
-    /// A delayed session start is pending (see `settle`).
-    starting: std::sync::atomic::AtomicBool,
     state: Mutex<PeerState>,
     /// Serializes MTU route writes and invalidates results from an older selected path.
     route_mtu_generation: Mutex<u64>,
@@ -511,11 +559,102 @@ struct Peer {
     /// without taking `state`, so the receive path stays lock-free. A missed probe does not
     /// count while this shows the link still delivering (owner, 2026-11-29, #580).
     received_us: Box<[AtomicU64]>,
-    /// Serializes publication of `state.active` to `active` and the route (see [`publish`]).
-    publishing: tokio::sync::Mutex<()>,
+    /// Serializes endpoint changes and tracks which path work has been sent to the engine.
+    publishing: tokio::sync::Mutex<Publication>,
+    /// Every engine write of this registration passes here, until it is retired.
+    writes: Arc<WriteGate>,
+    /// The task that waits for the latest direct move's proof.
+    proof: Mutex<Option<AbortHandle>>,
+}
+
+/// Admits the engine writes of one registration and refuses all of them once it is retired.
+///
+/// A write runs on a blocking thread and can outlive the task that asked for it, so holding the
+/// publication lock alone is not enough. Each write keeps the gate from its check to its end:
+/// after [`WriteGate::close`] returns, none is running and none can start, and a replacement
+/// for the same peer, even with the same key, is the only writer.
+#[derive(Default)]
+struct WriteGate {
+    /// Whether the registration is retired.
+    retired: Mutex<bool>,
+}
+
+impl WriteGate {
+    /// Run `write` unless the registration is retired.
+    fn run<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
+        let retired = lock(&self.retired);
+        (!*retired).then(write)
+    }
+
+    /// Wait for the running write, then refuse every later one.
+    async fn close(self: &Arc<Self>) {
+        let gate = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || *lock(&gate.retired) = true).await;
+    }
+}
+
+/// Work tied to the last path published for a peer.
+#[derive(Default)]
+struct Publication {
+    /// Last direct move sent to the engine, if any.
+    direct: Option<ProofToken>,
+    /// Invalidates delayed relay work after a direct move, link loss or new relay preparation.
+    relay_start: u64,
+    /// The registration was removed or its paths stopped: publish nothing more.
+    retired: bool,
 }
 
 impl Peer {
+    /// End every pending piece of work of a registration that left [`Shared::peers`].
+    ///
+    /// Under the publication lock it drops the links, the published relay and the waiting
+    /// proof, and makes queued route writes, deadlines and relay starts stale. It returns once
+    /// no engine write of this registration runs or can start. Returns the relay slots whose
+    /// link or link request the caller still has to withdraw.
+    async fn retire(&self) -> Vec<usize> {
+        let mut turn = self.publishing.lock().await;
+        turn.retired = true;
+        turn.relay_start = turn.relay_start.wrapping_add(1);
+        let requested = {
+            let mut state = lock(&self.state);
+            let requested = state.retire();
+            advance_generation(self);
+            requested
+        };
+        // A settle task that still sleeps must not send into the closed loopback socket.
+        *write(&self.active) = None;
+        self.end_proof();
+        self.writes.close().await;
+        requested
+    }
+
+    /// Stop waiting for the latest direct proof, which also ends the engine's work for it.
+    fn end_proof(&self) {
+        if let Some(proof) = lock(&self.proof).take() {
+            proof.abort();
+        }
+    }
+
+    /// Run one engine write on a blocking thread, unless this registration is retired.
+    async fn engine_write<T: Send + 'static>(
+        &self,
+        write: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let gate = Arc::clone(&self.writes);
+        tokio::task::spawn_blocking(move || gate.run(write))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Return the published relay if the pair still wants a relay endpoint.
+    fn current_relay(&self) -> Option<(Arc<Live>, LinkId)> {
+        if lock(&self.state).on_direct() {
+            return None;
+        }
+        read(&self.active).clone()
+    }
+
     /// Record that relay slot `index` delivered a datagram for this pair at `now`.
     fn record_received(&self, index: usize, now: Duration) {
         if let Some(slot) = self.received_us.get(index) {
@@ -577,25 +716,16 @@ struct PeerState {
     /// Whether the first measured choice was made since the pair last had nothing measured
     /// (see [`PeerState::first_measured`]).
     decided: bool,
-    /// The pair's direct path, when its peer's direct endpoint is known.
-    direct: Option<DirectPath>,
+    /// Direct-path state owned by [`PairDirectState`], or `None` when the pair has no
+    /// direct addresses.
+    direct: Option<PairDirectState>,
+    /// The last direct epoch, retained while no addresses are configured.
+    direct_epoch: u64,
     /// Whether a pair on the direct path asked its relays for standby links (see
     /// [`consider_relays`]). Until then it requests none.
     want_relay: bool,
-}
-
-/// The direct path of one pair: the endpoint probed from the `WireGuard` port and what the
-/// probes showed.
-struct DirectPath {
-    /// The peer's direct endpoint, as the engine would send to it.
-    endpoint: SocketAddr,
-    /// Round trips of probes sent to `endpoint`, lost ones included once the peer has answered.
-    samples: Samples,
-    /// Whether the peer ever answered a probe. A peer that never did (an older node, or a
-    /// path that never opened) is not judged slow: it has no samples at all.
-    answered: bool,
-    /// Whether the direct path carries the pair now (the relay links, if any, are standby).
-    on: bool,
+    /// The registration was removed: no task may ask for links or select a path for it.
+    retired: bool,
 }
 
 impl PeerState {
@@ -614,41 +744,164 @@ impl PeerState {
             selector: Selector::default(),
             decided: false,
             direct: None,
+            direct_epoch: 0,
             want_relay: false,
+            retired: false,
         }
+    }
+
+    /// Forget every link, request, probe and path of a removed registration and make its proof
+    /// stale. Returns the relay slots that still hold a link or a request for it.
+    fn retire(&mut self) -> Vec<usize> {
+        self.retired = true;
+        let held = (0..self.links.len())
+            .filter(|&index| self.requested[index] || self.links[index].is_some())
+            .collect();
+        self.links.fill(None);
+        self.requested.fill(false);
+        self.probing.fill(None);
+        self.active = None;
+        if let Some((_, timer)) = self.standby_deadline.take() {
+            timer.abort();
+        }
+        self.network_changed();
+        held
     }
 
     /// The same state for a pair with a known direct endpoint. `on` says whether the direct
     /// path carries the pair now (a pair that has not been relayed) or a relay does.
     fn with_direct(mut self, endpoint: SocketAddr, on: bool) -> Self {
-        self.direct = Some(DirectPath {
-            endpoint,
-            samples: Samples::default(),
-            answered: false,
-            on,
-        });
+        self.direct = Some(PairDirectState::new(endpoint, on));
         if on {
             self.selector.start(Some(Path::Direct));
         }
         self
     }
 
+    /// Set the peer's other direct candidate addresses.
+    fn with_candidates(mut self, others: Vec<SocketAddr>) -> Self {
+        if let Some(direct) = self.direct.as_mut() {
+            direct.set_candidates(others);
+        }
+        self
+    }
+
     /// Whether the direct path carries the pair.
     fn on_direct(&self) -> bool {
-        self.direct.as_ref().is_some_and(|direct| direct.on)
+        self.direct.as_ref().is_some_and(PairDirectState::on_direct)
+    }
+
+    /// The direct addresses one probe round should ping at `now`.
+    fn probe_targets(&self, now: Duration) -> Vec<SocketAddr> {
+        self.direct
+            .as_ref()
+            .map(|direct| direct.probe_targets(now))
+            .unwrap_or_default()
+    }
+
+    /// Whether a probe answer from canonical address `from` belongs to this pair's direct
+    /// path at `now`, adopting another candidate when the active endpoint has been silent
+    /// or is backed off.
+    fn heard_from(&mut self, now: Duration, from: SocketAddr, lost: bool) -> bool {
+        self.direct
+            .as_mut()
+            .is_some_and(|direct| direct.heard_from(now, from, lost))
     }
 
     /// Record one direct probe result at `now`. A loss counts only once the peer has answered
-    /// before, so a peer without a responder is never judged slow (see [`DirectPath::answered`]).
+    /// before, so a peer without a responder is never judged slow.
     fn record_direct(&mut self, now: Duration, rtt: Duration, lost: bool) {
-        let Some(direct) = self.direct.as_mut() else {
-            return;
-        };
-        if lost && !direct.answered {
-            return;
+        if let Some(direct) = self.direct.as_mut() {
+            direct.record_sample(now, rtt, lost);
         }
-        direct.answered |= !lost;
-        direct.samples.record(now, rtt);
+    }
+
+    /// Leave the direct path and reset the path selector so `settle` moves the pair onto a
+    /// relay. Returns `true` when the pair was on direct.
+    fn leave_direct(&mut self) -> bool {
+        let Some(direct) = self.direct.as_mut() else {
+            return false;
+        };
+        if !direct.leave_direct() {
+            return false;
+        }
+        self.selector.start(None);
+        self.decided = false;
+        true
+    }
+
+    /// Apply a network change to this pair's direct state. Returns `true` when that ended an
+    /// unproven move, so the caller must settle the pair onto a relay.
+    fn network_changed(&mut self) -> bool {
+        let left = self
+            .direct
+            .as_mut()
+            .is_some_and(PairDirectState::network_changed);
+        if left {
+            self.selector.start(None);
+            self.decided = false;
+        }
+        left
+    }
+
+    /// Apply a completed direct-move handshake proof to this pair's direct state.
+    fn finish_direct_proof(
+        &mut self,
+        token: ProofToken,
+        succeeded: bool,
+        now: Duration,
+    ) -> ProofOutcome {
+        let Some(direct) = self.direct.as_mut() else {
+            return ProofOutcome::Stale;
+        };
+        let outcome = direct.finish_proof(token, succeeded, now);
+        if matches!(outcome, ProofOutcome::Rejected { left_direct: true }) {
+            self.selector.start(None);
+            self.decided = false;
+        }
+        outcome
+    }
+
+    /// Handle a direct proof that the engine dropped before it finished, without backing off
+    /// the address (#580, J1716).
+    fn supersede_direct_proof(&mut self, token: ProofToken) -> ProofOutcome {
+        let Some(direct) = self.direct.as_mut() else {
+            return ProofOutcome::Stale;
+        };
+        let outcome = direct.supersede_proof(token);
+        if matches!(outcome, ProofOutcome::Superseded { left_direct: true }) {
+            self.selector.start(None);
+            self.decided = false;
+        }
+        outcome
+    }
+
+    /// Replace the peer's direct addresses without restarting its relay. Returns `true`
+    /// if the pair left the direct path and needs `settle`.
+    ///
+    /// When `addresses` is empty, any active direct path is left and `self.direct` is cleared
+    /// so removed addresses are never probed or selected again (#580, P1-3).
+    fn readdress(&mut self, addresses: &[SocketAddr]) -> bool {
+        let Some((first, others)) = addresses.split_first() else {
+            let left = self.leave_direct();
+            if let Some(direct) = self.direct.take() {
+                self.direct_epoch = direct.epoch();
+            }
+            return left;
+        };
+        if let Some(direct) = self.direct.as_mut() {
+            let left = direct.readdress(addresses);
+            if left {
+                self.selector.start(None);
+                self.decided = false;
+            }
+            left
+        } else {
+            let mut direct = PairDirectState::at_epoch(*first, false, self.direct_epoch);
+            direct.set_candidates(others.to_vec());
+            self.direct = Some(direct);
+            false
+        }
     }
 
     /// How long until the pair's next probe round: one [`PROBE_INTERVAL`] while a decision is
@@ -658,7 +911,7 @@ impl PeerState {
     fn round_interval(&self, now: Duration) -> Duration {
         // A peer that has never answered costs one ping per steady interval, not per second: it
         // may be an older node, or a path that has not opened. The first answer speeds it up.
-        let Some(direct) = self.direct.as_ref().filter(|direct| direct.answered) else {
+        let Some(direct) = self.direct.as_ref().filter(|direct| direct.answered()) else {
             return STEADY_INTERVAL;
         };
         let linked = self
@@ -667,12 +920,12 @@ impl PeerState {
             .zip(&self.rtt)
             .filter(|(link, _)| link.is_some())
             .map(|(_, samples)| samples);
-        let settled = std::iter::once(&direct.samples)
+        let settled = std::iter::once(direct.samples())
             .chain(linked)
             .all(|samples| samples.sustained(now));
-        let steady = direct.samples.median().is_some_and(|median| {
+        let steady = direct.samples().median().is_some_and(|median| {
             direct
-                .samples
+                .samples()
                 .newest()
                 .is_some_and(|newest| newest.abs_diff(median) <= band(median))
         });
@@ -885,11 +1138,11 @@ impl PeerState {
         let direct_wins = self
             .direct
             .as_ref()
-            .filter(|direct| direct.answered)
+            .filter(|direct| direct.can_choose(now))
             .is_some_and(|direct| {
                 beats(
                     Path::Direct,
-                    &direct.samples,
+                    direct.samples(),
                     Path::Relay(standby),
                     &self.rtt[standby],
                     now,
@@ -932,8 +1185,8 @@ impl PeerState {
             direct,
             ..
         } = self;
-        if let Some(direct) = direct.as_ref().filter(|direct| direct.answered) {
-            candidates.push((Path::Direct, &direct.samples));
+        if let Some(direct) = direct.as_ref().filter(|direct| direct.can_choose(now)) {
+            candidates.push((Path::Direct, direct.samples()));
         }
         match selector.choose(now, candidates) {
             Some(Path::Relay(index)) => {
@@ -946,7 +1199,7 @@ impl PeerState {
                 self.failed_quic = None;
                 *active = Some((index, id));
                 if let Some(direct) = direct.as_mut() {
-                    direct.on = false;
+                    let _ = direct.leave_direct();
                 }
                 true
             }
@@ -955,7 +1208,7 @@ impl PeerState {
                 self.failed_quic = None;
                 *active = None;
                 if let Some(direct) = direct.as_mut() {
-                    direct.on = true;
+                    let _ = direct.enter_direct();
                 }
                 true
             }
@@ -1197,6 +1450,74 @@ pub struct RelayPaths {
     stopped: AtomicBool,
 }
 
+/// Moves the engine's endpoint for one peer to one of its direct addresses, and returns
+/// the proof of the move where the data plane can give one.
+type UseDirect = Arc<dyn Fn() -> io::Result<Option<DirectProof>> + Send + Sync>;
+
+/// Every direct address of a peer paired with the callback that moves the engine there.
+type DirectMoves = Vec<(SocketAddr, UseDirect)>;
+
+/// Waits for the handshake started over a new direct path: `Some(true)` if the peer answered
+/// there, `Some(false)` if none completed within [`crate::pair_path::DIRECT_PROOF_WAIT`], or
+/// `None` if the engine superseded the proof before it finished (no back-off; #580, J1716).
+/// Dropping it ends the engine's work for it.
+pub type DirectProof = Pin<Box<dyn Future<Output = Option<bool>> + Send>>;
+
+/// Moves a peer to the direct address it was made for and starts a handshake there.
+pub type DirectMove = Arc<dyn Fn() -> io::Result<DirectProof> + Send + Sync>;
+
+/// Whether packets to `address` would come back to this node's own engine, which listens
+/// on `port`: a peer may list an address this node has too, as two private networks often
+/// do (#580). Connecting a socket to one of its own addresses sends from that address.
+fn is_own_address(address: SocketAddr, port: u16) -> bool {
+    let address = direct_probe::canonical(address);
+    address.port() == port && source_toward(address) == Some(address.ip())
+}
+
+/// Every address `kernel`'s peer may answer at directly, its configured endpoint first,
+/// then its other candidates, each with what moves the engine there. All are probed
+/// while a relay carries the pair, so a direct path that works only through a candidate,
+/// such as a LAN address, is found again. A data plane with a direct move proves it
+/// with a handshake; otherwise moving back to the configured endpoint restores the peer,
+/// and moving to a candidate starts a handshake there.
+fn direct_moves(
+    endpoint_updater: &mut impl EndpointUpdater,
+    kernel: &dataplane::Peer,
+    restore: &Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
+) -> io::Result<(Vec<SocketAddr>, DirectMoves)> {
+    let mut addresses = Vec::new();
+    for address in kernel
+        .endpoint
+        .into_iter()
+        .chain(kernel.candidates.iter().copied())
+    {
+        if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    let mut use_direct = Vec::with_capacity(addresses.len());
+    for &address in &addresses {
+        let there = dataplane::Peer {
+            endpoint: Some(address),
+            ..kernel.clone()
+        };
+        let move_there: UseDirect = if let Some(moved) = endpoint_updater.direct_move(&there)? {
+            Arc::new(move || moved().map(Some))
+        } else if Some(address) == kernel.endpoint {
+            let restore = restore.clone();
+            Arc::new(move || restore().map(|()| None))
+        } else {
+            let start = endpoint_updater.handshake_starter(&there)?;
+            Arc::new(move || {
+                start();
+                Ok(None)
+            })
+        };
+        use_direct.push((address, move_there));
+    }
+    Ok((addresses, use_direct))
+}
+
 /// The selected data plane's relay callbacks for one configured peer (see `settle`).
 pub trait EndpointUpdater {
     /// Return a callback that moves an established session to the peer's shim endpoint,
@@ -1235,6 +1556,18 @@ pub trait EndpointUpdater {
     /// Return a callback that writes this peer's route budget for a direct or relayed path.
     fn route_mtu_updater(&self, peer: &dataplane::Peer) -> RouteMtuUpdater;
 
+    /// Return a callback that moves the engine's endpoint for this peer to the direct
+    /// address `peer.endpoint`, without treating it as relayed, and starts a handshake
+    /// there. A pair stays on a direct path only if that handshake completes: probes
+    /// prove that something answers at an address, not that it is this peer. `None`
+    /// (the default) where the data plane cannot do this; the move then stands on the
+    /// probes alone.
+    /// # Errors
+    /// Reports a stopped or unavailable data plane.
+    fn direct_move(&self, _peer: &dataplane::Peer) -> io::Result<Option<DirectMove>> {
+        Ok(None)
+    }
+
     /// Return a callback that restores the configured peer after the relay shim stops.
     /// # Errors
     /// Reports a stopped or unavailable data plane.
@@ -1248,6 +1581,10 @@ pub trait EndpointUpdater {
 
 #[cfg(target_vendor = "apple")]
 impl<H: crate::engine::node::NodeHost> EndpointUpdater for crate::engine::node::Node<H> {
+    fn direct_move(&self, peer: &dataplane::Peer) -> io::Result<Option<DirectMove>> {
+        self.relay_direct_move(peer).map(Some)
+    }
+
     fn starts_from_both_ends(&self) -> bool {
         self.relay_starts_from_both_ends()
     }
@@ -1482,17 +1819,31 @@ impl RelayPaths {
             .collect::<Option<Vec<_>>>()
             .ok_or(io::ErrorKind::InvalidInput)?;
         let existing = { read(&self.shared.peers).get(&peer).cloned() };
+        let mut expected_addresses = Vec::new();
+        for address in kernel
+            .endpoint
+            .into_iter()
+            .chain(kernel.candidates.iter().copied())
+        {
+            if !expected_addresses.contains(&address) {
+                expected_addresses.push(address);
+            }
+        }
         if let Some(existing) = existing {
-            let (existing_endpoint, on_direct) = {
+            let (existing_addresses, on_direct) = {
                 let state = lock(&existing.state);
                 (
-                    state.direct.as_ref().map(|direct| direct.endpoint),
+                    state
+                        .direct
+                        .as_ref()
+                        .map(PairDirectState::all_addresses)
+                        .unwrap_or_default(),
                     state.on_direct(),
                 )
             };
             if existing.key == key
                 && existing.tokens == tokens
-                && existing_endpoint == kernel.endpoint
+                && existing_addresses == expected_addresses
                 && on_direct == standby
             {
                 return existing.socket.local_addr();
@@ -1514,16 +1865,18 @@ impl RelayPaths {
         let both_start = endpoint_updater.starts_from_both_ends();
         let route_mtu_updater = endpoint_updater.route_mtu_updater(kernel);
         let restore = endpoint_updater.restorer(kernel)?;
-        // Moving back to the direct path restores the peer's own endpoint and clears relay state.
-        let use_direct = kernel.endpoint.map(|_| restore.clone());
+        let (addresses, use_direct) = direct_moves(endpoint_updater, kernel, &restore)?;
         let relays = self.shared.relays.len();
         let mut state = PeerState::new(relays);
         state.standby_for = self.shared.standby_for.clone();
-        if let Some(endpoint) = kernel.endpoint {
-            state = state.with_direct(endpoint, standby);
+        if let Some((&first, others)) = addresses.split_first() {
+            state = state
+                .with_direct(first, standby)
+                .with_candidates(others.to_vec());
         }
         let shim = Arc::new(Peer {
             host: peer,
+            probe_registration: NEXT_PROBE_REGISTRATION.fetch_add(1, Ordering::Relaxed),
             key,
             both_start,
             tokens: tokens.clone(),
@@ -1531,17 +1884,18 @@ impl RelayPaths {
             handshake_starter,
             rehandshake,
             route_mtu_updater,
-            use_direct,
+            use_direct: Mutex::new(use_direct),
             restore,
             socket,
-            starting: std::sync::atomic::AtomicBool::new(false),
             route_mtu_generation: Mutex::new(0),
             state: Mutex::new(state),
             active: RwLock::new(None),
             refreshing_route_mtu: std::sync::atomic::AtomicBool::new(false),
             next_round_ms: AtomicU64::new(0),
             received_us: (0..relays).map(|_| AtomicU64::new(0)).collect(),
-            publishing: tokio::sync::Mutex::new(()),
+            publishing: tokio::sync::Mutex::default(),
+            writes: Arc::default(),
+            proof: Mutex::default(),
         });
         write(&self.shared.by_token).extend(tokens.into_iter().map(|token| (token, peer)));
         write(&self.shared.peers).insert(peer, shim.clone());
@@ -1595,21 +1949,83 @@ impl RelayPaths {
         let shim = read(&self.shared.peers).get(&peer).cloned()?;
         let state = lock(&shim.state);
         let direct = state.direct.as_ref()?;
-        Some((direct.samples.median()?, direct.on))
+        Some((direct.samples().median()?, direct.on_direct()))
+    }
+
+    /// Update the direct addresses probed for `peer` without restarting its relay links
+    /// (#580, J1481 finding 10). A pair currently on direct stays there while its active
+    /// endpoint is still listed; otherwise it leaves direct and probes the new addresses.
+    /// # Errors
+    /// Reports a stopped or unavailable data plane when building direct-move callbacks.
+    pub async fn redirect(
+        &self,
+        endpoint_updater: &mut impl EndpointUpdater,
+        peer: HostId,
+        kernel: &dataplane::Peer,
+    ) -> io::Result<()> {
+        let _serial = self.add_peer_lock.lock().await;
+        let Some(shim) = read(&self.shared.peers).get(&peer).cloned() else {
+            return Ok(());
+        };
+        let (addresses, use_direct) = direct_moves(endpoint_updater, kernel, &shim.restore)?;
+        *lock(&shim.use_direct) = use_direct;
+        let left_direct = lock(&shim.state).readdress(&addresses);
+        shim.next_round_ms.store(0, Ordering::Relaxed);
+        if let Some(probes) = self.shared.probes.get() {
+            probes.want_round_in(Duration::ZERO);
+        }
+        if left_direct {
+            shim.end_proof();
+            settle(&self.shared, &shim).await;
+        }
+        Ok(())
+    }
+
+    /// Move `peer` off its direct path onto a relay without waiting for direct probes to
+    /// time out, advancing the proof epoch so any in-flight proof is ignored (#580).
+    pub async fn leave_direct(&self, peer: HostId) {
+        let Some(shim) = read(&self.shared.peers).get(&peer).cloned() else {
+            return;
+        };
+        let left = lock(&shim.state).leave_direct();
+        if left {
+            shim.end_proof();
+            settle(&self.shared, &shim).await;
+        }
+    }
+
+    /// Subscribe these relay paths to the host [`NetworkChanges`](infraternal_plugin_api::network_change::NetworkChanges) bus (#580).
+    ///
+    /// Every wake or network-change event (`kind.is_recovery_trigger()`) advances each
+    /// pair's direct proof epoch, clears direct-address back-offs, and wakes relay recovery.
+    /// A sleep notice leaves both paths alone.
+    #[must_use]
+    pub fn with_network_changes(
+        mut self,
+        changes: &infraternal_plugin_api::network_change::NetworkChanges,
+    ) -> Self {
+        let shared = self.shared.clone();
+        let mut receiver = changes.subscribe();
+        self.drivers.push(tokio::spawn(async move {
+            while let Some(event) = receiver.recv().await {
+                if event.kind.is_recovery_trigger() {
+                    let woke = matches!(
+                        event.kind,
+                        infraternal_plugin_api::network_change::NetworkChangeKind::Wake
+                    );
+                    apply_network_change(&shared, woke);
+                }
+            }
+        }));
+        self
     }
 
     /// Tell every relay driver that the host's network changed. After a wake (`woke`) or when
     /// the local source address toward a relay changed, that relay's connection is replaced at
     /// once and any retry backoff is cleared; a change that leaves the path intact keeps the
-    /// live connection.
+    /// live connection. Every change also invalidates direct proofs and clears their back-offs.
     pub fn network_changed(&self, woke: bool) {
-        self.shared.network.send_modify(|network| {
-            network.changes = network.changes.saturating_add(1);
-            if woke {
-                network.wakes = network.wakes.saturating_add(1);
-            }
-            network.at = Some(Instant::now());
-        });
+        apply_network_change(&self.shared, woke);
     }
 
     /// Stop relaying `peer`: withdraw its requests and close its shim socket.
@@ -1637,9 +2053,8 @@ impl RelayPaths {
         let Some(shim) = write(&self.shared.peers).remove(&peer) else {
             return;
         };
-        // Clear the active link before stopping the shim so any settle task still sleeping
-        // sees `None` and never fires `handshake_starter` against the closed loopback socket.
-        *write(&shim.active) = None;
+        let requested = shim.retire().await;
+        carry::forget(&self.shared, peer);
         {
             let mut by_token = write(&self.shared.by_token);
             for token in &shim.tokens {
@@ -1651,12 +2066,6 @@ impl RelayPaths {
         if let Some(task) = lock(&self.shims).remove(&peer) {
             task.abort();
         }
-        let requested: Vec<usize> = {
-            let state = lock(&shim.state);
-            (0..self.shared.relays.len())
-                .filter(|&index| state.requested[index] || state.links[index].is_some())
-                .collect()
-        };
         for index in requested {
             if let Some(live) = live(&self.shared, index) {
                 let _ = live.client.unlink(shim.tokens[index]).await;
@@ -1801,6 +2210,35 @@ impl RelayPaths {
         read(&self.shared.peers).contains_key(&peer) || lock(&self.shims).contains_key(&peer)
     }
 
+    /// Force a failed direct handshake proof for `peer` so its active direct address enters
+    /// back-off; available only to relay tests.
+    #[cfg(feature = "test-support")]
+    pub fn fail_direct_proof_for_test(&self, peer: HostId) -> bool {
+        let Some(shim) = read(&self.shared.peers).get(&peer).cloned() else {
+            return false;
+        };
+        let mut state = lock(&shim.state);
+        let Some(direct) = state.direct.as_mut() else {
+            return false;
+        };
+        let token = direct.enter_direct();
+        let _ = direct.finish_proof(token, false, self.shared.now());
+        true
+    }
+
+    /// Whether `address` is currently backed off for `peer`; available only to relay tests.
+    #[cfg(feature = "test-support")]
+    pub fn is_direct_backed_off_for_test(&self, peer: HostId, address: SocketAddr) -> bool {
+        let Some(shim) = read(&self.shared.peers).get(&peer).cloned() else {
+            return false;
+        };
+        let state = lock(&shim.state);
+        state
+            .direct
+            .as_ref()
+            .is_some_and(|direct| direct.is_backed_off(address, self.shared.now()))
+    }
+
     /// Stop every task and close every relay connection.
     pub async fn close(self) {
         self.shutdown(false).await;
@@ -1822,13 +2260,14 @@ impl RelayPaths {
             .collect();
         write(&self.shared.by_token).clear();
         for peer in peers {
-            *write(&peer.active) = None;
+            // Only the restore below writes to the engine for this registration from here on.
+            peer.retire().await;
             if restore_direct {
                 let generation = {
                     let mut state = lock(&peer.state);
                     state.active = None;
                     if let Some(direct) = state.direct.as_mut() {
-                        direct.on = true;
+                        let _ = direct.enter_direct();
                     }
                     advance_generation(&peer);
                     *lock(&peer.route_mtu_generation)
@@ -1929,6 +2368,7 @@ async fn outbound(shared: Arc<Shared>, peer: Arc<Peer>) {
                 // Only the pair's data starts a round: an idle pair's engine keepalives, which
                 // also pass here, must not wake the probes (D81).
                 if carries_data {
+                    live.note_traffic(shared.now());
                     probe_round(&shared, &peer);
                 }
             }
@@ -1984,7 +2424,7 @@ async fn inbound(shared: Arc<Shared>, live: Arc<Live>) {
                 .fetch_add(1, Ordering::Relaxed);
             return;
         };
-        live.arrived.fetch_add(1, Ordering::Relaxed);
+        carry::note_arrival(&shared, &live);
         #[cfg(feature = "test-support")]
         shared
             .counters
@@ -2015,7 +2455,9 @@ async fn inbound(shared: Arc<Shared>, live: Arc<Live>) {
             continue;
         };
         // Any datagram for this pair proves the link still delivers, probes included.
-        peer.record_received(live.index, shared.now());
+        let now = shared.now();
+        peer.record_received(live.index, now);
+        live.note_traffic(now);
         if let Some((kind, token)) = parse_probe(payload) {
             if kind == PING {
                 // Answer on the same link, so the round trip is this relay's both ways.
@@ -2143,15 +2585,25 @@ fn probe_round(shared: &Arc<Shared>, peer: &Arc<Peer>) {
         if moved {
             advance_generation(peer);
         }
-        let direct_ping = state.direct.as_ref().map(|direct| direct.endpoint);
-        (probes, direct_ping, moved)
+        let targets = state.probe_targets(now);
+        (probes, targets, moved)
     };
-    if let (Some(endpoint), Some(direct_probes)) = (direct_ping, shared.probes.get()) {
-        let direct_probes = direct_probes.clone();
-        tokio::spawn(async move {
-            // A refused send is a lost sample in due course; nothing to do here.
-            let _ = direct_probes.ping(endpoint).await;
-        });
+    let direct_ping: Vec<SocketAddr> = direct_ping
+        .into_iter()
+        .filter(|target| !is_own_address(*target, shared.wg_port))
+        .collect();
+    if let Some(direct_probes) = shared.probes.get() {
+        for endpoint in direct_ping {
+            let direct_probes = direct_probes.clone();
+            let owner = ProbeOwner {
+                host: peer.host.0,
+                registration: peer.probe_registration,
+            };
+            tokio::spawn(async move {
+                // A refused send is a lost sample in due course; nothing to do here.
+                let _ = direct_probes.ping_for(endpoint, Some(owner)).await;
+            });
+        }
     }
     for (index, id, token, fast) in probes {
         let sent = live(shared, index).is_some_and(|live| {
@@ -2350,41 +2802,44 @@ async fn direct_answers(
 /// Record one finished direct probe for the pair it belongs to, apply the path rule, and
 /// consider standby relays.
 fn apply_direct(shared: &Arc<Shared>, answer: &Answer) {
+    let Some(owner) = answer.owner else {
+        return;
+    };
+    let Some(peer) = read(&shared.peers)
+        .get(&HostId(owner.host))
+        .filter(|peer| peer.probe_registration == owner.registration)
+        .cloned()
+    else {
+        return;
+    };
     let now = shared.now();
-    let peers: Vec<Arc<Peer>> = read(&shared.peers).values().cloned().collect();
-    for peer in peers {
-        let moved = {
-            let mut state = lock(&peer.state);
-            let ours = state
-                .direct
-                .as_ref()
-                .is_some_and(|direct| direct_probe::canonical(direct.endpoint) == answer.endpoint);
-            if !ours {
-                continue;
-            }
-            state.record_direct(now, answer.rtt, answer.lost);
-            // A sample that breaks the steady picture reopens the decision at the fast rate
-            // now, not at the end of the steady interval that was set before it arrived.
-            let interval = state.round_interval(now);
-            if interval < STEADY_INTERVAL {
-                let due = millis(now).saturating_add(millis(interval));
-                if peer.next_round_ms.fetch_min(due, Ordering::Relaxed) > due
-                    && let Some(probes) = shared.probes.get()
-                {
-                    probes.want_round_in(interval);
-                }
-            }
-            let moved = state.first_measured(now) || state.choose(now);
-            if moved {
-                advance_generation(&peer);
-            }
-            moved
-        };
-        if moved {
-            switched(shared, &peer);
+    let moved = {
+        let mut state = lock(&peer.state);
+        if !state.heard_from(now, answer.endpoint, answer.lost) {
+            return;
         }
-        consider_relays(shared, &peer);
+        state.record_direct(now, answer.rtt, answer.lost);
+        // A sample that breaks the steady picture reopens the decision at the fast rate
+        // now, not at the end of the steady interval that was set before it arrived.
+        let interval = state.round_interval(now);
+        if interval < STEADY_INTERVAL {
+            let due = millis(now).saturating_add(millis(interval));
+            if peer.next_round_ms.fetch_min(due, Ordering::Relaxed) > due
+                && let Some(probes) = shared.probes.get()
+            {
+                probes.want_round_in(interval);
+            }
+        }
+        let moved = state.first_measured(now) || state.choose(now);
+        if moved {
+            advance_generation(&peer);
+        }
+        moved
+    };
+    if moved {
+        switched(shared, &peer);
     }
+    consider_relays(shared, &peer);
 }
 
 /// A pair on the direct path asks its relays for standby links only when one could win: some
@@ -2403,7 +2858,7 @@ fn consider_relays(shared: &Arc<Shared>, peer: &Arc<Peer>) {
         let Some(newest) = state
             .direct
             .as_ref()
-            .and_then(|direct| direct.samples.newest())
+            .and_then(|direct| direct.samples().newest())
         else {
             return;
         };
@@ -2442,7 +2897,7 @@ fn switched(shared: &Arc<Shared>, peer: &Arc<Peer>) {
 async fn request_everywhere(shared: &Arc<Shared>, peer: &Arc<Peer>) {
     {
         let state = lock(&peer.state);
-        if state.on_direct() && !state.want_relay {
+        if state.retired || state.on_direct() && !state.want_relay {
             return;
         }
     }
@@ -2454,7 +2909,7 @@ async fn request_everywhere(shared: &Arc<Shared>, peer: &Arc<Peer>) {
             let mut state = lock(&peer.state);
             // Every relay, not only while unlinked: a second link is the pair's ready
             // alternative, both for a failover and for a measured move.
-            let send = state.links[index].is_none() && !state.requested[index];
+            let send = !state.retired && state.links[index].is_none() && !state.requested[index];
             if send {
                 state.requested[index] = true;
             }
@@ -2477,6 +2932,9 @@ async fn request_everywhere(shared: &Arc<Shared>, peer: &Arc<Peer>) {
 async fn settle(shared: &Arc<Shared>, peer: &Arc<Peer>) {
     let changed = {
         let mut state = lock(&peer.state);
+        if state.retired {
+            return;
+        }
         let kept = state
             .active
             .filter(|&(index, id)| state.links[index] == Some(id) && state.eligible(index))
@@ -2519,13 +2977,19 @@ async fn settle(shared: &Arc<Shared>, peer: &Arc<Peer>) {
 /// change to a linked path (link changes, as before); a measured move passes `false` and
 /// prepares only if the pair had no published link.
 async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
-    let _turn = peer.publishing.lock().await;
-    let (active, route_mtu_generation, on_direct) = {
+    let mut turn = peer.publishing.lock().await;
+    if turn.retired {
+        return;
+    }
+    let (active, route_mtu_generation, proof_token) = {
         let state = lock(&peer.state);
         (
             state.active,
             *lock(&peer.route_mtu_generation),
-            state.on_direct(),
+            state
+                .direct
+                .as_ref()
+                .and_then(PairDirectState::current_proof_token),
         )
     };
     let installed = active.and_then(|(index, id)| live(shared, index).map(|live| (live, id)));
@@ -2534,19 +2998,27 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
         (Some((current, current_id)), Some((next, next_id))) => {
             Arc::ptr_eq(current, next) && current_id == next_id
         }
-        (None, None) => true,
+        (None, None) => turn.direct == proof_token,
         _ => false,
     };
     if unchanged {
         return;
     }
+    turn.direct = proof_token;
+    // Each publication replaces the path the last proof was about.
+    peer.end_proof();
     let was_linked = read(&peer.active).is_some();
+    let prepare_relay = linked && (prepare || !was_linked);
+    if !linked || prepare_relay {
+        turn.relay_start = turn.relay_start.wrapping_add(1);
+    }
     let previous_mtu = read(&peer.active)
         .as_ref()
         .map(|(live, _)| crate::mesh_mtu::for_relay_datagram(live.client.max_datagram_size()));
     let route_mtu = installed
         .as_ref()
         .map(|(live, _)| crate::mesh_mtu::for_relay_datagram(live.client.max_datagram_size()));
+    let mut fallback_to_relay = false;
     match (previous_mtu, route_mtu) {
         (Some(previous), Some(next)) => {
             // The smaller budget is safe on both connections while the data path switches.
@@ -2582,14 +3054,40 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
             if !update_peer_route_mtu(peer, route_mtu_generation, None).await {
                 tracing::warn!("Could not refresh peer route for direct-path fallback");
             }
-            // A pair the rule moved to the direct path sends to the peer's own endpoint again
-            // (the session is kept: only the endpoint moves).
-            if on_direct && let Some(use_direct) = peer.use_direct.clone() {
-                let moved = tokio::task::spawn_blocking(move || use_direct())
-                    .await
-                    .is_ok_and(|result| result.is_ok());
-                if !moved {
-                    tracing::warn!("Could not move the engine endpoint back to the direct path");
+            // A pair the rule moved to the direct path sends to the chosen direct address
+            // again and proves the move with a handshake where the data plane supports it.
+            if let Some(token) = proof_token {
+                let use_direct = lock(&peer.use_direct)
+                    .iter()
+                    .find(|(address, _)| *address == token.address)
+                    .map(|(_, use_direct)| use_direct.clone());
+                let failed = if let Some(use_direct) = use_direct {
+                    match peer.engine_write(move || use_direct()).await {
+                        Some(Ok(Some(proof))) => {
+                            await_proof(shared, peer, token, proof);
+                            false
+                        }
+                        // This data plane proves no moves: the path rule alone decides.
+                        Some(Ok(None)) => {
+                            let _ =
+                                lock(&peer.state).finish_direct_proof(token, true, shared.now());
+                            false
+                        }
+                        _ => {
+                            tracing::warn!(
+                                "Could not move the engine endpoint back to the direct path"
+                            );
+                            true
+                        }
+                    }
+                } else {
+                    true
+                };
+                if failed {
+                    let outcome = lock(&peer.state).finish_direct_proof(token, false, shared.now());
+                    if matches!(outcome, ProofOutcome::Rejected { left_direct: true }) {
+                        fallback_to_relay = true;
+                    }
                 }
             }
         }
@@ -2597,34 +3095,41 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
     // Prepare the endpoint only after the relay is active. Existing sessions are
     // retained with an endpoint-only update; incomplete handshakes are reset on
     // both ends, which then start the replacement session after settling.
-    if linked && (prepare || !was_linked) && !peer.starting.swap(true, Ordering::AcqRel) {
+    if prepare_relay {
         let shared = shared.clone();
         let peer = peer.clone();
         let prepare_handshake = peer.prepare_handshake.clone();
         let handshake_starter = peer.handshake_starter.clone();
         let initiates = peer.both_start || shared.local < peer.key;
         let fresh = carry::recently_changed(&shared);
+        let generation = turn.relay_start;
         tokio::spawn(async move {
-            let prepared = tokio::task::spawn_blocking(move || prepare_handshake())
-                .await
-                .is_ok_and(|result| result.is_ok());
-            if !prepared {
-                peer.starting.store(false, Ordering::Release);
+            let turn = peer.publishing.lock().await;
+            if turn.relay_start != generation || peer.current_relay().is_none() {
                 return;
             }
+            let prepared = matches!(
+                peer.engine_write(move || prepare_handshake()).await,
+                Some(Ok(()))
+            );
+            if !prepared || !initiates {
+                return;
+            }
+            drop(turn);
             tokio::time::sleep(SETTLE).await;
-            peer.starting.store(false, Ordering::Release);
-            let active_slot = read(&peer.active).as_ref().map(|(live, _)| live.index);
-            if initiates && let Some(slot) = active_slot {
+            let turn = peer.publishing.lock().await;
+            if turn.relay_start == generation
+                && let Some((live, _)) = peer.current_relay()
+            {
                 // A link formed within 30 s of a network change (including on a replaced
                 // relay connection) sends a fresh handshake even over a live session
                 // (J1487-3, W1), bounded through the shared per-slot carry budget
                 // (1/s, 128 pairs per turn, cursor rotation) so flapping with many peers
                 // cannot burst (J1551 P1).
                 if fresh || carry::recently_changed(&shared) {
-                    carry::request_link_rehandshake(&shared, slot, peer.host);
+                    carry::request_link_rehandshake(&shared, live.index, peer.host);
                 } else {
-                    let _ = tokio::task::spawn_blocking(move || handshake_starter()).await;
+                    let _ = peer.engine_write(move || handshake_starter()).await;
                 }
             }
         });
@@ -2636,6 +3141,81 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
             relay: active.map(|(index, _)| index),
         },
     );
+    drop(turn);
+    if fallback_to_relay {
+        Box::pin(settle(shared, peer)).await;
+    }
+}
+
+/// Reset direct recovery before waking the relay drivers and carry watcher (#580). A pair whose
+/// direct move was not proven yet goes back to its relay links; see
+/// [`PairDirectState::network_changed`].
+fn apply_network_change(shared: &Arc<Shared>, woke: bool) {
+    let peers: Vec<Arc<Peer>> = read(&shared.peers).values().cloned().collect();
+    let mut unproven = Vec::new();
+    for peer in &peers {
+        if lock(&peer.state).network_changed() {
+            peer.end_proof();
+            unproven.push(peer.clone());
+        }
+        peer.next_round_ms.store(0, Ordering::Relaxed);
+    }
+    if let Some(probes) = shared.probes.get() {
+        probes.want_round_in(Duration::ZERO);
+    }
+    shared.network.send_modify(|network| {
+        network.changes = network.changes.saturating_add(1);
+        if woke {
+            network.wakes = network.wakes.saturating_add(1);
+        }
+        network.at = Some(Instant::now());
+    });
+    // After the notice, so the relay start on the new network is a fresh one.
+    for peer in unproven {
+        let shared = shared.clone();
+        tokio::spawn(async move { settle(&shared, &peer).await });
+    }
+}
+
+/// Wait for the handshake over the direct path `peer` just moved to, and apply its
+/// outcome through [`PairDirectState::finish_proof`] (#580, J1487-1). A stale proof
+/// (older than a network change, return to relay, or newer move) is ignored; a failed
+/// current proof backs off the address and settles the pair back onto a relay.
+fn await_proof(shared: &Arc<Shared>, peer: &Arc<Peer>, token: ProofToken, proof: DirectProof) {
+    let waiting = peer.clone();
+    let (shared, peer) = (shared.clone(), peer.clone());
+    // Held over the spawn, so the task cannot finish before its handle is stored.
+    let mut slot = lock(&waiting.proof);
+    let task = tokio::spawn(async move {
+        let result = proof.await;
+        // The result is taken: a publication that follows must not end this task mid-settle.
+        {
+            let mut slot = lock(&peer.proof);
+            if slot
+                .as_ref()
+                .is_some_and(|task| task.id() == tokio::task::id())
+            {
+                slot.take();
+            }
+        }
+        let outcome = match result {
+            Some(succeeded) => {
+                lock(&peer.state).finish_direct_proof(token, succeeded, shared.now())
+            }
+            None => lock(&peer.state).supersede_direct_proof(token),
+        };
+        match outcome {
+            ProofOutcome::Rejected { left_direct: true } => {
+                tracing::warn!("A direct path answered probes but no handshake; back to the relay");
+                settle(&shared, &peer).await;
+            }
+            ProofOutcome::Superseded { left_direct: true } => {
+                settle(&shared, &peer).await;
+            }
+            _ => {}
+        }
+    });
+    *slot = Some(task.abort_handle());
 }
 
 /// Install one peer's newly derived direct or relayed route budget on a blocking netlink worker.
@@ -2654,24 +3234,26 @@ async fn update_peer_route_mtu(peer: &Arc<Peer>, generation: u64, mtu: Option<u1
     .is_ok_and(|result| result.is_ok())
 }
 
-/// Poll a live connection for path-MTU changes and refresh every peer using that connection.
-async fn watch_relay_mtu(shared: Arc<Shared>, live: Arc<Live>) {
+/// Refresh the route of every peer on this connection when its path MTU changed. It looks only
+/// when [`Live::note_traffic`] asks, and holds no timer. A new link takes the limit of that
+/// moment in `publish`, and an oversized send refreshes its own peer at once (`outbound`).
+async fn watch_relay_mtu(shared: &Shared, live: &Arc<Live>) {
     let Session::Quic(client) = &live.client else {
-        return;
+        return pending().await;
     };
-    let connection = client.connection().clone();
-    let mut ticker = tokio::time::interval(RELAY_MTU_POLL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let connection = client.connection();
     let mut tracker = RelayMtuTracker::default();
     loop {
-        ticker.tick().await;
+        live.mtu_check.notified().await;
+        #[cfg(test)]
+        shared.carry.mtu_timer_ticks.fetch_add(1, Ordering::Relaxed);
         let Some(mtu) = tracker.update(connection.max_datagram_size()) else {
             continue;
         };
         let peers: Vec<_> = read(&shared.peers)
             .values()
             .filter_map(|peer| {
-                route_generation_for_live(&shared, peer, &live)
+                route_generation_for_live(shared, peer, live)
                     .map(|generation| (peer.clone(), generation))
             })
             .collect();
@@ -2880,7 +3462,7 @@ async fn connect(
 async fn receive_notices(shared: &Arc<Shared>, live: &Live, mut notices: SessionNotices) {
     let index = live.index;
     while let Some(notice) = notices.next().await {
-        live.arrived.fetch_add(1, Ordering::Relaxed);
+        carry::note_arrival(shared, live);
         let (token, link) = match notice {
             Notice::Linked { token, id } => (token, Some(id)),
             Notice::Unlinked { token } => (token, None),
@@ -2907,6 +3489,10 @@ async fn receive_notices(shared: &Arc<Shared>, live: &Live, mut notices: Session
         }
         {
             let mut state = lock(&peer.state);
+            if state.retired {
+                // Removed while this notice waited; its replacement asks for its own link.
+                continue;
+            }
             if link.is_none() {
                 // A link we still held ended from the peer's side, so our
                 // request stays pending at the relay. A link we already
@@ -2936,16 +3522,10 @@ async fn serve(
     underlay: &mut Option<watch::Receiver<bool>>,
     replaced: impl std::future::Future<Output = ()>,
 ) -> bool {
-    let live = Arc::new(Live {
-        index,
-        client,
-        links: RwLock::new(HashMap::new()),
-        arrived: AtomicU64::new(0),
-    });
+    let live = Arc::new(Live::new(index, client));
     *write(&shared.live[index]) = Some(live.clone());
     emit(shared, Event::RelayUp { relay: index });
     let reader = tokio::spawn(inbound(shared.clone(), live.clone()));
-    let mtu_watcher = tokio::spawn(watch_relay_mtu(shared.clone(), live.clone()));
     let peers: Vec<Arc<Peer>> = read(&shared.peers).values().cloned().collect();
     for peer in &peers {
         request_everywhere(shared, peer).await;
@@ -2955,11 +3535,14 @@ async fn serve(
         () = underlay_changed(underlay) => true,
         () = replaced => true,
         () = receive_notices(shared, &live, notices) => false,
+        // Never ends by itself. As part of this future it stops with the connection, also
+        // when the driver itself is aborted.
+        () = watch_relay_mtu(shared, &live) => false,
     };
     live.client.close();
     reader.abort();
-    mtu_watcher.abort();
     *write(&shared.live[index]) = None;
+    carry::connection_ended(shared);
     emit(shared, Event::RelayDown { relay: index });
     let peers: Vec<Arc<Peer>> = read(&shared.peers).values().cloned().collect();
     for peer in &peers {
@@ -3722,285 +4305,11 @@ mod tests {
     }
 }
 
+/// Regression tests for stale relay-MTU writes across direct-path fallback (#381).
 #[cfg(all(test, feature = "test-support"))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod review_j375_tests {
-    //! Deterministically exercises a stale relay-MTU write across direct-path fallback (#381).
-    use super::*;
-    use infraternal_plugin_relay::{
-        relay::{Admission, Limits, Relay},
-        testing::{Authority, Purpose},
-        tls,
-    };
-    use std::sync::atomic::{AtomicBool, AtomicU16};
-
-    /// An endpoint adapter that pauses concurrent shim creation before insertion.
-    struct ConcurrentAddUpdater {
-        rendezvous: Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
-        prepared: Arc<std::sync::atomic::AtomicUsize>,
-        restored: Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    impl ConcurrentAddUpdater {
-        /// Create an adapter with a bounded rendezvous and callback counters.
-        fn new() -> Self {
-            Self {
-                rendezvous: Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new())),
-                prepared: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                restored: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            }
-        }
-    }
-
-    impl EndpointUpdater for ConcurrentAddUpdater {
-        fn handshake_preparer(
-            &self,
-            _peer: &dataplane::Peer,
-        ) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
-            self.prepared.fetch_add(1, Ordering::Relaxed);
-            let (count, ready) = &*self.rendezvous;
-            let mut count = count.lock().unwrap();
-            *count += 1;
-            ready.notify_all();
-            let (count, _) = ready
-                .wait_timeout_while(count, Duration::from_millis(100), |count| *count < 2)
-                .unwrap();
-            drop(count);
-            let restored = self.restored.clone();
-            Ok(Arc::new(move || {
-                restored.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            }))
-        }
-
-        fn handshake_starter(
-            &self,
-            _peer: &dataplane::Peer,
-        ) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
-            Ok(Arc::new(|| {}))
-        }
-
-        fn route_mtu_updater(&self, _peer: &dataplane::Peer) -> RouteMtuUpdater {
-            Arc::new(|_| Ok(()))
-        }
-    }
-
-    /// Build a data-plane peer for relay-path tests without touching a `WireGuard` device.
-    fn test_peer(key: u8) -> dataplane::Peer {
-        dataplane::Peer {
-            key: PairSecret::from_private(&[key; 32]).unwrap().public(),
-            previous_key: None,
-            previous_active: false,
-            addresses: crate::policy::model::Addresses {
-                ipv4: "10.254.0.2".parse().unwrap(),
-                ipv6: "fd01::2".parse().unwrap(),
-            },
-            endpoint: None,
-            candidates: Vec::new(),
-            ipv4_only: false,
-            side_port: false,
-        }
-    }
-
-    /// Start idle relay paths for a host identity; an empty relay list sends no network traffic.
-    fn idle_paths(host: HostId) -> Arc<RelayPaths> {
-        let mut authority = Authority::new();
-        let credentials = authority.issue(Purpose::Host(host));
-        let (events, _receiver) = mpsc::channel(16);
-        Arc::new(
-            RelayPaths::start(
-                PairSecret::from_private(&[1; 32]).unwrap(),
-                9,
-                Vec::new(),
-                credentials,
-                events,
-            )
-            .unwrap(),
-        )
-    }
-
-    /// Two judges for one pair share one shim instead of orphaning the first socket and task.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn concurrent_add_peer_reuses_one_loopback_socket() {
-        let host = HostId([7; 16]);
-        let paths = idle_paths(host);
-        let mut peer = test_peer(2);
-        peer.endpoint = Some("127.0.0.1:10002".parse().unwrap());
-        let mut first_updater = ConcurrentAddUpdater::new();
-        let mut second_updater = ConcurrentAddUpdater {
-            rendezvous: first_updater.rendezvous.clone(),
-            prepared: first_updater.prepared.clone(),
-            restored: first_updater.restored.clone(),
-        };
-        let prepared = first_updater.prepared.clone();
-        let first_paths = paths.clone();
-        let second_paths = paths.clone();
-        let first_peer = peer.clone();
-        let second_peer = peer.clone();
-        let first = tokio::spawn(async move {
-            first_paths
-                .relay_with_endpoint(&mut first_updater, host, &first_peer)
-                .await
-        });
-        let second = tokio::spawn(async move {
-            second_paths
-                .relay_with_endpoint(&mut second_updater, host, &second_peer)
-                .await
-        });
-
-        let first_socket = first.await.unwrap().unwrap();
-        let second_socket = second.await.unwrap().unwrap();
-        assert_eq!(first_socket, second_socket);
-        // One shim builds one relayed handshake preparer and one shared direct restorer.
-        assert_eq!(prepared.load(Ordering::Relaxed), 2);
-        assert_eq!(read(&paths.shared.peers).len(), 1);
-        assert_eq!(lock(&paths.shims).len(), 1);
-        paths.shutdown(false).await;
-    }
-
-    /// Clearing the relay list restores the configured endpoint before closing a loopback shim.
-    #[tokio::test]
-    async fn stopping_relay_paths_restores_endpointless_peers() {
-        let host = HostId([6; 16]);
-        let paths = idle_paths(host);
-        let mut updater = ConcurrentAddUpdater::new();
-        paths
-            .relay_with_endpoint(&mut updater, host, &test_peer(6))
-            .await
-            .unwrap();
-        let restored = updater.restored.clone();
-
-        paths.shutdown(true).await;
-
-        assert_eq!(restored.load(Ordering::Relaxed), 1);
-        assert!(read(&paths.shared.peers).is_empty());
-        assert!(lock(&paths.shims).is_empty());
-    }
-
-    /// A delayed relay callback must not overwrite a subsequently restored direct MTU.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stale_relay_callback_must_not_overwrite_direct_path_budget() {
-        let mut authority = Authority::new();
-        let admission: Admission = Arc::new(|_| true);
-        let relay = Relay::start(
-            "127.0.0.1:0".parse().unwrap(),
-            authority.issue(Purpose::Relay("relay.mesh.test")),
-            Limits::default(),
-            admission,
-        )
-        .unwrap();
-        let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-        let client_config =
-            tls::client_config(authority.issue(Purpose::Host(HostId([1; 16])))).unwrap();
-        let mut transport = quinn::TransportConfig::default();
-        transport
-            .initial_mtu(1472)
-            .min_mtu(1472)
-            .mtu_discovery_config(None);
-        let mut client_config = client_config;
-        client_config.transport_config(Arc::new(transport));
-        let (client, _notices) = Client::connect(
-            &endpoint,
-            client_config.clone(),
-            relay.local_addr().unwrap(),
-            "relay.mesh.test",
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-        let live = Arc::new(Live {
-            index: 0,
-            client: Session::Quic(Box::new(client)),
-            links: RwLock::default(),
-            arrived: AtomicU64::new(0),
-        });
-        let maximum = live.client.max_datagram_size();
-        assert_eq!(maximum, Some(1434));
-        let budget = Arc::new(AtomicU16::new(1392));
-        let callback_budget = budget.clone();
-        let callback: RouteMtuUpdater = Arc::new(move |mtu| {
-            callback_budget.store(mtu.unwrap_or(1200), Ordering::Release);
-            Ok(())
-        });
-        let secret = PairSecret::from_private(&[1; 32]).unwrap();
-        let host = HostId([2; 16]);
-        let engine = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let peer = Arc::new(Peer {
-            host,
-            key: PairSecret::from_private(&[2; 32]).unwrap().public(),
-            both_start: false,
-            tokens: vec![],
-            prepare_handshake: Arc::new(|| Ok(())),
-            handshake_starter: Arc::new(|| {}),
-            rehandshake: Arc::new(|| {}),
-            route_mtu_updater: callback,
-            use_direct: None,
-            restore: Arc::new(|| Ok(())),
-            socket: Arc::new(ShimSocket::bind(engine.local_addr().unwrap().port()).unwrap()),
-            starting: AtomicBool::new(false),
-            route_mtu_generation: Mutex::new(0),
-            state: Mutex::new(PeerState {
-                active: Some((0, LinkId(1))),
-                ..PeerState::new(1)
-            }),
-            active: RwLock::new(Some((live.clone(), LinkId(1)))),
-            refreshing_route_mtu: AtomicBool::new(false),
-            next_round_ms: AtomicU64::new(0),
-            received_us: Box::new([AtomicU64::new(0)]),
-            publishing: tokio::sync::Mutex::new(()),
-        });
-        let (events, _rx) = mpsc::channel(16);
-        let shared = Arc::new(Shared {
-            local: secret.public(),
-            secret,
-            by_token: RwLock::default(),
-            wg_port: 0,
-            quic: Some(QuicDial {
-                endpoint,
-                config: Arc::new(move || Ok(client_config.clone())),
-            }),
-            underlay: None,
-            network: watch::channel(NetworkChange::default()).0,
-            carry: carry::Budget::new(0),
-            fallback: None,
-            standby_for: Arc::from([]),
-            relays: vec![],
-            live: vec![],
-            peers: RwLock::new(HashMap::from([(host, peer.clone())])),
-            events,
-            counters: Counters::default(),
-            epoch: Instant::now(),
-            tokens: AtomicU64::new(1),
-            probes: OnceLock::new(),
-        });
-        let stale_generation = *lock(&peer.route_mtu_generation);
-        let delayed_peer = peer.clone();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let delayed_relay_result = tokio::spawn(async move {
-            release_rx.await.unwrap();
-            update_peer_route_mtu(&delayed_peer, stale_generation, Some(1392)).await
-        });
-        // This is settle's direct-path order: retire the relay, then restore the direct budget.
-        settle(&shared, &peer).await;
-        assert!(read(&peer.active).is_none());
-        assert_eq!(budget.load(Ordering::Acquire), 1200);
-        release_tx.send(()).unwrap();
-        assert!(delayed_relay_result.await.unwrap());
-        let final_budget = budget.load(Ordering::Acquire);
-        let mut tracker = RelayMtuTracker::default();
-        assert_eq!(tracker.update(maximum), Some(1392));
-        assert_eq!(tracker.update(maximum), None);
-        live.client.close();
-        relay.close().await;
-        println!(
-            "direct MTU=1200, stale relay MTU=1392, final route MTU={final_budget}, unchanged relay limit produces no further refresh"
-        );
-        assert_eq!(
-            final_budget, 1200,
-            "inactive relay overwrote the direct path's safe route budget"
-        );
-    }
-}
+#[path = "relay_path_j375_tests.rs"]
+mod review_j375_tests;
 
 /// Relay path credential renewal stays independent from connection and shim tests.
 #[cfg(all(test, feature = "test-support"))]
@@ -4143,8 +4452,11 @@ mod relay_identity_refresh_tests {
         let shim = read(&paths.shared.peers).get(&host).cloned().unwrap();
 
         // Calling use_direct must invoke restorer, never handshake_preparer.
-        let use_direct = shim.use_direct.as_ref().expect("direct endpoint present");
-        use_direct().unwrap();
+        let use_direct = lock(&shim.use_direct)
+            .first()
+            .map(|(_, use_direct)| use_direct.clone())
+            .expect("direct endpoint present");
+        let _ = use_direct().unwrap();
         assert_eq!(restorer_calls.load(Ordering::SeqCst), 1);
         assert_eq!(preparer_calls.load(Ordering::SeqCst), 0);
 
@@ -4169,12 +4481,7 @@ mod relay_identity_refresh_tests {
         )
         .await
         .unwrap();
-        let live = Arc::new(Live {
-            index: 0,
-            client: Session::Quic(Box::new(client)),
-            links: RwLock::new(HashMap::new()),
-            arrived: AtomicU64::new(0),
-        });
+        let live = Arc::new(Live::new(0, Session::Quic(Box::new(client))));
         *write(&shim.active) = Some((live, infraternal_plugin_relay::wire::LinkId(1)));
         paths.release(host).await;
         assert!(
@@ -4456,6 +4763,11 @@ mod mobile_retry_tests {
         paths.shutdown(false).await;
     }
 }
+
+/// Two restarted ends of a saved pair, and what moves them back to the direct path.
+#[cfg(all(test, feature = "test-support", feature = "engine"))]
+#[path = "relay_path_direct_tests.rs"]
+mod candidate_return_tests;
 
 /// Relayed recovery tests covering carry-again handshakes, replaced connections, and TCP counting.
 #[cfg(all(test, feature = "test-support"))]

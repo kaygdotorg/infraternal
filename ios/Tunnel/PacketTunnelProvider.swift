@@ -71,6 +71,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.profile = profile
             stopping = false
             enrolled = nil
+            cachedHostId = nil
             relayUnderlay.reset()
         }
         let forget = (options?["forget"] as? NSNumber)?.boolValue ?? false
@@ -78,7 +79,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let plan = StartPlan.of(join: join, forget: forget, savedHere: !forget && holdsSavedJoin(profile))
         if plan == .joinFresh {
             do {
-                try vault.eraseJoin(meshDirectory: Self.meshDirectoryURL)
+                try eraseSavedJoin()
             } catch {
                 completionHandler(error)
                 return
@@ -95,6 +96,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    /// The enrolled device UUID cached in memory so 2 s status reports never read Keychain (J1722 P3-A).
+    private var cachedHostId: String?
+
+    /// Erase the saved join and mesh directory and clear the cached host ID (J1722 P3-B).
+    private func eraseSavedJoin() throws {
+        sessionLock.withLock { self.cachedHostId = nil }
+        try vault.eraseJoin(meshDirectory: Self.meshDirectoryURL)
+    }
+
+    /// Forget one saved enrollment key handle and clear the cached host ID (J1722 P3-B).
+    private func forgetSavedJoin(keyHandle: Data) {
+        sessionLock.withLock { self.cachedHostId = nil }
+        vault.forget(keyHandle: keyHandle)
+    }
+
+    /// Extract the device's `host_id` from a saved enrollment JSON payload.
+    private static func extractHostId(from enrolment: String) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with: Data(enrolment.utf8)) as? [String: Any] else {
+            return nil
+        }
+        return json["host_id"] as? String
+    }
+
     /// Starts the saved enrollment's node and keeps trying to reach the server. No
     /// packet moves until the server's policy arrives, as after a first join.
     private func resumeSavedEnrolment() {
@@ -107,6 +131,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     return
                 }
                 saved = found
+                let parsedHostId = Self.extractHostId(from: saved.enrolment)
+                sessionLock.withLock { self.cachedHostId = parsedHostId }
             } catch {
                 endResume(.savedEnrolmentUnreadable, keyHandle: nil)
                 return
@@ -122,7 +148,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 restored = Enrolled(join: join, keyHandle: saved.keyHandle)
             } catch TunnelError.Join {
                 // Expired, altered or issued to another key: it can never work again.
-                vault.forget(keyHandle: saved.keyHandle)
+                forgetSavedJoin(keyHandle: saved.keyHandle)
                 endResume(.savedEnrolmentUnusable, keyHandle: saved.keyHandle)
                 return
             } catch {
@@ -339,7 +365,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Answer the app's question about the server link and the mesh peers. Asking
     /// the engine can wait for its worker, so it happens off the message queue.
     private func answerReport(_ completionHandler: @escaping (Data?) -> Void) {
-        let (mesh, signedIn) = sessionLock.withLock { (meshSession, control?.isReady ?? false) }
+        let (mesh, signedIn, hostId) = sessionLock.withLock {
+            (meshSession, control?.isReady ?? false, self.cachedHostId)
+        }
         Task.detached {
             let peers = mesh?.peerPaths()?.map { path in
                 PeerLine(
@@ -352,7 +380,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 )
             }
             completionHandler(try? JSONEncoder().encode(
-                MeshReport(keepsJoin: mesh != nil, signedIn: signedIn, peers: peers)
+                MeshReport(keepsJoin: mesh != nil, signedIn: signedIn, peers: peers, hostId: hostId)
             ))
         }
     }
@@ -374,6 +402,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         stopping = true
         enrolled = nil
         meshEnrolment = nil
+        cachedHostId = nil
         reconnect?.cancel()
         reconnect = nil
         stopWatchingUnderlay()
@@ -392,7 +421,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         sessionLock.withLock { endSession() }?.close()
         await teardowns.finished()
         do {
-            try vault.eraseJoin(meshDirectory: Self.meshDirectoryURL)
+            try eraseSavedJoin()
             return true
         } catch {
             logger.error("J580_FORGET_FAILED \(String(describing: type(of: error)), privacy: .public)")
@@ -428,12 +457,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // followed by a save of it.
             try sessionLock.withLock {
                 guard !stopping, enrolled === attempt, !profile.isEmpty else { return }
+                let enrolment = attempt.join.storedEnrolment()
                 try vault.save(SavedEnrolment(
                     profile: profile,
                     keyHandle: attempt.keyHandle,
-                    enrolment: attempt.join.storedEnrolment(),
+                    enrolment: enrolment,
                     serverLeaf: attempt.join.serverLeaf()
                 ))
+                self.cachedHostId = Self.extractHostId(from: enrolment)
             }
         } catch {
             Logger(subsystem: "InfraternalTunnel", category: "enrolment")
@@ -575,10 +606,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 control = nil
                 meshSession = nil
                 meshEnrolment = nil
+                cachedHostId = nil
                 return true
             }
-        }, forget: { [vault] in
-            if let keyHandle { vault.forget(keyHandle: keyHandle) }
+        }, forget: { [weak self] in
+            if let keyHandle { self?.forgetSavedJoin(keyHandle: keyHandle) }
         }, cancelTunnel: { [weak self] end in
             self?.cancelTunnelWithError(end)
         })

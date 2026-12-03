@@ -76,7 +76,7 @@ test("hidden mobile page keeps its terminal and a stale resume attaches afresh o
     console.log("MOBILE_UI fresh attach ready");
     const resend = page.getByRole("button", { name: "Send again", exact: true });
     await expect(resend).toBeVisible();
-    await expect(page.getByText("New shell. Offline typing may not have arrived.", { exact: false })).toBeVisible();
+    await expect(page.getByText("Send saved typing to this shell? Some keys may already have arrived.")).toBeVisible();
     const retainedOutput = () => server.bridges.flatMap(bridge => [...bridge.output.values()]).join("");
     expect(retainedOutput().includes("retained-typing-54")).toBe(false);
     for (const theme of ["ink", "paper"]) {

@@ -17,8 +17,8 @@ pub const SAVE_CHANNEL_SQL: &str = "INSERT INTO plugin_settings(role,plugin,enab
 pub const OWNER_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))";
 
-/// Save the quiet window while preserving the other settings.
-pub const SAVE_QUIET_SQL: &str = "INSERT INTO plugin_settings(role,plugin,enabled,settings) VALUES('server','release',1,json_object('quiet_minutes',?)) ON CONFLICT(role,plugin) DO UPDATE SET settings=json_set(plugin_settings.settings,'$.quiet_minutes',?)";
+/// Check that the account still holds a live administrator session at the channel write.
+pub const CHANNEL_ADMIN_SQL: &str = "SELECT EXISTS(SELECT 1 FROM sessions JOIN users ON users.id=sessions.user_id WHERE sessions.token_hash=? AND users.id=? AND (users.owner=1 OR users.admin=1) AND sessions.unlocked=1 AND sessions.expires>unixepoch())";
 
 /// Read the saved quiet window or NULL when it has not been set.
 pub const QUIET_SQL: &str = "SELECT json_extract(settings,'$.quiet_minutes') FROM plugin_settings WHERE role='server' AND plugin='release'";
@@ -42,9 +42,6 @@ pub trait ReleaseStorage: Send + Sync {
     /// Check the account's current owner or admin role.
     fn owner(&self, user: String) -> Operation<'_, Result<bool, &'static str>>;
 
-    /// Check the role and passkey freshness using one read transaction.
-    fn fresh(&self, authority: Authority) -> Operation<'_, Result<bool, &'static str>>;
-
     /// Update the channel in a writer transaction and recheck authority before it commits.
     fn save_channel(
         &self,
@@ -54,21 +51,16 @@ pub trait ReleaseStorage: Send + Sync {
 
     /// Read the configured quiet window without interpreting default or range.
     fn quiet(&self) -> Operation<'_, Option<i64>>;
-
-    /// Store a quiet window already checked by the service.
-    fn save_quiet(
-        &self,
-        minutes: u32,
-        authority: Option<Authority>,
-    ) -> Operation<'_, Result<(), &'static str>>;
 }
 
 /// Keep SQLite diagnostics private and retain the public release failure reasons.
 enum StorageError {
     /// The database did not complete the operation.
     Unavailable,
-    /// The role or freshness changed before the transaction committed.
+    /// The live administrator session ended during the write.
     Refused,
+    /// The live administrator needs a fresh passkey proof.
+    ConfirmAgain,
 }
 
 impl From<DatabaseError> for StorageError {
@@ -89,6 +81,7 @@ impl StorageError {
         match self {
             Self::Unavailable => "release unavailable",
             Self::Refused => "not permitted",
+            Self::ConfirmAgain => infraternal_plugin_api::CONFIRM_AGAIN,
         }
     }
 }
@@ -119,10 +112,17 @@ fn check_write_authority(
     authority: Option<&Authority>,
 ) -> Result<(), StorageError> {
     if let Some(authority) = authority {
-        let owner: bool = tx.query_row(OWNER_SQL, [&authority.user], |row| row.get(0))?;
-        let now = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
-        if !owner || !is_fresh(tx, authority, now)? {
+        let live: bool = tx.query_row(
+            CHANNEL_ADMIN_SQL,
+            [&authority.token_hash, &authority.user],
+            |row| row.get(0),
+        )?;
+        if !live {
             return Err(StorageError::Refused);
+        }
+        let now = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
+        if !is_fresh(tx, authority, now)? {
+            return Err(StorageError::ConfirmAgain);
         }
     }
     Ok(())
@@ -148,19 +148,6 @@ impl ReleaseStorage for Database {
             self.read(move |tx| Ok(tx.query_row(OWNER_SQL, [user], |row| row.get(0))?))
                 .await
                 .map_err(StorageError::reason)
-        })
-    }
-
-    fn fresh(&self, authority: Authority) -> Operation<'_, Result<bool, &'static str>> {
-        Box::pin(async move {
-            self.read(move |tx| {
-                let owner: bool = tx.query_row(OWNER_SQL, [&authority.user], |row| row.get(0))?;
-                let now = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
-                let fresh = is_fresh(tx, &authority, now)?;
-                Ok(owner && fresh)
-            })
-            .await
-            .map_err(StorageError::reason)
         })
     }
 
@@ -196,21 +183,6 @@ impl ReleaseStorage for Database {
             .await
             .ok()
             .flatten()
-        })
-    }
-
-    fn save_quiet(
-        &self,
-        minutes: u32,
-        authority: Option<Authority>,
-    ) -> Operation<'_, Result<(), &'static str>> {
-        Box::pin(async move {
-            self.write(move |tx| {
-                tx.execute(SAVE_QUIET_SQL, [minutes, minutes])?;
-                check_write_authority(tx, authority.as_ref())
-            })
-            .await
-            .map_err(StorageError::reason)
         })
     }
 }

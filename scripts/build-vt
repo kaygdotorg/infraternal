@@ -3,8 +3,10 @@
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 output="${1:?Cargo OUT_DIR required}"
+# Native app bundles call this recipe directly, outside Cargo's OUT_DIR setup.
+mkdir -p -- "$output"
 version=1.0.2
-target_root="${CARGO_TARGET_DIR:-$root/target}"
+target_root="${CARGO_TARGET_DIR:-${INFRATERNAL_BUILD_TARGET_DIR:-$root/target}}"
 [[ "$target_root" = /* ]] || target_root="$root/$target_root"
 "$root/scripts/auth-toolchain"
 zig="$target_root/auth-tools/zig/zig"
@@ -16,6 +18,8 @@ case "${TARGET:?Cargo target required}" in
     aarch64-unknown-linux-gnu) vt_target=aarch64-linux-gnu ;;
     # The shim links the same static engine on macOS without SDK frameworks.
     aarch64-apple-darwin) vt_target=aarch64-macos ;;
+    aarch64-apple-ios) vt_target=aarch64-ios ;;
+    aarch64-apple-ios-sim) vt_target=aarch64-ios-simulator ;;
     *) printf 'unsupported libghostty-vt target: %s\n' "$TARGET" >&2; exit 1 ;;
 esac
 
@@ -97,6 +101,7 @@ shared_host="${CARGO_FEATURE_PROCESS_PER_USER:-}"
 compact_history="${CARGO_FEATURE_COMPACT_HISTORY:-}"
 session_image="${CARGO_FEATURE_SESSION_IMAGE:-}"
 test_input="${CARGO_FEATURE_VT_TEST_INPUT:-}"
+apple_terminal="${INFRATERNAL_APPLE_TERMINAL_VT:-}"
 vt_features=-all
 [[ -z "$test_input" ]] || vt_features=-all,+input-encode
 strip=false
@@ -107,6 +112,9 @@ strip=false
 key="$( {
     sha256sum "$root/crates/infraternal-shim/native/snapshot.zig" \
         "$root/scripts/build-vt" "$root/scripts/patch-libghostty-vt.py"
+    if [[ -n "$apple_terminal" ]]; then
+        sha256sum "$root/ios/Native/viewport.zig"
+    fi
     if [[ -n "$shared_host" ]]; then
         sha256sum "$root/crates/infraternal-shim/native/memory.zig"
     fi
@@ -166,6 +174,17 @@ comptime {
     @export(&@import("infraternal_snapshot.zig").compare, .{ .name = "infraternal_vt_compare" });
 }
 ZIG_SNAPSHOT
+# The Apple terminal draws the scrollable viewport directly from a bulk glyph copy.
+if [[ -n "$apple_terminal" ]]; then
+    cp "$root/ios/Native/viewport.zig" "$source_dir/src/infraternal_viewport.zig"
+    cat >> "$source_dir/src/lib_vt.zig" <<'ZIG_VIEWPORT'
+
+comptime {
+    @export(&@import("infraternal_viewport.zig").copy, .{ .name = "infraternal_terminal_viewport" });
+    @export(&@import("infraternal_viewport.zig").scroll, .{ .name = "infraternal_terminal_scroll" });
+}
+ZIG_VIEWPORT
+fi
 if [[ -n "$shared_host" ]]; then
     cp "$root/crates/infraternal-shim/native/memory.zig" "$source_dir/src/infraternal_memory.zig"
     cat >> "$source_dir/src/lib_vt.zig" <<'ZIG_SCREEN'
