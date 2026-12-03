@@ -1,0 +1,21 @@
+# The shared composite signature format for product signing and verification (#762).
+[package]
+name = "infraternal-sig"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+getrandom = "0.4"
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
+sha2.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+# Browser peers source randomness from Web Crypto through getrandom.
+getrandom = { version = "0.4", features = ["wasm_js"] }
+
+[lints]
+workspace = true
