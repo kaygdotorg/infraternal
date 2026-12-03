@@ -321,7 +321,7 @@ impl ConsoleWatch {
                 ready.clear_ready();
             }
         }
-        std::future::pending().await
+        std::future::pending::<()>().await;
     }
 
     /// Fences one nonblocking operation poll against a ready console event.

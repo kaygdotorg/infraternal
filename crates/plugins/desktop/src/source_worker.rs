@@ -317,15 +317,13 @@ pub(super) async fn run(config: Config, mut leg: Capture) -> Outcome {
             () = crate::cross_user::someone_at_screen() => {}
         }
     }
-    let console = match ConsoleWatch::new(config.cross_user.is_some()) {
-        Ok(watch) => Arc::new(watch),
-        Err(_) => {
-            if !*leg.cancelled.borrow() {
-                leg.metadata.console_changed();
-            }
-            return Outcome::failed(Ok(()));
+    let Ok(console) = ConsoleWatch::new(config.cross_user.is_some()) else {
+        if !*leg.cancelled.borrow() {
+            leg.metadata.console_changed();
         }
+        return Outcome::failed(Ok(()));
     };
+    let console = Arc::new(console);
     let mut helper = match Helper::start(&config, &mut leg.cancelled).await {
         Ok(helper) => helper,
         Err(error) => {
