@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 /** A maximum-size workspace save and restore share the attached terminal's browser socket. */
 import { expect, test } from "bun:test";
 import { MuxConnection, type StreamHandler } from "./connection";
@@ -11,15 +13,23 @@ test("maximum workspace frames travel beside terminal input and output", async (
   let socket: Socket | undefined;
   /** In-memory browser transport with the same synchronous send and message delivery API. */
   class Socket {
+    /** Browser open-state constant. */
     static OPEN = 1;
+    /** Current connection state. */
     readyState = 1;
+    /** Browser-selected representation for received bytes. */
     binaryType = "";
+    /** Runs when the fixture opens the socket. */
     onopen?: () => void;
+    /** Receives test frames through the production message handler. */
     onmessage?: (event: { data: ArrayBuffer }) => void;
+    /** Allow the test to drive the most recent connection. */
     constructor() { socket = this; }
+    /** Record a real encoded frame without performing network I/O. */
     send(bytes: Uint8Array) {
       new WebSocketFrameDecoder().feed(bytes, (stream, frame) => frames.push({ stream, frame }));
     }
+    /** Mirror the browser's closed state. */
     close() { this.readyState = 3; }
     /** Deliver a server frame through the browser's normal decoder. */
     deliver(stream: number, frame: WireFrame) {
@@ -62,6 +72,9 @@ test("maximum workspace frames travel beside terminal input and output", async (
     expect(events).toEqual([{ envelope }]);
 
     await expect(connection.call("workspace.save", { envelope: { ...envelope, sealed: "A".repeat(72 * 1024) } })).rejects.toThrow("workspace data is too large");
+    /** A refusal must occur before the JSON serializer can call this hook. */
+    const oversized = { sealed: "A".repeat(65_617), toJSON() { throw new Error("serialized oversized workspace"); } };
+    await expect(connection.call("workspace.save", { session_incarnation: incarnation, envelope: oversized })).rejects.toThrow("workspace data is too large");
     connection.send(stream, { type: "Input", inSeq: 0n, bytes: Uint8Array.of(65) });
     expect(frames.some((entry) => entry.stream === stream && entry.frame.type === "Input")).toBe(true);
     const output: WireFrame = { type: "Output", outSeq: 0n, bytes: Uint8Array.of(42) };
