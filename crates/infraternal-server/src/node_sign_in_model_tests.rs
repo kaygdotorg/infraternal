@@ -833,7 +833,8 @@ impl M {
         if state.alive
             && state.allowed
             && state.link_up
-            && let Some((generation, ..)) = state.row
+            && let Some((generation, _, _, issued)) = state.row
+            && state.t >= issued + PERMIT_LIFE
         {
             let extendable = (state.t + MAXS).min(state.signin_end).min(state.cert_end);
             for &(g, end, ..) in &state.conns {
@@ -963,7 +964,7 @@ fn every_broken_variant_turns_the_model_red() {
         (Fault::ViewerReadConsumes, Scope::Authority, "Q1:"),
         (Fault::StoreRequestedDeadline, Scope::Fence, "Q6:"),
         (Fault::RenewUnfenced, Scope::Fence, "S2:"),
-        (Fault::GraceServes, Scope::Fence, "I1:"),
+        (Fault::GraceServes, Scope::Fence, "Q1:"),
     ];
     for (fault, scope, expected) in faults {
         match explore(fault, scope) {

@@ -887,10 +887,14 @@ impl NodeEnds {
             "SELECT a.sign_in,a.session,a.host,a.person,a.named_account,a.generation,a.stream_until,a.grant_json,s.expires \
              FROM node_authorizations a JOIN sessions s \
                ON s.token_hash=a.session_hash AND s.user_id=a.person AND s.unlocked=1 AND s.expires>?1 \
-             WHERE a.renew_at<=?1 ORDER BY a.renew_at LIMIT ?2",
+             WHERE a.renew_at<=?1 AND a.created_at+?3<=?1 ORDER BY a.renew_at LIMIT ?2",
         )
         .bind(at)
         .bind(limit)
+        // Only once the permission can no longer be presented: a renewal that
+        // came first would name no open connection, and the one admitted after it
+        // would keep the older deadline the permission carries.
+        .bind(i64::try_from(node_permission::MAX_LIFETIME + node_permission::CLOCK_SKEW).map_err(|_| ())?)
         .fetch_all(&mut *tx)
         .await
         .map_err(|_| ())?;

@@ -1269,3 +1269,43 @@ async fn no_renewal_is_claimed_while_a_newer_rule_revision_waits() {
         1
     );
 }
+
+/// A renewal waits until the permission it belongs to can no longer be presented:
+/// one that came first would name no open connection, and the connection admitted
+/// after it would keep the older deadline the permission carries.
+#[tokio::test]
+async fn no_renewal_is_claimed_while_its_permission_can_still_be_presented() {
+    let world = World::new().await;
+    world.sign_in("h", 4_000_000_000).await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world
+        .permit("h", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    // Issued at 1_000; due at once, because the deadline is near.
+    sqlx::query("UPDATE node_authorizations SET stream_until=?, renew_at=0")
+        .bind(2_000_i64)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let revision = world.ends.revision().await.unwrap();
+    let cap = 100 * 86_400;
+    assert!(
+        world
+            .ends
+            .claim_renewals(1_100, 64, cap, revision)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the permission can still be presented"
+    );
+    assert_eq!(
+        world
+            .ends
+            .claim_renewals(1_000 + 960, 64, cap, revision)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
