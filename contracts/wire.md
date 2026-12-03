@@ -65,8 +65,9 @@ are not wrapped.
 
 ### 3.1 Embedded agent over a local socketpair (S1, issue #19)
 
-The server starts its own infraternal agent as `<self> agent --fd 3` and passes
-one endpoint of a Unix socketpair as descriptor 3. This is a local process
+The server starts its own infraternal agent as `<self> agent --fd <descriptor>`
+and passes one endpoint of a Unix socketpair at that reserved descriptor.
+The child marks the endpoint close-on-exec before starting helpers. This is a local process
 channel, not a network leg: the inherited socketpair is its trust boundary,
 so it does not use mTLS. Both processes still exchange the v1 `Hello` frame
 and use the shared codec. Because a Unix socketpair is a byte stream, frames

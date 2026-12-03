@@ -10,6 +10,7 @@ members = [
     "crates/infraternal",
     "crates/infraternal-protocol",
     "crates/infraternal-canvas-model",
+    "crates/infraternal-search",
     "crates/infraternal-link",
     "crates/infraternal-plugin-api",
     "crates/infraternal-server",

@@ -1148,8 +1148,15 @@ pub fn detach() -> io::Result<bool> {
     }
 }
 
-/// Install only async-signal-safe syscalls in the post-fork child. Ignored
-/// dispositions survive exec, so reset them as well as the inherited mask.
+/// Reset the child state and allow only standard handles at exec.
+/// Register any explicit descriptor handoffs afterwards.
+pub(super) fn prepare_helper_child(command: &mut Command) {
+    prepare_child(command);
+    only_standard_descriptors(command);
+}
+
+/// Restore the launcher's signal, open-file and memory policies using
+/// async-signal-safe syscalls. PTY launchers add their own descriptor policy.
 ///
 /// On Linux it also gives the child the transparent-huge-page policy this
 /// process was started with, when startup recorded one (#522): the infraternal
@@ -1248,12 +1255,10 @@ pub(crate) fn prepare_proxy_child(
         })?;
     #[cfg(target_os = "linux")]
     let owner = unistd::getpid();
-    // Establish the allowlist before admitting the mapped set. Marking every
-    // other descriptor CLOEXEC preserves Command's error pipe until exec, while
-    // preventing unrelated inheritable parent capabilities from crossing it.
-    only_standard_descriptors(command);
-    // SAFETY: the established shim hooks set signal defaults, close the trusted
-    // control descriptor, and bind the process to its owner before this hook.
+    prepare_helper_child(command);
+    prepare_parent_bound_child(command);
+    // SAFETY: the child policy resets signals and marks all unrelated
+    // descriptors close-on-exec before this hook admits the mapped set.
     // This hook only joins the pre-opened cgroup, remaps pre-opened descriptors,
     // enters the pinned working directory, drops credentials and re-arms the
     // parent-death signal before exec. Every call is a plain syscall on stack data.
@@ -1680,7 +1685,8 @@ fn each_descriptor_above_stderr(
         descriptor: -1,
         kind: 0,
     }; SLOTS];
-    let size = i32::try_from(std::mem::size_of_val(&list)).map_err(io::Error::other)?;
+    let size =
+        i32::try_from(std::mem::size_of_val(&list)).map_err(|_| io::ErrorKind::InvalidData)?;
     // SAFETY: the kernel writes at most `size` bytes of proc_fdinfo records
     // (8 bytes each, layout matching FdInfo) and reports how many it wrote.
     let written = unsafe {
@@ -1695,7 +1701,8 @@ fn each_descriptor_above_stderr(
     if written <= 0 {
         return Err(io::Error::last_os_error());
     }
-    let count = usize::try_from(written).map_err(io::Error::other)? / std::mem::size_of::<FdInfo>();
+    let count = usize::try_from(written).map_err(|_| io::ErrorKind::InvalidData)?
+        / std::mem::size_of::<FdInfo>();
     if count >= SLOTS {
         // The listing may be truncated: walk every possible number instead.
         // SAFETY: getdtablesize takes no arguments and only reads limits.
@@ -1715,7 +1722,7 @@ fn each_descriptor_above_stderr(
 }
 
 /// Set close-on-exec on one descriptor; an already-closed one is fine.
-fn set_cloexec(descriptor: nix::libc::c_int) -> io::Result<()> {
+pub(crate) fn set_cloexec(descriptor: nix::libc::c_int) -> io::Result<()> {
     // SAFETY: fcntl on a scalar descriptor is async-signal-safe.
     let flags = unsafe { nix::libc::fcntl(descriptor, nix::libc::F_GETFD) };
     if flags < 0 {
@@ -1738,29 +1745,6 @@ fn set_cloexec(descriptor: nix::libc::c_int) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
-}
-
-/// Keep the public direct-exec policy on the same audited descriptor boundary.
-pub(super) fn prepare_child_without_control(command: &mut Command) {
-    prepare_isolated_child(command);
-}
-
-pub(super) fn prepare_isolated_child(command: &mut Command) {
-    prepare_child(command);
-    // SAFETY: fcntl is async-signal-safe and uses no captured allocation or lock.
-    // Do not close this slot: Command may use it to report an exec failure when
-    // the parent had no fd3. CLOEXEC preserves that pipe until exec succeeds.
-    unsafe {
-        command.pre_exec(|| {
-            if nix::libc::fcntl(3, nix::libc::F_SETFD, nix::libc::FD_CLOEXEC) < 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(nix::libc::EBADF) {
-                    return Err(error);
-                }
-            }
-            Ok(())
-        });
-    }
 }
 
 pub(super) fn prepare_independent_session(command: &mut Command) {
@@ -1948,7 +1932,7 @@ mod descriptor_allowlist_tests {
         command.args(["-c", &format!("[ -e /dev/fd/{descriptor} ]")]);
         command.stderr(Stdio::null());
         if allowlist {
-            only_standard_descriptors(&mut command);
+            prepare_helper_child(&mut command);
         }
         command.status().unwrap().success()
     }
@@ -2210,6 +2194,7 @@ mod isolated_spawn_tests {
     use super::*;
     use std::io::{BufRead as _, Write as _};
 
+    /// The allowlist also excludes fd3 and leaves Rust's exec error channel usable.
     #[test]
     fn isolated_exec_excludes_fd3_and_keeps_exec_errors() {
         let source = File::open("/dev/null").unwrap();
@@ -2228,21 +2213,22 @@ mod isolated_spawn_tests {
                 Ok(())
             });
         }
-        prepare_isolated_child(&mut command);
+        prepare_helper_child(&mut command);
         assert!(command.status().unwrap().success());
 
         let mut missing = Command::new("/nonexistent/infraternal-spawn-fixture");
-        prepare_isolated_child(&mut missing);
+        prepare_helper_child(&mut missing);
         assert_eq!(missing.spawn().unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 
+    /// Starting an independent child session leaves the parent's session in place.
     #[test]
     fn owned_child_has_an_independent_session_without_changing_parent() {
         let original = unistd::getsid(None).unwrap();
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "printf 'ready\\n'; read line"]);
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
-        prepare_isolated_child(&mut command);
+        prepare_helper_child(&mut command);
         prepare_independent_session(&mut command);
         let mut child = command.spawn().unwrap();
         let mut ready = String::new();
@@ -2813,6 +2799,7 @@ pub(super) fn signal_process_descriptor(
     Ok(())
 }
 
+/// Exercise signal, descriptor and spawn-error policy across a real exec.
 #[cfg(test)]
 mod child_signal_tests {
     use super::*;
@@ -2875,6 +2862,7 @@ mod child_signal_tests {
         );
         assert_eq!(nix::sys::signal::SigSet::thread_get_mask().unwrap(), before);
     }
+    /// Direct exec drops the control handle even when a preceding hook admits it.
     #[test]
     fn child_policy_closes_the_control_descriptor_before_direct_exec() {
         let control = File::open("/dev/null").unwrap();
@@ -2892,7 +2880,7 @@ mod child_signal_tests {
                 Ok(())
             });
         }
-        prepare_child_without_control(&mut child);
+        prepare_helper_child(&mut child);
         assert!(
             child.status().unwrap().success(),
             "leg-B control must be closed before direct child exec"

@@ -149,7 +149,7 @@ impl Image {
             .stdin(Stdio::from(null.try_clone()?))
             .stdout(Stdio::from(null.try_clone()?))
             .stderr(Stdio::from(null));
-        infraternal_shim::prepare_child_without_control(&mut command);
+        infraternal_shim::prepare_child(&mut command);
         let mut child = command.spawn()?;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {

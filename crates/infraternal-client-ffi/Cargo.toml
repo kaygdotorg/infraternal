@@ -18,6 +18,7 @@ default = []
 bindgen = ["uniffi/cli"]
 
 [dependencies]
+infraternal-search = { version = "0.1.0", path = "../infraternal-search" }
 infraternal-sign-in = { version = "0.1.0", path = "../infraternal-sign-in" }
 infraternal-mesh-node = { version = "0.1.0", path = "../infraternal-mesh-node" }
 infraternal-protocol.workspace = true
