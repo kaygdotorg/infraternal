@@ -436,6 +436,7 @@ impl Bindings {
         }
     }
 
+    /// Copies the current lease view for readers. A failed lock yields an empty view.
     fn snapshot(&self) -> Arc<Vec<Lease>> {
         self.leases.lock().map_or_default(|leases| leases.clone())
     }

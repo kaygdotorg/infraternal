@@ -5,6 +5,7 @@ use super::manifest::{
 };
 use sha2::{Digest, Sha256};
 
+/// Supplies a valid component manifest that each test can vary independently.
 fn manifest() -> ComponentManifest {
     ComponentManifest {
         component: "traefik".to_owned(),
@@ -53,6 +54,7 @@ fn release_manifest_rejects_a_different_architecture() {
     assert!(manifest().validate_for("linux", "arm64").is_err());
 }
 
+/// Accepts published edge versions and refuses malformed or unsafe release paths.
 #[test]
 fn release_version_validation_matches_the_publisher_formats() {
     let mut edge = manifest();

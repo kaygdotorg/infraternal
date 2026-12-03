@@ -10,6 +10,7 @@ use std::{
     process::{Command, Stdio},
 };
 
+/// The upstream component version that release staging and node installation must agree on.
 pub const TRAEFIK_VERSION: &str = "3.8.0";
 pub const MAX_COMPONENT_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_COMPONENT_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;

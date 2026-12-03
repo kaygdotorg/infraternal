@@ -823,6 +823,7 @@ fn system_service_requested(matches: &ArgMatches) -> bool {
         .unwrap_or(false)
 }
 
+/// Starts device sign-in with the requested scopes and reports the result in the chosen format.
 fn run_sign_in(_action: &ActionDefinition, matches: &ArgMatches, json_output: bool) -> ExitCode {
     #[cfg(feature = "remote")]
     {

@@ -640,6 +640,7 @@ mod tests {
         assert!(missing.is_empty(), "commands without --json: {missing:?}");
     }
 
+    /// Keeps internal implementation terms out of command help and examples.
     #[test]
     fn public_help_is_plain_words() {
         // D299: no "plugin actions", no empty group, no internal vocabulary, one style.

@@ -1935,6 +1935,7 @@ async fn next_command(
     }
 }
 
+/// Counts calls charged to the ordinary request budget. Remote revocations use a separate budget.
 fn ordinary_pending(pending: &HashMap<u32, PendingCall>) -> usize {
     #[cfg(not(feature = "remote"))]
     {
