@@ -390,7 +390,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   const productRows = createProductRows(() => options.peopleAdmin !== false, {
     call: (actionId, input) => connection.call(actionId, input),
     confirmAndReconnect: () => confirmAndReconnect(),
-  }, options.peopleAdmin === true, !options.showShell);
+  }, options.peopleAdmin === true);
   // Desktop streams and their icon calls have their own lazy socket. A video
   // frame already queued in TCP cannot hold a terminal reply behind it.
   const appWindows = createAppWindowsAdapter(connection, () => new MuxConnection({
