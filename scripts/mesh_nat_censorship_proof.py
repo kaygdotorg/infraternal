@@ -1155,8 +1155,9 @@ for sequence in range(80):
 def replace_relay_list(members: list, pinger: Pinger, listed: dict) -> dict:
     """Keep an active relay usable while an invalid list is rejected, then apply a valid list."""
     member = members[0]
-    # A numeric IPv6 literal resolves without DNS but supplies no IPv4 relay endpoint.
-    member.call("mesh.relays", {"relays": [{"name": "::1", "port": RELAY_PORT}]})
+    # The accepted name has no address in this private topology, which has no DNS uplink.
+    reply = member.call("mesh.relays", {"relays": [{"name": "unavailable.invalid", "port": RELAY_PORT}]})
+    assert reply.get("accepted"), reply
     # sleep: let the relay runtime finish rejecting the replacement before checking delivery.
     time.sleep(1)
     kept = pinger.first_after(time.monotonic(), 2, sent_after=True) is not None
