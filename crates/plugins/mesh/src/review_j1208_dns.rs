@@ -289,8 +289,27 @@ fn review_j1679_public_suffix_keeps_native_resolver() {
             .split_whitespace()
             .any(|word| word == "coordinator.example.org")
     );
+    let relay = "laptop.coordinator.example.org";
+    set_protected_relay_hosts([relay]);
+    integration
+        .configure("infraternal0", &snapshot, 0)
+        .expect("refresh DNS for new relay");
+    let hosts = fs::read_to_string(HOSTS_PATH).expect("refreshed hosts file");
+    assert!(!hosts.split_whitespace().any(|word| word == relay));
+    assert!(
+        hosts
+            .split_whitespace()
+            .any(|word| word == "laptop.internal")
+    );
     #[cfg(feature = "relay")]
-    assert_native_public_lookup(&native);
+    assert_native_public_lookup(
+        &native,
+        &[
+            "coordinator.example.org.",
+            "laptop.coordinator.example.org.",
+        ],
+    );
+    set_protected_relay_hosts(std::iter::empty::<&str>());
     integration.remove().expect("stop");
     assert!(
         !fs::read_to_string(HOSTS_PATH)
@@ -301,7 +320,7 @@ fn review_j1679_public_suffix_keeps_native_resolver() {
 
 /// Serves an ordinary DNS answer on the fixture stub and checks native protected lookup.
 #[cfg(feature = "relay")]
-fn assert_native_public_lookup(configuration: &[u8]) {
+fn assert_native_public_lookup(configuration: &[u8], names: &'static [&'static str]) {
     use hickory_proto::{
         op::{Message, OpCode},
         rr::{RData, Record, RecordType},
@@ -335,7 +354,7 @@ fn assert_native_public_lookup(configuration: &[u8]) {
                 "J1679_NATIVE_STUB={listen} J1679_QUESTION={}",
                 question.name()
             );
-            assert_eq!(question.name().to_ascii(), "coordinator.example.org.");
+            assert!(names.contains(&question.name().to_ascii().as_str()));
             let mut reply = Message::response(query.metadata.id, OpCode::Query);
             reply.metadata.recursion_available = true;
             if question.query_type() == RecordType::A {
@@ -355,17 +374,18 @@ fn assert_native_public_lookup(configuration: &[u8]) {
         .enable_all()
         .build()
         .expect("runtime");
-    let answer = runtime.block_on(infraternal_plugin_api::name_lookup::lookup_protected(
-        "coordinator.example.org.",
-        443,
-    ));
+    for name in names {
+        let answer = runtime.block_on(infraternal_plugin_api::name_lookup::lookup_protected(
+            name, 443,
+        ));
+        assert_eq!(
+            answer.expect("native protected lookup"),
+            [std::net::SocketAddr::from((public, 443))]
+        );
+    }
     UdpSocket::bind(("127.0.0.1", 0))
         .expect("fixture stop socket")
         .send_to(b"stop", (stub.as_str(), 53))
         .expect("stop fixture");
     fixture.join().expect("fixture thread");
-    assert_eq!(
-        answer.expect("native protected lookup"),
-        [std::net::SocketAddr::from((public, 443))]
-    );
 }

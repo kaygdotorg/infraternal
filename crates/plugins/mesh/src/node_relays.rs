@@ -283,8 +283,6 @@ pub(super) struct SetListOutcome {
     pub serving: Option<u16>,
     /// Whether the local WebSocket stream entrance is listening.
     pub websocket: bool,
-    /// Whether the relay list entries changed, so the caller should refresh host DNS (#580).
-    pub relays_changed: bool,
 }
 
 impl SetListOutcome {
@@ -294,7 +292,6 @@ impl SetListOutcome {
             accepted: true,
             serving: None,
             websocket: false,
-            relays_changed: false,
         }
     }
 }
@@ -344,24 +341,42 @@ impl RelayManager {
         }
     }
 
-    /// Take a new list from the coordinator: run, renew or stop the relay role, and restart the
-    /// relay paths when the relays changed. Returns the role status and whether the relay entries
-    /// changed so the caller (which already holds `Owner`) can refresh host DNS without
-    /// re-locking `self.owner` (#580).
+    /// Applies a pushed list. The caller holds `Owner` and refreshes host DNS before
+    /// any background worker can read new relay names (#580).
     pub(super) fn set_list(
         &self,
         list: &RelayList,
         directory: Option<&std::path::Path>,
+        refresh_dns: impl FnOnce() -> io::Result<()>,
     ) -> SetListOutcome {
-        #[cfg(feature = "mesh-dns")]
-        crate::dns_integration::set_protected_relay_hosts(
-            list.relays.iter().map(|relay| relay.name.as_str()),
-        );
+        let relays_changed = lock(&self.state).relays != list.relays;
+        let refreshed = if relays_changed {
+            #[cfg(feature = "mesh-dns")]
+            crate::dns_integration::set_protected_relay_hosts(
+                list.relays.iter().map(|relay| relay.name.as_str()),
+            );
+            refresh_dns()
+        } else {
+            Ok(())
+        };
+        if let Err(error) = refreshed {
+            #[cfg(feature = "mesh-dns")]
+            crate::dns_integration::set_protected_relay_hosts(
+                lock(&self.state)
+                    .relays
+                    .iter()
+                    .map(|relay| relay.name.as_str()),
+            );
+            tracing::warn!(%error, "relay: host DNS could not be updated");
+            return SetListOutcome {
+                accepted: false,
+                ..SetListOutcome::unchanged()
+            };
+        }
         let (accepted, serving, websocket) = self.set_role(list, directory);
         let mut state = lock(&self.state);
         // Pairs installed while no relay was listed had no deadline; they get one now.
         let first_relays = state.relays.is_empty() && !list.relays.is_empty();
-        let relays_changed = state.relays != list.relays;
         if relays_changed {
             state.relays.clone_from(&list.relays);
             state.starting = true;
@@ -396,7 +411,6 @@ impl RelayManager {
             accepted,
             serving,
             websocket,
-            relays_changed,
         }
     }
 

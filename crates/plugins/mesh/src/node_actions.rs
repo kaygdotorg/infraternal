@@ -286,6 +286,14 @@ impl MeshNodePlugin {
             crate::dns_integration::set_protected_relay_hosts(
                 saved_relays.relays.iter().map(|relay| relay.name.as_str()),
             );
+            #[cfg(target_os = "linux")]
+            if !saved_relays.relays.is_empty()
+                && node.active()
+                && let Err(error) = node.refresh_dns()
+            {
+                tracing::warn!(%error, "mesh: saved relay names could not refresh host DNS");
+            }
+            #[cfg(target_os = "macos")]
             if !saved_relays.relays.is_empty() && node.active() {
                 node.refresh_dns();
             }
@@ -825,20 +833,23 @@ impl AgentPlugin for MeshNodePlugin {
                         tracing::warn!(%error, "mesh: could not save the relay list");
                     }
                     #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
-                    let outcome = self
-                        .relays
-                        .as_ref()
-                        .map_or_else(relays::SetListOutcome::unchanged, |relays| {
-                            relays.set_list(&list, owner_path.as_deref())
-                        });
-                    #[cfg(all(
-                        feature = "mesh-dns",
-                        feature = "relay",
-                        any(target_os = "linux", target_os = "macos")
-                    ))]
-                    if outcome.relays_changed {
-                        node.refresh_dns();
-                    }
+                    let outcome = self.relays.as_ref().map_or_else(
+                        relays::SetListOutcome::unchanged,
+                        |relays| {
+                            relays.set_list(&list, owner_path.as_deref(), || {
+                                #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+                                {
+                                    node.refresh_dns()
+                                }
+                                #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
+                                {
+                                    #[cfg(feature = "mesh-dns")]
+                                    node.refresh_dns();
+                                    Ok(())
+                                }
+                            })
+                        },
+                    );
                     #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
                     let (accepted, serving, websocket) =
                         (outcome.accepted, outcome.serving, outcome.websocket);
@@ -1554,6 +1565,26 @@ mod tests {
         let hosts = crate::dns_integration::protected_dns_hosts();
         assert!(!hosts.contains(&"relay-b.vpn.example".to_owned()));
         assert_eq!(refresh_count(&plugin), 3);
+
+        // A lookup worker cannot see the new relay list until its DNS refresh succeeds.
+        let manager = plugin.relays.as_ref().expect("relay manager");
+        let list = RelayList {
+            relays: vec![RelayEntry {
+                name: "relay-c.vpn.example".to_owned(),
+                port: 4433,
+                addresses: Vec::new(),
+                websocket: false,
+            }],
+            serve: None,
+        };
+        let rejected = manager.set_list(&list, None, || {
+            assert!(!manager.has_relays());
+            assert!(crate::dns_integration::protected_dns_hosts().contains(&list.relays[0].name));
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        assert!(!rejected.accepted);
+        assert!(!manager.has_relays());
+        assert!(!crate::dns_integration::protected_dns_hosts().contains(&list.relays[0].name));
     }
 
     /// Saved relay host names can be preloaded before `Node::restore` configures host DNS (#580).
