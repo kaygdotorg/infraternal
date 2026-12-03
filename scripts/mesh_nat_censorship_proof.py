@@ -1658,13 +1658,13 @@ def outer(args: argparse.Namespace) -> int:
                             and cut["second_cut"]["via"] == [RELAY_NAME] * 2 for cut in cuts)
             print(json.dumps({"trials": len(cuts), "recovered_twice": recovered}))
             return int(recovered != len(cuts))
-        required_wakes = {"one-sided": [1, 0], "two-sided-offline": [1, 1]}.get(args.direct_case)
+        required_wakes = {"one-sided": [True, False], "two-sided-offline": [True, True]}.get(args.direct_case)
         recovered = [
             cut["first_reply_ms"]
             for cut in cuts
             if cut.get("first_reply_ms") is not None
             and cut.get("via") == [RELAY_NAME] * 2
-            and (required_wakes is None or cut.get("control_wakes") == required_wakes)
+            and (required_wakes is None or [bool(n) for n in cut.get("control_wakes", [])] == required_wakes)
             and (args.direct_case != "coordinator-resumes" or sum(cut["control_wakes"]) >= 2)
         ]
         spread = {"min_ms": min(recovered, default=None), "p50_ms": percentile(recovered, 0.5),
