@@ -262,6 +262,8 @@ pub async fn someone_at_screen() {
 pub(crate) struct ConsoleWatch {
     /// Once continuity is lost, this capture can never reopen admission.
     lost: std::sync::Mutex<bool>,
+    /// Wakes all waiters even if a direct boundary check consumed the event.
+    revoked: tokio::sync::watch::Sender<bool>,
     #[cfg(target_os = "macos")]
     /// Keeps the kernel subscription and the watched vnode alive.
     events: Option<ConsoleEvents>,
@@ -277,6 +279,7 @@ impl ConsoleWatch {
         }
         Ok(Self {
             lost: std::sync::Mutex::new(false),
+            revoked: tokio::sync::watch::channel(false).0,
             #[cfg(target_os = "macos")]
             events: cross_user
                 .then(|| ConsoleEvents::new(Path::new(CONSOLE)))
@@ -299,6 +302,9 @@ impl ConsoleWatch {
         #[cfg(target_os = "macos")]
         if !*lost && let Some(events) = &self.events {
             *lost = events.changed();
+            if *lost {
+                self.revoked.send_replace(true);
+            }
         }
         (!*lost).then(operation)
     }
@@ -306,22 +312,36 @@ impl ConsoleWatch {
     /// Resolves once the console changes or the watch cannot prove continuity.
     /// Same-user captures do not subscribe to the machine console.
     pub(crate) async fn changed(&self) {
+        let mut revoked = self.revoked.subscribe();
         #[cfg(target_os = "macos")]
         if let Some(events) = &self.events {
             loop {
+                let ready = tokio::select! { biased;
+                    _ = revoked.wait_for(|lost| *lost) => return,
+                    ready = events.queue.readable() => ready,
+                };
+                let Ok(mut ready) = ready else {
+                    self.revoke();
+                    return;
+                };
                 if !self.current() {
                     return;
                 }
-                let Ok(mut ready) = events.queue.readable().await else {
-                    if let Ok(mut lost) = self.lost.lock() {
-                        *lost = true;
-                    }
-                    return;
-                };
                 ready.clear_ready();
             }
         }
-        std::future::pending::<()>().await;
+        let _ = revoked.wait_for(|lost| *lost).await;
+    }
+
+    /// Closes the gate and wakes media independently of the control writer.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn revoke(&self) {
+        let mut lost = self
+            .lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *lost = true;
+        self.revoked.send_replace(true);
     }
 
     /// Fences one nonblocking operation poll against a ready console event.
@@ -467,7 +487,7 @@ mod tests {
     #[tokio::test]
     async fn console_revocation_is_sticky_before_any_output() {
         let watch = ConsoleWatch::new(false).unwrap();
-        *watch.lost.lock().unwrap() = true;
+        watch.revoke();
         assert!(!watch.current());
         assert!(
             watch
@@ -489,6 +509,7 @@ mod tests {
         let original = fs::metadata(&fixture).unwrap().permissions();
         let watch = ConsoleWatch {
             lost: std::sync::Mutex::new(false),
+            revoked: tokio::sync::watch::channel(false).0,
             events: Some(ConsoleEvents::new(&fixture).unwrap()),
         };
         fs::set_permissions(&fixture, fs::Permissions::from_mode(0)).unwrap();

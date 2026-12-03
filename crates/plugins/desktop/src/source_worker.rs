@@ -970,12 +970,16 @@ async fn send_video(
                             .finish_picture(&console, previous == 0, write)
                             .await?;
                     } else if index == 0 {
-                        // Gate admission once per picture. While its middle
-                        // fragments are in flight, the owner still watches
-                        // the console and cancels and joins this sender.
+                        // Gate admission once per picture with a direct
+                        // kernel check, even before the event wakes a waiter.
                         console.while_current(write).await.ok_or(())??;
                     } else {
-                        write.await?;
+                        // A control write can hold the owner inside its
+                        // branch. Watch for retirement on the sender too.
+                        tokio::select! { biased;
+                            () = console.changed() => return Err(()),
+                            result = write => result?,
+                        }
                     }
                 }
                 Ok(())
@@ -1146,6 +1150,100 @@ mod pacing_tests {
     //! Proves newest-frame resumption and delta repair across a held native write.
     use super::*;
     use infraternal_plugin_api::Operation;
+
+    /// A datagram writer that holds the middle fragment until the test releases it.
+    struct HeldDatagrams {
+        entered: mpsc::UnboundedSender<u32>,
+        release: Notify,
+    }
+
+    impl infraternal_plugin_api::streams::DatagramLane for HeldDatagrams {
+        fn receive(&self) -> Operation<'_, Result<bytes::Bytes, ()>> {
+            Box::pin(std::future::pending())
+        }
+        fn send<'a>(&'a self, packet: &'a [u8]) -> Operation<'a, Result<(), ()>> {
+            Box::pin(async move {
+                let Frame::Desktop(Message::Fragment { offset, .. }) =
+                    decode_frame(packet).unwrap().frame
+                else {
+                    panic!("expected a datagram fragment");
+                };
+                self.entered.send(offset).unwrap();
+                if offset != 0 {
+                    self.release.notified().await;
+                }
+                Ok(())
+            })
+        }
+        fn max_payload(&self) -> Option<usize> {
+            Some(1200)
+        }
+    }
+
+    /// Supplies the held datagrams to the real source sender.
+    struct DatagramTestLane(Arc<HeldDatagrams>);
+
+    impl WireLane for DatagramTestLane {
+        fn stream_id(&self) -> u32 {
+            2
+        }
+        fn receive(&self) -> Operation<'_, Result<bytes::Bytes, ()>> {
+            Box::pin(std::future::pending())
+        }
+        fn send<'a>(&'a self, _: &'a [u8]) -> Operation<'a, Result<(), ()>> {
+            Box::pin(async { Err(()) })
+        }
+        fn retire(&self) {}
+        fn datagrams(&self) -> Option<Arc<dyn infraternal_plugin_api::streams::DatagramLane>> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// Cancels a partial picture even when the owner's private write is pending.
+    #[tokio::test(start_paused = true)]
+    async fn console_retirement_cancels_middle_fragment_during_a_held_control_write() {
+        let console = Arc::new(ConsoleWatch::new(false).unwrap());
+        let control_console = console.clone();
+        let control_entered = Arc::new(Notify::new());
+        let entered = control_entered.clone();
+        let control = tokio::spawn(async move {
+            control_console
+                .while_current(async {
+                    entered.notify_one();
+                    std::future::pending::<()>().await;
+                })
+                .await
+        });
+        control_entered.notified().await;
+        let (entered, mut packets) = mpsc::unbounded_channel();
+        let lane = Arc::new(DatagramTestLane(Arc::new(HeldDatagrams {
+            entered,
+            release: Notify::new(),
+        })));
+        let (repair, _repairs) = mpsc::channel(1);
+        let (publisher, receive) = pending_video(None);
+        let mut picture = frame(1);
+        picture.bytes = bytes::Bytes::from(vec![1; 3 * crate::datagram::FRAGMENT_BYTES]);
+        publisher.publish(picture);
+        let sending = tokio::spawn(send_video(
+            lane,
+            Delivery::Datagram,
+            Uuid::new_v4(),
+            [8; 16],
+            receive,
+            repair,
+            console.clone(),
+        ));
+        assert_eq!(packets.recv().await, Some(0));
+        assert_eq!(packets.recv().await, Some(1024));
+        console.revoke();
+        let result = tokio::time::timeout(std::time::Duration::from_millis(20), sending).await;
+        assert!(!control.is_finished());
+        control.abort();
+        let _ = control.await;
+        assert!(result.unwrap().unwrap().is_err());
+        assert!(packets.try_recv().is_err());
+    }
 
     /// An early complete write counts even if the owner only checks at expiry.
     #[tokio::test(start_paused = true)]
