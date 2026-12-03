@@ -1762,10 +1762,17 @@ async fn removing_enrolled_device_ends_mesh_and_linked_console_sign_in() {
         .execute(&f.auth.pool)
         .await
         .unwrap();
-    assert!(redeem_native_console(&mut f, Some(other_host)).await.is_err());
+    assert!(
+        redeem_native_console(&mut f, Some(other_host))
+            .await
+            .is_err()
+    );
 
     let console_token = redeem_native_console(&mut f, Some(device)).await.unwrap();
-    assert_eq!(f.auth.session(&console_token, NOW).await.unwrap().user_id, f.user);
+    assert_eq!(
+        f.auth.session(&console_token, NOW).await.unwrap().user_id,
+        f.user
+    );
 
     let mut revocations = f.auth.revocation_events(&f.user);
     let service = removal(&f);
@@ -1894,8 +1901,12 @@ async fn bootstrap_retirement_ends_linked_console_sign_in() {
             .await
             .unwrap();
     }
-    let tok_abandoned = redeem_native_console(&mut f, Some(abandoned)).await.unwrap();
-    let tok_unfinished = redeem_native_console(&mut f, Some(unfinished)).await.unwrap();
+    let tok_abandoned = redeem_native_console(&mut f, Some(abandoned))
+        .await
+        .unwrap();
+    let tok_unfinished = redeem_native_console(&mut f, Some(unfinished))
+        .await
+        .unwrap();
 
     let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
     store.set_auth(f.auth.clone());
@@ -1912,7 +1923,10 @@ async fn bootstrap_retirement_ends_linked_console_sign_in() {
     store.retire_unfinished_bootstraps().await.unwrap();
     assert!(f.auth.session(&tok_unfinished, NOW).await.is_err());
     assert!(revocations.has_changed().unwrap());
-    assert_eq!(*revocations.borrow_and_update(), Some(hash(&tok_unfinished)));
+    assert_eq!(
+        *revocations.borrow_and_update(),
+        Some(hash(&tok_unfinished))
+    );
 }
 
 /// P3-4: `forget_publish` ends any remaining linked Console sign-in in the same transaction
@@ -2050,7 +2064,10 @@ async fn console_revocation_publishes_only_after_commit() {
     let store_task = store.clone();
     let handle = tokio::spawn(async move {
         let tx = store_task.0.begin().await.unwrap();
-        store_task.commit_revocation_intent(tx, host, NOW).await.unwrap()
+        store_task
+            .commit_revocation_intent(tx, host, NOW)
+            .await
+            .unwrap()
     });
     tokio::task::yield_now().await;
     // Before commit: no revocation event has been published yet.
@@ -2059,7 +2076,10 @@ async fn console_revocation_publishes_only_after_commit() {
         "revocation must not publish before transaction commit"
     );
 
-    sqlx::query("ROLLBACK").execute(&mut *blocker).await.unwrap();
+    sqlx::query("ROLLBACK")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
     drop(blocker);
 
     assert!(handle.await.unwrap());

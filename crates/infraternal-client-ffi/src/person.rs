@@ -364,7 +364,13 @@ mod tests {
     #[test]
     fn callback_is_bound_to_one_attempt() {
         let host = "00000000-0000-0000-0000-000000000002";
-        assert!(PersonSignIn::new("https://node.example:8443".into(), Some("not-a-uuid".into())).is_err());
+        assert!(
+            PersonSignIn::new(
+                "https://node.example:8443".into(),
+                Some("not-a-uuid".into())
+            )
+            .is_err()
+        );
         let sign_in =
             PersonSignIn::new("https://node.example:8443".into(), Some(host.into())).unwrap();
         let other = PersonSignIn::new("https://other.example".into(), None).unwrap();
@@ -397,11 +403,11 @@ mod tests {
         let origin = Url::parse("https://node.example:8443").unwrap();
         let cookie = format!("{COOKIE_PREFIX}1-2={}", URL_SAFE_NO_PAD.encode([5_u8; 32]));
         assert!(
-            PersonSession::register(origin.clone(), format!("{cookie}; injectable=1"), None).is_err()
+            PersonSession::register(origin.clone(), format!("{cookie}; injectable=1"), None)
+                .is_err()
         );
         let host = "00000000-0000-0000-0000-000000000002".to_owned();
-        let session =
-            PersonSession::register(origin, cookie.clone(), Some(host.clone())).unwrap();
+        let session = PersonSession::register(origin, cookie.clone(), Some(host.clone())).unwrap();
         let restored = PersonSession::restore(session.keychain_record().unwrap()).unwrap();
         assert_eq!(restored.host_id().as_deref(), Some(host.as_str()));
         assert_eq!(

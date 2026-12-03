@@ -1345,7 +1345,12 @@ mod tests {
         assert_eq!(first.messages.len(), 2);
         assert!(matches!(
             decode_muxed_frame(&first.messages[0]).unwrap().frame,
-            Frame::Resize { cols: 80, rows: 24, px_w: 800, px_h: 600 }
+            Frame::Resize {
+                cols: 80,
+                rows: 24,
+                px_w: 800,
+                px_h: 600
+            }
         ));
         let first_nonce = match decode_muxed_frame(&first.messages[1]).unwrap().frame {
             Frame::Ping { nonce, .. } => nonce,
@@ -1372,7 +1377,12 @@ mod tests {
         assert_eq!(settled.messages.len(), 2);
         assert!(matches!(
             decode_muxed_frame(&settled.messages[0]).unwrap().frame,
-            Frame::Resize { cols: 80, rows: 24, px_w: 820, px_h: 603 }
+            Frame::Resize {
+                cols: 80,
+                rows: 24,
+                px_w: 820,
+                px_h: 603
+            }
         ));
         let second_nonce = match decode_muxed_frame(&settled.messages[1]).unwrap().frame {
             Frame::Ping { nonce, .. } => nonce,
@@ -1407,7 +1417,12 @@ mod tests {
         assert_eq!(latest.messages.len(), 2);
         assert!(matches!(
             decode_muxed_frame(&latest.messages[0]).unwrap().frame,
-            Frame::Resize { cols: 80, rows: 24, px_w: 825, px_h: 603 }
+            Frame::Resize {
+                cols: 80,
+                rows: 24,
+                px_w: 825,
+                px_h: 603
+            }
         ));
         let third_nonce = match decode_muxed_frame(&latest.messages[1]).unwrap().frame {
             Frame::Ping { nonce, .. } => nonce,
@@ -1494,14 +1509,21 @@ mod tests {
             1,
             &Frame::Event {
                 sub_id: 0,
-                event_json: format!(r#"{{"type":"terminal.replay_complete","session_id":"{SHELL}","out_seq":"0"}}"#)
-                    .as_bytes(),
+                event_json: format!(
+                    r#"{{"type":"terminal.replay_complete","session_id":"{SHELL}","out_seq":"0"}}"#
+                )
+                .as_bytes(),
             },
         );
         assert!(
             after_fence.messages.iter().any(|msg| matches!(
                 decode_muxed_frame(msg).unwrap().frame,
-                Frame::Resize { cols: 80, rows: 24, px_w: 800, px_h: 600 }
+                Frame::Resize {
+                    cols: 80,
+                    rows: 24,
+                    px_w: 800,
+                    px_h: 600
+                }
             )),
             "reconnect fence must re-send Resize rather than staying blocked by pre-disconnect gate"
         );
