@@ -11,6 +11,7 @@ import { encodeMuxedFrame, WebSocketFrameDecoder, type WireFrame } from "../../.
 const engine = await Ghostty.load(new URL("../vendor/ghostty-web/dist/ghostty-vt.wasm", import.meta.url).pathname);
 const encoder = new TextEncoder();
 
+/** Expose the terminal parser and replay fence to the query refusal test. */
 interface TerminalProbe {
   writeQueryResponses(bytes: Uint8Array, offset: bigint, callback: () => void): void;
   writeSuppressingTerminalResponses(bytes: Uint8Array, callback: () => void, offset?: bigint): void;
@@ -20,7 +21,7 @@ interface TerminalProbe {
   streamHandler(): StreamHandler;
   handleInput(text: string): void;
   resendRetainedInput(): void;
-  releaseReplayResponsesAfterPaint(): void;
+  releaseReplayResponsesAfterApply(): void;
   retainedInput?: Uint8Array;
   attached: boolean;
   attachmentConfirmed: boolean;
@@ -113,7 +114,7 @@ for (const sentBeforeDrop of [false, true]) test(`pending query stays reply-mark
     const welcome = (): WireFrame => ({ type: "Welcome", connectionId: new Uint8Array(16).fill(1), resumeToken: new Uint8Array(32).fill(2), resumeWindowSeconds: 120 });
     sockets[0]!.onopen?.(); sockets[0]!.receive(welcome());
     terminal.replayResponseFence = 0n;
-    terminal.releaseReplayResponsesAfterPaint();
+    terminal.releaseReplayResponsesAfterApply();
     if (sentBeforeDrop) {
       terminal.handleInput("prior-\n");
       sockets[0]!.receive({ type: "Ack", inSeqAcked: 7n }, 1);
@@ -138,7 +139,7 @@ for (const sentBeforeDrop of [false, true]) test(`pending query stays reply-mark
     // The pending control belongs to session output, not to the saved typing buffer.
     terminal.writeSuppressingTerminalResponses(encoder.encode("\u001b[6"), () => {}, 100n);
     terminal.replayResponseFence = 0n;
-    terminal.releaseReplayResponsesAfterPaint();
+    terminal.releaseReplayResponsesAfterApply();
     expect(terminal.retainedInput?.byteLength).toBe(11);
     expect(retained.length).toBe(0);
     expect(notices).toBe(2);

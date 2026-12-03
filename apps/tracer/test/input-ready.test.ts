@@ -26,19 +26,23 @@ test("an unconfirmed attachment buffers typing and flushes it once replay confir
     streamId: 1, lastOutSeq: 0n, replayResponseFence: 0n,
     receivedOutSeq: 0n, sessionId: new Uint8Array(16),
     config: { hooks: {}, status: { textContent: "Catching up…" } },
-    conn: { streamAttached: (ready: boolean) => { readiness.push(ready); if (ready) confirmed++; } },
+    conn: {
+      /** The fixture drives reconnection through the stream events below. */
+      retryForInput() {},
+      streamAttached: (ready: boolean) => { readiness.push(ready); if (ready) confirmed++; },
+    },
     sampleRoundTrip: () => {}, startPings: () => {}, setStatus: () => {},
     sendFrame: (_stream: number, frame: WireFrame) => {
       sent.push(frame.type === "Input" ? { ...frame, bytes: frame.bytes.slice() } : frame);
     },
-  }) as { handleInput(data: string): void; releaseReplayResponsesAfterPaint(): void; nextInSeq: bigint; handleTerminalFrame(frame: WireFrame, message: Uint8Array, at: number): void };
+  }) as { handleInput(data: string): void; releaseReplayResponsesAfterApply(): void; nextInSeq: bigint; handleTerminalFrame(frame: WireFrame, message: Uint8Array, at: number): void };
   client.handleInput("keep");
   expect(sent).toEqual([]);
   expect(new TextDecoder().decode(Uint8Array.from(retained))).toBe("keep");
-  client.releaseReplayResponsesAfterPaint();
+  client.releaseReplayResponsesAfterApply();
   expect(confirmed).toBe(1);
   expect(sent).toEqual([{ type: "Input", inSeq: 0n, bytes: new TextEncoder().encode("keep") }]);
-  client.releaseReplayResponsesAfterPaint();
+  client.releaseReplayResponsesAfterApply();
   expect(sent).toHaveLength(1);
   expect(client.nextInSeq).toBe(4n);
   const event = (type: string, extra = {}) => client.handleTerminalFrame({
