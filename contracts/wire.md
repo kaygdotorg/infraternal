@@ -1016,8 +1016,10 @@ Use the incarnation received in `Welcome` on this connection. The coordinator
 uses the authenticated account and checks the session in the same transaction
 as the write. It does not receive the account key. The full muxed frame may
 use up to 72 KiB. Browser connections allocate extra send space only for
-large workspace calls. An oversized workspace call leaves other streams
-attached.
+large workspace calls. The browser checks the envelope and the 65,616-character
+sealed field before producing JSON or UTF-8. An oversized workspace call leaves
+other streams attached. The shared socket decoder has its own frame bound.
+Workspace dispatch applies the narrower 72 KiB bound before workspace JSON parsing.
 
 An envelope contains `revision`, `parent` and `sealed`. A checkpoint contains
 `revision` and a 32-byte SHA-256 digest as a JSON byte array. The digest covers
@@ -1025,13 +1027,18 @@ the revision, any parent revision and digest, and the decoded sealed bytes.
 The first revision is 1 and its parent is null. Later revisions add 1 to the
 parent revision. Revisions are at most 2^53 − 1.
 
-The client encrypts up to 48 KiB of plaintext, including the layout and recent
-writer receipts. It uses the existing account DEK with the Secrets
+The client serializes up to 48 KiB of plaintext, including the layout, recent
+writer receipts and a suffix of up to 64 recent ancestor checkpoints. It uses the existing account DEK with the Secrets
 HKDF-SHA256 and AES-256-GCM helper. The account, revision and parent are
 authenticated. The `sealed` field is unpadded base64url. It contains a
 32-byte salt, a 12-byte nonce, the ciphertext and the 16-byte authentication
 tag. The platform holds the encrypted journal and its independent checkpoint
-across reloads. The journal uses a separate encryption context.
+across reloads. The journal uses a separate encryption context. The checkpoint
+checks coordinator progress. The client relies on local storage to return its
+latest atomic write. Journals sealed at the same coordinator head are
+indistinguishable by that checkpoint alone. Adapter
+types must wipe decoded layouts and edits when dropped. Clear those values,
+any recovery views, and any adapter-owned copies when Secrets locks.
 
 The server compares the expected parent with the exact current head. A
 successful `Result` contains `{"status":"saved","checkpoint":CHECKPOINT}`.
@@ -1044,13 +1051,16 @@ rebasing or clearing edits.
 Clients retain up to 128 recent writer receipts in each snapshot. A receipt
 confirms a contiguous sequence from one stable writer. An encrypted retirement
 revision prevents a delayed sender from replaying an edit whose receipt may
-have expired. A client that detects a retired receipt ambiguity, a missing
-known head, rollback or a conflicting known checkpoint pauses saves. Explicit
+have expired. A client accepts the same head or a newer head whose authenticated
+ancestry contains its exact checkpoint. An unproved gap, an ambiguous receipt,
+or a valid head that cannot fit beside pending edits pauses saves. Explicit
 recovery archives the previous encrypted journal and starts a new writer at
 the authenticated coordinator head. D432 opens the restored coordinator
 view and offers this device's newer edits for recovery. The encrypted
-local history includes recently confirmed edits after the restored revision
-and edits still pending. The client exposes whether it holds all such
+local history includes recently confirmed edits after the newest exact
+checkpoint shared by both histories and edits still pending. If the bounded
+proof has no match, the client offers every retained local edit for review.
+The client exposes whether it holds all such
 confirmed edits for individual selection. It keeps the full archived view
 for recovery if older edits exceeded the local history bound. Do not
 silently merge the archive or retry its old parent.

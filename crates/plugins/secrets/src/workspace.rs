@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Account-encrypted workspace snapshots for the existing control link (D418, D424).
 //!
 //! The coordinator can compare opaque heads. Only a client holding the account

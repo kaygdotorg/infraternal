@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Rebase ordered edits over authenticated coordinator state and retain an
 //! encrypted recovery journal when the coordinator has been restored.
 
 use super::{Checkpoint, Envelope, Error, MAX_REVISION, MAX_WORKSPACE_BYTES, WorkspaceKey, decode};
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -11,6 +14,8 @@ use zeroize::Zeroizing;
 
 /// Maximum number of recent writer receipts in one snapshot.
 const MAX_WRITERS: usize = 128;
+/// Recent authenticated parents carried in each snapshot. A wider gap requires recovery.
+const MAX_ANCESTORS: usize = 64;
 /// Number of unconfirmed intents a writer may hold.
 const MAX_PENDING: usize = 1024;
 /// Includes the base64 coordinator snapshot and all pending edits.
@@ -47,9 +52,89 @@ struct Document<T> {
     /// Layout and view owned by the caller.
     layout: T,
     /// Bounded recent receipts, carried forward by every writer.
+    #[serde(deserialize_with = "read_receipts")]
     receipts: BTreeMap<WriterId, Receipt>,
     /// Highest revision of any evicted receipt.
     retired_through: u64,
+    /// Consecutive ancestor identities ending at the envelope's exact parent.
+    ancestry: Bounded<Checkpoint, MAX_ANCESTORS>,
+}
+
+/// Bounds item allocation independently of the containing JSON byte limit.
+#[derive(Serialize)]
+#[serde(transparent)]
+struct Bounded<T, const N: usize>(VecDeque<T>);
+
+impl<T, const N: usize> std::ops::Deref for Bounded<T, N> {
+    type Target = VecDeque<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T, const N: usize> std::ops::DerefMut for Bounded<T, N> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<'de, T: Deserialize<'de>, const N: usize> Deserialize<'de> for Bounded<T, N> {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        /// Reads one item at a time and checks for an excess item without parsing it.
+        struct Items<T, const N: usize>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for Items<T, N> {
+            type Value = Bounded<T, N>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "at most {N} items")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = VecDeque::new();
+                while items.len() < N {
+                    let Some(item) = seq.next_element()? else {
+                        return Ok(Bounded(items));
+                    };
+                    items.push_back(item);
+                }
+                if seq.next_element::<IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::custom("too many workspace items"));
+                }
+                Ok(Bounded(items))
+            }
+        }
+        input.deserialize_seq(Items(std::marker::PhantomData))
+    }
+}
+
+/// Read at most one entry per writer, with a hard receipt count bound.
+fn read_receipts<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<WriterId, Receipt>, D::Error> {
+    /// Reads receipt values only up to the configured count.
+    struct Receipts;
+    impl<'de> Visitor<'de> for Receipts {
+        type Value = BTreeMap<WriterId, Receipt>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {MAX_WRITERS} workspace receipts")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut receipts = BTreeMap::new();
+            while let Some(writer) = map.next_key()? {
+                if receipts.len() == MAX_WRITERS || receipts.contains_key(&writer) {
+                    return Err(serde::de::Error::custom(
+                        "invalid workspace receipt count or writer",
+                    ));
+                }
+                receipts.insert(writer, map.next_value()?);
+            }
+            Ok(receipts)
+        }
+    }
+    input.deserialize_map(Receipts)
 }
 
 /// Serializable journal shared by the owned reader and borrowed writer.
@@ -95,7 +180,7 @@ struct Confirmed<P> {
 #[derive(Serialize, Deserialize)]
 struct History<I> {
     /// Recent confirmed batches in commit order.
-    batches: VecDeque<Confirmed<Vec<I>>>,
+    batches: Bounded<Confirmed<Bounded<I, MAX_PENDING>>, MAX_PENDING>,
     /// Latest omitted commit revision, so the adapter can flag partial recovery.
     omitted_through: u64,
     /// Total encoded bytes, excluding the small history wrapper.
@@ -107,7 +192,7 @@ impl<I: Serialize> History<I> {
     /// Start with no confirmed history.
     fn empty() -> Self {
         Self {
-            batches: VecDeque::new(),
+            batches: Bounded(VecDeque::new()),
             omitted_through: 0,
             bytes: 0,
         }
@@ -120,7 +205,7 @@ impl<I: Serialize> History<I> {
         if previous > revision || self.batches.len() > MAX_PENDING {
             return Err(Error::Invalid);
         }
-        for batch in &mut self.batches {
+        for batch in &mut *self.batches {
             if batch.revision <= previous
                 || batch.revision > revision
                 || batch.edits.is_empty()
@@ -139,10 +224,10 @@ impl<I: Serialize> History<I> {
     }
 
     /// Keep the newest confirmed batches. Old contents remain in the saved view.
-    fn record(&mut self, revision: u64, edits: Vec<I>, bytes: usize) {
+    fn record(&mut self, revision: u64, edits: VecDeque<I>, bytes: usize) {
         self.batches.push_back(Confirmed {
             revision,
-            edits,
+            edits: Bounded(edits),
             bytes,
         });
         self.bytes += bytes;
@@ -190,11 +275,49 @@ impl Write for JournalSize {
     }
 }
 
+/// Collect JSON without ever growing the plaintext beyond its record limit.
+struct BoundedJson {
+    /// Wiped even when serialization stops partway through a record.
+    bytes: Zeroizing<Vec<u8>>,
+    /// Plaintext limit of the destination record.
+    limit: usize,
+    /// Distinguishes capacity refusals from other serialization errors.
+    overflow: bool,
+}
+
+impl Write for BoundedJson {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        if chunk.len() > self.limit - self.bytes.len() {
+            self.overflow = true;
+            return Err(io::Error::other("workspace record too large"));
+        }
+        if self.bytes.capacity() - self.bytes.len() < chunk.len() {
+            let capacity = (self.bytes.capacity() * 2)
+                .max(self.bytes.len() + chunk.len())
+                .min(self.limit);
+            let mut replacement = Zeroizing::new(Vec::with_capacity(capacity));
+            replacement.extend_from_slice(&self.bytes);
+            self.bytes = replacement;
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Local sync state. Give each concurrently active writer a separate journal.
 /// Keep that journal across reloads and persist it before sending a save.
+///
+/// Use edit and layout types that wipe sensitive allocations when dropped,
+/// including fields owned by partially parsed values. On lock, drop this
+/// state, all open views and recoveries, and any adapter-owned copies. Reopen
+/// from the encrypted journal only after the account key is unlocked again.
 pub struct Sync<I> {
     /// The current writer's durable state.
-    state: Journal<Option<Envelope>, VecDeque<I>>,
+    state: Journal<Option<Envelope>, Bounded<I, MAX_PENDING>>,
     /// This device's recently confirmed edits.
     history: History<I>,
     /// Last authenticated identity. Retain it independently of the journal.
@@ -223,7 +346,13 @@ pub struct Recovery<I, T> {
     pub archived_checkpoint: Option<Checkpoint>,
     /// View to open under the selected policy. It does not issue writes.
     pub initial_view: T,
+    /// Latest verified common checkpoint, if either history still retains it.
+    pub common: RecoveryPoint,
 }
+
+/// Verified recovery boundary. With no proof, offer all retained edits.
+#[derive(Clone, Copy)]
+pub struct RecoveryPoint(Option<Checkpoint>);
 
 impl<I: Serialize> Sync<I> {
     /// Create a new writer only when there is no existing journal for it.
@@ -236,7 +365,7 @@ impl<I: Serialize> Sync<I> {
                 head: None,
                 writer: new_writer()?,
                 first: 1,
-                pending: VecDeque::new(),
+                pending: Bounded(VecDeque::new()),
                 attempt: None,
                 blocked: false,
             },
@@ -261,15 +390,16 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         let Local {
             active: state,
             mut history,
-        }: Local<Journal<Option<Envelope>, VecDeque<I>>, History<I>> =
+        }: Local<Journal<Option<Envelope>, Bounded<I, MAX_PENDING>>, History<I>> =
             serde_json::from_slice(&plaintext).map_err(|_| Error::Invalid)?;
         check_size(&state)?;
-        let checkpoint = state
+        let head = state
             .head
             .as_ref()
-            .map(|head| key.open(head).map(|(id, _)| id))
+            .map(|head| open_document::<IgnoredAny>(key, head))
             .transpose()?;
-        verify_progress(minimum, checkpoint, state.head.as_ref())?;
+        verify_progress(minimum, head.as_ref())?;
+        let checkpoint = head.map(|(checkpoint, _)| checkpoint);
         if state.first == 0
             || end(state.first, state.pending.len()).is_none()
             || state.pending.len() > MAX_PENDING
@@ -293,13 +423,13 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
     /// # Errors
     /// Refuses a journal above its byte limit or a serialization/sealing failure.
     pub fn journal(&self, key: &WorkspaceKey<'_>) -> Result<String, Error> {
-        let plaintext = Zeroizing::new(
-            serde_json::to_vec(&Local {
+        let plaintext = bounded_json(
+            &Local {
                 active: &self.state,
                 history: &self.history,
-            })
-            .map_err(|_| Error::Invalid)?,
-        );
+            },
+            MAX_ENCRYPTED_JOURNAL_BYTES,
+        )?;
         key.encrypt(
             &key.aad(b"journal", 0, None),
             &plaintext,
@@ -318,10 +448,10 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         self.state.pending.iter()
     }
 
-    /// Offer this device's confirmed edits after the restored revision, then
+    /// Offer this device's confirmed edits after the verified common checkpoint, then
     /// its unconfirmed edits. Preview conflicts before applying the selection.
-    pub fn recovery_edits(&self, restored: Option<Checkpoint>) -> impl Iterator<Item = &I> {
-        let revision = restored.map_or(0, |head| head.revision);
+    pub fn recovery_edits(&self, common: RecoveryPoint) -> impl Iterator<Item = &I> {
+        let revision = common.0.map_or(0, |head| head.revision);
         self.history
             .batches
             .iter()
@@ -333,8 +463,8 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
     /// Whether every recent edit after the restore point is still individually
     /// selectable. The full archived view remains available in either case.
     #[must_use]
-    pub fn recovery_edits_complete(&self, restored: Option<Checkpoint>) -> bool {
-        self.history.omitted_through <= restored.map_or(0, |head| head.revision)
+    pub fn recovery_edits_complete(&self, common: RecoveryPoint) -> bool {
+        self.history.omitted_through <= common.0.map_or(0, |head| head.revision)
     }
 
     /// Append one edit only if the resulting journal can be persisted.
@@ -384,11 +514,11 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         envelope: Option<Envelope>,
     ) -> Result<(), Error> {
         let Some(envelope) = envelope else {
-            return verify_progress(self.checkpoint, None, None);
+            return verify_progress::<T>(self.checkpoint, None);
         };
-        let (checkpoint, plaintext) = key.open(&envelope)?;
-        verify_progress(self.checkpoint, Some(checkpoint), Some(&envelope))?;
-        let document: Document<T> = read_document(&plaintext, checkpoint.revision)?;
+        let head = open_document::<T>(key, &envelope)?;
+        verify_progress(self.checkpoint, Some(&head))?;
+        let (checkpoint, document) = head;
         let writer = self.state.writer;
         let receipt = document.receipts.get(&writer);
         let reached_attempt = self
@@ -419,7 +549,7 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
             .state
             .attempt
             .filter(|revision| *revision > checkpoint.revision);
-        check_size(&Journal {
+        let size = check_size(&Journal {
             head: Some(&envelope),
             writer,
             first,
@@ -430,7 +560,13 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
             },
             attempt,
             blocked: false,
-        })?;
+        });
+        if size == Err(Error::TooLarge) {
+            // The head is valid but cannot fit alongside the pending journal.
+            // Preserve both the original checkpoint and the recoverable edits.
+            self.state.blocked = true;
+        }
+        size?;
         if let Some(receipt) = receipt.filter(|_| consumed != 0) {
             let batch = Confirmed {
                 revision: receipt.revision,
@@ -484,13 +620,19 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         }
         let revision = super::next_revision(self.checkpoint)?;
         let mut document = self.rebase(key, apply)?;
+        if let Some(parent) = self.checkpoint {
+            if document.ancestry.len() == MAX_ANCESTORS {
+                document.ancestry.pop_front();
+            }
+            document.ancestry.push_back(parent);
+        }
         let through = end(self.state.first, self.state.pending.len()).ok_or(Error::Invalid)? - 1;
         record_receipt(
             &mut document,
             self.state.writer,
             Receipt { through, revision },
         );
-        let plaintext = Zeroizing::new(serde_json::to_vec(&document).map_err(|_| Error::Invalid)?);
+        let plaintext = bounded_json(&document, MAX_WORKSPACE_BYTES)?;
         let envelope = key.seal(self.checkpoint, &plaintext)?;
         let previous = self.state.attempt.replace(revision);
         if let Err(error) = check_size(&self.state) {
@@ -517,6 +659,17 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         if !self.state.blocked {
             return Err(Error::Invalid);
         }
+        let local = self
+            .state
+            .head
+            .as_ref()
+            .map(|head| open_document::<IgnoredAny>(key, head))
+            .transpose()?;
+        let remote = coordinator
+            .as_ref()
+            .map(|head| open_document::<IgnoredAny>(key, head))
+            .transpose()?;
+        let common = RecoveryPoint(common_checkpoint(local.as_ref(), remote.as_ref()));
         let mut current = Self::new()?;
         current.accept::<T>(key, coordinator)?;
         let initial_view = match view {
@@ -528,6 +681,7 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
             archived_journal: self.journal(key)?,
             archived_checkpoint: self.checkpoint,
             initial_view,
+            common,
         })
     }
 
@@ -538,20 +692,37 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         mut apply: impl FnMut(&mut T, &I) -> Result<(), Error>,
     ) -> Result<Document<T>, Error> {
         let mut document = if let Some(head) = &self.state.head {
-            let (id, plaintext) = key.open(head)?;
-            read_document(&plaintext, id.revision)?
+            open_document(key, head)?.1
         } else {
             Document {
                 layout: T::default(),
                 receipts: BTreeMap::new(),
                 retired_through: 0,
+                ancestry: Bounded(VecDeque::new()),
             }
         };
-        for intent in &self.state.pending {
+        for intent in &*self.state.pending {
             apply(&mut document.layout, intent)?;
         }
         Ok(document)
     }
+}
+
+/// Serialize a record into a wiped buffer with a hard byte limit.
+fn bounded_json(value: &impl Serialize, limit: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let mut output = BoundedJson {
+        bytes: Zeroizing::new(Vec::new()),
+        limit,
+        overflow: false,
+    };
+    serde_json::to_writer(&mut output, value).map_err(|_| {
+        if output.overflow {
+            Error::TooLarge
+        } else {
+            Error::Invalid
+        }
+    })?;
+    Ok(output.bytes)
 }
 
 /// Confirm that the exact journal representation fits before mutating durable state.
@@ -595,42 +766,58 @@ fn end(first: u64, len: usize) -> Option<u64> {
         .filter(|end| *end <= MAX_REVISION + 1)
 }
 
-/// Parse authenticated layout data and enforce the receipt bounds.
-fn read_document<T: DeserializeOwned>(
-    plaintext: &[u8],
-    revision: u64,
-) -> Result<Document<T>, Error> {
-    let document: Document<T> = serde_json::from_slice(plaintext).map_err(|_| Error::Invalid)?;
+/// Authenticate the layout, then validate its receipt and ancestry metadata.
+fn open_document<T: DeserializeOwned>(
+    key: &WorkspaceKey<'_>,
+    envelope: &Envelope,
+) -> Result<(Checkpoint, Document<T>), Error> {
+    let (id, plaintext) = key.open(envelope)?;
+    let document: Document<T> = serde_json::from_slice(&plaintext).map_err(|_| Error::Invalid)?;
+    let revision = id.revision;
+    let count = u64::try_from(document.ancestry.len()).map_err(|_| Error::Invalid)?;
     if document.receipts.len() > MAX_WRITERS
         || document.retired_through > revision
+        || document.ancestry.len() > MAX_ANCESTORS
+        || count >= revision
+        || document.ancestry.back().copied() != envelope.parent()
+        || (revision - count..revision)
+            .zip(document.ancestry.iter())
+            .any(|(r, id)| id.revision != r)
         || document.receipts.values().any(|r| {
             !(1..=MAX_REVISION).contains(&r.through) || !(1..=revision).contains(&r.revision)
         })
     {
         return Err(Error::Invalid);
     }
-    Ok(document)
+    Ok((id, document))
 }
 
-/// Detect missing, replayed or replaced known heads. A client that missed
-/// revisions would need an independent history witness to prove ancestry.
-fn verify_progress(
+/// Accept the same checkpoint or a head that carries its exact identity.
+fn verify_progress<T>(
     minimum: Option<Checkpoint>,
-    received: Option<Checkpoint>,
-    envelope: Option<&Envelope>,
+    received: Option<&(Checkpoint, Document<T>)>,
 ) -> Result<(), Error> {
     let Some(minimum) = minimum else {
         return Ok(());
     };
-    let received = received.ok_or(Error::Rollback)?;
-    if received.revision < minimum.revision
-        || (received.revision == minimum.revision && received != minimum)
-        || (received.revision == minimum.revision + 1
-            && envelope.and_then(Envelope::parent) != Some(minimum))
-    {
+    let (head, document) = received.ok_or(Error::Rollback)?;
+    if *head != minimum && !document.ancestry.contains(&minimum) {
         return Err(Error::Rollback);
     }
     Ok(())
+}
+
+/// Find the newest exact checkpoint on both authenticated branches.
+fn common_checkpoint(
+    local: Option<&(Checkpoint, Document<IgnoredAny>)>,
+    remote: Option<&(Checkpoint, Document<IgnoredAny>)>,
+) -> Option<Checkpoint> {
+    let (local, old) = local?;
+    let (remote, restored) = remote?;
+    std::iter::once(remote)
+        .chain(restored.ancestry.iter().rev())
+        .find(|candidate| *candidate == local || old.ancestry.contains(candidate))
+        .copied()
 }
 
 /// Check the account binding, journal restore, rollback and pending edit receipts.
@@ -738,6 +925,11 @@ mod tests {
             writer.accept::<Vec<u32>>(&key, Some(head)).unwrap();
             writer.queue(intent).unwrap();
             head = writer.prepare(&key, APPEND).unwrap().unwrap();
+            if intent % 32 == 0 {
+                returning
+                    .accept::<Vec<u32>>(&key, Some(head.clone()))
+                    .unwrap();
+            }
         }
 
         let mut delayed: Sync<u32> = Sync::restore(&key, &journal, None).unwrap();
@@ -803,7 +995,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(archived.offline(&key, APPEND).unwrap(), [1, 2, 3]);
-        let checkpoint = recovery.current.checkpoint();
+        let checkpoint = recovery.common;
         assert_eq!(archived.pending_edits().copied().collect::<Vec<_>>(), [3]);
         assert!(archived.recovery_edits_complete(checkpoint));
         assert_eq!(
@@ -817,6 +1009,48 @@ mod tests {
         recovery.current.queue(4).unwrap();
         let next = recovery.current.prepare(&key, APPEND).unwrap().unwrap();
         assert_eq!(next.parent(), Some(backup.checkpoint().unwrap()));
+    }
+
+    /// A restored branch can advance beyond the saved device before it reconnects.
+    #[test]
+    fn advanced_restored_branch_still_requires_recovery() {
+        let dek = AccountDek::generate().unwrap();
+        let key = WorkspaceKey::new("alice", &dek).unwrap();
+        let mut local = Sync::new().unwrap();
+        local.queue(1).unwrap();
+        let backup = local.prepare(&key, APPEND).unwrap().unwrap();
+        local
+            .accept::<Vec<u32>>(&key, Some(backup.clone()))
+            .unwrap();
+        local.queue(2).unwrap();
+        let local_head = local.prepare(&key, APPEND).unwrap().unwrap();
+        local.accept::<Vec<u32>>(&key, Some(local_head)).unwrap();
+        local.queue(3).unwrap();
+
+        let mut other = Sync::new().unwrap();
+        other.accept::<Vec<u32>>(&key, Some(backup)).unwrap();
+        let mut latest = None;
+        for intent in 4..=6 {
+            other.queue(intent).unwrap();
+            let head = other.prepare(&key, APPEND).unwrap().unwrap();
+            other.accept::<Vec<u32>>(&key, Some(head.clone())).unwrap();
+            latest = Some(head);
+        }
+        assert_eq!(
+            local.accept::<Vec<u32>>(&key, latest.clone()),
+            Err(Error::Rollback)
+        );
+        let recovered = local
+            .recover(&key, latest, DEFAULT_RESTORE_VIEW, APPEND)
+            .unwrap();
+        assert_eq!(recovered.initial_view, [1, 4, 5, 6]);
+        assert_eq!(
+            local
+                .recovery_edits(recovered.common)
+                .copied()
+                .collect::<Vec<_>>(),
+            [2, 3],
+        );
     }
 
     /// Preserve the last readable journal when an edit or incoming head exceeds its capacity.
@@ -835,18 +1069,31 @@ mod tests {
             layout: "r".repeat(40 * 1024),
             receipts: BTreeMap::new(),
             retired_through: 0,
+            ancestry: Bounded(VecDeque::new()),
         };
         let envelope = key
             .seal(None, &serde_json::to_vec(&remote).unwrap())
             .unwrap();
         assert_eq!(
-            writer.accept::<String>(&key, Some(envelope)),
+            writer.accept::<String>(&key, Some(envelope.clone())),
             Err(Error::TooLarge)
         );
         let prior: Sync<String> = Sync::restore(&key, &last, None).unwrap();
         assert_eq!(writer.checkpoint(), prior.checkpoint());
-        assert_eq!(writer.state.pending, prior.state.pending);
+        assert_eq!(writer.state.pending.0, prior.state.pending.0);
         assert!(writer.journal(&key).is_ok());
+        let apply = |layout: &mut String, edit: &String| {
+            layout.push_str(edit);
+            Ok(())
+        };
+        assert!(matches!(
+            writer.prepare(&key, apply),
+            Err(Error::RecoveryRequired)
+        ));
+        let recovered = writer
+            .recover(&key, Some(envelope), DEFAULT_RESTORE_VIEW, apply)
+            .unwrap();
+        assert_eq!(recovered.initial_view, remote.layout);
     }
 
     /// Verify account scope, authenticated revisions, randomized encryption, and input limits.
