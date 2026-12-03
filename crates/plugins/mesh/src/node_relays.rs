@@ -349,6 +349,7 @@ impl RelayManager {
         directory: Option<&std::path::Path>,
         refresh_dns: impl FnOnce() -> io::Result<()>,
     ) -> SetListOutcome {
+        let (accepted, serving, websocket) = self.set_role(list, directory);
         let relays_changed = lock(&self.state).relays != list.relays;
         let refreshed = if relays_changed {
             #[cfg(feature = "mesh-dns")]
@@ -370,10 +371,10 @@ impl RelayManager {
             tracing::warn!(%error, "relay: host DNS could not be updated");
             return SetListOutcome {
                 accepted: false,
-                ..SetListOutcome::unchanged()
+                serving,
+                websocket,
             };
         }
-        let (accepted, serving, websocket) = self.set_role(list, directory);
         let mut state = lock(&self.state);
         // Pairs installed while no relay was listed had no deadline; they get one now.
         let first_relays = state.relays.is_empty() && !list.relays.is_empty();
