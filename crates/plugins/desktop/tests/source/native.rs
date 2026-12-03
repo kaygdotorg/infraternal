@@ -206,6 +206,7 @@ impl Pair {
         self.lanes_available(id, writer, mode, mode == Delivery::Datagram)
             .await
     }
+    /// Opens a fixture lane with its requested delivery and datagram availability set independently.
     async fn lanes_available(
         &self,
         id: Uuid,
@@ -262,6 +263,7 @@ fn packet(message: Message<'_>) -> Bytes {
     encode_frame_into(&Frame::Desktop(message), &mut bytes).unwrap();
     bytes.into()
 }
+/// Reads the next reliable picture, skipping the opening echo if it is still queued.
 async fn next_video(lane: &dyn WireLane) -> (u64, u64) {
     let bytes = tokio::time::timeout(Duration::from_secs(3), async {
         let first = lane.receive().await?;
@@ -877,6 +879,7 @@ async fn ten_concurrent_sources_own_distinct_helpers_and_off_joins_every_group()
     assert!(pair.server.close_reason().is_none());
 }
 
+/// Datagram negotiation either yields fragments or fails before starting the helper.
 #[tokio::test]
 async fn explicit_datagram_source_delivers_fragments_and_unavailable_mode_starts_no_helper() {
     let fixture = Fixture::new();

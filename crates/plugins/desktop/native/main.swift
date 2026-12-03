@@ -366,7 +366,9 @@ app.setActivationPolicy(.accessory)
 /// Transfers the ScreenCaptureKit start result to the private IPC reader.
 /// The semaphore orders the single write before the reader takes the result.
 private final class SurfaceStartReceipt {
+    /// Wakes the private reader after the asynchronous start task stores its result.
     private let ready = DispatchSemaphore(value: 0)
+    /// The start task writes once before signaling. The reader waits before taking it.
     private var result: Result<Void, Error>?
 
     /// Opens the stream while leaving AppKit free to run.

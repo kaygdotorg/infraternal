@@ -1265,10 +1265,12 @@ mod pacing_tests {
         let delay = std::time::Duration::from_millis(10);
         let boundary = DeliveryBoundary::new(Some(Instant::now() + delay));
         let write = boundary.finish_write(async {
+            // sleep: paused time makes write completion tie the grace deadline.
             tokio::time::sleep(delay).await;
             Ok(())
         });
         let owner = async {
+            // sleep: observe owner expiry at the same paused instant as the write.
             tokio::time::sleep(delay).await;
             assert!(boundary.expired());
         };

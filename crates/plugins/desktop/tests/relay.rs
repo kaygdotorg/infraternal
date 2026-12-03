@@ -72,6 +72,7 @@ impl NodeHost for Host {
         Box::pin(async { Err(()) })
     }
 }
+/// Connects the relay to the fixture's media and control channels.
 struct Lane {
     media: Mutex<mpsc::Receiver<Bytes>>,
     control: mpsc::Sender<Bytes>,
@@ -134,6 +135,7 @@ impl DatagramLane for Datagrams {
         Some(1200)
     }
 }
+/// A viewer can leave while the relay stays live. Stop still releases held input.
 #[tokio::test]
 async fn relay_retains_video_after_viewer_drop_and_releases_input_on_stop() {
     let (session, mut commands) = Session::new(

@@ -20,6 +20,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use tokio::sync::{Notify, mpsc};
+
+/// Emulates one bound source stream with its own opening echo and media queue.
 struct Lane {
     media: tokio::sync::Mutex<mpsc::Receiver<Bytes>>,
     controls: mpsc::Sender<Bytes>,

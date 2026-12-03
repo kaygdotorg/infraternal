@@ -213,6 +213,7 @@ fn desktop_field_bounds_and_invalid_flags_are_rejected() {
     truncated[5] = 1;
     assert!(decode_frame(&truncated).is_ok());
 }
+/// The largest frame fits the wire limit, and a fragment offset cannot wrap.
 #[test]
 fn desktop_maximum_access_unit_is_bounded_and_fragment_offset_cannot_overflow() {
     let bytes = vec![1; MAX_VIDEO_BYTES];

@@ -7,6 +7,7 @@ use infraternal_plugin_desktop::source_request::{SourceRequest, decode};
 const ID: &str = "00000000-0000-0000-0000-000000000001";
 const START: &str = r#"{"session_id":"00000000-0000-0000-0000-000000000001","start":{"target":{"type":"screen","display_id":1},"size":{"width":960,"height":600,"canvas_width":960.0,"canvas_height":600.0,"backing_scale":1.0}}}"#;
 
+/// Checks the typed body expected by each declared source action.
 #[test]
 fn declared_actions_decode_their_existing_typed_shapes() {
     assert!(matches!(
