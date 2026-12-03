@@ -56,6 +56,7 @@
 //! until its callers move.
 use super::{Auth, Error, Result, Row, SESSION, Serialize, hash};
 use infraternal_db::rusqlite::{OptionalExtension, Transaction, params};
+use std::sync::Arc;
 
 /// The columns a `Session` is built from, shared by the read and the slide so
 /// both return exactly the same row. A macro, so `concat!` can splice it into

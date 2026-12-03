@@ -82,6 +82,8 @@ url.workspace = true
 uuid.workspace = true
 webauthn-rs.workspace = true
 openssl.workspace = true
+# Reuse the locked verifier for the held browser enrollment protocol (#580, #755).
+ring.workspace = true
 infraternal-agent = { path = "../infraternal-agent", version = "0.1.0", default-features = false }
 quinn = { workspace = true, optional = true }
 # `/remote/agent` owns its WebSocket so it can cap reads before the host proof
@@ -101,9 +103,6 @@ infraternal-test-support.workspace = true
 rusqlite = { workspace = true, features = ["backup"] }
 # A real mutual-TLS relay behind the HTTPS proxy fixture.
 infraternal-plugin-relay = { path = "../plugins/relay", version = "0.1.0", features = ["test-support"] }
-# A second P-256 implementation signs test requests, so the server's OpenSSL
-# verifier is checked against the encoding the client core produces (#580).
-ring.workspace = true
 # The iPhone's link client, with a software P-256 key in place of the Secure
 # Enclave, joins and links against the real server in tests (#580, L3).
 infraternal-link = { workspace = true, features = ["quic", "join", "test-support"] }

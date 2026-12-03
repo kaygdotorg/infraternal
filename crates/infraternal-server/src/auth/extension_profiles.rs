@@ -196,6 +196,13 @@ fn proof_headers(headers: &HeaderMap) -> HttpResult<(&str, [u8; 64])> {
     Ok((ticket, proof))
 }
 
+/// Verify the installation proof used only by the held enrollment protocol (#755).
+fn verify_enrollment_proof(key: &[u8; 32], transcript: &[u8], proof: &[u8; 64]) -> HttpResult<()> {
+    UnparsedPublicKey::new(&ED25519, key)
+        .verify(transcript, proof)
+        .map_err(|_| StatusCode::UNAUTHORIZED)
+}
+
 /// Verify the exact bytes signed by the installation before using up the one-use ticket.
 async fn redeem(
     State(auth): State<Auth>,
@@ -228,9 +235,7 @@ async fn redeem(
         body,
     ])
     .map_err(|_| StatusCode::BAD_REQUEST)?;
-    UnparsedPublicKey::new(&ED25519, approval.key)
-        .verify(&transcript, &proof)
-        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    verify_enrollment_proof(&approval.key, &transcript, &proof)?;
 
     let expires = session_expiry(&auth, &approval.session, now(&auth)?).await?;
     let time = now(&auth)?;
