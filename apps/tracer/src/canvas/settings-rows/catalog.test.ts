@@ -11,7 +11,6 @@ import { SETTING_DEFS } from "./definitions.on-demand";
 import { entriesOf } from "./entries.on-demand";
 import { LEGACY, locate } from "./locate.on-demand";
 import { SETTINGS_ROWS, buildSettingsMapView, spots, visibleMap, winId } from "./model";
-import { ADD_HOST, NO_ACCESS, TERMINAL } from "./docs-adapter";
 
 test("Settings is one row of windows for each component: one grid, the layout's size, no window spans", () => {
   for (const admin of [true, false]) for (const [w, h, coarse] of [[1440, 900, false], [1024, 768, false], [2560, 1300, false], [393, 852, true]] as const) {
@@ -101,8 +100,8 @@ function docsPages(): Map<string, Set<string>> {
 
 test("every \"?\" link opens a page and a heading that exist in docs/user", () => {
   const pages = docsPages();
-  const links = [...spots(SETTINGS_MAP).flatMap((s) => (s.group.docs ? [s.group.docs] : [])), TERMINAL, NO_ACCESS, ADD_HOST];
-  expect(links.length).toBeGreaterThan(5);
+  const links = [...spots(SETTINGS_MAP).flatMap((s) => (s.group.docs ? [s.group.docs] : []))];
+  expect(links.length).toBeGreaterThan(2);
   for (const link of links) {
     expect(pages.has(link.page), `page ${link.page}`).toBe(true);
     if (link.heading) expect(pages.get(link.page)!.has(link.heading), `${link.page}#${link.heading}`).toBe(true);

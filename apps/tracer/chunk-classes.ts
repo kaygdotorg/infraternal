@@ -23,8 +23,8 @@ export interface MetaOutput {
   inputs: Record<string, unknown>;
 }
 
-/** Canvas and offline drawing roots load after the first screen; their exclusive imports are deferred. */
-export const DEFERRED_ROOTS = ["src/canvas/product.ts", "src/canvas/mock/index.ts", "src/canvas/sessions/hosts.ts", "src/canvas/model/reconcile.ts", "src/offline-drawing.ts", "src/offline.worker.ts"];
+/** The signed-in session host and offline drawing roots load after the first screen; their exclusive imports are deferred. */
+export const DEFERRED_ROOTS = ["src/canvas/product.ts", "src/canvas/sessions/hosts.ts", "src/offline-drawing.ts", "src/offline.worker.ts"];
 /** Modules the person's action loads: named `*.on-demand.ts`. */
 export const ON_DEMAND_PATTERN = /\.on-demand\.ts$/;
 

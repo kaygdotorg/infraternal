@@ -2,8 +2,6 @@
 import { expect, test } from "bun:test";
 import { CELL, COLUMN_GAP, MIN_TOUCH_COLUMN, boxOf, contentSize, defaultWidth, drawnWidth, isDefaultWidth, metricsFor, resolve, snapToGrid, type Box } from "./geometry";
 import { DEFAULT_SIZES, PEEK } from "../window-sizes";
-import { reach } from "../mesh/grants";
-import { INITIAL_GRANTS, TAGS } from "../mock/data";
 
 const overlaps = (a: Box, b: Box, at: Map<string, { x: number; y: number }>): boolean => {
   const p = at.get(a.id)!, q = at.get(b.id)!;
@@ -95,13 +93,6 @@ test("snapping rounds to whole cells", () => {
   expect(snapToGrid(59)).toBe(0);
   expect(snapToGrid(61)).toBe(CELL);
   expect(snapToGrid(-CELL * 1.6)).toBe(-2 * CELL);
-});
-
-test("reach follows grants through tags and keeps the relay", () => {
-  expect(reach("build-01", INITIAL_GRANTS, TAGS)).toEqual([{ host: "nix-cache" }, { host: "edge-arm", via: "fra-relay" }]);
-  // studio-mac is a member of tag:ops, which may reach build-01 and nix-cache.
-  expect(reach("studio-mac", INITIAL_GRANTS, TAGS).map((r) => r.host).sort()).toEqual(["build-01", "nix-cache"]);
-  expect(reach("db-never", INITIAL_GRANTS, TAGS)).toEqual([]);
 });
 
 test("phone edge to edge: a lone window is the whole area, in a strip it leaves the gap and PEEK px of each neighbour; full width is the whole area always", () => {
