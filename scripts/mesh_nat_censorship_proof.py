@@ -1084,10 +1084,10 @@ def cut_direct(
         raise RuntimeError("the pair used a relay before the cut")
     if case == "loss-jitter":
         topology.impair_edges(delay=200, jitter=200, loss=1)
-        return direct_without_flap(members, pinger)
+        return direct_without_flap(members, pinger, case)
     if case == "check-only-loss":
         block_startup_probes(topology.nodes["A"])
-        return direct_without_flap(members, pinger)
+        return direct_without_flap(members, pinger, case)
     pinger.stop()
     # Allow the final echo replies and their checks to finish. The passive peer
     # must have no outstanding probe when the cut starts.
@@ -1157,7 +1157,9 @@ def wait_for_direct_again(topology: Topology, members: list, sides: tuple, pinge
     while time.monotonic() < deadline:
         if all(any(row["path"] == "Direct" for row in peer_view(node).get("rows", []))
                for node in members):
-            return pinger.first_after(time.monotonic(), 2, sent_after=True) is not None
+            replied = pinger.first_after(time.monotonic(), 2, sent_after=True) is not None
+            pinger.stop()
+            return replied
         # sleep: space the fixture's status reads while the direct path settles.
         time.sleep(0.1)
     return False
@@ -1185,7 +1187,7 @@ def wait_for_relay(
         return [reply.result() for reply in replies], notices
 
 
-def direct_without_flap(members: list, pinger: Pinger) -> dict:
+def direct_without_flap(members: list, pinger: Pinger, case: str) -> dict:
     """Keep traffic on the impaired but working direct path for 30 seconds."""
     start = time.monotonic()
     pinger.take()
@@ -1194,7 +1196,7 @@ def direct_without_flap(members: list, pinger: Pinger) -> dict:
         time.sleep(max(0, start + tick / 5 - time.monotonic()))
         observations.append([bool(relay_status(node).get("relayed")) for node in members])
     return {
-        "case": "loss-jitter",
+        "case": case,
         "relayed_during_trial": any(any(sample) for sample in observations),
         "replies": len(pinger.take()),
         "seconds": round(time.monotonic() - start, 3),

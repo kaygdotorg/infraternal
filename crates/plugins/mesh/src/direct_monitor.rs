@@ -1,18 +1,17 @@
-//! Start a short direct probe only when an application has actually sent to a peer.
+//! Check direct receive progress only after an application sends to a peer.
 
-use super::{Owner, OwnerUpdater, Reason, State, judge, lock, node_pair_secret};
+use super::{Owner, OwnerUpdater, Reason, State, lock, request_relay, retry_on_traffic};
 use crate::{
     dataplane::Config,
     direct_activity::{self, Activity},
     policy::model::NodeId,
-    seam::{DirectPacket, DirectSeam},
+    seam::DirectSeam,
 };
 use infraternal_mesh_node::{
     candidate_walks::active_peer_key,
-    direct_probe::{PING, PONG, canonical, challenge, frame, parse},
+    direct_probe::{PING, PONG, canonical, frame, parse},
     relay_wake::{allowed_peer, pair_selector},
 };
-use infraternal_protocol::RelayWake;
 use std::{
     collections::BTreeMap,
     io,
@@ -22,11 +21,8 @@ use std::{
 };
 use tokio::{task::JoinHandle, time::Instant};
 
-/// A single check tolerates short jitter and isolated datagram drops. The first
-/// unanswered check leaves at least 1.2 seconds of the 2 second budget for relaying.
+/// Give the engine time to receive data before considering a relay.
 const CHECK_TIME: Duration = Duration::from_millis(800);
-/// Sends of the same challenge, so one lost datagram need not fail the check.
-const COPIES: u8 = 3;
 /// Maximum number of peer checks the monitor keeps in flight.
 const OUTSTANDING: usize = 64;
 /// Maximum number of challenges the monitor answers per second.
@@ -40,7 +36,7 @@ pub(super) struct Monitor {
 }
 
 impl Monitor {
-    /// Set up both sockets before enabling sampling. No timer is armed here.
+    /// Subscribe to outbound samples and optionally answer peer latency probes.
     pub(super) fn start(
         handle: &tokio::runtime::Handle,
         owner: Arc<Mutex<Owner>>,
@@ -49,7 +45,7 @@ impl Monitor {
         config: &Config,
     ) -> io::Result<Self> {
         let _runtime = handle.enter();
-        let seam = DirectSeam::open(port)?;
+        let seam = DirectSeam::open(port).ok();
         let mut activity = Activity::open()?;
         activity.replace(config)?;
         let task = handle.spawn(watch(owner, state, seam, activity.receiver.clone()));
@@ -75,17 +71,18 @@ impl Drop for Monitor {
 /// A check is tied to the installed identity and actual underlay endpoint.
 struct Pending {
     selector: [u8; 16],
-    challenge: u64,
     endpoint: SocketAddr,
     generation: u64,
+    /// Authenticated traffic the engine received when the check began.
+    received_bytes: u64,
     until: Instant,
 }
 
-/// Wait on traffic or responses. The timeout arm sleeps forever with an empty set.
+/// Wait on outbound activity or a peer's latency probe. Park the deadline when idle.
 async fn watch(
     owner: Arc<Mutex<Owner>>,
     state: Arc<Mutex<State>>,
-    seam: DirectSeam,
+    seam: Option<DirectSeam>,
     activity: Arc<direct_activity::Listener>,
 ) {
     let mut pending = BTreeMap::<NodeId, Pending>::new();
@@ -98,29 +95,30 @@ async fn watch(
             sample = direct_activity::next(&activity, &mut scratch) => {
                 let Ok(nodes) = sample else { return; };
                 for node in nodes {
+                    if retry_on_traffic(&owner, &state, node) {
+                        continue;
+                    }
                     if pending.len() < OUTSTANDING
                         && !pending.contains_key(&node)
-                        && let Some(check) = begin(&owner, &state, &seam, node)
+                        && let Some(check) = begin(&owner, &state, node)
                     {
                         pending.insert(node, check);
                     }
                 }
             }
-            packet = seam.recv() => {
+            packet = receive_probe(seam.as_ref()) => {
                 let Ok(packet) = packet else { return; };
-                if accept_answer(&mut pending, &packet) {
-                    continue;
-                }
                 let now = Instant::now();
                 if now.duration_since(answer_window) >= Duration::from_secs(1) {
                     answer_window = now;
                     answers = 0;
                 }
                 if answers < ANSWERS_PER_SECOND
-                    && let Some((PING, challenge)) = parse(&packet.payload)
+                    && let (Some(seam), Some((PING, challenge))) =
+                        (seam.as_ref(), parse(&packet.payload))
                 {
                     answers += 1;
-                    respond(&owner, &seam, packet.source, challenge);
+                    respond(&owner, seam, packet.source, challenge);
                 }
             }
             () = async {
@@ -135,8 +133,8 @@ async fn watch(
                     if check.until > now {
                         return true;
                     }
-                    if let Some(wake) = unanswered(&owner, &state, *node, check) {
-                        publish(&owner, &state, *node, check.generation, wake);
+                    if unanswered(&owner, &state, *node, check) {
+                        publish(&owner, &state, *node, check.generation);
                     }
                     false
                 });
@@ -145,13 +143,16 @@ async fn watch(
     }
 }
 
+/// Park the responder when the host cannot open a packet tap.
+async fn receive_probe(seam: Option<&DirectSeam>) -> io::Result<crate::seam::DirectPacket> {
+    match seam {
+        Some(seam) => seam.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// After the install deadline, check the current endpoint, including endpoints learned by roaming.
-fn begin(
-    owner: &Arc<Mutex<Owner>>,
-    state: &Arc<Mutex<State>>,
-    seam: &DirectSeam,
-    node: NodeId,
-) -> Option<Pending> {
+fn begin(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>, node: NodeId) -> Option<Pending> {
     let generation = {
         let state = lock(state);
         let pair = state.schedule.pairs.get(&node)?;
@@ -164,7 +165,7 @@ fn begin(
         }
         pair.generation
     };
-    let check = OwnerUpdater(owner.clone())
+    OwnerUpdater(owner.clone())
         .with_node(|node_owner| -> io::Result<Option<Pending>> {
             let Some(config) = node_owner.config() else {
                 return Ok(None);
@@ -186,40 +187,18 @@ fn begin(
             let Some(endpoint) = counter.endpoint.map(canonical) else {
                 return Ok(None);
             };
-            if !seam.supports(endpoint)
-                || endpoint.ip().is_loopback()
-                || counter.handshake_secs == 0
-            {
+            if endpoint.ip().is_loopback() || counter.handshake_secs == 0 {
                 return Ok(None);
             }
-            let Some(challenge) = challenge() else {
-                return Ok(None);
-            };
             Ok(Some(Pending {
                 selector: pair_selector(local_key, policy.peer.active_key()),
-                challenge,
                 endpoint,
                 generation,
+                received_bytes: counter.received_bytes,
                 until: Instant::now() + CHECK_TIME,
             }))
         })
-        .ok()??;
-    let wire = frame(PING, check.challenge);
-    for _ in 0..COPIES {
-        let _ = seam.send(check.endpoint, &wire);
-    }
-    Some(check)
-}
-
-/// Accept only the matching unpredictable challenge from the exact tuple being checked.
-fn accept_answer(pending: &mut BTreeMap<NodeId, Pending>, packet: &DirectPacket) -> bool {
-    let Some((PONG, challenge)) = parse(&packet.payload) else {
-        return false;
-    };
-    let node = pending.iter().find_map(|(node, check)| {
-        (check.challenge == challenge && check.endpoint == packet.source).then_some(*node)
-    });
-    node.is_some_and(|node| pending.remove(&node).is_some())
+        .ok()?
 }
 
 /// Kernel `WireGuard` cannot answer probes itself. `GotaTun`'s existing response path stays
@@ -247,68 +226,56 @@ fn respond(owner: &Arc<Mutex<Owner>>, seam: &DirectSeam, source: SocketAddr, cha
     }
 }
 
-/// Discard checks for replaced peers or endpoints. Unrelated incoming traffic does not
-/// prove this node's outbound direction, so only a paired response clears a check.
+/// Look for progress at the engine, after host input filtering. The packet tap may
+/// answer a peer's latency probe, but cannot establish delivery for this check.
 fn unanswered(
     owner: &Arc<Mutex<Owner>>,
     state: &Arc<Mutex<State>>,
     node: NodeId,
     check: &Pending,
-) -> Option<RelayWake> {
-    let relay = {
+) -> bool {
+    {
         let state = lock(state);
-        let pair = state.schedule.pairs.get(&node)?;
-        if pair.generation != check.generation || pair.relayed.is_some() {
-            return None;
+        if !state
+            .schedule
+            .pairs
+            .get(&node)
+            .is_some_and(|pair| pair.generation == check.generation && pair.relayed.is_none())
+        {
+            return false;
         }
-        state.relays.first()?.name.clone()
-    };
+    }
     OwnerUpdater(owner.clone())
-        .with_node(|owner| -> io::Result<Option<RelayWake>> {
+        .with_node(|owner| {
             let Some((current, policy)) = owner
                 .config()
                 .and_then(|config| allowed_peer(config, check.selector))
             else {
-                return Ok(None);
+                return Ok(false);
             };
             let counters = owner.counters()?;
             let Some(counter) = counters.get(&active_peer_key(&policy.peer)) else {
-                return Ok(None);
+                return Ok(false);
             };
-            if current != node || counter.endpoint.map(canonical) != Some(check.endpoint) {
-                return Ok(None);
-            }
-            let secret = node_pair_secret(owner)?;
-            Ok(secret
-                .token(&policy.peer.active_key(), &relay)
-                .map(|session| RelayWake {
-                    pair: check.selector,
-                    session: session.0,
-                }))
+            Ok(current == node
+                && counter.endpoint.map(canonical) == Some(check.endpoint)
+                && counter.received_bytes == check.received_bytes)
         })
-        .ok()?
+        .unwrap_or(false)
 }
 
 /// The local relay request is independent of whether the coordinator can deliver the wake.
-fn publish(
-    owner: &Arc<Mutex<Owner>>,
-    state: &Arc<Mutex<State>>,
-    node: NodeId,
-    generation: u64,
-    wake: RelayWake,
-) {
-    if let Some(sender) = &lock(state).wake_sender {
-        let _ = sender.send(wake);
-    }
+fn publish(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>, node: NodeId, generation: u64) {
     let owner = owner.clone();
     let state = state.clone();
     tokio::spawn(async move {
-        judge(
+        request_relay(
             &owner,
             &state,
             node,
             generation,
-            Some(Reason::NoDirectAnswer),
+            Reason::NoDirectAnswer,
+            true,
         )
         .await;
     });

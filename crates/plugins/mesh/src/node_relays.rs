@@ -35,8 +35,8 @@ use crate::{
     policy::model::NodeId,
     relay_list::{RelayEntry, RelayList},
     relay_path::{
-        self, DirectMove, EndpointUpdater, Event, RelayPaths, RelaySpec, RouteMtuUpdater,
-        TcpFallback, resolve_relays as resolve,
+        self, DirectMove, EndpointUpdater, Event, PublishedPath, RelayPaths, RelaySpec,
+        RouteMtuUpdater, TcpFallback, resolve_relays as resolve,
     },
 };
 #[cfg(test)]
@@ -55,12 +55,13 @@ use infraternal_plugin_relay::{
     wire::HostId,
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     io,
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex, OnceLock, RwLock},
     time::{Duration, SystemTime},
 };
+use tokio::time::Instant;
 
 /// The enrolled host leaf a node presents to relays, as DER.
 pub struct HostLeaf {
@@ -140,6 +141,45 @@ struct Role {
 struct Paths {
     running: Arc<RelayPaths>,
     specs: Vec<RelaySpec>,
+    /// Discards status notices queued by a replaced paths instance.
+    generation: u64,
+}
+
+/// Pair-local setup and registration state. A retry backoff is a timestamp, never a timer.
+struct Recovery {
+    generation: u64,
+    reason: Reason,
+    /// Whether an outbound link check needs to notify the passive peer.
+    notify: bool,
+    next_attempt: Instant,
+    delay: Duration,
+    endpoint: Option<SocketAddr>,
+    path: PublishedPath,
+}
+
+impl Recovery {
+    /// Record the intent to use a relay without changing the selected carrier.
+    fn new(generation: u64, reason: Reason, notify: bool) -> Self {
+        Self {
+            generation,
+            reason,
+            notify,
+            next_attempt: Instant::now(),
+            delay: Duration::from_millis(250),
+            endpoint: None,
+            path: PublishedPath::Pending,
+        }
+    }
+
+    /// Admit at most one attempt in each backoff window, capped at four seconds.
+    fn attempt(&mut self, now: Instant) -> bool {
+        if self.path != PublishedPath::Pending || now < self.next_attempt {
+            return false;
+        }
+        self.next_attempt = now + self.delay;
+        self.delay = (self.delay * 2).min(Duration::from_secs(4));
+        true
+    }
 }
 
 /// Everything behind the manager's one lock (never held across an `.await`).
@@ -152,8 +192,8 @@ struct State {
     pending_relays: Option<Vec<RelayEntry>>,
     role: Option<Role>,
     paths: Option<Paths>,
-    /// The relay each relayed pair uses now, by pair label, from the paths' events.
-    active: HashMap<HostId, Option<usize>>,
+    /// Relay requests and their shim registrations, keyed by installed peer.
+    recovery: BTreeMap<NodeId, Recovery>,
     schedule: Schedule,
     /// One Link request per pair and configuration generation.
     attaching: BTreeMap<NodeId, u64>,
@@ -196,10 +236,9 @@ impl State {
     /// Reserves paths for a queued replacement or the first pair that needs one.
     fn begin_paths(&mut self, credentials: CredentialSource) -> Option<PathsStart> {
         let wanted = self
-            .schedule
-            .pairs
+            .recovery
             .values()
-            .any(|pair| pair.relayed.is_some());
+            .any(|pair| pair.path == PublishedPath::Pending);
         let replace =
             std::mem::take(&mut self.starting) && (self.paths.is_some() || !self.relays.is_empty());
         let first = self.paths.is_none()
@@ -612,7 +651,7 @@ impl RelayManager {
                 for pair in state.schedule.pairs.values_mut() {
                     pair.relayed = None;
                 }
-                state.active.clear();
+                state.recovery.clear();
             }
         }
         let pending: Vec<(NodeId, u64, Duration)> = if first_relays {
@@ -648,7 +687,7 @@ impl RelayManager {
             state.paths_starting = None;
             state.starting = false;
             state.schedule.pairs.clear();
-            state.active.clear();
+            state.recovery.clear();
             state.direct_answers = None;
             #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
             {
@@ -669,9 +708,6 @@ impl RelayManager {
         {
             let mut state = lock(&self.state);
             state.request_replacement();
-            if state.paths.is_some() {
-                state.active.clear();
-            }
         }
         self.start_paths();
     }
@@ -851,6 +887,9 @@ impl RelayManager {
             let changes = state
                 .schedule
                 .apply(config, started, SystemTime::now(), counters);
+            for node in &changes.released {
+                state.recovery.remove(node);
+            }
             (listed, changes)
         };
         #[cfg(target_os = "linux")]
@@ -936,15 +975,9 @@ impl RelayManager {
             .iter()
             .filter_map(|(node, pair)| {
                 let reason = pair.relayed?;
-                let via = state
-                    .active
-                    .get(&label(*node))
-                    .copied()
-                    .flatten()
-                    .and_then(|index| {
-                        let running = &state.paths.as_ref()?.running;
-                        names.get(running.relay_index(index)).copied()
-                    });
+                let paths = state.paths.as_ref()?;
+                let (slot, _) = paths.running.active_carrier(label(*node))?;
+                let via = names.get(paths.running.relay_index(slot)).copied();
                 Some(serde_json::json!({
                     "node": node.0,
                     "via": via,
@@ -1002,7 +1035,7 @@ struct PathsStart {
 
 /// Whether the relay paths should start now, and with what.
 ///
-/// They start only once some pair needs a relay (a pair marked relayed), and are replaced
+/// They start only once some pair requests a relay, and are replaced
 /// when the list changed while they run. A node whose pairs all go direct never connects to
 /// a relay, so it pays no keep-alive wakeups (D81); the first relayed pair waits one QUIC
 /// handshake more after its 5.5 s deadline. The slow-keep-alive home relay (D402 Q5) replaces
@@ -1142,43 +1175,40 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
         tracing::warn!("relay: the relay paths could not start");
         return;
     };
-    // A retiring list and the publication compete under the same state lock.
-    let publication = {
+    let paths = Arc::new(paths);
+    let rejudge = {
         let mut locked = lock(&state);
         if locked.matches_start(generation, &relays) {
             locked.paths = Some(Paths {
-                running: Arc::new(paths),
+                running: paths.clone(),
                 specs,
+                generation,
             });
-            // Waiting pairs keep their deadline tasks. Rejudge pairs that already failed.
-            Ok(take_rejudges(&mut locked))
+            Some(take_rejudges(&mut locked))
         } else {
-            Err(paths)
+            None
         }
     };
-    let rejudge = match publication {
-        Ok(rejudge) => rejudge,
-        Err(retired) => {
-            retired.close().await;
-            return;
-        }
+    // A newer start began meanwhile: it owns the paths, so these close again.
+    let Some(rejudge) = rejudge else {
+        paths.shutdown(false).await;
+        return;
     };
-    for (node, pair_generation, reason) in rejudge {
+    for (node, pair_generation, _) in rejudge {
         let owner = owner.clone();
         let state = state.clone();
         spawn(async move {
-            judge(&owner, &state, node, pair_generation, Some(reason)).await;
+            attach_relay(&owner, &state, node, pair_generation).await;
         });
     }
     let events_state = state.clone();
     spawn(async move {
         while let Some(event) = queue.recv().await {
-            let mut state = lock(&events_state);
-            if state.paths_generation != generation {
-                break;
-            }
-            if let Event::Active { peer, relay } = event {
-                state.active.insert(peer, relay);
+            if let Event::Active { peer, .. } = event {
+                let node = NodeId(u64::from_be_bytes(std::array::from_fn(|index| {
+                    peer.0[8 + index]
+                })));
+                refresh_path(&mut lock(&events_state), node, generation);
             }
         }
     });
@@ -1206,7 +1236,7 @@ async fn judge(
     generation: u64,
     reason: Option<Reason>,
 ) {
-    let (pair, paths) = {
+    let pair = {
         let state = lock(state);
         let Some(pair) = state
             .schedule
@@ -1219,10 +1249,7 @@ async fn judge(
         if pair.relayed.is_some() {
             return;
         }
-        (
-            pair.clone(),
-            state.paths.as_ref().map(|paths| paths.running.clone()),
-        )
+        pair.clone()
     };
     let failed = reason.is_some() || {
         let mut owner = lock(owner);
@@ -1237,18 +1264,158 @@ async fn judge(
     if !failed {
         return;
     }
-    let reason = reason.unwrap_or(Reason::NoHandshake);
-    let Some(paths) = paths else {
-        // No relay connection yet: this pair is the first that needs one. Mark it, start the
-        // paths, and they relay it as soon as they run (see `run_paths`).
-        if let Some(entry) = lock(state)
+    request_relay(
+        owner,
+        state,
+        node,
+        generation,
+        reason.unwrap_or(Reason::NoHandshake),
+        false,
+    )
+    .await;
+}
+
+/// Record a failed link check or install deadline, then try setup once.
+async fn request_relay(
+    owner: &Arc<Mutex<Owner>>,
+    state: &Arc<Mutex<State>>,
+    node: NodeId,
+    generation: u64,
+    reason: Reason,
+    notify: bool,
+) {
+    let notify = {
+        let mut state = lock(state);
+        if state.relays.is_empty()
+            || state.attaching.contains_key(&node)
+            || !state
+                .schedule
+                .pairs
+                .get(&node)
+                .is_some_and(|pair| pair.generation == generation && pair.relayed.is_none())
+        {
+            return;
+        }
+        let request = state
+            .recovery
+            .entry(node)
+            .or_insert_with(|| Recovery::new(generation, reason, notify));
+        if request.generation != generation || request.path == PublishedPath::Direct {
+            *request = Recovery::new(generation, reason, notify);
+        }
+        request.notify |= notify;
+        if !request.attempt(Instant::now()) {
+            return;
+        }
+        request.notify
+    };
+    #[cfg(target_os = "linux")]
+    if notify {
+        notify_peer(owner, state, node, generation);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = notify;
+    attach_relay(owner, state, node, generation).await;
+}
+
+/// Rebuild the notice from the current configuration and relay list on each attempt.
+#[cfg(target_os = "linux")]
+fn notify_peer(owner: &Arc<Mutex<Owner>>, state: &Mutex<State>, node: NodeId, generation: u64) {
+    let (sender, relay) = {
+        let state = lock(state);
+        let (Some(sender), Some(relay)) = (&state.wake_sender, state.relays.first()) else {
+            return;
+        };
+        (sender.clone(), relay.name.clone())
+    };
+    let wake = OwnerUpdater(owner.clone()).with_node(|owner| {
+        let config = owner.config().ok_or(io::ErrorKind::NotConnected)?;
+        let local_key = config.local_key.ok_or(io::ErrorKind::NotConnected)?;
+        let policy = config
+            .peers
+            .get(&node)
+            .filter(|policy| policy.has_network_access())
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        let key = policy.peer.active_key();
+        let secret = node_pair_secret(owner)?;
+        let token = secret
+            .token(&key, &relay)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(infraternal_protocol::RelayWake {
+            pair: infraternal_mesh_node::relay_wake::pair_selector(local_key, key),
+            session: token.0,
+        })
+    });
+    if let Ok(wake) = wake
+        && lock(state)
             .schedule
             .pairs
-            .get_mut(&node)
-            .filter(|entry| entry.generation == generation)
-        {
-            entry.relayed = Some(reason);
+            .get(&node)
+            .is_some_and(|pair| pair.generation == generation)
+    {
+        let _ = sender.send(wake);
+    }
+}
+
+/// Advance pending work on an outbound sample. The backoff sets a time for
+/// the next eligible sample, so an idle pair never wakes to retry.
+#[cfg(target_os = "linux")]
+fn retry_on_traffic(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>, node: NodeId) -> bool {
+    let attempt = {
+        let mut state = lock(state);
+        let paths_generation = state.paths_generation;
+        refresh_path(&mut state, node, paths_generation);
+        let Some(request) = state.recovery.get(&node) else {
+            return false;
+        };
+        if request.path == PublishedPath::Direct {
+            return false;
         }
+        (request.path == PublishedPath::Pending && Instant::now() >= request.next_attempt)
+            .then_some((request.generation, request.reason))
+    };
+    if let Some((generation, reason)) = attempt {
+        let owner = owner.clone();
+        let state = state.clone();
+        spawn(async move {
+            request_relay(&owner, &state, node, generation, reason, false).await;
+        });
+    }
+    true
+}
+
+/// Start paths if needed, or register the pair with the current instance.
+async fn attach_relay(
+    owner: &Arc<Mutex<Owner>>,
+    state: &Arc<Mutex<State>>,
+    node: NodeId,
+    generation: u64,
+) {
+    let (peer, paths) = {
+        let state = lock(state);
+        let Some(pair) = state
+            .schedule
+            .pairs
+            .get(&node)
+            .filter(|pair| pair.generation == generation)
+        else {
+            return;
+        };
+        if pair.relayed.is_some()
+            || !state.recovery.get(&node).is_some_and(|request| {
+                request.generation == pair.generation && request.path == PublishedPath::Pending
+            })
+        {
+            return;
+        }
+        let paths = state
+            .paths
+            .as_ref()
+            .filter(|paths| paths.generation == state.paths_generation)
+            .map(|paths| paths.running.clone());
+        (pair.peer.clone(), paths)
+    };
+    let Some(paths) = paths else {
         start_paths_now(owner.clone(), state.clone());
         return;
     };
@@ -1272,16 +1439,13 @@ async fn judge(
     };
     let mut updater = OwnerUpdater(owner.clone());
     match paths
-        .relay_with_endpoint(&mut updater, label(node), &pair.peer)
+        .relay_with_endpoint(&mut updater, label(node), &peer)
         .await
     {
         Ok(endpoint) => {
-            if !mark_relayed_if_current(&paths, state, node, generation, endpoint, reason).await {
-                return;
-            }
-            tracing::info!(because = reason.sentence(), "relay: pair relayed");
+            record_registration(&paths, state, node, generation, endpoint).await;
         }
-        Err(error) => tracing::warn!(kind = ?error.kind(), "relay: could not relay the pair"),
+        Err(error) => tracing::warn!(kind = ?error.kind(), "relay: could not set up the pair"),
     }
 }
 
@@ -1301,49 +1465,98 @@ impl Drop for Attaching<'_> {
     }
 }
 
-/// Take only already-failed pairs when relay paths are replaced; their original deadline tasks
-/// remain the only timers for every pair that has not failed yet.
+/// Carry failed pairs across replacements without rearming their install deadlines.
 fn take_rejudges(state: &mut State) -> Vec<(NodeId, u64, Reason)> {
+    state.recovery.retain(|node, request| {
+        request.path != PublishedPath::Direct
+            && state
+                .schedule
+                .pairs
+                .get(node)
+                .is_some_and(|pair| pair.generation == request.generation)
+    });
     state
         .schedule
         .pairs
         .iter_mut()
         .filter_map(|(node, pair)| {
-            pair.relayed
-                .take()
-                .map(|reason| (*node, pair.generation, reason))
+            if let Some(reason) = pair.relayed.take() {
+                state
+                    .recovery
+                    .entry(*node)
+                    .or_insert_with(|| Recovery::new(pair.generation, reason, false));
+            }
+            let request = state.recovery.get_mut(node)?;
+            request.endpoint = None;
+            request.path = PublishedPath::Pending;
+            Some((*node, pair.generation, request.reason))
         })
         .collect()
 }
 
-/// Record a completed relay setup, or remove its shim if configuration replaced that pair while
-/// the async setup was in flight.
-async fn mark_relayed_if_current(
+/// Record the shim identity so late events cannot change a replacement pair.
+async fn record_registration(
     paths: &RelayPaths,
-    state: &Arc<Mutex<State>>,
+    state: &Mutex<State>,
     node: NodeId,
     generation: u64,
     endpoint: SocketAddr,
-    reason: Reason,
-) -> bool {
+) {
     let current = {
         let mut state = lock(state);
-        if let Some(pair) = state
-            .schedule
-            .pairs
-            .get_mut(&node)
-            .filter(|pair| pair.generation == generation)
-        {
-            pair.relayed.get_or_insert(reason);
-            true
-        } else {
-            false
+        let paths_generation = state.paths_generation;
+        let paths_match = state.paths.as_ref().is_some_and(|current| {
+            current.generation == paths_generation && std::ptr::eq(current.running.as_ref(), paths)
+        });
+        match state.recovery.get_mut(&node) {
+            Some(request) if paths_match && request.generation == generation => {
+                request.endpoint = Some(endpoint);
+                // A link can publish while the registration future is still returning.
+                refresh_path(&mut state, node, paths_generation);
+                true
+            }
+            _ => false,
         }
     };
     if !current {
         paths.release_if(label(node), endpoint).await;
     }
-    current
+}
+
+/// Apply live path state only for the current paths instance and pair registration.
+fn refresh_path(state: &mut State, node: NodeId, paths_generation: u64) {
+    let Some(paths) = state.paths.as_ref().filter(|paths| {
+        paths.generation == paths_generation && state.paths_generation == paths_generation
+    }) else {
+        return;
+    };
+    let Some(request) = state.recovery.get_mut(&node) else {
+        return;
+    };
+    let Some(pair) = state
+        .schedule
+        .pairs
+        .get_mut(&node)
+        .filter(|pair| pair.generation == request.generation)
+    else {
+        return;
+    };
+    let Some(path) = request
+        .endpoint
+        .and_then(|endpoint| paths.running.published_path(label(node), endpoint))
+    else {
+        return;
+    };
+    if request.path != path
+        && let PublishedPath::Relay(_) = path
+    {
+        tracing::info!(because = request.reason.sentence(), "relay: pair linked");
+    }
+    request.path = path;
+    pair.relayed = match path {
+        PublishedPath::Relay(_) => Some(request.reason),
+        PublishedPath::Direct | PublishedPath::Pending => None,
+    };
 }
 
 /// Run `future` on the runtime of the task calling it (always the relay runtime here).
@@ -1596,7 +1809,9 @@ mod mesh_down_review_tests {
                     generation: 3,
                 },
             );
-            state.active.insert(label(NodeId(1)), Some(0));
+            state
+                .recovery
+                .insert(NodeId(1), Recovery::new(3, Reason::NoHandshake, false));
             state.starting = true;
         }
 
@@ -1605,7 +1820,7 @@ mod mesh_down_review_tests {
         let manager = plugin.relays.as_ref().expect("relay manager");
         let state = lock(&manager.state);
         assert!(state.schedule.pairs.is_empty());
-        assert!(state.active.is_empty());
+        assert!(state.recovery.is_empty());
         assert!(!state.starting);
     }
 
@@ -1732,9 +1947,7 @@ mod stale_relay_path_review_tests {
             .unwrap();
         let state = Arc::new(Mutex::new(State::default()));
 
-        assert!(
-            !mark_relayed_if_current(&paths, &state, node, 9, local, Reason::NoHandshake).await
-        );
+        record_registration(&paths, &state, node, 9, local).await;
         assert!(!paths.has_registered_peer_for_test(host));
         paths.shutdown(false).await;
     }

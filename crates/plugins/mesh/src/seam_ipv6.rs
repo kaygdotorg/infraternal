@@ -30,19 +30,11 @@ impl DirectSeam {
     /// Open the two filtered sockets before any application traffic is sampled.
     pub(crate) fn open(port: u16) -> io::Result<Self> {
         const MAGIC: [u8; 4] = [PING, 0, 0, 0];
-        const MASK: u32 = 0xfeff_ffff;
+        const MASK: u32 = u32::MAX;
         Ok(Self {
             v4: Seam::open_for(port, MAGIC, MASK)?,
             v6: V6::open(port, MAGIC, MASK).ok(),
         })
-    }
-
-    /// Whether this direct socket can represent the active endpoint.
-    pub(crate) fn supports(&self, destination: SocketAddr) -> bool {
-        match destination {
-            SocketAddr::V4(_) => true,
-            SocketAddr::V6(destination) => self.v6.is_some() && destination.scope_id() == 0,
-        }
     }
 
     /// Send one probe over the same underlay tuple as the installed mesh peer.

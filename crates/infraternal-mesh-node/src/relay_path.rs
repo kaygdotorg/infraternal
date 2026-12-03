@@ -266,6 +266,17 @@ pub enum Event {
     },
 }
 
+/// The established path of one registered shim, or a setup still in progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishedPath {
+    /// There is no active relay link or confirmed direct path yet.
+    Pending,
+    /// This pair has proven its direct endpoint.
+    Direct,
+    /// The slot of the relay link published to the packet path.
+    Relay(usize),
+}
+
 /// Watches one connection's application-payload limit and reports changed inner route budgets.
 #[derive(Default)]
 struct RelayMtuTracker {
@@ -549,6 +560,8 @@ struct Peer {
     /// Serializes MTU route writes and invalidates results from an older selected path.
     route_mtu_generation: Mutex<u64>,
     active: RwLock<Option<(Arc<Live>, LinkId)>>,
+    /// The selected relay has been installed in the engine.
+    relay_ready: AtomicBool,
     /// Limits concurrent route refreshes after an oversized relay packet.
     refreshing_route_mtu: std::sync::atomic::AtomicBool,
     /// Milliseconds since [`Shared::epoch`] before which no probe round starts. Read on every
@@ -1836,6 +1849,16 @@ impl RelayPaths {
                 && existing_addresses == expected_addresses
                 && on_direct == standby
             {
+                // A previous request can fail before it reaches the relay. Retry
+                // at the caller's next opportunity without replacing the shim.
+                if !standby {
+                    request_everywhere(&self.shared, &existing).await;
+                    let needs_endpoint = read(&existing.active).is_some()
+                        && !existing.relay_ready.load(Ordering::Acquire);
+                    if needs_endpoint {
+                        publish(&self.shared, &existing, true).await;
+                    }
+                }
                 return existing.socket.local_addr();
             }
             self.release_locked(peer).await;
@@ -1880,6 +1903,7 @@ impl RelayPaths {
             route_mtu_generation: Mutex::new(0),
             state: Mutex::new(state),
             active: RwLock::new(None),
+            relay_ready: AtomicBool::new(false),
             refreshing_route_mtu: std::sync::atomic::AtomicBool::new(false),
             next_round_ms: AtomicU64::new(0),
             received_us: (0..relays).map(|_| AtomicU64::new(0)).collect(),
@@ -2079,6 +2103,33 @@ impl RelayPaths {
         let active = read(&peers.get(&peer)?.active);
         let (live, _) = active.as_ref()?;
         Some((live.index, live.client.transport()))
+    }
+
+    /// Read the live decision for the caller's shim, rejecting stale registrations.
+    #[must_use]
+    pub fn published_path(&self, peer: HostId, endpoint: SocketAddr) -> Option<PublishedPath> {
+        let peers = read(&self.shared.peers);
+        let shim = peers.get(&peer)?;
+        if shim.socket.local_addr().ok()? != endpoint {
+            return None;
+        }
+        let active = read(&shim.active).as_ref().map(|(live, _)| live.index);
+        if let Some(slot) = active {
+            return Some(if shim.relay_ready.load(Ordering::Acquire) {
+                PublishedPath::Relay(slot)
+            } else {
+                PublishedPath::Pending
+            });
+        }
+        let direct = lock(&shim.state)
+            .direct
+            .as_ref()
+            .is_some_and(PairDirectState::confirmed_direct);
+        Some(if direct {
+            PublishedPath::Direct
+        } else {
+            PublishedPath::Pending
+        })
     }
 
     /// The median end-to-end round trip of `peer`'s link on each relay, by relay index:
@@ -2889,7 +2940,7 @@ async fn request_everywhere(shared: &Arc<Shared>, peer: &Arc<Peer>) {
         }
     }
     for index in 0..shared.relays.len() {
-        let Some(live) = live(shared, index) else {
+        let Some(connection) = live(shared, index) else {
             continue;
         };
         let send = {
@@ -2902,8 +2953,14 @@ async fn request_everywhere(shared: &Arc<Shared>, peer: &Arc<Peer>) {
             }
             send
         };
-        if send {
-            let _ = live.client.link(peer.tokens[index]).await;
+        if send
+            && connection.client.link(peer.tokens[index]).await.is_err()
+            && live(shared, index).is_some_and(|current| Arc::ptr_eq(&connection, &current))
+        {
+            let mut state = lock(&peer.state);
+            if state.links[index].is_none() {
+                state.requested[index] = false;
+            }
         }
     }
 }
@@ -2988,7 +3045,8 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
         (None, None) => turn.direct == proof_token,
         _ => false,
     };
-    if unchanged {
+    let retry_preparation = linked && prepare && !peer.relay_ready.load(Ordering::Acquire);
+    if unchanged && !retry_preparation {
         return;
     }
     turn.direct = proof_token;
@@ -2996,6 +3054,9 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
     peer.end_proof();
     let was_linked = read(&peer.active).is_some();
     let prepare_relay = linked && (prepare || !was_linked);
+    if !linked || prepare_relay {
+        peer.relay_ready.store(false, Ordering::Release);
+    }
     if !linked || prepare_relay {
         turn.relay_start = turn.relay_start.wrapping_add(1);
     }
@@ -3099,7 +3160,20 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
                 peer.engine_write(move || prepare_handshake()).await,
                 Some(Ok(()))
             );
-            if !prepared || !initiates {
+            if !prepared {
+                return;
+            }
+            if let Some((live, _)) = peer.current_relay() {
+                peer.relay_ready.store(true, Ordering::Release);
+                emit(
+                    &shared,
+                    Event::Active {
+                        peer: peer.host,
+                        relay: Some(live.index),
+                    },
+                );
+            }
+            if !initiates {
                 return;
             }
             drop(turn);
@@ -3192,6 +3266,13 @@ fn await_proof(shared: &Arc<Shared>, peer: &Arc<Peer>, token: ProofToken, proof:
             None => lock(&peer.state).supersede_direct_proof(token),
         };
         match outcome {
+            ProofOutcome::Proven => emit(
+                &shared,
+                Event::Active {
+                    peer: peer.host,
+                    relay: None,
+                },
+            ),
             ProofOutcome::Rejected { left_direct: true } => {
                 tracing::warn!("A direct path answered probes but no handshake; back to the relay");
                 settle(&shared, &peer).await;
