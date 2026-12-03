@@ -248,7 +248,7 @@ mod tests {
         let generation = store.generation();
         let mut a = store.changes.subscribe("a");
         let b = store.changes.subscribe("b");
-        let dek = AccountDek::generate();
+        let dek = AccountDek::generate().unwrap();
         let key = WorkspaceKey::new("a", &dek).unwrap();
         let one = key.seal(None, b"one").unwrap();
         let two = key.seal(None, b"two").unwrap();
