@@ -60,9 +60,9 @@ async function openProduct(request: boolean): Promise<void> {
 }
 
 /** Close peers synchronously before saving a new profile state. */
-function stopTerminals(id?: string): void {
+function stopTerminals(id?: string | readonly string[]): void {
   for (const [stop, profile] of terminals) {
-    if (id === undefined || id === profile) stop();
+    if (id === undefined || (typeof id === "string" ? id === profile : id.includes(profile))) stop();
   }
 }
 
@@ -82,7 +82,10 @@ async function control(message: Request, receipt?: EnrollmentReceipt): Promise<u
     case "signed-out": {
       // An ID-less stop can arrive after this enrollment committed but before
       // the app received its ID. Match only the generation observed by the stop.
-      const matches = message.id === profile?.id ||
+      const matchesStored = message.ids
+        ? profile?.id !== undefined && message.ids.includes(profile.id)
+        : message.id === profile?.id;
+      const matches = matchesStored ||
         (receipt && profile && profile.publicKey === receipt.publicKey &&
           (profile.id === undefined || profile.id === receipt.id));
       if (message.type === "signed-out") {
@@ -266,12 +269,16 @@ function accept(port: Port): void {
     let stoppedReceipt: EnrollmentReceipt | undefined;
     if (request.type === "pause" || request.type === "signed-out") {
       const pending = enrollment;
-      if (pending && (request.id === undefined || request.id === pending.receipt?.id)) {
+      const pendingId = pending?.receipt?.id;
+      const target = request.ids ?? request.id;
+      const matchesPending = target === undefined || (pendingId !== undefined &&
+        (typeof target === "string" ? target === pendingId : target.includes(pendingId)));
+      if (pending && matchesPending) {
         // A product tab can stop its own enrollment by the prepared ID before commit.
         stoppedReceipt = pending.receipt;
         pending.controller.abort();
       }
-      const id = request.id ?? stoppedReceipt?.id;
+      const id = target ?? stoppedReceipt?.id;
       if (id !== undefined) stopTerminals(id);
     }
     holdLane = true;

@@ -8,6 +8,9 @@ export const EXTENSION_CHANNEL = "infraternal-browser-peer";
 /** Upper bound for the binary mux frame, including its two unsigned varint headers. */
 const MAX_MUX_BYTES = MAX_FRAME_LEN + 10;
 
+/** One logout can name at most the server's full profile registry. */
+const MAX_REVOKED_PROFILES = 64;
+
 /** An opaque scoped admission ticket received by the product from the signed-in server. */
 export const isTicket = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9_-]{32,1024}$/.test(value);
@@ -36,7 +39,8 @@ export const record = (value: unknown): Record<string, unknown> | undefined =>
 /** The first message on a product port. Rebuild it before crossing into the extension. */
 export type Request =
   | { type: "status" | "identity" }
-  | { type: "pause" | "signed-out"; id?: string }
+  | { type: "pause" | "signed-out"; id?: string; ids?: never }
+  | { type: "signed-out"; ids: readonly string[]; id?: never }
   | { type: "resume"; id: string }
   | { type: "redeem"; ticket: string }
   | { type: "open"; id: string; ticket: string };
@@ -50,6 +54,13 @@ export function readRequest(value: unknown): Request | undefined {
       return { type: input.type };
     case "pause":
     case "signed-out":
+      if (input.ids !== undefined) {
+        if (input.type === "signed-out" && input.id === undefined && Array.isArray(input.ids) &&
+          input.ids.length > 0 && input.ids.length <= MAX_REVOKED_PROFILES && input.ids.every(isProfileId)) {
+          return { type: "signed-out", ids: input.ids.slice() };
+        }
+        return;
+      }
       if (input.id === undefined) return { type: input.type };
       if (isProfileId(input.id)) return { type: input.type, id: input.id };
       return;

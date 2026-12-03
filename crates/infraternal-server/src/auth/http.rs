@@ -1264,8 +1264,10 @@ async fn execute(
                 return Err(Error::Denied);
             }
             let selected = super::cookies::session(headers).map(|cookie| cookie.token);
-            auth.logout_presented(selected, &tokens).await?;
-            let mut response = Json(json!({"ok":true})).into_response();
+            let extension_profile_ids = auth.logout_presented(selected, &tokens).await?;
+            let mut response =
+                Json(json!({"ok":true, "extension_profile_ids": extension_profile_ids}))
+                    .into_response();
             retire_observed(
                 &mut response,
                 super::cookies::observed_session_names(headers),

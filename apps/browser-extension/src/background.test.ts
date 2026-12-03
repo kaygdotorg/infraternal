@@ -205,6 +205,20 @@ test("a matching account-side unlink clears local authority so the installation 
   expect(stored).toEqual(key);
 });
 
+test("account sign-out from an unrelated tab clears only a profile named by the server", async () => {
+  const active = { ...key, id: profileId, paused: false };
+  stored = active;
+  const foreign = port();
+  foreign.send({ type: "signed-out", ids: ["o".repeat(43)] });
+  expect(await foreign.response).toEqual({ type: "result", result: {} });
+  expect(stored).toEqual(active);
+
+  const signedOut = port();
+  signedOut.send({ type: "signed-out", ids: ["o".repeat(43), profileId] });
+  expect(await signedOut.response).toEqual({ type: "result", result: {} });
+  expect(stored).toBeUndefined();
+});
+
 test("a large approval reply cannot become a profile", async () => {
   const tab = port();
   tab.send({ type: "redeem", ticket });

@@ -57,6 +57,52 @@ async function reloadStaysSignedOut(page: Page): Promise<void> {
   await expect(page.locator(".ui-window, #sidebar")).toHaveCount(0);
 }
 
+for (const entry of ["second tab", "reload"] as const) {
+  test(`extension profile sign-out from a ${entry} uses the server's scoped IDs`, async ({ context, page }) => {
+    const profile = "p".repeat(43);
+    const unrelated = "u".repeat(43);
+    await context.addInitScript(() => {
+      // Simulate the extension-owned profile store shared by both page documents.
+      window.addEventListener("message", ({ source, origin, data, ports }) => {
+        if (source !== window || origin !== location.origin || data?.channel !== "infraternal-browser-peer") return;
+        if (data.request?.type !== "signed-out" || !ports[0]) return;
+        localStorage.setItem("test-extension-stop", JSON.stringify(data.request.ids ?? []));
+        for (const id of data.request.ids ?? []) localStorage.removeItem(`test-extension-profile:${id}`);
+        ports[0].postMessage({ type: "result", result: {} });
+        ports[0].close();
+      });
+    });
+    await open(page);
+    await page.evaluate(([selected, other]) => {
+      localStorage.setItem(`test-extension-profile:${selected}`, "enabled");
+      localStorage.setItem(`test-extension-profile:${other}`, "enabled");
+    }, [profile, unrelated]);
+    const signingOut = entry === "second tab" ? await context.newPage() : page;
+    try {
+      if (entry === "reload") await signingOut.reload();
+      else await open(signingOut);
+      await expect(signingOut.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
+      await signingOut.route("**/auth/logout", async (route) => {
+        const result = await route.fetch();
+        await route.fulfill({ response: result, json: { ok: true, extension_profile_ids: [profile] } });
+      });
+      await signingOut.keyboard.press("Control+Shift+K");
+      await signingOut.locator("#palette-input").fill("sign out");
+      await signingOut.keyboard.press("Enter");
+      await confirm(signingOut).getByRole("button", { name: "Sign out" }).click();
+      await expectSignedOut(signingOut);
+      const stored = await signingOut.evaluate(([selected, other]) => ({
+        request: localStorage.getItem("test-extension-stop"),
+        selected: localStorage.getItem(`test-extension-profile:${selected}`),
+        other: localStorage.getItem(`test-extension-profile:${other}`),
+      }), [profile, unrelated]);
+      expect(stored).toEqual({ request: JSON.stringify([profile]), selected: null, other: "enabled" });
+    } finally {
+      if (signingOut !== page) await signingOut.close();
+    }
+  });
+}
+
 test("profile pill: a menu with Settings and Sign out; the confirmation asks once and signs out", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const live = trackSockets(page);

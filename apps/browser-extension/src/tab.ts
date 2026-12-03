@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Product-side bridge for a terminal action on a signed-in, visible tab. */
-import { EXTENSION_CHANNEL, isMuxBuffer, isProfileId, record, type Request } from "./channel";
+import { EXTENSION_CHANNEL, isMuxBuffer, isProfileId, readRequest, record, type Request } from "./channel";
 
 /** Configuration and account actions available through the browser profile. */
 export type ProfileRequest = Exclude<Request, { type: "open" }>;
@@ -17,8 +17,11 @@ function requestPort(request: Request): MessagePort {
 
 /** Run an explicit profile action with a deadline for tabs without the extension content script. */
 export function requestBrowserProfile(request: ProfileRequest): Promise<unknown> {
-  const scoped = (request.type === "pause" || request.type === "signed-out") &&
-    request.id === undefined && enrollmentReceipt ? { ...request, id: enrollmentReceipt } : request;
+  let scoped = request;
+  if ((request.type === "pause" || request.type === "signed-out") &&
+    request.ids === undefined && request.id === undefined && enrollmentReceipt) {
+    scoped = { ...request, id: enrollmentReceipt };
+  }
   const port = requestPort(scoped);
   return new Promise((resolve, reject) => {
     // This one-shot deadline exists only while a user action is waiting for its response.
@@ -38,11 +41,18 @@ export function requestBrowserProfile(request: ProfileRequest): Promise<unknown>
         enrollmentReceipt = message.id;
         port.postMessage({ type: "confirm", id: message.id });
       } else if (message?.type === "result") {
-        if (scoped.type === "signed-out" && scoped.id === enrollmentReceipt) enrollmentReceipt = undefined;
+        if (scoped.type === "signed-out" && enrollmentReceipt &&
+          (scoped.id === enrollmentReceipt || scoped.ids?.includes(enrollmentReceipt))) enrollmentReceipt = undefined;
         finish(undefined, message.result);
       } else finish(new Error("Browser profile action refused"));
     };
   });
+}
+
+/** Revoke exactly the installations named in the server's committed logout reply. */
+export async function revokeSignedOutBrowserProfiles(ids: unknown): Promise<void> {
+  const request = readRequest({ type: "signed-out", ids });
+  if (request?.type === "signed-out" && request.ids) await requestBrowserProfile(request);
 }
 
 /** Open the extension's binary mux channel. A close event follows refusal, worker eviction, or pause. */

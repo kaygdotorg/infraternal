@@ -67,15 +67,22 @@ struct Profile {
 }
 
 impl Profiles {
-    /// Remove pending and completed grants after the matching sign-out commits.
-    pub(super) fn revoke_session(&self, hash: &str) {
+    /// Remove pending and completed grants and return the profile IDs from this session.
+    pub(super) fn revoke_session(&self, hash: &str) -> Vec<String> {
         let mut grants = self.0.lock().unwrap();
         grants
             .approvals
             .retain(|_, grant| grant.session.hash != hash);
-        grants
-            .profiles
-            .retain(|_, profile| profile.session.hash != hash);
+        let mut revoked = Vec::new();
+        grants.profiles.retain(|id, profile| {
+            if profile.session.hash == hash {
+                revoked.push(id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        revoked
     }
 }
 
@@ -404,7 +411,7 @@ mod tests {
 
     #[tokio::test]
     async fn profile_proof_is_one_use_and_sign_out_revokes_pending_and_active_profiles() {
-        let (auth, token, web, observer) = fixture().await;
+        let (auth, _, web, observer) = fixture().await;
         let app = crate::runtime::test_auth_admission_router(auth.clone());
         let key = Ed25519KeyPair::from_seed_unchecked(&[23; 32]).unwrap();
         let body = json!({"public_key": B64.encode(key.public_key().as_ref())}).to_string();
@@ -493,8 +500,27 @@ mod tests {
         )
         .await;
         let pending = field(post(&app, "approve", &web, &body).await, "ticket").await;
+        let other_ticket = field(post(&app, "approve", &observer, &body).await, "ticket").await;
+        let other_id = field(
+            post(&app, "redeem", &signed(&other_ticket, &body), &body).await,
+            "id",
+        )
+        .await;
 
-        auth.logout(&token).await.unwrap();
+        let logout = send(&app, "/auth/logout", &web, "{}", true).await;
+        assert_eq!(logout.status(), StatusCode::OK);
+        let response: Value =
+            serde_json::from_slice(&to_bytes(logout.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(
+            response["extension_profile_ids"],
+            json!([active_id]),
+            "logout must report only the profiles whose cookie sessions it revoked"
+        );
+        let other_body = json!({ "id": other_id }).to_string();
+        assert_eq!(
+            post(&app, "status", &observer, &other_body).await.status(),
+            StatusCode::OK
+        );
         assert_eq!(
             post(&app, "redeem", &signed(&pending, &body), &body)
                 .await
