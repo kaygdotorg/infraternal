@@ -35,6 +35,8 @@ import { SynchronizedOutput } from "./synchronized-output";
 let remoteCopyCount = 0;
 /** The relay keeps 64 KiB of this opening grant for a key-triggered repaint. */
 const INITIAL_CREDIT = 1024 * 1024 + 64 * 1024;
+/** A background task parses at most one raw slice before yielding to other work. */
+const HIDDEN_OUTPUT_SLICE = 64 * 1024;
 const INPUT_QUEUE_LIMIT = 1024 * 1024;
 const INPUT_RESUME_GUARD = 16 * 1024;
 const INPUT_FRAME_LIMIT = 16 * 1024;
@@ -347,7 +349,10 @@ export class TerminalClient {
   private parsedOutputVersion = 0;
   private renderedOutputVersion = 0;
   /** A release-frame render may complete Ghostty's queued callback after drawing it in that same frame. */
-  private pendingWriteCompletion: (() => void) | undefined;
+  private pendingWriteCompletion: ((painted?: boolean) => void) | undefined;
+  /** One task source per active hidden terminal. No task is posted without work. */
+  private hiddenOutputChannel: MessageChannel | undefined;
+  private hiddenOutputPosted = false;
   /** Identifies the pending callback for the one atomic mode-2026 write held behind earlier output. */
   private pendingWriteSynchronizedBatch = false;
   /** Synchronous segment writes cannot expose a partial mode-2026 batch through a renderer callback. */
@@ -450,6 +455,15 @@ export class TerminalClient {
   private readonly onTapRetry = (): void => this.conn.retryForInput();
   private readonly onBlinkInput = (): void => this.restartCursorBlink();
   private readonly onBlinkEnvironment = (): void => this.restartCursorBlink();
+  /** Retire the paint wait when hidden, and repaint the latest parser state on return. */
+  private readonly onOutputVisibility = (): void => {
+    if (this.pageHidesOutput()) {
+      this.pauseTerminal();
+      this.drainOutput();
+    } else if (this.parsedOutputVersion !== this.renderedOutputVersion) {
+      this.wakeTerminal();
+    }
+  };
   private readonly disposeTouch: () => void;
 
   /** Builds the client around an opened renderer; use `TerminalClient.open`, which loads the font and the renderer first. */
@@ -521,6 +535,7 @@ export class TerminalClient {
     config.host.addEventListener("pointerdown", this.onBlinkInput, { passive: true });
     config.host.addEventListener("pointerdown", this.onTapRetry, { passive: true });
     document.addEventListener("visibilitychange", this.onBlinkEnvironment);
+    document.addEventListener("visibilitychange", this.onOutputVisibility);
     window.addEventListener("blur", this.onBlinkEnvironment);
     window.addEventListener("focus", this.onBlinkEnvironment);
     config.host.addEventListener("pointermove", this.onTerminalActivity, { passive: true });
@@ -1106,6 +1121,10 @@ export class TerminalClient {
     this.config.host.removeEventListener("pointerdown", this.onBlinkInput);
     this.config.host.removeEventListener("pointerdown", this.onTapRetry);
     document.removeEventListener("visibilitychange", this.onBlinkEnvironment);
+    document.removeEventListener("visibilitychange", this.onOutputVisibility);
+    this.hiddenOutputChannel?.port1.close();
+    this.hiddenOutputChannel?.port2.close();
+    this.hiddenOutputChannel = undefined;
     window.removeEventListener("blur", this.onBlinkEnvironment);
     window.removeEventListener("focus", this.onBlinkEnvironment);
     this.cursorLayer?.dispose();
@@ -1273,7 +1292,7 @@ export class TerminalClient {
             if (fence !== this.receivedOutSeq) throw new Error("replay cursor mismatch");
             this.replayResponseFence = fence;
             this.replayCapturedSize = replayedSize(notice);
-            this.releaseReplayResponsesAfterPaint();
+            this.releaseReplayResponsesAfterApply();
           } else if (notice.type === "terminal.exited") {
             if (!Number.isSafeInteger(notice.status) || !Number.isSafeInteger(notice.final_seq) || (notice.final_seq as number) < 0) throw new Error("invalid exit");
             const status = notice.status as number;
@@ -1535,7 +1554,8 @@ export class TerminalClient {
     this.suppressReplayResponses = this.sessionId !== undefined;
     this.pendingSnapshot?.bytes.fill(0);
     this.pendingSnapshot = undefined;
-    this.pendingWriteCompletion = undefined;
+    // An older write still owns its callback. The epoch check retires its in-flight flag
+    // without accounting for bytes from this new session.
     this.pendingWriteSynchronizedBatch = false;
     this.terminalQueries?.reset();
     this.clipboardWrites.reset();
@@ -1888,11 +1908,46 @@ export class TerminalClient {
     this.drainOutput();
   }
 
-  /** Drain queued terminal writes in order, returning each frame's credit after its render callback paints it. */
-  private drainOutput(): void {
-    this.wakeTerminal();
-    if (this.synchronizedOutput.holdsPaint) return;
-    // Received bytes remain owned after disconnect. Finish painting them before Attach
+  /** A hidden page has no reliable paint callback, even if its server path stays connected. */
+  private pageHidesOutput(): boolean {
+    return typeof document !== "undefined" && document.visibilityState === "hidden";
+  }
+
+  /** Post one task for pending server output. It parses without drawing and yields before the next slice. */
+  private postHiddenOutput(): void {
+    if (this.hiddenOutputPosted ||
+        (!this.pendingWriteCompletion && !this.pendingSnapshot && this.outputQueue.length === 0)) return;
+    if (!this.hiddenOutputChannel) {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => {
+        this.hiddenOutputPosted = false;
+        if (this.closed) return;
+        if (!this.pageHidesOutput()) {
+          this.drainOutput();
+          return;
+        }
+        // A preceding visible write has already parsed its bytes. Its queued animation frame may never run.
+        if (this.pendingWriteCompletion) this.pendingWriteCompletion(false);
+        else this.drainOutput(true);
+      };
+      this.hiddenOutputChannel = channel;
+    }
+    this.hiddenOutputPosted = true;
+    this.hiddenOutputChannel.port2.postMessage(null);
+  }
+
+  /** Return credit after actual paint when shown, or after applying output to the hidden parser (D399). */
+  private drainOutput(parseOnly = false): void {
+    if (this.closed) return;
+    if (!parseOnly) {
+      if (this.pageHidesOutput()) {
+        this.postHiddenOutput();
+        return;
+      }
+      this.wakeTerminal();
+      if (this.synchronizedOutput.holdsPaint) return;
+    }
+    // Received bytes remain owned after disconnect. Apply them before Attach
     // advertises lastOutSeq; returnCredit sends nothing on a detached transport.
     if (this.outputWriteInFlight || this.snapshotWriteInFlight || this.closed) return;
     if (this.pendingSnapshot) {
@@ -1920,8 +1975,10 @@ export class TerminalClient {
       const epoch = this.cursorEpoch;
       this.terminalQueries?.reset();
       let completed = false;
-      const onSnapshotWritten = (): void => {
-        if (completed) return;
+      const onSnapshotWritten = (painted = true): void => {
+        if (completed || this.closed) return;
+        // Ghostty's callback can be delivered after the tab becomes hidden.
+        if (painted !== false && this.pageHidesOutput()) { this.postHiddenOutput(); return; }
         completed = true;
         if (this.pendingWriteCompletion === onSnapshotWritten) {
           this.pendingWriteCompletion = undefined;
@@ -1933,16 +1990,18 @@ export class TerminalClient {
           this.tryAttach();
           return;
         }
-        const callbackAt = performance.now();
-        this.traceRange(snapshot.outSeq, snapshot.bytes.byteLength, "writeCallback", callbackAt);
-        // Ghostty calls this from the rAF after its render loop draws the write; another rAF adds a full frame.
-        const paintedAt = performance.now();
-        this.lastPaintedOutputAt = paintedAt;
+        const paintedAt = painted === false ? undefined : performance.now();
+        if (paintedAt !== undefined) {
+          this.traceRange(snapshot.outSeq, snapshot.bytes.byteLength, "writeCallback", paintedAt);
+          this.lastPaintedOutputAt = paintedAt;
+        }
         this.lastOutSeq = snapshot.outSeq;
-        this.releaseReplayResponsesAfterPaint();
+        this.releaseReplayResponsesAfterApply();
         this.snapshotWriteInFlight = false;
-        this.traceRange(snapshot.outSeq, snapshot.bytes.byteLength, "paint", paintedAt);
-        this.config.hooks?.onPaintedOutput?.(snapshot.bytes, paintedAt, snapshot.outSeq, "snapshot");
+        if (paintedAt !== undefined) {
+          this.traceRange(snapshot.outSeq, snapshot.bytes.byteLength, "paint", paintedAt);
+          this.config.hooks?.onPaintedOutput?.(snapshot.bytes, paintedAt, snapshot.outSeq, "snapshot");
+        }
         snapshot.bytes.fill(0);
         if (paintBytes !== snapshot.bytes) paintBytes.fill(0);
         this.returnCredit(snapshot.bytes.byteLength);
@@ -1951,7 +2010,11 @@ export class TerminalClient {
       };
       this.pendingWriteCompletion = onSnapshotWritten;
       this.pendingWriteSynchronizedBatch = false;
-      this.writeSuppressingTerminalResponses(paintBytes, onSnapshotWritten);
+      this.writeSuppressingTerminalResponses(paintBytes, parseOnly ? undefined : onSnapshotWritten);
+      if (parseOnly) {
+        onSnapshotWritten(false);
+        return;
+      }
       // #528: `reset()` above wiped the canvas, and the render loop draws only in its own animation-frame callback.
       // During a flood this drain runs from an earlier write's callback, which comes after the render loop in the
       // same frame, so the browser would show the wiped canvas for a frame. Drawing the parsed repaint here, in the
@@ -1962,7 +2025,7 @@ export class TerminalClient {
     }
 
     if (this.outputQueue.length > 0) {
-      const synchronizedBatch = this.synchronizedOutputBatchPending;
+      const synchronizedBatch = !parseOnly && this.synchronizedOutputBatchPending;
       let region: Uint8Array | undefined;
       let regions: Uint8Array[] | undefined;
       let writeLength: number;
@@ -1986,6 +2049,7 @@ export class TerminalClient {
           this.protocolFailure("output queue has no contiguous data");
           return;
         }
+        if (parseOnly) region = region.subarray(0, HIDDEN_OUTPUT_SLICE);
         if (this.suppressReplayResponses && this.replayResponseFence !== undefined) {
           // The ring can coalesce replay and live frames while a write awaits paint.
           // Paint exactly to the fence before parsing live bytes with replies enabled.
@@ -2006,8 +2070,10 @@ export class TerminalClient {
         this.synchronizedOutput.finishAtomicPaint();
       }
       let completed = false;
-      const onWritten = (): void => {
-        if (completed) return;
+      const onWritten = (painted = true): void => {
+        if (completed || this.closed) return;
+        // Ghostty's callback can be delivered after the tab becomes hidden.
+        if (painted !== false && this.pageHidesOutput()) { this.postHiddenOutput(); return; }
         completed = true;
         if (this.pendingWriteCompletion === onWritten) {
           this.pendingWriteCompletion = undefined;
@@ -2020,41 +2086,48 @@ export class TerminalClient {
           this.tryAttach();
           return;
         }
-        const callbackAt = performance.now();
-        this.traceRange(writeSequence, this.outputWriteLength, "writeCallback", callbackAt);
-        // The callback is ordered after Ghostty's render-loop callback in the same animation frame.
-        const paintedAt = performance.now();
         const consumed = this.outputWriteLength;
-        this.lastPaintedOutputAt = paintedAt;
-        this.lastOutSeq += BigInt(consumed);
-        this.releaseReplayResponsesAfterPaint();
-        this.traceRange(writeSequence, consumed, "paint", paintedAt);
-        if (this.predictionScreenUnsafe()) this.prediction?.unsafeScreen();
-        else {
-          this.prediction?.rendererPainted();
-          this.prediction?.paintedOutput();
+        const paintedAt = painted === false ? undefined : performance.now();
+        if (paintedAt !== undefined) {
+          this.traceRange(writeSequence, consumed, "writeCallback", paintedAt);
+          this.lastPaintedOutputAt = paintedAt;
         }
-        if (synchronizedBatch) {
-          let hookOffset = 0;
-          for (const segment of regions!) {
-            const length = Math.min(segment.byteLength, consumed - hookOffset);
-            if (length <= 0) break;
-            this.config.hooks?.onPaintedOutput?.(
-              segment.subarray(0, length),
-              paintedAt,
-              writeSequence + BigInt(hookOffset),
-              "output",
-            );
-            hookOffset += length;
+        this.lastOutSeq += BigInt(consumed);
+        this.releaseReplayResponsesAfterApply();
+        if (paintedAt !== undefined) {
+          this.traceRange(writeSequence, consumed, "paint", paintedAt);
+          if (this.predictionScreenUnsafe()) this.prediction?.unsafeScreen();
+          else {
+            this.prediction?.rendererPainted();
+            this.prediction?.paintedOutput();
           }
-        } else {
-          this.config.hooks?.onPaintedOutput?.(region!.subarray(0, consumed), paintedAt, writeSequence, "output");
+          if (synchronizedBatch) {
+            let hookOffset = 0;
+            for (const segment of regions!) {
+              const length = Math.min(segment.byteLength, consumed - hookOffset);
+              if (length <= 0) break;
+              this.config.hooks?.onPaintedOutput?.(
+                segment.subarray(0, length),
+                paintedAt,
+                writeSequence + BigInt(hookOffset),
+                "output",
+              );
+              hookOffset += length;
+            }
+          } else {
+            this.config.hooks?.onPaintedOutput?.(region!.subarray(0, consumed), paintedAt, writeSequence, "output");
+          }
         }
         this.outputQueue.consume(consumed);
+        if (painted === false && this.outputQueue.length === 0 && !this.synchronizedOutput.holdsPaint &&
+            this.synchronizedOutputBatchPending) {
+          this.synchronizedOutputBatchPending = false;
+          this.synchronizedOutput.finishAtomicPaint();
+        }
         this.outputWriteLength = 0;
         this.outputWriteInFlight = false;
         this.returnCredit(consumed);
-        this.drainingInFrame = true;
+        this.drainingInFrame = painted !== false;
         try { this.drainOutput(); } finally { this.drainingInFrame = false; }
         this.tryAttach();
       };
@@ -2101,14 +2174,16 @@ export class TerminalClient {
         }
       } else {
         this.requestSymbolsIfNeeded(region!);
-        if (this.suppressReplayResponses) this.writeSuppressingTerminalResponses(region!, onWritten, writeSequence);
-        else this.writeQueryResponses(region!, writeSequence, onWritten);
+        const afterPaint = parseOnly ? undefined : onWritten;
+        if (this.suppressReplayResponses) this.writeSuppressingTerminalResponses(region!, afterPaint, writeSequence);
+        else this.writeQueryResponses(region!, writeSequence, afterPaint);
         // The terminal state includes these bytes now; only their paint is a frame away. Reconcile prediction.
         if (this.predictionUnsafe()) this.prediction?.unsafeScreen();
         else this.prediction?.hostWritten(region!);
         // Output that was waiting for the previous write's paint is parsed inside a frame, after that frame's render
         // pass already ran. Left alone, its first draw would be the next frame; draw the dirty rows now so this frame shows it.
         if (this.drainingInFrame) this.renderDirtyNow();
+        if (parseOnly) onWritten(false);
       }
       return;
     }
@@ -2161,8 +2236,8 @@ export class TerminalClient {
     }
   }
 
-  /** A replay fence takes effect only after the renderer has parsed and painted every byte before it. */
-  private releaseReplayResponsesAfterPaint(): void {
+  /** Resume replies after the local terminal state has applied every byte before the replay fence. */
+  private releaseReplayResponsesAfterApply(): void {
     if (this.replayResponseFence !== undefined && this.lastOutSeq >= this.replayResponseFence) {
       const fence = this.replayResponseFence;
       const captured = this.replayCapturedSize;
@@ -2187,7 +2262,7 @@ export class TerminalClient {
     }
   }
 
-  /** Wait for paint callbacks so a clean exit never discards its final bytes. */
+  /** Wait until the local terminal has applied the final bytes before reporting exit. */
   private finishExit(): void {
     const exit = this.pendingExit;
     if (!exit || exit.retired || this.exitReported || this.lastOutSeq < exit.finalSeq || this.outputWriteInFlight || this.snapshotWriteInFlight || this.pendingSnapshot || this.outputQueue.length > 0) return;
@@ -2499,7 +2574,7 @@ export class TerminalClient {
 
   /** Draws released VT state in its first available frame, then completes callbacks for what that frame painted. */
   private paintSynchronizedRelease(): void {
-    if (this.closed || this.suspended || this.surfaceReleased || this.frozen || this.synchronizedOutput.holdsPaint) return;
+    if (this.closed || this.suspended || this.surfaceReleased || this.frozen || this.pageHidesOutput() || this.synchronizedOutput.holdsPaint) return;
     this.wakeTerminal();
     // A pre-hold write can occupy the callback slot and prevent the queued atomic batch from parsing until this frame.
     for (let completionCount = 0; completionCount < 2; completionCount += 1) {
@@ -2509,7 +2584,7 @@ export class TerminalClient {
       const complete = this.pendingWriteCompletion;
       if (!complete) return;
       const isSynchronizedBatch = this.pendingWriteSynchronizedBatch;
-      complete();
+      complete(true);
       // Completion can drain the held batch from behind one earlier write. Further writes use the regular frame path.
       if (isSynchronizedBatch) return;
     }
@@ -2766,7 +2841,7 @@ export class TerminalClient {
     };
     const render = renderer.render.bind(renderer);
     renderer.render = (...args) => {
-      if (this.synchronizedOutput.holdsPaint || this.synchronizedBatchWriting) return;
+      if (this.pageHidesOutput() || this.synchronizedOutput.holdsPaint || this.synchronizedBatchWriting) return;
       const changedRows = this.takeChangedLinkRows(args[0], args[1] === true);
       render(...args);
       this.renderedOutputVersion = this.parsedOutputVersion;
@@ -3049,7 +3124,7 @@ export class TerminalClient {
 
   /** Keeps Ghostty drawing only through active input/output and its settling window. */
   private wakeTerminal(): void {
-    if (this.closed || this.suspended || this.frozen) return;
+    if (this.closed || this.suspended || this.frozen || this.pageHidesOutput()) return;
     window.clearTimeout(this.renderIdleTimer);
     this.renderIdleTimer = window.setTimeout(() => this.pauseTerminal(), RENDER_IDLE_MS);
     this.ghostty.startRenderLoop();
