@@ -31,14 +31,14 @@ test("an unconfirmed attachment buffers typing and flushes it once replay confir
     sendFrame: (_stream: number, frame: WireFrame) => {
       sent.push(frame.type === "Input" ? { ...frame, bytes: frame.bytes.slice() } : frame);
     },
-  }) as { handleInput(data: string): void; releaseReplayResponsesAfterPaint(): void; nextInSeq: bigint; handleTerminalFrame(frame: WireFrame, message: Uint8Array, at: number): void };
+  }) as { handleInput(data: string): void; releaseReplayResponsesAfterApply(): void; nextInSeq: bigint; handleTerminalFrame(frame: WireFrame, message: Uint8Array, at: number): void };
   client.handleInput("keep");
   expect(sent).toEqual([]);
   expect(new TextDecoder().decode(Uint8Array.from(retained))).toBe("keep");
-  client.releaseReplayResponsesAfterPaint();
+  client.releaseReplayResponsesAfterApply();
   expect(confirmed).toBe(1);
   expect(sent).toEqual([{ type: "Input", inSeq: 0n, bytes: new TextEncoder().encode("keep") }]);
-  client.releaseReplayResponsesAfterPaint();
+  client.releaseReplayResponsesAfterApply();
   expect(sent).toHaveLength(1);
   expect(client.nextInSeq).toBe(4n);
   const event = (type: string, extra = {}) => client.handleTerminalFrame({

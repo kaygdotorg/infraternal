@@ -10,7 +10,7 @@ interface TerminalProbe {
   streamHandler(): StreamHandler;
   handleInput(text: string): void;
   resendRetainedInput(): void;
-  releaseReplayResponsesAfterPaint(): void;
+  releaseReplayResponsesAfterApply(): void;
   retainedInput?: Uint8Array;
   attached: boolean;
   attachmentConfirmed: boolean;
@@ -82,7 +82,7 @@ for (const sentBeforeDrop of [false, true]) test(`review: refusal fallback prese
     const welcome = (): WireFrame => ({ type: "Welcome", connectionId: new Uint8Array(16).fill(1), resumeToken: new Uint8Array(32).fill(2), resumeWindowSeconds: 120 });
     sockets[0]!.onopen?.(); sockets[0]!.receive(welcome());
     terminal.replayResponseFence = 0n;
-    terminal.releaseReplayResponsesAfterPaint();
+    terminal.releaseReplayResponsesAfterApply();
     if (sentBeforeDrop) {
       terminal.handleInput("prior-\n");
       sockets[0]!.receive({ type: "Ack", inSeqAcked: 7n }, 1);
@@ -103,7 +103,7 @@ for (const sentBeforeDrop of [false, true]) test(`review: refusal fallback prese
     terminal.resendRetainedInput(); // A tap before replay cannot release typing.
     expect(frames.filter(({ socket, frame }) => socket === 2 && frame.type === "Input")).toHaveLength(0);
     terminal.replayResponseFence = 0n;
-    terminal.releaseReplayResponsesAfterPaint();
+    terminal.releaseReplayResponsesAfterApply();
     expect(terminal.retainedInput?.byteLength).toBe(11);
     expect(retained.length).toBe(0);
     expect(notices).toBe(2);
