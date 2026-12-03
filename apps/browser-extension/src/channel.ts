@@ -8,8 +8,8 @@ export const EXTENSION_CHANNEL = "infraternal-browser-peer";
 /** Upper bound for the binary mux frame, including its two unsigned varint headers. */
 const MAX_MUX_BYTES = MAX_FRAME_LEN + 10;
 
-/** One logout can name at most the server's full profile registry. */
-const MAX_REVOKED_PROFILES = 64;
+/** One logout or unresolved enrollment can track at most the server's full profile registry. */
+export const MAX_REVOKED_PROFILES = 64;
 
 /** An opaque scoped admission ticket received by the product from the signed-in server. */
 export const isTicket = (value: unknown): value is string =>

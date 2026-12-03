@@ -59,15 +59,23 @@ function port() {
   let close: () => void;
   let disconnected = false;
   const state = Promise.withResolvers<Record<string, unknown>>();
+  const stopped = Promise.withResolvers<void>();
   accept({
     name: "infraternal-browser-peer",
     sender: { frameId: 0, url: origin, tab: {} },
     onMessage: { addListener(callback) { message = callback; } },
     onDisconnect: { addListener(callback) { close = callback; } },
     postMessage(value) { if (!disconnected) state.resolve(value as Record<string, unknown>); },
-    disconnect() { if (!disconnected) { disconnected = true; close(); } },
+    disconnect() {
+      if (!disconnected) {
+        disconnected = true;
+        close();
+        stopped.resolve();
+      }
+    },
   });
-  return { send: (data: unknown) => message(data), close: () => { disconnected = true; close(); }, response: state.promise };
+  return { send: (data: unknown) => message(data), close: () => { disconnected = true; close(); stopped.resolve(); },
+    response: state.promise, stopped: stopped.promise };
 }
 
 const reply = () => new Response(JSON.stringify({ id: profileId }));
@@ -218,6 +226,27 @@ test("account sign-out from an unrelated tab clears only a profile named by the 
   expect(await signedOut.response).toEqual({ type: "result", result: {} });
   expect(stored).toBeUndefined();
 });
+
+for (const matches of [true, false]) {
+  test(`scoped sign-out before the enrollment reply ${matches ? "refuses the revoked profile" : "keeps an unrelated enrollment"}`, async () => {
+    const tab = port();
+    tab.send({ type: "redeem", ticket });
+    await fetchStarted.promise;
+
+    const signOut = port();
+    signOut.send({ type: "signed-out", ids: [matches ? profileId : "o".repeat(43)] });
+    expect(await signOut.response).toEqual({ type: "result", result: {} });
+    expect(stored).toEqual(key);
+
+    fetchReply.resolve(reply());
+    const sent = await Promise.race([tab.response, tab.stopped.then(() => ({ type: "closed" }))]);
+    if (sent.type === "prepared") tab.send({ type: "confirm", id: profileId });
+    await tab.stopped;
+    await drain();
+    expect(stored).toEqual(matches ? undefined : { ...key, id: profileId, paused: false });
+    expect(sent.type).toBe(matches ? "closed" : "prepared");
+  });
+}
 
 test("a large approval reply cannot become a profile", async () => {
   const tab = port();

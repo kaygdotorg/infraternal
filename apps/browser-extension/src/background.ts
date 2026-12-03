@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Admit only approved product tabs and stop all peer traffic on pause, revoke, or tab departure. */
 import { extension, hostGrant, origin, type Port } from "./browser";
-import { EXTENSION_CHANNEL, isMuxBuffer, isProfileId, readRequest, record, requestLane, type Request } from "./channel";
+import { EXTENSION_CHANNEL, MAX_REVOKED_PROFILES, isMuxBuffer, isProfileId, readRequest, record, requestLane, type Request } from "./channel";
 import { openExtensionPeer } from "./engine";
 import { ExtensionPeer } from "./peer";
 import { createProfile, readProfile, saveProfile, sign, type Profile } from "./profile";
@@ -22,6 +22,8 @@ interface EnrollmentReceipt {
 interface Enrollment {
   readonly controller: AbortController;
   receipt?: EnrollmentReceipt;
+  /** Opaque IDs revoked by scoped sign-outs while this generation awaits its ID. */
+  revokedIds?: Set<string>;
   committing: boolean;
 }
 
@@ -33,10 +35,30 @@ const limits = { terminal: 32, control: 8, stop: 8 };
 const active = { terminal: 0, control: 0, stop: 0 };
 let opening = 0;
 
+/** Put every profile write behind the last one, even if the last write failed. */
 function changeProfile<T>(change: () => Promise<T>): Promise<T> {
   const result = profileChange.then(change);
   profileChange = result.catch(() => {});
   return result;
+}
+
+/** Match the generation's key before or after its prepared ID reaches storage. */
+function matchesEnrollmentReceipt(profile: Profile | undefined, receipt: EnrollmentReceipt): boolean {
+  return profile !== undefined && profile.publicKey === receipt.publicKey &&
+    (profile.id === undefined || profile.id === receipt.id);
+}
+
+/** Remember stops only while this enrollment waits for its server-assigned ID. */
+function rememberScopedStops(pending: Enrollment, ids: readonly string[]): void {
+  const revokedIds = pending.revokedIds ??= new Set<string>();
+  for (const id of ids) {
+    revokedIds.add(id);
+    if (revokedIds.size > MAX_REVOKED_PROFILES) {
+      // Fail closed if several sign-outs together exceed the memory bound.
+      pending.controller.abort();
+      return;
+    }
+  }
 }
 
 /** Invoke only from the toolbar gesture so the browser can grant the optional host access. */
@@ -85,9 +107,7 @@ async function control(message: Request, receipt?: EnrollmentReceipt): Promise<u
       const matchesStored = message.ids
         ? profile?.id !== undefined && message.ids.includes(profile.id)
         : message.id === profile?.id;
-      const matches = matchesStored ||
-        (receipt && profile && profile.publicKey === receipt.publicKey &&
-          (profile.id === undefined || profile.id === receipt.id));
+      const matches = matchesStored || (receipt && matchesEnrollmentReceipt(profile, receipt));
       if (message.type === "signed-out") {
         if (matches) await saveProfile();
         return {};
@@ -242,7 +262,17 @@ function accept(port: Port): void {
       signal.addEventListener("abort", stop, { once: true });
       void prepareEnrollment(request.ticket, signal).then((profile) => {
         signal.throwIfAborted();
-        operation.receipt = { id: profile.id, publicKey: profile.publicKey };
+        const receipt = { id: profile.id, publicKey: profile.publicKey };
+        operation.receipt = receipt;
+        const revoked = operation.revokedIds?.has(receipt.id);
+        operation.revokedIds = undefined;
+        if (revoked) {
+          // Queue removal before releasing this generation. A new enrollment must wait for it.
+          void changeProfile(async () => {
+            if (matchesEnrollmentReceipt(await readProfile(), receipt)) await saveProfile();
+          }).then(stop, stop);
+          return;
+        }
         confirm = (id) => {
           if (id !== profile.id) { stop(); return; }
           confirm = undefined;
@@ -277,6 +307,9 @@ function accept(port: Port): void {
         // A product tab can stop its own enrollment by the prepared ID before commit.
         stoppedReceipt = pending.receipt;
         pending.controller.abort();
+      } else if (pending && pendingId === undefined && request.ids) {
+        // The server scopes these opaque IDs to the signing-out account and session.
+        rememberScopedStops(pending, request.ids);
       }
       const id = target ?? stoppedReceipt?.id;
       if (id !== undefined) stopTerminals(id);
