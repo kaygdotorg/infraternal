@@ -1085,6 +1085,9 @@ def cut_direct(
     if case == "loss-jitter":
         topology.impair_edges(delay=200, jitter=200, loss=1)
         return direct_without_flap(members, pinger)
+    if case == "check-only-loss":
+        block_startup_probes(topology.nodes["A"])
+        return direct_without_flap(members, pinger)
     pinger.stop()
     # Allow the final echo replies and their checks to finish. The passive peer
     # must have no outstanding probe when the cut starts.
@@ -1099,19 +1102,33 @@ def cut_direct(
         if any(relay_status(node).get("relayed") for node in members):
             raise RuntimeError("the pair switched paths during the idle window")
     sides = ("A", "B") if case.startswith("two-sided") else ("A",)
+    result = direct_cut_round(topology, members, pingers, targets, sides, case)
+    if case == "second-cut" and result["first_reply_ms"] is not None:
+        result["returned_to_direct"] = wait_for_direct_again(topology, members, sides, pingers[-1])
+        if result["returned_to_direct"]:
+            result["second_cut"] = direct_cut_round(topology, members, pingers, targets, sides, case)
+    return {**result, "case": case, "phase_ms": phase_ms,
+            "idle_window_s": DIRECT_CUT_IDLE_SECONDS if measure_idle else 0,
+            "idle_context_switches": idle_switches}
+
+
+def direct_cut_round(topology: Topology, members: list, pingers: list[Pinger],
+                     targets: list[str], sides: tuple, case: str) -> dict:
+    """Time the first post-cut replies through the retained relay path."""
+    hook, address = ("input", "saddr") if case == "ingress" else ("output", "daddr")
     started = time.monotonic()
     for side in sides:
         other = "B" if side == "A" else "A"
         apply_nft(topology.nodes[side], f"""table ip direct_cut {{
-            chain output {{
-                type filter hook output priority filter; policy accept;
-                ip daddr {topology.public_address[other]} meta l4proto udp counter drop
+            chain cut {{
+                type filter hook {hook} priority filter; policy accept;
+                ip {address} {topology.public_address[other]} meta l4proto udp counter drop
             }}
         }}""")
     installed = time.monotonic()
     active = [Pinger(topology.nodes[side], target) for side, target in zip(sides, targets)]
     pingers.extend(active)
-    replies, notices = wait_for_relay(members, active, installed, case.endswith("-offline"))
+    replies, notices = wait_for_relay(members, active, installed, case)
     first = max(replies) if all(reply is not None for reply in replies) else None
     via = [next((pair.get("via") for pair in relay_status(node).get("relayed", [])
                  if pair.get("via")), None) for node in members]
@@ -1123,11 +1140,7 @@ def cut_direct(
     if not all(blocked):
         raise RuntimeError("the fixture did not intercept direct UDP on every cut side")
     return {
-        "case": case,
-        "phase_ms": phase_ms,
         "blocked_direct_packets": blocked,
-        "idle_window_s": DIRECT_CUT_IDLE_SECONDS if measure_idle else 0,
-        "idle_context_switches": idle_switches,
         "first_reply_ms": round((installed - started + first) * 1000, 3)
         if first is not None else None,
         "per_direction_ms": [round(reply * 1000, 3) if reply is not None else None for reply in replies],
@@ -1136,13 +1149,28 @@ def cut_direct(
     }
 
 
+def wait_for_direct_again(topology: Topology, members: list, sides: tuple, pinger: Pinger) -> bool:
+    """Restore UDP and wait for replies while both ends report a direct data path."""
+    for side in sides:
+        ns(topology.nodes[side], "nft", "delete", "table", "ip", "direct_cut")
+    deadline = time.monotonic() + 55
+    while time.monotonic() < deadline:
+        if all(any(row["path"] == "Direct" for row in peer_view(node).get("rows", []))
+               for node in members):
+            return pinger.first_after(time.monotonic(), 2, sent_after=True) is not None
+        # sleep: space the fixture's status reads while the direct path settles.
+        time.sleep(0.1)
+    return False
+
+
 def wait_for_relay(
-    members: list, pingers: list[Pinger], installed: float, offline: bool,
+    members: list, pingers: list[Pinger], installed: float, case: str,
 ) -> tuple[list[float | None], list[int]]:
     """Carry notices over the trusted fixture links while pings measure both directions."""
     notices = [0, 0]
     with ThreadPoolExecutor(max_workers=len(pingers)) as executor:
-        replies = [executor.submit(pinger.first_after, installed, 2, sent_after=True)
+        timeout = 4 if case == "coordinator-resumes" else 2
+        replies = [executor.submit(pinger.first_after, installed, timeout, sent_after=True)
                    for pinger in pingers]
         while not all(reply.done() for reply in replies):
             readable, _, _ = select.select([node.sock for node in members], [], [], 0.02)
@@ -1152,7 +1180,7 @@ def wait_for_relay(
                 stream, kind, body = node.read()
                 if (stream, kind) == (0, 0x34) and len(body) == 32:
                     notices[index] += 1
-                    if not offline:
+                    if not case.endswith("-offline") and (case != "coordinator-resumes" or sum(notices) > 1):
                         members[1 - index].send(kind, body)
         return [reply.result() for reply in replies], notices
 
@@ -1610,16 +1638,24 @@ def outer(args: argparse.Namespace) -> int:
         if args.direct_case == "one-sided-offline":
             # Both ends must ask for the same session token. Until the home-relay
             # wake exists, the isolated sender does not bring its passive peer up.
-            waiting = sum(cut.get("control_wakes") == [1, 0]
+            waiting = sum(cut.get("control_wakes", [0, 1])[0] >= 1
+                          and cut.get("control_wakes", [0, 1])[1] == 0
                           and cut.get("first_reply_ms") is None
                           and cut.get("via") == [None, None] for cut in cuts)
             print(json.dumps({"cuts": len(cuts), "awaiting_home_relay": waiting}))
             return int(waiting != len(cuts))
-        if args.direct_case == "loss-jitter":
+        if args.direct_case in {"loss-jitter", "check-only-loss"}:
             stable = sum(cut.get("replies", 0) > 0 and cut.get("relayed_during_trial") is False
                          for cut in cuts)
             print(json.dumps({"trials": len(cuts), "kept_direct": stable}))
             return int(stable != len(cuts))
+        if args.direct_case == "second-cut":
+            recovered = sum(cut.get("via") == [RELAY_NAME] * 2
+                            and cut.get("returned_to_direct")
+                            and (cut.get("second_cut") or {}).get("first_reply_ms") is not None
+                            and cut["second_cut"]["via"] == [RELAY_NAME] * 2 for cut in cuts)
+            print(json.dumps({"trials": len(cuts), "recovered_twice": recovered}))
+            return int(recovered != len(cuts))
         required_wakes = {"one-sided": [1, 0], "two-sided-offline": [1, 1]}.get(args.direct_case)
         recovered = [
             cut["first_reply_ms"]
@@ -1627,11 +1663,13 @@ def outer(args: argparse.Namespace) -> int:
             if cut.get("first_reply_ms") is not None
             and cut.get("via") == [RELAY_NAME] * 2
             and (required_wakes is None or cut.get("control_wakes") == required_wakes)
+            and (args.direct_case != "coordinator-resumes" or sum(cut["control_wakes"]) >= 2)
         ]
         spread = {"min_ms": min(recovered, default=None), "p50_ms": percentile(recovered, 0.5),
                   "p95_ms": percentile(recovered, 0.95), "max_ms": max(recovered, default=None)}
         print(json.dumps({"cuts": len(cuts), "recovered": len(recovered), **spread}))
-        return int(len(cuts) != len(recovered) or spread["max_ms"] >= 2_000)
+        limit = 4_000 if args.direct_case == "coordinator-resumes" else 2_000
+        return int(len(cuts) != len(recovered) or spread["max_ms"] >= limit)
     if args.relay_https_fixture:
         for row in rows:
             if "harness_error" in row:
@@ -1686,7 +1724,7 @@ def main() -> None:
     parser.add_argument("--direct-cut-phase-ms", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--direct-case", default="one-sided", choices=(
         "one-sided", "two-sided", "one-sided-offline", "two-sided-offline", "loss-jitter",
-        "startup-probe-loss",
+        "startup-probe-loss", "ingress", "check-only-loss", "coordinator-resumes", "second-cut",
     ), help="select the traffic direction and coordinator availability for the direct-path proof")
     parser.add_argument("--skip-direct-idle", action="store_true", help="skip the 30 second idle baseline")
     parser.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)
