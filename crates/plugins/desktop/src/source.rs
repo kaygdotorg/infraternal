@@ -124,10 +124,10 @@ impl Metadata {
     }
     /// Remembers that the session ended for good, and why, across replacement lanes. The first reason stays.
     pub(super) fn latch_gone(&self, reason: EndReason) {
-        let code = if reason == EndReason::ConsoleUserChanged {
-            2
-        } else {
-            1
+        let code = match reason {
+            EndReason::WindowClosed => 1,
+            EndReason::ConsoleUserChanged => 2,
+            EndReason::SessionLost => 3,
         };
         let _ = self
             .gone_reason
@@ -136,10 +136,10 @@ impl Metadata {
     }
     /// Why the session ended, as the viewer will be told.
     pub(super) fn gone_reason(&self) -> EndReason {
-        if self.gone_reason.load(Ordering::Acquire) == 2 {
-            EndReason::ConsoleUserChanged
-        } else {
-            EndReason::WindowClosed
+        match self.gone_reason.load(Ordering::Acquire) {
+            2 => EndReason::ConsoleUserChanged,
+            3 => EndReason::SessionLost,
+            _ => EndReason::WindowClosed,
         }
     }
     /// Remembers a permission refusal reported by the native companion. Screen Recording is
@@ -499,10 +499,20 @@ impl SourceBridge {
             return Err(PluginError::Rejected);
         }
         let mut state = self.0.state.lock().map_err(|_| PluginError::Rejected)?;
-        if resume
-            && (!state.enabled || state.prepared.get(&id).is_none_or(|record| record.stopping))
-        {
-            return Ok(json!({"session_id":id,"state":"withdrawn"}));
+        if resume {
+            if state.explicitly_disabled
+                || state
+                    .prepared
+                    .get(&id)
+                    .is_some_and(|record| record.stopping)
+            {
+                return Ok(json!({"session_id":id,"state":"withdrawn"}));
+            }
+            if !state.prepared.contains_key(&id) {
+                return Ok(
+                    json!({"session_id":id,"state":"gone","reason":EndReason::SessionLost.helper_word()}),
+                );
+            }
         }
         if !state.enabled {
             return Err(PluginError::Rejected);

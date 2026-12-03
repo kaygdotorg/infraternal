@@ -309,7 +309,11 @@ fn committed_text_refuses_surrogates_controls_and_extra_bytes() {
 #[test]
 fn an_end_reason_roundtrips_as_a_close_code_and_unknown_values_are_safe() {
     use crate::desktop::{CONSOLE_USER_CHANGED, EndReason, WINDOW_CLOSED};
-    for reason in [EndReason::WindowClosed, EndReason::ConsoleUserChanged] {
+    for reason in [
+        EndReason::WindowClosed,
+        EndReason::ConsoleUserChanged,
+        EndReason::SessionLost,
+    ] {
         let mut wire = Vec::new();
         encode_frame_into(
             &Frame::Close {
@@ -331,7 +335,7 @@ fn an_end_reason_roundtrips_as_a_close_code_and_unknown_values_are_safe() {
     }
     assert_eq!(WINDOW_CLOSED, 4410);
     assert_eq!(CONSOLE_USER_CHANGED, 4411);
-    for code in [0, 4403, 4404, 4409, 4412, u16::MAX] {
+    for code in [0, 4403, 4404, 4409, 4413, u16::MAX] {
         assert_eq!(EndReason::from_close_code(code), None);
     }
     for word in [

@@ -37,6 +37,8 @@ pub const MAX_VIDEO_BYTES: usize = MAX_FRAME_LEN - 42;
 pub const WINDOW_CLOSED: u16 = 4410;
 /// Viewer Close code for a session the machine ended because the person at its screen changed.
 pub const CONSOLE_USER_CHANGED: u16 = 4411;
+/// Viewer Close code when the node no longer holds the requested session.
+pub const SCREEN_SESSION_LOST: u16 = 4412;
 
 /// Why the machine ended a desktop session for good. It is a closed set: the host never sends free
 /// text, so a viewer can say why in its own words and an unknown value can only be the safe default.
@@ -48,6 +50,8 @@ pub enum EndReason {
     WindowClosed,
     /// Someone else (or nobody) is now at the Mac's screen, so every session ended for privacy.
     ConsoleUserChanged,
+    /// The node has no continuity record for this session.
+    SessionLost,
 }
 impl EndReason {
     /// The `Close` code that carries this reason to the viewer.
@@ -56,6 +60,7 @@ impl EndReason {
         match self {
             Self::WindowClosed => WINDOW_CLOSED,
             Self::ConsoleUserChanged => CONSOLE_USER_CHANGED,
+            Self::SessionLost => SCREEN_SESSION_LOST,
         }
     }
     /// Reads a `Close` code, or `None` when it is not an end-of-session reason.
@@ -64,6 +69,7 @@ impl EndReason {
         match code {
             WINDOW_CLOSED => Some(Self::WindowClosed),
             CONSOLE_USER_CHANGED => Some(Self::ConsoleUserChanged),
+            SCREEN_SESSION_LOST => Some(Self::SessionLost),
             _ => None,
         }
     }
@@ -73,6 +79,7 @@ impl EndReason {
         match self {
             Self::WindowClosed => "window closed",
             Self::ConsoleUserChanged => "console user changed",
+            Self::SessionLost => "screen session lost",
         }
     }
     /// Reads the helper's `reason` word from its `gone` reply. Any other word, or none, is
@@ -81,6 +88,7 @@ impl EndReason {
     pub fn from_helper_word(word: Option<&str>) -> Self {
         match word {
             Some("console_user_changed") => Self::ConsoleUserChanged,
+            Some("session_lost") => Self::SessionLost,
             _ => Self::WindowClosed,
         }
     }
@@ -90,6 +98,7 @@ impl EndReason {
         match self {
             Self::WindowClosed => "window_closed",
             Self::ConsoleUserChanged => "console_user_changed",
+            Self::SessionLost => "session_lost",
         }
     }
 }

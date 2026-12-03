@@ -256,7 +256,8 @@ async fn capability_refresh_and_explicit_on_cannot_revive_a_withdrawn_session() 
 
     bridge.set_enabled(true).await.unwrap();
     let restarted = bridge.prepare_capture(id, start(), 0, true).unwrap();
-    assert_eq!(restarted["state"], "withdrawn");
+    assert_eq!(restarted["state"], "gone");
+    assert_eq!(restarted["reason"], "session_lost");
     assert!(bridge.0.state.lock().unwrap().prepared.is_empty());
     bridge.prepare(Uuid::from_u128(8), start()).unwrap();
 }

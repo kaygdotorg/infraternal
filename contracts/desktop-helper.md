@@ -148,6 +148,10 @@ session ID on re-preparation, so the server retires its viewers and capture.
 Changing the layer, minimizing the window or losing the transport does not
 count as confirmed closure.
 
+After an agent restart, a relay retry for a missing session receives
+`state:"gone"` with reason `session_lost`. The viewer receives Close 4412
+and can start a fresh Screen sharing session through normal admission.
+
 Bring the selected app forward before accepted remote input. Local physical
 mouse/keyboard activity pauses injection for 2 seconds; synthetic remote events
 are tagged so they never reset that clock. Show “Controlled from infraternal”

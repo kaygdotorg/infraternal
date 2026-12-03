@@ -25,14 +25,16 @@ export const MAX_VIDEO_BYTES = 4 * 1024 * 1024 - 42;
 export const WINDOW_CLOSED = 4410;
 /** Viewer Close code for a session the machine ended because the person at its screen changed. */
 export const CONSOLE_USER_CHANGED = 4411;
+/** Viewer Close code when the node no longer holds the requested session. */
+export const SCREEN_SESSION_LOST = 4412;
 /**
  * Why a machine ended a desktop session for good: the closed set carried by the viewer's final Close code
  * (same values as `EndReason` in the Rust protocol crate). Anything else is not an end reason.
  */
-export type EndReason = "window-closed" | "console-user-changed";
+export type EndReason = "window-closed" | "console-user-changed" | "session-lost";
 /** The end reason a Close `code` carries, or `undefined` when it is not one (a viewer ending, a refusal). */
 export function endReason(code: number): EndReason | undefined {
-  return code === WINDOW_CLOSED ? "window-closed" : code === CONSOLE_USER_CHANGED ? "console-user-changed" : undefined;
+  return code === WINDOW_CLOSED ? "window-closed" : code === CONSOLE_USER_CHANGED ? "console-user-changed" : code === SCREEN_SESSION_LOST ? "session-lost" : undefined;
 }
 /**
  * One input event from the viewer to the host screen (carried by an `input` message).
