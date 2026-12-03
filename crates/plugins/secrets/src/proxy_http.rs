@@ -210,6 +210,20 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UpstreamSocket<S> {
         self.poll_open(|socket| socket.poll_write(cx, buf))
     }
 
+    /// Hold the revocation guard over an entire vectored TLS write.
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffers: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_open(|socket| socket.poll_write_vectored(cx, buffers))
+    }
+
+    /// Preserve the underlying socket's ability to combine adjacent TLS records.
+    fn is_write_vectored(&self) -> bool {
+        self.socket.is_write_vectored()
+    }
+
     /// Reject pending record flushes after revocation.
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.poll_open(|socket| socket.poll_flush(cx))

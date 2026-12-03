@@ -32,8 +32,12 @@ async fn upstream_socket_fences_writes_and_flushes_after_revocation() {
     let (close, revocation) = watch::channel(false);
     let (socket, mut peer) = tokio::io::duplex(32);
     let mut stream = UpstreamSocket { socket, revocation };
-    stream.write_all(b"before").await.unwrap();
+    assert_eq!(stream.is_write_vectored(), peer.is_write_vectored());
+    let before = [io::IoSlice::new(b"before")];
+    assert_eq!(stream.write_vectored(&before).await.unwrap(), 6);
     close.send_replace(true);
+    let after = [io::IoSlice::new(b"after")];
+    assert!(stream.write_vectored(&after).await.is_err());
     assert!(stream.write_all(b"after").await.is_err());
     assert!(stream.flush().await.is_err());
     drop(stream);
