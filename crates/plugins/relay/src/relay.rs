@@ -18,7 +18,7 @@
 //! The same UDP port answers authenticated address probes (`probe`), which are
 //! taken out in front of quinn so a relay needs one port.
 
-use crate::refusals::{Reason, Refusals, Totals, write_summary};
+use crate::refusals::{PROCESS_REPORTER, Reason, Refusals};
 use crate::{
     probe::{self, ProbeKey},
     stream::{self, Frame},
@@ -668,7 +668,7 @@ struct Shared {
     datagrams: Arc<QueueBudget>,
     pre_auth: Arc<PreAuthLimiter>,
     /// Aggregate refusal counts for both carrier listeners.
-    refusals: Arc<Refusals>,
+    refusals: Option<Arc<Refusals>>,
     limits: Limits,
     admission: Admission,
     /// Current mutual TLS configuration for new stream handshakes.
@@ -697,6 +697,13 @@ impl Shared {
         self.table
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Record a fixed refusal reason for the process reporter.
+    fn record_refusal(&self, reason: Reason) {
+        if let Some(refusals) = &self.refusals {
+            refusals.record(reason);
+        }
     }
 
     /// Add an admitted host after rechecking its leaf under the host-table lock.
@@ -909,8 +916,6 @@ pub struct Relay {
     endpoint: quinn::Endpoint,
     shared: Arc<Shared>,
     accept: tokio::task::JoinHandle<()>,
-    /// Stops collecting when this relay closes.
-    refusal_reporter: tokio::task::JoinHandle<()>,
 }
 
 impl Relay {
@@ -923,16 +928,22 @@ impl Relay {
         limits: Limits,
         admission: Admission,
     ) -> io::Result<Self> {
-        Self::start_reporting(listen, credentials, limits, admission, write_summary)
+        Self::start_reporting(
+            listen,
+            credentials,
+            limits,
+            admission,
+            PROCESS_REPORTER.clone(),
+        )
     }
 
-    /// Start the relay and send aggregated counts to its stderr writer.
+    /// Start the relay with the process reporter shared by its listeners.
     fn start_reporting(
         listen: SocketAddr,
         credentials: tls::Credentials,
         limits: Limits,
         admission: Admission,
-        write: impl Fn(Totals) + Send + Sync + 'static,
+        refusals: Option<Arc<Refusals>>,
     ) -> io::Result<Self> {
         let stream_tls = Arc::new(tls::stream_server_config(credentials)?);
         let config = tls::quic_server_config((*stream_tls).clone())?;
@@ -942,7 +953,7 @@ impl Relay {
             counters: Counters::default(),
             datagrams: Arc::new(QueueBudget::new(GLOBAL_FORWARD_QUEUE_UNITS)),
             pre_auth: PreAuthLimiter::new(limits.handshakes, limits.handshakes_per_ip),
-            refusals: Arc::default(),
+            refusals,
             limits,
             admission,
             stream_tls: RwLock::new(stream_tls),
@@ -961,12 +972,10 @@ impl Relay {
             runtime,
         )?;
         let accept = tokio::spawn(accept(endpoint.clone(), shared.clone()));
-        let refusal_reporter = shared.refusals.clone().start(write);
         Ok(Self {
             endpoint,
             shared,
             accept,
-            refusal_reporter,
         })
     }
 
@@ -1044,7 +1053,6 @@ impl Relay {
     pub async fn close(self) {
         self.close_streams();
         self.accept.abort();
-        self.refusal_reporter.abort();
         self.endpoint
             .close(quinn::VarInt::from_u32(0), b"relay stopped");
         let _ = tokio::time::timeout(Duration::from_secs(1), self.endpoint.wait_idle()).await;
@@ -1053,9 +1061,11 @@ impl Relay {
 
 impl Drop for Relay {
     fn drop(&mut self) {
+        if let Some(refusals) = &self.shared.refusals {
+            refusals.flush();
+        }
         self.close_streams();
         self.accept.abort();
-        self.refusal_reporter.abort();
         self.endpoint
             .close(quinn::VarInt::from_u32(0), b"relay stopped");
     }
@@ -1078,7 +1088,7 @@ async fn serve(incoming: quinn::Incoming, shared: Arc<Shared>, pre_auth: PreAuth
         Ok(Ok(connection)) => connection,
         Ok(Err(error)) => {
             if let Some(reason) = quic_refusal(&error) {
-                shared.refusals.record(reason);
+                shared.record_refusal(reason);
             }
             return;
         }
@@ -1086,7 +1096,7 @@ async fn serve(incoming: quinn::Incoming, shared: Arc<Shared>, pre_auth: PreAuth
     };
     let host = tls::peer_host(&connection);
     if host.is_none() {
-        shared.refusals.record(Reason::Certificate);
+        shared.record_refusal(Reason::Certificate);
     }
     let Some(host) = host.filter(|host| (shared.admission)(*host)) else {
         connection.close(quinn::VarInt::from_u32(1), b"not admitted");
@@ -1101,7 +1111,7 @@ async fn serve(incoming: quinn::Incoming, shared: Arc<Shared>, pre_auth: PreAuth
         let mut hello = [0; 4];
         recv.read_exact(&mut hello).await.ok()?;
         if hello != tls::HELLO {
-            shared.refusals.record(Reason::Hello);
+            shared.record_refusal(Reason::Hello);
         }
         (hello == tls::HELLO).then_some((send, recv))
     })
@@ -1260,27 +1270,27 @@ impl StreamAcceptor {
                 Ok(stream) => stream,
                 Err(error) => {
                     if let Some(reason) = stream_refusal(&error) {
-                        shared.refusals.record(reason);
+                        shared.record_refusal(reason);
                     }
                     return None;
                 }
             };
             let peer = stream.get_ref().1;
             if peer.alpn_protocol() != Some(tls::ALPN) {
-                shared.refusals.record(Reason::Alpn);
+                shared.record_refusal(Reason::Alpn);
                 return None;
             }
             let leaf = peer.peer_certificates()?.first()?.as_ref();
             let host = tls::leaf_host(leaf);
             if host.is_none() {
-                shared.refusals.record(Reason::Certificate);
+                shared.record_refusal(Reason::Certificate);
             }
             let host = host.filter(|host| (shared.admission)(*host))?;
             let expires = tls::leaf_not_after(leaf)?;
             let mut hello = [0; tls::HELLO.len()];
             stream.read_exact(&mut hello).await.ok()?;
             if hello != tls::HELLO {
-                shared.refusals.record(Reason::Hello);
+                shared.record_refusal(Reason::Hello);
             }
             (hello == tls::HELLO).then_some((stream, host, expires))
         };

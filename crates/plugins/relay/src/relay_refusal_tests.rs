@@ -1,6 +1,9 @@
 //! Check refusal logging on the two relay listeners with real TLS on loopback.
 use super::*;
-use crate::testing::{Authority, Purpose};
+use crate::{
+    refusals::write_summary,
+    testing::{Authority, Purpose},
+};
 use std::process::Command;
 
 /// Name on the disposable relay certificate.
@@ -83,8 +86,8 @@ async fn refused(relay: &Relay, config: rustls::ClientConfig, quic: bool, malfor
     .expect("the refused attempt ends");
 }
 
-/// Both carriers contribute to the same minute. This child uses the default
-/// relay constructor and the parent's stderr pipe, with no test log subscriber.
+/// Closing a relay flushes the unfinished batch from both carriers. The child
+/// uses the service stderr writer and waits for its completion signal.
 #[tokio::test]
 async fn refusal_totals_reach_stderr() {
     const CHILD: &str = "INFRATERNAL_RELAY_REFUSAL_CHILD";
@@ -108,13 +111,18 @@ async fn refusal_totals_reach_stderr() {
     }
 
     let mut ca = Authority::new();
-    let relay = Relay::start(
-        "127.0.0.1:0".parse().unwrap(),
-        ca.issue(Purpose::Relay(NAME)),
-        Limits::default(),
-        Arc::new(|_| true),
-    )
-    .unwrap();
+    let (written, done) = tokio::sync::oneshot::channel();
+    let written = Mutex::new(Some(written));
+    let reporter = Arc::new(
+        Refusals::start(Duration::from_secs(60), move |counts| {
+            write_summary(counts);
+            if let Some(written) = written.lock().unwrap().take() {
+                let _ = written.send(());
+            }
+        })
+        .unwrap(),
+    );
+    let relay = relay_with_reporter(&mut ca, &reporter, Limits::default());
     for quic in [false, true] {
         for reason in ["ALPN mismatch", "certificate rejected", "malformed hello"] {
             refused(
@@ -126,42 +134,45 @@ async fn refusal_totals_reach_stderr() {
             .await;
         }
     }
-    // Let the reporter register its timer before advancing the clock.
-    tokio::task::yield_now().await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(61)).await;
-    tokio::time::resume();
-    tokio::task::yield_now().await;
     relay.close().await;
+    tokio::time::timeout(Duration::from_secs(5), done)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
-/// A writer stalled on stderr cannot hold the refusal response or the relay's
-/// only admission permit.
+/// Start a disposable role using the same reporter as its replacement.
+fn relay_with_reporter(ca: &mut Authority, reporter: &Arc<Refusals>, limits: Limits) -> Relay {
+    Relay::start_reporting(
+        "127.0.0.1:0".parse().unwrap(),
+        ca.issue(Purpose::Relay(NAME)),
+        limits,
+        Arc::new(|_| true),
+        Some(reporter.clone()),
+    )
+    .unwrap()
+}
+
+/// Both relay generations share the writer. A stalled write leaves the
+/// admission permit free and the next batch intact across replacement.
 #[tokio::test]
-async fn blocked_refusal_writer_leaves_admission_free() {
+async fn blocked_refusal_writer_survives_relay_replacement() {
     let mut ca = Authority::new();
     let (began, mut writes) = mpsc::unbounded_channel();
     let (release, blocked) = std::sync::mpsc::channel::<()>();
-    let blocked = Mutex::new(blocked);
-    let relay = Relay::start_reporting(
-        "127.0.0.1:0".parse().unwrap(),
-        ca.issue(Purpose::Relay(NAME)),
-        Limits {
-            handshakes: 1,
-            ..Limits::default()
-        },
-        Arc::new(|_| true),
-        move |counts| {
+    let reporter = Arc::new(
+        Refusals::start(Duration::ZERO, move |counts| {
             let _ = began.send(counts);
-            let _ = blocked.lock().unwrap().recv();
-        },
-    )
-    .unwrap();
+            let _ = blocked.recv();
+        })
+        .unwrap(),
+    );
+    let limits = Limits {
+        handshakes: 1,
+        ..Limits::default()
+    };
+    let relay = relay_with_reporter(&mut ca, &reporter, limits);
     refused(&relay, tls_client(&mut ca, "ALPN mismatch"), false, false).await;
-    tokio::task::yield_now().await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(61)).await;
-    tokio::time::resume();
     let wait = Duration::from_secs(5);
     assert_eq!(
         tokio::time::timeout(wait, writes.recv()).await.unwrap(),
@@ -169,15 +180,32 @@ async fn blocked_refusal_writer_leaves_admission_free() {
     );
 
     refused(&relay, tls_client(&mut ca, "malformed hello"), false, true).await;
-    refused(&relay, tls_client(&mut ca, "malformed hello"), false, true).await;
+    tokio::time::timeout(wait, relay.close()).await.unwrap();
+    let replacement = relay_with_reporter(&mut ca, &reporter, limits);
+    refused(
+        &replacement,
+        tls_client(&mut ca, "malformed hello"),
+        false,
+        true,
+    )
+    .await;
     assert!(
-        relay
+        replacement
             .shared
             .pre_auth
             .try_acquire("127.0.0.1".parse().unwrap())
             .is_some()
     );
-    assert!(writes.try_recv().is_err());
+    drop(replacement);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), writes.recv())
+            .await
+            .is_err()
+    );
+
     drop(release);
-    relay.close().await;
+    assert_eq!(
+        tokio::time::timeout(wait, writes.recv()).await.unwrap(),
+        Some([0, 0, 2])
+    );
 }

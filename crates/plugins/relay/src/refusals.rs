@@ -1,16 +1,11 @@
-//! Aggregate refusal counts from both carriers and write them through service stderr.
-//! Admission only touches a counter and a wake signal. A blocked journal imposes
-//! backpressure on the reporter alone.
+//! Aggregate refusal totals across carriers and relay replacements. One process
+//! worker owns stderr. Admission and role shutdown only update its batch.
 
 use std::{
     io::{self, Write},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
+    sync::{Arc, Condvar, LazyLock, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
-use tokio::{sync::Notify, task::JoinHandle};
 
 /// The fixed reasons allowed in the report. These indices carry no peer identity.
 #[derive(Clone, Copy)]
@@ -26,49 +21,108 @@ pub(crate) enum Reason {
 /// Refusal counts in the fixed log order.
 pub(crate) type Totals = [u64; 3];
 
-/// The two listeners share one count buffer and one wake signal.
+/// One minute between reports, even when the relay is replaced.
+const INTERVAL: Duration = Duration::from_secs(60);
+
+/// The process keeps the same writer when a relay closes or changes runtime.
+pub(crate) static PROCESS_REPORTER: LazyLock<Option<Arc<Refusals>>> =
+    LazyLock::new(|| Refusals::start(INTERVAL, write_summary).ok().map(Arc::new));
+
+/// The batch waiting for the worker.
 #[derive(Default)]
+struct Batch {
+    /// One value per reason, with no per-connection data.
+    counts: Totals,
+    /// The normal deadline, brought forward by a relay close.
+    due: Option<Instant>,
+    /// The last owner has gone away.
+    stopped: bool,
+}
+
+/// Shared state between the owners and their one stderr worker.
+type Mailbox = (Mutex<Batch>, Condvar);
+
+/// The two listeners and any replacement relay share one writer and batch.
 pub(crate) struct Refusals {
-    /// One counter per reason, drained by the reporter only.
-    counts: [AtomicU64; 3],
-    /// Park the reporter when no counts are pending.
-    changed: Notify,
+    /// The worker holds the mailbox, so a role can stop while stderr blocks.
+    mailbox: Arc<Mailbox>,
+    /// The normal batching interval, also the minimum gap between writes.
+    interval: Duration,
 }
 
 impl Refusals {
-    /// Count a refusal without awaiting, allocating a queue entry or writing.
+    /// Start one worker independent of the relay runtime.
+    pub(crate) fn start(
+        interval: Duration,
+        write: impl Fn(Totals) + Send + 'static,
+    ) -> io::Result<Self> {
+        let mailbox: Arc<Mailbox> = Arc::default();
+        let worker = Arc::clone(&mailbox);
+        std::thread::Builder::new()
+            .name("relay-refusals".into())
+            .spawn(move || report(&worker, interval, write))?;
+        Ok(Self { mailbox, interval })
+    }
+
+    /// Count a refusal without awaiting or writing.
     pub(crate) fn record(&self, reason: Reason) {
-        if self.counts[reason as usize].fetch_add(1, Ordering::Relaxed) == 0 {
-            self.changed.notify_one();
+        let (batch, changed) = &*self.mailbox;
+        let mut batch = batch.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = &mut batch.counts[reason as usize];
+        *count = count.saturating_add(1);
+        if batch.due.is_none() {
+            batch.due = Some(Instant::now() + self.interval);
+            changed.notify_one();
         }
     }
 
-    /// Run a single reporter for this relay. The first refusal starts a
-    /// one-minute batch. Keep one write in flight even if stderr stalls.
-    pub(crate) fn start(
-        self: Arc<Self>,
-        write: impl Fn(Totals) + Send + Sync + 'static,
-    ) -> JoinHandle<()> {
-        let write = Arc::new(write);
-        tokio::spawn(async move {
-            loop {
-                self.changed.notified().await;
-                if self
-                    .counts
-                    .iter()
-                    .all(|count| count.load(Ordering::Relaxed) == 0)
-                {
-                    continue;
-                }
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                let totals = self
-                    .counts
-                    .each_ref()
-                    .map(|count| count.swap(0, Ordering::Relaxed));
-                let write = Arc::clone(&write);
-                let _ = tokio::task::spawn_blocking(move || write(totals)).await;
+    /// Hand pending counts to the writer immediately. The worker preserves the
+    /// rate cap and serializes the write with any report already in progress.
+    pub(crate) fn flush(&self) {
+        let (batch, changed) = &*self.mailbox;
+        let mut batch = batch.lock().unwrap_or_else(PoisonError::into_inner);
+        if batch.due.is_some() {
+            batch.due = Some(Instant::now());
+            changed.notify_one();
+        }
+    }
+}
+
+impl Drop for Refusals {
+    fn drop(&mut self) {
+        let (batch, changed) = &*self.mailbox;
+        batch.lock().unwrap_or_else(PoisonError::into_inner).stopped = true;
+        changed.notify_one();
+    }
+}
+
+/// Write one batch at a time. Never hold the mailbox lock during I/O.
+fn report(mailbox: &Mailbox, interval: Duration, write: impl Fn(Totals)) {
+    let (pending, changed) = mailbox;
+    let mut next_write: Option<Instant> = None;
+    let mut batch = pending.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        if let Some(due) = batch.due {
+            let due = next_write.map_or(due, |next| next.max(due));
+            let now = Instant::now();
+            if due > now {
+                batch = changed
+                    .wait_timeout(batch, due - now)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+                continue;
             }
-        })
+            let totals = std::mem::take(&mut batch.counts);
+            batch.due = None;
+            drop(batch);
+            write(totals);
+            next_write = Some(Instant::now() + interval);
+            batch = pending.lock().unwrap_or_else(PoisonError::into_inner);
+        } else if batch.stopped {
+            return;
+        } else {
+            batch = changed.wait(batch).unwrap_or_else(PoisonError::into_inner);
+        }
     }
 }
 
