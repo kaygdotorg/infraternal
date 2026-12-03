@@ -887,7 +887,7 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
         generation,
     };
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
-    if relays.iter().any(|relay| relay.addresses.is_empty()) {
+    if !relays.is_empty() {
         // Recheck before native lookup even if the engine restarted under this manager.
         let mut node_owner = lock(&owner);
         {
