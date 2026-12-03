@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Composes the signed-in shell from the same live services used by the product canvas. */
 import { ICONS } from "../../../../packages/ui/src/icons";
+import type { WindowMenuItem } from "../../../../packages/ui/src/window-menu.on-demand";
 import { triggeredByKeyboard } from "../../../../packages/ui/src/input-source";
 import { bindingLabel } from "../../../../packages/ui/src/shortcuts";
 import type { MorphAnchor } from "../../../../packages/ui/src/follow-terminal";
@@ -167,12 +168,34 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   shell = mounted;
   const stopAppearance = mountShellAppearance(core.stage);
   const stopBackdrop = mountShellBackdrop(core);
+  /**
+   * The first row of a phone's window menu (owner, 2026-12-03: one pill, one meaning): the machine the focused window is about, with its state and
+   * address on a quieter second line; pressing it opens the machine's details. Only a terminal and a machine's own page are about one, and only when
+   * the mesh knows the machine by that name.
+   */
+  const machineRow = (): WindowMenuItem | undefined => {
+    const target = mounted.focusedTarget();
+    if (!target || mesh.status() !== "ready" || !mesh.canView()) return undefined;
+    const nodes = [...mesh.data().nodes.values()];
+    const node = target.kind === "node" ? nodes.find((row) => String(row.id) === target.ref)
+      : target.kind === "terminal" || target.kind === "new-terminal" ? nodes.find((row) => row.name === services.console.sessions.hosts().find((host) => host.id === target.ref.split("/")[0])?.name)
+        : undefined;
+    if (!node) return undefined;
+    return {
+      id: "machine", label: node.name, detail: [node.state === "offline" ? "Offline" : "Online", node.address].filter(Boolean).join(" · "), icon: ICON.host,
+      run: () => mounted.open({ section: "mesh", kind: "node", ref: String(node.id) }, "follow"),
+    };
+  };
   const phone = mountShellPhone({
     ...mounted,
     isTerminal: (target) => Boolean(target.closest(".terminal-host")),
     search: () => core.showPalette(),
     sections: () => mounted.sections().filter((section) => section.id === "settings" || tabs.includes(section.id)),
     get quickTerminal() { return quick?.available() ? () => quick?.toggle("pointer") : undefined; },
+    menuItems() {
+      const machine = machineRow();
+      return machine ? [machine, ...mounted.menu()] : mounted.menu();
+    },
     quickPeek: (progress) => quick?.peek(progress),
     quickSettle: (open, velocity) => quick?.settle(open, velocity),
     resized(px) {

@@ -42,13 +42,10 @@ test("the compact dock keeps one existing mount across window steps", async ({ p
   await expect(page).toHaveURL(/#\/console\/terminal\//);
   await expect(terminal.locator(".terminal-host")).toBeVisible();
   const slot = await terminal.getAttribute("data-window-id");
-  const picker = shell.locator(".sh-dock-pill");
-  await picker.click();
-  await page.getByRole("menuitem", { name: "Console", exact: true }).click();
+  // The machine pill opens the window menu, not a list of windows (J1751, owner, 2026-12-03: one pill, one meaning); the bar's strip steps through them.
+  await shell.locator(".sh-dock .sh-actions-strip").getByRole("button", { name: "Previous window" }).click();
   await expect(terminal).toBeHidden();
-  await expect(page.getByRole("menu", { name: "Windows" })).toHaveCount(0);
-  await picker.click();
-  await page.getByRole("menu", { name: "Windows" }).locator(`[data-action="${slot}"]`).click();
+  await shell.locator(".sh-dock .sh-actions-strip").getByRole("button", { name: "Next window" }).click();
   await expect(terminal).toHaveAttribute("data-window-id", slot!);
   await expect(terminal.locator(".terminal-host")).toBeVisible();
 });

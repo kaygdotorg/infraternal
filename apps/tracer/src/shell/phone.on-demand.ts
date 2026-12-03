@@ -39,14 +39,13 @@ export interface PhoneHost {
   quickPeek?(progress: number): void;
   quickSettle?(open: boolean, velocity: number): void;
   actions?(): readonly CapsuleAction[];
+  /** The rows of the window menu, as a desktop window's title pill opens them: the machine pill opens the same menu. */
+  menuItems?(): WindowMenuItem[];
   resized?(px: number): void;
 }
 
 /** Update after projection or live metadata changes. Dispose before removing the shell. */
 export interface PhoneChrome { readonly root: HTMLElement; update(source?: Source): void; dispose(): void }
-
-/** The shared menu marks the currently visible window with this check. */
-const CHECK = '<path d="m5 12.5 4.5 4.5L19 7.5"/>';
 
 /** How far down a page goes, in pixels, before the two bottom rows merge into one; a scroll up of {@link EXPAND_RUN} undoes it. */
 const COLLAPSE_RUN = 28;
@@ -54,6 +53,9 @@ const COLLAPSE_RUN = 28;
 const EXPAND_RUN = 16;
 /** The page must be this far from its top before the rows merge. */
 const COLLAPSE_FROM = 56;
+
+/** The page actions that stay in the bar's strip: they change how input works, like a terminal's keyboard button. The rest are in the machine pill's menu (J1751). */
+const STRIP_ACTIONS: ReadonlySet<string> = new Set(["all-keys", "controls"]);
 
 /** One 44 px button of the dock, wired to its command. */
 function dockButton(label: string, icon: string, run: () => void): HTMLButtonElement {
@@ -150,13 +152,9 @@ export function mountShellPhone(host: PhoneHost): PhoneChrome {
     } finally { opening = false; }
   }
 
-  /** The window picker provides a reachable route to every window at every width. */
+  /** The machine pill opens the window menu, the same one a desktop window's title pill opens: the machine first, then the window's actions. The bar itself holds only ways to move. */
   function windowMenu(event: MouseEvent): void {
-    const focused = host.focused();
-    void menu(event.currentTarget as HTMLElement, host.windows().map((window) => ({
-      id: window.id, label: window.detail ? `${window.name} → ${window.detail}` : window.name,
-      icon: window.id === focused ? CHECK : window.icon, run: () => host.focus(window.id),
-    })), event.detail ? "pointer" : "keyboard", "Windows");
+    void menu(event.currentTarget as HTMLElement, host.menuItems?.() ?? [], event.detail ? "pointer" : "keyboard", "Window");
   }
   for (const { button } of pills) button.addEventListener("click", windowMenu, { signal });
   search.addEventListener("click", () => host.search(), { signal });
@@ -170,7 +168,7 @@ export function mountShellPhone(host: PhoneHost): PhoneChrome {
     else host.toggleSidebar();
   }, { signal });
 
-  /** Every action of the window sits in the strip; with one window there is nowhere to step to, so the step buttons leave rather than sit greyed. */
+  /** The strip holds ways to move and the input-mode toggles; with one window there is nowhere to step to, so the step buttons leave rather than sit greyed. */
   function syncControls(item: PhoneWindow, index: number, count: number): void {
     previous.hidden = next.hidden = count < 2;
     previous.disabled = index <= 0;
@@ -179,7 +177,7 @@ export function mountShellPhone(host: PhoneHost): PhoneChrome {
     const key = JSON.stringify([item.id, actions.map(({ id, label, pressed: on }) => [id, label, on])]);
     if (key === controlSignature) return;
     controlSignature = key;
-    capsule.set([...actions]);
+    capsule.set(actions.filter(({ id }) => STRIP_ACTIONS.has(id)));
   }
 
   /** Only top-level places are in the bar, with Settings always last when available. */
@@ -209,10 +207,14 @@ export function mountShellPhone(host: PhoneHost): PhoneChrome {
     if (!previous || previous.id === next.id) return;
     animation?.cancel();
     if (source === "keyboard" || !root.offsetHeight) return;
-    const fade = reduced.matches || previous.section !== next.section;
-    const frames = fade ? [{ opacity: 0 }, { opacity: 1 }]
+    // Transform only (J1751, owner: "a middle state where i can see the background without blur"): an ancestor with an opacity below 1 is a
+    // backdrop root, so for as long as it fades the blur layers inside the window have nothing to blur. A change of place rises a few pixels
+    // instead; with reduced motion a change is instant.
+    if (reduced.matches) return;
+    const rise = previous.section !== next.section;
+    const frames = rise ? [{ transform: "translateY(0.5rem)" }, { transform: "none" }]
       : [{ transform: `translateX(${next.index > previous.index ? 100 : -30}%)` }, { transform: "none" }];
-    animation = host.shown()?.animate(frames, { duration: fade ? 180 : 280, easing: EASE_OUT });
+    animation = host.shown()?.animate(frames, { duration: rise ? 180 : 280, easing: EASE_OUT });
   }
 
   /** Respond to changes in layout, focus or window metadata. */

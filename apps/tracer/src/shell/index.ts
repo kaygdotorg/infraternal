@@ -4,6 +4,7 @@ import type { CapsuleTab } from "../../../../packages/ui/src/capsule-tabs";
 import type { CapsuleAction } from "../../../../packages/ui/src/toolbar-capsule";
 import type { BranchLeaf, BranchSection } from "../../../../packages/ui/src/branched";
 import type { RowAction } from "../../../../packages/ui/src/row-menu";
+import type { WindowMenuItem } from "../../../../packages/ui/src/window-menu.on-demand";
 import { writeClipboard } from "../../../../packages/ui/src/copy-feedback";
 import { ICONS } from "../../../../packages/ui/src/icons";
 import { triggeredByKeyboard } from "../../../../packages/ui/src/input-source";
@@ -97,6 +98,10 @@ export interface Shell {
   windows(): Array<{ id: string; name: string; detail?: string; icon: string }>;
   /** The item actions of the focused window. */
   actions(): readonly CapsuleAction[];
+  /** The focused window's menu rows, the list its title pill opens on a desktop and a phone's machine pill opens. */
+  menu(): WindowMenuItem[];
+  /** What the focused window shows. */
+  focusedTarget(): WindowTarget | undefined;
   /** Shows where the Quick Terminal's card would dock while it is dragged. */
   dragCard(event: PointerEvent, drop: (destination: ShellDestination) => void): void;
   /** Puts a target at a place in the row and gives it the keys. Returns the window's id. */
@@ -793,6 +798,14 @@ export function mountShell(options: ShellOptions): Shell {
     actions() {
       const id = layout.active().focus;
       return id ? slots.get(id)?.frame.actions ?? [] : [];
+    },
+    menu() {
+      const id = layout.active().focus;
+      return id ? slots.get(id)?.frame.menuItems() ?? [] : [];
+    },
+    focusedTarget() {
+      const id = layout.active().focus;
+      return id ? slots.get(id)?.item.target : undefined;
     },
     onChange(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     dispose() {

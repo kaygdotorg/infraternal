@@ -35,6 +35,8 @@ export interface WindowFrame {
   /** What the window offers for the thing it shows, as its header capsule does. */
   readonly actions: readonly CapsuleAction[];
   readonly captures: boolean;
+  /** The window menu's rows, as the title pill opens them; a phone's machine pill opens the same list. */
+  menuItems(): WindowMenuItem[];
   focus(): void;
   capture(active: boolean): void;
   present(active: boolean, visible: boolean): void;
@@ -232,6 +234,18 @@ export function createWindowFrame(
     actions.metadataChanged();
   }
 
+  /** The window menu's rows: the keys switch where the view takes every key, then the window's own actions. One list for a desktop title pill and a phone's machine pill. */
+  const menuItems = (): WindowMenuItem[] => {
+    const items: WindowMenuItem[] = actions.actionMenu().map((action) => ({ ...action, run: () => action.run(card.pill) }));
+    if (mounted?.setCapture) items.unshift({
+      id: "capture",
+      label: capture ? "Release keys" : context.target.section === "console" ? "Send all keys to the terminal" : "Send all keys to this window",
+      icon: ICONS.terminal,
+      run: () => context.setCapture(!capture),
+    });
+    return items;
+  };
+
   /** Shows the title's actions at the same anchor for pointer and keyboard. */
   const openMenu = (event: MouseEvent): void => {
     if (menu) { menu.close(); return; }
@@ -240,14 +254,7 @@ export function createWindowFrame(
     menuLoading = true;
     void import("../../../../packages/ui/src/window-menu.on-demand").then(({ openWindowMenu }) => {
       if (signal.aborted || card.root.hidden) return;
-      const items: WindowMenuItem[] = actions.actionMenu().map((action) => ({ ...action, run: () => action.run(card.pill) }));
-      if (mounted?.setCapture) items.unshift({
-        id: "capture",
-        label: capture ? "Release keys" : context.target.section === "console" ? "Send all keys to the terminal" : "Send all keys to this window",
-        icon: ICONS.terminal,
-        run: () => context.setCapture(!capture),
-      });
-      menu = openWindowMenu(stage, card.pill, items, source, () => { menu = undefined; }, { align: "start", withinWindow: false, hug: true, maxWidth: Math.max(240, stage.clientWidth - 24) });
+      menu = openWindowMenu(stage, card.pill, menuItems(), source, () => { menu = undefined; }, { align: "start", withinWindow: false, hug: true, maxWidth: Math.max(240, stage.clientWidth - 24) });
     }, () => undefined).finally(() => { menuLoading = false; });
   };
   card.pill.setAttribute("aria-haspopup", "menu");
@@ -293,6 +300,7 @@ export function createWindowFrame(
     get actions() { return shownActions(); },
     get icon() { return icon; },
     get captures() { return typeof mounted?.setCapture === "function"; },
+    menuItems,
     focus() {
       if (!mounted) focusPending = true;
       if (mounted?.focus) mounted.focus();

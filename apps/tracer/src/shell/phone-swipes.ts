@@ -88,7 +88,6 @@ export function bindPhoneSwipes(host: SwipeHost, enabled: () => boolean, reduced
     if (previous?.kind === "quick" && previous.claimed && cancelled) host.quickSettle?.(false, 0);
     if (previous?.page) {
       previous.page.style.removeProperty("transform");
-      previous.page.style.removeProperty("opacity");
     }
     return previous;
   }
@@ -142,7 +141,6 @@ export function bindPhoneSwipes(host: SwipeHost, enabled: () => boolean, reduced
     if (page) {
       const share = Math.min(1, Math.max(0, dx) / Math.max(1, width));
       if (!reduced.matches) page.style.transform = `translateX(${share * width}px)`;
-      page.style.opacity = String(1 - 0.35 * share);
     }
   }
 
@@ -156,9 +154,9 @@ export function bindPhoneSwipes(host: SwipeHost, enabled: () => boolean, reduced
       const travel = Math.min(width, Math.max(0, dx));
       const speed = travel / Math.max(1, event.timeStamp - result.time);
       if ((travel > width / 3 || speed > EDGE_FLICK) && host.back?.()) return;
-      const frames = reduced.matches ? [{ opacity: 0.8 }, { opacity: 1 }]
-        : [{ transform: `translateX(${travel}px)` }, { transform: "none" }];
-      settle = page?.animate(frames, { duration: 180, easing: "ease-out" });
+      // Never opacity on the window (J1751): a window below full opacity is a backdrop root, so the blur inside it would have nothing to blur
+      // and the page behind would show sharp for as long as it lasted. With reduced motion the page simply returns.
+      if (!reduced.matches) settle = page?.animate([{ transform: `translateX(${travel}px)` }, { transform: "none" }], { duration: 180, easing: "ease-out" });
     } else if (kind === "quick" && host.quickSettle) {
       // Past a third of the way, or still moving open: it opens and carries the finger's speed on.
       const progress = Math.max(0, -dx) / Math.max(1, width - SHEET_GAPS);
