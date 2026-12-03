@@ -2472,17 +2472,28 @@ async fn watch_link_after_changes_drops_silent_quic_link_at_1s_deadline() {
             source_changed: true,
         },
     );
+    // The received-frame counters name any frame that kept the link alive
+    // when this test fails (#754): a late answer shows up as a changed count.
+    let frames = || match &link.connected {
+        Connected::Quic(connection) => format!("{:?}", connection.stats().frame_rx),
+        Connected::Tcp(_) => "not QUIC".to_owned(),
+    };
+    let before = frames();
     let started = tokio::time::Instant::now();
-    tokio::time::timeout(
+    let dropped = tokio::time::timeout(
         Duration::from_secs(5),
         super::watch_link_after_changes(&link, &mut net_rx),
     )
-    .await
-    .expect("silent QUIC link must drop at the 1 s deadline, not hang");
+    .await;
     let elapsed = started.elapsed();
     assert!(
-        elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(2),
-        "expected silent QUIC link to drop at 1 s deadline, took {elapsed:?}"
+        dropped.is_ok()
+            && elapsed >= Duration::from_millis(900)
+            && elapsed < Duration::from_secs(2),
+        "expected silent QUIC link to drop at 1 s deadline, took {elapsed:?} (hung: {}); \
+         received frames before the probe: {before}; after: {}",
+        dropped.is_err(),
+        frames()
     );
     drop(server);
 }
