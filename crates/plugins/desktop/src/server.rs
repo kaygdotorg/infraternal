@@ -248,7 +248,7 @@ impl DesktopServer {
                             .and_then(|bytes| prepared_capture(&bytes, id))
                             .and_then(|state| match state {
                                 PreparedCapture::Ready => Ok(()),
-                                PreparedCapture::Gone(_) | PreparedCapture::PermissionMissing => {
+                                PreparedCapture::Gone(_) | PreparedCapture::PermissionMissing | PreparedCapture::Withdrawn => {
                                     Err(Error::Unavailable)
                                 }
                             })
@@ -751,14 +751,8 @@ async fn capture(
 ) -> Result<(), Error> {
     let mut stopped = session.stopped();
     let mut opening = Vec::new();
-    encode_frame_into(
-        &Frame::Desktop(Message::Attach {
-            session_id: &session.id(),
-            delivery: mode,
-        }),
-        &mut opening,
-    )
-    .map_err(|_| Error::Invalid)?;
+    // One worker owns this UUID. Exhaustion ends it before any ID could repeat.
+    let mut last_attachment = 0_u128;
     let mut preparation: Value =
         serde_json::from_slice(&preparation).map_err(|_| Error::Invalid)?;
     let mut reconnect = false;
@@ -769,6 +763,7 @@ async fn capture(
                 break;
             }
             preparation["sequence_floor"] = json!(floor);
+            preparation["resume"] = json!(true);
             preparation["start"]["passive_geometry"] = json!(true);
             if let Some(size) = session.last_forwarded_size() {
                 preparation["start"]["size"] =
@@ -785,9 +780,9 @@ async fn capture(
                     session.close_for(reason);
                     break;
                 }
-                Some(PreparedCapture::PermissionMissing) => {
-                    // The helper already showed the macOS permission request. Close this session
-                    // once so the viewer diagnoses its inventory instead of retrying the lane.
+                Some(PreparedCapture::PermissionMissing | PreparedCapture::Withdrawn) => {
+                    // Both responses end this session and leave a new capture
+                    // to an explicit request from the viewer.
                     session.close();
                     break;
                 }
@@ -798,13 +793,34 @@ async fn capture(
             }
         }
         reconnect = true;
+        let Some(next_attachment) = last_attachment.checked_add(1) else {
+            break;
+        };
+        last_attachment = next_attachment;
+        let attachment_id = next_attachment.to_be_bytes();
+        encode_frame_into(
+            &Frame::Desktop(Message::NativeAttach {
+                session_id: &session.id(),
+                delivery: mode,
+                attachment_id: &attachment_id,
+            }),
+            &mut opening,
+        )
+        .map_err(|_| Error::Invalid)?;
         let lane = tokio::select! { biased;
             _ = stopped.changed() => break,
             lane = host.open(&WIRE, &opening) => lane,
         };
         if let Ok(lane) = lane {
-            let _ =
-                crate::relay::run(session.clone(), host.clone(), lane, mode, &mut commands).await;
+            let _ = crate::relay::run(
+                session.clone(),
+                host.clone(),
+                lane,
+                mode,
+                attachment_id,
+                &mut commands,
+            )
+            .await;
         }
         if *stopped.borrow() || !host.permits() {
             break;
@@ -1150,6 +1166,8 @@ enum PreparedCapture {
     Gone(EndReason),
     /// macOS refused to start capture because a privacy grant is missing.
     PermissionMissing,
+    /// The node no longer has authority to recover this session.
+    Withdrawn,
 }
 
 /// Reads the source's preparation reply, after confirming it names session `id`.
@@ -1166,6 +1184,8 @@ fn prepared_capture(bytes: &[u8], id: SessionId) -> Result<PreparedCapture, Erro
             Ok(PreparedCapture::Gone(EndReason::from_helper_word(
                 value["reason"].as_str(),
             )))
+        } else if value["state"] == "withdrawn" {
+            Ok(PreparedCapture::Withdrawn)
         } else if value["state"] == "permission_missing" {
             if matches!(
                 value["permission"].as_str(),

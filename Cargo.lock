@@ -2411,6 +2411,7 @@ dependencies = [
  "infraternal-plugin-api",
  "infraternal-plugin-remote",
  "infraternal-protocol",
+ "infraternal-shim",
  "infraternal-test-support",
  "nix 0.32.0",
  "quinn",

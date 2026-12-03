@@ -107,7 +107,8 @@ async fn active_helper_silent_status_retires_after_control_deadline() {
         .unwrap();
     let mut opening = Vec::new();
     encode_frame_into(
-        &Frame::Desktop(Message::Attach {
+        &Frame::Desktop(Message::NativeAttach {
+            attachment_id: &[8; 16],
             session_id: id.as_bytes(),
             delivery: Delivery::Reliable,
         }),

@@ -435,6 +435,7 @@ async fn actor_drop_aborts_pending_native_open_and_closes_retained_transport() {
     ));
 }
 
+/// An old lane drops its route without unregistering a replacement for the same session.
 #[tokio::test]
 async fn retired_datagram_clone_releases_uuid_and_cannot_withdraw_replacement_route() {
     let pair = Pair::new(
@@ -464,6 +465,7 @@ async fn retired_datagram_clone_releases_uuid_and_cannot_withdraw_replacement_ro
     encode_frame_into(
         &Frame::Desktop(Message::Fragment {
             session_id: Uuid::from_u128(1).as_bytes(),
+            attachment_id: None,
             sequence: 1,
             capture_ns: 2,
             keyframe: true,

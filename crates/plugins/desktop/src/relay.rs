@@ -20,6 +20,11 @@ use infraternal_protocol::{
 use std::{sync::Arc, time::Instant};
 use tokio::sync::mpsc;
 
+/// Allows time for the private helper to start and make capture ready.
+const ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+/// Limits the number of ready early packets that can run ahead of acceptance.
+const EARLY_DATAGRAM_BURST: usize = 4;
+
 // Retiring this lease on cancellation seals partial reliable writes and withdraws
 // its datagram queue. It never closes the authenticated connection or session.
 struct Lease(Arc<dyn WireLane>);
@@ -45,9 +50,10 @@ pub async fn run(
     host: Arc<dyn NodeHost>,
     lane: Arc<dyn WireLane>,
     mode: Delivery,
+    attachment_id: [u8; 16],
     commands: &mut mpsc::Receiver<HostCommand>,
 ) -> Result<(), crate::session::Error> {
-    run_inner(session, host, lane, mode, commands)
+    run_inner(session, host, lane, mode, attachment_id, commands)
         .await
         .map_err(|()| crate::session::Error::Unavailable)
 }
@@ -60,15 +66,49 @@ async fn run_inner(
     host: Arc<dyn NodeHost>,
     lane: Arc<dyn WireLane>,
     mode: Delivery,
+    attachment_id: [u8; 16],
     commands: &mut mpsc::Receiver<HostCommand>,
 ) -> Result<(), ()> {
     let lease = Lease(lane);
     let mut stopped = session.stopped();
-    let mut assembly = Reassembler::new(session.id());
+    if *stopped.borrow() || !host.permits() {
+        return Err(());
+    }
     let datagrams = match mode {
         Delivery::Reliable => None,
         Delivery::Datagram => Some(lease.0.datagrams().ok_or(())?),
     };
+    let expires = tokio::time::Instant::now() + ATTACH_TIMEOUT;
+    let mut early_count = 0;
+    let accepted = loop {
+        tokio::select! { biased;
+            _ = stopped.changed() => return Ok(()),
+            () = tokio::time::sleep_until(expires) => return Err(()),
+            packet = lease.0.receive(), if early_count == EARLY_DATAGRAM_BURST => break packet?,
+            early = async {
+                match &datagrams {
+                    Some(datagrams) => datagrams.receive().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                early?;
+                early_count = (early_count + 1) % (EARLY_DATAGRAM_BURST + 1);
+                tokio::task::consume_budget().await;
+            }
+            packet = lease.0.receive(), if early_count != EARLY_DATAGRAM_BURST => break packet?,
+        }
+    };
+    let decoded = decode_frame(&accepted).map_err(|_| ())?;
+    if decoded.wire_len != accepted.len()
+        || decoded.frame
+            != Frame::Desktop(Message::AttachAccepted {
+                attachment_id: &attachment_id,
+            })
+    {
+        return Err(());
+    }
+    let mut assembly = Reassembler::for_attachment(session.id(), attachment_id);
+    let mut received_idr = false;
     let mut wire = Vec::new();
     while commands.try_recv().is_ok() {}
     // Clear native held keys before accepting any current controller's input.
@@ -81,6 +121,7 @@ async fn run_inner(
         &mut wire,
     )
     .await?;
+    // An IDR may have gone out before the echo reached this lane.
     send(
         &session,
         host.as_ref(),
@@ -109,6 +150,9 @@ async fn run_inner(
                 let _ = send(&session, host.as_ref(), lease.0.as_ref(), HostCommand::ReleaseInput, &mut wire).await;
                 return Ok(());
             },
+            // Datagram delivery still belongs to a reliable lease. EOF on
+            // that stream retires the relay even while QUIC stays connected.
+            _ = lease.0.receive(), if datagrams.is_some() => return Err(()),
             command = commands.recv() => {
                 let Some(command) = command else { return Ok(()); };
                 send(&session, host.as_ref(), lease.0.as_ref(), command, &mut wire).await?;
@@ -128,6 +172,10 @@ async fn run_inner(
                     },
                 };
                 if let Some(frame) = frame {
+                    if !received_idr && !frame.keyframe {
+                        continue;
+                    }
+                    received_idr = true;
                     crate::measurement::frame("relay_receive", &frame);
                     session.publish(frame).map_err(|_| ())?;
                 }

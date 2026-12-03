@@ -1219,6 +1219,11 @@ impl Native {
     pub fn take_surface_gap(&mut self) -> bool {
         std::mem::take(&mut self.video_gap)
     }
+    /// Forgets video read ahead while awaiting a surface lifecycle reply.
+    pub fn discard_surface_video(&mut self) {
+        self.video = None;
+        self.video_gap = false;
+    }
     /// Waits up to 100 ms for the next video frame from the companion. Returns
     /// `None` on a quiet timeout, so the caller can check for cancellation.
     ///

@@ -26,6 +26,7 @@ fuzz_target!(|data: &[u8]| {
                 session_id,
                 start,
                 sequence_floor,
+                ..
             } => {
                 assert!(!session_id.is_nil());
                 assert!(sequence_floor < u64::MAX);
