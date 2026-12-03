@@ -22,6 +22,8 @@ use tokio::sync::mpsc;
 
 /// Allows time for the private helper to start and make capture ready.
 const ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+/// Limits the number of ready early packets that can run ahead of acceptance.
+const EARLY_DATAGRAM_BURST: usize = 4;
 
 // Retiring this lease on cancellation seals partial reliable writes and withdraws
 // its datagram queue. It never closes the authenticated connection or session.
@@ -77,10 +79,12 @@ async fn run_inner(
         Delivery::Datagram => Some(lease.0.datagrams().ok_or(())?),
     };
     let expires = tokio::time::Instant::now() + ATTACH_TIMEOUT;
+    let mut early_count = 0;
     let accepted = loop {
         tokio::select! { biased;
             _ = stopped.changed() => return Ok(()),
             () = tokio::time::sleep_until(expires) => return Err(()),
+            packet = lease.0.receive(), if early_count == EARLY_DATAGRAM_BURST => break packet?,
             early = async {
                 match &datagrams {
                     Some(datagrams) => datagrams.receive().await,
@@ -88,9 +92,10 @@ async fn run_inner(
                 }
             } => {
                 early?;
+                early_count = (early_count + 1) % (EARLY_DATAGRAM_BURST + 1);
                 tokio::task::consume_budget().await;
             }
-            packet = lease.0.receive() => break packet?,
+            packet = lease.0.receive(), if early_count != EARLY_DATAGRAM_BURST => break packet?,
         }
     };
     let decoded = decode_frame(&accepted).map_err(|_| ())?;
@@ -145,6 +150,9 @@ async fn run_inner(
                 let _ = send(&session, host.as_ref(), lease.0.as_ref(), HostCommand::ReleaseInput, &mut wire).await;
                 return Ok(());
             },
+            // Datagram delivery still belongs to a reliable lease. EOF on
+            // that stream retires the relay even while QUIC stays connected.
+            _ = lease.0.receive(), if datagrams.is_some() => return Err(()),
             command = commands.recv() => {
                 let Some(command) = command else { return Ok(()); };
                 send(&session, host.as_ref(), lease.0.as_ref(), command, &mut wire).await?;

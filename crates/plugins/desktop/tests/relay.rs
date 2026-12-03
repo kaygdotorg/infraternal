@@ -17,7 +17,7 @@ use infraternal_protocol::{
 };
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::{Mutex, mpsc};
 
@@ -88,6 +88,14 @@ impl WireLane for Lane {
     }
     fn send<'a>(&'a self, frame: &'a [u8]) -> Operation<'a, Result<(), ()>> {
         Box::pin(async move {
+            if let Some(datagrams) = &self.datagrams {
+                let _ = datagrams.reads_when_first_control.compare_exchange(
+                    usize::MAX,
+                    datagrams.reads.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
             self.control
                 .send(Bytes::copy_from_slice(frame))
                 .await
@@ -105,11 +113,19 @@ impl WireLane for Lane {
 }
 
 /// Unreliable packets can already be queued when the reliable echo is read.
-struct Datagrams(Mutex<mpsc::Receiver<Bytes>>);
+struct Datagrams {
+    packets: Mutex<mpsc::Receiver<Bytes>>,
+    reads: AtomicUsize,
+    reads_when_first_control: AtomicUsize,
+}
 
 impl DatagramLane for Datagrams {
     fn receive(&self) -> Operation<'_, Result<Bytes, ()>> {
-        Box::pin(async { self.0.lock().await.recv().await.ok_or(()) })
+        Box::pin(async {
+            let packet = self.packets.lock().await.recv().await.ok_or(())?;
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(packet)
+        })
     }
     fn send<'a>(&'a self, _: &'a [u8]) -> Operation<'a, Result<(), ()>> {
         Box::pin(async { Err(()) })
@@ -256,18 +272,23 @@ async fn datagram_ahead_of_acceptance_does_not_open_media() {
         Session::new(id, "fixture-mac".into(), "owner".into(), Arc::new(Owner));
     let mut viewer = session.attach("owner".into()).unwrap();
     let (media, packets) = mpsc::channel(1);
-    let (datagrams, early) = mpsc::channel(1);
+    let (datagrams, early) = mpsc::channel(16);
     let (control, mut replies) = mpsc::channel(8);
+    let unreliable = Arc::new(Datagrams {
+        packets: Mutex::new(early),
+        reads: AtomicUsize::new(0),
+        reads_when_first_control: AtomicUsize::new(usize::MAX),
+    });
     let lane = Arc::new(Lane {
         media: Mutex::new(packets),
         control,
         retired: AtomicBool::new(false),
-        datagrams: Some(Arc::new(Datagrams(Mutex::new(early)))),
+        datagrams: Some(unreliable.clone()),
     });
-    let fragment = |sequence| {
+    let fragment = |sequence, attachment_id| {
         packet(Message::Fragment {
             session_id: &id,
-            attachment_id: Some(&ATTACHMENT),
+            attachment_id: Some(attachment_id),
             sequence,
             capture_ns: 1,
             keyframe: true,
@@ -276,7 +297,10 @@ async fn datagram_ahead_of_acceptance_does_not_open_media() {
             bytes: b"\x00\x00\x00\x01\x65",
         })
     };
-    datagrams.send(fragment(1)).await.unwrap();
+    datagrams.send(fragment(1, &ATTACHMENT)).await.unwrap();
+    for _ in 0..10 {
+        datagrams.send(fragment(1, &[7; 16])).await.unwrap();
+    }
     media
         .send(packet(Message::AttachAccepted {
             attachment_id: &ATTACHMENT,
@@ -296,6 +320,7 @@ async fn datagram_ahead_of_acceptance_does_not_open_media() {
         .await
     });
     replies.recv().await.unwrap(); // Release input.
+    assert!(unreliable.reads_when_first_control.load(Ordering::Relaxed) < 11);
     let repair = replies.recv().await.unwrap();
     assert_eq!(
         decode_frame(&repair).unwrap().frame,
@@ -303,7 +328,7 @@ async fn datagram_ahead_of_acceptance_does_not_open_media() {
     );
     let wait = std::time::Duration::from_millis(20);
     assert!(tokio::time::timeout(wait, viewer.next()).await.is_err());
-    datagrams.send(fragment(2)).await.unwrap();
+    datagrams.send(fragment(2, &ATTACHMENT)).await.unwrap();
     assert_eq!(
         tokio::time::timeout(wait, viewer.next())
             .await
@@ -312,6 +337,10 @@ async fn datagram_ahead_of_acceptance_does_not_open_media() {
             .sequence,
         2
     );
-    session.close();
-    assert!(task.await.unwrap().is_ok());
+    drop(media);
+    let ended = tokio::time::timeout(wait, task).await.unwrap().unwrap();
+    assert!(
+        ended.is_err(),
+        "reliable EOF must retire the still-open datagram relay"
+    );
 }
