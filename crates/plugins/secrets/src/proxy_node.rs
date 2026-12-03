@@ -283,8 +283,8 @@ impl State {
                 file.read_exact(data.as_mut())?;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let id = VaultId::generate();
-                let key = VaultKey::generate();
+                let id = VaultId::generate().map_err(io::Error::other)?;
+                let key = VaultKey::generate().map_err(io::Error::other)?;
                 data[..38].copy_from_slice(id.as_str().as_bytes());
                 data[38..].copy_from_slice(key.as_bytes());
                 self.publish_private(VAULT_IDENTITY, data.as_ref())?;
@@ -295,10 +295,14 @@ impl State {
             .ok()
             .and_then(|id| VaultId::parse(id).ok())
             .ok_or(io::ErrorKind::InvalidData)?;
-        let mut key = [0; 32];
+        let mut key = Zeroizing::new([0; 32]);
         key.copy_from_slice(&data[38..]);
-        ProxyVault::new(self.directory.join("vaults"), id, VaultKey::from_bytes(key))
-            .map_err(vault_error)
+        ProxyVault::new(
+            self.directory.join("vaults"),
+            id,
+            VaultKey::from_bytes(*key),
+        )
+        .map_err(vault_error)
     }
 }
 
@@ -1043,8 +1047,8 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let vault = ProxyVault::new(
             scratch.path().join("vaults"),
-            VaultId::generate(),
-            VaultKey::generate(),
+            VaultId::generate().unwrap(),
+            VaultKey::generate().unwrap(),
         )
         .unwrap();
         let (closed, mut observer) = watch::channel(false);

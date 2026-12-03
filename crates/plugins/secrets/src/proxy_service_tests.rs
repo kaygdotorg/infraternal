@@ -34,12 +34,12 @@ async fn allow_once_cannot_be_spent_after_bearer_renewal() {
     };
     let scratch = tempfile::tempdir().unwrap();
     let directory = scratch.path().join("vault");
-    let id = VaultId::generate();
-    let key = VaultKey::generate();
+    let id = VaultId::generate().unwrap();
+    let key = VaultKey::generate().unwrap();
     let vault = ProxyVault::new(directory.clone(), id.clone(), key.clone()).unwrap();
     let synthetic = zeroize::Zeroizing::new(base64::Engine::encode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        VaultKey::generate().as_bytes(),
+        VaultKey::generate().unwrap().as_bytes(),
     ));
     vault
         .add(
@@ -181,11 +181,11 @@ async fn admission_audits_refusals_with_only_configured_metadata() {
     .unwrap();
     let vault = ProxyVault::new(
         scratch.path().join("vaults"),
-        VaultId::generate(),
-        VaultKey::generate(),
+        VaultId::generate().unwrap(),
+        VaultKey::generate().unwrap(),
     )
     .unwrap();
-    let value = VaultKey::generate();
+    let value = VaultKey::generate().unwrap();
     let value = zeroize::Zeroizing::new(base64::Engine::encode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
         value.as_bytes(),
@@ -252,7 +252,7 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
         method: "POST".into(),
         url: format!("https://localhost:{}/status", address.port()),
     };
-    let credential_to_inject = VaultKey::generate();
+    let credential_to_inject = VaultKey::generate().unwrap();
     let value = Zeroizing::new(URL_SAFE_NO_PAD.encode(credential_to_inject.as_bytes()));
     let (acceptor, client) = tls_fixture();
     let (heard, confirmed) = tokio::sync::oneshot::channel();
@@ -285,8 +285,8 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
     });
     let vault = ProxyVault::new(
         scratch.path().join("vaults"),
-        VaultId::generate(),
-        VaultKey::generate(),
+        VaultId::generate().unwrap(),
+        VaultKey::generate().unwrap(),
     )
     .unwrap();
     vault
@@ -416,11 +416,11 @@ async fn request_latency_fixture() {
                 .await;
         }
     });
-    let key = VaultKey::generate();
+    let key = VaultKey::generate().unwrap();
     let value = Zeroizing::new(URL_SAFE_NO_PAD.encode(key.as_bytes()));
     let root = scratch.path().join("vaults");
-    let vault_id = VaultId::generate();
-    let vault_key = VaultKey::generate();
+    let vault_id = VaultId::generate().unwrap();
+    let vault_key = VaultKey::generate().unwrap();
     let vault = ProxyVault::new(root.clone(), vault_id.clone(), vault_key.clone()).unwrap();
     vault
         .add(

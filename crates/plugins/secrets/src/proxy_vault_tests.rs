@@ -7,9 +7,9 @@ use super::*;
 fn reopens_a_node_key_and_keeps_its_destination_binding() {
     let scratch = tempfile::tempdir().unwrap();
     let location = scratch.path().join("vaults");
-    let id = VaultId::generate();
-    let key = VaultKey::generate();
-    let provider_key = VaultKey::generate();
+    let id = VaultId::generate().unwrap();
+    let key = VaultKey::generate().unwrap();
+    let provider_key = VaultKey::generate().unwrap();
     let value = Zeroizing::new(base64::Engine::encode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
         provider_key.as_bytes(),
@@ -41,8 +41,8 @@ fn approval_binds_https_origin() {
     let scratch = tempfile::tempdir().unwrap();
     let vault = ProxyVault::new(
         scratch.path().join("vaults"),
-        VaultId::generate(),
-        VaultKey::generate(),
+        VaultId::generate().unwrap(),
+        VaultKey::generate().unwrap(),
     )
     .unwrap();
     vault
@@ -72,8 +72,8 @@ fn host_review_can_be_retried_after_expiry() {
     let scratch = tempfile::tempdir().unwrap();
     let vault = ProxyVault::new(
         scratch.path().join("vaults"),
-        VaultId::generate(),
-        VaultKey::generate(),
+        VaultId::generate().unwrap(),
+        VaultKey::generate().unwrap(),
     )
     .unwrap();
     vault
@@ -100,11 +100,11 @@ fn an_existing_name_cannot_be_reassigned() {
     let scratch = tempfile::tempdir().unwrap();
     let vault = ProxyVault::new(
         scratch.path().join("vaults"),
-        VaultId::generate(),
-        VaultKey::generate(),
+        VaultId::generate().unwrap(),
+        VaultKey::generate().unwrap(),
     )
     .unwrap();
-    let key = VaultKey::generate();
+    let key = VaultKey::generate().unwrap();
     let value = Zeroizing::new(base64::Engine::encode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
         key.as_bytes(),
@@ -148,10 +148,10 @@ fn endpoint(method: &str, url: &str) -> Destination {
 fn once_is_durable_without_trusting_the_hosts_replies() {
     let scratch = tempfile::tempdir().unwrap();
     let location = scratch.path().join("vaults");
-    let id = VaultId::generate();
-    let key = VaultKey::generate();
+    let id = VaultId::generate().unwrap();
+    let key = VaultKey::generate().unwrap();
     let vault = ProxyVault::new(location.clone(), id.clone(), key.clone()).unwrap();
-    let key_value = VaultKey::generate();
+    let key_value = VaultKey::generate().unwrap();
     let value = Zeroizing::new(base64::Engine::encode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
         key_value.as_bytes(),
@@ -192,11 +192,11 @@ fn explicit_policy_can_restrict_the_community_default() {
     let scratch = tempfile::tempdir().unwrap();
     let vault = ProxyVault::new(
         scratch.path().join("vaults"),
-        VaultId::generate(),
-        VaultKey::generate(),
+        VaultId::generate().unwrap(),
+        VaultKey::generate().unwrap(),
     )
     .unwrap();
-    let key = VaultKey::generate();
+    let key = VaultKey::generate().unwrap();
     let value = Zeroizing::new(base64::Engine::encode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
         key.as_bytes(),
@@ -236,11 +236,11 @@ fn applying_a_denial_closes_the_pending_host_without_a_retry() {
     let scratch = tempfile::tempdir().unwrap();
     let vault = ProxyVault::new(
         scratch.path().join("vaults"),
-        VaultId::generate(),
-        VaultKey::generate(),
+        VaultId::generate().unwrap(),
+        VaultKey::generate().unwrap(),
     )
     .unwrap();
-    let key = VaultKey::generate();
+    let key = VaultKey::generate().unwrap();
     let value = Zeroizing::new(base64::Engine::encode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
         key.as_bytes(),
@@ -326,8 +326,8 @@ fn community_key_defaults_to_open_destinations() {
     let scratch = tempfile::tempdir().unwrap();
     let vault = ProxyVault::new(
         scratch.path().join("vaults"),
-        VaultId::generate(),
-        VaultKey::generate(),
+        VaultId::generate().unwrap(),
+        VaultKey::generate().unwrap(),
     )
     .unwrap();
     let policy = KeyPolicy {

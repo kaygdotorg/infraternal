@@ -203,14 +203,75 @@ pub struct ProxyVault {
     authority: TransferAuthority,
     /// Stable vault identifier from the proxy's local state.
     id: VaultId,
-    /// Decryption key loaded from the proxy's private state.
-    key: VaultKey,
+    /// Vault key and separate wrapping key in one private locked page on Linux.
+    keys: ProxyKeys,
     /// Shared path for the advisory lock on writes by the daemon or the CLI.
     directory: PathBuf,
-    /// A proxy-local wrapping key independent of the persistent KDBX key.
-    cache_key: VaultKey,
     /// Only live grant keys can be held as sealed entries.
     cache: Mutex<KeyCache>,
+}
+
+/// Keep the long-lived keys off the allocator heap on the Linux proxy node.
+struct ProxyKeys {
+    /// Exclusive mapping, needed once per vault instance, so per-request reads do not call mlock.
+    #[cfg(target_os = "linux")]
+    bytes: Mutex<infraternal_shim::locked_bytes::LockedBytes>,
+    /// Test and unsupported runtime platforms retain a wiping vault key.
+    #[cfg(not(target_os = "linux"))]
+    vault: VaultKey,
+    /// Separate wrapping key for the process-local cache.
+    #[cfg(not(target_os = "linux"))]
+    cache: VaultKey,
+}
+
+impl ProxyKeys {
+    /// Allocate both stable keys together. Linux refuses an unlocked allocation.
+    fn new(key: &VaultKey) -> Result<Self, VaultFailure> {
+        let cache = VaultKey::generate().map_err(|_| VaultFailure::Unavailable)?;
+        #[cfg(target_os = "linux")]
+        {
+            let mut bytes = infraternal_shim::locked_bytes::LockedBytes::new(64)
+                .map_err(|_| VaultFailure::Unavailable)?;
+            bytes[..32].copy_from_slice(key.as_bytes());
+            bytes[32..].copy_from_slice(cache.as_bytes());
+            Ok(Self {
+                bytes: Mutex::new(bytes),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Self {
+                vault: key.clone(),
+                cache,
+            })
+        }
+    }
+
+    /// Borrow the wrapping key only long enough to build the call's wiping key schedule.
+    fn cipher(&self) -> Result<Aes256Gcm, VaultFailure> {
+        #[cfg(target_os = "linux")]
+        let bytes = self.bytes.lock().map_err(|_| VaultFailure::Unavailable)?;
+        #[cfg(target_os = "linux")]
+        let key = &bytes[32..];
+        #[cfg(not(target_os = "linux"))]
+        let key = self.cache.as_bytes();
+        Aes256Gcm::new_from_slice(key).map_err(|_| VaultFailure::Unavailable)
+    }
+
+    /// Create a short-lived wiping copy for the existing KDBX open and commit APIs.
+    fn vault(&self) -> Result<VaultKey, VaultFailure> {
+        #[cfg(target_os = "linux")]
+        {
+            let bytes = self.bytes.lock().map_err(|_| VaultFailure::Unavailable)?;
+            let mut key = Zeroizing::new([0; 32]);
+            key.copy_from_slice(&bytes[..32]);
+            Ok(VaultKey::from_bytes(*key))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(self.vault.clone())
+        }
+    }
 }
 
 /// Metadata and encrypted key material for the last authenticated vault generation.
@@ -237,7 +298,7 @@ struct CachedKey {
 impl CachedKey {
     /// Seal the already validated ASCII credential without keeping a plaintext cache.
     fn seal(cipher: &Aes256Gcm, policy: KeyPolicy, value: &str) -> Result<Self, VaultFailure> {
-        let nonce = rand::random();
+        let nonce = crate::os_random::array().map_err(|_| VaultFailure::Unavailable)?;
         let sealed = cipher
             .encrypt(&Nonce::from(nonce), value.as_bytes())
             .map_err(|_| VaultFailure::Unavailable)?;
@@ -271,15 +332,17 @@ impl ProxyVault {
     /// # Errors
     /// Refuses an unsafe or unwritable private directory.
     pub fn new(directory: PathBuf, id: VaultId, key: VaultKey) -> Result<Self, VaultFailure> {
-        let authority = TransferAuthority::from_bytes(*VaultKey::generate().as_bytes());
+        let authority_key = VaultKey::generate().map_err(|_| VaultFailure::Unavailable)?;
+        let authority = TransferAuthority::from_bytes(*authority_key.as_bytes());
+        let keys = ProxyKeys::new(&key)?;
+        drop(key);
         let store = SecretsNodeStore::new("credential-proxy", directory.clone(), authority.clone());
         let vault = Self {
             store,
             authority,
             id,
-            key,
+            keys,
             directory,
-            cache_key: VaultKey::generate(),
             cache: Mutex::new(KeyCache::default()),
         };
         let guard = vault.edit_guard()?;
@@ -544,7 +607,7 @@ impl ProxyVault {
 
     /// Commit the changed encrypted entry before allowing any new use of its key.
     fn save(&self, db: &mut Database, generation: u64, now: i64) -> Result<(), VaultFailure> {
-        let request_id = VaultId::generate();
+        let request_id = VaultId::generate().map_err(|_| VaultFailure::Write)?;
         let grant = self
             .authority
             .issue(
@@ -562,7 +625,7 @@ impl ProxyVault {
             &grant,
             &self.id,
             generation,
-            &self.key,
+            &self.keys.vault()?,
             db,
             request_id.as_str(),
             now,
@@ -597,8 +660,7 @@ impl ProxyVault {
                 cache.keys.clear();
                 cache.envelope = envelope;
             }
-            let cipher = Aes256Gcm::new_from_slice(self.cache_key.as_bytes())
-                .map_err(|_| VaultFailure::Unavailable)?;
+            let cipher = self.keys.cipher()?;
             if let Some(cached) = cache.keys.get(name) {
                 let Some(decision) = cached.policy.read_host(origin, once, now) else {
                     return Ok(None);
@@ -653,9 +715,10 @@ impl ProxyVault {
 
     /// Keep the decrypted KDBX reader bytes in the envelope's wiping allocation.
     fn open_envelope(&self, encrypted: &crate::VaultEnvelope) -> Result<Database, VaultFailure> {
-        let contents = verify_and_open_vault_envelope(encrypted, &self.id, 1, &self.key)
+        let key = self.keys.vault()?;
+        let contents = verify_and_open_vault_envelope(encrypted, &self.id, 1, &key)
             .map_err(|_| VaultFailure::Unavailable)?;
-        kdbx::open_kdbx_bytes(&contents, &self.key).map_err(|_| VaultFailure::Unavailable)
+        kdbx::open_kdbx_bytes(&contents, &key).map_err(|_| VaultFailure::Unavailable)
     }
 }
 
