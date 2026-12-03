@@ -1024,6 +1024,19 @@ async fn only_a_signed_renewal_for_the_same_stream_moves_its_end() {
         )
         .await
         .unwrap();
+    let mut second = fixture
+        .admit(
+            &fixture.sign(
+                &fixture
+                    .permit_between(wall, 1, Some(sign_in))
+                    .at_generation(3)
+                    .with_stream_until(wall + 4),
+            ),
+            &fixture.client,
+            fixture.session,
+        )
+        .await
+        .unwrap();
     let roots = vec![fixture.ca.certificate.clone()];
     let renewal = |edit: &dyn Fn(Permission) -> Permission| {
         let permission = edit(
@@ -1058,20 +1071,7 @@ async fn only_a_signed_renewal_for_the_same_stream_moves_its_end() {
         Some(infraternal_protocol::CLOSE_ACCESS_ENDED),
         "none of those moved the end: the connection ended at its signed bound"
     );
-    // The right one, in time, moves it: a new connection survives its first bound.
-    let mut second = fixture
-        .admit(
-            &fixture.sign(
-                &fixture
-                    .permit_between(wall, 1, Some(sign_in))
-                    .at_generation(3)
-                    .with_stream_until(wall + 2),
-            ),
-            &fixture.client,
-            fixture.session,
-        )
-        .await
-        .unwrap();
+    // The right one, in time, moves the other connection (its bound is later) on.
     assert!(accept(&renewal(&|p| p)));
     assert!(
         tokio::time::timeout(Duration::from_secs(4), closed(&mut second))

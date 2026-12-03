@@ -2489,9 +2489,11 @@ where
                 // reconnect and attach again at once, forever (#158). Every other
                 // refusal (authority, the writer limit, the database) still closes it.
                 let authority = authority_read(state, user_id, session_token).await;
-                if authority == AuthorityRead::Live
-                    && (account_refused || session_gone(&state.pool, user_id, &session).await?)
-                {
+                // A shell that is gone is told as gone first: access it never had to a
+                // missing shell is not "access ended".
+                let shell_gone = authority == AuthorityRead::Live
+                    && session_gone(&state.pool, user_id, &session).await?;
+                if authority == AuthorityRead::Live && (account_refused || shell_gone) {
                     let close = if owned_host.is_some() {
                         let mut close = CloseRecord::new(
                             CloseOwner::of(user_id),
@@ -2517,7 +2519,7 @@ where
                     state.close_logs.record(&close);
                     ended.insert(stream_id)?;
                     // A refusal by the rules is not an ended session: say access ended.
-                    let gone = if account_refused {
+                    let gone = if account_refused && !shell_gone {
                         Frame::Close {
                             code: CLOSE_ACCESS_ENDED,
                             reason: refusal_words(state, session).await,

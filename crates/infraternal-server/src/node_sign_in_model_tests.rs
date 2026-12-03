@@ -729,7 +729,7 @@ impl M {
         }
         // The server keeps an undelivered cut longer than a connection can run, counted
         // from a permission that may still be presented when the cut is made.
-        if s.ends != 0 && t >= s.ends_born + s.maxs() + PERMIT_LIFE + 1 {
+        if s.ends != 0 && t > s.ends_born + s.maxs() + PERMIT_LIFE {
             // The cut is dropped; no connection it covers may still be open.
             let ends = s.ends;
             s.lost_cut |= s.conns.iter().any(|&(g, ..)| g <= ends);
