@@ -264,6 +264,35 @@ fn status_in(home: &std::path::Path, args: &[&str]) -> Output {
         .expect("run the real CLI")
 }
 
+/// Publish and Unpublish must report an absent infraternal agent through the shared envelope.
+#[cfg(all(
+    feature = "plugin-proxy",
+    feature = "plugin-agent",
+    target_os = "linux"
+))]
+#[test]
+fn publish_commands_report_the_missing_agent_in_json() {
+    // A root invocation could use the real system socket instead of XDG_RUNTIME_DIR.
+    if nix::unistd::Uid::effective().is_root() {
+        return;
+    }
+    let home = std::env::temp_dir().join(format!("cli-publish-missing-{}", std::process::id()));
+    assert!(!home.exists());
+    for command in ["publish", "unpublish"] {
+        let output = status_in(&home, &[command, "18741", "--json"]);
+        assert_eq!(
+            output.status.code(),
+            Some(5),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let reply = &envelopes(command, &output)[0];
+        assert_eq!(reply["command"], command);
+        assert_eq!(reply["error"]["code"], "unreachable");
+        assert!(output.stderr.is_empty());
+    }
+}
+
 #[test]
 fn status_exits_5_when_something_that_should_run_is_down() {
     let home = std::env::temp_dir().join(format!("cli-status-exit-{}", std::process::id()));

@@ -59,7 +59,12 @@ pub(crate) fn run_action(
     };
     let result = (|| {
         let mut action_exit = Exit::Ok;
-        let mut input = if arguments.get_flag("input_stdin") {
+        // Each component declares the shared options it accepts. Clap rejects
+        // lookups for options outside that command's schema.
+        let properties = &definition.input_schema.properties;
+        let reads_stdin =
+            properties.contains_key("input_stdin") && arguments.get_flag("input_stdin");
+        let mut input = if reads_stdin {
             let mut bytes = Vec::new();
             io::stdin()
                 .take((infraternal_plugin_api::MAX_ACTION_BYTES + 1) as u64)
@@ -73,8 +78,13 @@ pub(crate) fn run_action(
             json!({})
         };
         add_cli_values(definition, arguments, &mut input)?;
+        let explicit_state = properties
+            .contains_key("state")
+            .then(|| arguments.get_one::<String>("state"))
+            .flatten()
+            .map(PathBuf::from);
         let state = action_state(
-            arguments.get_one::<String>("state").map(PathBuf::from),
+            explicit_state,
             &infraternal_status::Roots::detect(),
             nix::unistd::Uid::effective().is_root(),
         )
