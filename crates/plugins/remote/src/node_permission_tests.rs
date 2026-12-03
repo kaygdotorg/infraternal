@@ -74,6 +74,32 @@ fn a_current_grant_key_admits_its_own_node_in_time() {
     assert_eq!(fixture.verify(&bytes, host, now()), Ok(permission));
 }
 
+/// A renewal and a permission are signed in separate domains: each verifies only as
+/// itself, so neither can be replayed as the other.
+#[test]
+fn a_renewal_and_a_permission_never_verify_as_each_other() {
+    let fixture = Fixture::new();
+    let host = Uuid::new_v4();
+    let permission = fixture.permission(host);
+    let roots = [fixture.ca.certificate.clone()];
+    let permit = signed_by(&permission, &fixture.grant);
+    let renewal =
+        sign_renewal(&permission, &fixture.grant.certificate, &fixture.grant.key).unwrap();
+    assert_eq!(verify(&permit, &roots, host, now()), Ok(permission.clone()));
+    assert_eq!(
+        verify_renewal(&renewal, &roots, host, now()),
+        Ok(permission)
+    );
+    assert_eq!(
+        verify_renewal(&permit, &roots, host, now()),
+        Err(Refused::Signature)
+    );
+    assert_eq!(
+        verify(&renewal, &roots, host, now()),
+        Err(Refused::Signature)
+    );
+}
+
 /// Another node refuses the permission.
 #[test]
 fn another_node_refuses_the_permission() {
@@ -374,7 +400,7 @@ fn a_signed_payload_with_unknown_content_or_without_a_scope_is_refused() {
     let payload = serde_json::to_vec(&value).unwrap();
     let signature = Signer::new_without_digest(&fixture.grant.key)
         .unwrap()
-        .sign_oneshot_to_vec(&signed_message(&payload))
+        .sign_oneshot_to_vec(&signed_message(PERMISSION_DOMAIN, &payload))
         .unwrap();
     let mut bytes = signed[..payload_at - SIGNATURE].to_vec();
     bytes.extend_from_slice(&signature);
@@ -387,7 +413,7 @@ fn a_signed_payload_with_unknown_content_or_without_a_scope_is_refused() {
     let payload = serde_json::to_vec(&value).unwrap();
     let signature = Signer::new_without_digest(&fixture.grant.key)
         .unwrap()
-        .sign_oneshot_to_vec(&signed_message(&payload))
+        .sign_oneshot_to_vec(&signed_message(PERMISSION_DOMAIN, &payload))
         .unwrap();
     let mut bytes = signed[..payload_at - SIGNATURE].to_vec();
     bytes.extend_from_slice(&signature);
@@ -486,7 +512,7 @@ fn the_stream_bound_is_mandatory_and_bounded() {
     let payload = serde_json::to_vec(&value).unwrap();
     let signature = Signer::new_without_digest(&fixture.grant.key)
         .unwrap()
-        .sign_oneshot_to_vec(&signed_message(&payload))
+        .sign_oneshot_to_vec(&signed_message(PERMISSION_DOMAIN, &payload))
         .unwrap();
     let certificate = fixture.grant.certificate.to_der().unwrap();
     let mut bare = u16::try_from(certificate.len())
