@@ -3883,10 +3883,13 @@ mod tests {
         let packet = Packet::copy_from(&buffer[..len])
             .try_into_wg()
             .expect("WireGuard initiation");
-        let TunnResult::WriteToNetwork(WgKind::HandshakeResp(response)) =
-            peer.handle_incoming_packet(packet)
-        else {
-            panic!("the test peer must authenticate and answer the initiation");
+        let result = peer.handle_incoming_packet(packet);
+        let TunnResult::WriteToNetwork(WgKind::HandshakeResp(response)) = result else {
+            // Name the refusal (for example a replayed timestamp) so a failure explains itself.
+            panic!(
+                "the test peer must authenticate and answer the initiation from {initiator}: \
+                 {result:?}"
+            );
         };
         (response.into_bytes().to_vec(), initiator)
     }
@@ -4216,6 +4219,15 @@ mod tests {
             proofs: BTreeMap::new(),
         };
         state.start_device(&config).await.expect("start the engine");
+        // Every peer gets a persistent keepalive, which is due as soon as the engine starts.
+        // With no session yet, the engine's timer answers it with its own initiation. The
+        // timer formats it under the peer lock but sends it through the ordered output lane
+        // after the lock is released, while the proof sends directly. Unless it is read
+        // here, it can arrive after the proof's newer initiations; the test peer, like any
+        // WireGuard responder, then refuses its older timestamp as a replay. In quiet runs it
+        // arrives first instead, and the reads below were off by one: the proof's first
+        // waited initiation stood in for the 2 s retry (#754, J1742d).
+        let _ = held_handshake_response(&direct, &mut peer).await;
 
         // Variant 7 + late first reply: attempt 2 arrives within 3.5 s (fails if ATTEMPT is 6 s),
         // and a late reply to attempt 1 still completes the proof after attempt 2 sent.
