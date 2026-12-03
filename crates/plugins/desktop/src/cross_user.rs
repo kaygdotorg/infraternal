@@ -324,10 +324,19 @@ impl ConsoleWatch {
                     self.revoke();
                     return;
                 };
-                if !self.current() {
+                if ready
+                    .try_io(|_| {
+                        if self.current() {
+                            // The locked drain found no event. Clear stale readiness.
+                            Err(io::ErrorKind::WouldBlock.into())
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .is_ok()
+                {
                     return;
                 }
-                ready.clear_ready();
             }
         }
         let _ = revoked.wait_for(|lost| *lost).await;
@@ -363,7 +372,7 @@ impl ConsoleWatch {
 /// An attribute event is sticky even when subsequent ownership changes coalesce.
 #[cfg(all(feature = "source", target_os = "macos"))]
 struct ConsoleEvents {
-    queue: tokio::io::unix::AsyncFd<nix::sys::event::Kqueue>,
+    queue: infraternal_shim::readiness::Registration<nix::sys::event::Kqueue>,
     /// The open vnode is owned for the lifetime of the filter.
     _console: fs::File,
 }
@@ -372,6 +381,7 @@ struct ConsoleEvents {
 impl ConsoleEvents {
     /// Opens the vnode for events only and registers before returning.
     fn new(path: &Path) -> io::Result<Self> {
+        use infraternal_shim::readiness::{Registration, kevent_now};
         use nix::fcntl::{FcntlArg, FdFlag, fcntl};
         use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
         use std::os::{fd::AsRawFd as _, unix::fs::OpenOptionsExt as _};
@@ -392,13 +402,9 @@ impl ConsoleEvents {
             0,
             0,
         );
-        queue.kevent(
-            &[registration],
-            &mut [],
-            Some(nix::sys::time::TimeSpec::new(0, 0)),
-        )?;
+        kevent_now(&queue, &[registration], &mut [])?;
         Ok(Self {
-            queue: tokio::io::unix::AsyncFd::with_interest(queue, tokio::io::Interest::READABLE)?,
+            queue: Registration::new(queue)?,
             _console: console,
         })
     }
@@ -415,9 +421,7 @@ impl ConsoleEvents {
             0,
         )];
         !matches!(
-            self.queue
-                .get_ref()
-                .kevent(&[], &mut event, Some(nix::sys::time::TimeSpec::new(0, 0))),
+            infraternal_shim::readiness::kevent_now(self.queue.get_ref(), &[], &mut event),
             Ok(0)
         )
     }
