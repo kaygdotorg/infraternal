@@ -60,6 +60,15 @@ def inside(binary, state):
     assert [row['id'] for row in rows] == sorted(row['id'] for row in rows), rows
     missing = cli(binary, state, 'send', 'local:biuld', 'x', code=4)
     assert 'Did you mean "build"?' in missing['message'], missing
+    retry = shlex.split(missing['next_step'])
+    expected = ['infraternal', '--json', 'sessions', f'--state={state}',
+                'send', 'local:build', 'x']
+    assert retry == expected, "typo next step does not retry the same command on the corrected target"
+    missing_read = cli(binary, state, 'read', 'local:biuld', '--last', '2', code=4)
+    retry = shlex.split(missing_read['next_step'])
+    assert retry == expected[:4] + ['read', '--last', '2', 'local:build'], missing_read
+    completed = subprocess.run([binary, *retry[1:]], capture_output=True, timeout=HANG, check=False)
+    assert completed.returncode == 0, completed.stdout
     sent = cli(binary, state, 'send', 'local:build', "printf 'OUTPUT_%s\\n' READY\n")
     assert sent['data']['bytes_sent'] > 0
     cli(binary, state, 'send', 'local:build', "printf 'OUTPUT_%s\\n' SECOND\n")

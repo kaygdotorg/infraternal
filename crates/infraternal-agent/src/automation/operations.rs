@@ -92,8 +92,13 @@ fn label(session: &Session, names: &Names) -> String {
 fn row(session: &Session, names: &Names) -> Value {
     json!({"id": id(session), "name": label(session, names), "machine": "local"})
 }
+/// Suggest a visible session name so callers can keep their original command arguments.
 fn missing(wanted: &str, live: &[Session], names: &Names) -> Reply {
-    let mut message = format!("No session called \"{wanted}\" on this machine.");
+    let mut reply = Reply::error(
+        4,
+        format!("No session called \"{wanted}\" on this machine."),
+        "Run infraternal sessions to see available session names.",
+    );
     // Adjacent transpositions and a single edit cover the common misspellings,
     // without pulling a fuzzy-search dependency into every host image.
     if let Some(candidate) = live
@@ -101,13 +106,10 @@ fn missing(wanted: &str, live: &[Session], names: &Names) -> Reply {
         .map(|s| label(s, names))
         .find(|n| similar(wanted, n))
     {
-        let _ = write!(message, " Did you mean \"{candidate}\"?");
+        let _ = write!(reply.message, " Did you mean \"{candidate}\"?");
+        reply.data = json!({"suggested_session": candidate});
     }
-    Reply::error(
-        4,
-        message,
-        "Run infraternal sessions to see available session names.",
-    )
+    reply
 }
 fn similar(a: &str, b: &str) -> bool {
     let a = a.as_bytes();

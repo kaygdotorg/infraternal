@@ -6,6 +6,7 @@ use infraternal_plugin_api::ActionDefinition;
 use serde_json::{Value, json};
 use std::{io, path::PathBuf, process::ExitCode};
 
+/// Dispatch a local session action and report actionable errors.
 // Keep this cold adapter out of the shared top-level command dispatch.
 #[inline(never)]
 pub fn run(action: &ActionDefinition, matches: &ArgMatches, json_output: bool) -> ExitCode {
@@ -53,7 +54,7 @@ pub fn run(action: &ActionDefinition, matches: &ArgMatches, json_output: bool) -
         )?;
         reply.ok_or_else(|| io::ErrorKind::InvalidData.into())
     })();
-    let reply = result.unwrap_or_else(|error: io::Error| {
+    let mut reply = result.unwrap_or_else(|error: io::Error| {
         let code = match error.kind() {
             io::ErrorKind::InvalidInput => 2,
             io::ErrorKind::PermissionDenied => 3,
@@ -64,8 +65,75 @@ pub fn run(action: &ActionDefinition, matches: &ArgMatches, json_output: bool) -
             next: "Use a saved session on this account and machine; check that the infraternal agent is running, then list sessions before retrying.".into(),
             data: json!({}) }
     });
+    if let Some(retry) = corrected_command(verb, &input, matches, json_output, &reply) {
+        reply.next = retry;
+    }
     output(&command, reply, json_output)
 }
+
+/// Rebuild the failed invocation with the suggested session and the original CLI options.
+fn corrected_command(
+    verb: &str,
+    input: &Value,
+    matches: &ArgMatches,
+    json_output: bool,
+    reply: &Reply,
+) -> Option<String> {
+    if reply.code != 4 {
+        return None;
+    }
+    let suggestion = reply.data["suggested_session"].as_str()?;
+    let (machine, _) = input["target"].as_str()?.split_once(':')?;
+    let target = format!("{machine}:{suggestion}");
+    let mut args = vec!["infraternal"];
+    if json_output {
+        args.push("--json");
+    }
+    args.push("sessions");
+    let state_argument;
+    if let Some(state) = matches.get_one::<String>("state") {
+        state_argument = format!("--state={state}");
+        args.push(&state_argument);
+    }
+    args.push(verb);
+    let last;
+    if verb == "read" {
+        last = input["last"].as_u64()?.to_string();
+        args.extend(["--last", &last]);
+    }
+    let target_needs_separator = target.starts_with('-');
+    if target_needs_separator {
+        args.push("--");
+    }
+    args.push(&target);
+    if verb == "send" {
+        let text = input["text"].as_str()?;
+        if text.starts_with('-') && !target_needs_separator {
+            args.push("--");
+        }
+        args.push(text);
+    }
+    Some(
+        args.into_iter()
+            .map(retry_argument)
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+/// Keep literal controls out of the diagnostic while preserving the copied shell argument.
+fn retry_argument(argument: &str) -> String {
+    if !argument.chars().any(char::is_control) {
+        return crate::shell_quote(argument);
+    }
+    let escaped: String = argument
+        .bytes()
+        .flat_map(std::ascii::escape_default)
+        .map(char::from)
+        .collect();
+    format!("$'{escaped}'")
+}
+
 fn output(command: &str, reply: Reply, json_output: bool) -> ExitCode {
     let exit = match reply.code {
         0 => Exit::Ok,
