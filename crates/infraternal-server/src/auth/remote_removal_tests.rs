@@ -1933,8 +1933,8 @@ async fn forget_unreachable_host_ends_linked_console_sign_in() {
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO remote_certificates(fingerprint,host_id,issuer_fingerprint,public_key,execution_uid,not_before,not_after,issued_at) \
-         VALUES(?,?,?,?,0,1,?,1)",
+        "INSERT INTO remote_certificates(fingerprint,host_id,issuer_fingerprint,public_key,execution_uid,not_before,not_after) \
+         VALUES(?,?,?,?,0,1,?)",
     )
     .bind([7_u8; 32].as_slice())
     .bind(host.as_bytes().as_slice())
