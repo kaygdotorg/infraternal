@@ -318,16 +318,17 @@ fn literal(host: &str, port: u16) -> Option<SocketAddr> {
 /// Ask the system resolver one question, on Tokio's blocking threads. A recent one
 /// under way is joined, not asked again.
 async fn blocking(host: String, port: u16, which: Which, protected: bool) -> Answer {
-    #[cfg(any(test, feature = "test-resolver"))]
-    if let Some(answer) = test_names::answer(&host, port, which) {
-        return answer;
-    }
     if protected && cfg!(target_os = "macos") {
         if which.is_none() {
             return Ok(Vec::new());
         }
         let exchange = crate::upstream_dns::Exchange::admit().ok_or(io::ErrorKind::WouldBlock)?;
         return tokio::task::spawn_blocking(move || {
+            // The fixture waits like a resolver, so it belongs on the blocking worker.
+            #[cfg(any(test, feature = "test-resolver"))]
+            if let Some(answer) = test_names::answer(&host, port, which) {
+                return answer;
+            }
             bypass::resolve_direct(&host, port, which, exchange)
         })
         .await
@@ -465,6 +466,10 @@ impl SingleFlight {
 /// One `getaddrinfo` call for the stream addresses `which` asks for, in the system's
 /// order.
 fn system(host: &str, port: u16, which: Which) -> Answer {
+    #[cfg(any(test, feature = "test-resolver"))]
+    if let Some(answer) = test_names::answer(host, port, which) {
+        return answer;
+    }
     let hints = dns_lookup::AddrInfoHints {
         address: match which {
             Some(Family::V4) => dns_lookup::AddrFamily::Inet.into(),
