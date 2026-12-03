@@ -164,6 +164,9 @@ before forwarding it to the peer. The receiver accepts it only for an
 installed peer and a locally verified relay session token. The wake carries
 no addresses or mesh traffic and produces no protocol reply.
 
+Update the coordinator and all mesh nodes in the same rollout. Older versions
+cannot read this control frame.
+
 `Close` on stream 0 closes the connection. On a nonzero mux stream it retires
 only that logical stream; code 1000 is a normal detach. This lets a socketpair
 peer release one terminal attachment while keeping the user's session alive.
