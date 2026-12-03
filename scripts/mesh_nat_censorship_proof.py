@@ -1173,6 +1173,24 @@ def direct_without_flap(members: list, pinger: Pinger) -> dict:
     }
 
 
+def block_startup_probes(namespace: str) -> None:
+    """Drop only direct-probe requests, so the initial kernel handshake and pings still work."""
+    apply_nft(namespace, """table ip startup_probe_loss {
+        chain output {
+            type filter hook output priority filter; policy accept;
+            meta l4proto udp udp length 20 @th,64,32 0xf2000000 counter drop
+        }
+    }""")
+
+
+def startup_without_flap(members: list, pinger: Pinger) -> dict:
+    """Look for a reply after the early probe could expire, inside the install grace."""
+    reply = pinger.first_after(time.monotonic() + 1.25, 2, sent_after=True)
+    reasons = [[pair.get("because") for pair in relay_status(node).get("relayed", [])]
+               for node in members]
+    return {"case": "startup-probe-loss", "direct_reply": reply is not None, "reasons": reasons}
+
+
 def run_relay_profile(
     scenario: Scenario, binary: str, coordinator_path: str, scratch: str, relay_fixture: str,
     relay_https_fixture: str | None = None,
@@ -1265,6 +1283,8 @@ def run_relay_profile(
         coordinator = CoordinatorFixture(coordinator_path)
         snapshot = coordinator.configuration("allow", identities, endpoints)
         target = snapshot["addresses"][1]["ipv4"]
+        if direct_case == "startup-probe-loss":
+            block_startup_probes(topology.nodes["A"])
         pinger = Pinger(topology.nodes["A"], target)
         pingers.append(pinger)
         applied = time.monotonic()
@@ -1286,6 +1306,9 @@ def run_relay_profile(
             return row
         if cut_phase_ms is not None:
             row["quic_cut"] = cut_quic(topology, members, pinger, served["serving"], cut_phase_ms)
+            return row
+        if direct_case == "startup-probe-loss":
+            row["direct_cut"] = startup_without_flap(members, pinger)
             return row
         if direct_cut_phase_ms is not None:
             row["direct_cut"] = cut_direct(
@@ -1574,6 +1597,11 @@ def outer(args: argparse.Namespace) -> int:
         return int(p99 is None or p99 >= 2_000)
     if args.direct_cuts:
         cuts = [row.get("direct_cut") or {} for row in rows]
+        if args.direct_case == "startup-probe-loss":
+            stable = sum(cut.get("direct_reply") is True and cut.get("reasons") == [[], []]
+                         for cut in cuts)
+            print(json.dumps({"trials": len(cuts), "kept_direct_during_startup": stable}))
+            return int(stable != len(cuts))
         if args.direct_case == "one-sided-offline":
             # Both ends must ask for the same session token. Until the home-relay
             # wake exists, the isolated sender does not bring its passive peer up.
@@ -1653,6 +1681,7 @@ def main() -> None:
     parser.add_argument("--direct-cut-phase-ms", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--direct-case", default="one-sided", choices=(
         "one-sided", "two-sided", "one-sided-offline", "two-sided-offline", "loss-jitter",
+        "startup-probe-loss",
     ), help="select the traffic direction and coordinator availability for the direct-path proof")
     parser.add_argument("--skip-direct-idle", action="store_true", help="skip the 30 second idle baseline")
     parser.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)
