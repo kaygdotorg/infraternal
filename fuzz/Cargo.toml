@@ -10,6 +10,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+infraternal-search = { version = "0.1.0", path = "../crates/infraternal-search", features = ["fuzz"] }
 infraternal-plugin-canvas = { version = "0.1.0", path = "../crates/plugins/canvas" }
 infraternal-plugin-remote = { version = "0.1.0", path = "../crates/plugins/remote", default-features = false, features = ["agent", "test-support"] }
 infraternal-plugin-release = { version = "0.1.0", path = "../crates/plugins/release", default-features = false }
@@ -366,6 +367,13 @@ bench = false
 [[bin]]
 name = "vnc_wire_decode"
 path = "fuzz_targets/vnc_wire_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "catalogue_search"
+path = "fuzz_targets/catalogue_search.rs"
 test = false
 doc = false
 bench = false

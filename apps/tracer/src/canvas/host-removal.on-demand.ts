@@ -231,9 +231,10 @@ export async function createHostRemoval(core: CoreScreen, removed: (id: string) 
           // (#235). A `pending` cleanup is not a failure: the server asks the host to uninstall itself when it next connects,
           // and the command is only the fallback for a machine that never comes back (#409).
           const asking = result.state === "pending" && result.host_cleanup === "pending";
+          const refused = result.host_cleanup === "refused";
           if (typeof manual === "string" && manual) {
             core.toast.show({
-              message: result.up_install ? result.message : asking
+              message: refused || result.up_install ? result.message : asking
                 ? `${name}: access revoked. It uninstalls infraternal as soon as it connects. If it never comes back, copy the command and run it there.`
                 : result.state === "pending"
                   ? `${name}: revoked, cleanup pending. infraternal is still installed on it. Copy the command and run it there.`
@@ -244,9 +245,9 @@ export async function createHostRemoval(core: CoreScreen, removed: (id: string) 
               action: { label: "Copy command", onSelect: () => { void navigator.clipboard.writeText(manual).then(() => core.toast.show({ message: `Command copied. Run it on ${name}.`, duration: 5000 }), () => core.toast.show({ message: result.message, tone: "error", dismissible: true })); } },
             });
           } else {
-            core.toast.show({ message: result.message, duration: 5000, ...(result.state === "pending" ? { icon: ICON_INFO } : {}) });
+            core.toast.show({ message: result.message, duration: 5000, ...(refused ? { tone: "error" as const } : result.state === "pending" ? { icon: ICON_INFO } : {}) });
           }
-          return { state: result.state === "removed" ? "removed" : "pending", message: result.up_install || result.host_cleanup === "unknown" ? result.message : asking ? `${name}: access revoked. It uninstalls infraternal as soon as it connects.` : result.state === "pending" ? `${name}: access revoked. The uninstall is still pending.` : `${name} was removed.` };
+          return { state: result.state === "removed" ? "removed" : "pending", message: refused || result.up_install || result.host_cleanup === "unknown" ? result.message : asking ? `${name}: access revoked. It uninstalls infraternal as soon as it connects.` : result.state === "pending" ? `${name}: access revoked. The uninstall is still pending.` : `${name} was removed.` };
         } catch (error) {
           const message = error instanceof Error ? error.message : "Host removal failed. Try again.";
           if (!(error instanceof Error) || !toasted.has(error)) core.toast.show({ message, tone: "error", duration: 6000 });

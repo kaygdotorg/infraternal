@@ -601,12 +601,7 @@ async fn many_peers_fixture(
     )
     .await
     .unwrap();
-    let live = Arc::new(Live {
-        index: 0,
-        client: Session::Quic(Box::new(client)),
-        links: RwLock::new(HashMap::new()),
-        arrived: AtomicU64::new(0),
-    });
+    let live = Arc::new(Live::new(0, Session::Quic(Box::new(client))));
     let engine = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let shared_socket = Arc::new(ShimSocket::bind(engine.local_addr().unwrap().port()).unwrap());
     let total = Arc::new(AtomicUsize::new(0));
@@ -623,6 +618,7 @@ async fn many_peers_fixture(
         state.active = Some((0, LinkId(u32::try_from(i + 1).unwrap())));
         let peer = Arc::new(Peer {
             host,
+            probe_registration: NEXT_PROBE_REGISTRATION.fetch_add(1, Ordering::Relaxed),
             key: PairSecret::from_private(&[10; 32]).unwrap().public(),
             both_start: true,
             tokens: vec![],
@@ -633,17 +629,18 @@ async fn many_peers_fixture(
                 lock(&asked).push(host);
             }),
             route_mtu_updater: Arc::new(|_| Ok(())),
-            use_direct: None,
+            use_direct: Mutex::new(Vec::new()),
             restore: Arc::new(|| Ok(())),
             socket: shared_socket.clone(),
-            starting: AtomicBool::new(false),
             route_mtu_generation: Mutex::new(0),
             state: Mutex::new(state),
             active: RwLock::new(None),
             refreshing_route_mtu: AtomicBool::new(false),
             next_round_ms: AtomicU64::new(0),
             received_us: Box::new([AtomicU64::new(0)]),
-            publishing: tokio::sync::Mutex::new(()),
+            publishing: tokio::sync::Mutex::default(),
+            writes: Arc::default(),
+            proof: Mutex::default(),
         });
         peers.insert(host, peer);
     }
@@ -676,6 +673,271 @@ async fn many_peers_fixture(
         probes: OnceLock::new(),
     });
     (shared, live, relay, endpoint, total, asked)
+}
+
+/// Publish a direct move during the gap between relay connections. A queued
+/// carry-again start must leave that direct handshake alone.
+#[tokio::test]
+async fn direct_move_wins_over_queued_relay_rehandshake() {
+    let (shared, live, relay, endpoint, total, _) = many_peers_fixture(1).await;
+    let peer = read(&shared.peers).values().next().unwrap().clone();
+    let link = LinkId(1);
+    *write(&peer.active) = Some((live.clone(), link));
+    carry::rehandshake_on_relay(peer.clone(), live.clone()).await;
+    assert_eq!(total.load(Ordering::SeqCst), 1);
+
+    let target = (Ipv4Addr::LOCALHOST, 51820).into();
+    let moves = Arc::new(AtomicUsize::new(0));
+    lock(&peer.use_direct).push((target, {
+        let moves = moves.clone();
+        Arc::new(move || {
+            moves.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(Box::pin(async { Some(true) })))
+        })
+    }));
+    let turn = peer.publishing.lock().await;
+    let queued = tokio::spawn(carry::rehandshake_on_relay(peer.clone(), live));
+    {
+        let mut state = lock(&peer.state);
+        state.active = None;
+        let mut direct = PairDirectState::new(target, false);
+        direct.enter_direct();
+        state.direct = Some(direct);
+    }
+    drop(turn);
+    queued.await.unwrap();
+    assert_eq!(total.load(Ordering::SeqCst), 1);
+
+    *write(&peer.active) = None;
+    publish(&shared, &peer, false).await;
+    publish(&shared, &peer, false).await;
+    assert_eq!(moves.load(Ordering::SeqCst), 1);
+    endpoint.close(0_u32.into(), b"done");
+    relay.close().await;
+}
+
+/// A failed direct proof may have already queued settle when the same peer is re-added.
+/// That settle must never publish the old relay shim.
+#[tokio::test]
+async fn retired_peer_cannot_publish_after_same_key_replacement() {
+    let pair = RelayedPair::start_quic(false).await;
+    let first = &pair.ends[0];
+    let shared = &first.paths.shared;
+    let host = HostId([2; 16]);
+    let retired = read(&shared.peers).get(&host).unwrap().clone();
+    let key = retired.key;
+    {
+        let mut state = lock(&retired.state);
+        assert!(state.links[0].is_some());
+        // A direct attempt temporarily clears the selected relay but keeps its link.
+        state.active = None;
+    }
+    let (resume, delayed) = tokio::sync::oneshot::channel();
+    let publication = tokio::spawn({
+        let shared = shared.clone();
+        let retired = retired.clone();
+        async move {
+            delayed.await.unwrap();
+            settle(&shared, &retired).await;
+        }
+    });
+    first.paths.release(host).await;
+    first
+        .paths
+        .relay_with_endpoint(
+            &mut Recorder::default(),
+            host,
+            &dataplane::Peer {
+                key,
+                previous_key: None,
+                previous_active: false,
+                addresses: crate::policy::model::Addresses {
+                    ipv4: Ipv4Addr::new(10, 254, 0, 1),
+                    ipv6: "fd01::2".parse().unwrap(),
+                },
+                endpoint: None,
+                candidates: Vec::new(),
+                ipv4_only: false,
+                side_port: false,
+            },
+        )
+        .await
+        .unwrap();
+    let current = read(&shared.peers).get(&host).unwrap().clone();
+    assert_eq!(current.key, retired.key);
+    assert!(!Arc::ptr_eq(&current, &retired));
+    resume.send(()).unwrap();
+    publication.await.unwrap();
+    let republished = read(&retired.active).is_some();
+    pair.close().await;
+    assert!(!republished, "retired registration published its old shim");
+}
+
+/// Releasing a pair waits for its running engine write. A write queued behind it, a later
+/// publication, a relay start and the waiting proof then do nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_ends_every_engine_write_of_the_old_registration() {
+    let pair = RelayedPair::start_quic(false).await;
+    let paths = &pair.ends[0].paths;
+    let shared = &paths.shared;
+    let host = HostId([2; 16]);
+    let old = read(&shared.peers).get(&host).unwrap().clone();
+    let carrier = live(shared, 0).unwrap();
+    let before = pair.ends[0].recorder.rehandshakes();
+
+    // A direct move whose proof never ends by itself.
+    let (watching, dropped) = tokio::sync::oneshot::channel::<()>();
+    await_proof(
+        shared,
+        &old,
+        ProofToken {
+            epoch: 1,
+            address: (Ipv4Addr::LOCALHOST, 9).into(),
+        },
+        Box::pin(async move {
+            let _watching = watching;
+            pending::<Option<bool>>().await
+        }),
+    );
+    let (entered, running) = tokio::sync::oneshot::channel();
+    let (finish, finished) = std::sync::mpsc::channel::<()>();
+    let write_one = tokio::spawn({
+        let old = old.clone();
+        async move {
+            old.engine_write(move || {
+                let _ = entered.send(());
+                let _ = finished.recv();
+            })
+            .await
+        }
+    });
+    running.await.unwrap();
+    let mut release = Box::pin(paths.release(host));
+    // sleep: long enough for a release that did not wait to return.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut release)
+            .await
+            .is_err(),
+        "release must wait for the running write"
+    );
+    finish.send(()).unwrap();
+    release.await;
+    assert_eq!(write_one.await.unwrap(), Some(()));
+    assert_eq!(old.engine_write(|| ()).await, None);
+    assert!(dropped.await.is_err(), "the waiting proof was dropped");
+
+    *write(&old.active) = Some((carrier.clone(), LinkId(1)));
+    carry::rehandshake_on_relay(old.clone(), carrier).await;
+    publish(shared, &old, true).await;
+    request_everywhere(shared, &old).await;
+    assert_eq!(pair.ends[0].recorder.rehandshakes(), before);
+    assert_eq!(lock(&old.state).requested, vec![false]);
+    pair.close().await;
+}
+
+/// An answer updates only the pair registration that sent the probe, even when
+/// two peers list the same address or the sender's registration was replaced.
+#[tokio::test]
+async fn a_probe_answer_only_updates_its_current_pair() {
+    let (shared, _, relay, endpoint, _, _) = many_peers_fixture(2).await;
+    let peers: Vec<_> = read(&shared.peers).values().cloned().collect();
+    let target = (Ipv4Addr::LOCALHOST, 51820).into();
+    for peer in &peers {
+        lock(&peer.state).direct = Some(PairDirectState::new(target, true));
+    }
+    let owner = ProbeOwner {
+        host: peers[0].host.0,
+        registration: peers[0].probe_registration,
+    };
+    let answer = Answer {
+        owner: Some(owner),
+        endpoint: target,
+        rtt: Duration::from_millis(10),
+        lost: false,
+    };
+    apply_direct(
+        &shared,
+        &Answer {
+            owner: Some(ProbeOwner {
+                registration: u64::MAX,
+                ..owner
+            }),
+            ..answer
+        },
+    );
+    for peer in &peers {
+        assert!(
+            lock(&peer.state)
+                .direct
+                .as_ref()
+                .unwrap()
+                .samples()
+                .median()
+                .is_none()
+        );
+    }
+    apply_direct(&shared, &answer);
+    assert_eq!(
+        lock(&peers[0].state)
+            .direct
+            .as_ref()
+            .unwrap()
+            .samples()
+            .median(),
+        Some(answer.rtt)
+    );
+    assert!(
+        lock(&peers[1].state)
+            .direct
+            .as_ref()
+            .unwrap()
+            .samples()
+            .median()
+            .is_none()
+    );
+    endpoint.close(0_u32.into(), b"done");
+    relay.close().await;
+}
+
+/// A failed direct move during the relay's settle delay needs a new shim preparation.
+#[tokio::test]
+async fn failed_direct_move_prepares_relay_again_during_settle() {
+    let (shared, _, relay, endpoint, _, _) = many_peers_fixture(1).await;
+    tokio::time::pause();
+    let (prepared, mut preparations) = mpsc::unbounded_channel();
+    let peer = {
+        let mut peers = write(&shared.peers);
+        let peer = peers.values_mut().next().unwrap();
+        Arc::get_mut(peer).unwrap().prepare_handshake = Arc::new(move || {
+            prepared.send(()).unwrap();
+            Ok(())
+        });
+        peer.clone()
+    };
+    let link = LinkId(1);
+    lock(&peer.state).links[0] = Some(link);
+    publish(&shared, &peer, true).await;
+    assert_eq!(preparations.recv().await, Some(()));
+
+    let target = (Ipv4Addr::LOCALHOST, 51820).into();
+    lock(&peer.use_direct).push((target, Arc::new(|| Err(io::ErrorKind::NotConnected.into()))));
+    {
+        let mut state = lock(&peer.state);
+        state.active = None;
+        let mut direct = PairDirectState::new(target, false);
+        direct.enter_direct();
+        state.direct = Some(direct);
+    }
+    publish(&shared, &peer, false).await;
+    assert_eq!(
+        tokio::time::timeout(SETTLE / 2, preparations.recv())
+            .await
+            .unwrap(),
+        Some(())
+    );
+    assert_eq!(peer.current_relay().map(|(_, id)| id), Some(link));
+    endpoint.close(0_u32.into(), b"done");
+    relay.close().await;
 }
 
 /// With 4,096 peers linking after repeated network flaps within 30 s, `publish()` routes
@@ -841,4 +1103,124 @@ async fn ten_peers_settling_within_100ms_all_rehandshake_within_one_second() {
     watcher.abort();
     endpoint.close(0_u32.into(), b"done");
     relay.close().await;
+}
+
+/// An idle relay link wakes no size check. Traffic starts one, at most once a second, and the
+/// check ends with its connection when the paths stop (#580, D81).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_size_check_follows_traffic_and_ends_with_its_connection() {
+    let mut pair = RelayedPair::start_quic(false).await;
+    let checks = |shared: &Shared| shared.carry.mtu_timer_ticks.load(Ordering::Relaxed);
+    let shared = pair.ends[0].paths.shared.clone();
+    // sleep: an idle span that the old one-second poll would show up in.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(checks(&shared), 0, "an idle link must not check its size");
+    pair.stream(Duration::from_millis(1_500), |_| false).await;
+    let seen = checks(&shared);
+    assert!(
+        (1..=3).contains(&seen),
+        "1.5 s of traffic made {seen} checks"
+    );
+
+    let carrier = live(&shared, 0).unwrap();
+    pair.close().await;
+    let weak = Arc::downgrade(&carrier);
+    drop(carrier);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while weak.strong_count() > 0 {
+            // sleep: let the aborted tasks drop what they hold.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("nothing may keep a closed connection alive"));
+}
+
+/// How often each end's carry watch woke so far.
+fn carry_wakes(pair: &RelayedPair) -> Vec<u64> {
+    pair.ends
+        .iter()
+        .map(|end| {
+            end.paths
+                .shared
+                .carry
+                .carry_timer_ticks
+                .load(Ordering::Relaxed)
+        })
+        .collect()
+}
+
+/// A silent TCP carrier costs nothing between a network change and its first arrival, and that
+/// arrival still starts the fresh handshakes (#580, D81).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_tcp_carrier_is_not_polled_after_a_change() {
+    let (mut pair, _underlay_txs) = start_tcp_pair().await;
+    let before = pair.rehandshakes();
+    pair.notice(false);
+    // sleep: let each watch take the notice.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let armed = carry_wakes(&pair);
+    // sleep: an idle span that the old 20 ms poll would show up in about 100 times.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(carry_wakes(&pair), armed, "a silent carrier woke the watch");
+    assert_eq!(pair.rehandshakes(), before);
+    pair.stream(Duration::from_secs(3), |ends| {
+        ends.iter()
+            .zip(&before)
+            .all(|(end, before)| end.recorder.rehandshakes() > *before)
+    })
+    .await;
+    assert!(
+        pair.rehandshakes()
+            .iter()
+            .zip(&before)
+            .all(|(after, before)| after > before),
+        "the first arrival must start fresh handshakes"
+    );
+    pair.close().await;
+}
+
+/// Measurement, run by hand: wakes of the carry watch and the size check on an idle relay link
+/// (`J1691_IDLE_S` seconds, 600 by default) and in the 31 s after one change without traffic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a ten-minute measurement; run it by name"]
+async fn measure_idle_relay_wakes() {
+    let idle = std::env::var("J1691_IDLE_S")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(600);
+    let measure = |pair: RelayedPair, name: &'static str, idle: u64| async move {
+        // sleep: let the links settle before counting.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let checks = |pair: &RelayedPair| -> Vec<u64> {
+            pair.ends
+                .iter()
+                .map(|end| &end.paths.shared.carry.mtu_timer_ticks)
+                .map(|ticks| ticks.load(Ordering::Relaxed))
+                .collect()
+        };
+        let (carry, size) = (carry_wakes(&pair), checks(&pair));
+        // sleep: the measured idle span.
+        tokio::time::sleep(Duration::from_secs(idle)).await;
+        let (carry_idle, size_idle) = (carry_wakes(&pair), checks(&pair));
+        if name == "quic-down" {
+            pair.hop.as_ref().unwrap().carry(false);
+        }
+        pair.notice(false);
+        // sleep: the whole watch window.
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        let after = carry_wakes(&pair);
+        eprintln!(
+            "RELAY_WAKES carrier={name} idle_s={idle} carry={carry:?}->{carry_idle:?} size={size:?}->{size_idle:?} after_change={carry_idle:?}->{after:?}"
+        );
+        pair.close().await;
+    };
+    let quic = RelayedPair::start_quic(false).await;
+    let down = RelayedPair::start_quic(true).await;
+    let (tcp, _underlay_txs) = start_tcp_pair().await;
+    tokio::join!(
+        measure(quic, "quic", idle),
+        measure(down, "quic-down", 0),
+        measure(tcp, "tcp", idle)
+    );
 }

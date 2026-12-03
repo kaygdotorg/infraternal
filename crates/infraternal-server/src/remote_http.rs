@@ -839,8 +839,8 @@ async fn issue_approved_machine_join(
     // A device approval can create only its requested owner-bound host row;
     // the SELECT below refuses a row that existed before this approval.
     sqlx::query(
-        "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved,hostname) \
-         SELECT ?,?,?,?,?,1,? WHERE EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
+        "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved,hostname,login_restore_pending) \
+         SELECT ?,?,?,?,?,1,?,? WHERE EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
              WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.removed_at IS NULL AND (? OR u.owner=1 OR u.admin=1)) \
          ON CONFLICT(id) DO NOTHING",
     )
@@ -855,6 +855,9 @@ async fn issue_approved_machine_join(
     // its label, as its own facts will report it later; `localhost` and addresses
     // give no name, and the D339 fallback applies until facts arrive.
     .bind(approved_name(mode, &request.hostname))
+    // A fresh system approval can restore the owner's login on this enrollment.
+    // Existing rows keep their original state on retries and reconnects.
+    .bind(mode == Mode::Rootful)
     .bind(&approval.session_hash)
     .bind(&approval.user_id)
     .bind(now)

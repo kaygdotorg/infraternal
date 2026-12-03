@@ -968,6 +968,8 @@ inspect_previous() {
      transaction|kind) private_file "$entry";;
      lease) private_file "$entry";;
      transfer-chunk) private_file "$entry"; [ "$(stat -c '%s' "$entry")" -le 65536 ] || refuse size;;
+     download-pipe)
+      [ -p "$entry" ] && [ ! -L "$entry" ] && [ -O "$entry" ] && [ "$(stat -c '%a:%h' "$entry")" = 600:1 ] || exit 71;;
      transfer-progress|transfer-progress-next) private_file "$entry"; [ "$(stat -c '%s' "$entry")" -le 24 ] || refuse size;;
      activating|failed|stopping|stop-refused|had-binary|had-state|had-launcher|was-active|was-enabled|replacing-binary|replacing-state|replacing-unit|replacing-launcher|linger-requested|creating-alias)
       private_file "$entry"

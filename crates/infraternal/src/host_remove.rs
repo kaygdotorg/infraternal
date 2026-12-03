@@ -39,7 +39,7 @@ impl Step {
     }
 }
 /// Session cookies and reviews enter only through bounded private stdin.
-pub(crate) fn run(server: &str, host: Uuid, step: Step, retain: bool, machine: bool) -> ExitCode {
+pub(crate) fn run(server: &str, host: Uuid, step: Step, machine: bool) -> ExitCode {
     let operation = || -> io::Result<Value> {
         let mut bytes = Vec::new();
         io::stdin().take(32769).read_to_end(&mut bytes)?;
@@ -49,7 +49,7 @@ pub(crate) fn run(server: &str, host: Uuid, step: Step, retain: bool, machine: b
         let input: Input = serde_json::from_slice(&bytes).map_err(|_| denied())?;
         let body = match step {
             Step::Finish => json!({"host_id":host,"review":input.review.ok_or_else(denied)?}),
-            Step::Start => json!({"host_id":host,"uninstall":!retain}),
+            Step::Start => json!({"host_id":host,"uninstall":true}),
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

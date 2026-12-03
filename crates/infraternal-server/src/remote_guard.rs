@@ -33,6 +33,8 @@ pub(crate) struct Revocations {
     // signal and permit a reconnect. Successful tombstones release this hold.
     cuts: Mutex<Cuts>,
     pub(crate) plugins: Mutex<crate::plugins::WeakRuntime>,
+    /// Auth handle used by common host-revocation sinks to wake live Console links (D427).
+    pub(crate) auth: Mutex<Option<crate::auth::Auth>>,
     #[cfg(test)]
     pub(crate) publication_pause: Mutex<Option<Arc<PublicationPause>>>,
 }

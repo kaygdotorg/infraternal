@@ -1093,6 +1093,7 @@ mod backmerge_tests {
         );
     }
 
+    /// The removal route keeps its production bindings, and D334 rejects retain on both steps.
     #[test]
     fn removal_and_retention_inputs_keep_the_production_runtime_bindings() {
         let registry = registry().unwrap();
@@ -1104,7 +1105,6 @@ mod backmerge_tests {
                 "--server",
                 "https://localhost",
                 "--finish",
-                "--retain",
                 "--json",
             ])
             .unwrap();
@@ -1131,6 +1131,20 @@ mod backmerge_tests {
             missing_server.kind(),
             clap::error::ErrorKind::MissingRequiredArgument
         );
+        for step in [None, Some("--finish")] {
+            let args = [
+                "infraternal",
+                "remove-host",
+                "00000000-0000-0000-0000-000000000001",
+                "--server",
+                "https://localhost",
+                "--retain",
+            ];
+            let retain = build(&registry)
+                .try_get_matches_from(args.into_iter().chain(step))
+                .expect_err("removal does not offer to retain the installation");
+            assert_eq!(retain.kind(), clap::error::ErrorKind::UnknownArgument);
+        }
         let matches = build(&registry)
             .try_get_matches_from([
                 "infraternal",

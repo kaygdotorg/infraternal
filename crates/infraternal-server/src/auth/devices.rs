@@ -866,7 +866,7 @@ impl Auth {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query("DELETE FROM approvals WHERE token_hash=? AND expires>? AND user_id IS NOT NULL AND kind='sign_in' RETURNING user_id,device,scopes,lifetime")
             .bind(hash(token)).bind(now).fetch_optional(&mut *tx).await?.ok_or(Error::Denied)?;
-        let now = api_key_time(&mut tx, now).await?;
+        let now = api_key_time(&mut tx, now, &self.key_clock_floor).await?;
         let hard_expires_at = now.saturating_add(row.get::<i64, _>("lifetime"));
         let key = random();
         sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES (?,?,?,?,?,MIN(?,?+(SELECT api_key_lifetime_days*86400 FROM server_settings WHERE id=1)),?)")
@@ -1009,14 +1009,14 @@ impl Auth {
     ) -> Result<Option<String>> {
         // Serialize expiry, policy clamping, renewal and revocation. A dead row
         // remains dead even if the owner subsequently lengthens the policy.
-        let row = sqlx::query("SELECT user_id,scopes,renewed_at,expires_at,hard_expires_at,dead,api_key_lifetime_days FROM api_keys CROSS JOIN server_settings WHERE server_settings.id=1 AND token_hash=?")
+        let row = sqlx::query("SELECT user_id,scopes,renewed_at,expires_at,hard_expires_at,dead,api_key_lifetime_days FROM api_keys CROSS JOIN server_settings WHERE server_settings.id=1 AND token_hash=? AND EXISTS(SELECT 1 FROM users WHERE id=api_keys.user_id AND removed_at IS NULL)")
             .bind(token_hash).fetch_optional(&mut **tx).await?;
         // Sample only after the caller acquired the writer and the key was read.
         let wall_time = match wall_time {
             Some(time) => time,
             None => super::http::current_time(self)?,
         };
-        let now = api_key_time(tx, wall_time).await?;
+        let now = api_key_time(tx, wall_time, &self.key_clock_floor).await?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -1057,41 +1057,6 @@ impl Auth {
         }
         Ok(allowed.then(|| row.get("user_id")))
     }
-
-    /// Revoke an API key belonging to this user after a fresh tap.
-    /// Retaining its one-way id lets denied actions keep accurate audit attribution until the
-    /// audit retention bound; `expires_at` becomes the revocation time so that bound counts
-    /// from here. The owner's live streams are woken after commit so a key-driven add-host
-    /// stream rechecks the key and ends (J137 P3-4).
-    pub async fn api_revoke(&self, session_token: &str, key_hash: &str, now: i64) -> Result<()> {
-        let session = self.session(session_token, now).await?;
-        session.require_admin_window(now)?;
-        let revoked = sqlx::query(
-            "UPDATE api_keys SET dead=1,expires_at=MIN(expires_at,?) WHERE token_hash=? AND user_id=?",
-        )
-        .bind(now)
-        .bind(key_hash)
-        .bind(&session.user_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        if revoked == 1 {
-            self.revocations.publish(&session.user_id, None);
-        }
-        Ok(())
-    }
-
-    /// List revocable API key identifiers without returning any bearer secret.
-    pub async fn api_list(&self, token: &str, now: i64) -> Result<Value> {
-        let session = self.session(token, now).await?;
-        let rows =
-            sqlx::query("SELECT token_hash,device,scopes FROM api_keys WHERE user_id=? AND dead=0")
-                .bind(session.user_id)
-                .fetch_all(&self.pool)
-                .await?;
-        let keys: Vec<Value> = rows.iter().map(|r| Ok(json!({"id":r.get::<String,_>("token_hash"),"device":r.get::<String,_>("device"),"scopes":serde_json::from_str::<Value>(r.get("scopes"))?}))).collect::<Result<_>>()?;
-        Ok(json!(keys))
-    }
 }
 
 /// The writer transaction serializes the persisted high-water mark with expiry.
@@ -1099,7 +1064,10 @@ impl Auth {
 pub(super) async fn api_key_time(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     wall: i64,
+    floor: &std::sync::atomic::AtomicI64,
 ) -> Result<i64> {
+    // Include reads that raised the in-memory floor since the last write: this write persists it.
+    let wall = wall.max(floor.load(std::sync::atomic::Ordering::Relaxed));
     let recorded: i64 =
         sqlx::query_scalar("SELECT api_key_time_high_water FROM server_settings WHERE id=1")
             .fetch_one(&mut **tx)

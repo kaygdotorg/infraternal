@@ -63,6 +63,13 @@ impl EndpointUpdater for Engine {
             .unwrap_or_else(|_| Arc::new(|_| Ok(())))
     }
 
+    fn direct_move(
+        &self,
+        peer: &Peer,
+    ) -> io::Result<Option<infraternal_mesh_node::relay_path::DirectMove>> {
+        self.with_node(|node| node.node.relay_direct_move(peer).map(Some))
+    }
+
     fn restorer(&self, peer: &Peer) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
         let engine = self.clone();
         let key = active_peer_key(peer);
@@ -393,5 +400,79 @@ async fn wake_at(next: Option<Instant>) {
         tokio::time::sleep_until(next).await;
     } else {
         pending::<()>().await;
+    }
+}
+
+/// Unit tests for the mobile relay's `EndpointUpdater` implementation.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packet_flow::{
+        DevicePacketFlow, DevicePacketSettings, DevicePacketSettingsCompletion,
+        DevicePacketSettingsOwner,
+    };
+    use infraternal_mesh_node::{engine::node::Node, policy::model::Addresses};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    /// No-op settings callback so `Engine::direct_move` can be tested with a live `MobileNode`.
+    struct DummySettings;
+
+    impl DevicePacketSettingsOwner for DummySettings {
+        fn install_settings(
+            &self,
+            _settings: Option<DevicePacketSettings>,
+            completion: Arc<DevicePacketSettingsCompletion>,
+        ) {
+            completion.finish(true);
+        }
+    }
+
+    /// `Engine` overrides `EndpointUpdater::direct_move` and returns `Ok(Some(_))` when backed
+    /// by a live `MobileNode` rather than falling back to `Ok(None)` (#580, J1707 P1, J1716
+    /// variant 12).
+    #[test]
+    fn engine_overrides_direct_move_instead_of_returning_none() {
+        let peer = Peer {
+            key: PublicKey([7; 32]),
+            previous_key: None,
+            previous_active: false,
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(100, 64, 0, 2),
+                ipv6: Ipv6Addr::LOCALHOST,
+            },
+            endpoint: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51820)),
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: false,
+        };
+        let disconnected = Engine(Weak::new());
+        let error = match disconnected.direct_move(&peer) {
+            Err(error) => error,
+            Ok(_) => panic!("direct_move must go through with_node, not default Ok(None)"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+
+        let dir = std::env::temp_dir().join(format!("mobile-relay-direct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp state dir");
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let (open, _ready) = DevicePacketFlow::prepare(Arc::new(DummySettings), stop_rx);
+        let node = Node::restore_with_open(&dir, None, || Ok(open)).expect("open mobile node");
+        let slot = Arc::new(Mutex::new(Some(MobileNode {
+            node,
+            relay: None,
+            installed: SystemTime::now(),
+            directory: dir.clone(),
+        })));
+        let live = Engine(Arc::downgrade(&slot));
+        let mover = live
+            .direct_move(&peer)
+            .expect("live MobileNode direct_move succeeds");
+        assert!(
+            mover.is_some(),
+            "Engine::direct_move must return Ok(Some(_)), not Ok(None)"
+        );
+        drop(slot);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

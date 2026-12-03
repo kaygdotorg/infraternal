@@ -15,7 +15,7 @@ import { installAutoScrollbars } from "../../../packages/ui/src/scrollbars";
 import { applyFontVars, loadFont } from "../../../packages/ui/src/fonts";
 import { applyStoredUiSize } from "../../../packages/ui/src/ui-scale";
 import { initialFont } from "./font-preference";
-import { mountOnboarding } from "./onboarding";
+import { mountNativeSignIn, mountOnboarding } from "./onboarding";
 import { BRAND_MARK } from "./auth-marks";
 import { loading } from "../../../packages/ui/src/countup";
 import { releaseAuthScheme, useAuthScheme } from "./auth-scheme";
@@ -191,6 +191,15 @@ async function start(): Promise<void> {
     loadFont(font),
     new Promise<void>((resolve) => window.setTimeout(resolve, 800)),
   ]).catch(() => undefined);
+  const nativeSignIn = /^#native-sign-in=([A-Za-z0-9_-]{43})$/.exec(location.hash);
+  if (nativeSignIn) {
+    await fontsReady;
+    installTooltips();
+    authLight();
+    mountNativeSignIn(app, nativeSignIn[1]!);
+    scheduleBackdrop();
+    return;
+  }
   if (location.hash.startsWith("#invite=")) {
     try {
       const { mountInvitedPerson } = await onDemand(() => import("./onboarding-invite.on-demand"));

@@ -38,6 +38,10 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+/// Enrollment exchange for the CLI's direct SSH install.
+#[cfg(feature = "remote")]
+#[path = "bootstrap_direct_api.rs"]
+mod direct_api;
 #[cfg(feature = "remote")]
 #[path = "bootstrap_setup_api.rs"]
 mod setup_api;
@@ -100,6 +104,7 @@ pub(crate) fn router_with_ssh_key_and_action_guard(
     build_router_state(auth, runner, ssh_key, action_guard)
 }
 
+/// Mount both SSH setup paths under the same activity and action guard.
 #[cfg(feature = "remote")]
 fn build_router_state(
     auth: Auth,
@@ -112,7 +117,12 @@ fn build_router_state(
         get(public_ssh_key).post(public_ssh_key),
     );
     #[cfg(feature = "remote")]
-    let router = router.route("/v1/bootstrap/setup/ws", get(setup_api::upgrade));
+    let router = router
+        .route("/v1/bootstrap/setup/ws", get(setup_api::upgrade))
+        .route(
+            infraternal_plugin_ssh::direct_setup::PATH,
+            get(direct_api::upgrade),
+        );
     router.with_state(Arc::new(Api {
         auth,
         runner,
@@ -228,12 +238,7 @@ async fn upgrade(
         // `hosts:write` could otherwise park all of them and block the owner's add-host.
         // Rejected: a per-account share of the sockets, which still lets several non-owner
         // accounts together exhaust the pool for a call that can never succeed.
-        let owner: Option<bool> = sqlx::query_scalar("SELECT owner=1 FROM users WHERE id=?")
-            .bind(&identity.person_id)
-            .fetch_optional(api.auth.pool())
-            .await
-            .unwrap_or(None);
-        if owner != Some(true) {
+        if !key_owner(&api, &identity).await {
             return StatusCode::FORBIDDEN.into_response();
         }
         (
@@ -278,6 +283,16 @@ async fn upgrade(
             api_key,
         },
     )
+}
+
+/// Only an active owner's key can occupy either setup socket pool.
+#[cfg(feature = "remote")]
+async fn key_owner(api: &Api, identity: &AuthorizedKey) -> bool {
+    sqlx::query_scalar::<_, bool>("SELECT owner=1 FROM users WHERE id=? AND removed_at IS NULL")
+        .bind(&identity.person_id)
+        .fetch_optional(api.auth.pool())
+        .await
+        .is_ok_and(|owner| owner == Some(true))
 }
 
 /// Both socket kinds share one upgrade task type; limits and authority remain
@@ -455,23 +470,37 @@ async fn scoped_root_challenge(
     target
         .validate()
         .map_err(|_| "invalid host setup request")?;
+    root_challenge(api, &caller.identity, caller.surface, &target.id).await
+}
+
+/// Admit a root host request from a scoped key through the governed gate. Every route that can
+/// register a root host (hosted and direct) uses this one decision (D339, D427). Only a typed
+/// approval challenge is an answer; an admitted call is refused too, since no approval has been
+/// claimed here.
+#[cfg(feature = "remote")]
+async fn root_challenge(
+    api: &Api,
+    identity: &AuthorizedKey,
+    surface: Surface,
+    target_id: &str,
+) -> Result<ChallengeEvent<'static>, &'static str> {
     let action = infraternal_plugin_ssh::manifest::START
         .with_api_access(infraternal_plugin_ssh::manifest::START.api_scope, true);
     let gate = Gate {
         pool: api.auth.pool().clone(),
-        surface: caller.surface,
+        surface,
         caller: Caller::Key {
-            auth: api.auth.clone(),
-            person: caller.identity.person_id.clone(),
-            key_hash: caller.identity.key_id.clone(),
+            auth: Box::new(api.auth.clone()),
+            person: identity.person_id.clone(),
+            key_hash: identity.key_id.clone(),
         },
         refusal: Arc::default(),
     };
     let result = gate
         .admit(&ActionCall {
             action,
-            target: Some(target.id.clone()),
-            grant: &OwnerGrant,
+            target: Some(target_id.to_owned()),
+            grant: &RootInstallOwner,
         })
         .await;
     match result {

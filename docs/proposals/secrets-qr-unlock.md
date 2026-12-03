@@ -1,7 +1,7 @@
 <!-- Proposal for D152/D153 QR-based trusted-device vault unlock (#609). Proposal only; not settled contract. -->
 # Proposal: QR Trusted-Device Vault Unlock (D152 / D153)
 
-Status: **built for a signed-in device; sections 1 to 5 of this proposal are replaced** (`#609`, 2026-12-01). The format, the message order, the rules and the limits are in [`contracts/secrets.md` §10](../../contracts/secrets.md), and the owner's answers are D418: unlock a signed-in device first (QR sign-in, the rest of D152, later), show the network address until an offline location database is chosen (D153), keep the key in memory only, run the Rust core in the browser as WebAssembly, and take a passkey tap for each approval. The old text here showed an `infraternal:` link, which a phone camera cannot open in a web app; the git history keeps it.
+Status: **built for a signed-in device; sections 1 to 5 of this proposal are replaced** (`#609`, 2026-12-01). The format, the message order, the rules and the limits are in [`contracts/secrets.md` §10](../../contracts/secrets.md), and the owner's answers are D419: unlock a signed-in device first (QR sign-in, the rest of D152, later), show the network address until an offline location database is chosen (D153), keep the key in memory only, run the Rust core in the browser as WebAssembly, and take a passkey tap for each approval. The old text here showed an `infraternal:` link, which a phone camera cannot open in a web app; the git history keeps it.
 
 What follows is the part that is still a proposal: the typed code, which comes later (D405).
 

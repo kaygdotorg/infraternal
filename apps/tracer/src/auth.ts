@@ -144,6 +144,8 @@ export const DEVICE_APPROVAL_SCOPES = new Set([
   "actions:dry-run",
   "people:read",
   "people:write",
+  "keys:read",
+  "keys:write",
   "settings:read",
   "settings:write",
   "mesh:read",
@@ -495,6 +497,7 @@ export type TapAction =
   | { kind: "people.invite.rotate" | "people.invite.cancel"; id: string }
   | { kind: "people.remove"; id: string }
   | { kind: "people.command"; request: string }
+  | { kind: "native.sign-in"; challenge: string }
   | { kind: "people.role"; id: string; role: "admin" | "member" };
 
 /** A new link and the QR modules that encode it. The server returns these once. */
@@ -604,6 +607,17 @@ export async function loginWithPasskey(device: string, action?: TapAction): Prom
   return unlockWithPasskey(device, undefined, undefined, action);
 }
 
+/** Runs the same passkey and local key unwrap, then returns only a one-use code to the calling app. */
+export async function nativeSignIn(challenge: string): Promise<string> {
+  let code: string | undefined;
+  await unlockWithPasskey("Native app", undefined, undefined, { kind: "native.sign-in", challenge }, async (transaction) => {
+    const result = await post<{ code: string }>("native-authorize", { pending_transaction: transaction, challenge });
+    code = requiredString(result?.code, "app sign-in code");
+    if (!/^[A-Za-z0-9_-]{43}$/.test(code)) throw new AuthError("The server returned an invalid sign-in code.");
+  });
+  return `org.infraternal.auth://sign-in?state=${challenge}&code=${code}`;
+}
+
 /** Adding a key needs the same authenticated local unwrap, without retaining a DEK in the screen. */
 export async function addSecondPasskey(userId: string): Promise<void> {
   await unlockWithPasskey("Browser", userId, async (dek) => {
@@ -629,6 +643,7 @@ async function unlockWithPasskey(
   expectedUser?: string,
   useKey?: (key: Uint8Array) => Promise<void>,
   action?: TapAction,
+  completeUnlock = finishUnlock,
 ): Promise<string> {
   const start = await post<AuthStart>("login-start", {
     ...(expectedUser ? { user_id: expectedUser } : {}),
@@ -684,7 +699,7 @@ async function unlockWithPasskey(
       throw error;
     }
     try {
-      await finishUnlock(transaction);
+      await completeUnlock(transaction);
     } catch (error) {
       // An unresolved reply can still be followed by a Welcome for this exact
       // incarnation. Keep the label until the connection sees the actual session.

@@ -304,6 +304,7 @@ impl Auth {
     /// pending login and returns `Denied`. Runs on the D379 pool when `Auth`
     /// has one, else on sqlx (see the module docs, "Read first").
     async fn read_session(&self, token: &str, now: i64, pending: bool) -> Result<Session> {
+        let now = self.session_time(now);
         let token_hash = hash(token);
         let read = self.read_session_row(&token_hash).await?;
         let step = read.as_ref().map_or(NextStep::Refuse, |row| {
@@ -433,6 +434,7 @@ impl Auth {
     /// The session read remains the only expiry write; this indexed lookup only returns the
     /// committed deadline needed for the persistent cookie's absolute Expires attribute.
     pub(super) async fn cookie_state(&self, token: &str, now: i64) -> Result<Option<CookieState>> {
+        let now = self.session_time(now);
         let token_hash = hash(token);
         if let Some(db) = &self.db {
             return Ok(db
@@ -472,6 +474,7 @@ impl Auth {
         now: i64,
         hold: impl Send + 'static,
     ) -> Result<Option<String>> {
+        let now = self.session_time(now);
         let token_hash = hash(token);
         let live: Option<i64> = if let Some(db) = &self.db {
             let token_hash = token_hash.clone();
@@ -499,6 +502,7 @@ impl Auth {
     /// browser uses this when the activation reply gets lost. The server never receives the DEK.
     pub async fn unlock_finish(&self, token: &str, transaction: &str, now: i64) -> Result<()> {
         require_pending_transaction(token, transaction)?;
+        let now = self.session_time(now);
         let changed = sqlx::query("UPDATE sessions SET expires=CASE WHEN unlocked=0 THEN ? ELSE expires END,unlocked=1 WHERE token_hash=? AND expires>?")
             .bind(now + SESSION).bind(hash(token)).bind(now).execute(&self.pool).await?.rows_affected();
         if changed != 1 {
@@ -620,6 +624,36 @@ impl Auth {
     /// Wake live sockets on committed revocation without periodic idle database polling.
     pub(crate) fn revocation_events(&self, user: &str) -> super::AccountSubscription {
         self.revocations.subscribe(user)
+    }
+
+    /// The latest wall time this process has seen for browser sessions and review receipts.
+    ///
+    /// A host clock set back never extends a session or a receipt. The floor lives in memory
+    /// only. After a genuine wrong-future reading is corrected, sessions whose deadline lies
+    /// before the wrong time stay refused until the server restarts, and a passkey sign-in
+    /// still works when the wrong reading was under a session lifetime. This is deliberate:
+    /// a persisted floor would make the same mistake permanent. API keys use a separate clock.
+    ///
+    /// Floored: every `Auth` session lookup (`read_session`, `cookie_state`,
+    /// `admission_session`, `unlock_finish`, `recovery_cancel`, key list and revoke) and review
+    /// receipts. Not floored, by design: lookups outside `auth/` that hold no `Auth` (terminal
+    /// writer claim, socket authority, host add and removal, preferred accounts, governed
+    /// actions). They use SQLite's real clock, so after a set-back clock they may still accept a
+    /// session that the floored lookups refuse. This is an accepted limit (#741).
+    pub(super) fn session_time(&self, now: i64) -> i64 {
+        now.max(
+            self.session_clock_floor
+                .fetch_max(now, std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Forget the floors so a test can step the clock back on one `Auth`, as a restart would.
+    #[cfg(test)]
+    pub(super) fn reset_clock_floors(&self) {
+        self.session_clock_floor
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.key_clock_floor
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether a live session read at `now` with this `expiry` is due for its

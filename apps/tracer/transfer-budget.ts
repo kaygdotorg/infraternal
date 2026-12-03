@@ -13,6 +13,7 @@
  */
 import { readdir, readFile, stat } from "node:fs/promises";
 import { brotliCompressSync, gzipSync } from "node:zlib";
+import { SEARCH_LOADER_PATH, SEARCH_WASM_PATH } from "./src/search-wire";
 import { FINGERPRINTED_NAME } from "./fingerprint";
 
 /** The build output folder to measure; `TRACER_DIST`, default `dist`. */
@@ -41,6 +42,11 @@ const limits = {
 const engineFiles = (await readdir(dist)).filter((name) => /^ghostty-vt-[0-9a-z]{8}\.wasm$/.test(name));
 if (engineFiles.length !== 1) throw new Error(`expected one content-hashed engine wasm (ghostty-vt-<hash>.wasm) in ${dist}, found ${engineFiles.length}`);
 console.log(`terminal engine ${engineFiles[0]}: identity=${(await stat(`${dist}/${engineFiles[0]}`)).size} brotli=${await stat(`${dist}/${engineFiles[0]}.br`).then((file) => file.size).catch(() => "none")} bytes`);
+/** Search WASM stays outside the JavaScript budget and loads on the first search. */
+const searchWasm = `${dist}/${SEARCH_WASM_PATH}`;
+/** Search WASM encodings are all required in the production distribution. */
+const searchSizes = await Promise.all([searchWasm, `${searchWasm}.gz`, `${searchWasm}.br`].map(async (path) => (await stat(path)).size));
+console.log(`onDemand search WASM ${SEARCH_WASM_PATH}: identity=${searchSizes[0]} gzip=${searchSizes[1]} brotli=${searchSizes[2]} bytes`);
 /** The chunk lists the build wrote to `chunks.json`. */
 const classes = JSON.parse(await readFile(`${dist}/chunks.json`, "utf8")) as { critical: string[]; deferred: string[]; onDemand: string[] };
 /** The compressed size of each on-demand chunk, checked one by one. */
@@ -57,7 +63,8 @@ for (const name of await readdir(dist, { recursive: true })) {
   // (web_assets.rs). Every split chunk must have a content-hashed name, or a returning visit would revalidate (or miss) it. The
   // app's entry carries a fingerprint too (fingerprint.ts); the workers are named for their role (code loads them by that name)
   // and revalidate with a conditional request.
-  const entry = /^main\.[0-9a-f]{10}\.js$/.test(name) || name.endsWith(".worker.js") || name.endsWith(".worker.on-demand.js");
+  const entry = /^main\.[0-9a-f]{10}\.js$/.test(name) || name.endsWith(".worker.js") || name.endsWith(".worker.on-demand.js")
+    || name === SEARCH_LOADER_PATH; // The generated worker binding revalidates under its known name.
   if (!entry && !/^chunk-[0-9a-z]{8}\.js$/.test(name)) throw new Error(`${name} has no content-hashed chunk name`);
   const identity = (await stat(`${dist}/${name}`)).size;
   const gzip = await stat(`${dist}/${name}.gz`).then((file) => file.size).catch(() => identity);

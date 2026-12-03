@@ -49,7 +49,7 @@ async fn mesh_snapshot_keystroke_latency_at_10000_nodes() {
     )).unwrap();
     let wrapper = state_root.join("daemon.sh");
     std::fs::write(&wrapper, format!(
-        "#!/bin/sh\n# Launch the isolated real Mesh/PTY fixture.\nexport ZDOTDIR='{}'\nexec '{}' agent --fd 3 --state '{}'\n",
+        "#!/bin/sh\n# Launch the isolated real Mesh/PTY fixture.\nexport ZDOTDIR='{}'\nexec '{}' \"$@\" --state '{}'\n",
         profile.display(), binary, state_root.join("state").display()
     )).unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();

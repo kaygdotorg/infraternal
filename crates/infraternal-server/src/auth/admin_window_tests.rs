@@ -22,25 +22,6 @@ async fn one_tap_opens_a_fifteen_minute_admin_window() {
     ));
 }
 
-#[tokio::test]
-async fn key_revocation_is_an_admin_action_inside_the_window() {
-    let _guard = SERIAL.lock().await;
-    let f = fixture().await;
-    let token_hash = hash("fixture-window-revoke-key-never-print");
-    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,?,'fixture-cli','[\"status:read\"]',?,?,0)")
-        .bind(&token_hash)
-        .bind(&f.user)
-        .bind(NOW)
-        .bind(NOW + 86_400)
-        .execute(&f.auth.pool)
-        .await
-        .unwrap();
-    f.auth
-        .api_revoke(&f.session, &token_hash, NOW + 600)
-        .await
-        .expect("ten minutes after the tap, revoking a key needs no new tap");
-}
-
 /// D333 and D336: the admin window never covers a per-action change. Ten minutes into the
 /// window, a key approval still needs its own passkey ceremony, bound to its code; an ordinary
 /// sign-in ceremony made just now does not approve it.
@@ -86,7 +67,7 @@ async fn per_action_changes_still_need_their_own_tap_inside_the_window() {
 /// answer 428 on all of them, so the page can offer the quick passkey renewal instead of a
 /// dead-end 401 or 403 (#563, #498). A new fresh-session route is added here; the source scan
 /// below fails until it is.
-const FRESH_ROUTES: &[(&str, &str)] = &[("auth", "api-revoke"), ("remote", "/remote/hosts/forget")];
+const FRESH_ROUTES: &[(&str, &str)] = &[("remote", "/remote/hosts/forget")];
 
 /// Table-driven proof that no fresh-session route says 401 or 403 for a closed window (#563).
 #[tokio::test]
@@ -182,7 +163,6 @@ fn admin_window_callers_are_all_known() {
     assert_eq!(
         found,
         [
-            "auth/devices.rs",
             "auth/sessions.rs",
             "remote_removal.rs",
             "remote_removal_http.rs",

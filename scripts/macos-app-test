@@ -11,7 +11,7 @@ unset DEVELOPER_DIR TOOLCHAINS SDKROOT
 
 out="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-app-test.XXXXXX")"
 trap 'rm -rf -- "$out"' EXIT
-core=("$repo"/apps/macos/Core/*.swift "$repo/ios/Shared/DeviceName.swift")
+core=("$repo"/apps/macos/Core/*.swift "$repo/ios/Shared/DeviceName.swift" "$repo/ios/Shared/ConsoleEnrollment.swift")
 /usr/bin/xcrun --sdk macosx swiftc -swift-version 5 -o "$out/app-tests" \
     "${core[@]}" "$repo/apps/macos/Shared/Platform.swift" "$repo"/apps/macos/App/Mac*.swift \
     "$repo"/apps/macos/Tests/*.swift

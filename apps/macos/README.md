@@ -57,8 +57,14 @@ line it added and removes it on uninstall; it never touches another line.
 scripts/macos-app-test
 # The signed, notarized disk image, inside the Nix dev shell on the build Mac.
 # The certificate arrives on standard input; see docs/operations/release.md.
+export INFRATERNAL_MAC_APP_PROFILE=/absolute/path/to/Infraternal.provisionprofile
 nix develop -c scripts/release/macos-signed /absolute/output --asc-dir "$HOME/.config/asc" --app-dmg
 ```
+
+Use a Developer ID provisioning profile for `kayg.infraternal.mac` from the
+signing team. Both Mac signing scripts embed the profile and sign the app
+with its application identifier. The Console's person credential uses that
+app's private Data Protection Keychain group.
 
 ## Not in this version
 

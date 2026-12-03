@@ -2292,11 +2292,15 @@ dependencies = [
 name = "infraternal-client-ffi"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "infraternal-mesh-node",
  "infraternal-protocol",
+ "infraternal-search",
  "infraternal-sign-in",
+ "rand 0.10.4",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "uniffi",
  "url",
@@ -2340,6 +2344,7 @@ dependencies = [
  "infraternal-plugin-ssh",
  "infraternal-plugin-vnc",
  "infraternal-protocol",
+ "infraternal-search",
  "infraternal-server",
  "infraternal-shim",
  "libfuzzer-sys",
@@ -2601,12 +2606,10 @@ dependencies = [
  "aes-gcm",
  "base16ct",
  "base64 0.23.1",
- "bip39",
  "hkdf",
  "infraternal-plugin-api",
  "infraternal-plugin-secrets",
  "keepass",
- "rand 0.10.4",
  "ring",
  "serde",
  "serde_json",
@@ -2669,6 +2672,16 @@ dependencies = [
  "serde_json",
  "wasm-bindgen",
  "zeroize",
+]
+
+[[package]]
+name = "infraternal-search"
+version = "0.1.0"
+dependencies = [
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -2746,12 +2759,16 @@ name = "infraternal-shim"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
+ "base64 0.23.1",
  "clap",
  "infraternal-code-identity",
  "infraternal-test-support",
  "libghostty-vt",
+ "memchr",
  "nix 0.32.0",
  "openssl",
+ "serde",
+ "serde_json",
  "tokio",
  "vt100",
  "vte",

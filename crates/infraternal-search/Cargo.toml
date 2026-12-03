@@ -1,0 +1,24 @@
+[package]
+name = "infraternal-search"
+description = "Shared catalogue search for infraternal lists and the palette (D425)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+fuzz = []
+wasm = ["dep:wasm-bindgen", "dep:serde_json"]
+
+[dependencies]
+serde.workspace = true
+serde_json = { workspace = true, optional = true }
+wasm-bindgen = { version = "=0.2.130", optional = true }
+
+[build-dependencies]
+regex-syntax = { version = "0.8", default-features = false, features = ["std", "unicode-gencat"] }
+
+[lints]
+workspace = true

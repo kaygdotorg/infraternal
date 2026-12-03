@@ -81,6 +81,17 @@ pub struct Authority {
     api_key_hash: Option<String>,
 }
 impl Authority {
+    /// Construct a single scoped setup attempt after the server admits its key.
+    #[must_use]
+    pub fn for_api_key(owner: String, key_hash: String) -> Option<Self> {
+        valid_api_key_hash(&key_hash).then(|| Self {
+            owner,
+            batch: uuid::Uuid::new_v4(),
+            session: None,
+            api_key_hash: Some(key_hash),
+        })
+    }
+
     /// The opaque live cookie is available only to trusted backend implementations.
     #[must_use]
     pub fn session(&self) -> Option<&Secret> {
@@ -380,6 +391,12 @@ pub struct Bootstrap {
 }
 
 impl Bootstrap {
+    /// Let the direct setup endpoint reuse the same server-side join lifecycle.
+    #[must_use]
+    pub fn enrollment_backend(&self) -> &dyn Backend {
+        self.backend.as_ref()
+    }
+
     /// Bind inventory publication to the server's existing watch, with no new task.
     pub fn session_notifications(&self, notify: tokio::sync::watch::Sender<u64>) {
         self.backend.session_notifications(notify);
@@ -694,26 +711,15 @@ impl Bootstrap {
         key_hash: String,
         targets: Vec<Target>,
     ) -> Result<Batch, Failure> {
-        if !valid_api_key_hash(&key_hash) {
-            return Err(Failure::unsupported("The access key is unavailable."));
-        }
+        let authority = Authority::for_api_key(owner, key_hash)
+            .ok_or_else(|| Failure::unsupported("The access key is unavailable."))?;
         if targets
             .iter()
             .any(|target| target.mode == crate::model::InstallMode::Root)
         {
             return Err(Failure::unsupported("Root setup needs its exact approval."));
         }
-        self.start_authority(
-            Authority {
-                owner,
-                batch: uuid::Uuid::new_v4(),
-                session: None,
-                api_key_hash: Some(key_hash),
-            },
-            targets,
-            None,
-            Vec::new(),
-        )
+        self.start_authority(authority, targets, None, Vec::new())
     }
 
     /// Start with private material bound to one target attempt, never the whole batch.

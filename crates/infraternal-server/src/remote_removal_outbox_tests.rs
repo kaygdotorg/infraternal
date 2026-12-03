@@ -415,8 +415,7 @@ async fn refused_uninstall_stays_pending_until_the_host_accepts() {
     drop(removed);
 }
 
-/// #715: a connected host that refuses ends the waiting removal at once. The answer says
-/// the host stays listed with infraternal installed, never that it will uninstall itself.
+/// A connected hand-joined host that refuses ends the wait with an explicit refusal (#412, #715).
 #[tokio::test]
 async fn a_refusal_ends_the_waiting_removal_and_says_so() {
     let removed = removed().await;
@@ -430,11 +429,6 @@ async fn a_refusal_ends_the_waiting_removal_and_says_so() {
             .await
             .unwrap();
     }
-    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,trust_lookup) VALUES(?,'user@fixture',NULL)")
-        .bind(removed.host.as_bytes().as_slice())
-        .execute(&removed.pool)
-        .await
-        .unwrap();
     let (service, token, now, _) = owner_removal(&removed).await;
     let original = removed.reconnect().await;
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -469,10 +463,10 @@ async fn a_refusal_ends_the_waiting_removal_and_says_so() {
     );
     assert_eq!(
         (result["state"].as_str(), result["host_cleanup"].as_str()),
-        (Some("pending"), Some("unreachable"))
+        (Some("pending"), Some("refused"))
     );
     let message = result["message"].as_str().unwrap();
-    assert!(message.contains("still installed"), "{message}");
+    assert!(message.contains("host replied"), "{message}");
     assert!(!message.contains("as soon as it connects"), "{message}");
 }
 
@@ -482,8 +476,8 @@ async fn a_refusal_ends_the_waiting_removal_and_says_so() {
 async fn remove_again_answers_while_pending_and_after_a_refusal() {
     let removed = removed().await;
     let (service, token, now, _) = owner_removal(&removed).await;
-    for state in ["pending", "unreachable"] {
-        if state == "unreachable" {
+    for state in ["pending", "refused"] {
+        if state == "refused" {
             let mut socket = removed.reconnect_until_receipt().await;
             let (call_id, action, _) = next_call(&mut socket).await;
             assert_eq!(action, infraternal_plugin_remote::UNINSTALL.id);

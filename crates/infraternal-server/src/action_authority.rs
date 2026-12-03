@@ -123,7 +123,7 @@ pub(crate) enum Caller {
     /// An API key: the remote command, the HTTP API or MCP.
     Key {
         /// The key store, which owns expiry, renewal and revocation.
-        auth: Auth,
+        auth: Box<Auth>,
         /// The account that approved the key.
         person: String,
         /// The one-way hash of the key.
