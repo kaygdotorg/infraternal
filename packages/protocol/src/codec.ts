@@ -152,7 +152,7 @@ export function encodeMuxedFrameInto(
 }
 
 /** Allocates an exactly sized mux envelope for convenience at non-hot call sites. */
-export function encodeMuxedFrame(streamId: number, frame: WireFrame): Uint8Array {
+export function encodeMuxedFrame(streamId: number, frame: WireFrame): Uint8Array<ArrayBuffer> {
   const muxId = checkedU32(streamId, "stream id");
   const measured = measureFrame(frame);
   const streamPrefixLength = varintLength(muxId);
