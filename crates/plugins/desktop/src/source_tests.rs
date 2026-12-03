@@ -240,6 +240,27 @@ async fn a_held_lifecycle_lock_blocks_the_automatic_switch() {
     drop(held);
 }
 
+/// Registry capability refresh cannot override Off or recover its old session.
+#[tokio::test]
+async fn capability_refresh_and_explicit_on_cannot_revive_a_withdrawn_session() {
+    let mut bridge = SourceBridge::new("missing-runtime".into(), "missing-helper".into(), 2);
+    let id = Uuid::from_u128(7);
+    AgentPlugin::transport_capabilities(&mut bridge, WIRE.capability);
+    bridge.prepare(id, start()).unwrap();
+
+    bridge.set_enabled(false).await.unwrap();
+    AgentPlugin::transport_capabilities(&mut bridge, WIRE.capability);
+    assert!(!bridge.0.state.lock().unwrap().enabled);
+    let stopped = bridge.prepare_capture(id, start(), 0, true).unwrap();
+    assert_eq!(stopped["state"], "withdrawn");
+
+    bridge.set_enabled(true).await.unwrap();
+    let restarted = bridge.prepare_capture(id, start(), 0, true).unwrap();
+    assert_eq!(restarted["state"], "withdrawn");
+    assert!(bridge.0.state.lock().unwrap().prepared.is_empty());
+    bridge.prepare(Uuid::from_u128(8), start()).unwrap();
+}
+
 /// A whole-screen session first shown for one console user is never shown
 /// for another: a leg for someone else ends it for good, and the server's
 /// next prepare reads `gone` (owner decision 2026-11-20, #146, D203 C2).

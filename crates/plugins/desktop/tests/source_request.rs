@@ -29,7 +29,7 @@ fn declared_actions_decode_their_existing_typed_shapes() {
         ));
     }
     assert!(
-        matches!(decode("desktop.source.start", START.as_bytes()), Ok(SourceRequest::Start { session_id, start, sequence_floor: 0 }) if !session_id.is_nil() && start.size.width == 960)
+        matches!(decode("desktop.source.start", START.as_bytes()), Ok(SourceRequest::Start { session_id, start, sequence_floor: 0, resume: false }) if !session_id.is_nil() && start.size.width == 960)
     );
     let stop = format!(r#"{{"session_id":"{ID}"}}"#);
     assert!(matches!(

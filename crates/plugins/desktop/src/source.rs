@@ -187,6 +187,8 @@ struct Prepared {
 /// Everything behind the bridge's state lock (never held across an `await`).
 struct State {
     enabled: bool,
+    /// The owner switched Screen sharing off. Capability refresh cannot undo it.
+    explicitly_disabled: bool,
     /// Transport capabilities negotiated with the server; `None` until known.
     native_caps: Option<u64>,
     /// Maximum prepared sessions.
@@ -425,6 +427,7 @@ impl SourceBridge {
             lifecycle: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
                 enabled: false,
+                explicitly_disabled: false,
                 native_caps: None,
                 limit: limit.min(WIRE.max_streams),
                 prepared: HashMap::new(),
@@ -479,12 +482,28 @@ impl SourceBridge {
         start: Start,
         sequence_floor: u64,
     ) -> Result<Value, PluginError> {
+        self.prepare_capture(id, start, sequence_floor, false)
+    }
+
+    /// A retry can update geometry and sequence only on a live node record.
+    fn prepare_capture(
+        &self,
+        id: Uuid,
+        start: Start,
+        sequence_floor: u64,
+        resume: bool,
+    ) -> Result<Value, PluginError> {
         start.validate().map_err(|_| PluginError::Rejected)?;
         let passive_geometry = start.passive_geometry;
         if id.is_nil() || sequence_floor == u64::MAX {
             return Err(PluginError::Rejected);
         }
         let mut state = self.0.state.lock().map_err(|_| PluginError::Rejected)?;
+        if resume
+            && (!state.enabled || state.prepared.get(&id).is_none_or(|record| record.stopping))
+        {
+            return Ok(json!({"session_id":id,"state":"withdrawn"}));
+        }
         if !state.enabled {
             return Err(PluginError::Rejected);
         }
@@ -792,7 +811,8 @@ impl SourceBridge {
                 session_id,
                 start,
                 sequence_floor,
-            } => self.prepare_with_floor(session_id, start, sequence_floor),
+                resume,
+            } => self.prepare_capture(session_id, start, sequence_floor, resume),
             SourceRequest::Stop(id) => {
                 self.stop(id).await?;
                 Ok(json!({"session_id":id,"stopped":true}))
@@ -954,6 +974,7 @@ impl AgentPlugin for SourceBridge {
             && let Ok(_lifecycle) = self.0.lifecycle.try_lock()
             && let Ok(mut state) = self.0.state.lock()
             && !state.enabled
+            && !state.explicitly_disabled
             && !state.prepared.values().any(|record| record.stopping)
         {
             state.enabled = true;
@@ -1079,8 +1100,10 @@ impl ComponentPlugin for SourceBridge {
                         state.enabled = false;
                         return Err("Join desktop source cleanup before enabling it again.");
                     }
+                    state.explicitly_disabled = false;
                     return Ok(());
                 }
+                state.explicitly_disabled = true;
                 state.snapshot = None;
                 let mut workers = Vec::new();
                 for record in state.prepared.values_mut() {
