@@ -117,7 +117,7 @@ async fn routed_policy(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let store = service.dataplane();
     let mut members = Vec::new();
-    for (index, name) in ["fixture-server", "fixture-router", "fixture-client"]
+    for (index, name) in ["server", "fixture-router", "fixture-client"]
         .into_iter()
         .enumerate()
     {
@@ -129,8 +129,7 @@ async fn routed_policy(
                 index == 0,
                 Some(name),
             )
-            .await
-            .map_err(|_| "fixture node registration refused")?;
+            .await?;
         store
             .record_routes(node, Some(&[]))
             .await
