@@ -73,7 +73,7 @@ impl TunnelForward {
     /// Delivers the bounded upstream answer within the client's advertised datagram size.
     /// Larger answers get a temporary failure because this tunnel does not terminate TCP.
     #[must_use]
-    pub fn transport_reply(&self, dns: Vec<u8>) -> Option<Vec<Vec<u8>>> {
+    pub fn transport_reply(&self, dns: &[u8]) -> Option<Vec<Vec<u8>>> {
         let budget = usize::from(Message::from_vec(&self.query).ok()?.max_payload());
         if dns.len() > budget {
             return self
@@ -84,7 +84,7 @@ impl TunnelForward {
             self.resolver,
             self.client,
             self.client_port,
-            &dns,
+            dns,
             usize::MAX,
         )?;
         if packet.len() <= self.mtu {
@@ -300,7 +300,7 @@ mod tests {
             query: request.to_vec().unwrap(),
         };
         let answer = vec![0x42; 3600];
-        let packets = forward.transport_reply(answer.clone()).unwrap();
+        let packets = forward.transport_reply(&answer).unwrap();
         assert_eq!(packets.len(), 3);
         let mut payload = Vec::new();
         let fragment_id = &packets[0][44..48];

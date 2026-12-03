@@ -254,7 +254,8 @@ fn answer_resolver_query(rx: &mut UtunRx, packet: &[u8]) -> bool {
                     let dns = exchange
                         .forward(&pending.query, &excluded, still_active)
                         .or_else(|| crate::dns::servfail_response(&pending.query));
-                    let Some(packets) = dns.and_then(|dns| pending.transport_reply(dns)) else {
+                    let Some(packets) = dns.as_deref().and_then(|dns| pending.transport_reply(dns))
+                    else {
                         return;
                     };
                     if let (Some(fd), Some(published)) = (fd.upgrade(), published.upgrade()) {
