@@ -304,7 +304,7 @@ impl DeviceServer {
             .unwrap();
         let started = Instant::now();
         self.store
-            .commit_device_retirement(transaction, device)
+            .commit_device_retirement(transaction, device, 100)
             .await
             .unwrap();
         started

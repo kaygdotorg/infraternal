@@ -325,10 +325,16 @@ fn session_cookie(token: &str, login_sequence: i64, expires: i64) -> super::Resu
         ))
         .ok_or(Error::Invalid)?;
     let expires_text = httpdate::fmt_http_date(expires_at);
+    let pair = session_cookie_pair(token, login_sequence, expires);
     HeaderValue::from_str(&format!(
-        "__Host-infraternal-session-{login_sequence}-{expires}={token}; Expires={expires_text}; Secure; HttpOnly; SameSite=Strict; Path=/"
+        "{pair}; Expires={expires_text}; Secure; HttpOnly; SameSite=Strict; Path=/"
     ))
     .map_err(|_| Error::Invalid)
+}
+
+/// The versioned name and bearer both transports present to the server.
+fn session_cookie_pair(token: &str, login_sequence: i64, expires: i64) -> String {
+    format!("__Host-infraternal-session-{login_sequence}-{expires}={token}")
 }
 /// A `Set-Cookie` value that deletes the named session cookie in the browser.
 fn expired_session_cookie(name: &str) -> super::Result<HeaderValue> {
@@ -359,7 +365,7 @@ async fn refresh_session_cookie(
     if !response.status().is_success() {
         return response;
     }
-    if matches!(action, "login-finish" | "logout") {
+    if matches!(action, "login-finish" | "logout" | "native-authorize") {
         return response;
     }
     if action == "registration-finish" {
@@ -824,6 +830,28 @@ async fn execute(
             // Cookie refresh only retires names observed in this request. A later
             // login uses a distinct name, so a delayed finish cannot clear it.
             return Ok(Json(json!({"ok":true})).into_response());
+        }
+        "native-authorize" => {
+            let code = auth
+                .native_authorize(cookie(headers)?, body(value)?, now)
+                .await?;
+            json!({"code": code.as_str()})
+        }
+        "native-redeem" => {
+            let token = auth.native_redeem(body(value)?, now).await?;
+            let state = auth.cookie_state(&token, now).await?.ok_or(Error::Denied)?;
+            json!({"cookie": session_cookie_pair(&token, state.login_sequence, state.expires)})
+        }
+        "native-sessions" => {
+            json!(
+                auth.native_sessions(cookie(headers)?, body(value)?, now)
+                    .await?
+            )
+        }
+        "native-revoke" => {
+            auth.native_revoke(cookie(headers)?, body(value)?, now)
+                .await?;
+            json!({"ok": true})
         }
         "session" => {
             return Ok(Json(authenticated_session(

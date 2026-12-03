@@ -18,12 +18,15 @@ default = []
 bindgen = ["uniffi/cli"]
 
 [dependencies]
+base64.workspace = true
 infraternal-search = { version = "0.1.0", path = "../infraternal-search" }
 infraternal-sign-in = { version = "0.1.0", path = "../infraternal-sign-in" }
 infraternal-mesh-node = { version = "0.1.0", path = "../infraternal-mesh-node" }
 infraternal-protocol.workspace = true
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 uniffi.workspace = true
 url.workspace = true

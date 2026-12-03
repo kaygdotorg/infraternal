@@ -67,6 +67,7 @@ impl Removal {
         hosts: RemoteHosts,
         trust: PathBuf,
     ) -> Self {
+        store.set_auth(auth.clone());
         Self {
             auth,
             pool,
@@ -584,6 +585,8 @@ impl Removal {
                 return Err(crate::auth::Error::Denied);
             }
         }
+        let revoked_consoles =
+            Auth::revoke_host_console_sessions_tx(&mut tx, entry.host, live).await?;
         let _fence = self
             .store
             .1
@@ -591,6 +594,7 @@ impl Removal {
             .await
             .map_err(|_| crate::auth::Error::Denied)?;
         tx.commit().await?;
+        self.auth.publish_console_revocations(revoked_consoles);
         self.store.1.tombstoned(entry.host);
         self.store.publish_revoked_authority().await;
         self.store.2.publish();
@@ -635,7 +639,7 @@ impl Removal {
             }
         }
         self.store
-            .commit_device_retirement(tx, entry.host)
+            .commit_device_retirement(tx, entry.host, live)
             .await
             .map_err(|_| crate::auth::Error::Denied)?;
         Ok(json!({

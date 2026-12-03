@@ -694,6 +694,31 @@ impl EmbeddedAgent {
         Ok(())
     }
 
+    /// Apply a passed enrollment's explicit login restore and require the host's durable receipt.
+    #[cfg(feature = "remote")]
+    pub(crate) async fn restore_login(&self, person: uuid::Uuid) -> Result<(), AgentError> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Restored {
+            restored: bool,
+        }
+        let input = serde_json::to_vec(&serde_json::json!({"person": person}))
+            .map_err(|_| AgentError::Rejected)?;
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.call("terminal.login.restore".into(), input),
+        )
+        .await
+        .map_err(|_| AgentError::Unavailable)??;
+        if reply.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')
+            && serde_json::from_slice::<Restored>(&reply).is_ok_and(|reply| reply.restored)
+        {
+            Ok(())
+        } else {
+            Err(AgentError::Unavailable)
+        }
+    }
+
     /// Calls one bounded action declared by the embedded agent's plugin registry.
     pub async fn call(
         &self,
