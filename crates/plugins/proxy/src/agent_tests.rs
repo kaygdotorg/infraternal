@@ -10,9 +10,8 @@ fn publish_skill_schema_describes_service_listing() {
     let reply = agent
         .call("proxy.publish", b"{}")
         .expect("publication list");
-    let reply = serde_json::from_slice(&reply).expect("publication JSON");
     let data = agent
-        .present("proxy.publish", reply, 80)
+        .present("proxy.publish", &reply, 80)
         .expect("publication presentation")
         .data;
     let actions = super::cli::plugin();
