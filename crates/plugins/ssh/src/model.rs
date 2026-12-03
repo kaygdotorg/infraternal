@@ -1071,6 +1071,9 @@ impl Failure {
             (Some(76), _) => self.message = SOCKET_PROBE_UNAVAILABLE,
             (Some(77), _) => self.message = SOCKET_PROBE_UNCERTAIN,
             (Some(crate::release_check::REJECTED), _) => self.message = RELEASE_REJECTED,
+            (Some(crate::release_check::DOWNLOAD_FAILED), _) => {
+                self.message = "The target could not download the signed release. Check that it has curl and can reach infraternal.com over HTTPS.";
+            }
             (Some(crate::release_check::CANNOT_CHECK), _) => {
                 self.message = RELEASE_UNCHECKABLE;
             }

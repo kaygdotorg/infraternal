@@ -25,6 +25,17 @@ fn default_scopes_are_read_only_and_not_repeated() {
     );
 }
 
+/// Grant key inventory and revocation independently, only when each scope is requested.
+#[test]
+fn key_management_scopes_are_opt_in() {
+    for (asked, excluded) in [("keys:read", "keys:write"), ("keys:write", "keys:read")] {
+        let scopes = requested_scopes(&[asked]).unwrap();
+        assert!(scopes.iter().any(|scope| scope == asked));
+        assert!(!scopes.iter().any(|scope| scope == excluded));
+        assert!(!SCOPES.contains(&asked));
+    }
+}
+
 /// Only a bare HTTPS origin is a server address; paths, credentials, queries and fragments are not.
 #[test]
 fn server_input_accepts_only_a_bare_https_origin() {

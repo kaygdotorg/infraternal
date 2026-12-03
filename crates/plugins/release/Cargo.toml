@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 default = ["server"]
-server = ["infraternal-plugin-api/socket-host", "dep:sha2", "dep:bytes", "dep:infraternal-protocol", "dep:infraternal-db", "dep:tokio", "dep:uuid", "dep:nix", "dep:tracing", "dep:tar"]
+server = ["infraternal-plugin-api/socket-host", "dep:sha2", "dep:bytes", "dep:infraternal-protocol", "dep:infraternal-db", "dep:sqlx", "dep:tokio", "dep:uuid", "dep:nix", "dep:tracing", "dep:tar"]
 
 [dependencies]
 infraternal-plugin-api.workspace = true
@@ -16,6 +16,8 @@ serde_json.workspace = true
 bytes = { workspace = true, optional = true }
 infraternal-protocol = { workspace = true, optional = true }
 infraternal-db = { path = "../../infraternal-db", version = "0.1.0", optional = true }
+# Shared live authority holds a SQLx transaction through preferences publication (D318).
+sqlx = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["rt-multi-thread"] }
 uuid = { workspace = true, optional = true }
 nix = { workspace = true, optional = true }

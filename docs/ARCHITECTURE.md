@@ -8,7 +8,7 @@ brackets). The contracts in `contracts/` are written before S1 code starts.
    browser, PWA,             identity, roles,              one per host              local, or SSH
    CLI, MCP                  audit, state, API,            (rootful or rootless)     on the LAN
                              routing, SQLite
-                             └─ embedded agent (subprocess, `agent --fd 3`)
+                             └─ embedded agent (subprocess, `agent --fd <descriptor>`)
 ```
 
 - **Leg A** (browser ↔ server): WebSocket [63]. This is where most latency and
@@ -63,5 +63,7 @@ contracts/     protocol, plugin and action specs (written before code)
 scripts/       verify (quick | iterate | fast | nightly | integration | browser | latency | bench), release/ (build, publish and deploy)
 ```
 
-The standalone website and docs are built by `apps/tracer/site-build.ts`. Commercial-licensed features live in their own repository,
-`kayg/infraternal-enterprise`, never here (D277).
+The standalone website and docs are built by `apps/tracer/site-build.ts`.
+Community is the full product for one person and small teams of up to six,
+with unlimited hosts and tags. Enterprise adds control, proof and continuity
+for organisations (D429).

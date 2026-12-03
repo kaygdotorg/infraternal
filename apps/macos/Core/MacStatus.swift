@@ -78,6 +78,13 @@ struct MacStatus: Decodable, Equatable {
     let command: String?
     /// Mesh facts from the running agent.
     let mesh: Mesh?
+
+    /// Translate the latest status read into the shared Console enrollment state (D427, J1722 P2-D).
+    /// A `nil` status means the first read has not completed (or failed) and blocks sign-in as `.unknown`.
+    static func consoleEnrollment(_ status: MacStatus?) -> ConsoleEnrollment {
+        guard let status else { return .unknown }
+        return status.install == "none" ? .notEnrolled : .enrolled(hostId: status.host)
+    }
     /// The Local Network answer: `allowed`, `denied`, `none` or `unknown`.
     let localNetwork: String?
     /// A local fact that explains an unreadable state.

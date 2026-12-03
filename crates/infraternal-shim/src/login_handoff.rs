@@ -1,7 +1,19 @@
 //! Pre-exec PTY preparation on the original authenticated login lease [D240,D247].
 #![forbid(unsafe_code)]
 use nix::unistd::{Uid, User};
-use std::{fs::File, io, os::unix::net::UnixStream, path::Path, process::Command, time::Duration};
+use std::{
+    fs::File,
+    io,
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+/// Carries the account home that [`Prepared::new`] resolved to the owner it
+/// starts, so adoption needs no second account lookup. The session label alone
+/// reads it. It never reaches the shell, which the login worker starts.
+pub(crate) const HOME_VARIABLE: &str = "INFRATERNAL_LOGIN_HOME";
 
 /// Own both terminal ends until transfer/spawn succeeds. Dropping the associated
 /// connection cancels only this request; no extra service, process or timer exists.
@@ -9,6 +21,8 @@ pub struct Prepared {
     master: File,
     slave: File,
     uid: u32,
+    /// Home of the account checked at startup, for the owner's folder label.
+    home: PathBuf,
 }
 impl Prepared {
     /// Prepare the same account-owned, bounded PTY used by ordinary startup.
@@ -22,7 +36,12 @@ impl Prepared {
             .map_err(io::Error::from)?
             .ok_or_else(|| io::Error::other("target uid has no login account"))?;
         let (master, slave) = crate::pty::open_terminal(&user, cols, rows)?;
-        Ok(Self { master, slave, uid })
+        Ok(Self {
+            master,
+            slave,
+            uid,
+            home: user.dir,
+        })
     }
     /// Borrow the master for readiness observers; production passes it to its shim.
     #[must_use]
@@ -47,12 +66,14 @@ impl Prepared {
         crate::pty::send_terminal_from(peer, &self.slave, session)
     }
 
-    /// Reserve occupied child descriptor slots for the master and same lease.
+    /// Reserve occupied child descriptor slots for the master and same lease,
+    /// and pass the account home on. Call after any `env_clear`.
     /// Command captures are parent copies: drop Command and Prepared immediately
     /// after spawn, plus the parent's connection, so they cannot retain a shell.
     /// # Errors
     /// Returns descriptor reservation failures before the child is started.
     pub fn inherit(&self, command: &mut Command, peer: &UnixStream) -> io::Result<(i32, i32)> {
+        command.env(HOME_VARIABLE, &self.home);
         Ok((
             crate::pty::inherit_descriptor(command, &self.master)?,
             crate::pty::inherit_descriptor(command, peer)?,
@@ -70,6 +91,9 @@ impl Prepared {
 /// waiting up to 2 seconds if it has not arrived; anything coalesced behind it,
 /// such as an exit status, stays readable on the same lease. Fails with the
 /// authentication or I/O error, and the descriptors are released.
+///
+/// `home` is the account home found at startup. The shell already runs here,
+/// so a missing home only leaves the folder label without its `~` form.
 pub(crate) fn adopt(
     master: i32,
     lease: i32,
@@ -77,6 +101,7 @@ pub(crate) fn adopt(
     pid: i32,
     pin: &Path,
     parent: Option<i32>,
+    home: Option<PathBuf>,
 ) -> io::Result<crate::pty::Pty> {
     if master == lease {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -105,6 +130,9 @@ pub(crate) fn adopt(
     Ok(crate::pty::Pty {
         master,
         child: crate::child::OwnedChild::login(peer),
+        program_status: crate::status_scanner::StatusScanner::default(),
+        session_label: crate::process_label::LabelSampler::new(home.unwrap_or_default()),
+        capability_reply: None,
     })
 }
 
@@ -116,6 +144,8 @@ mod tests {
         io::{Read, Write},
         os::fd::AsRawFd,
     };
+    /// Adopting a non-blocking lease keeps an acknowledgment and exit status
+    /// that arrived in the same write, and releases the lease on drop.
     #[test]
     fn adopted_nonblocking_lease_preserves_coalesced_status() {
         let uid = Uid::effective().as_raw();
@@ -131,6 +161,8 @@ mod tests {
             uid,
             nix::unistd::getpid().as_raw(),
             Path::new("/proc/self"),
+            None,
+            // An unknown home costs only the folder label, never the shell.
             None,
         )
         .unwrap();
@@ -153,6 +185,8 @@ mod tests {
         source.set_nonblocking(false).unwrap();
         assert_eq!(source.read(&mut [0]).unwrap(), 0);
     }
+    /// Inherited PTY and lease descriptors survive a real `exec`, carry the
+    /// account home without an adopt-time lookup, and release parent copies.
     #[test]
     fn successful_adoption_survives_actual_exec_and_parent_copy_release() {
         const FIXTURE: &str = "INFRATERNAL_HANDOFF_EXEC_FIXTURE";
@@ -168,8 +202,11 @@ mod tests {
                 value("INFRATERNAL_HANDOFF_PID"),
                 &pin,
                 None,
+                std::env::var_os(HOME_VARIABLE).map(PathBuf::from),
             )
             .unwrap();
+            let home = User::from_uid(Uid::effective()).unwrap().unwrap().dir;
+            assert_eq!(pty.session_label.home(), home);
             assert_eq!(pty.child.try_wait().unwrap().unwrap().code(), Some(37));
             return;
         }
@@ -206,6 +243,7 @@ mod tests {
         );
     }
 
+    /// A missing acknowledgment times out and drops all retained lease copies.
     #[test]
     fn acknowledgment_timeout_releases_adoption_and_parent_copies() {
         let uid = Uid::effective().as_raw();
@@ -219,6 +257,7 @@ mod tests {
             uid,
             nix::unistd::getpid().as_raw(),
             Path::new("/proc/self"),
+            None,
             None,
         ) else {
             panic!("missing acknowledgment accepted");
@@ -236,6 +275,8 @@ mod tests {
         assert_eq!(source.read(&mut [0]).unwrap(), 0);
     }
 
+    /// A delayed acknowledgment that arrives coalesced with the exit status
+    /// still hands over the exact exit code.
     #[test]
     fn delayed_acknowledgment_preserves_exit_status() {
         let uid = Uid::effective().as_raw();
@@ -256,12 +297,15 @@ mod tests {
             nix::unistd::getpid().as_raw(),
             Path::new("/proc/self"),
             None,
+            None,
         )
         .unwrap();
         writer.join().unwrap();
         assert_eq!(pty.child.try_wait().unwrap().unwrap().code(), Some(37));
     }
 
+    /// Mismatched account, PID, procfs pin, or parent identity is refused
+    /// before reading any acknowledgment byte from the lease.
     #[test]
     fn adoption_revalidates_identity_before_reading_acknowledgment() {
         let uid = Uid::effective().as_raw();
@@ -282,7 +326,7 @@ mod tests {
             (uid, pid, Path::new("/proc/self"), Some(1)),
             (uid.wrapping_add(1), pid, Path::new("/proc/self"), None),
         ] {
-            assert!(adopt(master, lease, account, expected, pin, parent).is_err());
+            assert!(adopt(master, lease, account, expected, pin, parent, None).is_err());
         }
         let config = crate::Config::new([0; 16], uid);
         assert!(
@@ -290,6 +334,8 @@ mod tests {
         );
     }
 
+    /// Prepared handoff descriptors stay high-numbered and CLOEXEC across a
+    /// failed exec, and non-master descriptors are refused as the PTY master.
     #[test]
     fn prepared_descriptors_keep_missing_exec_errors_and_parent_cloexec() {
         let prepared = Prepared::new(Uid::effective().as_raw(), 80, 24).unwrap();
@@ -310,6 +356,7 @@ mod tests {
                 Uid::effective().as_raw(),
                 nix::unistd::getpid().as_raw(),
                 Path::new("/proc/self"),
+                None,
                 None
             )
             .is_err()
@@ -321,6 +368,7 @@ mod tests {
                 Uid::effective().as_raw(),
                 nix::unistd::getpid().as_raw(),
                 Path::new("/proc/self"),
+                None,
                 None
             )
             .is_err()

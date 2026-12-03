@@ -72,6 +72,16 @@ struct MeshReport: Codable, Equatable {
     let signedIn: Bool
     /// The peers, or nil while the engine is busy and cannot say.
     let peers: [PeerLine]?
+    /// The enrolled device UUID kept by the extension, when joined (D427).
+    let hostId: String?
+
+    /// Creates a report with optional enrolled device identifier.
+    init(keepsJoin: Bool, signedIn: Bool, peers: [PeerLine]?, hostId: String? = nil) {
+        self.keepsJoin = keepsJoin
+        self.signedIn = signedIn
+        self.peers = peers
+        self.hostId = hostId
+    }
 
     /// The server connection and the peer summary are two separate facts.
     var headline: String { signedIn ? "Connected to the server" : "Connecting to the server" }

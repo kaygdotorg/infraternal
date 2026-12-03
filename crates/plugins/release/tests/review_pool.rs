@@ -54,6 +54,11 @@ async fn pending_channel_writers_preserve_authority_read_capacity() {
         Ok(())
     }).await.unwrap();
 
+    let authority_pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path))
+        .await
+        .unwrap();
+    let service = ReleaseService::new(authority_pool, Arc::new(pool.clone()), Arc::new(Lookup));
     let external = Connection::open(&path).unwrap();
     external.execute_batch("BEGIN IMMEDIATE").unwrap();
     let read_owner = || {
@@ -68,7 +73,6 @@ async fn pending_channel_writers_preserve_authority_read_capacity() {
     let control = tokio::time::timeout(Duration::from_secs(2), read_owner()).await;
     assert_eq!(control.unwrap().unwrap(), 1);
 
-    let service = ReleaseService::new(Arc::new(pool.clone()), Arc::new(Lookup));
     let admitted = Arc::new(tokio::sync::Barrier::new(9));
     let mut tasks = tokio::task::JoinSet::new();
     for _ in 0..8 {

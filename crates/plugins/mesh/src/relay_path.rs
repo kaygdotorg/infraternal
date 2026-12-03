@@ -10,6 +10,7 @@ use std::{io, sync::Arc};
 
 #[cfg(target_os = "linux")]
 use crate::{
+    candidate_walks::active_peer_key,
     seam::{Received, Seam},
     wireguard,
 };
@@ -62,7 +63,10 @@ impl crate::node::Node {
                 .gotatun
                 .as_ref()
                 .ok_or(io::ErrorKind::NotConnected)?
-                .handshake_starter(peer.key, peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?)),
+                .handshake_starter(
+                    active_peer_key(peer),
+                    peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?,
+                )),
         }
     }
 
@@ -83,7 +87,10 @@ impl crate::node::Node {
                 .gotatun
                 .as_ref()
                 .ok_or(io::ErrorKind::NotConnected)?
-                .handshake_preparer(peer.key, peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?)),
+                .handshake_preparer(
+                    active_peer_key(peer),
+                    peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?,
+                )),
         }
     }
 
@@ -103,14 +110,14 @@ impl crate::node::Node {
                 .gotatun
                 .as_ref()
                 .ok_or(io::ErrorKind::NotConnected)?
-                .endpoint_restorer(peer.key)),
+                .endpoint_restorer(active_peer_key(peer))),
         }
     }
 
-    /// Return a relay callback that sends a fresh handshake to `peer` at its current address,
+    /// Return a relay callback that sends a fresh handshake to `peer` at the expected shim,
     /// even over a live session or an unanswered initiation.
     /// # Errors
-    /// Reports a stopped or unavailable data plane.
+    /// Reports a stopped data plane or a missing shim endpoint.
     pub(crate) fn relay_rehandshake(
         &self,
         peer: &dataplane::Peer,
@@ -121,13 +128,20 @@ impl crate::node::Node {
                 .gotatun
                 .as_ref()
                 .ok_or(io::ErrorKind::NotConnected)?
-                .rehandshaker(peer.key)),
+                .rehandshaker(
+                    active_peer_key(peer),
+                    peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?,
+                )),
         }
     }
 }
 
 #[cfg(target_os = "linux")]
 impl EndpointUpdater for crate::node::Node {
+    fn direct_move(&self, peer: &dataplane::Peer) -> io::Result<Option<DirectMove>> {
+        self.relay_direct_move(peer)
+    }
+
     fn starts_from_both_ends(&self) -> bool {
         self.relay_starts_from_both_ends()
     }

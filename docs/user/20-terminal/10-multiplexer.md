@@ -109,7 +109,7 @@ The app is where you use sessions. The `infraternal` command is for automation: 
 | `infraternal sessions wait … --until-idle <d>` or `--match <re>` | Wait for a quiet moment or for text |
 | `infraternal sessions watch …` | Follow output, read-only |
 | `infraternal sessions rename …` and `close …` | Rename or end a session |
-| `infraternal sessions mcp` | Offer sessions to AI agents as an MCP server[^mcp] |
+| `infraternal sessions mcp` | Offer sessions to AI agents as an MCP server. These tools will move into [`infraternal mcp`](/docs/reference/remote-actions/)[^mcp] |
 
 Every command takes `--json`. To put a session on your screen, use `infraternal canvas open <machine>:<session>`.
 

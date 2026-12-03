@@ -68,6 +68,9 @@ pub(crate) enum TapAction {
     /// Approve an immutable command submitted by a scoped CLI key.
     #[serde(rename = "people.command")]
     PeopleCommand { request: String },
+    /// Hand the result of this passkey sign-in to the app that holds the verifier.
+    #[serde(rename = "native.sign-in")]
+    NativeSignIn { challenge: String },
 }
 
 impl TapAction {
@@ -81,6 +84,7 @@ impl TapAction {
                 Err(Error::PeopleUsernameInvalid)
             }
             Self::PeopleCommand { request } => super::crypto::valid_secret(request),
+            Self::NativeSignIn { challenge } => super::crypto::valid_secret(challenge),
             Self::RotatePeopleInvite { id }
             | Self::CancelPeopleInvite { id }
             | Self::SetPersonRole { id, .. }
@@ -121,6 +125,9 @@ pub(crate) fn digest(action: &TapAction) -> String {
         TapAction::RemovePerson { id } => format!("infraternal/tap/v1|people.remove|{id}"),
         TapAction::PeopleCommand { request } => {
             format!("infraternal/tap/v1|people.command|{request}")
+        }
+        TapAction::NativeSignIn { challenge } => {
+            format!("infraternal/tap/v1|native.sign-in|{challenge}")
         }
     })
 }

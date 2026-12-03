@@ -2,8 +2,8 @@
 
 use infraternal_plugin_api::{ADMIN_WINDOW_SECONDS, Operation, fresh_session_tx};
 use infraternal_plugin_release::storage::{
-    Authority, CHANNEL_ENABLED_SQL, CHANNEL_SETTINGS_SQL, OWNER_SQL, QUIET_SQL, ReleaseStorage,
-    SAVE_CHANNEL_SQL, SAVE_QUIET_SQL,
+    Authority, CHANNEL_ADMIN_SQL, CHANNEL_ENABLED_SQL, CHANNEL_SETTINGS_SQL, OWNER_SQL, QUIET_SQL,
+    ReleaseStorage, SAVE_CHANNEL_SQL,
 };
 use std::sync::Arc;
 
@@ -32,27 +32,30 @@ async fn check_write_authority(
     authority: Option<&Authority>,
 ) -> Result<(), &'static str> {
     if let Some(authority) = authority {
-        let owner: bool = sqlx::query_scalar(OWNER_SQL)
+        let live: bool = sqlx::query_scalar(CHANNEL_ADMIN_SQL)
+            .bind(&authority.token_hash)
             .bind(&authority.user)
             .fetch_one(&mut **tx)
             .await
             .map_err(unavailable)?;
+        if !live {
+            return Err("not permitted");
+        }
         let now = sqlx::query_scalar("SELECT unixepoch()")
             .fetch_one(&mut **tx)
             .await
             .map_err(unavailable)?;
-        if !owner
-            || !fresh_session_tx(
-                tx,
-                &authority.token_hash,
-                &authority.user,
-                now,
-                ADMIN_WINDOW_SECONDS,
-            )
-            .await
-            .map_err(unavailable)?
+        if !fresh_session_tx(
+            tx,
+            &authority.token_hash,
+            &authority.user,
+            now,
+            ADMIN_WINDOW_SECONDS,
+        )
+        .await
+        .map_err(unavailable)?
         {
-            return Err("not permitted");
+            return Err(infraternal_plugin_api::CONFIRM_AGAIN);
         }
     }
     Ok(())
@@ -75,31 +78,6 @@ impl ReleaseStorage for Legacy {
                 .fetch_one(&self.0)
                 .await
                 .map_err(unavailable)
-        })
-    }
-
-    fn fresh(&self, authority: Authority) -> Operation<'_, Result<bool, &'static str>> {
-        Box::pin(async move {
-            let mut tx = self.0.begin().await.map_err(unavailable)?;
-            let owner: bool = sqlx::query_scalar(OWNER_SQL)
-                .bind(&authority.user)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(unavailable)?;
-            let now = sqlx::query_scalar("SELECT unixepoch()")
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(unavailable)?;
-            let fresh = fresh_session_tx(
-                &mut tx,
-                &authority.token_hash,
-                &authority.user,
-                now,
-                ADMIN_WINDOW_SECONDS,
-            )
-            .await
-            .map_err(unavailable)?;
-            Ok(owner && fresh)
         })
     }
 
@@ -139,26 +117,6 @@ impl ReleaseStorage for Legacy {
                 .ok()
                 .flatten()
                 .flatten()
-        })
-    }
-
-    fn save_quiet(
-        &self,
-        minutes: u32,
-        authority: Option<Authority>,
-    ) -> Operation<'_, Result<(), &'static str>> {
-        Box::pin(async move {
-            let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.0)
-                .await
-                .map_err(unavailable)?;
-            sqlx::query(SAVE_QUIET_SQL)
-                .bind(minutes)
-                .bind(minutes)
-                .execute(&mut *tx)
-                .await
-                .map_err(unavailable)?;
-            check_write_authority(&mut tx, authority.as_ref()).await?;
-            tx.commit().await.map_err(unavailable)
         })
     }
 }

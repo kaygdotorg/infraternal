@@ -15,6 +15,8 @@ pub mod envelope;
 /// KDBX 4.1 vault encoding, item version history, external-change markers, and one-click restore.
 #[cfg(feature = "host")]
 pub mod kdbx;
+/// Operating-system random bytes for keys, salts and nonces.
+pub(crate) mod os_random;
 /// Static plugin descriptor, node-role agent implementation, and CLI action metadata.
 #[cfg(feature = "host")]
 pub mod plugin;
@@ -27,7 +29,7 @@ pub mod stream;
 /// Writers that skip the vault checks, for tests only.
 #[cfg(feature = "test-support")]
 pub mod test_support;
-/// Personal vault unlock via passkey PRF, recovery words, and trusted-device approval fallback.
+/// Personal vault unlock via passkey PRF, the recovery key and QR unlock.
 pub mod unlock;
 
 pub use auth::{TransferAction, TransferAuthError, TransferAuthority, TransferGrant};

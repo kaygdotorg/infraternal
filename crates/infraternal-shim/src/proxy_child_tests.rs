@@ -149,8 +149,6 @@ fn proxy_exec_excludes_unmapped_inheritable_descriptors() {
         pinned.as_raw_fd(), unrelated.as_raw_fd()
     )]);
     // Match spawn_proxy_command's production callback order exactly.
-    prepare_child_without_control(&mut child);
-    prepare_parent_bound_child(&mut child);
     prepare_proxy_child(
         &mut child,
         &cwd,
@@ -189,7 +187,6 @@ fn proxy_mixed_permutation_preserves_sources_and_closes_temporaries() {
     )]);
     // An allowlist installed first also lets this probe check temporary cleanup.
     only_standard_descriptors(&mut child);
-    prepare_child_without_control(&mut child);
     prepare_proxy_child(
         &mut child,
         &cwd,

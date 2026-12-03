@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Validate the signed profile and write the Mac Console's private Keychain entitlement (#580).
+set -euo pipefail
+profile="$1"
+app="$2"
+team="$3"
+entitlements="$4"
+fail() { printf 'the Mac Console needs a matching Developer ID app provisioning profile\n' >&2; exit 1; }
+[[ "$profile" = /* && -f "$profile" && -r "$profile" ]] || fail
+/usr/bin/security cms -D -i "$profile" 2>/dev/null |
+    /usr/bin/python3 -I -c '
+import datetime, plistlib, re, sys
+app, team, output = sys.argv[1:]
+try:
+    profile = plistlib.loads(sys.stdin.buffer.read())
+    with open(app + "/Contents/Info.plist", "rb") as file:
+        bundle = plistlib.load(file)["CFBundleIdentifier"]
+    entitlements = profile["Entitlements"]
+    app_id = entitlements["com.apple.application-identifier"]
+    team_ids = profile["TeamIdentifier"]
+    entitlement_team = entitlements.get("com.apple.developer.team-identifier")
+    platform = profile.get("Platform")
+    certs = profile.get("DeveloperCertificates")
+    expiration = profile["ExpirationDate"]
+    if not isinstance(expiration, datetime.datetime):
+        sys.exit(1)
+    if expiration.tzinfo is None:
+        expiration = expiration.replace(tzinfo=datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    # Prove this is a macOS Developer ID profile (not Mac App Store / Apple Distribution):
+    # require Platform == ["OSX"] and an X.509 CN (OID 2.5.4.3) starting with "Developer ID Application:".
+    cn_marker = b"\x06\x03\x55\x04\x03"
+    def has_dev_id_cn(der):
+        if not isinstance(der, (bytes, bytearray)):
+            return False
+        pos = 0
+        while True:
+            idx = der.find(cn_marker, pos)
+            if idx < 0 or idx + 7 > len(der):
+                return False
+            tag = der[idx + 5]
+            length = der[idx + 6]
+            val = der[idx + 7 : idx + 7 + length]
+            if tag in (0x0C, 0x13) and val.startswith(b"Developer ID Application:"):
+                return True
+            pos = idx + 1
+    if (
+        not isinstance(team_ids, list)
+        or team not in team_ids
+        or entitlement_team != team
+        or not re.fullmatch(r"[A-Z0-9]{10}", team)
+        or app_id != f"{team}.{bundle}"
+        or platform != ["OSX"]
+        or not isinstance(certs, list)
+        or not certs
+        or not all(has_dev_id_cn(cert) for cert in certs)
+        or "ProvisionedDevices" in profile
+        or entitlements.get("get-task-allow") is True
+        or entitlements.get("com.apple.security.get-task-allow") is True
+        or expiration <= now
+    ):
+        sys.exit(1)
+    with open(output, "wb") as file:
+        plistlib.dump({"com.apple.application-identifier": app_id}, file)
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+' "$app" "$team" "$entitlements" || fail
+/usr/bin/install -m 0644 "$profile" "$app/Contents/embedded.provisionprofile"

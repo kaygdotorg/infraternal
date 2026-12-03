@@ -246,7 +246,6 @@ export function createViews(cx: Ctx): ViewsModule {
     if (c.labelMeta.textContent !== meta) c.labelMeta.textContent = meta;
     const aria = `${c.view.name}, ${count}. Fly to this view`;
     if (c.label.getAttribute("aria-label") !== aria) c.label.setAttribute("aria-label", aria);
-    if (c.view.published) cx.sharing?.schedulePublish(c);
     cx.edgeFade?.syncView(c);
     cx.edgeFade?.update({ tx: camera.tx, ty: camera.ty, z: camera.cam.z, vw: camera.vw, vh: camera.vh });
   }

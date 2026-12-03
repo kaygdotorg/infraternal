@@ -499,11 +499,11 @@ transaction records the acceptance (`host_cleanup` `requested`; `retained`, the
 server-known kernel objects the host left in place), confirms the receipt,
 retires the host and deletes its bootstrap inventory. An answer that never
 arrives confirms nothing, and the next reconnect asks again. A refusal confirms
-nothing either (#715): `host_cleanup` becomes `unreachable`, the host stays
+nothing either (#715). The host stays
 listed as removal pending and is asked again until it accepts or the owner uses
 Forget (D369). A removal waiting at the click ends on a refusal too, and answers
-`pending` with `host_cleanup` `unreachable`. `requested` means the host accepted, not that its helper
-finished.
+`pending` with `host_cleanup` `refused` and the local uninstall command when
+available. `requested` means the host accepted and its helper may still be running.
 When the host was connected at the click, the removal waits up to five seconds,
 after its commit, for that transaction and then answers `removed` with the host's
 `host_cleanup` and `left` objects; otherwise it answers `pending` with the
@@ -516,11 +516,14 @@ SSH-installed service, a Mac install, or the root service `infraternal up`
 installed on Linux (#715). The `up` handler checks the committed install journal
 and the host id, and installs `infraternal-uninstall.service`: enabled at boot,
 restarted after every failure without a start limit, and run from a second link to
-the installed program (a private copy where a link cannot cross filesystems). After the reply is written the journal records the removal.
-The unit then runs the journaled removal of `infraternal uninstall --system` until
-it completes, across reboots, and removes itself last. That removal keeps nothing,
-so `infraternal uninstall --system --keep` stops and removes the unit before it
-records its own removal.
+the installed program (a private copy where a link cannot cross filesystems).
+The handler syncs the uninstall intent before returning acceptance. It keeps
+the journal locked during the reply. The unit can resume the durable request
+after the connection or the process ends.
+The unit then runs the journaled removal of `infraternal uninstall --system`
+across reboots and removes itself last. A local `--keep` records its intent under
+the journal lock before stopping the idle unit. The first recorded choice wins.
+A data-preserving removal can only be resumed with `--keep`.
 Its input contains the exact host identity and a dry-run flag; paths never come
 from the action. It revalidates the owned root, marker, launcher, unit, enable
 link and absence of an in-progress bootstrap. A generic `after_write` plugin
@@ -529,7 +532,7 @@ independent transient service. Failed or cancelled writes discard the effect.
 The helper retires owned shims and removes the installed service, launcher and
 data root. No task runs merely because the plugin is compiled in.
 
-The finish result distinguishes `requested`, `unreachable` and `retained` host
+The finish result distinguishes `pending`, `requested`, `refused`, `unreachable` and `retained` host
 cleanup. `requested` means acceptance was transmitted; it does not assert that
 host cleanup completed. An unreachable host still loses server access, and the
 response names the service, binary and data that may remain for local removal.

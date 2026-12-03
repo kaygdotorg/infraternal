@@ -299,6 +299,153 @@ async fn reenrollment_requires_exact_restoration_acknowledgement() {
     }
 }
 
+/// Only the approved owner can spend a new enrollment's restore, and a second
+/// open after its acknowledgement must not ask the host to restore again.
+#[tokio::test]
+async fn system_enrollment_restores_its_owner_once() {
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let owner = Uuid::from_u128(0x88);
+    let host = Uuid::from_u128(0x89);
+    sqlx::query("INSERT INTO users(id,name,owner,username,recovery_hash) VALUES (?,'Owner',1,'owner','test')")
+        .bind(owner.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved,login_restore_pending) VALUES (?,?,'rootful',0,100,1,1)")
+        .bind(host.as_bytes().as_slice())
+        .bind(owner.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let hosts = RemoteHosts::default();
+    let open = hosts.admit_terminal_open(host).unwrap();
+    let (socket, peer) = UnixStream::pair().unwrap();
+    let task = tokio::spawn(terminal_peer(
+        peer,
+        false,
+        Retirement::Available,
+        false,
+        Some(br#"{"restored":true}"#),
+        None,
+        None,
+    ));
+    let actor = EmbeddedAgent::from_test_socket(socket);
+    assert!(
+        open.restore_approved_login(&pool, host, owner, &actor)
+            .await
+            .is_err(),
+        "an unconsumed invitation does not restore host access"
+    );
+    sqlx::query("INSERT INTO remote_join_tokens(host_id,mode,digest,issued_at,expires_at,consumed_at) VALUES (?,'rootful',zeroblob(32),100,1000,101)")
+        .bind(host.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        open.restore_approved_login(&pool, host, Uuid::from_u128(0x90), &actor)
+            .await
+            .is_err(),
+        "the approved restore belongs to one owner"
+    );
+    let (lost, peer) = UnixStream::pair().unwrap();
+    drop(peer);
+    let lost = EmbeddedAgent::from_test_socket(lost);
+    assert!(
+        open.restore_approved_login(&pool, host, owner, &lost)
+            .await
+            .is_err(),
+        "a lost host must not spend the approved restore"
+    );
+    open.restore_approved_login(&pool, host, owner, &actor)
+        .await
+        .unwrap();
+    drop(actor);
+    task.abort();
+    let _ = task.await;
+
+    let (socket, peer) = UnixStream::pair().unwrap();
+    drop(peer);
+    let actor = EmbeddedAgent::from_test_socket(socket);
+    open.restore_approved_login(&pool, host, owner, &actor)
+        .await
+        .expect("a later open has no restore command to send");
+}
+
+/// J1709 security test gap: `restore_approved_login` must refuse when unconfirmed
+/// `remote_login_cleanup` or a `remote_host_removals` row exists for the host.
+#[tokio::test]
+async fn system_enrollment_restore_refuses_removing_or_unconfirmed_cleanup_host() {
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let owner = Uuid::from_u128(0x98);
+    let host_cleanup = Uuid::from_u128(0x99);
+    let host_removal = Uuid::from_u128(0x9a);
+    sqlx::query(
+        "INSERT INTO users(id,name,owner,username,recovery_hash) VALUES (?,'Owner',1,'owner','test')",
+    )
+    .bind(owner.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (idx, host) in [host_cleanup, host_removal].into_iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved,login_restore_pending) \
+             VALUES (?,?,'rootful',0,100,1,1)",
+        )
+        .bind(host.as_bytes().as_slice())
+        .bind(owner.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let digest = [u8::try_from(idx + 1).unwrap(); 32];
+        sqlx::query(
+            "INSERT INTO remote_join_tokens(host_id,mode,digest,issued_at,expires_at,consumed_at) \
+             VALUES (?,'rootful',?,100,1000,101)",
+        )
+        .bind(host.as_bytes().as_slice())
+        .bind(digest.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("INSERT INTO remote_login_cleanup(host_id,person_id,confirmed) VALUES (?,?,0)")
+        .bind(host_cleanup.as_bytes().as_slice())
+        .bind(owner.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO remote_host_removals(host_id,owner_id,requested_at,uninstall,host_cleanup) \
+         VALUES (?,?,102,1,'pending')",
+    )
+    .bind(host_removal.as_bytes().as_slice())
+    .bind(owner.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let hosts = RemoteHosts::default();
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let actor = EmbeddedAgent::from_test_socket(socket);
+    let open_cleanup = hosts.admit_terminal_open(host_cleanup).unwrap();
+    assert!(
+        open_cleanup
+            .restore_approved_login(&pool, host_cleanup, owner, &actor)
+            .await
+            .is_err(),
+        "unconfirmed login cleanup must refuse restore"
+    );
+    let open_removal = hosts.admit_terminal_open(host_removal).unwrap();
+    assert!(
+        open_removal
+            .restore_approved_login(&pool, host_removal, owner, &actor)
+            .await
+            .is_err(),
+        "pending host removal must refuse restore"
+    );
+}
+
 /// Fail readiness if the selected login refuses preparation.
 #[tokio::test]
 async fn readiness_refuses_a_host_whose_preferred_login_path_fails() {

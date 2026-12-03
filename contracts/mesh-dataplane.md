@@ -122,8 +122,8 @@ retried by the engine's own rekey timer. An endpoint is discovery, never proof o
 reachability. Handshake counters distinguish a direct path from an unproven
 endpoint.
 
-The server's mesh default setting defaults to allow in the open-source
-edition and deny with the enterprise build feature. Explicit network access rules
+A new mesh starts with Allow. Access settings store the choice of Allow or
+Deny for that mesh [216,429]. Explicit network access rules
 replace the default for the directed pair they touch, preserving port
 narrowing under allow and rule union under deny. Replies pass only while their initiating tuple remains permitted by the current
 network access rules. Nodes may always initiate to the server.
