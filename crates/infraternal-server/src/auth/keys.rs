@@ -556,6 +556,11 @@ const KEY_PRUNE_BATCH: i64 = 200;
 /// Pause between prune batches so a waiting writer takes the lock.
 const KEY_PRUNE_YIELD: std::time::Duration = std::time::Duration::from_millis(2);
 
+/// The newest Activity time, read from the last rows by primary key. `mesh_audit` has no index
+/// on `occurred_at`, so `MAX(occurred_at)` would scan the whole table at every start; rows are
+/// stored in time order, so the last 1,000 hold the newest time without a scan.
+pub(super) const NEWEST_ACTIVITY_SQL: &str = "SELECT MAX(occurred_at) FROM (SELECT occurred_at FROM mesh_audit ORDER BY id DESC LIMIT 1000)";
+
 /// State of the batched key Activity prune, in memory: a restart rescans from the start.
 ///
 /// A pruned row cannot be restored, so the prune does not take the clock on trust. It keeps an
@@ -586,7 +591,7 @@ impl KeyPrune {
     /// Anchor at the newest stored Activity time, read now. Call before this process writes
     /// any Activity. An empty table has nothing to prune, so the start time stands in.
     pub(super) async fn at_start(pool: &sqlx::SqlitePool) -> Result<Self> {
-        let newest: Option<i64> = sqlx::query_scalar("SELECT MAX(occurred_at) FROM mesh_audit")
+        let newest: Option<i64> = sqlx::query_scalar(NEWEST_ACTIVITY_SQL)
             .fetch_one(pool)
             .await?;
         let wall = std::time::SystemTime::now()
@@ -598,7 +603,12 @@ impl KeyPrune {
     /// The time a prune may act on: `min(now, M0 + elapsed + 1 day)`.
     pub(super) fn trusted(&self, now: i64) -> i64 {
         const SLACK: i64 = 86_400;
-        let (m0, at) = self.anchor.lock().map_or((i64::MAX, std::time::Instant::now()), |guard| *guard);
+        // A poisoned lock still holds a valid pair: use it, so a panic elsewhere cannot make
+        // the prune trust the clock.
+        let (m0, at) = *self
+            .anchor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let elapsed = i64::try_from(at.elapsed().as_secs()).unwrap_or(i64::MAX);
         now.min(m0.saturating_add(elapsed).saturating_add(SLACK))
     }

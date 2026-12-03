@@ -626,6 +626,31 @@ async fn key_activity_prune_trusts_the_anchor_not_a_wrong_future_clock() {
     }
 }
 
+/// The start-up read of the newest Activity time walks the primary key from the end: it does
+/// not scan the table the way `MAX(occurred_at)` does (no index serves that column).
+#[tokio::test]
+async fn newest_activity_read_uses_the_primary_key_not_a_scan() {
+    let f = fixture().await;
+    let rows = sqlx::query(&format!("EXPLAIN QUERY PLAN {}", super::super::keys::NEWEST_ACTIVITY_SQL))
+        .fetch_all(&f.auth.pool)
+        .await
+        .unwrap();
+    let text: Vec<String> = rows.iter().map(|row| row.get::<String, _>("detail")).collect();
+    eprintln!("PLAN newest-activity: {text:?}");
+    assert!(text.iter().any(|line| line.contains("SCAN mesh_audit")), "{text:?}");
+    assert!(
+        text.iter().all(|line| !line.contains("TEMP B-TREE")),
+        "ordering by the primary key must not sort: {text:?}"
+    );
+    let full = sqlx::query("EXPLAIN QUERY PLAN SELECT MAX(occurred_at) FROM mesh_audit")
+        .fetch_all(&f.auth.pool)
+        .await
+        .unwrap();
+    let full: Vec<String> = full.iter().map(|row| row.get::<String, _>("detail")).collect();
+    eprintln!("PLAN max-occurred-at: {full:?}");
+    assert!(full.iter().all(|line| !line.contains("USING INDEX") && !line.contains("USING COVERING INDEX")), "{full:?}");
+}
+
 /// The constructor anchors at the newest stored time, or the start time when nothing is stored.
 #[tokio::test]
 async fn key_prune_anchor_is_the_newest_stored_activity_time() {
