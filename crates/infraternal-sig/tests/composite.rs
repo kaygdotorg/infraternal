@@ -109,6 +109,26 @@ fn reject_weak_public_key() {
     ));
 }
 
+/// Reject an unreduced Ed25519 y-coordinate even when its point has high order.
+#[test]
+fn reject_noncanonical_public_key() -> Result<(), Error> {
+    let mut bytes = *include_bytes!("vectors/lamps-key.bin");
+    let offset = PUBLIC_KEY_BYTES - 32;
+    bytes[offset..].fill(0);
+    bytes[offset] = 3;
+    assert_eq!(PublicKey::from_bytes(&bytes)?.to_bytes(), bytes);
+
+    // Add p = 2^255 - 19 to y=3 without changing the x sign bit.
+    bytes[offset..].fill(0xff);
+    bytes[offset] = 0xf0;
+    bytes[PUBLIC_KEY_BYTES - 1] = 0x7f;
+    assert!(matches!(
+        PublicKey::from_bytes(&bytes),
+        Err(Error::InvalidPublicKey)
+    ));
+    Ok(())
+}
+
 /// Keep the persisted and wire formats the same size as RFC 10073, Appendix A.
 #[test]
 fn wire_sizes() {

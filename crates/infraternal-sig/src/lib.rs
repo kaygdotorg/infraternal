@@ -67,17 +67,19 @@ impl PublicKey {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidPublicKey`] if the Ed25519 component is invalid or weak.
+    /// Returns [`Error::InvalidPublicKey`] if the Ed25519 component is noncanonical,
+    /// invalid or weak.
     pub fn from_bytes(bytes: &[u8; PUBLIC_KEY_BYTES]) -> Result<Self, Error> {
         let ml_dsa = bytes.first_chunk().ok_or(Error::InvalidPublicKey)?;
         let ed25519 = bytes.last_chunk().ok_or(Error::InvalidPublicKey)?;
-        let ed25519 = VerifyingKey::from_bytes(ed25519).map_err(|_| Error::InvalidPublicKey)?;
-        if ed25519.is_weak() {
+        let key = VerifyingKey::from_bytes(ed25519).map_err(|_| Error::InvalidPublicKey)?;
+        // The decoder accepts ZIP-215 encodings. Re-encode the point to enforce RFC 8032 §5.1.3.
+        if key.is_weak() || &key.to_edwards().compress().to_bytes() != ed25519 {
             return Err(Error::InvalidPublicKey);
         }
         Ok(Self {
             ml_dsa: MLDSA65VerificationKey::new(*ml_dsa),
-            ed25519,
+            ed25519: key,
         })
     }
 
@@ -191,13 +193,16 @@ impl SecretKey {
     pub fn sign(&self, context: &str, message: &[u8]) -> Result<Signature, Error> {
         let mut buffer = [0; REPRESENTATIVE_BYTES];
         let representative = message_representative(context, message, &mut buffer)?;
-        let mut randomness = Zeroizing::new([0; 32]);
-        getrandom::fill(&mut *randomness).map_err(|_| Error::Randomness)?;
-
         let mut bytes = [0; SIGNATURE_BYTES];
         let (ml_dsa, ed25519) = bytes.split_first_chunk_mut().ok_or(Error::Signing)?;
-        ml_dsa_65::portable::sign_mut(&self.ml_dsa, representative, LABEL, *randomness, ml_dsa)
-            .map_err(|_| Error::Signing)?;
+        {
+            // Wipe our randomness as soon as ML-DSA returns. Its internal copies
+            // and working buffers have their own lifetime inside the dependency.
+            let mut randomness = Zeroizing::new([0; 32]);
+            getrandom::fill(&mut *randomness).map_err(|_| Error::Randomness)?;
+            ml_dsa_65::portable::sign_mut(&self.ml_dsa, representative, LABEL, *randomness, ml_dsa)
+                .map_err(|_| Error::Signing)?;
+        }
         ed25519.copy_from_slice(&self.ed25519.sign(representative).to_bytes());
         Ok(Signature(bytes))
     }
