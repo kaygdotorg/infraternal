@@ -783,6 +783,15 @@ impl EnrollmentStore {
                 .execute(&mut *transaction)
                 .await?;
         }
+        // D427: end every Console sign-in linked to this host in the same transaction.
+        let revoked_consoles =
+            crate::auth::Auth::revoke_host_console_sessions_tx(&mut transaction, host, now)
+                .await
+                .map_err(|_| {
+                    EnrollmentError::Storage(sqlx::Error::Protocol(
+                        "console session revocation failed".into(),
+                    ))
+                })?;
         let store = self.clone();
         // Ownership is detached only through COMMIT/publication, never through
         // an offline host wait. Request cancellation releases its watch promptly.
@@ -793,6 +802,7 @@ impl EnrollmentStore {
                 ))
             })?;
             transaction.commit().await?;
+            store.publish_console_revocations(revoked_consoles);
             if person.is_none() {
                 store.1.tombstoned(host);
             }
@@ -809,15 +819,24 @@ impl EnrollmentStore {
         Ok(person.is_some())
     }
 
-    /// Commit a `device`'s removal and publish its denial (#580). A device has no
-    /// agent link to cut and no cleanup receipt to wait for, so this only holds
-    /// the revocation fence across the commit, as [`Self::commit_revocation_intent`]
-    /// does, and then tombstones the host in memory and tells subscribers.
+    /// Commit a `device`'s removal and publish its denial (#580, D427). A device has no
+    /// agent link to cut and no cleanup receipt to wait for, so this ends any linked
+    /// Console sign-ins in the same transaction, holds the revocation fence across the
+    /// commit, tombstones the host in memory, and wakes Console and mesh subscribers.
     pub(crate) async fn commit_device_retirement(
         &self,
-        transaction: sqlx::Transaction<'static, sqlx::Sqlite>,
+        mut transaction: sqlx::Transaction<'static, sqlx::Sqlite>,
         host: Uuid,
+        now: i64,
     ) -> Result<(), EnrollmentError> {
+        let revoked_consoles =
+            crate::auth::Auth::revoke_host_console_sessions_tx(&mut transaction, host, now)
+                .await
+                .map_err(|_| {
+                    EnrollmentError::Storage(sqlx::Error::Protocol(
+                        "console session revocation failed".into(),
+                    ))
+                })?;
         let store = self.clone();
         tokio::spawn(async move {
             let _fence = store.1.quiesce(host).await.map_err(|_| {
@@ -826,6 +845,7 @@ impl EnrollmentStore {
                 ))
             })?;
             transaction.commit().await?;
+            store.publish_console_revocations(revoked_consoles);
             store.1.tombstoned(host);
             store.2.publish();
             store.publish_revoked_authority().await;
@@ -835,6 +855,32 @@ impl EnrollmentStore {
         .map_err(|_| {
             EnrollmentError::Storage(sqlx::Error::Protocol("revocation finalizer failed".into()))
         })?
+    }
+
+    /// Attach the server's auth authority so every host-revocation sink can wake live
+    /// Console links after committing session deletions (D427).
+    pub(crate) fn set_auth(&self, auth: crate::auth::Auth) {
+        *self
+            .1
+            .auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(auth);
+    }
+
+    /// Publish Console session revocations committed inside a host-revocation sink.
+    pub(crate) fn publish_console_revocations(&self, revoked: Vec<(String, String)>) {
+        if revoked.is_empty() {
+            return;
+        }
+        let auth = self
+            .1
+            .auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(auth) = auth {
+            auth.publish_console_revocations(revoked);
+        }
     }
 
     /// Subscribe before reading so a concurrent durable receipt cannot be lost.

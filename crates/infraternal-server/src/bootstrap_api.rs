@@ -513,7 +513,7 @@ async fn root_challenge(
         pool: api.auth.pool().clone(),
         surface,
         caller: Caller::Key {
-            auth: api.auth.clone(),
+            auth: Box::new(api.auth.clone()),
             person: identity.person_id.clone(),
             key_hash: identity.key_id.clone(),
         },

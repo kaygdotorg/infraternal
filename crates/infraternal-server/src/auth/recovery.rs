@@ -185,8 +185,8 @@ pub(super) enum RecoveryCredential {
 
 #[allow(clippy::missing_errors_doc)]
 impl Auth {
-    // Obtain the writer lock before sampling uptime, including any database wait.
-    // No wall clock is used by production recovery authority.
+    /// Obtain the writer lock before sampling uptime, including any database wait.
+    /// No wall clock is used by production recovery authority.
     async fn recovery_time(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -201,7 +201,7 @@ impl Auth {
             .load(std::sync::atomic::Ordering::Relaxed)
             == i64::MIN
         {
-            let legacy = super::devices::api_key_time(tx, wall)
+            let legacy = super::devices::api_key_time(tx, wall, &self.key_clock_floor)
                 .await?
                 .checked_mul(SECOND)
                 .ok_or(Error::Invalid)?;
@@ -283,8 +283,8 @@ impl Auth {
         Ok((token, ready))
     }
 
-    // HTTP supplies a live clock; deterministic library callers supply their own time.
-    // Sample it only after the writer lock so every verification/database await is covered.
+    /// HTTP supplies a live clock; deterministic library callers supply their own time.
+    /// Sample it only after the writer lock so every verification/database await is covered.
     pub(super) async fn recovery_start_clock(
         &self,
         user: &str,
@@ -315,7 +315,8 @@ impl Auth {
         // Session exemption retains wall-clock expiry; it cannot change an existing
         // request. Recovery readiness and lifetime use only the elapsed clock.
         let wall = clock()?;
-        let session_now = super::devices::api_key_time(&mut tx, wall).await?;
+        let session_now =
+            super::devices::api_key_time(&mut tx, wall, &self.key_clock_floor).await?;
         let elapsed = self.recovery_time(&mut tx, wall).await?;
         let previous: Option<(i64, i64)> =
             sqlx::query_as("SELECT ready,expires FROM recovery WHERE user_id=?")
@@ -357,6 +358,7 @@ impl Auth {
 
     /// Any signed-in device may cancel recovery without a fresh tap [25].
     pub async fn recovery_cancel(&self, token: &str, now: i64) -> Result<()> {
+        let now = self.session_time(now);
         let session = self.session(token, now).await?;
         let mut tx = self.pool.begin().await?;
         sqlx::query("UPDATE users SET name=name WHERE id=?")
