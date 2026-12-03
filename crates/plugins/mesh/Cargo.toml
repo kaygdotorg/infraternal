@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = ["server", "mesh-dns"]
 server = ["dep:uuid", "dep:tracing", "dep:url", "dep:nix", "dep:libc"]
-credential-proxy = ["dep:infraternal-plugin-secrets"]
+credential-proxy = ["infraternal-plugin-secrets/credential-proxy"]
 # Diagnostic stage logging is removable and never enabled by a shipping role.
 cutoff-measure = ["nix?/time"]
 agent = [

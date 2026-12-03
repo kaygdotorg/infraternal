@@ -104,7 +104,7 @@ canvas = ["plugin-server", "infraternal-server/canvas"]
 default = ["canvas", "release", "remote", "ssh", "plugin-host-facts", "plugin-agent", "plugin-backup", "plugin-mesh", "plugin-proxy", "plugin-relay", "plugin-secrets", "plugin-server", "plugin-ssh"]
 plugin-agent = ["dep:infraternal-agent", "dep:tokio", "tokio/rt-multi-thread"]
 plugin-backup = ["dep:infraternal-plugin-backup"]
-plugin-secrets = ["dep:infraternal-plugin-secrets", "dep:zeroize", "infraternal-server?/credential-proxy", "infraternal-agent?/credential-proxy", "infraternal-server?/secrets"]
+plugin-secrets = ["infraternal-plugin-secrets/credential-proxy", "dep:zeroize", "infraternal-server?/credential-proxy", "infraternal-agent?/credential-proxy", "infraternal-server?/secrets"]
 plugin-mesh = ["dep:infraternal-mesh", "dep:infraternal-plugin-mesh", "infraternal-plugin-mesh/mesh-dns", "infraternal-server?/mesh", "infraternal-status/mesh", "plugin-agent", "infraternal-agent/mesh", "dep:tokio"]
 plugin-proxy = ["dep:infraternal-plugin-proxy", "plugin-agent", "infraternal-agent/proxy", "infraternal-server?/proxy"]
 # Preserve the production feature name without enabling a server role.
