@@ -291,7 +291,7 @@ impl Auth {
         Ok(receipt)
     }
 
-    /// Revoke from a currently scoped operator key. New use of this record fails immediately.
+    /// Durably withdraw a grant, then let the caller wait for the proxy to close its replies.
     pub(super) async fn proxy_grant_revoke(
         &self,
         bearer: &str,

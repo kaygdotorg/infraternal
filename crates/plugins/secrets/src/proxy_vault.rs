@@ -189,7 +189,7 @@ pub(crate) struct StoredKey {
     pub(crate) injection: Injection,
     /// Zeroized when the request sender releases it.
     pub(crate) value: Zeroizing<String>,
-    /// Whether this exact host is stored for the key and may supply reply data.
+    /// Whether current host policy lets this origin supply an ordinary checked reply.
     pub(crate) pass_response: bool,
     /// Choice applied by this request, for audit.
     pub(crate) applied: Option<HostChoice>,

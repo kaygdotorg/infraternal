@@ -466,6 +466,7 @@ async fn push_credential_proxy(
             Err(infraternal_plugin_api::node_channel::CALL_REFUSED)
                 if !assigned && generation == 0 =>
             {
+                infraternal_plugin_secrets::proxy_policy::applied(node.0, 0, Vec::new());
                 break;
             }
             _ => return false,
@@ -1004,6 +1005,9 @@ pub async fn run(
                 publish_retry = None;
                 #[cfg(feature = "credential-proxy")]
                 {
+                    if let Some((node, _, _)) = &proxy_sent {
+                        infraternal_plugin_secrets::proxy_policy::applied(node.0, 0, Vec::new());
+                    }
                     proxy_sent = None;
                     proxy_retry = None;
                     proxy_refresh = true;

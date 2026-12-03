@@ -774,7 +774,7 @@ impl Store {
         &self,
         node: NodeId,
     ) -> Option<infraternal_plugin_secrets::proxy_policy::Assignment> {
-        use infraternal_plugin_secrets::proxy_policy::Assignment;
+        use infraternal_plugin_secrets::proxy_policy::{Assignment, MAX_PROXY_GRANTS};
         let mut tx = self.pool.begin().await.ok()?;
         let id = i64::try_from(node.0).ok()?;
         let (assigned, generation) = sqlx::query_as::<_, (bool, i64)>(
@@ -802,11 +802,14 @@ impl Store {
                      WHERE n.id IN (g.proxy_node,g.program_node) AND h.owner_id=g.requester
                        AND h.device_approved=1 AND h.revoked_at IS NULL
                        AND h.mode IN ('rootful','rootless'))
-                 ORDER BY g.id",
-            ).bind(id).fetch_all(&mut *tx).await.ok()?
+                 ORDER BY g.id LIMIT ?",
+            ).bind(id).bind(i64::try_from(MAX_PROXY_GRANTS + 1).ok()?).fetch_all(&mut *tx).await.ok()?
         } else {
             Vec::new()
         };
+        if scopes.len() > MAX_PROXY_GRANTS {
+            return None;
+        }
         let grants = scopes
             .iter()
             .map(|scope| serde_json::from_str(scope))

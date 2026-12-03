@@ -627,6 +627,7 @@ impl AgentPlugin for MeshNodePlugin {
         #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
         if link.kind == infraternal_plugin_api::server_path::ServerLinkKind::Disconnected {
             self.credential_proxy = None;
+            self.proxy_transfer = Default::default();
         }
     }
 
@@ -792,6 +793,7 @@ impl AgentPlugin for MeshNodePlugin {
                     #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
                     {
                         self.credential_proxy = None;
+                        self.proxy_transfer = Default::default();
                     }
                     node.down().map_err(|error| node_action_error(&error))?;
                     json!({"state":"Off","version":null})
@@ -877,6 +879,7 @@ impl AgentPlugin for MeshNodePlugin {
                     #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
                     if applied {
                         self.credential_proxy = None;
+                        self.proxy_transfer = Default::default();
                     }
                     let mut reply =
                         json!({"applied":applied,"version":node.config().map(|c|c.version)});

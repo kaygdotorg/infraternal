@@ -286,3 +286,44 @@ fn device_approval_cannot_be_reused_for_another_user_or_key() {
         ));
     }
 }
+
+/// Each composite proof fits its own frame. Interrupted and mixed revisions never apply.
+#[test]
+fn assignment_transfer_requires_a_complete_ordered_revision() {
+    use crate::proxy_approval::DeviceApproval;
+
+    let chunk = |offset, generation| {
+        let mut scope = test_grant(None).scope;
+        scope.id[0] = u8::try_from(offset).unwrap();
+        scope.device_approval = Some(DeviceApproval {
+            device: "fixture-device".into(),
+            signature: "a".repeat(4608),
+        });
+        AssignmentChunk {
+            offset,
+            total: 2,
+            assignment: Assignment {
+                node: scope.proxy_node,
+                generation,
+                assigned: true,
+                grants: vec![scope],
+            },
+        }
+    };
+    let mut transfer = AssignmentTransfer::default();
+    let first = chunk(0, 1);
+    assert!(serde_json::to_vec(&first).unwrap().len() <= infraternal_plugin_api::MAX_ACTION_BYTES);
+    assert!(transfer.receive(first).unwrap().is_none());
+    assert!(matches!(
+        transfer.receive(chunk(1, 2)),
+        Err(Refusal::Approval)
+    ));
+    assert!(matches!(
+        transfer.receive(chunk(1, 1)),
+        Err(Refusal::Approval)
+    ));
+    assert!(transfer.receive(chunk(0, 2)).unwrap().is_none());
+    let applied = transfer.receive(chunk(1, 2)).unwrap().unwrap();
+    assert_eq!(applied.generation, 2);
+    assert_eq!(applied.grants.len(), 2);
+}

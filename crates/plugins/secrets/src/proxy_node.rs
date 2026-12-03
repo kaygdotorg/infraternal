@@ -108,6 +108,13 @@ impl GrantSet {
         }
         let mut next = BTreeMap::new();
         for scope in &assignment.grants {
+            if scope.proxy_node != assignment.node
+                || scope
+                    .host_decision
+                    .is_some_and(|stamp| stamp.generation > assignment.generation)
+            {
+                return Err(invalid());
+            }
             let id = Uuid::from_bytes(scope.id);
             let encoded = serde_json::to_vec(scope).map_err(io::Error::other)?;
             let hash = ring::digest::digest(&ring::digest::SHA256, &encoded);
@@ -432,7 +439,7 @@ impl NodeProxy {
     ) -> io::Result<()> {
         if !assignment.assigned {
             *current = None;
-            if node_state.join(DIRECTORY).try_exists()? {
+            if assignment.generation > 0 || node_state.join(DIRECTORY).try_exists()? {
                 let state = State::open(node_state)?;
                 state.set_assigned(assignment.node, false)?;
                 // A broken coordinator link is a local suspension. Only a
@@ -971,6 +978,51 @@ mod tests {
         state.replace(Active::from_mesh(&mesh, vec![], None).unwrap());
         assert!(*revocations.borrow());
         assert!(state.get(source, id).is_none());
+    }
+
+    /// A stale or inflated revision cannot restore a previously withdrawn approval.
+    #[test]
+    fn withdrawal_survives_reopening_the_replay_boundary() {
+        let snapshot = |generation, assigned, include_grant| {
+            let scope = GrantScope {
+                id: [2; 16],
+                proxy_node: 2,
+                account: crate::proxy_policy::Account {
+                    node: 3,
+                    uid: 4,
+                    name: "fixture".into(),
+                    node_name: "fixture-node".into(),
+                },
+                key_name: "fixture".into(),
+                expires_at: None,
+                renewal_verifier: RenewalKey::generate().verifier(),
+                host_approval: None,
+                host_decision: None,
+                proxy_identity: None,
+                device_approval: None,
+            };
+            Assignment {
+                node: 2,
+                generation,
+                assigned,
+                grants: if include_grant {
+                    vec![scope]
+                } else {
+                    Vec::new()
+                },
+            }
+        };
+        let mut replay = GrantSet::default();
+        let initial = snapshot(1, true, true);
+        replay.apply(&initial).unwrap();
+        replay.apply(&initial).unwrap();
+        replay.apply(&snapshot(2, false, false)).unwrap();
+        let mut reopened: GrantSet =
+            serde_json::from_slice(&serde_json::to_vec(&replay).unwrap()).unwrap();
+        assert!(reopened.apply(&initial).is_err());
+        assert!(reopened.apply(&snapshot(2, true, false)).is_err());
+        assert!(reopened.apply(&snapshot(3, true, true)).is_err());
+        reopened.apply(&snapshot(3, true, false)).unwrap();
     }
 
     /// A ready reply cannot write after its bearer expires or its selected grant closes.
