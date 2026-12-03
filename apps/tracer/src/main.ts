@@ -24,9 +24,7 @@ import { recoveryUiEnabled } from "./recovery-ui";
 import type { HumanTrace, PerformanceProbe, ProbeTraceSample } from "./perf-probe.on-demand";
 import { onDemand } from "./on-demand";
 import { deferredStylesReady } from "./deferred-styles";
-import { appShellEnabled } from "./shell/preferences";
-import type { ProductCanvas } from "./canvas/product";
-import { loadPhoneContext } from "./canvas/toolbar/phone-context-loader";
+import type { ProductShell } from "./canvas/product";
 // Ghostty and its WASM are fetched only once an authenticated user reaches the terminal.
 import type { TerminalClient } from "./terminal";
 import { predictiveEchoEnabled } from "./host-echo-signal";
@@ -102,14 +100,13 @@ declare global {
       }> | undefined;
       trace: () => ProbeTraceSample[];
     };
-    /** The product-canvas mock exposes the first PTY for replay regression assertions. */
+    /** The product-shell mock exposes the first PTY for replay regression assertions. */
     __tracerProductTestDouble?: {
       isConnected: () => boolean;
       dropConnection: () => void;
       screenText: () => string;
       terminalLinks: () => readonly { target: string; openable: boolean }[];
       rendererMetrics: () => TerminalClient["rendererMetrics"] | undefined;
-      currentView: () => string;
     };
     /** Controlled shared-layout hooks for mock-browser break-it specs. */
     __tracerLayoutReviewDouble?: {
@@ -140,8 +137,6 @@ let currentTerminal: TerminalClient | undefined;
 let coreScreen: import("./core-screen").CoreScreen | undefined;
 let performanceProbe: PerformanceProbe | undefined;
 let backdrop: FaultyTerminal | undefined;
-let perfHud: { dispose(): void } | undefined;
-let perfHudGeneration = 0;
 let welcomeEffect: ReturnType<typeof glitchText> | undefined;
 let welcomeTimer = 0;
 let foregroundListenerInstalled = false;
@@ -151,25 +146,6 @@ let backdropLoadGeneration = 0;
 
 /** True only in builds made with INFRATERNAL_CLUSTERS_PREVIEW=1 (see build.ts); false removes the mockup from the bundle. */
 declare const __CLUSTERS_PREVIEW__: boolean;
-
-/**
- * Preview builds only: the frame meter and frame-drop recorder (issue #116) load after the first idle, so they add
- * nothing to the first screen's work or to the critical and deferred transfer budgets. `requestIdleCallback` has a
- * timeout, and Safari, which has none, falls back to a timer.
- */
-function startPerfHud(bench: boolean): void {
-  if (!__CLUSTERS_PREVIEW__) return;
-  const generation = ++perfHudGeneration;
-  const load = (): void => {
-    if (generation !== perfHudGeneration) return;
-    void onDemand(() => import("./perf-hud.on-demand")).then((mod) => {
-      if (generation !== perfHudGeneration) return;
-      perfHud = mod.mountPerfHud({ bench });
-    }).catch((error: unknown) => { console.warn("frame meter failed to load", error); });
-  };
-  if (typeof requestIdleCallback === "function") requestIdleCallback(load, { timeout: 2000 });
-  else window.setTimeout(load, 1200);
-}
 
 void start();
 
@@ -603,40 +579,29 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   currentTerminal?.dispose();
   canvasPrototype?.dispose();
   canvasPrototype = undefined;
-  productCanvas?.dispose();
-  productCanvas = undefined;
+  productShell?.dispose();
+  productShell = undefined;
   coreScreen?.dispose();
   performanceProbe?.dispose();
-  perfHudGeneration++;
-  perfHud?.dispose();
-  perfHud = undefined;
   currentTerminal = undefined;
   coreScreen = undefined;
   performanceProbe = undefined;
   const query = new URLSearchParams(location.search);
   const uiFont = uiFontPreference(activeUserId);
   const mockMode = query.get("mock") === "1";
-  // One combined preview (D160): `?proto=windows` is the canvas, and the add-host flow opens
-  // on it. `?proto=addhost` is an alias that opens the same preview with the wizard open.
+  // Browser regressions can exercise the real product screen over the test-double PTY.
   const proto = query.get("proto");
-  // Browser regressions can exercise the real product canvas over the test-double PTY.
   const productTestMode = __CLUSTERS_PREVIEW__ && mockMode && proto === "product";
-  const canvasMode = __CLUSTERS_PREVIEW__ && mockMode && (proto === "windows" || proto === "addhost");
-  // Concept mockup for views on one canvas (#89): it brings its own windows and no live terminal.
-  const clustersMode = __CLUSTERS_PREVIEW__ && mockMode && proto === "clusters";
   const probeMode = query.get("probe") === "1";
   const predictiveEcho = predictiveEchoEnabled(query.get("predict"));
-  const reviewLayout = productTestMode && query.get("reviewLayout") === "1";
-  // The canvas is the product screen. The test double's plain page and the latency probe keep the single
+  // The app shell is the product screen. The test double's plain page and the latency probe keep the single
   // terminal screen: the terminal specs and the probe drive that one terminal.
-  const useCanvas = (!mockMode || productTestMode) && !probeMode;
-  // The app shell is the product screen for everyone (#691). Only the test double still lets a spec pick the old canvas, until the canvas is removed.
-  const showShell = useCanvas && (!mockMode || appShellEnabled());
+  const useShell = (!mockMode || productTestMode) && !probeMode;
   if (shellAccount && shellAccount !== identity.user_id) clearShellRoute();
-  shellAccount = showShell ? identity.user_id : undefined;
+  shellAccount = useShell ? identity.user_id : undefined;
   const approval = scopedApprovalToken && { token: scopedApprovalToken, account: identity.user_id, server: hostName };
   scopedApprovalToken = undefined;
-  if (approval && !showShell) {
+  if (approval && !useShell) {
     try {
       const { mountStandaloneApproval } = await onDemand(() => import("./action-approval.on-demand"));
       if (generation !== sessionGeneration) return;
@@ -650,8 +615,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   let screen: import("./core-screen").CoreScreen | undefined;
   // Start every signed-in module, the terminal engine and the deferred canvas styles in parallel instead of chaining them (#573).
   const coreScreenPromise = import("./core-screen");
-  const productCanvasPromise = useCanvas ? import("./canvas/product") : undefined;
-  const phoneContextPromise = (useCanvas && !showShell) || (clustersMode && query.get("contextbar") === "1") ? loadPhoneContext() : undefined;
+  const productShellPromise = useShell ? import("./canvas/product") : undefined;
   const terminalPromise = import("./terminal");
   void terminalPromise.then(({ TerminalClient }) => TerminalClient.warmEngine()).catch(() => undefined);
   const font = initialFont(activeUserId);
@@ -668,11 +632,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
     document.documentElement.dataset.uiFont = uiFont;
     screen = mountCoreScreen(app, { hostName, mockMode, probeMode,
       ...(activeUserId ? { accountId: activeUserId } : {}),
-      ...(clustersMode || useCanvas ? { canvas: "clusters" as const } : canvasMode ? { canvas: "strip" as const } : {}),
-      ...(phoneContextPromise ? { phoneContext: true } : {}),
-      // The clusters canvas and the product canvas register their own "Add hosts" row with the wizard (canvas/addhost).
-      addHostEntry: canvasMode,
-      ...(clustersMode || useCanvas ? { settingsView: true } : {}),
+      ...(useShell ? { canvas: "clusters" as const, settingsView: true } : {}),
       ...(identity?.display_name ? { displayName: identity.display_name } : {}),
       ...(identity?.username ? { username: identity.username } : {}),
       ...(query.get("footer") === "b" ? { footerVariant: "b" as const } : {}),
@@ -689,56 +649,13 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
     return;
   }
   coreScreen = screen;
-  if ((clustersMode || canvasMode) && query.get("fps") !== "0") startPerfHud(query.get("fps") === "bench");
-  if (clustersMode) {
-    const { mountMockup } = await import("./canvas/mock");
-    if (generation !== sessionGeneration) return;
-    const scene = Number(query.get("scene"));
-    const roleParam = query.get("role");
-    let clusters: Awaited<ReturnType<typeof mountMockup>>;
-    try {
-      clusters = await mountMockup(screen, {
-      ...(phoneContextPromise ? { phoneContext: phoneContextPromise } : {}),
-      ...(scene ? { scene } : {}),
-      ...(roleParam === "viewer" || roleParam === "operator" || roleParam === "new" || roleParam === "asha" ? { role: roleParam } : {}),
-    });
-    } catch (error: unknown) {
-      if (generation !== sessionGeneration) return;
-      console.error("clusters mockup failed", error); screen.dispose(); renderUnavailable(safeMessage(error)); return;
-    }
-    // The session ended while the mockup was mounting: endSession() had no handle to it yet, so close it here.
-    if (generation !== sessionGeneration) { clusters.dispose(); return; }
-    canvasPrototype = clusters;
-    // The flow carries on: the live terminal opens into the build-01 window the mockup hosts it in.
-  }
-  if (canvasMode) {
-    // Gated mockup (D162): the window canvas and the add-host flow on it, built against the
-    // test double only. The canvas mounts first; the flow hangs its windows on the canvas.
-    const { mountCanvas } = await import("./canvas/mock/windows-proto/canvas");
-    const { mountAddHostPrototype } = await import("./add-host-prototype");
-    if (generation !== sessionGeneration) return;
-    const canvas = mountCanvas(screen, hostName);
-    let addHost: { dispose(): void } | undefined;
-    try { addHost = await mountAddHostPrototype(screen, canvas, query.get("empty") === "1", proto === "addhost" || query.get("wizard") === "1"); }
-    catch (error: unknown) { canvas.dispose(); if (generation !== sessionGeneration) return; screen.dispose(); renderUnavailable(safeMessage(error)); return; }
-    canvasPrototype = { dispose() { addHost?.dispose(); canvas.dispose(); } };
-    // As above: a session that ended while the flow was mounting leaves nothing of it behind.
-    if (generation !== sessionGeneration) { canvasPrototype.dispose(); canvasPrototype = undefined; return; }
-  }
-  if (useCanvas) {
+  if (useShell) {
     screen.setRecoveryPending(identity?.recovery_pending?.ready_at);
     try {
-      const [{ mountProductCanvas, exposeProductTerminal }, phoneContext] = await Promise.all([productCanvasPromise!, phoneContextPromise]);
-      const layoutReview = reviewLayout
-        ? await import("./canvas/model/layout-review-double").then(({ createLayoutReviewDouble }) => createLayoutReviewDouble(
-          activeUserId ?? "account", hostName, query.get("reviewSession") ?? "review-session", query.get("reviewWide") === "1",
-        ))
-        : undefined;
+      const { mountProductShell, exposeProductTerminal } = await productShellPromise!;
       if (generation !== sessionGeneration) return;
-      const mounted = await mountProductCanvas(screen, {
-        showShell,
+      const mounted = await mountProductShell(screen, {
         ...(approval ? { approval } : {}),
-        ...(phoneContext ? { phoneContext } : {}),
         host: { name: hostName },
         accountId: activeUserId ?? "account",
         ...(identity.people_admin !== undefined ? { peopleAdmin: identity.people_admin } : {}),
@@ -757,19 +674,18 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
         },
         ...(identity?.username ? { person: { name: identity.display_name ?? "", username: identity.username } } : {}),
         // Reload/reconnect regressions can select the real server store while retaining preview-only probes.
-        ...(__CLUSTERS_PREVIEW__ && productTestMode && query.get("layout") !== "server" ? { previewStore: layoutReview?.store ?? new (await import("./canvas/model/store")).LocalCanvasStore(activeUserId ?? "account") } : {}),
+        ...(__CLUSTERS_PREVIEW__ && productTestMode && query.get("layout") !== "server" ? { previewStore: new (await import("./canvas/model/store")).LocalCanvasStore(activeUserId ?? "account") } : {}),
         ...(productTestMode ? { onFirstClient: (client: TerminalClient) => {
-          if (generation === sessionGeneration) exposeProductTerminal(client, () => productCanvas?.canvas);
+          if (generation === sessionGeneration) exposeProductTerminal(client);
         } } : {}),
         onRecoveryPending: (readyAt) => { recoveryNoticeGeneration++; screen.setRecoveryPending(readyAt); },
         onRecoveryCompleted: (message) => { if (generation === sessionGeneration) endSession(message); },
       });
       if (generation !== sessionGeneration) { mounted.dispose(); return; }
-      productCanvas = mounted;
-      layoutReview?.expose(mounted.canvas);
+      productShell = mounted;
     } catch (error: unknown) {
       if (generation !== sessionGeneration) return;
-      console.error("canvas failed to start", error);
+      console.error("the app shell failed to start", error);
       screen.dispose();
       renderUnavailable(safeMessage(error));
     }
@@ -823,10 +739,6 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
       onRecoveryCompleted: (message) => { if (generation === sessionGeneration) endSession(message); },
       // Nothing is constructed, and so no connection opened, for a session that has already ended (sign-out while loading).
       isCurrent: () => generation === sessionGeneration,
-      // The window canvas preview hosts this terminal in one of its windows. It takes the caret on open only while that window is
-      // still the active one: a flow already open on another window (Add hosts) keeps its autofocused field, however fast the
-      // terminal engine arrives (#651).
-      ...(canvasMode ? { shouldFocusOnOpen: () => screen?.terminalHost.closest(".ui-window")?.hasAttribute("data-active") === true } : {}),
       traceMockServer: probeMode && mockMode,
       ...(scrollbackLimit === undefined ? {} : { scrollbackLimit }),
       ...(initialSessionId ? { initialSessionId } : {}),
@@ -839,10 +751,9 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
     screen.bindTerminal(client);
     performanceProbe?.bind(client);
     if (mockMode) {
-      const { exposeTerminalFixture, seedItalicFixture } = await onDemand(() => import("./terminal-fixture.on-demand"));
+      const { exposeTerminalFixture } = await onDemand(() => import("./terminal-fixture.on-demand"));
       if (generation !== sessionGeneration) return;
       exposeTerminalFixture(() => currentTerminal, () => performanceProbe?.traceSamples() ?? []);
-      if (canvasMode && query.get("fixture") !== "none") void seedItalicFixture(client);
     }
   } catch (error: unknown) {
     // A terminal that was cancelled, or that failed after the session ended, has nothing to tell the person on the sign-in screen.
@@ -857,7 +768,7 @@ async function showRecovery(): Promise<void> {
   if (!recoveryUiEnabled()) return;
   const { mountRecovery } = await import("./recovery");
   currentTerminal?.dispose(); currentTerminal = undefined;
-  productCanvas?.dispose(); productCanvas = undefined;
+  productShell?.dispose(); productShell = undefined;
   clearShellRoute();
   coreScreen?.dispose(); coreScreen = undefined;
   performanceProbe?.dispose(); performanceProbe = undefined;
@@ -875,9 +786,6 @@ async function showRecovery(): Promise<void> {
 
 /** Reads the page-only preview first, then the existing account cache so the signed-in canvas can paint immediately. */
 function uiFontPreference(accountId?: string): UiFont {
-  // The canvas mockup is monospace throughout (owner rule, docs/design/TASTE.md §2).
-  const proto = new URLSearchParams(location.search).get("proto");
-  if (proto === "windows" || proto === "addhost" || proto === "clusters") return "mono";
   const requested = new URLSearchParams(location.search).get("ui");
   if (requested === "sans" || requested === "mono") return requested;
   if (accountId) {
@@ -901,7 +809,7 @@ function testScrollbackLimit(value: string | null): number | undefined {
 let recoveryNoticeGeneration = 0;
 let canvasPrototype: { dispose(): void } | undefined;
 /** The product canvas: Console on real sessions (a lazy chunk, loaded after sign-in). */
-let productCanvas: ProductCanvas | undefined;
+let productShell: ProductShell | undefined;
 /** The account owns the route from the start of shell loading, even before the mount is available. */
 let shellAccount: string | undefined;
 
@@ -937,15 +845,12 @@ function endSession(message = ""): void {
   currentTerminal = undefined;
   canvasPrototype?.dispose();
   canvasPrototype = undefined;
-  productCanvas?.dispose();
-  productCanvas = undefined;
+  productShell?.dispose();
+  productShell = undefined;
   clearShellRoute();
   performanceProbe?.dispose();
   performanceProbe = undefined;
   delete window.__tracerPerformanceProbe;
-  perfHudGeneration++;
-  perfHud?.dispose();
-  perfHud = undefined;
   coreScreen?.dispose();
   coreScreen = undefined;
   delete window.__tracerTestDouble;
