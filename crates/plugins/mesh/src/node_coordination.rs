@@ -413,6 +413,11 @@ async fn push_credential_proxy(
             },
         )
     };
+    // A zero generation means the coordinator has never assigned this role.
+    // Withdrawals from a previous generation still need the node's acknowledgment.
+    if !assignment.assigned && assignment.generation == 0 && sent.is_none() {
+        return true;
+    }
     let Ok(mut input) = serde_json::to_vec(&assignment) else {
         return false;
     };
