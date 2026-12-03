@@ -83,12 +83,12 @@ fn signed_fixture(archive: &[u8]) -> (Vec<(String, Vec<u8>)>, String, String) {
         release_version: "0.1.0".to_owned(),
         os: "linux".to_owned(),
         arch: "amd64".to_owned(),
-        archive_filename: "traefik_v3.7.17_linux_amd64.tar.gz".to_owned(),
+        archive_filename: "traefik_v3.8.0_linux_amd64.tar.gz".to_owned(),
         archive_url:
-            "https://github.com/traefik/traefik/releases/download/v3.7.17/traefik_v3.7.17_linux_amd64.tar.gz"
+            "https://github.com/traefik/traefik/releases/download/v3.8.0/traefik_v3.8.0_linux_amd64.tar.gz"
                 .to_owned(),
         mirror_path:
-            "components/0.1.0/proxy/linux/amd64/traefik_v3.7.17_linux_amd64.tar.gz".to_owned(),
+            "components/0.1.0/proxy/linux/amd64/traefik_v3.8.0_linux_amd64.tar.gz".to_owned(),
         archive_sha256: format!("{:x}", base16ct::HexDisplay(&Sha256::digest(archive))),
         archive_size: u64::try_from(archive.len()).expect("archive fixture size"),
         executable: "traefik".to_owned(),

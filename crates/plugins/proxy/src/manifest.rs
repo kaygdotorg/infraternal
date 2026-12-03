@@ -10,7 +10,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-pub const TRAEFIK_VERSION: &str = "3.7.17";
+pub const TRAEFIK_VERSION: &str = "3.8.0";
 pub const MAX_COMPONENT_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_COMPONENT_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_SIGNED_RELEASE_METADATA_BYTES: usize = 64 * 1024;
