@@ -2615,6 +2615,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "infraternal-search"
+version = "0.1.0"
+dependencies = [
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "infraternal-secrets-wasm"
 version = "0.1.0"
 dependencies = [
@@ -2625,16 +2635,6 @@ dependencies = [
  "serde_json",
  "wasm-bindgen",
  "zeroize",
-]
-
-[[package]]
-name = "infraternal-search"
-version = "0.1.0"
-dependencies = [
- "regex-syntax",
- "serde",
- "serde_json",
- "wasm-bindgen",
 ]
 
 [[package]]
