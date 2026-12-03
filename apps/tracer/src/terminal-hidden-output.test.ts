@@ -85,3 +85,67 @@ for (const snapshot of [false, true]) test(`a hidden shell reports exit after it
     globalThis.MessageChannel = originalChannel;
   }
 });
+
+for (const hidden of [true, false]) test(`a stale ${hidden ? "hidden task" : "paint callback"} leaves the replacement snapshot in flight`, () => {
+  const documentBefore = globalThis.document;
+  const channelBefore = globalThis.MessageChannel;
+  const mediaBefore = globalThis.matchMedia;
+  const page = { visibilityState: hidden ? "hidden" : "visible" };
+  const tasks: Array<() => void> = [];
+  const callbacks: Array<() => void> = [];
+  const id = new Uint8Array(16);
+  const returned: number[] = [];
+  const client = Object.assign(Object.create(TerminalClient.prototype), {
+    attached: true, sessionId: id, config: {}, streamId: 1, cursorEpoch: 0,
+    receivedOutSeq: 0n, lastOutSeq: 0n, parsedOutputVersion: 0, creditAvailable: 100_000,
+    conn: { closeStream() {}, openStream() { return 3; } },
+    terminal: { reset() {} },
+    cancelStreamRetry() {}, restartWriter() {}, setStatus() {}, resumeInputIfRoom() {},
+    wakeTerminal() {}, traceRange() {}, requestSymbolsIfNeeded() {}, repaintAll() {},
+    sendFrame(_stream: number, frame: WireFrame) {
+      if (frame.type === "Credit") returned.push(frame.bytes);
+    },
+    outputQueue: { length: 0, discardAfter() { return 0; }, clear() {} },
+    clipboardWrites: { reset() {} },
+    synchronizedOutput: { reset() {}, holdsPaint: false },
+    writeSuppressingTerminalResponses(_bytes: Uint8Array, onPaint?: () => void) {
+      if (onPaint) callbacks.push(onPaint);
+    },
+  });
+  try {
+    globalThis.document = page as Document;
+    globalThis.matchMedia = (() => ({ matches: true })) as typeof matchMedia;
+    globalThis.MessageChannel = class {
+      port1 = { onmessage: () => {} };
+      port2 = { postMessage: () => tasks.push(() => this.port1.onmessage()) };
+    } as unknown as typeof MessageChannel;
+    client.acceptSnapshot(50_000n, new Uint8Array(48 * 1024));
+    if (hidden) {
+      tasks.shift()!();
+      expect(client.hiddenSnapshot).toBeDefined();
+      expect(tasks).toHaveLength(1);
+    }
+    const stale = (hidden ? tasks : callbacks).shift()!;
+    page.visibilityState = "visible";
+    client.retarget("00000000-0000-4000-8000-000000000001");
+    client.attached = true;
+    client.creditAvailable = 100_000;
+    client.acceptSnapshot(5000n, new Uint8Array(100));
+    expect(callbacks).toHaveLength(1);
+    expect(client.snapshotWriteInFlight).toBe(true);
+    stale();
+    expect(client.hiddenSnapshot).toBeUndefined();
+    expect(client.snapshotWriteInFlight).toBe(true);
+    expect(client.lastOutSeq).toBe(0n);
+    expect(returned).toEqual([]);
+
+    callbacks.shift()!();
+    expect(client.snapshotWriteInFlight).toBe(false);
+    expect(client.lastOutSeq).toBe(5000n);
+    expect(returned).toEqual([100]);
+  } finally {
+    globalThis.document = documentBefore;
+    globalThis.MessageChannel = channelBefore;
+    globalThis.matchMedia = mediaBefore;
+  }
+});

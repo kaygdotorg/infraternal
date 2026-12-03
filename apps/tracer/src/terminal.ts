@@ -1136,9 +1136,7 @@ export class TerminalClient {
     this.hiddenOutputChannel?.port1.close();
     this.hiddenOutputChannel?.port2.close();
     this.hiddenOutputChannel = undefined;
-    this.hiddenSnapshot?.work.return();
-    this.hiddenSnapshot?.bytes.fill(0);
-    this.hiddenSnapshot = undefined;
+    this.cancelHiddenSnapshot();
     window.removeEventListener("blur", this.onBlinkEnvironment);
     window.removeEventListener("focus", this.onBlinkEnvironment);
     this.cursorLayer?.dispose();
@@ -1558,6 +1556,12 @@ export class TerminalClient {
    */
   private restartCursors(): void {
     this.cursorEpoch += 1;
+    // A queued task may still run, but its old generator must never reach the new session's parser.
+    this.cancelHiddenSnapshot();
+    this.pendingWriteCompletion?.(false);
+    this.pendingWriteCompletion = undefined;
+    this.pendingWriteSynchronizedBatch = false;
+    this.outputWriteLength = 0;
     this.receivedOutSeq = 0n;
     this.lastOutSeq = 0n;
     this.parsedOutputVersion += 1;
@@ -1568,15 +1572,14 @@ export class TerminalClient {
     this.suppressReplayResponses = this.sessionId !== undefined;
     this.pendingSnapshot?.bytes.fill(0);
     this.pendingSnapshot = undefined;
-    // An older write still owns its callback. The epoch check retires its in-flight flag
-    // without accounting for bytes from this new session.
-    this.pendingWriteSynchronizedBatch = false;
     this.terminalQueries?.reset();
     this.clipboardWrites.reset();
     this.synchronizedOutput.reset();
     this.synchronizedOutputBatchPending = false;
     this.lastKeptScreen = undefined;
     this.terminal.reset();
+    this.applyDeferredSnapshotTheme();
+    if (this.fitAfterHiddenSnapshot && !this.pageHidesOutput()) this.scheduleFit();
     this.resumeInputIfRoom();
   }
 
@@ -1954,6 +1957,21 @@ export class TerminalClient {
     this.hiddenOutputChannel.port2.postMessage(null);
   }
 
+  /** Drop the old session's sliced repaint and release its retained bytes. The queued wake can serve new output. */
+  private cancelHiddenSnapshot(): void {
+    const snapshot = this.hiddenSnapshot;
+    this.hiddenSnapshot = undefined;
+    snapshot?.work.return();
+    snapshot?.bytes.fill(0);
+  }
+
+  /** Apply a theme change that arrived while the history reader held the old parser state. */
+  private applyDeferredSnapshotTheme(): void {
+    const theme = this.themeAfterHiddenSnapshot;
+    this.themeAfterHiddenSnapshot = undefined;
+    if (theme) this.setTheme(theme);
+  }
+
   /** Retain the old canvas until the entire hidden repaint is ready, even if the page returns during it. */
   private advanceHiddenSnapshot(): void {
     const snapshot = this.hiddenSnapshot!;
@@ -1967,9 +1985,7 @@ export class TerminalClient {
       snapshot.work.return();
       snapshot.bytes.fill(0);
     }
-    const theme = this.themeAfterHiddenSnapshot;
-    this.themeAfterHiddenSnapshot = undefined;
-    if (theme) this.setTheme(theme);
+    this.applyDeferredSnapshotTheme();
     const visible = !this.pageHidesOutput();
     if (visible && current) this.repaintAll();
     snapshot.finish(visible && current && this.renderedOutputVersion === this.parsedOutputVersion);
@@ -2056,18 +2072,19 @@ export class TerminalClient {
       const epoch = this.cursorEpoch;
       let completed = false;
       const onSnapshotWritten = (painted = true): void => {
-        if (completed || this.closed) return;
+        if (completed) return;
+        const current = !this.closed && epoch === this.cursorEpoch;
         // Ghostty's callback can be delivered after the tab becomes hidden.
-        if (painted !== false && this.pageHidesOutput()) { this.postHiddenOutput(); return; }
+        if (current && painted !== false && this.pageHidesOutput()) { this.postHiddenOutput(); return; }
         completed = true;
         if (this.pendingWriteCompletion === onSnapshotWritten) {
           this.pendingWriteCompletion = undefined;
           this.pendingWriteSynchronizedBatch = false;
         }
-        if (epoch !== this.cursorEpoch) {
-          this.snapshotWriteInFlight = false;
-          this.drainOutput();
-          this.tryAttach();
+        if (!current) {
+          // The old callback owns its buffers. The current session owns the in-flight flag.
+          snapshot.bytes.fill(0);
+          if (paintBytes !== snapshot.bytes) paintBytes.fill(0);
           return;
         }
         const paintedAt = painted === false ? undefined : performance.now();
@@ -2171,20 +2188,13 @@ export class TerminalClient {
       }
       let completed = false;
       const onWritten = (painted = true): void => {
-        if (completed || this.closed) return;
+        if (completed || this.closed || epoch !== this.cursorEpoch) return;
         // Ghostty's callback can be delivered after the tab becomes hidden.
         if (painted !== false && this.pageHidesOutput()) { this.postHiddenOutput(); return; }
         completed = true;
         if (this.pendingWriteCompletion === onWritten) {
           this.pendingWriteCompletion = undefined;
           this.pendingWriteSynchronizedBatch = false;
-        }
-        if (epoch !== this.cursorEpoch) {
-          this.outputWriteLength = 0;
-          this.outputWriteInFlight = false;
-          this.drainOutput();
-          this.tryAttach();
-          return;
         }
         const consumed = this.outputWriteLength;
         const paintedAt = painted === false ? undefined : performance.now();
