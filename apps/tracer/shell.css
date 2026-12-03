@@ -457,6 +457,8 @@
   width: var(--sh-icon);
   height: var(--sh-icon);
   color: var(--fg-3);
+  /* The mark inherits no text style; these are the type values the design measures (J1626 audit), so a row's font cannot change its box. */
+  font: 450 12px/16px var(--font-ui);
 }
 .sh-root .sh-content > .ui-grouped-list ~ .sh-access-keys-group.sh-group > .ui-kv-group:first-child { margin-top: var(--sh-h2-above); }
 .sh-keys-card { overflow: visible; }
