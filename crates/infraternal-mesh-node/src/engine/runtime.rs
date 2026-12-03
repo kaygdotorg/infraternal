@@ -1355,8 +1355,7 @@ impl<H: HostNet> RuntimeState<H> {
         let previous_admitted = old_config
             .as_ref()
             .and_then(|old| peers_for_config(old, H::side_socket()).ok())
-            .map(|old_peers| installed_keys(&old_peers))
-            .unwrap_or_default();
+            .map_or_default(|old_peers| installed_keys(&old_peers));
         let mut pre_admitted = false;
         if !admitted.is_subset(&previous_admitted) {
             let mut admission = self.admission.write().await;
