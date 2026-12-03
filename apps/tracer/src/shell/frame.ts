@@ -3,6 +3,7 @@
 import type { AnchoredPopover } from "../../../../packages/ui/src/anchored-popover";
 import { UI_SIZE_EVENT } from "../../../../packages/ui/src/ui-scale";
 import { attachEdge } from "../../../../packages/ui/src/edge";
+import { setHeading, stickyOf, STICKY_MAX } from "../../../../packages/ui/src/heading";
 import { ICONS } from "../../../../packages/ui/src/icons";
 import type { RowAction } from "../../../../packages/ui/src/row-menu";
 import { createToolbarCapsule, type CapsuleAction } from "../../../../packages/ui/src/toolbar-capsule";
@@ -73,7 +74,9 @@ export function createWindowFrame(
   page.dataset.kind = definition.interactive ? "live" : definition.kind;
   const heading = document.createElement("h1");
   heading.className = "sh-h1";
-  heading.textContent = definition.title;
+  /** Writes a page heading with the short words a phone's sticky row shows for it (the shared heading: no long words in the bar). */
+  const writeHeading = (words: string): void => setHeading(heading, { text: words, sticky: words.slice(0, STICKY_MAX).trim() });
+  writeHeading(definition.title);
   heading.hidden = definition.ownHeading === true;
   page.toggleAttribute("data-quiet", definition.quietHeading === true);
   const body = document.createElement("div");
@@ -81,6 +84,27 @@ export function createWindowFrame(
   body.tabIndex = definition.interactive ? -1 : 0;
   card.root.toggleAttribute("data-interactive", Boolean(definition.interactive));
   page.append(heading, body);
+  // A phone has no header pill. A page's heading collapses into ONE sticky row at the top: the blur band and the words are children of a
+  // single element exactly as tall as the header, so they move together; the words are above the band, sharp (owner, 2026-12-03). The row
+  // takes no touches of its own: the top edge's shield under it does, so a drag on it is a native scroll and a tap is the tap-to-top.
+  // It is a sibling of the scroller, not a child: the scroller's mask would hide a child that stands where its rows fade.
+  // Only a page with a heading of its own has one; the style sheet shows it on a phone and nowhere else.
+  const compact = document.createElement("button");
+  compact.className = "sh-compact-title";
+  compact.type = "button";
+  compact.tabIndex = -1;
+  compact.setAttribute("aria-label", "Scroll to the top");
+  const band = document.createElement("span");
+  // The band borrows the shared edge's layers and look (`ui-edge`) but not its `data-side` or `data-on`: it is always drawn, and its layers
+  // fade in by the scroll position instead (shell.css).
+  band.className = "ui-edge sh-compact-band";
+  band.setAttribute("aria-hidden", "true");
+  band.append(document.createElement("i"), document.createElement("i"), document.createElement("i"));
+  const compactWords = document.createElement("span");
+  compactWords.className = "sh-compact-text";
+  compact.append(band, compactWords);
+  const hasCompact = !definition.interactive && !definition.quietHeading;
+  if (hasCompact) page.append(compact);
   card.body.append(page);
   // Content passes under the header and the title, and on a phone under the bars, through the shared progressive blur.
   // A terminal has no edge: its first line starts under the header and what scrolls away is clipped there.
@@ -91,13 +115,22 @@ export function createWindowFrame(
   /** Where the header ends, from the page's top: zero on a phone, whose windows have no header. */
   const headEnd = (): number => card.header.getClientRects().length ? Math.max(0, card.header.getBoundingClientRect().bottom - body.getBoundingClientRect().top) : 0;
   body.toggleAttribute("data-edge-head", !definition.interactive);
+  /** On a phone the sticky row is the header: its height, from the page's top edge to its lower edge. Zero where the row is not shown. */
+  const rowHeight = (): number => compact.getClientRects().length ? compact.getBoundingClientRect().height : 0;
   const edges = definition.interactive ? [] : [
     // Short and soft (D432): rows are gone (shell.css masks them) before they touch the pill or the heading in its place, and
-    // the blur ramps over one run below the header.
-    attachEdge(body, { side: "top", inset: headEnd, shield: true, run, size: run }),
-    attachEdge(body, { side: "bottom", shield: true, run, size: () => { const covered = under(); return covered ? covered + run() : 0; } }),
+    // the blur ramps over one run below the header. On a phone the band is as tall as the sticky row, its blur ramp is inside it, and the
+    // rows fade over the usual length below it, so they never end in a hard line at the band's lower end.
+    attachEdge(body, { side: "top", inset: headEnd, shield: true, run: () => rowHeight() ? rowHeight() / 1.7 : run(), size: () => rowHeight() || run(), fade: () => rowHeight() ? run() : 0 }),
+    // A phone has none under its bars (owner, 2026-12-03): the bars' own glass is what the page scrolls under there.
+    attachEdge(body, { side: "bottom", shield: true, run, size: () => { if (card.root.closest(".sh-root[data-phone]")) return 0; const covered = under(); return covered ? covered + run() : 0; } }),
   ];
   stage.addEventListener("sh:edges", () => { for (const edge of edges) edge.update(); }, { signal });
+  // A tap on the band (the top edge's shield, over the sticky row) scrolls the page to its top, as on iOS.
+  page.addEventListener("click", (event) => {
+    const hit = event.target instanceof Element ? event.target.closest('.ui-edge-shield[data-side="top"]') : null;
+    if (hit && compact.hasAttribute("data-on")) body.scrollTo({ top: 0, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+  }, { signal });
 
   // An information page has its large heading under the pill at the top (D432). It scrolls up with the content, and once it
   // is under the header it stands in the pill's place, then each group heading that passes; only the top brings the pill
@@ -107,6 +140,10 @@ export function createWindowFrame(
   let handed: HTMLElement | undefined;
   /** The gap under the heading in pixels, read once per UI size: a style read in each scroll event costs a frame. */
   let contentGap: number | undefined;
+  /** Whether the browser moves the heading by the scroll position itself (CSS scroll timelines, shell.css): then no script writes it. */
+  const TIMELINES = typeof CSS !== "undefined" && CSS.supports("animation-timeline: scroll()");
+  /** The length of the hand-off last written to the page, so that an unchanged one is not written again. */
+  let lastTravel = 0;
   window.addEventListener(UI_SIZE_EVENT, () => { contentGap = undefined; }, { signal });
   /** Moves the heading with the content and says which heading has gone under the header. Reads come before writes. */
   const followHeading = (): void => {
@@ -114,6 +151,26 @@ export function createWindowFrame(
     const height = heading.offsetHeight;
     const travel = Math.max(1, height + (contentGap ??= rem("--sh-content-gap")));
     const part = Math.min(1, scrolled / travel);
+    const row = compact.getClientRects().length ? compact.getBoundingClientRect().bottom : undefined;
+    if (row !== undefined) {
+      // A phone: the sticky row is the header. Its words are the short sticky words of the last group whose top has passed its lower edge, or the
+      // page heading's before any has. The page heading's own hand-off is scroll-linked (shell.css), so this code only writes the length of that
+      // hand-off when it changes, the words when they change and one flag for the tap. Nothing is written on every scroll event.
+      if (TIMELINES) { if (lastTravel !== travel) { lastTravel = travel; page.style.setProperty("--sh-travel", `${travel}px`); } }
+      else page.style.setProperty("--handoff", String(part));
+      let words = stickyOf(heading);
+      let owner: HTMLElement | undefined;
+      if (scrolled > 8) {
+        for (const group of body.querySelectorAll<HTMLElement>(".sh-group > h2, .ui-ts-title, h2.ui-kv-group, .doc h1, .doc-body > h2")) {
+          if (!group.getClientRects().length) continue;
+          if (group.getBoundingClientRect().top <= row + 2) { words = stickyOf(group); owner = group; } else break;
+        }
+      }
+      if (handed !== owner) { handed?.removeAttribute("data-handed"); owner?.setAttribute("data-handed", ""); handed = owner; }
+      if (compactWords.textContent !== words) compactWords.textContent = words;
+      compact.toggleAttribute("data-on", scrolled > 8);
+      return;
+    }
     const line = card.header.getBoundingClientRect().bottom + 2;
     let from: HTMLElement | undefined;
     if (scrolled > 8) {
@@ -206,10 +263,10 @@ export function createWindowFrame(
       title = next;
       detail = session;
       pill.setTitle(next, parent, session);
-      if (ownTitle) heading.textContent = session ?? next;
+      if (ownTitle) writeHeading(session ?? next);
       actions.metadataChanged();
     },
-    setPageHeading(next) { ownTitle = false; heading.textContent = next; },
+    setPageHeading(next) { ownTitle = false; writeHeading(next); },
     setIcon(next) { icon = next; card.setIcon(next); actions.metadataChanged(); },
     setStatus: card.setStatus,
     setActions(next) { itemActions = next; paintActions(); },

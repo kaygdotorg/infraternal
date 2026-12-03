@@ -35,6 +35,12 @@ export interface EdgeOptions {
    * traps a scroll. Only while content is beyond that side.
    */
   shield?: boolean;
+  /**
+   * A fade of the scroller's own rows BELOW the edge, in pixels (default none: the fade is the edge's own `run`). With it the rows are gone behind
+   * the whole edge and come back over this length below it, while the blur stays inside the edge. A header that is as tall as its blur band uses it,
+   * so that rows do not end in a hard line at the band's lower end.
+   */
+  fade?(): number;
 }
 
 /** A laid edge. `update` places it again after the layout around it changed. */
@@ -140,19 +146,20 @@ export function attachEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
     size = Math.max(0, options.size());
     const run = Math.max(0, Math.min(size, options.run()));
     const inset = Math.max(0, options.inset?.() ?? 0);
+    const fade = Math.max(0, options.fade?.() ?? 0);
     const parent = scroller.parentElement;
     const left = scroller.offsetLeft, right = (parent?.clientWidth ?? 0) - left - scroller.offsetWidth;
     const near = options.side === "top" ? scroller.offsetTop : (parent?.clientHeight ?? 0) - scroller.offsetTop - scroller.offsetHeight;
     const on = beyond();
     return () => {
-      const next = [near, left, right, size, run, inset].join();
+      const next = [near, left, right, size, run, inset, fade].join();
       if (next !== placed) {
         placed = next;
         root.style.cssText = `${options.side}:${near + inset}px;left:${left}px;right:${right}px;height:${size}px;--ui-edge-run:${run}px`;
         if (shield) shield.style.cssText = `${options.side}:${near}px;left:${left}px;right:${right}px;height:${size + inset}px`;
         // The fade that stands in for the blur is the scroller's own mask, so it needs the same two lengths.
-        scroller.style.setProperty(`--ui-edge-${options.side}`, `${size + inset}px`);
-        scroller.style.setProperty(`--ui-edge-${options.side}-run`, `${run}px`);
+        scroller.style.setProperty(`--ui-edge-${options.side}`, `${size + inset + fade}px`);
+        scroller.style.setProperty(`--ui-edge-${options.side}-run`, `${fade || run}px`);
       }
       write(on);
     };
@@ -164,6 +171,7 @@ export function attachEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
   let glide = 0;
   if (shield) {
     shield.className = "ui-edge-shield";
+    shield.dataset.side = options.side;
     shield.setAttribute("aria-hidden", "true");
     root.after(shield);
     shield.addEventListener("wheel", (event) => { scroller.scrollBy({ left: event.deltaX, top: event.deltaY }); event.preventDefault(); }, { passive: false });

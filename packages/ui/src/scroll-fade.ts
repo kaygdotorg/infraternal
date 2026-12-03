@@ -5,14 +5,16 @@
  * end of the content nothing is faded. One attribute write per change of state; the listeners are passive and the work is a
  * read of three numbers, done in an animation frame at most once per frame.
  */
-export function watchScrollFade(node: HTMLElement): () => void {
+export function watchScrollFade(node: HTMLElement, axis: "y" | "x" = "y"): () => void {
   node.classList.add("ui-scroll-fade");
+  // Sideways (a strip of buttons): the same marks, `left` and `right`, and a short fade only on the side that has more (styles.css, `data-axis="x"`).
+  if (axis === "x") node.dataset.axis = "x";
   let frame = 0;
   const update = (): void => {
     frame = 0;
-    const top = node.scrollTop > 1;
-    const bottom = node.scrollTop + node.clientHeight < node.scrollHeight - 1;
-    const next = [top ? "top" : "", bottom ? "bottom" : ""].filter(Boolean).join(" ");
+    const top = axis === "x" ? node.scrollLeft > 1 : node.scrollTop > 1;
+    const bottom = axis === "x" ? node.scrollLeft + node.clientWidth < node.scrollWidth - 1 : node.scrollTop + node.clientHeight < node.scrollHeight - 1;
+    const next = (axis === "x" ? [top ? "left" : "", bottom ? "right" : ""] : [top ? "top" : "", bottom ? "bottom" : ""]).filter(Boolean).join(" ");
     if (next) { if (node.dataset.fade !== next) node.dataset.fade = next; } else if (node.dataset.fade !== undefined) delete node.dataset.fade;
   };
   const schedule = (): void => { if (!frame) frame = requestAnimationFrame(update); };
@@ -31,5 +33,6 @@ export function watchScrollFade(node: HTMLElement): () => void {
     if (frame) cancelAnimationFrame(frame);
     node.classList.remove("ui-scroll-fade");
     delete node.dataset.fade;
+    delete node.dataset.axis;
   };
 }

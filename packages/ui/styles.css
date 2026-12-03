@@ -1457,6 +1457,9 @@
 /* Scroll fade (scroll-fade.ts): a scrolling body fades the edge that has more behind it, so a row is never cut at a hard line. */
 .ui-scroll-fade[data-fade~="bottom"] { -webkit-mask-image: linear-gradient(#000 calc(100% - 1.375rem), transparent); mask-image: linear-gradient(#000 calc(100% - 1.375rem), transparent); }
 .ui-scroll-fade[data-fade~="top"] { -webkit-mask-image: linear-gradient(transparent, #000 1.375rem); mask-image: linear-gradient(transparent, #000 1.375rem); }
+.ui-scroll-fade[data-axis="x"][data-fade~="right"] { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 0.875rem), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 0.875rem), transparent); }
+.ui-scroll-fade[data-axis="x"][data-fade~="left"] { -webkit-mask-image: linear-gradient(90deg, transparent, #000 0.875rem); mask-image: linear-gradient(90deg, transparent, #000 0.875rem); }
+.ui-scroll-fade[data-axis="x"][data-fade="left right"] { -webkit-mask-image: linear-gradient(90deg, transparent, #000 0.875rem, #000 calc(100% - 0.875rem), transparent); mask-image: linear-gradient(90deg, transparent, #000 0.875rem, #000 calc(100% - 0.875rem), transparent); }
 .ui-scroll-fade[data-fade="top bottom"] { -webkit-mask-image: linear-gradient(transparent, #000 1.375rem, #000 calc(100% - 1.375rem), transparent); mask-image: linear-gradient(transparent, #000 1.375rem, #000 calc(100% - 1.375rem), transparent); }
 
 /* A field that takes the place of a name in its parent's flow (`inlineRename`): the width of the name, the text where the name's text was. */

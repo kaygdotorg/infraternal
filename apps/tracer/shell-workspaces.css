@@ -67,7 +67,7 @@
 .sh-dock .sh-icon-button { width: var(--sh-dock-button); height: var(--sh-dock-button); border-radius: var(--r-pill); }
 .sh-dock .sh-icon-button::after { content: none; }
 .sh-dock .sh-icon-button[hidden] { display: none; }
-.sh-dock-pill { display: flex; flex: 1; align-items: center; justify-content: center; gap: var(--sh-gap-icon); min-width: 0; height: var(--sh-dock-button); padding-inline: var(--sh-space-8); border: 0; border-radius: var(--r-pill); background: none; color: var(--fg); font: 500 var(--ui-size-button)/var(--sh-lh-row) var(--font-ui); cursor: pointer; }
+.sh-dock-pill, .sh-merged-pill { display: flex; flex: 1; align-items: center; justify-content: center; gap: var(--sh-gap-icon); min-width: 0; height: var(--sh-dock-button); padding-inline: var(--sh-space-8); border: 0; border-radius: var(--r-pill); background: none; color: var(--fg); font: 500 var(--ui-size-button)/var(--sh-lh-row) var(--font-ui); cursor: pointer; }
 .sh-dock-mark { display: grid; flex: none; place-items: center; width: var(--sh-icon); height: var(--sh-icon); color: var(--fg-2); }
 .sh-dock-mark svg { width: 100%; height: 100%; fill: currentColor; stroke: none; }
 .sh-dock-mark svg.is-line { fill: none; stroke: currentColor; stroke-width: var(--sh-stroke); stroke-linecap: round; stroke-linejoin: round; }
@@ -79,15 +79,14 @@
 .sh-tab-search svg { width: var(--sh-tab-icon); height: var(--sh-tab-icon); fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 @media (max-width: 389px) { .sh-root[data-phone] .sh-dock { --sh-bar-inset: var(--sh-space-8); } .sh-bar-row { gap: var(--sh-space-4); } .sh-tab-search { width: var(--sh-dock-button); height: var(--sh-dock-button); } }
 @media (max-width: 359px) { .sh-root[data-phone] { --sh-bar-pad: 0rem; } .sh-root[data-phone] .sh-tabbar .ui-tab { letter-spacing: -0.06em; } }
-@media (max-width: 429px) { .sh-accessory .sh-icon-button[aria-label$=" window"]:not([aria-label="Close window"]) { display: none; } }
 /* A finger's press answers at once (motion under 300 ms, ease-out). */
 @media (hover: none) {
   .sh-root[data-phone] .ui-grouped-row { transition: background-color var(--t-press) var(--ease-out); }
   .sh-root[data-phone] .ui-grouped-row:active { background: var(--hover); transition-duration: 0ms; }
-  .sh-root[data-phone] :is(.sh-tab-search, .sh-dock .sh-icon-button, .sh-dock-pill) { transition: transform var(--t-press) var(--ease-out); }
-  .sh-root[data-phone] :is(.sh-tab-search, .sh-dock .sh-icon-button, .sh-dock-pill):active { transform: scale(var(--ui-press-scale)); }
+  .sh-root[data-phone] :is(.sh-tab-search, .sh-dock .sh-icon-button, .sh-dock-pill, .sh-merged-pill) { transition: transform var(--t-press) var(--ease-out); }
+  .sh-root[data-phone] :is(.sh-tab-search, .sh-dock .sh-icon-button, .sh-dock-pill, .sh-merged-pill):active { transform: scale(var(--ui-press-scale)); }
 }
-@media (prefers-reduced-motion: reduce) { .sh-root[data-phone] :is(.sh-tab-search, .sh-dock .sh-icon-button, .sh-dock-pill):active { transform: none; } }
+@media (prefers-reduced-motion: reduce) { .sh-root[data-phone] :is(.sh-tab-search, .sh-dock .sh-icon-button, .sh-dock-pill, .sh-merged-pill):active { transform: none; } }
 .sh-phone-window-menu .ui-window-menu-item > span {
   min-inline-size: 0;
   white-space: normal;
@@ -99,3 +98,37 @@
   block-size: auto;
   padding-block: var(--sh-space-8, 8px);
 }
+
+/* The page bar's strip (phone.on-demand.ts; owner, 2026-12-03): the window's actions scroll sideways between the fixed pill and Close, with no overflow menu.
+   The pill keeps a share of the bar, so the strip always has room to show at least two buttons. */
+.sh-accessory > .sh-dock-pill { flex: 0 1 auto; max-width: 42%; }
+.sh-actions-strip { display: flex; flex: 1 1 0; align-items: center; min-width: 0; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; overscroll-behavior-x: contain; }
+.sh-actions-strip::-webkit-scrollbar { display: none; }
+.sh-actions-strip > * { flex: none; }
+
+/* ---- the one-row bar (phone.on-demand.ts; owner, 2026-12-03) -------------------------------------------------------------------
+   On a scroll down the page bar and the tab bar's row become ONE row: [the open tab, round] [the page bar] [search, round]. `data-collapsed` on the dock is the
+   whole state. Nothing here changes a box's size, its place in the flow or the dock's height: a first build that did (margins, flex, widths and padding of blur
+   surfaces, and a dock that shrank, so that a resize observer wrote a style on every frame) missed most frames on a phone. Four pre-sized layers cross over and
+   EVERY frame changes only `transform` and `opacity`:
+     - the page bar (`.sh-accessory`) slides down onto the tab row and fades,
+     - the wide tab bar (`.sh-tabbar`) fades,
+     - the round open tab (`.sh-round-tab`) and the merged page bar (`.sh-merged-bar`) fade in at their places in the tab row.
+   The layers are always laid out; the merge only moves paint. A transition is interruptible, so a finger that reverses mid-way turns it round from where it
+   is. Nothing runs at rest. The delay of the slide against the fade is what makes it read as one bar moving, not two bars swapping. */
+.sh-root[data-phone] .sh-dock { --sh-collapse-t: 340ms; --sh-collapse-ease: cubic-bezier(0.32, 0.72, 0, 1); --sh-round: calc(var(--sh-dock-button) + 2 * var(--sh-bar-pad) + 2px); --sh-merge-dy: calc(var(--sh-round) + var(--sh-space-8)); }
+.sh-merge { display: none; }
+.sh-root[data-phone] .sh-dock .sh-merge { position: absolute; bottom: var(--sh-bar-bottom); display: flex; align-items: center; justify-content: center; box-sizing: border-box; height: var(--sh-search-size); margin: 0; padding: 0; color: var(--fg); opacity: 0; pointer-events: none; will-change: transform, opacity; }
+.sh-root[data-phone] .sh-dock .sh-round-tab { left: max(var(--sh-bar-inset), env(safe-area-inset-left)); width: var(--sh-search-size); transform: scale(0.6); transform-origin: left center; cursor: pointer; }
+.sh-round-tab { color: var(--accent); }
+.sh-round-tab svg { width: var(--sh-tab-icon); height: var(--sh-tab-icon); fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.sh-root[data-phone] .sh-dock .sh-merged-bar { left: calc(max(var(--sh-bar-inset), env(safe-area-inset-left)) + var(--sh-search-size) + var(--sh-space-8)); right: calc(max(var(--sh-bar-inset), env(safe-area-inset-right)) + var(--sh-search-size) + var(--sh-space-8)); transform: translateY(calc(-1 * var(--sh-merge-dy))); }
+.sh-root[data-phone] .sh-dock :is(.sh-accessory, .sh-tabbar, .sh-round-tab, .sh-merged-bar) { transition: transform var(--sh-collapse-t) var(--sh-collapse-ease), opacity calc(var(--sh-collapse-t) * 0.6) var(--sh-collapse-ease); }
+.sh-root[data-phone] .sh-dock :is(.sh-accessory, .sh-tabbar) { will-change: transform, opacity; }
+.sh-dock[data-collapsed] .sh-accessory { opacity: 0; transform: translateY(var(--sh-merge-dy)); pointer-events: none; }
+.sh-dock[data-collapsed] .sh-tabbar { opacity: 0; transform: scale(0.92); transform-origin: left center; pointer-events: none; }
+.sh-root[data-phone] .sh-dock[data-collapsed] :is(.sh-round-tab, .sh-merged-bar) { opacity: 1; transform: none; pointer-events: auto; }
+/* The two fade-ins start a little after the fade-outs (the merged bar is the page bar arriving), so no frame shows both at full strength. */
+.sh-root[data-phone] .sh-dock[data-collapsed] :is(.sh-round-tab, .sh-merged-bar) { transition-delay: 0ms, calc(var(--sh-collapse-t) * 0.15); }
+@media (prefers-reduced-motion: reduce) { .sh-root[data-phone] .sh-dock { --sh-collapse-t: 0ms; } }
+.sh-root[data-phone] .sh-bar-row { justify-content: space-between; }

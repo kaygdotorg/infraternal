@@ -21,7 +21,10 @@ export function sideMask(left: number, right: number): string {
 
 /** Draws the fade of a column's windows. `left` and `right` are how much of the column the row's edge cuts. */
 export function paintSideFade(column: HTMLElement, left: number, right: number): void {
-  const mask = sideMask(Math.max(0, left), Math.max(0, right));
+  // A phone shows ONE window, which fills the row: nothing is ever cut by its edges, so it never fades. The row's rectangles are no guide there: a push
+  // or a swipe-back moves the window by a transform, and a mask written for that moment stayed after the window came to rest (owner, 2026-12-03, real
+  // iPhone: Secrets, htop and a terminal cut off at an edge). So on a phone every mask is removed and none is written.
+  const mask = column.closest(".sh-root[data-phone]") ? "" : sideMask(Math.max(0, left), Math.max(0, right));
   for (const content of column.querySelectorAll<HTMLElement>(".sh-body > :is(.sh-content, .sh-live-body)")) {
     if ((drawn.get(content) ?? "") === mask) continue;
     drawn.set(content, mask);

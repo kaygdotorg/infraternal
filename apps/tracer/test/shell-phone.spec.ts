@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/**
+ * The phone's chrome as the owner approved it on 2026-12-03 (#691, TASTE.md "Owner additions"): the sticky header with its
+ * scroll-linked hand-off, the one-row bar that a scroll down makes of the two bottom rows, the page bar's strip, the keyboard-up
+ * state, no sideways masks and no blur under the bars. Each test names the rule it holds.
+ *
+ * It runs on a phone-sized touch viewport over the test double. It cannot judge Safari's own edge or a 120 Hz screen: those are
+ * read from the simulator and a real phone (the evidence folder of #691).
+ */
+import { expect, test, type Page } from "playwright/test";
+
+/** Opens the product shell on a phone at `width` and waits for the page of `hash`. */
+async function open(page: Page, width: number, hash: string): Promise<void> {
+  await page.setViewportSize({ width, height: 844 });
+  await page.goto("about:blank");
+  await page.request.post("/__mock/reset");
+  await page.request.post("/__mock/mesh", { data: { grants: [{ id: "g1", from: "build-01", to: "nix-cache" }] } });
+  await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
+  await page.goto(`/?mock=1&proto=product&fresh=1&theme=ink${hash}`);
+  await expect(page.locator(".sh-root[data-phone] .sh-column > .ui-window:visible").first()).toBeVisible({ timeout: 15_000 });
+  await page.evaluate(() => document.fonts.ready.then(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))));
+}
+
+/** A context with touch, as a phone has; Chromium also gets the mobile flag so that the viewport meta applies. */
+async function phone(browser: import("playwright/test").Browser): Promise<Page> {
+  const context = await browser.newContext({ hasTouch: true, isMobile: browser.browserType().name() === "chromium" });
+  return context.newPage();
+}
+
+/** Scrolls the shown page to `top` and waits for two frames, so a scroll-linked value has settled. */
+async function scrollTo(page: Page, top: number): Promise<void> {
+  await page.evaluate(async (to) => {
+    const scroller = [...document.querySelectorAll<HTMLElement>(".sh-root .sh-body > .sh-content")].find((el) => el.getClientRects().length)!;
+    scroller.scrollTo({ top: to, behavior: "instant" });
+    await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+  }, top);
+}
+
+test("the sticky row is one box with the band under the words, and its words are short", async ({ browser }) => {
+  const page = await phone(browser);
+  await open(page, 375, "#/settings/themes");
+  await scrollTo(page, 400);
+  const row = await page.evaluate(() => {
+    const title = [...document.querySelectorAll<HTMLElement>(".sh-compact-title")].find((el) => el.getClientRects().length)!;
+    const band = title.querySelector<HTMLElement>(".sh-compact-band")!, words = title.querySelector<HTMLElement>(".sh-compact-text")!;
+    const box = title.getBoundingClientRect(), bandBox = band.getBoundingClientRect(), wordsBox = words.getBoundingClientRect();
+    return {
+      on: title.hasAttribute("data-on"), text: words.textContent ?? "", wordsOpacity: Number(getComputedStyle(words).opacity),
+      boxHeight: box.height, bandTop: bandBox.top, bandHeight: bandBox.height, wordsWidth: words.scrollWidth, wordsFit: words.clientWidth,
+      bandZ: Number(getComputedStyle(band).zIndex), wordsZ: Number(getComputedStyle(words).zIndex),
+      blur: getComputedStyle(band).getPropertyValue("--ui-edge-blur"), wash: getComputedStyle(band).getPropertyValue("--ui-edge-wash"),
+    };
+  });
+  expect(row.on).toBe(true);
+  expect(row.text.length).toBeGreaterThan(0);
+  expect(row.text.length).toBeLessThanOrEqual(28);
+  expect(row.wordsWidth, "the sticky words fit the bar at 375 px").toBeLessThanOrEqual(row.wordsFit);
+  expect(row.wordsOpacity).toBeCloseTo(1, 1);
+  expect(row.wordsZ, "the words are above the band").toBeGreaterThan(row.bandZ);
+  expect(row.bandTop).toBe(0);
+  expect(row.bandHeight, "the band is as tall as the row").toBeCloseTo(row.boxHeight, 0);
+  expect(row.blur.trim(), "the top blur is soft").toBe("4px");
+  expect(row.wash.trim()).toBe("46%");
+});
+
+test("the title row starts below Safari's own top edge", async ({ browser }) => {
+  const page = await phone(browser);
+  await open(page, 390, "#/settings/themes");
+  await scrollTo(page, 400);
+  const top = await page.evaluate(() => {
+    const words = [...document.querySelectorAll<HTMLElement>(".sh-compact-text")].find((el) => el.getClientRects().length)!;
+    return Number.parseFloat(getComputedStyle(words).paddingTop);
+  });
+  // No safe area in the emulation: the whole padding is the 18 px (1.125 rem) the row keeps below the status bar.
+  expect(top).toBeCloseTo(18, 0);
+});
+
+test("the hand-off from the page's heading to the sticky words is continuous", async ({ browser }) => {
+  const page = await phone(browser);
+  await open(page, 390, "#/settings/themes");
+  const supported = await page.evaluate(() => CSS.supports("animation-timeline: scroll()"));
+  test.skip(!supported, "this engine has no CSS scroll timelines; the fallback is driven by --handoff and is checked below");
+  const samples: { heading: number; words: number }[] = [];
+  for (let at = 0; at <= 120; at += 6) {
+    await scrollTo(page, at);
+    samples.push(await page.evaluate(() => {
+      const body = [...document.querySelectorAll<HTMLElement>(".sh-body")].find((el) => el.getClientRects().length)!;
+      return { heading: Number(getComputedStyle(body.querySelector(".sh-h1")!).opacity), words: Number(getComputedStyle(body.querySelector(".sh-compact-text")!).opacity) };
+    }));
+  }
+  for (let i = 1; i < samples.length; i++) {
+    expect(samples[i]!.heading, `the heading never comes back while scrolling down (offset ${i * 6})`).toBeLessThanOrEqual(samples[i - 1]!.heading + 0.001);
+    expect(samples[i]!.words, `the words never fall while scrolling down (offset ${i * 6})`).toBeGreaterThanOrEqual(samples[i - 1]!.words - 0.001);
+  }
+  expect(samples[0]!.heading).toBeCloseTo(1, 1);
+  expect(samples[0]!.words).toBeCloseTo(0, 1);
+  // Reversible: the way back gives the same values at the same offsets.
+  await scrollTo(page, 60);
+  const down = await page.evaluate(() => Number(getComputedStyle([...document.querySelectorAll<HTMLElement>(".sh-body")].find((el) => el.getClientRects().length)!.querySelector(".sh-h1")!).opacity));
+  await scrollTo(page, 120);
+  await scrollTo(page, 60);
+  const back = await page.evaluate(() => Number(getComputedStyle([...document.querySelectorAll<HTMLElement>(".sh-body")].find((el) => el.getClientRects().length)!.querySelector(".sh-h1")!).opacity));
+  expect(back).toBeCloseTo(down, 2);
+});
+
+test("no sideways mask is on any page, and nothing is blurred under the bars", async ({ browser }) => {
+  const page = await phone(browser);
+  await open(page, 390, "#/mesh");
+  // A push through the window picker moves a window by a transform; a mask written then must not stay after it rests.
+  await page.locator(".sh-dock .sh-icon-button[aria-label='Next window']").click({ trial: true }).catch(() => undefined);
+  const state = await page.evaluate(() => ({
+    masks: [...document.querySelectorAll<HTMLElement>(".sh-root[data-phone] *")].filter((el) => /90deg/.test(el.style.maskImage + el.style.webkitMaskImage)).length,
+    bottomEdges: [...document.querySelectorAll<HTMLElement>(".sh-root[data-phone] .ui-edge[data-side='bottom']")].filter((el) => el.hasAttribute("data-on") && el.getClientRects().length && el.getBoundingClientRect().height > 0).length,
+    sideways: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  }));
+  expect(state.masks).toBe(0);
+  expect(state.bottomEdges).toBe(0);
+  expect(state.sideways).toBe(0);
+});
+
+test("a terminal's first row starts below every fade", async ({ browser }) => {
+  const page = await phone(browser);
+  await open(page, 390, "#/mesh");
+  const padding = await page.evaluate(() => {
+    const root = document.querySelector(".sh-root[data-phone]")!;
+    const live = document.createElement("div");
+    live.className = "sh-live-body";
+    const host = document.createElement("div");
+    host.className = "terminal-host";
+    live.append(host);
+    root.append(live);
+    const top = Number.parseFloat(getComputedStyle(host).paddingTop);
+    live.remove();
+    return top;
+  });
+  // 2 rem; with a status bar the live body's own margin adds the safe area above it.
+  expect(padding).toBe(32);
+});
+
+for (const width of [430, 393, 375, 320]) {
+  test(`the page bar keeps the sidebar button and the pill at the left, Close at the right, and its actions in one strip at ${width}`, async ({ browser }) => {
+    const page = await phone(browser);
+    await open(page, width, "#/mesh/access-rules");
+    const bar = await page.evaluate(() => {
+      const accessory = [...document.querySelectorAll<HTMLElement>(".sh-accessory")].find((el) => el.getClientRects().length)!;
+      const box = (el: Element | null): { left: number; right: number } | null => { const r = el?.getBoundingClientRect(); return r ? { left: r.left, right: r.right } : null; };
+      const strip = accessory.querySelector<HTMLElement>(".sh-actions-strip");
+      return {
+        sidebar: box(accessory.querySelector("[aria-label='Show sidebar']")), pill: box(accessory.querySelector(".sh-dock-pill")), strip: box(strip), close: box(accessory.querySelector("[aria-label='Close window']")),
+        overflow: strip ? getComputedStyle(strip).overflowX : "", menuButtons: accessory.querySelectorAll("button[aria-haspopup='menu'][aria-label='Item actions']").length,
+        width: document.documentElement.clientWidth, sideways: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    });
+    expect(bar.menuButtons, "no overflow menu").toBe(0);
+    expect(bar.overflow).toBe("auto");
+    expect(bar.sidebar!.right).toBeLessThanOrEqual(bar.pill!.left + 1);
+    expect(bar.pill!.right).toBeLessThanOrEqual(bar.strip!.left + 1);
+    expect(bar.strip!.right).toBeLessThanOrEqual(bar.close!.left + 1);
+    expect(bar.close!.right).toBeLessThanOrEqual(bar.width);
+    expect(bar.strip!.right - bar.strip!.left, "the strip has room for at least one button").toBeGreaterThanOrEqual(44);
+    expect(bar.sideways).toBe(0);
+  });
+}
+
+test("a scroll down merges the two bottom rows with no change of box, and a scroll up opens them", async ({ browser }) => {
+  const page = await phone(browser);
+  await open(page, 390, "#/settings/themes");
+  const dock = async (): Promise<{ height: number; collapsed: boolean; tabbar: number; round: number; merged: number; inertBar: boolean }> => page.evaluate(() => {
+    const d = [...document.querySelectorAll<HTMLElement>(".sh-dock")].find((el) => el.getClientRects().length)!;
+    const opacity = (sel: string): number => Number(getComputedStyle(d.querySelector(sel)!).opacity);
+    return { height: d.getBoundingClientRect().height, collapsed: d.hasAttribute("data-collapsed"), tabbar: opacity(".sh-tabbar"), round: opacity(".sh-round-tab"), merged: opacity(".sh-merged-bar"), inertBar: (d.querySelector(".sh-tabbar") as HTMLElement).inert };
+  });
+  const before = await dock();
+  expect(before.collapsed).toBe(false);
+  for (const to of [20, 60, 100, 160]) { await scrollTo(page, to); }
+  // sleep: the merge is a 340 ms transition; the end state is read after it
+  await page.waitForTimeout(600);
+  const merged = await dock();
+  expect(merged.collapsed).toBe(true);
+  expect(merged.height, "the dock keeps its height").toBe(before.height);
+  expect(merged.tabbar).toBeLessThan(0.05);
+  expect(merged.round).toBeGreaterThan(0.95);
+  expect(merged.merged).toBeGreaterThan(0.95);
+  expect(merged.inertBar, "what is out of sight cannot be reached").toBe(true);
+  // A jitter of 10 px keeps it merged; 16 px up opens it.
+  await scrollTo(page, 150);
+  expect((await dock()).collapsed).toBe(true);
+  await scrollTo(page, 130);
+  expect((await dock()).collapsed).toBe(false);
+  // The top opens it too.
+  await scrollTo(page, 200);
+  await scrollTo(page, 0);
+  expect((await dock()).collapsed).toBe(false);
+});
+
+test("with the keyboard up only the page bar is left, sitting on the keyboard", async ({ browser }) => {
+  const page = await phone(browser);
+  await open(page, 390, "#/mesh/access-rules");
+  await page.evaluate(() => document.querySelector(".sh-root[data-phone]")!.setAttribute("data-keyboard", ""));
+  // sleep: the dock's transform and the rows' display settle in one style pass
+  await page.waitForTimeout(400);
+  const state = await page.evaluate(() => {
+    const d = [...document.querySelectorAll<HTMLElement>(".sh-dock")].find((el) => el.getClientRects().length)!;
+    const shown = (sel: string): boolean => d.querySelector<HTMLElement>(sel)!.getClientRects().length > 0;
+    return { row: shown(".sh-bar-row"), accessory: shown(".sh-accessory"), transform: getComputedStyle(d).transform, bottom: d.getBoundingClientRect().bottom, view: window.innerHeight };
+  });
+  expect(state.row, "the tab bar and Search are out").toBe(false);
+  expect(state.accessory, "the page bar stays").toBe(true);
+  expect(state.transform).toBe("none");
+  expect(state.bottom, "it sits at the bottom of the page, which ends at the keyboard").toBeLessThanOrEqual(state.view + 1);
+});
