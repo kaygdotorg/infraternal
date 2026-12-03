@@ -1,22 +1,21 @@
 <!-- Records the origin and local scope of the decided SSH engine source. -->
 # Pinned SSH engine
 
-Published russh 0.65.2, upstream commit 56a999871aa134072e4f2a7395fe2de313870e21,
-registry checksum 78229f06e4d96d83bea5f5133ad3b6e4b5f0ce22d8e31c1ff7243ec8e18d5ba1. Original licensing and
-notices are retained. This is the D289 engine with ring, not a new engine.
+Published russh 0.65.4, upstream commit 4977b1afba8802137ac93f3e2c8bf916c35f437c,
+registry checksum 569d8c45e20c123af2fc5ecb4803fde0a98572449ba4c24ed97741d7b02fedf7.
+The original licence and notices are retained. The mesh uses the D289 engine
+with ring and its existing algorithm policy.
 
-Local changes (#221): opt-in manual receive credit, strict receive-window
-accounting in that mode, and acknowledged credit updates dispatched independently
-of blocked output. Defaults retain upstream behavior. Application code drops the
-unused channel receiver and handles input through nonblocking callbacks.
+| Local patch | Status after the upstream update |
+| --- | --- |
+| Manual receive credit and strict window accounting (#221) | Retained. Upstream channel state checks do not provide acknowledged credit updates independent of blocked output. |
+| Owned server connection future | Retained. Host-key verification does not replace cancellation by the connection owner. |
+| Deferred request reply ownership and ordering | Retained. The upstream channel checks and the local reply queue have separate roles. |
+| Pipelined certificate startup | Retained. Upstream host-key verification remains in place. The signed request enters upstream's outstanding request count, while service acceptance remains tracked separately. |
+| Narrowed legacy transport, ciphers and groups (#413) | Retained. The HMAC factories use upstream's verification implementation and keep the local feature gates. |
+| Checked strict key-exchange sequence accounting (#538) | Retained for group exchange and optimistic startup. The upstream host-key verification changes do not replace the sequence accounting. |
+| Packet-reader fuzz interface (#538, #561) | Retained. The workspace fuzz target drives the shipping parser through a feature that remains disabled in release builds. |
 
-A directly owned serve_stream future shares connection initialization without
-using a detached background task; cancelling it drops the handler/attachments.
-
-Regression tests live in crates/plugins/ssh/tests/mesh_flow.rs. Rebase these
-changes or drop this copy when the engine provides an equivalent public API.
-
-The rebase retains the local checked strict key-exchange sequence accounting
-(including group exchange and optimistic startup), and retains upstream's new
-authentication and parser checks. The upstream wasm32 clock still uses chrono
-via russh-util 0.52.0 (#532).
+Regression tests for connection ownership and receive credit live in
+`crates/plugins/ssh/tests/mesh_flow.rs`. The upstream wasm32 clock still uses
+chrono through russh-util 0.52.0 (#532).
