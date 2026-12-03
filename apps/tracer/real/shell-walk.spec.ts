@@ -26,7 +26,9 @@ const captures = tracerEvidencePath(`shell-walk-${ENGINE}`);
 
 test.describe.configure({ mode: "serial" });
 
+/** The browser engine this run drives; opened once for both sizes. */
 let browser: Browser;
+/** The real server of the size being walked; replaced for each size. */
 let server: RealServer;
 test.beforeAll(async () => {
   const launcher = launchers[ENGINE as keyof typeof launchers];
