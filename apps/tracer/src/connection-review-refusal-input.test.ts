@@ -6,6 +6,7 @@ import { Osc52Scanner } from "./osc52";
 import { TerminalClient } from "./terminal";
 import { encodeMuxedFrame, WebSocketFrameDecoder, type WireFrame } from "../../../packages/protocol/src/codec";
 
+/** Expose the retained input and replay fence to the refusal test. */
 interface TerminalProbe {
   streamHandler(): StreamHandler;
   handleInput(text: string): void;

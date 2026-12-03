@@ -11,6 +11,7 @@ import { encodeMuxedFrame, WebSocketFrameDecoder, type WireFrame } from "../../.
 const engine = await Ghostty.load(new URL("../vendor/ghostty-web/dist/ghostty-vt.wasm", import.meta.url).pathname);
 const encoder = new TextEncoder();
 
+/** Expose the terminal parser and replay fence to the query refusal test. */
 interface TerminalProbe {
   writeQueryResponses(bytes: Uint8Array, offset: bigint, callback: () => void): void;
   writeSuppressingTerminalResponses(bytes: Uint8Array, callback: () => void, offset?: bigint): void;
