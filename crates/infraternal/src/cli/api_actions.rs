@@ -17,10 +17,6 @@ use std::{
     time::Duration,
 };
 use tokio::net::TcpStream;
-use tokio_tungstenite::{
-    client_async,
-    tungstenite::{Message, client::IntoClientRequest},
-};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -736,146 +732,6 @@ async fn list_hosts(server: &Url, api_key: &str, input: Value) -> Result<Value, 
     ))
 }
 
-/// Bound setup time, including the root approval window where requested.
-async fn add_host(
-    command: &str,
-    server: &Url,
-    api_key: &str,
-    input: Value,
-    json_output: bool,
-) -> Result<Value, ActionFailure> {
-    let timeout = if input["targets"][0]["mode"] == "root" {
-        ADD_HOST_TIMEOUT + Duration::from_secs(600)
-    } else {
-        ADD_HOST_TIMEOUT
-    };
-    let result = tokio::time::timeout(
-        timeout,
-        add_host_stream(command, server, api_key, input, json_output),
-    )
-    .await
-    .map_err(|_| {
-        ActionFailure::new(
-            Exit::Partial,
-            "Host setup is still running, but the progress stream timed out.",
-        )
-    })??;
-    Ok(result)
-}
-
-/// Read approval and progress on the same setup stream until it settles.
-async fn add_host_stream(
-    command: &str,
-    server: &Url,
-    api_key: &str,
-    input: Value,
-    json_output: bool,
-) -> Result<Value, ActionFailure> {
-    let request = setup_socket_request(server, api_key)?;
-    let stream = tls_stream(server).await.map_err(|()| {
-        ActionFailure::new(
-            Exit::Unreachable,
-            "The server could not be reached securely.",
-        )
-    })?;
-    let (mut socket, _) = client_async(request, stream)
-        .await
-        .map_err(|error| match error {
-            tokio_tungstenite::tungstenite::Error::Http(response) => {
-                status_failure(response.status())
-            }
-            _ => ActionFailure::new(
-                Exit::Unreachable,
-                "The secure host setup stream could not be opened.",
-            ),
-        })?;
-    let request = serde_json::to_string(&input).map_err(|_| {
-        ActionFailure::new(Exit::Failed, "The host setup request could not be encoded.")
-    })?;
-    socket
-        .send(Message::Text(request.into()))
-        .await
-        .map_err(|_| {
-            ActionFailure::new(
-                Exit::Unreachable,
-                "The host setup request could not be sent.",
-            )
-        })?;
-    while let Some(message) = socket.next().await {
-        match message {
-            Ok(Message::Text(text)) => {
-                let mut event: Value = serde_json::from_str(text.as_str()).map_err(|_| {
-                    ActionFailure::new(
-                        Exit::Failed,
-                        "The server returned an invalid host setup event.",
-                    )
-                })?;
-                event = scrub_value(event, api_key);
-                if is_challenge(&event)
-                    && event["code"] == "approval_needed"
-                    && event["approval_url"].is_string()
-                {
-                    print_action_approval(server, "action-approval", &event).ok_or_else(|| {
-                        ActionFailure::new(
-                            Exit::Failed,
-                            "The server returned an invalid root install approval.",
-                        )
-                    })?;
-                    continue;
-                }
-                if is_challenge(&event) {
-                    return Err(challenge_failure(event));
-                }
-                let step = event["step"].as_str().unwrap_or_default();
-                let message = event["message"]
-                    .as_str()
-                    .unwrap_or("Host setup is continuing.")
-                    .to_owned();
-                let mut progress = CommandResult::new(
-                    command,
-                    CommandState::Running,
-                    terminal_safe(&message),
-                    event.clone(),
-                );
-                progress = progress.with_body(format!(
-                    "{}  {}",
-                    step_label(step),
-                    terminal_safe(&message)
-                ));
-                print_progress(&progress, json_output, false);
-                if step.eq_ignore_ascii_case("done") {
-                    return Ok(event);
-                }
-                if step.eq_ignore_ascii_case("failed") {
-                    return Err(host_setup_failure(event));
-                }
-                if event.get("error").is_some() {
-                    return Err(bootstrap_event_failure(event));
-                }
-            }
-            Ok(Message::Ping(bytes)) => {
-                socket.send(Message::Pong(bytes)).await.map_err(|_| {
-                    ActionFailure::new(
-                        Exit::Unreachable,
-                        "The host setup stream stopped responding.",
-                    )
-                })?;
-            }
-            Ok(Message::Close(_) | Message::Binary(_)) | Err(_) => {
-                return Err(ActionFailure::new(
-                    Exit::Partial,
-                    "The host setup stream ended before the server confirmed completion.",
-                ));
-            }
-            Ok(Message::Pong(_) | Message::Frame(_)) => {}
-        }
-    }
-    Err(ActionFailure::new(
-        Exit::Partial,
-        "The host setup stream ended before the server confirmed completion.",
-    ))
-}
-
 /// Convert a scoped host setup failure into the shared CLI envelope.
 #[cfg(any(feature = "ssh", test))]
 fn host_setup_failure(event: Value) -> ActionFailure {
@@ -1336,39 +1192,6 @@ fn host_header(server: &Url) -> String {
     server[url::Position::BeforeHost..url::Position::AfterPort].to_owned()
 }
 
-/// Let Tungstenite create the upgrade headers before adding the scoped CLI identity.
-fn setup_socket_request(server: &Url, api_key: &str) -> Result<Request<()>, ActionFailure> {
-    let mut request = format!("wss://{}/v1/bootstrap/ws", host_header(server))
-        .into_client_request()
-        .map_err(|_| {
-            ActionFailure::new(
-                Exit::Failed,
-                "The host setup request could not be prepared.",
-            )
-        })?;
-    let mut bearer = bearer_header(api_key)
-        .map_err(|()| ActionFailure::new(Exit::Failed, "The saved server key is invalid."))?;
-    bearer.set_sensitive(true);
-    request.headers_mut().insert(AUTHORIZATION, bearer);
-    request.headers_mut().insert(
-        SURFACE_HEADER,
-        HeaderValue::from_static(Surface::Cli.label()),
-    );
-    Ok(request)
-}
-
-fn step_label(step: &str) -> &'static str {
-    match step.to_ascii_lowercase().as_str() {
-        "check" => "Check",
-        "install" => "Install",
-        "facts" => "Facts",
-        "connect" => "Connect",
-        "done" => "Done",
-        "failed" => "Failed",
-        _ => "Setup",
-    }
-}
-
 /// Describe the completed hosted action without implying machine cleanup after Forget.
 fn success_message(action_id: &str) -> &'static str {
     match action_id {
@@ -1569,30 +1392,6 @@ mod tests {
     }
 
     /// A scoped setup request completes the upgrade and carries exactly one identity.
-    #[tokio::test]
-    async fn scoped_host_setup_completes_the_websocket_handshake() {
-        use super::{AUTHORIZATION, SURFACE_HEADER, Url, setup_socket_request};
-        use tokio_tungstenite::{accept_async, client_async};
-
-        let origin = Url::parse("https://fixture.invalid:7443").expect("fixture origin");
-        let request = setup_socket_request(&origin, "fixture-key")
-            .unwrap_or_else(|failure| panic!("setup request: {}", failure.message));
-        assert!(request.headers()[AUTHORIZATION].is_sensitive());
-        assert_eq!(request.uri().path(), "/v1/bootstrap/ws");
-        assert_eq!(request.headers()[SURFACE_HEADER], "cli");
-        assert_eq!(request.headers().get_all(AUTHORIZATION).iter().count(), 1);
-        assert!(!request.headers().contains_key(hyper::header::COOKIE));
-
-        let (outgoing, incoming) = tokio::io::duplex(4096);
-        let (client, peer) = tokio::join!(client_async(request, outgoing), accept_async(incoming));
-        assert!(peer.is_ok(), "server accepted the WebSocket request");
-        assert_eq!(
-            client.expect("client upgraded").1.status(),
-            StatusCode::SWITCHING_PROTOCOLS
-        );
-    }
-
-    /// Every hosted People request retains the exact action and target through CLI parsing.
     #[test]
     #[cfg(feature = "plugin-server")]
     fn every_people_command_encodes_the_registered_approval_request() {
