@@ -651,7 +651,7 @@ mod tests {
     /// Recover a lost save reply through another writer's newer receipt.
     #[test]
     fn offline_restart_and_conflict_merge_keep_each_intent_once() {
-        let dek = AccountDek::generate();
+        let dek = AccountDek::generate().unwrap();
         let key = WorkspaceKey::new("alice", &dek).unwrap();
         let mut a = Sync::new().unwrap();
         let mut b = Sync::new().unwrap();
@@ -684,7 +684,7 @@ mod tests {
     /// Reject stale or forked authenticated heads, including a missing head.
     #[test]
     fn local_checkpoint_rejects_a_replayed_or_forked_snapshot() {
-        let dek = AccountDek::generate();
+        let dek = AccountDek::generate().unwrap();
         let key = WorkspaceKey::new("alice", &dek).unwrap();
         let mut a = Sync::new().unwrap();
         let mut b = Sync::new().unwrap();
@@ -723,7 +723,7 @@ mod tests {
     /// Closing old writers must not fill the workspace or replay a delayed edit.
     #[test]
     fn retired_writers_make_room_and_ambiguous_retries_keep_the_journal() {
-        let dek = AccountDek::generate();
+        let dek = AccountDek::generate().unwrap();
         let key = WorkspaceKey::new("alice", &dek).unwrap();
         let mut delayed = Sync::new().unwrap();
         delayed.queue(1).unwrap();
@@ -769,7 +769,7 @@ mod tests {
     /// An older coordinator cannot make the client retry its missing parent.
     #[test]
     fn restored_coordinator_opens_with_the_old_journal_available_for_recovery() {
-        let dek = AccountDek::generate();
+        let dek = AccountDek::generate().unwrap();
         let key = WorkspaceKey::new("alice", &dek).unwrap();
         let mut writer = Sync::new().unwrap();
         writer.queue(1).unwrap();
@@ -822,7 +822,7 @@ mod tests {
     /// Preserve the last readable journal when an edit or incoming head exceeds its capacity.
     #[test]
     fn size_refusal_preserves_pending_edits_and_the_checkpoint() {
-        let dek = AccountDek::generate();
+        let dek = AccountDek::generate().unwrap();
         let key = WorkspaceKey::new("alice", &dek).unwrap();
         let mut writer = Sync::new().unwrap();
         writer.queue("q".repeat(100 * 1024)).unwrap();
@@ -852,8 +852,8 @@ mod tests {
     /// Verify account scope, authenticated revisions, randomized encryption, and input limits.
     #[test]
     fn envelopes_bind_account_revision_and_parent() {
-        let dek = AccountDek::generate();
-        let other_dek = AccountDek::generate();
+        let dek = AccountDek::generate().unwrap();
+        let other_dek = AccountDek::generate().unwrap();
         let key = WorkspaceKey::new("alice", &dek).unwrap();
         let other_account = WorkspaceKey::new("bob", &dek).unwrap();
         let other_key = WorkspaceKey::new("alice", &other_dek).unwrap();
