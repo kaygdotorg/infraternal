@@ -13,6 +13,8 @@ use infraternal_mesh_node::node_actions::{
 #[cfg(all(test, target_os = "linux"))]
 use infraternal_mesh_node::node_actions::{Cursor, parse};
 use infraternal_plugin_api::{ActionDef, AgentPlugin, PluginDescriptor, PluginError};
+#[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+use infraternal_plugin_secrets::proxy_policy::AssignmentTransfer;
 use serde_json::json;
 use std::sync::{
     Arc, Mutex,
@@ -134,7 +136,7 @@ pub struct MeshNodePlugin {
     credential_proxy: Option<infraternal_plugin_secrets::proxy_node::NodeProxy>,
     /// One bounded, incomplete proxy snapshot from the coordinator.
     #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
-    proxy_transfer: infraternal_plugin_secrets::proxy_policy::AssignmentTransfer,
+    proxy_transfer: AssignmentTransfer,
     /// Shared host network-change bus handed in by the infraternal agent for
     /// relay recovery and macOS power-event publication (J1552 P2-5, #580).
     network_changes: Option<infraternal_plugin_api::network_change::NetworkChanges>,
@@ -222,7 +224,7 @@ impl MeshNodePlugin {
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
             credential_proxy: None,
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
-            proxy_transfer: Default::default(),
+            proxy_transfer: AssignmentTransfer::default(),
             network_changes: None,
             dump: None,
         }
@@ -248,7 +250,7 @@ impl MeshNodePlugin {
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
             credential_proxy: None,
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
-            proxy_transfer: Default::default(),
+            proxy_transfer: AssignmentTransfer::default(),
             network_changes: None,
             dump: None,
         }
@@ -302,7 +304,7 @@ impl MeshNodePlugin {
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
             credential_proxy: None,
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
-            proxy_transfer: Default::default(),
+            proxy_transfer: AssignmentTransfer::default(),
             network_changes: network_changes.cloned(),
             dump: None,
         }
@@ -448,7 +450,7 @@ impl Default for MeshNodePlugin {
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
             credential_proxy: None,
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
-            proxy_transfer: Default::default(),
+            proxy_transfer: AssignmentTransfer::default(),
             network_changes: None,
             dump: None,
         }
@@ -627,7 +629,7 @@ impl AgentPlugin for MeshNodePlugin {
         #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
         if link.kind == infraternal_plugin_api::server_path::ServerLinkKind::Disconnected {
             self.credential_proxy = None;
-            self.proxy_transfer = Default::default();
+            self.proxy_transfer = AssignmentTransfer::default();
         }
     }
 
@@ -793,7 +795,7 @@ impl AgentPlugin for MeshNodePlugin {
                     #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
                     {
                         self.credential_proxy = None;
-                        self.proxy_transfer = Default::default();
+                        self.proxy_transfer = AssignmentTransfer::default();
                     }
                     node.down().map_err(|error| node_action_error(&error))?;
                     json!({"state":"Off","version":null})
@@ -879,7 +881,7 @@ impl AgentPlugin for MeshNodePlugin {
                     #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
                     if applied {
                         self.credential_proxy = None;
-                        self.proxy_transfer = Default::default();
+                        self.proxy_transfer = AssignmentTransfer::default();
                     }
                     let mut reply =
                         json!({"applied":applied,"version":node.config().map(|c|c.version)});

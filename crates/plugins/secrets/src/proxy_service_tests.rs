@@ -505,7 +505,10 @@ async fn request_latency_fixture() {
         let with_proxy = start.elapsed().as_micros();
         assert_eq!(reply.status(), StatusCode::NO_CONTENT);
         let start = Instant::now();
-        proxy.vault.set_active_keys(Default::default()).unwrap();
+        proxy
+            .vault
+            .set_active_keys(std::collections::BTreeSet::new())
+            .unwrap();
         let reply = proxy
             .execute(
                 &grant,
