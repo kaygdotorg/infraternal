@@ -564,7 +564,7 @@ static CREDENTIAL_PROXY_CONTROL_ACTIONS: std::sync::LazyLock<Vec<ActionDef>> =
             .chain([ActionDef {
                 id: infraternal_plugin_secrets::proxy_policy::ASSIGNMENT_ACTION,
                 summary: "Apply credential proxy role and grants",
-                instructions: &[],
+                instructions: &["Apply this snapshot from the authenticated coordinator."],
                 input: infraternal_plugin_api::SchemaRef("MeshCredentialProxyAssignment"),
                 output: infraternal_plugin_api::SchemaRef("MeshAssignmentAccepted"),
                 permission: infraternal_plugin_api::Permission::One("mesh.configure"),
