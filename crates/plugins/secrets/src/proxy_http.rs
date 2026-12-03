@@ -17,8 +17,17 @@ use rustls::{
     RootCertStore,
     pki_types::{CertificateDer, ServerName},
 };
-use std::{net::IpAddr, time::Duration};
-use tokio::net::TcpStream;
+use std::{
+    io,
+    net::IpAddr,
+    pin::Pin,
+    task::{Context, Poll, ready},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::TcpStream,
+};
 use tokio_rustls::TlsConnector;
 use url::{Position, Url};
 use zeroize::Zeroizing;
@@ -130,10 +139,14 @@ impl Client {
             .1
             .negotiated_key_exchange_group()
             .is_some_and(|group| group.name() == rustls::NamedGroup::X25519MLKEM768);
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        let header = authorization_header(&key)?;
+        let transport = SensitiveHeaderIo::new(stream, header);
+        let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+            .writev(false)
+            .handshake(TokioIo::new(transport))
             .await
             .ok()?;
-        let request = request(&endpoint.url, &endpoint.destination.method, &key, body)?;
+        let request = request(&endpoint.url, &endpoint.destination.method, body)?;
         let receive = async {
             let response = sender.send_request(request).await.ok()?;
             let mut reply = Reply::from_upstream(response, &key).await;
@@ -164,9 +177,109 @@ fn unicast_endpoint(ip: IpAddr) -> bool {
     }
 }
 
+/// Inject one checked header at the TLS writer, outside Hyper's request buffer.
+///
+/// Use this with Hyper's HTTP/1 client and `writev(false)`. The client presents
+/// the complete HTTP head before its body. A different framing fails closed.
+pub struct SensitiveHeaderIo<S> {
+    /// Only an already authenticated connection should carry this writer.
+    socket: S,
+    /// Moved out exactly once when the complete request head arrives.
+    header: Option<(header::HeaderName, header::HeaderValue)>,
+    /// The serialized head is wiped on completion, error or cancellation.
+    pending: Option<Zeroizing<Vec<u8>>>,
+    /// Bytes already accepted by the TLS writer.
+    written: usize,
+}
+
+impl<S: Unpin> SensitiveHeaderIo<S> {
+    /// Wrap a TLS stream immediately before the HTTP/1 handshake.
+    #[must_use]
+    pub fn new(socket: S, header: (header::HeaderName, header::HeaderValue)) -> Self {
+        Self {
+            socket,
+            header: Some(header),
+            pending: None,
+            written: 0,
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> SensitiveHeaderIo<S> {
+    /// Advance the serialized head before writing any body bytes.
+    fn poll_head(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(head) = &self.pending {
+            while self.written < head.len() {
+                let count =
+                    ready!(Pin::new(&mut self.socket).poll_write(cx, &head[self.written..]))?;
+                if count == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                self.written += count;
+            }
+        }
+        self.pending = None;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for SensitiveHeaderIo<S> {
+    /// Build the head once. Hyper retains only the ordinary request headers.
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        ready!(self.poll_head(cx))?;
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.header.is_some() {
+            let end = memchr::memmem::find(buf, b"\r\n\r\n")
+                .filter(|end| *end < 8192)
+                .ok_or(io::ErrorKind::InvalidData)?
+                + 2;
+            let (name, value) = self.header.take().ok_or(io::ErrorKind::InvalidData)?;
+            let mut head = Zeroizing::new(Vec::with_capacity(
+                end + name.as_str().len() + value.len() + 6,
+            ));
+            head.extend_from_slice(&buf[..end]);
+            head.extend_from_slice(name.as_str().as_bytes());
+            head.extend_from_slice(b": ");
+            head.extend_from_slice(value.as_bytes());
+            head.extend_from_slice(b"\r\n\r\n");
+            self.pending = Some(head);
+            return Poll::Ready(Ok(end + 2));
+        }
+        Pin::new(&mut self.socket).poll_write(cx, buf)
+    }
+
+    /// Flush a completed Hyper head even when there is no request body.
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_head(cx))?;
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    /// Complete an ordinary close. Cancellation drops the stream and wipes its head.
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_head(cx))?;
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for SensitiveHeaderIo<S> {
+    /// The standard Hyper parser still processes the complete upstream response.
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_read(cx, buf)
+    }
+}
+
 /// Use the parsed HTTPS origin and path instead of copying any inbound header or URI.
-fn request(url: &Url, method: &str, key: &StoredKey, body: Bytes) -> Option<Request<Full<Bytes>>> {
-    let (name, value) = authorization_header(key)?;
+fn request(url: &Url, method: &str, body: Bytes) -> Option<Request<Full<Bytes>>> {
     Request::builder()
         .method(method)
         .uri(url.path())
@@ -175,7 +288,6 @@ fn request(url: &Url, method: &str, key: &StoredKey, body: Bytes) -> Option<Requ
             &url[Position::BeforeHost..Position::AfterPort],
         )
         .header(header::ACCEPT_ENCODING, "identity")
-        .header(name, value)
         .body(Full::new(body))
         .ok()
 }

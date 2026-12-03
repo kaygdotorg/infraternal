@@ -12,7 +12,7 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
 };
-use bytes::Bytes;
+use bytes::{Buf as _, Bytes};
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::{HeaderMap, Response, StatusCode, body::Body, header};
 use zeroize::Zeroizing;
@@ -69,11 +69,15 @@ impl Reply {
         {
             return Self::fixed(Outcome::UpstreamFailure);
         }
-        let bytes = collected.to_bytes();
+        // A rejected aggregate can contain the upstream key. Own and wipe
+        // the aggregate we create. Hyper still manages its received frames.
+        let mut frames = collected.aggregate();
+        let mut bytes = Zeroizing::new(vec![0; frames.remaining()]);
+        frames.copy_to_slice(&mut bytes);
         if contains_marker(&bytes, &markers) {
             return Self::fixed(Outcome::UpstreamFailure);
         }
-        let mut response = Response::new(Full::new(bytes));
+        let mut response = Response::new(Full::new(Bytes::from_owner(bytes)));
         *response.status_mut() = parts.status;
         *response.headers_mut() = end_to_end_headers(parts.headers);
         Self { response, outcome }

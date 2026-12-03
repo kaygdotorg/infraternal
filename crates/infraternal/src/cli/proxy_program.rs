@@ -340,33 +340,31 @@ impl ProxyTarget {
         use http_body_util::{BodyExt as _, Full, Limited};
         use hyper::{Request, header};
         use hyper_util::rt::TokioIo;
+        use infraternal_plugin_secrets::proxy_http::{SensitiveHeaderIo, wiping_header};
         tokio::time::timeout(std::time::Duration::from_secs(20), async move {
             let socket =
                 infraternal_plugin_secrets::proxy_tls::connect(self.address, self.pin).await?;
-            let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+            let mut authorization = Zeroizing::new(Vec::with_capacity(scheme.len() + proof.len()));
+            authorization.extend_from_slice(scheme.as_bytes());
+            authorization.extend_from_slice(proof.as_bytes());
+            let value = wiping_header(authorization).map_err(|_| io::ErrorKind::InvalidInput)?;
+            let transport = SensitiveHeaderIo::new(socket, (header::AUTHORIZATION, value));
+            let (mut sender, driver) = hyper::client::conn::http1::Builder::new()
+                .writev(false)
+                .handshake(TokioIo::new(transport))
                 .await
                 .map_err(|_| io::ErrorKind::Other)?;
-            let driver = tokio::spawn(async move {
-                let _ = driver.await;
-            });
             let max_body = if path == "/renew" {
                 128
             } else {
                 infraternal_plugin_secrets::proxy_reply::MAX_REPLY_BYTES
             };
             let result = async {
-                let mut authorization =
-                    Zeroizing::new(Vec::with_capacity(scheme.len() + proof.len()));
-                authorization.extend_from_slice(scheme.as_bytes());
-                authorization.extend_from_slice(proof.as_bytes());
-                let value = infraternal_plugin_secrets::proxy_http::wiping_header(authorization)
-                    .map_err(|_| io::ErrorKind::InvalidInput)?;
                 let mut request = Request::builder()
                     .method(method)
                     .uri(path)
                     .header(header::HOST, self.address.to_string())
                     .header("x-infraternal-grant", self.grant.to_string())
-                    .header(header::AUTHORIZATION, value)
                     .header(header::CONNECTION, "close");
                 if let Some(endpoint) = endpoint {
                     request = request.header("x-infraternal-target", endpoint);
@@ -389,10 +387,13 @@ impl ProxyTarget {
                     .map_err(|_| io::ErrorKind::InvalidData)?
                     .to_bytes();
                 Ok((status, Zeroizing::new(body.to_vec()), classical_tls))
+            };
+            tokio::pin!(result);
+            tokio::select! {
+                biased;
+                reply = &mut result => reply,
+                _ = driver => result.await,
             }
-            .await;
-            driver.abort();
-            result
         })
         .await
         .map_err(|_| io::ErrorKind::TimedOut)?

@@ -9,8 +9,10 @@ use hyper::{Response, StatusCode};
 fn bearer_headers_use_only_the_reviewed_destination() {
     let key = test_key();
     let target = url::Url::parse("https://api.example.com/v1/status").unwrap();
-    let request = request(&target, "POST", &key, Bytes::from_static(b"{}")).unwrap();
-    let injected = request.headers().get(header::AUTHORIZATION).unwrap();
+    let request = request(&target, "POST", Bytes::from_static(b"{}")).unwrap();
+    let (name, injected) = authorization_header(&key).unwrap();
+    assert_eq!(name, header::AUTHORIZATION);
+    assert!(!request.headers().contains_key(header::AUTHORIZATION));
     assert!(injected.is_sensitive());
     assert!(
         injected
@@ -135,7 +137,7 @@ fn review_requires_a_canonical_https_target() {
 
 /// Synthetic high-entropy value, never formatted as a test assertion argument.
 fn test_key() -> StoredKey {
-    let key = crate::VaultKey::generate();
+    let key = crate::VaultKey::generate().unwrap();
     StoredKey {
         injection: Injection::Bearer,
         value: Zeroizing::new(STANDARD.encode(key.as_bytes())),
