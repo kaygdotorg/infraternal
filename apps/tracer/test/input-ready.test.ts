@@ -26,7 +26,11 @@ test("an unconfirmed attachment buffers typing and flushes it once replay confir
     streamId: 1, lastOutSeq: 0n, replayResponseFence: 0n,
     receivedOutSeq: 0n, sessionId: new Uint8Array(16),
     config: { hooks: {}, status: { textContent: "Catching up…" } },
-    conn: { streamAttached: (ready: boolean) => { readiness.push(ready); if (ready) confirmed++; } },
+    conn: {
+      /** The fixture drives reconnection through the stream events below. */
+      retryForInput() {},
+      streamAttached: (ready: boolean) => { readiness.push(ready); if (ready) confirmed++; },
+    },
     sampleRoundTrip: () => {}, startPings: () => {}, setStatus: () => {},
     sendFrame: (_stream: number, frame: WireFrame) => {
       sent.push(frame.type === "Input" ? { ...frame, bytes: frame.bytes.slice() } : frame);
