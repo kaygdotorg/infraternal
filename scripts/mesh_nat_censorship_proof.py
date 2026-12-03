@@ -1070,7 +1070,7 @@ def cut_quic(topology: Topology, members: list, pinger: Pinger, port: int, phase
 
 def cut_direct(
     topology: Topology, members: list, pingers: list[Pinger], targets: list[str],
-    phase_ms: int, case: str, measure_idle: bool,
+    phase_ms: int, case: str, measure_idle: bool, listed: dict,
 ) -> dict:
     """Cut direct UDP after the installed pair has settled, leaving its relay reachable."""
     from mesh_agent_fixture import switch_growth, thread_switches
@@ -1092,6 +1092,8 @@ def cut_direct(
     # Allow the final echo replies and their checks to finish. The passive peer
     # must have no outstanding probe when the cut starts.
     time.sleep(1)
+    if case == "one-way":
+        return one_way_delivery(topology, members, targets[0])
     idle_switches = []
     if measure_idle:
         before = [thread_switches(node.pid) for node in members]
@@ -1107,9 +1109,62 @@ def cut_direct(
         result["returned_to_direct"] = wait_for_direct_again(topology, members, sides, pingers[-1])
         if result["returned_to_direct"]:
             result["second_cut"] = direct_cut_round(topology, members, pingers, targets, sides, case)
+    if case == "failed-replacement" and result["first_reply_ms"] is not None:
+        result["replacement"] = replace_relay_list(members, pingers[-1], listed)
     return {**result, "case": case, "phase_ms": phase_ms,
             "idle_window_s": DIRECT_CUT_IDLE_SECONDS if measure_idle else 0,
             "idle_context_switches": idle_switches}
+
+
+def one_way_delivery(topology: Topology, members: list, target: str) -> dict:
+    """Deliver numbered UDP packets to a receiver that never sends a reply."""
+    receiver = """import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind((sys.argv[1], 18230))
+s.settimeout(1)
+print("ready", flush=True)
+seen = set()
+while True:
+    try:
+        seen.add(int(s.recv(32)))
+    except TimeoutError:
+        break
+print(len(seen))
+"""
+    sender = """import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for sequence in range(80):
+    s.sendto(str(sequence).encode(), (sys.argv[1], 18230))
+    time.sleep(0.05)  # Pace the one-way fixture through several check windows.
+"""
+    with subprocess.Popen(
+        ["ip", "netns", "exec", topology.nodes["B"], "python3", "-c", receiver, target],
+        stdout=subprocess.PIPE, text=True,
+    ) as sink:
+        assert sink.stdout.readline().strip() == "ready"
+        ns(topology.nodes["A"], "python3", "-c", sender, target)
+        received, _ = sink.communicate(timeout=5)
+    notices = 0
+    while select.select([members[0].sock], [], [], 0)[0]:
+        stream, kind, body = members[0].read()
+        notices += (stream, kind) == (0, 0x34) and len(body) == 32
+    return {"case": "one-way", "sent": 80, "received": int(received), "control_wakes": notices,
+            "relayed": [bool(relay_status(node).get("relayed")) for node in members]}
+
+
+def replace_relay_list(members: list, pinger: Pinger, listed: dict) -> dict:
+    """Keep an active relay usable while an invalid list is rejected, then apply a valid list."""
+    member = members[0]
+    # A numeric IPv6 literal resolves without DNS but supplies no IPv4 relay endpoint.
+    member.call("mesh.relays", {"relays": [{"name": "::1", "port": RELAY_PORT}]})
+    # sleep: let the relay runtime finish rejecting the replacement before checking delivery.
+    time.sleep(1)
+    kept = pinger.first_after(time.monotonic(), 2, sent_after=True) is not None
+    active = bool(relay_status(member).get("relayed"))
+    member.call("mesh.relays", listed)
+    replied, _ = wait_for_relay(members, [pinger], time.monotonic(), "coordinator-resumes")
+    return {"kept_working": kept, "kept_relay": active,
+            "valid_list_reply_ms": round(replied[0] * 1000, 3) if replied[0] is not None else None}
 
 
 def direct_cut_round(topology: Topology, members: list, pingers: list[Pinger],
@@ -1347,7 +1402,7 @@ def run_relay_profile(
         if direct_cut_phase_ms is not None:
             row["direct_cut"] = cut_direct(
                 topology, members, pingers, [target, snapshot["addresses"][0]["ipv4"]],
-                direct_cut_phase_ms, direct_case, measure_idle,
+                direct_cut_phase_ms, direct_case, measure_idle, listed,
             )
             return row
         pinger.take()
@@ -1651,6 +1706,18 @@ def outer(args: argparse.Namespace) -> int:
                          for cut in cuts)
             print(json.dumps({"trials": len(cuts), "kept_direct": stable}))
             return int(stable != len(cuts))
+        if args.direct_case == "one-way":
+            stable = sum(cut.get("sent") == cut.get("received") == 80
+                         and cut.get("control_wakes") == 0 and cut.get("relayed") == [False, False]
+                         for cut in cuts)
+            print(json.dumps({"trials": len(cuts), "one_way_direct": stable}))
+            return int(stable != len(cuts))
+        if args.direct_case == "failed-replacement":
+            recovered = sum(replacement.get("kept_working") and replacement.get("kept_relay")
+                            and replacement.get("valid_list_reply_ms") is not None
+                            for cut in cuts if (replacement := cut.get("replacement")))
+            print(json.dumps({"trials": len(cuts), "replacement_recovered": recovered}))
+            return int(recovered != len(cuts))
         if args.direct_case == "second-cut":
             recovered = sum(cut.get("via") == [RELAY_NAME] * 2
                             and cut.get("returned_to_direct")
@@ -1727,6 +1794,7 @@ def main() -> None:
     parser.add_argument("--direct-case", default="one-sided", choices=(
         "one-sided", "two-sided", "one-sided-offline", "two-sided-offline", "loss-jitter",
         "startup-probe-loss", "ingress", "check-only-loss", "coordinator-resumes", "second-cut",
+        "one-way", "failed-replacement",
     ), help="select the traffic direction and coordinator availability for the direct-path proof")
     parser.add_argument("--skip-direct-idle", action="store_true", help="skip the 30 second idle baseline")
     parser.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)
