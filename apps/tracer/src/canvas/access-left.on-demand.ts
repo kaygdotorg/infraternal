@@ -141,9 +141,11 @@ export function createAccessReportInbox(core: CoreScreen, service: AccessReportS
       publish();
       if (fresh.length) core.toast.show({ message: arrivalMessage(fresh), duration: TOAST_MS, dismissible: true, icon: fresh.some((entry) => entry.outcome !== "unchanged") ? ICON_ALERT : ICON_CIRCLE_CHECK });
     } catch (error) {
-      // Not the owner or no session: nothing here is theirs, and asking again cannot change that. Anything else is a
-      // network or server hiccup: keep what is shown and ask again later.
-      if (error instanceof AccessReportError && (error.status === 403 || error.status === 401)) { stopped = true; entries = []; publish(); }
+      if (disposed) return;
+      // The next hint or retry can restore a failed read. A refusal withdraws the list for this reader.
+      if (!(error instanceof AccessReportError) || (error.status !== 401 && error.status !== 403)) throw error;
+      stopped = true;
+      entries = []; publish();
     }
   }, subscribe);
   return {

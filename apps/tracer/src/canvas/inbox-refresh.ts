@@ -4,19 +4,35 @@
 /** Subscribe to list changes and the server's acknowledgement on each connection. */
 export type InboxChanges = (onChange: () => void) => () => void;
 
-/** Connect a list reader to its event source and coalesce overlapping hints without losing the last one. */
+/** Delay before the first failed read is retried. Successful reads restore this delay. */
+const INITIAL_RETRY_MS = 1000;
+/** Keep one pending refresh during a long outage without continually waking the page. */
+const MAX_RETRY_MS = 30_000;
+
+/** Coalesce change hints and keep a failed read pending until it succeeds or the reader stops. */
 export function inboxRefresh(read: () => Promise<void>, subscribe?: InboxChanges) {
   let reading: Promise<void> | undefined;
   let again = false;
   let stopped = false;
-  const refresh = (): Promise<void> => {
-    if (stopped) return Promise.resolve();
+  let retry: number | undefined;
+  let delay = INITIAL_RETRY_MS;
+  const readPending = (): Promise<void> => {
+    if (stopped || retry !== undefined) return Promise.resolve();
     return reading ??= (async () => {
       try {
         do {
           again = false;
           await read();
+          delay = INITIAL_RETRY_MS;
         } while (again && !stopped);
+      } catch {
+        if (!stopped) {
+          retry = window.setTimeout(() => {
+            retry = undefined;
+            void readPending();
+          }, delay);
+          delay = Math.min(delay * 2, MAX_RETRY_MS);
+        }
       } finally {
         reading = undefined;
       }
@@ -25,13 +41,22 @@ export function inboxRefresh(read: () => Promise<void>, subscribe?: InboxChanges
   const invalidate = (): void => {
     if (stopped) return;
     if (reading) again = true;
-    else void refresh();
+    else void readPending();
   };
   // The real server acknowledges after installing its watch. A test double can read its list immediately.
   const off = subscribe?.(invalidate);
   if (!subscribe) invalidate();
   return {
-    refresh,
-    dispose() { stopped = true; off?.(); },
+    /** A direct refresh may run before the retry deadline. Change hints still respect the backoff. */
+    refresh() {
+      window.clearTimeout(retry);
+      retry = undefined;
+      return readPending();
+    },
+    dispose() {
+      stopped = true;
+      window.clearTimeout(retry);
+      off?.();
+    },
   };
 }

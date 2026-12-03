@@ -120,13 +120,11 @@ export function createDevicesWaitingInbox(core: CoreScreen, service: DevicesWait
       waiting = devices.map((device) => ({ device, at: now + device.expires_in * 1000 }));
       publishLive();
     } catch (error) {
-      // Not theirs to approve, or no session: asking again cannot change that. Anything else is a network or server
-      // hiccup: keep what is shown and ask again later.
-      if (error instanceof DevicesWaitingError && (error.status === 401 || error.status === 403) && !disposed) {
-        stopped = true;
-        waiting = [];
-        publishLive();
-      }
+      if (disposed) return;
+      // The next hint or retry can restore a failed read. A refusal withdraws the list for this reader.
+      if (!(error instanceof DevicesWaitingError) || (error.status !== 401 && error.status !== 403)) throw error;
+      stopped = true;
+      waiting = []; publishLive();
     }
   }, subscribe);
   return {

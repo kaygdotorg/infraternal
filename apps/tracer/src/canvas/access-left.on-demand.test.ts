@@ -162,6 +162,45 @@ test("a subscribed Inbox recovers on reconnect and keeps a change during a read"
   expect(subscribed).toBe(false);
 });
 
+test("a transient Inbox read retries on the same subscription and stops after success", async () => {
+  const { core } = fakeCore();
+  let changed = (): void => {};
+  let reads = 0;
+  const scheduled = new Map<number, { run: () => void; delay: number }>();
+  let next = 0;
+  Object.assign(window, {
+    setTimeout(run: () => void, delay: number) { scheduled.set(++next, { run, delay }); return next; },
+    clearTimeout(id: number) { scheduled.delete(id); },
+  });
+  const source = createAccessReportInbox(core, {
+    list: async () => {
+      if (++reads < 3) throw new AccessReportError("Unavailable", 503);
+      return { reports: [entry()], more: 0 };
+    },
+    dismiss: async () => {},
+  }, listener => { changed = listener; return () => {}; });
+  try {
+    changed();
+    await source.refresh();
+    expect(reads).toBe(1);
+    let delay = 0;
+    for (let id = 1; id <= 2; id++) {
+      expect(scheduled.size).toBe(1);
+      const pending = scheduled.get(id)!;
+      expect(pending.delay).toBeGreaterThan(delay);
+      delay = pending.delay;
+      scheduled.delete(id);
+      pending.run();
+      await source.refresh();
+    }
+    expect(reads).toBe(3);
+    expect(published.get("access-left")?.length).toBe(1);
+    expect(scheduled.size).toBe(0);
+  } finally {
+    source.dispose();
+  }
+});
+
 test("a changed report is one line: host first, the sentence as the body, the files and lines as the details", () => {
   const item = accessReportItem(entry(), () => {});
   expect(item.title).toBe("build-01: access left behind");
