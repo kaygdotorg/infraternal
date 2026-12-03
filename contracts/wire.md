@@ -170,7 +170,11 @@ connection whose pass ran out) and the shell keeps running on its machine. The
 server sends it for an attach the rules refuse and for an open attachment that
 a rule change cuts; a node sends it before it drops a direct connection. A
 viewer says that access ended, offers no "new shell" action, and does not
-attach again until the person signs in.
+attach again until the person signs in. When the reason is not the standard
+one, it is a written next step to show as it is: a terminal that started before
+the account it runs as was recorded cannot be checked against the rules, so it
+is refused with "This terminal started before the update, so its access can't be
+confirmed. Open a new terminal on this machine." The code stays 4403.
 
 The embedded infraternal agent sends a complete `Event` on control stream 0
 with `sub_id: 0` and `{"type":"terminal.sessions.snapshot","session_ids":[UUID...]}`

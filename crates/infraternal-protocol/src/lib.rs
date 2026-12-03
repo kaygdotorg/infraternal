@@ -31,6 +31,10 @@ pub const SESSION_GONE_REASON: &str = "session ended";
 pub const CLOSE_ACCESS_ENDED: u16 = 4403;
 /// The reason sent with [`CLOSE_ACCESS_ENDED`].
 pub const ACCESS_ENDED_REASON: &str = "access ended, sign in again";
+/// The reason sent with [`CLOSE_ACCESS_ENDED`] when the rules cannot be applied because
+/// the terminal started before the account it runs as was recorded. It says what to do:
+/// there is nothing to sign in again for, and a new terminal records its account.
+pub const ACCESS_UNCONFIRMED_REASON: &str = "This terminal started before the update, so its access can't be confirmed. Open a new terminal on this machine.";
 
 const MAX_VARINT_BYTES: usize = 5;
 

@@ -21,11 +21,12 @@ use crate::{
     auth::Auth,
     plugins::{Dispatch, PluginRuntime, SocketPlugins},
     stream_close::{
-        AGENT_CONNECTION_DROPPED, AGENT_CONNECTION_REFUSED, AGENT_STREAM_ENDED, ATTACH_REFUSED,
-        ATTACH_UNOWNED, AUTHORITY_UNAVAILABLE, CLIENT_WENT_AWAY, CONNECTION_LIMIT, CREDIT_REFUSED,
-        CloseOwner, CloseReason, CloseRecord, CloseWho, HOST_STREAM_LIMIT, INPUT_QUEUE_FULL,
-        NO_SESSION, PROTOCOL_ERROR, RESUME_REFUSED, StreamCloseLog, TAKEN_OVER,
-        classify_terminal_close, safe_agent_close_reason, safe_websocket_reason,
+        ACCESS_ENDED, ACCESS_UNCONFIRMED, AGENT_CONNECTION_DROPPED, AGENT_CONNECTION_REFUSED,
+        AGENT_STREAM_ENDED, ATTACH_REFUSED, ATTACH_UNOWNED, AUTHORITY_UNAVAILABLE,
+        CLIENT_WENT_AWAY, CONNECTION_LIMIT, CREDIT_REFUSED, CloseOwner, CloseReason, CloseRecord,
+        CloseWho, HOST_STREAM_LIMIT, INPUT_QUEUE_FULL, NO_SESSION, PROTOCOL_ERROR, RESUME_REFUSED,
+        StreamCloseLog, TAKEN_OVER, classify_terminal_close, safe_agent_close_reason,
+        safe_websocket_reason,
     },
 };
 use axum::{
@@ -42,8 +43,9 @@ use bytes::{Bytes, BytesMut};
 use futures_util::{FutureExt, SinkExt, Stream, StreamExt};
 use infraternal_plugin_api::{ActionDef, Operation, Permission, PluginDescriptor, SocketHost};
 use infraternal_protocol::{
-    ACCESS_ENDED_REASON, CLOSE_ACCESS_ENDED, CLOSE_SESSION_GONE, DecodeError, Frame, MAX_FRAME_LEN,
-    SESSION_GONE_REASON, decode_muxed_frame, encode_muxed_frame_into,
+    ACCESS_ENDED_REASON, ACCESS_UNCONFIRMED_REASON, CLOSE_ACCESS_ENDED, CLOSE_SESSION_GONE,
+    DecodeError, Frame, MAX_FRAME_LEN, SESSION_GONE_REASON, decode_muxed_frame,
+    encode_muxed_frame_into,
 };
 use rand::random;
 use serde::Deserialize;
@@ -2502,7 +2504,7 @@ where
                     let gone = if account_refused {
                         Frame::Close {
                             code: CLOSE_ACCESS_ENDED,
-                            reason: ACCESS_ENDED_REASON,
+                            reason: refusal_words(state, session).await,
                         }
                     } else {
                         Frame::Close {
@@ -3524,6 +3526,29 @@ async fn shell_account_verdict(
         .await
 }
 
+/// The words a refused terminal is told: the next step when its account was never
+/// recorded, otherwise that access ended.
+#[cfg(feature = "remote")]
+async fn refusal_words(state: &WebSocketState, session: [u8; 16]) -> &'static str {
+    if state
+        .remote_hosts
+        .grant_keys()
+        .ends()
+        .account_unrecorded(session)
+        .await
+    {
+        ACCESS_UNCONFIRMED_REASON
+    } else {
+        ACCESS_ENDED_REASON
+    }
+}
+
+/// Without remote hosts no terminal is refused for its account.
+#[cfg(not(feature = "remote"))]
+async fn refusal_words(_state: &WebSocketState, _session: [u8; 16]) -> &'static str {
+    ACCESS_ENDED_REASON
+}
+
 /// Without remote hosts no rule revision is ever applied.
 #[cfg(not(feature = "remote"))]
 async fn cut_streams_the_rules_no_longer_allow<K>(
@@ -3567,7 +3592,12 @@ where
         let Some(attachment) = attachments.get(&stream) else {
             continue;
         };
-        let record = attachment.close_record(stream, CloseWho::Server, ATTACH_REFUSED);
+        let mut record = attachment.close_record(stream, CloseWho::Server, ATTACH_REFUSED);
+        record.reason = if refusal_words(state, session).await == ACCESS_UNCONFIRMED_REASON {
+            ACCESS_UNCONFIRMED
+        } else {
+            ACCESS_ENDED
+        };
         close_terminal_stream(
             state,
             TerminalClose {

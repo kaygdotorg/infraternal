@@ -24,7 +24,7 @@ import { selectionColors, THEMES } from "../../../packages/ui/src/themes";
 import { installWrapAwareSelection, type SelectableTerminal } from "./terminal-wrap-selection";
 import { pulseActivity } from "./perf-activity";
 import { PredictiveEcho, type PredictionPosition, type PredictiveEchoState } from "./predictive-echo";
-import { CLOSE_ACCESS_ENDED, CLOSE_SESSION_GONE, type WireFrame } from "../../../packages/protocol/src/codec";
+import { ACCESS_ENDED_REASON, CLOSE_ACCESS_ENDED, CLOSE_SESSION_GONE, type WireFrame } from "../../../packages/protocol/src/codec";
 import { MuxConnection, reconnectDelay, STABLE_CONNECTION_MS, type StreamHandler } from "./connection";
 import { onDemand } from "./on-demand";
 import { captureFocusIntent } from "../../../packages/ui/src/focus-intent";
@@ -1301,7 +1301,7 @@ export class TerminalClient {
         return;
       case "Close":
         if (frame.code === CLOSE_SESSION_GONE) { this.endSession(); return; }
-        if (frame.code === CLOSE_ACCESS_ENDED) { this.endAccess(); return; }
+        if (frame.code === CLOSE_ACCESS_ENDED) { this.endAccess(frame.reason); return; }
         // Every other stream close reattaches by itself, so its status never reads as an ending.
         this.setStatus(reattachReason(frame.reason));
         if (this.ownsConnection) this.conn.forceClose(frame.code, frame.reason);
@@ -1525,7 +1525,7 @@ export class TerminalClient {
    * attaching like {@link endSession}, but say the truth: not that the session ended, and no "open a new shell"
    * action, since the person must sign in again to reach the same shell.
    */
-  private endAccess(): void {
+  private endAccess(reason: string): void {
     if (this.sessionGone || this.closed) return;
     this.sessionGone = true;
     this.cancelStreamRetry();
@@ -1535,7 +1535,13 @@ export class TerminalClient {
     this.attachRequested = false;
     this.staleWatch?.reset();
     this.conn.closeStream(this.streamId);
-    this.setStatus("Access ended, sign in again. The session keeps running on its machine.");
+    // The standard reason keeps the fixed words; any other is a written next step from the server
+    // (a terminal whose access cannot be confirmed), shown as it is.
+    this.setStatus(
+      reason === ACCESS_ENDED_REASON || reason === ""
+        ? "Access ended, sign in again. The session keeps running on its machine."
+        : reason,
+    );
   }
 
   /**

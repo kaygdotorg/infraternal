@@ -15,6 +15,8 @@ export const CLOSE_SESSION_GONE = 4404;
  * claim the session ended (contracts/wire.md §4).
  */
 export const CLOSE_ACCESS_ENDED = 4403;
+/** The reason that comes with {@link CLOSE_ACCESS_ENDED} when access ended; any other reason is a written next step to show as it is. */
+export const ACCESS_ENDED_REASON = "access ended, sign in again";
 const MAX_U32 = 0xffff_ffff;
 const MAX_U64 = 0xffff_ffff_ffff_ffffn;
 const MAX_VARINT_BYTES = 5;

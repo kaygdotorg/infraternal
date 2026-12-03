@@ -275,6 +275,15 @@ impl NodeEnds {
         Some(allows_account(&grant, recorded.flatten().as_deref()))
     }
 
+    /// Whether the shell `session` has no recorded account (no record, or a NULL):
+    /// the case a rule cannot be applied to, which the person is told how to fix.
+    pub(crate) async fn account_unrecorded(&self, session: [u8; 16]) -> bool {
+        matches!(
+            self.shell_account(Uuid::from_bytes(session)).await,
+            Ok(None | Some(None))
+        )
+    }
+
     /// Let the engine renew the end of open connections with `renewals`.
     pub(crate) fn set_renewals(&self, renewals: Renewals) {
         let _ = self.renewals.set(renewals);
