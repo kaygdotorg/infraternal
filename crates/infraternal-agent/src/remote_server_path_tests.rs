@@ -2407,6 +2407,29 @@ async fn watch_https_after_changes_drops_silent_link_at_1s_deadline() {
     );
 }
 
+/// Wait until the client has consumed every server datagram sent before the
+/// server went silent, so a later liveness probe starts from a quiet baseline.
+///
+/// The server sends nothing once its replies are dropped, so the authenticated
+/// frame counters stop changing after the datagrams already queued on the
+/// client socket are read. Each 50 ms tick yields to the endpoint driver on
+/// this single-threaded runtime. The 2 s bound only turns a bug that keeps
+/// frames arriving into a clear failure.
+async fn settle_inbound(connection: &quinn::Connection) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut freshness = remote_quic::PeerFreshness::new(connection);
+        loop {
+            // sleep: one driver turn to read datagrams already queued before the server went silent.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if !freshness.observe_change(connection) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("a silenced server must stop delivering frames");
+}
+
 /// J1552 P1-2: `watch_link_after_changes` drops an unanswered QUIC link at the
 /// concrete 1 s `NETWORK_CHANGE_PING_DEADLINE` (fails if raised to 60 s).
 #[tokio::test]
@@ -2430,6 +2453,18 @@ async fn watch_link_after_changes_drops_silent_quic_link_at_1s_deadline() {
     let silent = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
     let silent_addr = silent.local_addr().unwrap();
     link.path.as_ref().unwrap().use_mesh(silent_addr);
+    // A silent link is silent in both directions. Redirecting only the client
+    // leaves the server live: the client's ACKs now vanish, so the server
+    // retransmits its unacknowledged frames, and any authenticated frame is a
+    // valid answer to the liveness probe. On a busy host such a retransmission
+    // landed inside the 1 s window, the probe passed, and the watcher waited
+    // for a second network change that never came (#754, J1742d).
+    server
+        .dropping
+        .store(true, std::sync::atomic::Ordering::Release);
+    if let Connected::Quic(connection) = &link.connected {
+        settle_inbound(connection).await;
+    }
     let changes = infraternal_plugin_api::network_change::NetworkChanges::new();
     let mut net_rx = changes.subscribe();
     changes.publish(
