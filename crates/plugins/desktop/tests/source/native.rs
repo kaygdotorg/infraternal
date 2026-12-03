@@ -518,7 +518,7 @@ async fn dropped_requester_ends_start_before_the_native_reply() {
     let pair = Pair::new().await;
     let (requester, provider, opening) = pair.lanes(id, 42, Delivery::Reliable).await;
     let serving = tokio::spawn(fixture.bridge.serve(&WIRE, opening, provider));
-    let (mut start, _) = tokio::time::timeout(Duration::from_secs(5), gate.accept())
+    let (start, _) = tokio::time::timeout(Duration::from_secs(5), gate.accept())
         .await
         .unwrap()
         .unwrap();

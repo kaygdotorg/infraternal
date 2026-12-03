@@ -141,6 +141,28 @@ struct Waiting {
     delivery: DeliveryBoundary,
 }
 
+impl Waiting {
+    /// Checks console continuity at picture completion. The first IDR also
+    /// competes with the existing grace deadline in the same transport poll.
+    async fn finish_picture(
+        &self,
+        console: &ConsoleWatch,
+        first: bool,
+        write: impl Future<Output = Result<(), ()>>,
+    ) -> Result<(), ()> {
+        console
+            .while_current(async {
+                if first {
+                    self.delivery.finish_write(write).await
+                } else {
+                    write.await
+                }
+            })
+            .await
+            .ok_or(())?
+    }
+}
+
 /// The terminal decision for the first IDR on this attachment.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FirstPicture {
@@ -945,18 +967,18 @@ async fn send_video(
                     )
                     .map_err(|_| ())?;
                     let write = datagrams.send(&wire);
-                    let first_end =
-                        previous == 0 && (offset as usize + chunk.len()) == video.bytes.len();
-                    console
-                        .while_current(async {
-                            if first_end {
-                                frames.delivery.finish_write(write).await
-                            } else {
-                                write.await
-                            }
-                        })
-                        .await
-                        .ok_or(())??;
+                    if offset as usize + chunk.len() == video.bytes.len() {
+                        frames
+                            .finish_picture(&console, previous == 0, write)
+                            .await?;
+                    } else if index == 0 {
+                        // Gate admission once per picture. While its middle
+                        // fragments are in flight, the owner still watches
+                        // the console and cancels and joins this sender.
+                        console.while_current(write).await.ok_or(())??;
+                    } else {
+                        write.await?;
+                    }
                 }
                 Ok(())
             } else {
@@ -970,17 +992,9 @@ async fn send_video(
                     &mut wire,
                 )
                 .map_err(|_| ())?;
-                let write = lane.send(&wire);
-                console
-                    .while_current(async {
-                        if previous == 0 {
-                            frames.delivery.finish_write(write).await
-                        } else {
-                            write.await
-                        }
-                    })
+                frames
+                    .finish_picture(&console, previous == 0, lane.send(&wire))
                     .await
-                    .ok_or(())?
             }
         };
         tokio::time::timeout(ASSEMBLY_TIMEOUT, send)
