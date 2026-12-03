@@ -141,7 +141,11 @@ struct Paths {
 /// Everything behind the manager's one lock (never held across an `.await`).
 #[derive(Default)]
 struct State {
+    /// The relay list workers can start from after host DNS is ready.
     relays: Vec<RelayEntry>,
+    /// Saved relay intent waits here until Linux can refresh host DNS.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    pending_relays: Option<Vec<RelayEntry>>,
     role: Option<Role>,
     paths: Option<Paths>,
     /// The relay each relayed pair uses now, by pair label, from the paths' events.
@@ -304,7 +308,10 @@ impl RelayManager {
             saved.relays.iter().map(|relay| relay.name.as_str()),
         );
         let state = State {
+            #[cfg(not(all(target_os = "linux", feature = "mesh-dns")))]
             relays: saved.relays.clone(),
+            #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+            pending_relays: (!saved.relays.is_empty()).then(|| saved.relays.clone()),
             ..State::default()
         };
         Self {
@@ -347,27 +354,15 @@ impl RelayManager {
         &self,
         list: &RelayList,
         directory: Option<&std::path::Path>,
-        refresh_dns: impl FnOnce() -> io::Result<()>,
+        refresh_dns: impl FnOnce() -> io::Result<bool>,
     ) -> SetListOutcome {
         let (accepted, serving, websocket) = self.set_role(list, directory);
-        let relays_changed = lock(&self.state).relays != list.relays;
-        let refreshed = if relays_changed {
-            #[cfg(feature = "mesh-dns")]
-            crate::dns_integration::set_protected_relay_hosts(
-                list.relays.iter().map(|relay| relay.name.as_str()),
-            );
-            refresh_dns()
-        } else {
-            Ok(())
-        };
-        if let Err(error) = refreshed {
-            #[cfg(feature = "mesh-dns")]
-            crate::dns_integration::set_protected_relay_hosts(
-                lock(&self.state)
-                    .relays
-                    .iter()
-                    .map(|relay| relay.name.as_str()),
-            );
+        let ready = self.install_relays(&list.relays, refresh_dns);
+        #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+        if !matches!(ready, Ok(true)) {
+            lock(&self.state).pending_relays = Some(list.relays.clone());
+        }
+        if let Err(error) = ready {
             tracing::warn!(%error, "relay: host DNS could not be updated");
             return SetListOutcome {
                 accepted: false,
@@ -375,13 +370,78 @@ impl RelayManager {
                 websocket,
             };
         }
+        SetListOutcome {
+            accepted,
+            serving,
+            websocket,
+        }
+    }
+
+    /// Retries saved or deferred intent on activation. Returns true when it becomes ready.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    pub(super) fn activate_pending(&self, refresh_dns: impl FnOnce() -> io::Result<bool>) -> bool {
+        let pending = lock(&self.state).pending_relays.clone();
+        let Some(pending) = pending else {
+            return false;
+        };
+        match self.install_relays(&pending, refresh_dns) {
+            Ok(ready) => ready,
+            Err(error) => {
+                tracing::warn!(%error, "relay: saved relay names are waiting for host DNS");
+                false
+            }
+        }
+    }
+
+    /// Refreshes protected names under the caller's owner lock before publishing relay intent.
+    /// An inactive node reports that DNS is still pending.
+    fn install_relays(
+        &self,
+        relays: &[RelayEntry],
+        refresh_dns: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        let state = lock(&self.state);
+        let relays_changed = state.relays != relays;
+        #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+        let names_changed = relays_changed
+            || state
+                .pending_relays
+                .as_deref()
+                .is_some_and(|pending| pending != relays);
+        #[cfg(not(all(target_os = "linux", feature = "mesh-dns")))]
+        let names_changed = relays_changed;
+        drop(state);
+        if names_changed {
+            #[cfg(feature = "mesh-dns")]
+            crate::dns_integration::set_protected_relay_hosts(
+                relays.iter().map(|relay| relay.name.as_str()),
+            );
+            match refresh_dns() {
+                Ok(false) if !relays.is_empty() => return Ok(false),
+                Ok(_) => {}
+                Err(error) => {
+                    #[cfg(feature = "mesh-dns")]
+                    crate::dns_integration::set_protected_relay_hosts(
+                        lock(&self.state)
+                            .relays
+                            .iter()
+                            .map(|relay| relay.name.as_str()),
+                    );
+                    return Err(error);
+                }
+            }
+        }
         let mut state = lock(&self.state);
+        #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+        {
+            state.pending_relays = None;
+        }
         // Pairs installed while no relay was listed had no deadline; they get one now.
-        let first_relays = state.relays.is_empty() && !list.relays.is_empty();
+        let first_relays = state.relays.is_empty() && !relays.is_empty();
         if relays_changed {
-            state.relays.clone_from(&list.relays);
+            relays.clone_into(&mut state.relays);
             state.starting = true;
-            if list.relays.is_empty() {
+            if relays.is_empty() {
                 for pair in state.schedule.pairs.values_mut() {
                     pair.relayed = None;
                 }
@@ -408,11 +468,7 @@ impl RelayManager {
         for (node, generation, wait) in pending {
             self.deadline(node, generation, wait);
         }
-        SetListOutcome {
-            accepted,
-            serving,
-            websocket,
-        }
+        Ok(true)
     }
 
     /// Stop pair paths after the node removes its mesh interface and private key.
@@ -425,6 +481,13 @@ impl RelayManager {
             state.schedule.pairs.clear();
             state.active.clear();
             state.direct_answers = None;
+            #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+            {
+                let relays = std::mem::take(&mut state.relays);
+                if state.pending_relays.is_none() && !relays.is_empty() {
+                    state.pending_relays = Some(relays);
+                }
+            }
             state.paths.take().map(|paths| paths.running)
         };
         if let Some(paths) = paths {
@@ -823,11 +886,45 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
         state: state.clone(),
         generation,
     };
-    let old = lock(&state).paths.take();
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    if relays.iter().any(|relay| relay.addresses.is_empty()) {
+        // Recheck before native lookup even if the engine restarted under this manager.
+        let mut node_owner = lock(&owner);
+        {
+            let state = lock(&state);
+            if state.paths_generation != generation || state.relays != relays {
+                return;
+            }
+        }
+        let ready = node_owner.node().ok().is_some_and(|node| {
+            node.refresh_dns()
+                .inspect_err(|error| tracing::warn!(%error, "relay: host DNS is not ready"))
+                .unwrap_or(false)
+        });
+        if !ready {
+            let mut state = lock(&state);
+            if state.pending_relays.is_none() {
+                state.pending_relays = Some(relays);
+            }
+            state.relays.clear();
+            return;
+        }
+    }
+    let old = {
+        let mut state = lock(&state);
+        if state.paths_generation != generation || state.relays != relays {
+            return;
+        }
+        state.paths.take()
+    };
     if let Some(old) = old {
         old.running.shutdown(relays.is_empty()).await;
     }
-    if relays.is_empty() {
+    let obsolete = {
+        let state = lock(&state);
+        state.paths_generation != generation || state.relays != relays
+    };
+    if relays.is_empty() || obsolete {
         return;
     }
     let specs = resolve(&relays).await;

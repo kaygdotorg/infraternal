@@ -4229,14 +4229,15 @@ impl Node {
     }
 
     #[cfg(all(feature = "mesh-dns", feature = "relay", target_os = "linux"))]
-    /// Re-evaluates host split DNS against the current protected server and relay host names (#580).
-    pub(crate) fn refresh_dns(&mut self) -> io::Result<()> {
+    /// Re-evaluates host split DNS for protected names. An inactive view is still pending (#580).
+    pub(crate) fn refresh_dns(&mut self) -> io::Result<bool> {
         #[cfg(test)]
         crate::dns_integration::note_dns_refresh();
-        let Some(config) = self.config.as_ref() else {
-            return Ok(());
+        let Some(config) = self.config.as_ref().filter(|_| self.active()) else {
+            return Ok(false);
         };
-        self.publish_dns(crate::dns::Records::from_config(config)?, true)
+        self.publish_dns(crate::dns::Records::from_config(config)?, true)?;
+        Ok(true)
     }
     fn finish_connection_cleanup(&mut self) -> io::Result<()> {
         if self.connection_cleanup_pending {
