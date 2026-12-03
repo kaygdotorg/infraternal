@@ -180,6 +180,7 @@ fn an_unknown_command_is_a_usage_envelope_that_does_not_echo_odd_input() {
     envelopes("unknown command", &output);
 }
 
+/// Mesh commands report an unavailable agent and offer an explicit state path when useful.
 #[cfg(all(feature = "plugin-mesh", feature = "plugin-agent", target_os = "linux"))]
 #[test]
 fn component_commands_fail_in_the_envelope_when_the_agent_is_not_there() {

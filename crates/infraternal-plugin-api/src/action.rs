@@ -228,6 +228,7 @@ impl JsonSchema {
         }
     }
 
+    /// Reject fields that do not match this schema type and check every nested schema.
     fn validate(&self) -> Result<(), RegistryError> {
         match self.schema_type {
             JsonSchemaType::Object => {

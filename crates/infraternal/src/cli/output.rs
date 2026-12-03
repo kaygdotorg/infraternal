@@ -1392,6 +1392,7 @@ mod tests {
         );
     }
 
+    /// Every registered output schema accepts a representative reply in its own protocol.
     #[test]
     fn registered_action_output_schemas_accept_typed_json_envelopes() {
         let registry = crate::cli::actions::registry().expect("action metadata");
@@ -1472,6 +1473,7 @@ mod tests {
         }
     }
 
+    /// Check the schema constraints used by the registry-wide reply fixtures.
     fn matches_schema(schema: &JsonSchema, value: &serde_json::Value) -> bool {
         match schema.schema_type {
             JsonSchemaType::Any => true,

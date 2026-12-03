@@ -357,6 +357,7 @@ fn long_about<'a>(
     about
 }
 
+/// Set the argument parser and help label from the declared input schema.
 fn input_argument(name: &str, schema: &JsonSchema, required: bool, visible: bool) -> Arg {
     let long_name = name.replace('_', "-");
     let mut argument = Arg::new(name.to_owned())

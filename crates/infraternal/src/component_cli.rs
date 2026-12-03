@@ -321,6 +321,7 @@ pub(crate) fn add_cli_values(
     Ok(())
 }
 
+/// Parse an argument as its declared JSON value and reject the wrong top-level shape.
 fn parse_cli_value(schema: &JsonSchema, value: &str) -> io::Result<Value> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, Cause::BadInput);
     match schema.schema_type {

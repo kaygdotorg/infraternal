@@ -191,6 +191,7 @@ fn render_inputs(output: &mut String, action: &ActionDefinition) {
     output.push('\n');
 }
 
+/// Give readers a short label for a value or an array's item type.
 fn schema_type(schema: &JsonSchema) -> String {
     match schema.schema_type {
         JsonSchemaType::Any => "JSON value".to_owned(),

@@ -81,6 +81,7 @@ pub(super) fn actions() -> Vec<ActionDefinition> {
     }).collect()
 }
 
+/// Describe the verb's success data and any target suggestion returned on a miss.
 fn output_schema(verb: &str) -> JsonSchema {
     let row = || {
         JsonSchema::object(
