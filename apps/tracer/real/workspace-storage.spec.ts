@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { expect, test } from "playwright/test";
 import type { MuxConnection } from "../src/connection";
 import { enrol } from "./layout-devices";
+import { watchLayout } from "./layout-observer";
 import { startRealServer } from "./server";
 
 /** Load the production transport as a test-only module without a product hook. */
@@ -18,7 +19,7 @@ test("a full-size workspace save and restore leave the real terminal live", asyn
   const context = await browser.newContext({ ignoreHTTPSErrors: true, serviceWorkers: "block" });
   try {
     await context.route("**" + moduleUrl, (route) => route.fulfill({ contentType: "text/javascript", body: bundle }));
-    const page = await context.newPage();
+    const page = watchLayout(await context.newPage());
     await enrol(page, server);
     /** Only the fixture's real attachment supplies a terminal session. */
     const terminal = () => server.bridges.flatMap((bridge) => [...bridge.attached.values()].flat());
