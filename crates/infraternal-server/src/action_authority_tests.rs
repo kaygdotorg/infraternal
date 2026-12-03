@@ -101,7 +101,7 @@ async fn key(
         pool: pool.clone(),
         surface: Surface::Cli,
         caller: Caller::Key {
-            auth: auth.clone(),
+            auth: Box::new(auth.clone()),
             person: claimed.into(),
             key_hash: hash.into(),
         },

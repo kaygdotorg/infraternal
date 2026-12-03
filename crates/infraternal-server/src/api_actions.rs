@@ -733,7 +733,7 @@ async fn governed_action(
             pool: api.pool.clone(),
             surface,
             caller: Caller::Key {
-                auth: api.guard.auth.clone(),
+                auth: Box::new(api.guard.auth.clone()),
                 person: person_id.clone(),
                 key_hash: key_id.clone(),
             },

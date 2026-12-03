@@ -1,7 +1,7 @@
 //! Sends registered CLI actions to their signed-in server over bearer-only HTTPS [16][202][303].
 
 use crate::{
-    cli::output::{CommandResult, CommandState, Exit, RenderOptions, emit, print_progress},
+    cli::output::{CommandResult, CommandState, Exit, RenderOptions, emit},
     sign_in,
 };
 use clap::ArgMatches;
