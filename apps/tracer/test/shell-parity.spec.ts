@@ -138,9 +138,10 @@ for (const width of [390, 1440]) {
     const gap = await page.locator(".ui-sp .ui-row-card:visible:has(.cl-colour-dot)").first().evaluate((card) => {
       const mark = card.querySelector(".cl-colour-modes")!.getBoundingClientRect();
       const row = card.querySelector(".ui-sp-row")!;
-      return { end: row.getBoundingClientRect().right - mark.right, pad: Number.parseFloat(getComputedStyle(row).paddingLeft) };
+      const box = (node: Element): string => { const r = node.getBoundingClientRect(); return `${node.className} ${Math.round(r.left)}..${Math.round(r.right)}`; };
+      return { end: row.getBoundingClientRect().right - mark.right, pad: Number.parseFloat(getComputedStyle(row).paddingLeft), where: [row, ...row.children].map(box).join(" | ") };
     });
-    expect(Math.abs(gap.end - gap.pad)).toBeLessThanOrEqual(1);
+    expect(Math.abs(gap.end - gap.pad), gap.where).toBeLessThanOrEqual(1);
   });
 }
 
@@ -161,6 +162,8 @@ function topBand(page: Page): Promise<{ h1: string; pill: string; place: string 
 
 for (const width of [1100, 1440]) {
   test(`an information page has its heading under the pill, a page that is worked in has none, at ${width} (D432)`, async ({ page }) => {
+    // Seven pages are opened one after the other, each one a full load: more than the default 30 s on a shared build VM.
+    test.setTimeout(150_000);
     for (const hash of ["#/mesh", "#/mesh/nodes/1", "#/mesh/access-rules", "#/settings/themes", "#/settings/layout", "#/settings/connection", "#/settings/developer"]) {
       await open(page, width, hash);
       await expect.poll(async () => (await topBand(page)).h1, hash).not.toBe("");

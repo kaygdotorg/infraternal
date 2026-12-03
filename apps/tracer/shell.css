@@ -325,6 +325,8 @@
 .sh-root .ui-setting .ui-tabs-capsule { top: var(--sh-space-2); bottom: var(--sh-space-2); }
 /* A changed switch shows its state; no undo button stands beside it, and no tick beside a chosen theme (owner, 2026-12-02). */
 .sh-root :is(.ui-setting-reset, .ui-theme[data-selected] .ui-theme-tick, .ui-sp-tick, .ui-theme-meta) { display: none; }
+/* The ticks are not drawn, so the column they would take at a row's end is not kept either: a colour row's circles end where every other row's values do. */
+.sh-root .ui-sp[data-ticks] { --ui-sp-end: 0px; }
 .sh-root .ui-theme-strip { padding-top: var(--sh-space-4); }
 .sh-root .ui-setting[data-found] { animation-duration: 300ms; }
 @media (pointer: coarse) { .sh-root .ui-row-card > .ui-setting { min-height: var(--sh-row-two); } }
