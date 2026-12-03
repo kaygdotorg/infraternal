@@ -6,7 +6,7 @@ use super::*;
 #[test]
 fn credential_resolves_one_key_for_the_named_program() {
     let grant = test_grant(None);
-    let authority = Authority::new();
+    let authority = Authority::new().unwrap();
     let caller = peer(1);
     let credential = authority.renew(&grant, caller, &test_key(), 100).unwrap();
     assert_eq!(
@@ -31,7 +31,7 @@ fn an_invalid_account_name_cannot_be_approved() {
 #[test]
 fn refuses_wrong_node_and_same_node() {
     let grant = test_grant(None);
-    let authority = Authority::new();
+    let authority = Authority::new().unwrap();
     let credential = authority.renew(&grant, peer(1), &test_key(), 100).unwrap();
     for node in [2, 3] {
         assert_eq!(
@@ -50,9 +50,9 @@ fn refuses_wrong_node_and_same_node() {
 /// A different account on the same node cannot renew a grant with its own proof.
 #[test]
 fn renewal_requires_the_approved_program_key() {
-    let authority = Authority::new();
-    let enrollment = RenewalKey::generate();
-    let wrong_proof = RenewalKey::generate();
+    let authority = Authority::new().unwrap();
+    let enrollment = RenewalKey::generate().unwrap();
+    let wrong_proof = RenewalKey::generate().unwrap();
     let mut grant = test_grant(None);
     grant.scope.renewal_verifier = enrollment.verifier();
     let caller = peer(1);
@@ -67,7 +67,7 @@ fn renewal_requires_the_approved_program_key() {
 #[test]
 fn refuses_a_program_node_that_holds_the_proxy_role() {
     let grant = test_grant(None);
-    let authority = Authority::new();
+    let authority = Authority::new().unwrap();
     let credential = authority.renew(&grant, peer(1), &test_key(), 100).unwrap();
     let own_role = MeshPeer {
         node: 1,
@@ -86,7 +86,7 @@ fn refuses_a_program_node_that_holds_the_proxy_role() {
 /// An open-ended grant renews short credentials without extending a finite grant.
 #[test]
 fn standing_grants_renew_and_finite_grants_expire() {
-    let authority = Authority::new();
+    let authority = Authority::new().unwrap();
     let caller = peer(1);
     let grant = test_grant(None);
     let first = authority.renew(&grant, caller, &test_key(), 100).unwrap();
@@ -120,7 +120,7 @@ fn standing_grants_renew_and_finite_grants_expire() {
 #[test]
 fn revocation_stops_use_and_renewal() {
     let grant = test_grant(None);
-    let authority = Authority::new();
+    let authority = Authority::new().unwrap();
     let caller = peer(1);
     let credential = authority.renew(&grant, caller, &test_key(), 100).unwrap();
     grant.revoke();
@@ -138,7 +138,7 @@ fn revocation_stops_use_and_renewal() {
 #[test]
 fn credential_cannot_be_reused_on_a_replacement_grant() {
     let grant = test_grant(None);
-    let authority = Authority::new();
+    let authority = Authority::new().unwrap();
     let caller = peer(1);
     let credential = authority.renew(&grant, caller, &test_key(), 100).unwrap();
     for scope in [
@@ -162,7 +162,7 @@ fn credential_cannot_be_reused_on_a_replacement_grant() {
 /// A credential received over the mesh must carry a valid tag and deadline.
 #[test]
 fn wire_credential_cannot_change_its_authenticated_deadline() {
-    let authority = Authority::new();
+    let authority = Authority::new().unwrap();
     let grant = test_grant(None);
     let caller = peer(1);
     let issued = authority.renew(&grant, caller, &test_key(), 100).unwrap();

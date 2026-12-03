@@ -50,7 +50,7 @@ async fn allow_once_cannot_be_spent_after_bearer_renewal() {
         )
         .unwrap();
     let proxy = CredentialProxy::new(7, vault, scratch.path().join("audit.jsonl")).unwrap();
-    let proof = RenewalKey::generate();
+    let proof = RenewalKey::generate().unwrap();
     let caller = MeshPeer {
         node: 1,
         credential_proxy: false,
@@ -300,7 +300,7 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
             now().unwrap(),
         )
         .unwrap();
-    let program_key = RenewalKey::generate();
+    let program_key = RenewalKey::generate().unwrap();
     let grant = Grant::from_approval(GrantScope {
         id: [5; 16],
         proxy_node: 7,
@@ -433,7 +433,7 @@ async fn request_latency_fixture() {
             now().unwrap(),
         )
         .unwrap();
-    let enrollment = RenewalKey::generate();
+    let enrollment = RenewalKey::generate().unwrap();
     let grant = Grant::from_approval(GrantScope {
         id: [3; 16],
         proxy_node: 7,
@@ -544,7 +544,7 @@ async fn request_latency_fixture() {
             .unwrap();
         let warm = start.elapsed().as_micros();
         let row = AuditRow {
-            request: rand::random(),
+            request: crate::os_random::array().unwrap(),
             uid: 4,
             account_name: "ci-bot".into(),
             node_name: "build-01".into(),

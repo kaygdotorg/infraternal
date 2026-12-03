@@ -97,7 +97,7 @@ fn identity(matches: &ArgMatches) -> io::Result<Value> {
         .get_one::<String>("proof_file")
         .ok_or(io::ErrorKind::InvalidInput)?;
     let uid = nix::unistd::Uid::effective().as_raw();
-    let proof = RenewalKey::generate();
+    let proof = RenewalKey::generate()?;
     let mut identity = OpenOptions::new()
         .write(true)
         .create_new(true)

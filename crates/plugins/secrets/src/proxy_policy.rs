@@ -5,8 +5,8 @@
 //! entry owns the one host policy.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use rand::Rng as _;
 use ring::hmac;
+use std::io;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
@@ -198,11 +198,13 @@ pub struct RenewalKey(Zeroizing<[u8; 32]>);
 
 impl RenewalKey {
     /// Generate a fresh account enrollment proof.
-    #[must_use]
-    pub fn generate() -> Self {
+    ///
+    /// # Errors
+    /// Returns an error if the operating system cannot supply random bytes.
+    pub fn generate() -> io::Result<Self> {
         let mut proof = Zeroizing::new([0; 32]);
-        rand::rng().fill_bytes(proof.as_mut());
-        Self(proof)
+        crate::os_random::fill(proof.as_mut()).map_err(|_| io::ErrorKind::Other)?;
+        Ok(Self(proof))
     }
 
     /// Take the account's proof from private storage or an authenticated request.
@@ -618,20 +620,15 @@ pub struct Authority {
     key: Zeroizing<[u8; 32]>,
 }
 
-impl Default for Authority {
-    /// Start an authority with a fresh process key.
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Authority {
     /// Start an authority for the current proxy process.
-    #[must_use]
-    pub fn new() -> Self {
+    ///
+    /// # Errors
+    /// Returns an error if the operating system cannot supply the process key.
+    pub fn new() -> io::Result<Self> {
         let mut key = Zeroizing::new([0; 32]);
-        rand::rng().fill_bytes(key.as_mut());
-        Self { key }
+        crate::os_random::fill(key.as_mut()).map_err(|_| io::ErrorKind::Other)?;
+        Ok(Self { key })
     }
 
     /// Issue a short credential following an authenticated account renewal.

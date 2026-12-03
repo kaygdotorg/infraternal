@@ -2614,7 +2614,6 @@ dependencies = [
  "memchr",
  "nix 0.32.0",
  "openssl",
- "rand 0.10.4",
  "ring",
  "rustls",
  "serde",

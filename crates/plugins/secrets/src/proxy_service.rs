@@ -299,7 +299,7 @@ impl CredentialProxy {
     pub fn new(node: u64, vault: ProxyVault, audit_path: PathBuf) -> io::Result<Self> {
         Ok(Self {
             node,
-            authority: Authority::new(),
+            authority: Authority::new()?,
             vault: Arc::new(vault),
             client: Client::new().map_err(|_| io::Error::other("proxy TLS unavailable"))?,
             audit: Arc::new(Audit::open(audit_path)?),
@@ -360,10 +360,13 @@ impl CredentialProxy {
         let Ok(time) = now() else {
             return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
         };
+        let Ok(request_id) = crate::os_random::array() else {
+            return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
+        };
         let endpoint = HttpsEndpoint::new(request.destination.clone());
         let origin = endpoint.as_ref().and_then(HttpsEndpoint::origin);
         let mut audit = AuditRow {
-            request: rand::random(),
+            request: request_id,
             uid: grant.account().uid,
             account_name: grant.account().name.clone(),
             node_name: grant.account().node_name.clone(),
@@ -525,7 +528,7 @@ pub(crate) fn audit_mode_change(
 ) -> io::Result<()> {
     let log = Audit::open(path)?;
     let mut row = AuditRow {
-        request: rand::random(),
+        request: crate::os_random::array().map_err(|_| io::ErrorKind::Other)?,
         uid: 0,
         account_name: "operator".to_owned(),
         node_name: String::new(),
