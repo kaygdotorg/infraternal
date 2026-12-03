@@ -75,7 +75,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 futures-util = "0.3"
 # Both mesh crates use the same pinned engine and ring backend (D289, D352).
-gotatun = { version = "0.10.3", git = "https://github.com/kaygdotorg/gotatun", rev = "e662387100ac49bced8561a4b283d5c40cb26bcf", default-features = false, features = ["device", "ring"] }
+gotatun = { version = "0.10.3", git = "https://github.com/kaygdotorg/gotatun", rev = "cfb799f3609bbe9611ce0c692b4eb653d2ca5652", default-features = false, features = ["device", "ring"] }
 # Secrets plugin KDBX 4.1 engine pinned to our hardened fork (D405, #609).
 keepass = { version = "=0.0.0-placeholder-version", git = "https://github.com/kaygdotorg/keepass-rs", rev = "3a1a0337ab1937ec894fc0088218147f2936a627", features = ["save_kdbx4"] }
 hickory-proto = { version = "=0.26.3", default-features = false, features = ["std"] }
