@@ -1183,12 +1183,16 @@ def block_startup_probes(namespace: str) -> None:
     }""")
 
 
-def startup_without_flap(members: list, pinger: Pinger) -> dict:
-    """Look for a reply after the early probe could expire, inside the install grace."""
-    reply = pinger.first_after(time.monotonic() + 1.25, 2, sent_after=True)
+def startup_without_flap(namespace: str, members: list, pinger: Pinger, applied: float) -> dict:
+    """Prove startup traffic works without a probe before the install deadline."""
+    reply = pinger.first_after(applied + 2, 2, sent_after=True)
+    rules = json.loads(ns(namespace, "nft", "-j", "list", "table", "ip", "startup_probe_loss"))
+    dropped = sum(expr["counter"]["packets"] for item in rules["nftables"]
+                  for expr in item.get("rule", {}).get("expr", []) if "counter" in expr)
     reasons = [[pair.get("because") for pair in relay_status(node).get("relayed", [])]
                for node in members]
-    return {"case": "startup-probe-loss", "direct_reply": reply is not None, "reasons": reasons}
+    return {"case": "startup-probe-loss", "direct_reply": reply is not None,
+            "blocked_probes": dropped, "reasons": reasons}
 
 
 def run_relay_profile(
@@ -1308,7 +1312,7 @@ def run_relay_profile(
             row["quic_cut"] = cut_quic(topology, members, pinger, served["serving"], cut_phase_ms)
             return row
         if direct_case == "startup-probe-loss":
-            row["direct_cut"] = startup_without_flap(members, pinger)
+            row["direct_cut"] = startup_without_flap(topology.nodes["A"], members, pinger, applied)
             return row
         if direct_cut_phase_ms is not None:
             row["direct_cut"] = cut_direct(
@@ -1598,7 +1602,8 @@ def outer(args: argparse.Namespace) -> int:
     if args.direct_cuts:
         cuts = [row.get("direct_cut") or {} for row in rows]
         if args.direct_case == "startup-probe-loss":
-            stable = sum(cut.get("direct_reply") is True and cut.get("reasons") == [[], []]
+            stable = sum(cut.get("direct_reply") is True and cut.get("blocked_probes") == 0
+                         and cut.get("reasons") == [[], []]
                          for cut in cuts)
             print(json.dumps({"trials": len(cuts), "kept_direct_during_startup": stable}))
             return int(stable != len(cuts))

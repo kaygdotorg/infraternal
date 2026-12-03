@@ -684,6 +684,14 @@ impl RelayManager {
             // sleep: this pair's one deadline.
             tokio::time::sleep(wait).await;
             judge(&owner, &state, node, generation, None).await;
+            if let Some(pair) = lock(&state)
+                .schedule
+                .pairs
+                .get_mut(&node)
+                .filter(|pair| pair.generation == generation)
+            {
+                pair.install_grace_elapsed = true;
+            }
         });
     }
 
@@ -1368,6 +1376,7 @@ mod tests {
                 side_port: false,
             },
             installed: SystemTime::now(),
+            install_grace_elapsed: false,
             relayed,
             generation,
         }
@@ -1582,6 +1591,7 @@ mod mesh_down_review_tests {
                         side_port: false,
                     },
                     installed: SystemTime::now(),
+                    install_grace_elapsed: false,
                     relayed: Some(Reason::NoHandshake),
                     generation: 3,
                 },

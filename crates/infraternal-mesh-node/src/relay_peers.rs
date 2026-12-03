@@ -43,6 +43,8 @@ pub struct Pair {
     pub peer: Peer,
     /// When that configuration was installed; a later handshake proves the direct path.
     pub installed: SystemTime,
+    /// The one-shot install deadline has made its initial path decision for this generation.
+    pub install_grace_elapsed: bool,
     /// Set once the pair is relayed, with the reason.
     pub relayed: Option<Reason>,
     /// Bumped on every reinstall, so a stale deadline task does nothing.
@@ -137,6 +139,7 @@ impl Schedule {
                 Pair {
                     peer: peer.clone(),
                     installed: started,
+                    install_grace_elapsed: false,
                     relayed: None,
                     generation,
                 },

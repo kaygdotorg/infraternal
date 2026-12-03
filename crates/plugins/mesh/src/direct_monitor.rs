@@ -142,7 +142,7 @@ async fn watch(
     }
 }
 
-/// Read the current endpoint from the engine, including endpoints learned by roaming.
+/// After the install deadline, check the current endpoint, including endpoints learned by roaming.
 fn begin(
     owner: &Arc<Mutex<Owner>>,
     state: &Arc<Mutex<State>>,
@@ -152,7 +152,10 @@ fn begin(
     let generation = {
         let state = lock(state);
         let pair = state.schedule.pairs.get(&node)?;
-        if pair.relayed.is_some() || state.attaching.contains_key(&node) || state.relays.is_empty()
+        if !pair.install_grace_elapsed
+            || pair.relayed.is_some()
+            || state.attaching.contains_key(&node)
+            || state.relays.is_empty()
         {
             return None;
         }

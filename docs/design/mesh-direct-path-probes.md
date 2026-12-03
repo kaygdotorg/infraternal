@@ -90,7 +90,10 @@ relay manager. The observer uses a kernel rate limit and copies metadata only.
 No packet bytes leave the kernel through this observer. Both Linux engines use
 the same trigger. WireGuard keepalives do not pass through it.
 
-Outbound data starts a same-port probe with a random challenge. Three copies
+After the existing 5.5-second install grace, outbound data can start a
+same-port probe with a random challenge. The install deadline makes the first
+path decision and enables later traffic to trigger checks. It sends no probe
+on its own. Three copies
 share one challenge and one 800 ms deadline. A reply must match the challenge
 and the endpoint. Only pending probes set a deadline. The existing userspace
 probe handler answers on GotaTun. The kernel engine answers via its filtered
