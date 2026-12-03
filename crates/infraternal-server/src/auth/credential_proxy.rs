@@ -172,7 +172,7 @@ impl Auth {
         if scope.proxy_identity.as_deref() != Some(identity.as_str()) {
             return Err(Error::Denied);
         }
-        let generation = bump_generation(&mut tx, row.get("proxy_node")).await?;
+        bump_generation(&mut tx, row.get("proxy_node")).await?;
         scope.host_approval = host_approval.clone();
         scope.device_approval = Some(device_approval);
         if host_approval.is_none() {
