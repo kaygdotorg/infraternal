@@ -1888,14 +1888,11 @@ async fn bootstrap_retirement_ends_linked_console_sign_in() {
     let abandoned = owned_host(&f).await;
     let unfinished = owned_host(&f).await;
     for host in [abandoned, unfinished] {
-        sqlx::query(
-            "INSERT INTO remote_bootstrap_retirement_intents(host_id,owner_id,created_at) VALUES(?,?,1)",
-        )
-        .bind(host.as_bytes().as_slice())
-        .bind(&f.user)
-        .execute(&f.auth.pool)
-        .await
-        .unwrap();
+        sqlx::query("INSERT INTO remote_bootstrap_retirement_intents(host_id) VALUES(?)")
+            .bind(host.as_bytes().as_slice())
+            .execute(&f.auth.pool)
+            .await
+            .unwrap();
     }
     let tok_abandoned = redeem_native_console(&mut f, Some(abandoned)).await.unwrap();
     let tok_unfinished = redeem_native_console(&mut f, Some(unfinished)).await.unwrap();
@@ -1932,6 +1929,18 @@ async fn forget_unreachable_host_ends_linked_console_sign_in() {
     )
     .bind(host.as_bytes().as_slice())
     .bind(&f.user)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO remote_certificates(fingerprint,host_id,issuer_fingerprint,public_key,execution_uid,not_before,not_after,issued_at) \
+         VALUES(?,?,?,?,0,1,?,1)",
+    )
+    .bind([7_u8; 32].as_slice())
+    .bind(host.as_bytes().as_slice())
+    .bind([8_u8; 32].as_slice())
+    .bind([9_u8; 32].as_slice())
+    .bind(NOW + 1000)
     .execute(&f.auth.pool)
     .await
     .unwrap();
