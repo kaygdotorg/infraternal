@@ -4335,8 +4335,8 @@ mod tests {
         )
         .expect("TUN stand-in");
         let health = Arc::new(Health::default());
-        let primary: SocketAddr = "198.51.100.10:51820".parse().expect("primary endpoint");
-        let candidate: SocketAddr = "203.0.113.10:51820".parse().expect("candidate address");
+        let (_primary_socket, primary) = black_hole();
+        let (_candidate_socket, candidate) = black_hole();
         let mut config = one_peer_config(Some(primary));
         config
             .peers
