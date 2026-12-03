@@ -581,11 +581,11 @@ async fn key_activity_prune_handles_out_of_order_rows_and_reused_ids() {
         .prune_key_activity(NOW + 91 * 86_400, usize::MAX)
         .await
         .unwrap();
-    assert!(audit_resources(&f.auth.pool).await.is_empty());
+    assert_eq!(audit_resources(&f.auth.pool).await, Vec::<String>::new());
     // The table emptied; new rows reuse low ids and are still pruned.
     audit_row(&f.auth.pool, &f.user, "keys.revoke", "reused", old).await;
     f.auth.prune_key_activity(NOW, usize::MAX).await.unwrap();
-    assert!(audit_resources(&f.auth.pool).await.is_empty());
+    assert_eq!(audit_resources(&f.auth.pool).await, Vec::<String>::new());
 }
 
 /// Random orders of old and recent rows: a recent row is never deleted, and every key row
@@ -602,10 +602,10 @@ async fn key_activity_prune_never_deletes_a_recent_row() {
         let mut rows = Vec::new();
         for i in 0..700 {
             seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let recent = (seed >> 33) % 20 == 0 && i > 300 || i > 600;
-            let key = (seed >> 40) % 3 != 0;
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let recent = (seed >> 33).is_multiple_of(20) && i > 300 || i > 600;
+            let key = !(seed >> 40).is_multiple_of(3);
             let at = if recent { NOW - 5 } else { NOW - 91 * 86_400 };
             let action = if key { "keys.list" } else { "mesh.node.name" };
             audit_row(&f.auth.pool, &f.user, action, &format!("r{i}"), at).await;
@@ -804,7 +804,7 @@ async fn a_dropped_prune_releases_the_running_flag() {
             .load(std::sync::atomic::Ordering::Acquire)
     );
     assert!(!f.auth.prune_key_activity(NOW, usize::MAX).await.unwrap());
-    assert!(audit_resources(&f.auth.pool).await.is_empty());
+    assert_eq!(audit_resources(&f.auth.pool).await, Vec::<String>::new());
 }
 
 /// Another session lookup honors the process floor, and one actor cannot fill the review table.
