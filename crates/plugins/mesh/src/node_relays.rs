@@ -31,17 +31,19 @@ use crate::{
     policy::model::NodeId,
     relay_list::{RelayEntry, RelayList},
     relay_path::{
-        self, EndpointUpdater, Event, RelayPaths, RelaySpec, RouteMtuUpdater, TcpFallback,
-        resolve_relays as resolve,
+        self, DirectMove, EndpointUpdater, Event, RelayPaths, RelaySpec, RouteMtuUpdater,
+        TcpFallback, resolve_relays as resolve,
     },
 };
 #[cfg(test)]
 use infraternal_mesh_node::relay_peers::Pair;
 use infraternal_mesh_node::{
     candidate_walks::active_peer_key as active_key,
+    direct_probe::Answer,
     peer_stats::CounterMap,
     relay_peers::{GRACE, Reason, Schedule, label},
 };
+use infraternal_plugin_api::network_change::NetworkChanges;
 use infraternal_plugin_relay::{
     relay::{Admission, Limits, Relay},
     stream::OpenCarrier,
@@ -92,6 +94,7 @@ pub fn set_credentials(source: CredentialSource) {
 /// with `test-support` (never shipped) reads one from the PEM files the proof names in
 /// `INFRATERNAL_TEST_RELAY_HOST_LEAF` (certificate then key) and `INFRATERNAL_TEST_RELAY_CA`.
 #[cfg(feature = "test-support")]
+#[must_use]
 pub fn test_credentials(websocket: Option<OpenCarrier>) -> Option<CredentialSource> {
     let leaf = std::env::var_os("INFRATERNAL_TEST_RELAY_HOST_LEAF")?;
     let ca = std::env::var_os("INFRATERNAL_TEST_RELAY_CA")?;
@@ -150,9 +153,11 @@ struct State {
     paths_generation: u64,
     /// A first start is running, so pairs failing at the same deadline start it only once.
     paths_starting: Option<u64>,
-    /// Deferred network-change watcher held until relays actually exist, so a node with
-    /// no relays never creates the two-thread relay runtime (D81, J1551 P3).
-    pending_network_watch: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+    /// Shared host network-change bus passed to each started [`RelayPaths`] (#580).
+    network_changes: Option<NetworkChanges>,
+    /// The current engine gives out its probe receiver once. Reuse it when the relay
+    /// list changes without an engine restart.
+    direct_answers: Option<Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Answer>>>>,
 }
 
 /// Clears [`State::paths_starting`] when a start ends, whichever way it ends.
@@ -179,10 +184,9 @@ pub(super) struct RelayManager {
     /// park when nothing is relayed, so an idle node pays no wakeups (D81); a node with no
     /// relays and no role never creates it.
     runtime: OnceLock<tokio::runtime::Runtime>,
-    /// Shared host network-change bus handed in by the infraternal agent for
-    /// Slice R relay recovery (J1552 P2-5, #580).
-    #[allow(dead_code)]
-    network_changes: Option<infraternal_plugin_api::network_change::NetworkChanges>,
+    /// Serializes `redirect` updates so rapid snapshots never install an older candidate list
+    /// over a newer one (#580, P2-5).
+    redirect_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Drop for RelayManager {
@@ -194,11 +198,23 @@ impl Drop for RelayManager {
     }
 }
 
-/// Lock a mutex, taking the data of a poisoned one (no invariant spans a panic here).
+/// Recover a mutex lock, taking the data of a poisoned one (no invariant spans a panic here).
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The Mac node's way to move a peer to a direct address.
+#[cfg(target_os = "macos")]
+fn direct_move(node: &crate::node::Node, peer: &Peer) -> io::Result<Option<DirectMove>> {
+    node.relay_direct_move(peer).map(Some)
+}
+
+/// The Linux node's way to move a peer to a direct address, if its engine has one.
+#[cfg(target_os = "linux")]
+fn direct_move(node: &crate::node::Node, peer: &Peer) -> io::Result<Option<DirectMove>> {
+    node.relay_direct_move(peer)
 }
 
 /// Hands the relay paths the node's engine callbacks, taking the owner lock only for the
@@ -233,6 +249,10 @@ impl EndpointUpdater for OwnerUpdater {
         self.with_node(|node| node.relay_handshake_starter(peer))
     }
 
+    fn direct_move(&self, peer: &Peer) -> io::Result<Option<DirectMove>> {
+        self.with_node(|node| direct_move(node, peer))
+    }
+
     fn rehandshake(&self, peer: &Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
         self.with_node(|node| node.relay_rehandshake(peer))
     }
@@ -254,31 +274,6 @@ impl EndpointUpdater for OwnerUpdater {
     }
 }
 
-/// Source of host wake and network-change notifications forwarded to [`RelayManager`].
-///
-/// Slice B's shared [`infraternal_plugin_api::network_change::NetworkChanges`] bus
-/// adapts into this trait: each recovery-triggering event yields `Some(true)` for a wake
-/// from sleep and `Some(false)` for a route, address, or link change, and `None` once the
-/// source stops.
-pub(crate) trait NetworkChangeSource: Send + 'static {
-    /// Wait for the next network-change event; returns `Some(woke)` or `None` when closed.
-    fn next_change(&mut self) -> impl std::future::Future<Output = Option<bool>> + Send;
-}
-
-impl NetworkChangeSource for infraternal_plugin_api::network_change::NetworkChangeReceiver {
-    async fn next_change(&mut self) -> Option<bool> {
-        while let Some(event) = self.recv().await {
-            if event.kind.is_recovery_trigger() {
-                return Some(matches!(
-                    event.kind,
-                    infraternal_plugin_api::network_change::NetworkChangeKind::Wake
-                ));
-            }
-        }
-        None
-    }
-}
-
 impl RelayManager {
     /// A manager for `owner`'s node that starts from the relay list saved last (D285).
     pub(super) fn new(owner: Arc<Mutex<Owner>>, saved: &RelayList) -> Self {
@@ -290,29 +285,8 @@ impl RelayManager {
             owner,
             state: Arc::new(Mutex::new(state)),
             runtime: OnceLock::new(),
-            network_changes: None,
+            redirect_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
-    }
-
-    /// Attach the host network-change bus so relay recovery subscribes to kernel and wake
-    /// events (J1552 P2-5, #580).
-    ///
-    /// Subscription stays lazy via [`Self::watch_network_changes`] until relays exist.
-    pub(super) fn set_network_changes(
-        &mut self,
-        changes: infraternal_plugin_api::network_change::NetworkChanges,
-    ) {
-        self.watch_network_changes(changes.subscribe());
-        self.network_changes = Some(changes);
-    }
-
-    /// Return the attached host network-change bus, if the infraternal agent
-    /// provided one (J1552 P2-5, #580).
-    #[allow(dead_code)]
-    pub(super) fn network_changes(
-        &self,
-    ) -> Option<&infraternal_plugin_api::network_change::NetworkChanges> {
-        self.network_changes.as_ref()
     }
 
     /// The relay runtime's handle, creating the runtime on first use.
@@ -394,53 +368,11 @@ impl RelayManager {
             state.starting = false;
             state.schedule.pairs.clear();
             state.active.clear();
+            state.direct_answers = None;
             state.paths.take().map(|paths| paths.running)
         };
         if let Some(paths) = paths {
             self.spawn(async move { paths.shutdown(false).await });
-        }
-    }
-
-    /// Forward a host wake or network-change event to the active relay paths, if running.
-    #[allow(dead_code)] // Wired to Slice B's network-change bus once B lands on dev (#580).
-    pub(crate) fn network_changed(&self, woke: bool) {
-        let paths = lock(&self.state)
-            .paths
-            .as_ref()
-            .map(|paths| paths.running.clone());
-        if let Some(paths) = paths {
-            paths.network_changed(woke);
-        }
-    }
-
-    /// Forward every event from `source` into [`Self::network_changed`] until `source` closes.
-    ///
-    /// When no relays are listed or running yet, the watcher is deferred until `run_paths`
-    /// starts, so a node without relays never creates the relay runtime (D81, J1551 P3).
-    pub(crate) fn watch_network_changes<S: NetworkChangeSource>(&self, mut source: S) {
-        let state = self.state.clone();
-        let task = Box::pin(async move {
-            while let Some(woke) = source.next_change().await {
-                let paths = lock(&state)
-                    .paths
-                    .as_ref()
-                    .map(|paths| paths.running.clone());
-                if let Some(paths) = paths {
-                    paths.network_changed(woke);
-                }
-            }
-        });
-        let spawn_now = {
-            let mut guard = lock(&self.state);
-            if guard.paths.is_some() || !guard.relays.is_empty() {
-                true
-            } else {
-                guard.pending_network_watch = Some(task);
-                return;
-            }
-        };
-        if spawn_now {
-            self.spawn(task);
         }
     }
 
@@ -638,6 +570,32 @@ impl RelayManager {
                 let paths = paths.clone();
                 self.spawn(async move { paths.release(label(node)).await });
             }
+            for (node, _peer) in changes.redirected {
+                let (paths, owner, state, redirect_lock) = (
+                    paths.clone(),
+                    self.owner.clone(),
+                    self.state.clone(),
+                    self.redirect_lock.clone(),
+                );
+                // On the relay runtime, as the caller still holds the node's lock.
+                // Serialize and re-read the latest peer from `state.schedule.pairs` so rapid
+                // snapshots can never install an older candidate list over a newer one (#580).
+                self.spawn(async move {
+                    let _serial = redirect_lock.lock().await;
+                    let Some(peer) = lock(&state)
+                        .schedule
+                        .pairs
+                        .get(&node)
+                        .map(|pair| pair.peer.clone())
+                    else {
+                        return;
+                    };
+                    let mut updater = OwnerUpdater(owner);
+                    if let Err(error) = paths.redirect(&mut updater, label(node), &peer).await {
+                        tracing::warn!(peer = node.0, %error, "relay: could not take new addresses");
+                    }
+                });
+            }
         }
         if !relays_listed {
             return;
@@ -645,6 +603,12 @@ impl RelayManager {
         for (node, generation) in changes.due {
             self.deadline(node, generation, GRACE);
         }
+    }
+
+    /// Give started relay paths the host bus for both recovery paths. Store the bus
+    /// without starting the relay runtime while there are no relays to use (D81, #580).
+    pub(super) fn set_network_changes(&self, changes: NetworkChanges) {
+        lock(&self.state).network_changes = Some(changes);
     }
 
     /// The relay and carrier selected for this pair. A connected standby alone does not
@@ -810,14 +774,12 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
     if relays.is_empty() {
         return;
     }
-    if let Some(watch_task) = lock(&state).pending_network_watch.take() {
-        spawn(watch_task);
-    }
     let specs = resolve(&relays).await;
     if specs.is_empty() {
         tracing::warn!("relay: no transport is reachable for the listed relays");
         return;
     }
+    let network_changes = lock(&state).network_changes.clone();
     let started = {
         let mut owner = lock(&owner);
         let Ok(node) = owner.node() else {
@@ -826,7 +788,16 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
         let (Ok(secret), Some(port)) = (node_pair_secret(node), node.listen_port()) else {
             return;
         };
-        let probes = node.direct_probes();
+        let probes = node.direct_probes().and_then(|(probes, answers)| {
+            let mut state = lock(&state);
+            if let Some(answers) = answers {
+                state.direct_answers = Some(Arc::new(tokio::sync::Mutex::new(answers)));
+            }
+            state
+                .direct_answers
+                .clone()
+                .map(|answers| (probes, answers))
+        });
         let (events, queue) = tokio::sync::mpsc::channel(256);
         let fallback = credentials()
             .ok()
@@ -853,8 +824,12 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
             events,
         )
         .map(|paths| match probes {
-            Some((probes, Some(answers))) => paths.with_direct_probes(probes, answers),
+            Some((probes, answers)) => paths.with_retained_direct_probes(probes, answers),
             _ => paths,
+        })
+        .map(|paths| match network_changes.as_ref() {
+            Some(changes) => paths.with_network_changes(changes),
+            None => paths,
         })
         .map(|paths| (paths, queue))
     };
@@ -1429,139 +1404,47 @@ mod stale_relay_path_review_tests {
         );
     }
 
-    /// A [`NetworkChangeSource`] wired to [`RelayManager::watch_network_changes`] forwards
-    /// wake events to the running [`RelayPaths`] and replaces its relay connection.
-    #[cfg(feature = "test-support")]
+    /// Production constructors (`MeshNodePlugin::from_node_at` ->
+    /// `run_paths`) subscribe `RelayPaths` to Slice B's `NetworkChanges` bus so `Wake` clears
+    /// direct-address back-offs while `Sleep` leaves them alone (#580, P1-1).
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn network_change_source_replaces_relay_on_wake() {
-        use infraternal_plugin_relay::{
-            relay::{Limits, Relay},
-            testing::{Authority, Purpose},
-            wire::HostId,
-        };
-
-        struct ChannelSource(tokio::sync::mpsc::Receiver<bool>);
-        impl NetworkChangeSource for ChannelSource {
-            async fn next_change(&mut self) -> Option<bool> {
-                self.0.recv().await
-            }
-        }
-
-        let mut authority = Authority::new();
-        let relay = Relay::start(
-            "127.0.0.1:0".parse().unwrap(),
-            authority.issue(Purpose::Relay("relay.example.org")),
-            Limits::default(),
-            Arc::new(|_| true),
-        )
-        .unwrap();
-        let (events_tx, mut events) = tokio::sync::mpsc::channel(32);
-        let paths = Arc::new(
-            RelayPaths::start(
-                relay_path::PairSecret::from_private(&[77; 32]).unwrap(),
-                9,
-                vec![RelaySpec {
-                    address: Some(relay.local_addr().unwrap()),
-                    websocket: false,
-                    name: "relay.example.org".into(),
-                }],
-                authority.issue(Purpose::Host(HostId([7; 16]))),
-                events_tx,
-            )
-            .unwrap(),
-        );
-        let owner = Arc::new(Mutex::new(Owner {
-            node: None,
-            path: None,
-            restore_failed: false,
-        }));
-        let manager = RelayManager::new(owner, &RelayList::default());
-        {
-            let mut state = lock(&manager.state);
-            state.paths = Some(Paths {
-                running: paths.clone(),
-                specs: Vec::new(),
-            });
-        }
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), events.recv())
-                .await
-                .unwrap(),
-            Some(Event::RelayUp { relay: 0 })
-        );
-
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        manager.watch_network_changes(ChannelSource(rx));
-        tx.send(true).await.unwrap();
-
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), events.recv())
-                .await
-                .unwrap(),
-            Some(Event::RelayDown { relay: 0 })
-        );
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), events.recv())
-                .await
-                .unwrap(),
-            Some(Event::RelayUp { relay: 0 })
-        );
-
-        drop(tx);
-        paths.shutdown(false).await;
-        relay.close().await;
-    }
-
-    /// Calling `watch_network_changes` when no relays are listed or running must not eagerly
-    /// create the two-thread relay Tokio runtime (D81, J1551 P3).
-    #[test]
-    fn watch_network_changes_stays_lazy_when_no_relays_exist() {
-        struct PendingSource;
-        impl NetworkChangeSource for PendingSource {
-            async fn next_change(&mut self) -> Option<bool> {
-                std::future::pending().await
-            }
-        }
-
-        let owner = Arc::new(Mutex::new(Owner {
-            node: None,
-            path: None,
-            restore_failed: false,
-        }));
-        let manager = RelayManager::new(owner, &RelayList::default());
-        manager.watch_network_changes(PendingSource);
-        assert!(
-            manager.runtime.get().is_none(),
-            "no relays exist, so watch_network_changes must not spawn the relay runtime"
-        );
-        assert!(lock(&manager.state).pending_network_watch.is_some());
-    }
-
-    /// Wiring Slice B's [`infraternal_plugin_api::network_change::NetworkChanges`] bus into
-    /// [`RelayManager::set_network_changes`] stays lazy without relays, ignores `Sleep`, and
-    /// replaces the relay connection on `Wake` (#580).
-    #[cfg(feature = "test-support")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn set_network_changes_bus_ignores_sleep_and_replaces_relay_on_wake() {
+    async fn production_relay_manager_wires_network_changes_bus() {
         use infraternal_plugin_api::network_change::{NetworkChangeKind, NetworkChanges};
         use infraternal_plugin_relay::{
             relay::{Limits, Relay},
             testing::{Authority, Purpose},
-            wire::HostId,
         };
+        use std::net::IpAddr;
+        use std::os::unix::fs::DirBuilderExt as _;
 
-        let changes = NetworkChanges::new();
-        let owner = Arc::new(Mutex::new(Owner {
-            node: None,
-            path: None,
-            restore_failed: false,
-        }));
-        let mut manager = RelayManager::new(owner, &RelayList::default());
-        manager.set_network_changes(changes.clone());
-        assert!(
-            manager.runtime.get().is_none(),
-            "set_network_changes must stay lazy when no relays exist"
-        );
+        let dir = std::env::temp_dir().join(format!(
+            "infraternal-p1-1-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let (store, _) = crate::node_state::Store::open(&dir).unwrap();
+        let secret = [21_u8; 32];
+        store.write_private_key(&secret).unwrap();
+        let identity = crate::dataplane::Identity {
+            public_key: PairSecret::from_private(&secret).unwrap().public(),
+            port: 51821,
+            compact_access: false,
+            #[cfg(feature = "mesh-dns")]
+            dns_names: false,
+            key_rotation: false,
+            authority_epoch: false,
+            rotation_continuity: false,
+        };
+        let node = crate::node::Node::with_identity_and_store_for_test(identity, store);
+        let bus = NetworkChanges::new();
+        let plugin = crate::node_actions::MeshNodePlugin::from_node_at(node, &dir, Some(&bus));
+        let manager = plugin.relays.as_ref().expect("relay manager");
+        assert!(manager.runtime.get().is_none());
 
         let mut authority = Authority::new();
         let relay = Relay::start(
@@ -1571,65 +1454,76 @@ mod stale_relay_path_review_tests {
             Arc::new(|_| true),
         )
         .unwrap();
-        let (events_tx, mut events) = tokio::sync::mpsc::channel(32);
-        let paths = Arc::new(
-            RelayPaths::start(
-                relay_path::PairSecret::from_private(&[79; 32]).unwrap(),
-                9,
-                vec![RelaySpec {
-                    address: Some(relay.local_addr().unwrap()),
-                    websocket: false,
-                    name: "relay.example.org".into(),
-                }],
-                authority.issue(Purpose::Host(HostId([8; 16]))),
-                events_tx,
-            )
-            .unwrap(),
-        );
-        let pending = {
-            let mut state = lock(&manager.state);
-            state.paths = Some(Paths {
-                running: paths.clone(),
-                specs: Vec::new(),
-            });
-            state.pending_network_watch.take()
+        let relay_port = relay.local_addr().unwrap().port();
+        let host_creds = authority.issue(Purpose::Host(HostId([21; 16])));
+        let host_cert = host_creds.chain[0].as_ref().to_vec();
+        let host_key = host_creds.key.secret_der().to_vec();
+        let host_roots: Vec<Vec<u8>> = host_creds
+            .roots
+            .iter()
+            .map(|root| root.as_ref().to_vec())
+            .collect();
+        let credentials: CredentialSource = Arc::new(move || {
+            Ok(HostLeaf {
+                certificate: host_cert.clone(),
+                key: zeroize::Zeroizing::new(host_key.clone()),
+                roots: host_roots.clone(),
+                websocket: None,
+            })
+        });
+        let start = PathsStart {
+            relays: vec![RelayEntry {
+                name: "relay.example.org".into(),
+                addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                port: relay_port,
+                websocket: false,
+            }],
+            generation: 1,
+            credentials,
         };
-        if let Some(watcher) = pending {
-            manager.spawn(watcher);
+        lock(&manager.state).paths_generation = 1;
+        run_paths(plugin.owner.clone(), manager.state.clone(), start).await;
+
+        let paths = lock(&manager.state)
+            .paths
+            .as_ref()
+            .expect("run_paths installed RelayPaths")
+            .running
+            .clone();
+        let target: SocketAddr = (Ipv4Addr::LOCALHOST, 51820).into();
+        let mut peer = test_peer(22);
+        peer.endpoint = Some(target);
+        let host = label(NodeId(22));
+        let mut updater = TestUpdater;
+        let _ = paths
+            .relay_with_endpoint(&mut updater, host, &peer)
+            .await
+            .unwrap();
+        assert!(paths.fail_direct_proof_for_test(host));
+        assert!(paths.is_direct_backed_off_for_test(host, target));
+
+        // Sleep must not clear direct back-off.
+        let _ = bus.publish(NetworkChangeKind::Sleep);
+        // sleep: give the subscriber task a moment to process the Sleep event.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(paths.is_direct_backed_off_for_test(host, target));
+
+        // Wake clears direct back-off through the production-wired bus.
+        let _ = bus.publish(NetworkChangeKind::Wake);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if !paths.is_direct_backed_off_for_test(host, target) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Wake published on NetworkChanges did not clear direct back-off"
+            );
+            // sleep: poll until the bus subscriber processes Wake.
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), events.recv())
-                .await
-                .unwrap(),
-            Some(Event::RelayUp { relay: 0 })
-        );
-
-        // Sleep is informational only and must not drop the relay connection.
-        changes.publish(NetworkChangeKind::Sleep);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(150), events.recv())
-                .await
-                .is_err(),
-            "Sleep must not trigger relay replacement"
-        );
-
-        // Wake must replace the relay connection immediately.
-        changes.publish(NetworkChangeKind::Wake);
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), events.recv())
-                .await
-                .unwrap(),
-            Some(Event::RelayDown { relay: 0 })
-        );
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), events.recv())
-                .await
-                .unwrap(),
-            Some(Event::RelayUp { relay: 0 })
-        );
-
-        drop(changes);
         paths.shutdown(false).await;
         relay.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
