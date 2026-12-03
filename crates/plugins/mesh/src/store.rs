@@ -782,7 +782,7 @@ impl Store {
                 SELECT 1 FROM mesh_nodes n JOIN remote_hosts h
                   ON lower(hex(h.id))=replace(n.dataplane_host,'-','')
                 WHERE n.id=r.node_id AND h.device_approved=1 AND h.revoked_at IS NULL
-                  AND h.mode IN ('rootful','rootless')
+                  AND h.mode='rootful'
              ),r.generation FROM credential_proxy_nodes r WHERE r.node_id=?",
         )
         .bind(id)

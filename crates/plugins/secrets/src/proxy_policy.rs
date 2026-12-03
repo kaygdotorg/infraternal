@@ -179,8 +179,8 @@ pub struct Account {
 
 /// Source and role supplied by the authenticated mesh transport and control plane.
 ///
-/// Do not deserialize this type from a account request. Source and current
-/// role come from outside the account's control.
+/// The mesh transport supplies the source identity. The coordinator checks
+/// role separation when it builds the proxy's live grant set.
 #[derive(Clone, Copy)]
 pub struct MeshPeer {
     /// Authenticated mesh node identifier.

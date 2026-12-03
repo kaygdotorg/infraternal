@@ -370,8 +370,10 @@ impl Auth {
         require_own_node(&mut tx, &actor, node).await?;
         let changed = if assigned {
             let eligible: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM mesh_nodes n
-                 WHERE n.id=? AND NOT EXISTS (SELECT 1 FROM credential_proxy_grants g
+                "SELECT EXISTS(SELECT 1 FROM mesh_nodes n JOIN remote_hosts h
+                   ON lower(hex(h.id))=replace(n.dataplane_host,'-','')
+                 WHERE n.id=? AND h.mode='rootful'
+                   AND NOT EXISTS (SELECT 1 FROM credential_proxy_grants g
                    WHERE g.program_node=n.id AND g.approved_at IS NOT NULL))",
             )
             .bind(node)

@@ -629,7 +629,7 @@ impl Active {
     fn get(&self, source: IpAddr, id: Uuid) -> Option<(MeshPeer, Arc<Grant>)> {
         let node = *self.peers.get(&source)?;
         let grant = Arc::clone(self.grants.get(&id)?);
-        // The coordinator admits a account node to a grant only while that node
+        // The coordinator admits an account node to a grant only while that node
         // has no proxy role. That check and role assignment share one transaction.
         Some((
             MeshPeer {
