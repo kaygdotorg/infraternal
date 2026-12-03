@@ -383,7 +383,9 @@ async fn measure_key_actions_with_100k_activity_rows() {
         )
         .await;
         // Make the hourly retention delete due, the worst case for the revoke.
-        f.auth.key_audit_pruned_at.store(0, std::sync::atomic::Ordering::Relaxed);
+        f.auth
+            .key_audit_pruned_at
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         let review = f
             .auth
             .api_revoke(&f.session, &id, true, None, NOW + i * 120)
@@ -521,12 +523,22 @@ async fn audit_resources(pool: &SqlitePool) -> Vec<String> {
 #[tokio::test]
 async fn key_activity_prune_works_in_bounded_batches() {
     let f = fixture().await;
-    sqlx::query("DELETE FROM mesh_audit").execute(&f.auth.pool).await.unwrap();
+    sqlx::query("DELETE FROM mesh_audit")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
     let old = NOW - 91 * 86_400;
     for i in 0..1_000 {
         audit_row(&f.auth.pool, &f.user, "keys.list", "old-key", old + i).await;
         if i % 3 == 0 {
-            audit_row(&f.auth.pool, &f.user, "mesh.node.name", "old-other", old + i).await;
+            audit_row(
+                &f.auth.pool,
+                &f.user,
+                "mesh.node.name",
+                "old-other",
+                old + i,
+            )
+            .await;
         }
     }
     for _ in 0..50 {
@@ -549,17 +561,26 @@ async fn key_activity_prune_works_in_bounded_batches() {
 #[tokio::test]
 async fn key_activity_prune_handles_out_of_order_rows_and_reused_ids() {
     let f = fixture().await;
-    sqlx::query("DELETE FROM mesh_audit").execute(&f.auth.pool).await.unwrap();
+    sqlx::query("DELETE FROM mesh_audit")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
     let old = NOW - 91 * 86_400;
     audit_row(&f.auth.pool, &f.user, "keys.list", "front-old", old).await;
     audit_row(&f.auth.pool, &f.user, "keys.list", "recent", NOW - 10).await;
     audit_row(&f.auth.pool, &f.user, "keys.list", "behind-old", old).await;
     f.auth.prune_key_activity(NOW, usize::MAX).await.unwrap();
     // The old row behind the recent one is not read yet, and the recent row stays.
-    assert_eq!(audit_resources(&f.auth.pool).await, ["recent", "behind-old"]);
+    assert_eq!(
+        audit_resources(&f.auth.pool).await,
+        ["recent", "behind-old"]
+    );
     // Time passes: the front has aged, so both go. The anchor follows the test's clock step.
     *f.auth.key_prune.anchor.lock().unwrap() = (NOW + 91 * 86_400, Instant::now());
-    f.auth.prune_key_activity(NOW + 91 * 86_400, usize::MAX).await.unwrap();
+    f.auth
+        .prune_key_activity(NOW + 91 * 86_400, usize::MAX)
+        .await
+        .unwrap();
     assert!(audit_resources(&f.auth.pool).await.is_empty());
     // The table emptied; new rows reuse low ids and are still pruned.
     audit_row(&f.auth.pool, &f.user, "keys.revoke", "reused", old).await;
@@ -574,10 +595,15 @@ async fn key_activity_prune_never_deletes_a_recent_row() {
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
     for trial in 0..20 {
         let f = fixture().await;
-        sqlx::query("DELETE FROM mesh_audit").execute(&f.auth.pool).await.unwrap();
+        sqlx::query("DELETE FROM mesh_audit")
+            .execute(&f.auth.pool)
+            .await
+            .unwrap();
         let mut rows = Vec::new();
         for i in 0..700 {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let recent = (seed >> 33) % 20 == 0 && i > 300 || i > 600;
             let key = (seed >> 40) % 3 != 0;
             let at = if recent { NOW - 5 } else { NOW - 91 * 86_400 };
@@ -593,7 +619,10 @@ async fn key_activity_prune_never_deletes_a_recent_row() {
             if *recent || !key || i >= first_recent {
                 assert!(kept, "trial {trial}: {name} must stay");
             } else {
-                assert!(!kept, "trial {trial}: {name} is old, a key row, and before the first recent row");
+                assert!(
+                    !kept,
+                    "trial {trial}: {name} is old, a key row, and before the first recent row"
+                );
             }
         }
     }
@@ -604,7 +633,10 @@ async fn key_activity_prune_never_deletes_a_recent_row() {
 #[tokio::test]
 async fn key_activity_prune_trusts_the_anchor_not_a_wrong_future_clock() {
     let f = fixture().await;
-    sqlx::query("DELETE FROM mesh_audit").execute(&f.auth.pool).await.unwrap();
+    sqlx::query("DELETE FROM mesh_audit")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
     let m0 = NOW;
     *f.auth.key_prune.anchor.lock().unwrap() = KeyPrune::anchored(m0, Instant::now())
         .anchor
@@ -615,12 +647,29 @@ async fn key_activity_prune_trusts_the_anchor_not_a_wrong_future_clock() {
     assert!(f.auth.key_prune.trusted(NOW + 5 * 86_400) <= NOW + 86_400 + 5);
     // 91 days old: past the limit at any believable time. 85 days old: past it only if the
     // wrong time (+5 days) is believed.
-    audit_row(&f.auth.pool, &f.user, "keys.list", "old-91", NOW - 91 * 86_400).await;
-    audit_row(&f.auth.pool, &f.user, "keys.list", "old-85", NOW - 85 * 86_400).await;
+    audit_row(
+        &f.auth.pool,
+        &f.user,
+        "keys.list",
+        "old-91",
+        NOW - 91 * 86_400,
+    )
+    .await;
+    audit_row(
+        &f.auth.pool,
+        &f.user,
+        "keys.list",
+        "old-85",
+        NOW - 85 * 86_400,
+    )
+    .await;
     audit_row(&f.auth.pool, &f.user, "keys.list", "recent", NOW).await;
     // Two requests in a row at the wrong time, with the rows they write: neither over-prunes.
     for request in 0..2 {
-        f.auth.prune_key_activity(NOW + 5 * 86_400 + request, usize::MAX).await.unwrap();
+        f.auth
+            .prune_key_activity(NOW + 5 * 86_400 + request, usize::MAX)
+            .await
+            .unwrap();
         let left = audit_resources(&f.auth.pool).await;
         assert_eq!(left, ["old-85", "recent"], "request {request}");
     }
@@ -631,13 +680,24 @@ async fn key_activity_prune_trusts_the_anchor_not_a_wrong_future_clock() {
 #[tokio::test]
 async fn newest_activity_read_uses_the_primary_key_not_a_scan() {
     let f = fixture().await;
-    let rows = sqlx::query(&format!("EXPLAIN QUERY PLAN {}", super::super::keys::NEWEST_ACTIVITY_SQL))
+    // The literal below is the production statement; the assert keeps the two in step.
+    assert_eq!(
+        super::super::keys::NEWEST_ACTIVITY_SQL,
+        "SELECT MAX(occurred_at) FROM (SELECT occurred_at FROM mesh_audit ORDER BY id DESC LIMIT 1000)"
+    );
+    let rows = sqlx::query("EXPLAIN QUERY PLAN SELECT MAX(occurred_at) FROM (SELECT occurred_at FROM mesh_audit ORDER BY id DESC LIMIT 1000)")
         .fetch_all(&f.auth.pool)
         .await
         .unwrap();
-    let text: Vec<String> = rows.iter().map(|row| row.get::<String, _>("detail")).collect();
+    let text: Vec<String> = rows
+        .iter()
+        .map(|row| row.get::<String, _>("detail"))
+        .collect();
     eprintln!("PLAN newest-activity: {text:?}");
-    assert!(text.iter().any(|line| line.contains("SCAN mesh_audit")), "{text:?}");
+    assert!(
+        text.iter().any(|line| line.contains("SCAN mesh_audit")),
+        "{text:?}"
+    );
     assert!(
         text.iter().all(|line| !line.contains("TEMP B-TREE")),
         "ordering by the primary key must not sort: {text:?}"
@@ -646,16 +706,26 @@ async fn newest_activity_read_uses_the_primary_key_not_a_scan() {
         .fetch_all(&f.auth.pool)
         .await
         .unwrap();
-    let full: Vec<String> = full.iter().map(|row| row.get::<String, _>("detail")).collect();
+    let full: Vec<String> = full
+        .iter()
+        .map(|row| row.get::<String, _>("detail"))
+        .collect();
     eprintln!("PLAN max-occurred-at: {full:?}");
-    assert!(full.iter().all(|line| !line.contains("USING INDEX") && !line.contains("USING COVERING INDEX")), "{full:?}");
+    assert!(
+        full.iter()
+            .all(|line| !line.contains("USING INDEX") && !line.contains("USING COVERING INDEX")),
+        "{full:?}"
+    );
 }
 
 /// The constructor anchors at the newest stored time, or the start time when nothing is stored.
 #[tokio::test]
 async fn key_prune_anchor_is_the_newest_stored_activity_time() {
     let f = fixture().await;
-    sqlx::query("DELETE FROM mesh_audit").execute(&f.auth.pool).await.unwrap();
+    sqlx::query("DELETE FROM mesh_audit")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
     let empty = KeyPrune::at_start(&f.auth.pool).await.unwrap();
     assert!(empty.anchor.lock().unwrap().0 > 1_700_000_000);
     audit_row(&f.auth.pool, &f.user, "keys.list", "a", NOW - 50).await;
@@ -669,33 +739,70 @@ async fn key_prune_anchor_is_the_newest_stored_activity_time() {
 #[tokio::test]
 async fn a_failing_prune_does_not_fail_a_committed_revoke() {
     let f = fixture().await;
-    sqlx::query("DELETE FROM mesh_audit").execute(&f.auth.pool).await.unwrap();
+    sqlx::query("DELETE FROM mesh_audit")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
     audit_row(&f.auth.pool, &f.user, "keys.list", "old", NOW - 91 * 86_400).await;
     sqlx::query("CREATE TRIGGER no_delete BEFORE DELETE ON mesh_audit BEGIN SELECT RAISE(ABORT,'blocked'); END")
         .execute(&f.auth.pool)
         .await
         .unwrap();
-    let id = insert_key(&f.auth.pool, "prune-fails", &f.user, "runner", &["status:read"], NOW, NOW + 7200).await;
-    f.auth.key_audit_pruned_at.store(0, std::sync::atomic::Ordering::Relaxed);
+    let id = insert_key(
+        &f.auth.pool,
+        "prune-fails",
+        &f.user,
+        "runner",
+        &["status:read"],
+        NOW,
+        NOW + 7200,
+    )
+    .await;
+    f.auth
+        .key_audit_pruned_at
+        .store(0, std::sync::atomic::Ordering::Relaxed);
     revoke_fixture_key(&f.auth, &f.session, &id, NOW).await;
-    assert!(f.auth.api_authorize("prune-fails", "status:read").await.is_err());
+    assert!(
+        f.auth
+            .api_authorize("prune-fails", "status:read")
+            .await
+            .is_err()
+    );
 }
 
 /// A prune whose caller is dropped mid-way releases the right to prune.
 #[tokio::test]
 async fn a_dropped_prune_releases_the_running_flag() {
     let f = fixture().await;
-    sqlx::query("DELETE FROM mesh_audit").execute(&f.auth.pool).await.unwrap();
+    sqlx::query("DELETE FROM mesh_audit")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
     for i in 0..2_000 {
-        audit_row(&f.auth.pool, &f.user, "keys.list", "old", NOW - 91 * 86_400 + i).await;
+        audit_row(
+            &f.auth.pool,
+            &f.user,
+            "keys.list",
+            "old",
+            NOW - 91 * 86_400 + i,
+        )
+        .await;
     }
     let cancelled = tokio::time::timeout(
         Duration::from_millis(8),
         f.auth.prune_key_activity(NOW, usize::MAX),
     )
     .await;
-    assert!(cancelled.is_err(), "the prune must still be running when it is dropped");
-    assert!(!f.auth.key_prune.running.load(std::sync::atomic::Ordering::Acquire));
+    assert!(
+        cancelled.is_err(),
+        "the prune must still be running when it is dropped"
+    );
+    assert!(
+        !f.auth
+            .key_prune
+            .running
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
     assert!(!f.auth.prune_key_activity(NOW, usize::MAX).await.unwrap());
     assert!(audit_resources(&f.auth.pool).await.is_empty());
 }
@@ -710,14 +817,34 @@ async fn other_session_lookups_honor_the_floor_and_dry_runs_are_bounded() {
         .await
         .unwrap();
     assert!(f.auth.session(&f.session, NOW + 200).await.is_err());
-    assert!(f.auth.cookie_state(&f.session, NOW + 10).await.unwrap().is_none());
-    assert!(f.auth.admission_session(&f.session, NOW + 10, ()).await.unwrap().is_none());
+    assert!(
+        f.auth
+            .cookie_state(&f.session, NOW + 10)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        f.auth
+            .admission_session(&f.session, NOW + 10, ())
+            .await
+            .unwrap()
+            .is_none()
+    );
     let mut reviews = super::super::reviews::Reviews::default();
     let issued = (0..40)
-        .filter(|i| reviews.issue("one-actor", "keys.revoke", format!("id{i}"), NOW).is_some())
+        .filter(|i| {
+            reviews
+                .issue("one-actor", "keys.revoke", format!("id{i}"), NOW)
+                .is_some()
+        })
         .count();
     assert_eq!(issued, 16);
-    assert!(reviews.issue("other-actor", "keys.revoke", "id".into(), NOW).is_some());
+    assert!(
+        reviews
+            .issue("other-actor", "keys.revoke", "id".into(), NOW)
+            .is_some()
+    );
 }
 
 /// Nearest-rank percentile of sorted microsecond samples, `per_mille` out of 1,000.
@@ -802,18 +929,17 @@ async fn measure_concurrent_writer_during_key_activity_delete() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let began = Instant::now();
                 f.auth
-                    .api_revoke(
-                        &f.session,
-                        &id,
-                        false,
-                        review["review_token"].as_str(),
-                        NOW,
-                    )
+                    .api_revoke(&f.session, &id, false, review["review_token"].as_str(), NOW)
                     .await
                     .unwrap();
                 revoke_ms.push(began.elapsed().as_secs_f64() * 1e3);
                 // The remainder of a large backlog runs in a task: keep probing until it ends.
-                while f.auth.key_prune.running.load(std::sync::atomic::Ordering::Acquire) {
+                while f
+                    .auth
+                    .key_prune
+                    .running
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
                     // sleep: poll for the end of the background prune.
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -857,7 +983,10 @@ async fn key_inventory_pages_filter_retained_rows_and_prune_old_activity() {
     .unwrap();
     // The prune reads from the oldest row and stops at the first recent one, so the fixture's own
     // recent sign-up rows would shield the old row below; production keeps old rows in front.
-    sqlx::query("DELETE FROM mesh_audit").execute(&f.auth.pool).await.unwrap();
+    sqlx::query("DELETE FROM mesh_audit")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
          VALUES (?,'keys.revoke','old',0,?,'{}'),(?,'keys.revoke','recent',0,?,'{}'),

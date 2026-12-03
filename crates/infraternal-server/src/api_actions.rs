@@ -1541,7 +1541,13 @@ mod tests {
             .issue("key", action, binding.to_owned(), 1_000)
             .unwrap();
         // Another presentation sees a time past the window; the clock then goes back inside it.
-        let _ = reviews.spend("unknown", "key", action, binding, 1_000 + REVIEW_TOKEN_SECONDS + 5);
+        let _ = reviews.spend(
+            "unknown",
+            "key",
+            action,
+            binding,
+            1_000 + REVIEW_TOKEN_SECONDS + 5,
+        );
         assert_eq!(
             reviews.spend(&token, "key", action, binding, 1_010),
             Err(ReviewRefusal::Invalid)

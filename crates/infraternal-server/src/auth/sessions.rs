@@ -641,14 +641,19 @@ impl Auth {
     /// actions). They use SQLite's real clock, so after a set-back clock they may still accept a
     /// session that the floored lookups refuse. This is an accepted limit (#741).
     pub(super) fn session_time(&self, now: i64) -> i64 {
-        now.max(self.session_clock_floor.fetch_max(now, std::sync::atomic::Ordering::Relaxed))
+        now.max(
+            self.session_clock_floor
+                .fetch_max(now, std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     /// Forget the floors so a test can step the clock back on one `Auth`, as a restart would.
     #[cfg(test)]
     pub(super) fn reset_clock_floors(&self) {
-        self.session_clock_floor.store(0, std::sync::atomic::Ordering::Relaxed);
-        self.key_clock_floor.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.session_clock_floor
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.key_clock_floor
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether a live session read at `now` with this `expiry` is due for its

@@ -131,10 +131,7 @@ impl Auth {
         .bind(now)
         .fetch_one(&mut **tx)
         .await?;
-        let deadline = deadline.max(
-            self.key_clock_floor
-                .fetch_max(deadline, Ordering::Relaxed),
-        );
+        let deadline = deadline.max(self.key_clock_floor.fetch_max(deadline, Ordering::Relaxed));
         Ok(KeyClock {
             wall: self.session_time(wall),
             deadline,
@@ -317,7 +314,8 @@ impl Auth {
         let page = inventory_page(&mut tx, person, after, clock.deadline).await?;
         tx.commit().await?;
         if matches!(actor, KeyActor::Session(_)) {
-            self.audit_browser_inventory(person, clock.wall, clock.deadline).await?;
+            self.audit_browser_inventory(person, clock.wall, clock.deadline)
+                .await?;
         } else if self.key_audit_due(clock.wall) {
             // Leave the full Activity scan off the common API action path.
             let tx = begin_immediate(&self.pool).await?;
@@ -559,7 +557,8 @@ const KEY_PRUNE_YIELD: std::time::Duration = std::time::Duration::from_millis(2)
 /// The newest Activity time, read from the last rows by primary key. `mesh_audit` has no index
 /// on `occurred_at`, so `MAX(occurred_at)` would scan the whole table at every start; rows are
 /// stored in time order, so the last 1,000 hold the newest time without a scan.
-pub(super) const NEWEST_ACTIVITY_SQL: &str = "SELECT MAX(occurred_at) FROM (SELECT occurred_at FROM mesh_audit ORDER BY id DESC LIMIT 1000)";
+pub(super) const NEWEST_ACTIVITY_SQL: &str =
+    "SELECT MAX(occurred_at) FROM (SELECT occurred_at FROM mesh_audit ORDER BY id DESC LIMIT 1000)";
 
 /// State of the batched key Activity prune, in memory: a restart rescans from the start.
 ///
@@ -596,8 +595,13 @@ impl KeyPrune {
             .await?;
         let wall = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
-        Ok(Self::anchored(newest.unwrap_or(wall), std::time::Instant::now()))
+            .map_or(0, |since| {
+                i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+            });
+        Ok(Self::anchored(
+            newest.unwrap_or(wall),
+            std::time::Instant::now(),
+        ))
     }
 
     /// The time a prune may act on: `min(now, M0 + elapsed + 1 day)`.

@@ -68,7 +68,11 @@ impl Reviews {
         let now = self.advance(now);
         self.open.retain(|_, review| review.expires > now);
         if self.open.len() >= MAX_OPEN_REVIEWS
-            || self.open.values().filter(|review| review.actor_id == actor_id).count()
+            || self
+                .open
+                .values()
+                .filter(|review| review.actor_id == actor_id)
+                .count()
                 >= MAX_OPEN_REVIEWS_PER_ACTOR
         {
             return None;

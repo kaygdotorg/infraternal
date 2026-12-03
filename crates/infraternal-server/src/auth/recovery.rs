@@ -315,7 +315,8 @@ impl Auth {
         // Session exemption retains wall-clock expiry; it cannot change an existing
         // request. Recovery readiness and lifetime use only the elapsed clock.
         let wall = clock()?;
-        let session_now = super::devices::api_key_time(&mut tx, wall, &self.key_clock_floor).await?;
+        let session_now =
+            super::devices::api_key_time(&mut tx, wall, &self.key_clock_floor).await?;
         let elapsed = self.recovery_time(&mut tx, wall).await?;
         let previous: Option<(i64, i64)> =
             sqlx::query_as("SELECT ready,expires FROM recovery WHERE user_id=?")
