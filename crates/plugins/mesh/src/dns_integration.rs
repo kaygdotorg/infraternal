@@ -548,13 +548,12 @@ where
             suffixes: suffixes.to_vec(),
         })
         .filter(|_| !same_address)
+        && let Err(error) = (ops.remove_route)(&old.interface, old.address)
     {
-        if let Err(error) = (ops.remove_route)(&old.interface, old.address) {
-            state.pending_routes.push((old.interface, old.address));
-            // The new install is already active. Retain the old route for
-            // cleanup without making the tunnel keep serving the retired snapshot.
-            tracing::warn!("macOS mesh DNS old route cleanup will be retried: {error}");
-        }
+        state.pending_routes.push((old.interface, old.address));
+        // The new install is already active. Retain the old route for
+        // cleanup without making the tunnel keep serving the retired snapshot.
+        tracing::warn!("macOS mesh DNS old route cleanup will be retried: {error}");
     }
     state.dirty = false;
     Ok(())
@@ -3243,7 +3242,7 @@ mod tests {
             },
         )
         .expect("retry succeeds");
-        assert!(state.pending_routes.is_empty());
+        assert_eq!(state.pending_routes, []);
     }
 
     /// A matching marker and owner cannot make a writable resolver target safe.
