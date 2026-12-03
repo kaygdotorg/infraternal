@@ -289,7 +289,7 @@ fn publish_commands_report_the_missing_agent_in_json() {
         let reply = &envelopes(command, &output)[0];
         assert_eq!(reply["command"], command);
         assert_eq!(reply["error"]["code"], "unreachable");
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stderr.len(), 0, "{command}");
     }
 }
 
