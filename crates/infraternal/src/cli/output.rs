@@ -1462,6 +1462,7 @@ mod tests {
 
     fn matches_schema(schema: &JsonSchema, value: &serde_json::Value) -> bool {
         match schema.schema_type {
+            JsonSchemaType::Any => true,
             JsonSchemaType::String => value.is_string(),
             JsonSchemaType::Integer => value.as_i64().is_some(),
             JsonSchemaType::Number => value.is_number(),

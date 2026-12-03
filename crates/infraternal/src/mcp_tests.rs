@@ -44,6 +44,28 @@ async fn exchange(server: &Fake, lines: &str) -> Vec<Value> {
         .collect()
 }
 
+/// The generated contract describes both success and error replies from the protocol server.
+#[tokio::test]
+async fn mcp_skill_output_matches_json_rpc_replies() {
+    let registry = crate::cli::actions::registry().unwrap();
+    let schema = &registry.find(&["mcp"]).unwrap().action.output_schema;
+    let server = Fake::answering(Ok(json!({})));
+    let replies = exchange(
+        &server,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"tools\",\"method\":\"tools/list\"}\nnot-json\n",
+    )
+    .await;
+    assert_eq!(replies[0]["id"], "tools");
+    assert_eq!(replies[1]["id"], Value::Null);
+    for reply in replies {
+        let object = reply.as_object().unwrap();
+        assert!(object.keys().all(|key| schema.properties.contains_key(key)));
+        assert!(schema.required.iter().all(|key| object.contains_key(key)));
+    }
+    let id = serde_json::to_value(&schema.properties["id"]).unwrap();
+    assert!(id.get("type").is_none());
+}
+
 /// A request line in the `initialize` era.
 fn request(id: u8, method: &str, params: &Value) -> String {
     format!(

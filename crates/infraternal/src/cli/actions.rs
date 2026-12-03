@@ -276,7 +276,7 @@ fn mcp_action() -> ActionDefinition {
             "Inside its approved scopes a key needs no passkey tap; a missing scope is named in the tool's answer.",
         ],
         JsonSchema::empty_object(),
-        JsonSchema::command_result(),
+        crate::mcp::output_schema(),
         ActionContract::new(
             ActionTarget::Global,
             ActionEffect::Write,

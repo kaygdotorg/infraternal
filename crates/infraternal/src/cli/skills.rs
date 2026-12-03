@@ -157,9 +157,16 @@ fn file_stem(command: &[String]) -> String {
 /// Print operands and flags with the spelling used by the generated CLI.
 fn render_inputs(output: &mut String, action: &ActionDefinition) {
     let schema = &action.input_schema;
-    let mut visible = schema
+    let positional = action
+        .cli_positionals
+        .iter()
+        .filter_map(|name| schema.properties.get_key_value(name));
+    let named = schema
         .properties
         .iter()
+        .filter(|(name, _)| !action.cli_positionals.contains(name));
+    let mut visible = positional
+        .chain(named)
         .filter(|(name, _)| !action.cli_hidden_inputs.contains(name))
         .peekable();
     if visible.peek().is_none() {
@@ -186,6 +193,7 @@ fn render_inputs(output: &mut String, action: &ActionDefinition) {
 
 fn schema_type(schema: &JsonSchema) -> String {
     match schema.schema_type {
+        JsonSchemaType::Any => "JSON value".to_owned(),
         JsonSchemaType::Array => schema.items.as_deref().map_or_else(
             || "array".to_owned(),
             |item| format!("array of {}", schema_type(item)),
@@ -232,6 +240,30 @@ mod tests {
     use super::render_action;
     use super::{commands, write_all};
     use crate::cli::actions::registry;
+
+    /// The skill must present the operands in the same order as command parsing.
+    #[test]
+    fn generated_skills_keep_positional_order() {
+        let registry = registry().expect("registered action metadata");
+        for registered in registry.actions().filter(|a| a.action.is_public()) {
+            let action = registered.action;
+            let skill = super::render_action(action).expect("render generated skill");
+            let mut remaining = skill.split("## Inputs\n").nth(1).expect("inputs section");
+            for operand in &action.cli_positionals {
+                if !action.cli_hidden_inputs.contains(operand) {
+                    remaining = remaining
+                        .split_once(&format!("- `{operand}` (positional"))
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{:?}: missing or out-of-order operand {operand}",
+                                action.command
+                            )
+                        })
+                        .1;
+                }
+            }
+        }
+    }
 
     /// Session operands must match the CLI and must not appear as flags.
     #[test]

@@ -383,7 +383,7 @@ fn input_argument(name: &str, schema: &JsonSchema, required: bool, visible: bool
             .value_name("VALUE")
             .action(ArgAction::Append)
             .num_args(1),
-        JsonSchemaType::String | JsonSchemaType::Object => argument
+        JsonSchemaType::Any | JsonSchemaType::String | JsonSchemaType::Object => argument
             .value_name(name.to_ascii_uppercase())
             .action(ArgAction::Set),
     };

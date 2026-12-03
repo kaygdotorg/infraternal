@@ -2804,6 +2804,7 @@ fn empty_action_data(action: &ActionDefinition) -> serde_json::Value {
 /// Build neutral values recursively, omitting optional fields from objects.
 fn empty_schema_value(schema: &JsonSchema) -> serde_json::Value {
     match schema.schema_type {
+        JsonSchemaType::Any => serde_json::Value::Null,
         JsonSchemaType::String => json!(""),
         JsonSchemaType::Integer | JsonSchemaType::Number => json!(0),
         JsonSchemaType::Boolean => json!(false),

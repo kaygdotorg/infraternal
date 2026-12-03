@@ -298,7 +298,7 @@ pub(crate) fn add_cli_values(
                 .and_then(|value| serde_json::Number::from_f64(*value))
                 .map(Value::Number),
             JsonSchemaType::String => matches.get_one::<String>(name).map(|value| json!(value)),
-            JsonSchemaType::Object => matches
+            JsonSchemaType::Any | JsonSchemaType::Object => matches
                 .get_one::<String>(name)
                 .map(|value| parse_cli_value(schema, value))
                 .transpose()?,
@@ -336,7 +336,7 @@ fn parse_cli_value(schema: &JsonSchema, value: &str) -> io::Result<Value> {
             .parse::<bool>()
             .map(Value::Bool)
             .map_err(|_| invalid()),
-        JsonSchemaType::Object | JsonSchemaType::Array => {
+        JsonSchemaType::Any | JsonSchemaType::Object | JsonSchemaType::Array => {
             let parsed: Value = serde_json::from_str(value).map_err(|_| invalid())?;
             let has_expected_shape = match schema.schema_type {
                 JsonSchemaType::Object => parsed.is_object(),
