@@ -2,7 +2,11 @@
 
 use crate::{
     action_authority::{ACTION_LIMIT, Caller, Gate},
-    auth::Auth,
+    auth::{
+        Auth,
+        keys::{self, KeyActor},
+        reviews::{REVIEW_TOKEN_SECONDS, ReviewRefusal, Reviews},
+    },
     remote_removal::Removal,
     websocket::WebSocketState,
 };
@@ -13,7 +17,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use base64::Engine as _;
 use bytes::Bytes;
 use infraternal_plugin_api::{
     ActionDef, DryRun, Effect, Operation, SocketHost,
@@ -32,7 +35,7 @@ use uuid::Uuid;
 fn shared_action(state: &WebSocketState, action_id: &str) -> Option<ActionDef> {
     infraternal_plugin_api::CORE_API_ACTIONS
         .iter()
-        // J1607: chain KEY_ACTIONS here when the key catalogue lands.
+        .chain(infraternal_plugin_api::KEY_ACTIONS)
         .find(|action| action.id == action_id)
         .copied()
         .or_else(|| state.plugins.action(action_id))
@@ -159,42 +162,8 @@ impl RateLimit {
     }
 }
 
-/// How long a dry run's review token lets the real call follow it.
-const REVIEW_TOKEN_SECONDS: i64 = 120;
-/// Backstop for open reviews. Each key makes at most 30 calls a minute, so one key holds
-/// at most 60; a full table refuses new dry runs instead of evicting open reviews.
-const MAX_OPEN_REVIEWS: usize = 4096;
-
-/// D28, J154 P2-2: a destructive key action (`DryRun::Required`) runs only after its own dry
-/// run. The dry run returns a random review token. The real call presents it, and it is
-/// spent on that first presentation whatever the outcome.
-///
-/// Invariant: a token authorizes one real call by the same key, for the same action, with
-/// exactly the same input apart from `dry_run` and `review_token`, within
-/// `REVIEW_TOKEN_SECONDS`. Only the token's hash is held, in memory: a restart drops every
-/// open review, which only means running the dry run again.
-struct Review {
-    key_id: String,
-    action_id: &'static str,
-    binding: String,
-    expires: i64,
-}
-
-#[derive(Default)]
-struct Reviews {
-    open: HashMap<String, Review>,
-}
-
-/// Why a real call was refused; the code is the audit result and the JSON `error`.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ReviewRefusal {
-    /// No token: the caller skipped the dry run.
-    Required,
-    /// Unknown, already spent, expired, or bound to another key, action or input.
-    Invalid,
-}
-
 impl ReviewRefusal {
+    /// A stable refusal code for the client and the protected audit.
     fn code(&self) -> &'static str {
         match self {
             Self::Required => "review_required",
@@ -202,6 +171,7 @@ impl ReviewRefusal {
         }
     }
 
+    /// Tell the client how to review the action again.
     fn message(&self) -> &'static str {
         match self {
             Self::Required => {
@@ -210,58 +180,6 @@ impl ReviewRefusal {
             Self::Invalid => {
                 "The review_token is expired, already used, or for another key, action or input. Run the dry run again."
             }
-        }
-    }
-}
-
-impl Reviews {
-    fn issue(
-        &mut self,
-        key_id: &str,
-        action_id: &'static str,
-        binding: String,
-        now: i64,
-    ) -> Option<String> {
-        self.open.retain(|_, review| review.expires > now);
-        if self.open.len() >= MAX_OPEN_REVIEWS {
-            return None;
-        }
-        let token =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
-        self.open.insert(
-            crate::auth::hash(&token),
-            Review {
-                key_id: key_id.to_owned(),
-                action_id,
-                binding,
-                expires: now.saturating_add(REVIEW_TOKEN_SECONDS),
-            },
-        );
-        Some(token)
-    }
-
-    /// Spend a token. It is removed on any presentation, so a wrong guess about what it was
-    /// bound to cannot be retried with the same token.
-    fn spend(
-        &mut self,
-        token: &str,
-        key_id: &str,
-        action_id: &str,
-        binding: &str,
-        now: i64,
-    ) -> Result<(), ReviewRefusal> {
-        let review = self
-            .open
-            .remove(&crate::auth::hash(token))
-            .ok_or(ReviewRefusal::Invalid)?;
-        if review.expires > now
-            && review.key_id == key_id
-            && review.action_id == action_id
-            && review.binding == binding
-        {
-            Ok(())
-        } else {
-            Err(ReviewRefusal::Invalid)
         }
     }
 }
@@ -1011,9 +929,17 @@ async fn action(
     let Ok(now) = crate::runtime::unix_seconds() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let surface = match headers
+        .get(keys::KEY_SURFACE_HEADER)
+        .and_then(|value| value.to_str().ok())
+    {
+        Some("cli") => "cli",
+        Some("mcp") => "mcp",
+        _ => "api",
+    };
     if action.effect == Effect::Read {
         // Reads are counted per key and minute, not written one row per call (J154 P2-1).
-        let result = run_action(&api, action, identity.clone(), input, now, 0).await;
+        let result = run_action(&api, action, identity.clone(), input, now, 0, surface).await;
         let ok = matches!(result, Ok((_, true)));
         if let Err(status) = api.guard.record_read(&identity, action.id, ok, now).await {
             return answer_status(status);
@@ -1024,7 +950,13 @@ async fn action(
             Err(status) => answer_status(status),
         };
     }
-    let target_id = audit_target(&input);
+    // A submitted ID can have the same shape as a bearer secret. The key writer records
+    // the stored digest only after resolving the target on the caller's account.
+    let target_id = if action.id == infraternal_plugin_api::KEYS_REVOKE.id {
+        None
+    } else {
+        audit_target(&input)
+    };
     let audit_id = match api
         .guard
         .begin_audit(&identity, &action_id, target_id.as_deref(), now)
@@ -1038,13 +970,22 @@ async fn action(
         Ok(review) => review,
         Err(response) => return *response,
     };
-    let result = run_action(&api, action, identity.clone(), input, now, audit_id).await;
+    let result = run_action(
+        &api,
+        action,
+        identity.clone(),
+        input,
+        now,
+        audit_id,
+        surface,
+    )
+    .await;
     match result {
-        // A completed host change finished its audit row in its own transaction.
+        // Host changes and key revokes finish their audit row in the writer transaction.
         Ok((value, true))
             if matches!(
                 action_id.as_str(),
-                "remote.host.remove" | "remote.host.forget"
+                "remote.host.remove" | "remote.host.forget" | "keys.revoke"
             ) && matches!(review, Some(ReviewStep::Reviewed)) =>
         {
             value.into_response()
@@ -1143,8 +1084,21 @@ async fn run_action(
     input: Value,
     now: i64,
     audit_id: i64,
+    surface: &'static str,
 ) -> Result<(Json<Value>, bool), StatusCode> {
     match action.id {
+        "keys.list" | "keys.revoke" => {
+            key_action(
+                &api.guard.auth,
+                action,
+                identity,
+                input,
+                now,
+                audit_id,
+                surface,
+            )
+            .await
+        }
         "server.status" if !action.fresh_passkey => {
             server_status(&api.pool).await.map(|value| (value, true))
         }
@@ -1186,6 +1140,62 @@ async fn run_action(
                 .map(|result| (Json(result.value), result.ok))
         }
     }
+}
+
+/// The review token is removed and verified by the action adapter before this input is read.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyRevokeInput {
+    id: String,
+    dry_run: bool,
+}
+
+/// An optional row cursor for one bounded page of active keys.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyListInput {
+    after: Option<i64>,
+}
+
+/// Route both bearer key actions through the same account and storage checks as sessions.
+async fn key_action(
+    auth: &Auth,
+    action: ActionDef,
+    identity: AuthorizedKey,
+    input: Value,
+    now: i64,
+    audit_id: i64,
+    surface: &'static str,
+) -> Result<(Json<Value>, bool), StatusCode> {
+    let actor = KeyActor::Bearer {
+        id: identity.key_id,
+        surface,
+    };
+    let person = identity.person_id;
+    let result = if action.id == infraternal_plugin_api::KEYS_LIST.id {
+        let input: KeyListInput =
+            serde_json::from_value(input).map_err(|_| StatusCode::BAD_REQUEST)?;
+        auth.keys_list(&actor, &person, input.after, now)
+            .await
+            .map(Some)
+    } else {
+        let input: KeyRevokeInput =
+            serde_json::from_value(input).map_err(|_| StatusCode::BAD_REQUEST)?;
+        if input.dry_run {
+            auth.keys_review(&actor, &person, &input.id, now).await
+        } else {
+            auth.keys_revoke(actor, person, &input.id, Some(audit_id), now)
+                .await
+        }
+    };
+    let value = result
+        .map_err(|error| match error {
+            crate::auth::Error::Denied => StatusCode::FORBIDDEN,
+            crate::auth::Error::Invalid => StatusCode::BAD_REQUEST,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        })?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok((Json(value), true))
 }
 
 /// The audit names a target only as a parsed host UUID, never as caller-supplied text.
@@ -1384,6 +1394,7 @@ mod tests {
         let runtime = crate::plugins::compiled(&pool).await.unwrap();
         let actions: Vec<ActionDef> = infraternal_plugin_api::CORE_API_ACTIONS
             .iter()
+            .chain(infraternal_plugin_api::KEY_ACTIONS)
             .chain(runtime.actions())
             .chain(
                 infraternal_agent::plugins::descriptors()
@@ -1520,6 +1531,29 @@ mod tests {
         }
     }
 
+    /// A host clock set back never reopens a receipt: the store keeps the latest time it saw.
+    #[test]
+    fn a_clock_set_back_never_extends_a_review_token() {
+        use super::{REVIEW_TOKEN_SECONDS, ReviewRefusal, Reviews};
+        let mut reviews = Reviews::default();
+        let (action, binding) = ("remote.host.remove", r#"{"host_id":"a"}"#);
+        let token = reviews
+            .issue("key", action, binding.to_owned(), 1_000)
+            .unwrap();
+        // Another presentation sees a time past the window; the clock then goes back inside it.
+        let _ = reviews.spend(
+            "unknown",
+            "key",
+            action,
+            binding,
+            1_000 + REVIEW_TOKEN_SECONDS + 5,
+        );
+        assert_eq!(
+            reviews.spend(&token, "key", action, binding, 1_010),
+            Err(ReviewRefusal::Invalid)
+        );
+    }
+
     /// D28, J154 P2-2: a review token is spent once, by the same key, for the same action and
     /// input, before it expires; any presentation spends it.
     #[test]
@@ -1541,7 +1575,6 @@ mod tests {
             ("other-key", action, binding, 101),
             ("key", "ssh.start", binding, 101),
             ("key", action, r#"{"host_id":"b"}"#, 101),
-            ("key", action, binding, 100 + REVIEW_TOKEN_SECONDS),
         ] {
             let token = reviews
                 .issue("key", action, binding.to_owned(), 100)
@@ -1557,7 +1590,16 @@ mod tests {
                 "a refused presentation spends the token"
             );
         }
-        assert!(reviews.open.is_empty());
+        // Time only moves forward in one store, so the expiry case comes last.
+        let token = reviews
+            .issue("key", action, binding.to_owned(), 300)
+            .unwrap();
+        assert_eq!(
+            reviews.spend(&token, "key", action, binding, 300 + REVIEW_TOKEN_SECONDS),
+            Err(ReviewRefusal::Invalid),
+            "an expired receipt is refused"
+        );
+        assert!(reviews.is_empty());
     }
 
     #[test]

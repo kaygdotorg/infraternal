@@ -283,10 +283,20 @@ fn approval_target<'a>(
         _ => Err(Error::Invalid),
     }
 }
+/// Cursor for one page of the signed-in person's API keys.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyList {
+    after: Option<i64>,
+}
+
+/// Review a key or spend a receipt tied to the current session and exact key ID.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Revoke {
     id: String,
+    dry_run: bool,
+    review_token: Option<String>,
 }
 
 /// The selected session bearer, or `Denied` when there is none.
@@ -989,11 +999,26 @@ async fn execute(
             auth.update_security_settings(cookie(headers)?, b, now)
                 .await?
         }
-        "api-list" => auth.api_list(cookie(headers)?, now).await?,
+        "api-list" => {
+            let request: KeyList = body(value)?;
+            auth.api_list_page(cookie(headers)?, request.after, now)
+                .await?
+        }
         "api-revoke" => {
             let b: Revoke = body(value)?;
-            auth.api_revoke(cookie(headers)?, &b.id, now).await?;
-            json!({"ok":true})
+            let result = auth
+                .api_revoke(
+                    cookie(headers)?,
+                    &b.id,
+                    b.dry_run,
+                    b.review_token.as_deref(),
+                    now,
+                )
+                .await?;
+            let Some(result) = result else {
+                return Ok(StatusCode::NOT_FOUND.into_response());
+            };
+            result
         }
         "logout" => {
             let b: Logout = body(value)?;

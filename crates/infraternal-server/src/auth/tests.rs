@@ -275,7 +275,11 @@ async fn fixture_with_bootstrap(auth: Auth, token: String) -> Fixture {
     fixture_with_auth(auth, token).await
 }
 
+/// Register the owner on `auth` through the real flow and return the signed-in fixture.
 async fn fixture_with_auth(auth: Auth, token: String) -> Fixture {
+    // Tests run on the synthetic clock `NOW`, so the key prune is anchored there, as a server
+    // that had stored Activity at `NOW` before it started would be.
+    *auth.key_prune.anchor.lock().unwrap() = (NOW, Instant::now());
     let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
     let user = str_field(&start, "user_id").to_owned();
     let words = str_field(&start, "recovery_words").to_owned();
@@ -303,6 +307,21 @@ async fn fixture_with_auth(auth: Auth, token: String) -> Fixture {
         dek,
     }
 }
+/// Revoke a known fixture key through the same review and receipt as a browser session.
+async fn revoke_fixture_key(auth: &Auth, session: &str, id: &str, now: i64) {
+    let review = auth
+        .api_revoke(session, id, true, None, now)
+        .await
+        .unwrap()
+        .unwrap();
+    let result = auth
+        .api_revoke(session, id, false, review["review_token"].as_str(), now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["revoked"], true);
+}
+
 /// Fixture shortcut: give `token`'s session an unspent tap made at `now` for `action` (D336).
 /// `action_tap_tests` runs the real ceremony that binds a tap; tests about something else use
 /// this, as they set `fresh` directly elsewhere.
@@ -820,8 +839,8 @@ async fn recovery_session_delay_latency_at_capacity() {
     }
 }
 
+/// A sliding session keeps its original tap time and its key gets only approved scopes.
 #[tokio::test]
-// One flow: sliding, tap freshness and key scoping.
 async fn sessions_slide_but_fresh_tap_does_not_and_device_keys_are_scoped() {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
@@ -896,10 +915,7 @@ async fn sessions_slide_but_fresh_tap_does_not_and_device_keys_are_scoped() {
             .await
             .is_err()
     );
-    f.auth
-        .api_revoke(&f.session, &hash(&key), NOW + 1)
-        .await
-        .unwrap();
+    revoke_fixture_key(&f.auth, &f.session, &hash(&key), NOW + 1).await;
     assert!(f.auth.api_authorize(&key, "hosts:read").await.is_err());
     assert!(
         f.auth
@@ -940,6 +956,8 @@ async fn device_keys_accept_declared_action_scopes_without_broadening_to_unknown
         "status:read",
         "terminal:connect",
         "actions:dry-run",
+        "keys:read",
+        "keys:write",
         "people:read",
         "people:write",
         "settings:read",
@@ -4234,6 +4252,9 @@ mod api_expiry;
 mod device_approval_tests;
 #[path = "key_lifetime_tests.rs"]
 mod key_lifetime_tests;
+/// Same-account inventory, confirmation and revocation on real SQLite and HTTP.
+#[path = "keys_tests.rs"]
+mod keys_tests;
 /// Community account and invitation regression tests.
 #[path = "people_tests.rs"]
 mod people_tests;
@@ -4339,7 +4360,9 @@ async fn sessions_on_the_pool_keep_the_slide_rules() {
             .is_none()
     );
 
-    // An expired pending login is deleted by the refused unlock read.
+    // An expired pending login is deleted by the refused unlock read. The clock steps back
+    // here as a restart would: the process-wide floor from the reads above is forgotten.
+    f.auth.reset_clock_floors();
     let pending = random();
     let mut tx = pool.begin().await.unwrap();
     insert_session(&mut tx, &pending, &f.user, "pending", NOW, None)

@@ -156,6 +156,7 @@ fn cli_plugin() -> PluginDefinition {
     {
         plugin.actions.extend(hosted_server_actions());
         plugin.actions.extend(people_commands());
+        plugin.actions.extend(key_commands());
     }
     #[cfg(all(feature = "remote", feature = "release"))]
     plugin.actions.push(mcp_action());
@@ -430,6 +431,46 @@ fn hosted_server_actions() -> Vec<ActionDefinition> {
             &["people"],
             JsonSchema::empty_object(),
         ),
+    ]
+}
+
+/// Expose the shared key actions in the signed-in server CLI.
+#[cfg(all(feature = "remote", feature = "plugin-server"))]
+fn key_commands() -> [ActionDefinition; 2] {
+    [
+        hosted_action(
+            infraternal_plugin_api::KEYS_LIST,
+            &["keys", "list"],
+            JsonSchema::object(
+                [(
+                    "after".to_owned(),
+                    JsonSchema::integer("Cursor from the previous page."),
+                )],
+                [],
+            ),
+        ),
+        hosted_action(
+            infraternal_plugin_api::KEYS_REVOKE,
+            &["keys", "revoke"],
+            JsonSchema::object(
+                [
+                    (
+                        "id".to_owned(),
+                        JsonSchema::string("ID from infraternal keys list."),
+                    ),
+                    (
+                        "yes".to_owned(),
+                        JsonSchema::boolean("Confirm the named revocation for scripts."),
+                    ),
+                    (
+                        "dry_run".to_owned(),
+                        JsonSchema::boolean("Review the key name and effect without revoking it."),
+                    ),
+                ],
+                ["id".to_owned()],
+            ),
+        )
+        .with_cli_positionals(["id"]),
     ]
 }
 

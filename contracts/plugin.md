@@ -97,6 +97,49 @@ The build writes `contracts/generated/actions.json`: every action with its
 schemas. The TypeScript client, the CLI and the MCP server come from this
 file. A test fails if the file is stale.
 
+### API key actions
+
+`keys.list` requires `keys:read` and returns up to 64 entries in `keys`.
+Pass `next_cursor` as `after` to get the next page.
+Each row has a one-way key ID, device name, scopes, effective expiry, and
+optional hard expiry. The caller sees active keys on their own account.
+Key metadata omits join history when the server has no recorded joins.
+
+`keys.revoke` requires `keys:write`. Send `{"id":"…","dry_run":true}` to
+review the key name and effect. Confirm the name once. Send the same ID with
+`dry_run:false` and the review token. The token is single use, lasts 120
+seconds, and is bound to the caller and exact key ID. A retry can review
+the same ID for 90 days from the first revoke. A confirmed revoke makes the
+key permanently inactive, even if a shorter lifetime policy already makes it
+unusable. A foreign or unknown ID returns 404.
+
+A same-origin session can use `POST /auth/api-list` and
+`POST /auth/api-revoke` for the same account. Review and commit use the
+same input as the bearer action. The receipt is bound to the reviewing
+session and exact key ID. A live session may revoke after the admin window
+expires. Key creation still needs its own passkey approval.
+
+Clocks. The server keeps, in memory, the latest time it saw for browser
+sessions and review receipts, and never lets a set-back clock extend either.
+Every session lookup that goes through the account service (sign-in state,
+admission, unlock, recovery cancel, key list and revoke) uses it. Lookups that
+hold no account service (terminal writer claim, socket authority, host add and
+removal, preferred accounts, governed actions) use the real clock, so after a
+set-back clock they may still accept a session the others refuse (accepted
+limit). A wrong
+future clock that is later corrected can leave sessions refused until the
+server restarts; the floor is not persisted. API keys have their own persisted
+clock, raised by reads in memory and written with the next key write. The
+90-day Activity prune never acts on a clock that is ahead of what the stored
+data allows: it uses the earlier of the clock and the newest Activity time stored
+before the server started plus elapsed monotonic time plus one day, because a
+pruned row cannot be restored. It runs in short batches and never fails the key
+action.
+
+After a committed revoke, further uses of the key fail. Active bootstrap
+streams wake and check the key. The change and the audit receipt commit in
+one transaction.
+
 ## 4. One path for every call
 
 ```

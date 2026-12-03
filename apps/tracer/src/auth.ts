@@ -144,6 +144,8 @@ export const DEVICE_APPROVAL_SCOPES = new Set([
   "actions:dry-run",
   "people:read",
   "people:write",
+  "keys:read",
+  "keys:write",
   "settings:read",
   "settings:write",
   "mesh:read",
