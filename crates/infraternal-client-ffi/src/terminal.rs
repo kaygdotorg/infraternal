@@ -37,6 +37,8 @@ const MAX_RESIZE_PIXELS: u16 = 16_384;
 const RESUME_NEXT: u64 = 1;
 /// Keep host inventory replies separate from open actions.
 const HOST_LIST_CALL: u32 = u32::MAX;
+/// Distinct control-stream Ping nonce used to pace Resize bursts when no input is in flight.
+const RESIZE_PACE_NONCE: u64 = 0x5245_535a;
 
 /// Delay before the next reconnect attempt. An offline or exhausted Console waits for a path event.
 #[uniffi::export]
@@ -631,6 +633,18 @@ impl State {
                     update.events.push(TerminalEvent::Sessions { ids });
                 }
             }
+            Frame::Pong { nonce, .. } if self.welcomed => {
+                if nonce == RESIZE_PACE_NONCE
+                    && let Some(attachment) = self.attachment.as_mut().filter(|a| a.ready)
+                {
+                    attachment.resize_in_flight = false;
+                    if attachment.resize_pending
+                        && let Some(grid) = self.grid
+                    {
+                        attachment.maybe_report_resize(grid, update)?;
+                    }
+                }
+            }
             Frame::Close { .. } => {
                 self.disconnect();
                 update.events.push(TerminalEvent::Disconnected);
@@ -734,9 +748,10 @@ impl Attachment {
         Ok(())
     }
 
-    /// Emit a Resize frame whenever cells or pixels changed, allowing at most one
-    /// Resize per input-flight/Ack cycle so drags never starve behind a long paste
-    /// and never overflow the server's 8-slot FIFO (`INPUT_FLIGHT` = 4 + 1 <= 8).
+    /// Emit a Resize frame whenever cells or pixels changed, pacing to at most one
+    /// Resize in flight at a time (both with and without in-flight input) so drags
+    /// never overflow the server's 8-slot FIFO, latest size wins, and the final size
+    /// is always delivered on the next `Ack` or control `Pong` (J1722 P2-C).
     fn maybe_report_resize(
         &mut self,
         grid: Grid,
@@ -746,14 +761,23 @@ impl Attachment {
             self.resize_pending = false;
             return Ok(());
         }
-        if !self.flight.is_empty() && self.resize_in_flight {
+        if self.resize_in_flight {
             self.resize_pending = true;
             return Ok(());
         }
         grid.report(self.stream, update)?;
         self.reported_grid = Some(grid);
-        self.resize_in_flight = !self.flight.is_empty();
+        self.resize_in_flight = true;
         self.resize_pending = false;
+        if self.flight.is_empty() {
+            update.push(
+                0,
+                &Frame::Ping {
+                    nonce: RESIZE_PACE_NONCE,
+                    sent_us: 0,
+                },
+            )?;
+        }
         Ok(())
     }
 
@@ -812,6 +836,18 @@ impl Attachment {
                 event_json,
             } if event_json.len() <= 1024 => {
                 return self.notice(&parse(event_json)?, grid, update);
+            }
+            Frame::Pong { nonce, .. } if self.welcomed => {
+                if nonce == RESIZE_PACE_NONCE
+                    && let Some(attachment) = self.attachment.as_mut().filter(|a| a.ready)
+                {
+                    attachment.resize_in_flight = false;
+                    if attachment.resize_pending
+                        && let Some(grid) = self.grid
+                    {
+                        attachment.maybe_report_resize(grid, update)?;
+                    }
+                }
             }
             Frame::Close { .. } => {
                 self.ready = false;
@@ -1301,15 +1337,50 @@ mod tests {
         assert!(client.resize(80, 301, 800, 600).is_err());
         assert!(client.resize(80, 24, 16_385, 600).is_err());
 
-        // First cell-grid resize emits one Frame::Resize.
+        // First cell-grid resize emits one Frame::Resize + one pace Ping (empty flight).
         let first = client.resize(80, 24, 800, 600).unwrap();
-        assert_eq!(first.messages.len(), 1);
+        assert_eq!(first.messages.len(), 2);
+        assert!(matches!(
+            decode_muxed_frame(&first.messages[0]).unwrap().frame,
+            Frame::Resize { cols: 80, rows: 24, px_w: 800, px_h: 600 }
+        ));
+        assert!(matches!(
+            decode_muxed_frame(&first.messages[1]).unwrap().frame,
+            Frame::Ping { nonce: RESIZE_PACE_NONCE, .. }
+        ));
         // Exact duplicate emits nothing.
         let duplicate = client.resize(80, 24, 800, 600).unwrap();
         assert_eq!(duplicate.messages, [] as [Vec<u8>; 0]);
-        // Pixel-only change at the same (cols, rows) IS sent so host px_w/px_h stays accurate (P3-1).
-        let pixel_only = client.resize(80, 24, 804, 603).unwrap();
-        assert_eq!(pixel_only.messages.len(), 1);
+
+        // Rapid pixel-drag with NOTHING in flight paces to zero extra frames until Pong,
+        // latest pixel size wins, and final size is delivered on Pong (J1722 P2-C).
+        for px in 801..=820 {
+            let drag = client.resize(80, 24, px, 603).unwrap();
+            assert_eq!(drag.messages, [] as [Vec<u8>; 0]);
+        }
+        let settled = receive(
+            &client,
+            0,
+            &Frame::Pong {
+                nonce: RESIZE_PACE_NONCE,
+                sent_us: 0,
+            },
+        );
+        assert_eq!(settled.messages.len(), 2);
+        assert!(matches!(
+            decode_muxed_frame(&settled.messages[0]).unwrap().frame,
+            Frame::Resize { cols: 80, rows: 24, px_w: 820, px_h: 603 }
+        ));
+        // Clear the pace gate with the matching Pong before starting the paste check.
+        let idle = receive(
+            &client,
+            0,
+            &Frame::Pong {
+                nonce: RESIZE_PACE_NONCE,
+                sent_us: 0,
+            },
+        );
+        assert_eq!(idle.messages, [] as [Vec<u8>; 0]);
 
         // Start a paste that keeps input in flight across multiple Acks.
         let paste = client.input(vec![b'a'; MAX_INPUT_FRAME * 2]).unwrap();

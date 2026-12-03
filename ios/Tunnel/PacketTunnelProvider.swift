@@ -95,6 +95,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    /// The enrolled device UUID cached in memory so 2 s status reports never read Keychain (J1722 P3-A).
+    private var cachedHostId: String?
+
+    /// Extract the device's `host_id` from a saved enrollment JSON payload.
+    private static func extractHostId(from enrolment: String) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with: Data(enrolment.utf8)) as? [String: Any] else {
+            return nil
+        }
+        return json["host_id"] as? String
+    }
+
     /// Starts the saved enrollment's node and keeps trying to reach the server. No
     /// packet moves until the server's policy arrives, as after a first join.
     private func resumeSavedEnrolment() {
@@ -107,6 +118,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     return
                 }
                 saved = found
+                let parsedHostId = Self.extractHostId(from: saved.enrolment)
+                sessionLock.withLock { self.cachedHostId = parsedHostId }
             } catch {
                 endResume(.savedEnrolmentUnreadable, keyHandle: nil)
                 return
@@ -339,14 +352,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Answer the app's question about the server link and the mesh peers. Asking
     /// the engine can wait for its worker, so it happens off the message queue.
     private func answerReport(_ completionHandler: @escaping (Data?) -> Void) {
-        let (mesh, signedIn, profile) = sessionLock.withLock { (meshSession, control?.isReady ?? false, self.profile) }
-        let hostId: String? = {
-            guard !profile.isEmpty,
-                  let saved = try? vault.load(profile: profile),
-                  let json = try? JSONSerialization.jsonObject(with: Data(saved.enrolment.utf8)) as? [String: Any]
-            else { return nil }
-            return json["host_id"] as? String
-        }()
+        let (mesh, signedIn, hostId) = sessionLock.withLock {
+            (meshSession, control?.isReady ?? false, self.cachedHostId)
+        }
         Task.detached {
             let peers = mesh?.peerPaths()?.map { path in
                 PeerLine(
@@ -396,7 +404,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// End any session, wait until its node has released its files, then erase the
     /// saved join and the node's directory. Reports whether both are gone.
     private func eraseEverything() async -> Bool {
-        sessionLock.withLock { endSession() }?.close()
+        sessionLock.withLock {
+            self.cachedHostId = nil
+            return endSession()
+        }?.close()
         await teardowns.finished()
         do {
             try vault.eraseJoin(meshDirectory: Self.meshDirectoryURL)
@@ -435,12 +446,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // followed by a save of it.
             try sessionLock.withLock {
                 guard !stopping, enrolled === attempt, !profile.isEmpty else { return }
+                let enrolment = attempt.join.storedEnrolment()
                 try vault.save(SavedEnrolment(
                     profile: profile,
                     keyHandle: attempt.keyHandle,
-                    enrolment: attempt.join.storedEnrolment(),
+                    enrolment: enrolment,
                     serverLeaf: attempt.join.serverLeaf()
                 ))
+                self.cachedHostId = Self.extractHostId(from: enrolment)
             }
         } catch {
             Logger(subsystem: "InfraternalTunnel", category: "enrolment")

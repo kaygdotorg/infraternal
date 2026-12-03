@@ -213,11 +213,16 @@ final class NativeConsoleModel: NSObject, ObservableObject {
         enrolled && (hostId ?? "").isEmpty
     }
 
-    /// Update enrollment state and end any active session that is unlinked or bound to another host.
+    /// Update enrollment state and end any active session only when a new non-empty
+    /// host ID differs from the active session's linked host (J1722 P2-A).
+    /// A transient `nil` status or agent restart keeps the current sign-in alive.
     func updateEnrollment(hostId: String?, enrolled: Bool) async {
         self.hostId = hostId
         self.enrolled = enrolled
-        guard enrolled, let active = person, active.hostId() != hostId else { return }
+        guard enrolled,
+              let nextId = hostId, !nextId.isEmpty,
+              let active = person, active.hostId() != nextId
+        else { return }
         await signOutForRelink()
     }
 
@@ -285,7 +290,7 @@ final class NativeConsoleModel: NSObject, ObservableObject {
             do {
                 if let record = try PersonKeychain.read() {
                     let saved = try PersonSession.restore(record: record)
-                    if enrolled && saved.hostId() != hostId {
+                    if enrolled, let expectedId = hostId, !expectedId.isEmpty, saved.hostId() != expectedId {
                         _ = try? await network.post(saved.signOutRequest())
                         try? PersonKeychain.remove()
                         status = "Sign in again to link Console to this device."
@@ -650,6 +655,9 @@ struct NativeConsole: View {
                     .autocorrectionDisabled()
                 Button("Sign in with passkey") { Task { await model.signIn() } }
                     .disabled(model.busy || model.origin.isEmpty || model.awaitingHostId)
+                if model.awaitingHostId {
+                    Text("Waiting for this device’s enrollment ID before signing in.").font(.footnote)
+                }
             }
             if !model.status.isEmpty { Text(model.status).font(.footnote) }
             if model.canRetry { Button("Retry", action: model.retryConnection) }

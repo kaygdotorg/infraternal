@@ -1280,5 +1280,27 @@ checks.test("the Accessibility pane carries the name this macOS shows") {
     checks.equal(Permission.screenRecording.paneName(major: 27), "Privacy & Security > Screen & System Audio Recording")
 }
 
+checks.test("Console relinks only on a non-empty different host id and lets an unenrolled Mac sign in") {
+    // Nil status and agent restarts (nil/empty hostId) must keep the active Console sign-in (J1722 P2-A).
+    checks.equal(MacStatus.shouldRelinkConsole(enrolled: true, activeHostId: "host-a", currentHostId: nil), false)
+    checks.equal(MacStatus.shouldRelinkConsole(enrolled: true, activeHostId: "host-a", currentHostId: ""), false)
+    checks.equal(MacStatus.shouldRelinkConsole(enrolled: true, activeHostId: "host-a", currentHostId: "host-a"), false)
+    checks.equal(MacStatus.shouldRelinkConsole(enrolled: true, activeHostId: "host-a", currentHostId: "host-b"), true)
+    checks.equal(MacStatus.shouldRelinkConsole(enrolled: true, activeHostId: nil, currentHostId: "host-a"), true)
+    checks.equal(MacStatus.shouldRelinkConsole(enrolled: false, activeHostId: nil, currentHostId: "host-a"), false)
+    // An unenrolled Mac (nil status or install == "none") is not marked enrolled (J1722 P2-B).
+    checks.equal(MacStatus.isEnrolled(nil), false)
+    let unenrolled = try JSONDecoder().decode(
+        MacStatus.self,
+        from: Data(#"{"version":"1.0","install":"none","helper":"none"}"#.utf8)
+    )
+    checks.equal(MacStatus.isEnrolled(unenrolled), false)
+    let enrolled = try JSONDecoder().decode(
+        MacStatus.self,
+        from: Data(#"{"version":"1.0","install":"user","helper":"none","host":"host-a"}"#.utf8)
+    )
+    checks.equal(MacStatus.isEnrolled(enrolled), true)
+}
+
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")
 exit(checks.failed == 0 ? 0 : 1)

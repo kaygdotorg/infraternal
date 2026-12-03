@@ -2026,3 +2026,45 @@ async fn removing_account_ends_linked_console_sign_in() {
     assert!(revocations.has_changed().unwrap());
     assert_eq!(*revocations.borrow_and_update(), None);
 }
+
+/// P3-A: Console session revocations are published only AFTER the SQLite transaction commits,
+/// never before commit (using `PublicationPause` and an uncommitted transaction check).
+#[tokio::test]
+async fn console_revocation_publishes_only_after_commit() {
+    let mut f = fixture().await;
+    let host = owned_host(&f).await;
+    let console = redeem_native_console(&mut f, Some(host)).await.unwrap();
+
+    let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
+    store.set_auth(f.auth.clone());
+    let mut revocations = f.auth.revocation_events(&f.user);
+
+    // Acquire the SQLite writer lock on a second connection so `commit_revocation_intent`'s
+    // transaction cannot commit until we release it, proving no wake fires before commit.
+    let mut blocker = f.auth.pool.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+
+    let store_task = store.clone();
+    let handle = tokio::spawn(async move {
+        let tx = store_task.0.begin().await.unwrap();
+        store_task.commit_revocation_intent(tx, host, NOW).await.unwrap()
+    });
+    tokio::task::yield_now().await;
+    // Before commit: no revocation event has been published yet.
+    assert!(
+        !revocations.has_changed().unwrap(),
+        "revocation must not publish before transaction commit"
+    );
+
+    sqlx::query("ROLLBACK").execute(&mut *blocker).await.unwrap();
+    drop(blocker);
+
+    assert!(handle.await.unwrap());
+    // After commit: the revocation event is published AND SQLite already reflects deletion.
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(*revocations.borrow_and_update(), Some(hash(&console)));
+    assert!(f.auth.session(&console, NOW).await.is_err());
+}

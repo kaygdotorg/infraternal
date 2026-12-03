@@ -78,6 +78,18 @@ struct MacStatus: Decodable, Equatable {
     let command: String?
     /// Mesh facts from the running agent.
     let mesh: Mesh?
+
+    /// Whether this status represents an enrolled Mac whose Console sign-ins must bind to `host` (D427).
+    static func isEnrolled(_ status: MacStatus?) -> Bool {
+        status.map { $0.install != "none" } ?? false
+    }
+
+    /// Relink an active Console session only when a new non-empty `hostId` differs from the
+    /// session's linked host; a `nil` status or agent restart keeps the sign-in (J1722 P2-A).
+    static func shouldRelinkConsole(enrolled: Bool, activeHostId: String?, currentHostId: String?) -> Bool {
+        guard enrolled, let next = currentHostId, !next.isEmpty else { return false }
+        return activeHostId != next
+    }
     /// The Local Network answer: `allowed`, `denied`, `none` or `unknown`.
     let localNetwork: String?
     /// A local fact that explains an unreadable state.
