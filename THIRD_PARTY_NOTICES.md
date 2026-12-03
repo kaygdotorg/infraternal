@@ -137,7 +137,7 @@ Attribution and complete licence texts ship with the production build.
   - Licence: MPL-2.0. infraternal builds it, unchanged, from our fork. Under MPL-2.0
     §3.2, its Source Code Form is available from
     <https://github.com/kaygdotorg/gotatun> at commit
-    `e662387100ac49bced8561a4b283d5c40cb26bcf`, the commit pinned in the
+    `cfb799f3609bbe9611ce0c692b4eb653d2ca5652`, the commit pinned in the
     workspace `Cargo.toml`. The licence text is the file `LICENSE`
     there, and at <https://www.mozilla.org/MPL/2.0/>.
   - Code contributed before 5 March 2026 is also under the BSD 3-Clause licence
