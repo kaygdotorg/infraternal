@@ -69,3 +69,16 @@ test("automatic canonical painting loads after the first canvas draw", () => {
   expect(result.critical).toEqual(["main.js"]);
   expect(result.deferred).toEqual(["bindings.js", "offline-worker.js", "offline.js", "paint.js", "product.js"]);
 });
+
+test("an on-demand entry whose code the bundler hoisted into a shared chunk stays on demand", () => {
+  // The stub chunk lists no inputs, only its entry point. Read as a first-screen entry, it would drag the shared chunk into the critical class.
+  const result = classifyChunks({
+    "./main.js": out([["./product.js", "dynamic-import"]], ["src/main.ts"], "src/main.ts"),
+    "./product.js": out([["./shell.js", "dynamic-import"], ["./strip.js", "dynamic-import"]], ["src/canvas/product.ts"], "src/canvas/product.ts"),
+    "./shell.js": out([["./shared.js", "import-statement"]], ["src/shell/product.on-demand.ts"], "src/shell/product.on-demand.ts"),
+    "./strip.js": out([["./shared.js", "import-statement"]], [], "src/shell/window-strip.on-demand.ts"),
+    "./shared.js": out([], ["src/shell/window-strip.on-demand.ts", "src/shell/sidebar.ts"]),
+  });
+  expect(result.critical).toEqual(["main.js"]);
+  expect(result.onDemand).toEqual(["shared.js", "shell.js", "strip.js"]);
+});

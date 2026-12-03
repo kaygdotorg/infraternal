@@ -41,7 +41,15 @@ const name = (path: string): string => path.replace(/^\.\//, "");
  */
 export function classifyChunks(outputs: Record<string, MetaOutput>): ChunkClasses {
   const byName = new Map(Object.entries(outputs).map(([path, out]) => [name(path), out]));
-  const hasInput = (chunk: string, test: (input: string) => boolean): boolean => Object.keys(byName.get(chunk)?.inputs ?? {}).some(test);
+  /**
+   * True when the chunk holds a source file that passes `test`, or when it is the entry stub of one. The bundler may hoist an
+   * entry module's code into a chunk it shares with other modules and leave the entry's own chunk empty: such a stub lists no
+   * inputs but still names its entry point, and without that name a lazy root would be taken for a first-screen entry (#691).
+   */
+  const hasInput = (chunk: string, test: (input: string) => boolean): boolean => {
+    const out = byName.get(chunk);
+    return Object.keys(out?.inputs ?? {}).some(test) || (out?.entryPoint !== undefined && test(out.entryPoint));
+  };
   const isDeferredRoot = (chunk: string): boolean => hasInput(chunk, (input) => DEFERRED_ROOTS.some((root) => input.endsWith(root)));
   const isOnDemandRoot = (chunk: string): boolean => hasInput(chunk, (input) => ON_DEMAND_PATTERN.test(input));
   const isRoot = (chunk: string): boolean => isDeferredRoot(chunk) || isOnDemandRoot(chunk);
