@@ -245,13 +245,14 @@ fn compare_history(
 
 /// Count flags that cannot represent a successful migration, even when the two copies agree.
 fn invalid_migration_success(connection: &Connection) -> Check<usize> {
-    connection
+    let count: i64 = connection
         .query_row(
             "SELECT count(*) FROM _sqlx_migrations WHERE typeof(success) != 'integer' OR success != 1",
             [],
             |row| row.get(0),
         )
-        .map_err(|_| "history_success")
+        .map_err(|_| "history_success")?;
+    usize::try_from(count).map_err(|_| "history_success")
 }
 
 /// The original rows must retain every value except the exact historical version retag.
