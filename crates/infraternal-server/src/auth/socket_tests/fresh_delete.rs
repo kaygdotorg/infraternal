@@ -8,12 +8,14 @@ async fn review_mesh_delete_requires_fresh_passkey_tap() {
     mesh_delete_with_plugin_change(&[]).await;
 }
 
+/// A pending Mesh member deletion is refused if the Mesh plugin is disabled before finish.
 #[cfg(feature = "remote")]
 #[tokio::test]
 async fn a_pending_mesh_delete_is_refused_after_disable() {
     mesh_delete_with_plugin_change(&[false]).await;
 }
 
+/// A pending Mesh member deletion is refused after Mesh is disabled and re-enabled.
 #[cfg(feature = "remote")]
 #[tokio::test]
 async fn a_pending_mesh_delete_is_refused_after_disable_and_enable() {

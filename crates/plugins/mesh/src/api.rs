@@ -1352,6 +1352,7 @@ impl MeshService {
         ))
     }
 
+    /// Record a node's latest observed endpoints and round-trip time.
     async fn observe_node(
         &self,
         actor: &str,
@@ -1398,6 +1399,7 @@ impl MeshService {
         .await
     }
 
+    /// Rename an enrolled Mesh node and publish the new revision.
     async fn rename_node(
         &self,
         actor: &str,
@@ -1500,6 +1502,7 @@ impl MeshService {
         Ok(revision)
     }
 
+    /// Create a new Mesh tag for grouping nodes in grants.
     async fn create_tag(
         &self,
         actor: &str,
@@ -1527,6 +1530,7 @@ impl MeshService {
         .await
     }
 
+    /// Rename an existing Mesh tag and refresh affected scopes.
     async fn rename_tag(
         &self,
         actor: &str,
@@ -1574,6 +1578,7 @@ impl MeshService {
         .await
     }
 
+    /// Delete an unused Mesh tag and advance the mesh revision.
     async fn delete_tag(
         &self,
         actor: &str,
@@ -1609,6 +1614,7 @@ impl MeshService {
         .await
     }
 
+    /// Add or remove a node's membership in a Mesh tag.
     async fn edit_member(
         &self,
         actor: &str,
@@ -1669,6 +1675,7 @@ impl MeshService {
         .await
     }
 
+    /// Create an access grant between Mesh principals and targets.
     async fn create_grant(
         &self,
         actor: &str,
@@ -1784,6 +1791,7 @@ impl MeshService {
         .await
     }
 
+    /// Delete an access grant and notify affected peer scopes.
     async fn delete_grant(
         &self,
         actor: &str,
@@ -1826,6 +1834,7 @@ impl MeshService {
         .await
     }
 
+    /// Rename an access grant while preserving its policy rules.
     async fn rename_grant(
         &self,
         actor: &str,
@@ -1869,6 +1878,7 @@ impl MeshService {
         .await
     }
 
+    /// Define or update a named Mesh role and its permitted actions.
     async fn define_role(
         &self,
         actor: &str,
@@ -1940,6 +1950,7 @@ impl MeshService {
         .await
     }
 
+    /// Assign a Mesh management role to a user account.
     async fn assign_role(
         &self,
         actor: &str,
@@ -1981,6 +1992,7 @@ impl MeshService {
         Ok(tx)
     }
 
+    /// Commit a Mesh mutation, fencing approved member deletions against plugin retirement, and publish the change.
     async fn finish_change(
         &self,
         mut tx: Transaction<'static, Sqlite>,

@@ -35,6 +35,7 @@ async fn publication_call(peer: &mut UnixStream, receive: &mut BytesMut) -> Byte
     }
 }
 
+/// Published service removal checks the admin window before forwarding and records the resolved target.
 #[tokio::test]
 async fn published_service_removal_checks_the_window_before_forwarding() {
     exercise_publication_removal(QueueCase::Normal).await;

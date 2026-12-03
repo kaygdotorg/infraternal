@@ -129,6 +129,7 @@ pub(crate) enum BrowserCallError {
     Agent(AgentError),
     Governed(&'static str, ActionError),
 }
+/// Result of one in-flight browser plugin call paired with its wire call ID.
 type PendingPluginCall = (u32, Result<Vec<u8>, BrowserCallError>);
 /// Running and waiting plugin calls of one socket (#556).
 type PluginCalls = crate::plugin_calls::PluginCalls<PendingPluginCall>;

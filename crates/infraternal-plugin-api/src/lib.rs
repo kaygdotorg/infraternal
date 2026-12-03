@@ -33,6 +33,7 @@ pub mod name_lookup;
 pub mod network_change;
 pub mod node_channel;
 pub mod present;
+/// Shared publication removal request and selector validation.
 pub mod publication;
 pub mod release_version;
 /// One pipeline-stamped identity shared by reported versions and lockstep downloads [225,226].

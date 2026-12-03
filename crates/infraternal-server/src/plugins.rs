@@ -105,6 +105,7 @@ impl Drop for Runtime {
         }
     }
 }
+/// Runtime state, lifecycle epoch, and commit fence for one registered server plugin.
 struct Entry {
     plugin: Arc<dyn Plugin>,
     enabled: AtomicBool,
@@ -412,6 +413,7 @@ impl PluginRuntime {
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<(), PluginError> {
         self.switch(id, enabled, None).await
     }
+    /// Toggle a plugin's enabled state, fencing active Mesh deletion commits before retiring tasks.
     async fn switch(
         &self,
         id: &str,

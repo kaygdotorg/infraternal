@@ -209,6 +209,7 @@ const MAX_BUTTON_LABEL = 28;
 /** A button label as drawn: whole when short, cut with an ellipsis past `MAX_BUTTON_LABEL`. */
 function capLabel(label: string): string { return label.length > MAX_BUTTON_LABEL ? `${label.slice(0, MAX_BUTTON_LABEL - 1)}…` : label; }
 
+/** Currently mounted confirmation tooltip and its replacement callback, if any. */
 let activeConfirmTip: { controller: ConfirmTipController; onReplace: (() => void) | undefined } | undefined;
 let confirmTipSerial = 0;
 

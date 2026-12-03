@@ -30,6 +30,7 @@ pub fn valid_selector(target: &str) -> bool {
     })
 }
 
+/// Unit tests for the shared publication removal request and selector validation.
 #[cfg(test)]
 mod tests {
     use super::{UnpublishRequest, valid_selector};

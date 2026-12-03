@@ -1449,6 +1449,7 @@ enum PendingCall {
     Control(oneshot::Sender<Result<Vec<u8>, AgentError>>),
 }
 impl PendingCall {
+    /// Fail an in-flight call and settle any attached governed publication audit.
     fn refuse(self, error: AgentError) {
         match self {
             #[cfg(feature = "remote")]

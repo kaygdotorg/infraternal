@@ -413,6 +413,7 @@ impl ProxyController {
         Ok(reply)
     }
 
+    /// Remove a local published service by port or exact published DNS name.
     fn unpublish(
         &self,
         request: infraternal_plugin_api::publication::UnpublishRequest,
@@ -635,6 +636,7 @@ impl ProxyController {
     }
 }
 
+/// Input payload for publishing a local port through the Proxy controller.
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PublishRequest {
@@ -1088,6 +1090,7 @@ fn publication_list(
     .map_err(|_| infraternal_plugin_api::PluginError::Rejected)
 }
 
+/// Look up a published service's local port by numeric port or exact published hostname.
 fn find_publication(state: &ControllerState, target: &str) -> Option<u16> {
     if target.bytes().all(|byte| byte.is_ascii_digit()) {
         let port = target.parse::<u16>().ok()?;

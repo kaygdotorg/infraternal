@@ -264,6 +264,7 @@ impl State {
     }
 }
 
+/// Verify the approval state machine rejects duplicate claims and expiry after running starts.
 #[cfg(test)]
 #[test]
 fn approval_state_model_excludes_duplicate_claims_and_late_expiry() {
