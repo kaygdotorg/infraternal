@@ -16,7 +16,7 @@ pub(crate) use infraternal_mesh_node::dns::Records;
 pub use infraternal_mesh_node::dns::response;
 use infraternal_mesh_node::{
     dns::{DropReason, MAX_PACKET, QueryAction, is_protocol_error, plan_query, servfail_response},
-    upstream_dns::{Exchange, Generation, limit_udp},
+    upstream_dns::{Exchange, Generation, Snapshot, limit_udp},
 };
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use std::{
@@ -222,15 +222,6 @@ fn query_plan(
     Ok((snapshot, action))
 }
 
-/// Checks whether a worker's question still belongs to the current mesh records.
-fn snapshot_active(records: &Published, snapshot: &Arc<Records>) -> bool {
-    records
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .is_some_and(|current| Arc::ptr_eq(current, snapshot))
-}
-
 /// Executes one admitted question outside both listener workers.
 fn forward(
     mut exchange: Exchange,
@@ -238,16 +229,10 @@ fn forward(
     snapshot: &Arc<Records>,
     records: &std::sync::Weak<Published>,
 ) -> Option<Vec<u8>> {
-    let active = || {
-        records
-            .upgrade()
-            .is_some_and(|records| snapshot_active(&records, snapshot))
-    };
-    if !active() {
-        return None;
-    }
+    let records = records.upgrade()?;
+    let view = Snapshot::new(&records, snapshot);
     exchange
-        .forward(packet, &[IpAddr::V4(snapshot.local_address())], active)
+        .forward(packet, &[IpAddr::V4(snapshot.local_address())], &view)
         .or_else(|| servfail_response(packet))
 }
 
@@ -469,19 +454,13 @@ fn send_udp_if_active(
     reply: &[u8],
     generation: Option<Generation>,
 ) {
-    let active = records
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if active
-        .as_ref()
-        .is_some_and(|now| Arc::ptr_eq(snapshot, now))
-    {
+    Snapshot::new(records, snapshot).with_current(|| {
         if let Some(generation) = generation {
             let _ = generation.deliver(|| socket.send_to(reply, source));
         } else {
             let _ = socket.send_to(reply, source);
         }
-    }
+    });
 }
 
 /// Serves UDP on its own worker so TCP framing and clients cannot delay datagrams.

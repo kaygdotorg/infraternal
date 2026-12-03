@@ -11,7 +11,7 @@ use std::{
     net::{IpAddr, SocketAddr, TcpStream, UdpSocket},
     num::NonZeroU32,
     sync::{
-        LazyLock, Mutex, PoisonError,
+        Arc, LazyLock, Mutex, PoisonError, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -97,6 +97,35 @@ impl Drop for Slot<'_> {
     }
 }
 
+/// The mesh view a question was planned against. Replacement retires the old view.
+pub struct Snapshot<'a, T> {
+    published: &'a RwLock<Option<Arc<T>>>,
+    expected: &'a Arc<T>,
+}
+
+impl<'a, T> Snapshot<'a, T> {
+    /// Pairs the current publication slot with the original view.
+    #[must_use]
+    pub fn new(published: &'a RwLock<Option<Arc<T>>>, expected: &'a Arc<T>) -> Self {
+        Self {
+            published,
+            expected,
+        }
+    }
+
+    /// Runs a nonblocking operation only while this view is still published.
+    pub fn with_current<R>(&self, run: impl FnOnce() -> R) -> Option<R> {
+        let published = self
+            .published
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        published
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, self.expected))
+            .then(run)
+    }
+}
+
 /// Admission and one deadline for a DNS exchange. Hold it while dispatching the request.
 pub struct Exchange {
     _slot: Slot<'static>,
@@ -123,14 +152,14 @@ impl Exchange {
 
     /// Forwards a single question through the host's eligible resolver scope.
     #[must_use]
-    pub fn forward(
+    pub fn forward<T>(
         &mut self,
         packet: &[u8],
         excluded: &[IpAddr],
-        active: impl Fn() -> bool,
+        view: &Snapshot<'_, T>,
     ) -> Option<Vec<u8>> {
         let query = decode(packet)?;
-        let answer = self.resolve(&query, excluded, &active)?;
+        let answer = self.resolve(&query, excluded, Some(view))?;
         answer
             .to_vec()
             .ok()
@@ -150,7 +179,7 @@ impl Exchange {
             Name::from_ascii(format!("{}.", host.trim_end_matches('.'))).ok()?,
             kind,
         ));
-        let answer = self.resolve(&query, &[], &|| true)?;
+        let answer = self.resolve::<()>(&query, &[], None)?;
         if answer.metadata.response_code != ResponseCode::NoError {
             return None;
         }
@@ -170,29 +199,27 @@ impl Exchange {
     }
 
     /// Runs one query against only the best scope. Invalidated policy cannot publish a reply.
-    fn resolve(
+    fn resolve<T>(
         &mut self,
         query: &Message,
         excluded: &[IpAddr],
-        active: &dyn Fn() -> bool,
+        view: Option<&Snapshot<'_, T>>,
     ) -> Option<Message> {
-        if !self.generation.is_current() || !active() {
+        if !self.is_active(view) {
             return None;
         }
         let question = query.queries.first()?;
-        let (epoch, servers) = scopes::system(question.name(), excluded, self.deadline)?;
-        let active = || self.generation.is_current() && active();
-        let response = self.against(query, &servers, Some(epoch), &active)?;
-        active().then_some(response)
+        let servers = scopes::system(question.name(), excluded, self.deadline)?;
+        let response = self.against(query, &servers, view)?;
+        self.is_active(view).then_some(response)
     }
 
     /// Runs a guarded exchange against the servers selected for this exact question.
-    fn against(
+    fn against<T>(
         &self,
         original: &Message,
         servers: &[Endpoint],
-        epoch: Option<u64>,
-        active: &dyn Fn() -> bool,
+        view: Option<&Snapshot<'_, T>>,
     ) -> Option<Message> {
         let [question] = original.queries.as_slice() else {
             return None;
@@ -218,16 +245,13 @@ impl Exchange {
             .filter(|server| !is_dead(**server))
             .take(MAX_UPSTREAMS)
         {
-            if self.deadline <= Instant::now()
-                || !active()
-                || epoch.is_some_and(|epoch| !scopes::current(epoch))
-            {
+            if self.deadline <= Instant::now() || !self.is_active(view) {
                 break;
             }
             let id = ring::rand::generate::<[u8; 2]>(&ring::rand::SystemRandom::new()).ok()?;
             query.metadata.id = u16::from_be_bytes(id.expose());
             let wire = query.to_vec().ok()?;
-            match exchange(server, &query, &wire, self.deadline, epoch, active) {
+            match self.exchange(server, &query, &wire, view) {
                 Ok(mut reply) => {
                     reply.metadata.id = original.metadata.id;
                     reply.metadata.recursion_desired = original.metadata.recursion_desired;
@@ -252,7 +276,7 @@ impl Exchange {
                             | io::ErrorKind::HostUnreachable
                     ) =>
                 {
-                    if epoch.is_none_or(scopes::current) {
+                    if self.generation.is_current() {
                         remember_dead(server);
                     }
                 }
@@ -260,6 +284,79 @@ impl Exchange {
             }
         }
         None
+    }
+
+    /// Checks the original view before any upstream wait and after the reply arrives.
+    fn is_active<T>(&self, view: Option<&Snapshot<'_, T>>) -> bool {
+        self.generation.is_current() && view.is_none_or(|view| view.with_current(|| ()).is_some())
+    }
+
+    /// Orders one nonblocking send with both kinds of retirement.
+    fn write_if_current<T>(
+        &self,
+        view: Option<&Snapshot<'_, T>>,
+        write: impl FnOnce() -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        let send = || self.generation.deliver(write);
+        let result = match view {
+            Some(view) => view.with_current(send).flatten(),
+            None => send(),
+        };
+        match result {
+            Some(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                // Brief send pressure says nothing about whether the resolver is alive.
+                Err(io::Error::new(io::ErrorKind::ResourceBusy, error))
+            }
+            Some(result) => result,
+            None => Err(io::ErrorKind::Interrupted.into()),
+        }
+    }
+
+    /// Performs connected UDP and retries a matching truncated reply on TCP.
+    fn exchange<T>(
+        &self,
+        server: Endpoint,
+        query: &Message,
+        wire: &[u8],
+        view: Option<&Snapshot<'_, T>>,
+    ) -> io::Result<Message> {
+        let udp: UdpSocket = server.socket(Type::DGRAM, Protocol::UDP)?.into();
+        udp.connect(server.address)?;
+        let udp_deadline = self.deadline.min(Instant::now() + UDP_TIMEOUT);
+        udp.set_nonblocking(true)?;
+        remaining(udp_deadline)?;
+        self.write_if_current(view, || udp.send(wire))?;
+        udp.set_nonblocking(false)?;
+        let mut buffer = [0; MAX_PACKET + 1];
+        loop {
+            udp.set_read_timeout(Some(remaining(udp_deadline)?))?;
+            let read = udp.recv(&mut buffer)?;
+            let Some(reply) = decode(&buffer[..read]) else {
+                continue;
+            };
+            if validate(query, &reply).is_none() {
+                continue;
+            }
+            if !reply.metadata.truncation {
+                return Ok(reply);
+            }
+            if !self.is_active(view) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let socket = server.socket(Type::STREAM, Protocol::TCP)?;
+            socket.connect_timeout(&server.address.into(), remaining(self.deadline)?)?;
+            let mut tcp: TcpStream = socket.into();
+            tcp.set_nonblocking(true)?;
+            write_frame(wire, |remaining_bytes| {
+                remaining(self.deadline)?;
+                self.write_if_current(view, || tcp.write(remaining_bytes))
+            })?;
+            tcp.set_nonblocking(false)?;
+            let wire = read_frame(&mut tcp, self.deadline)?;
+            return decode(&wire)
+                .filter(|reply| !reply.metadata.truncation && validate(query, reply).is_some())
+                .ok_or_else(|| io::ErrorKind::InvalidData.into());
+        }
     }
 }
 
@@ -351,55 +448,6 @@ fn validate(query: &Message, reply: &Message) -> Option<()> {
     (matching + aliases == reply.answers.len()).then_some(())
 }
 
-/// Performs an exchange over a connected UDP socket, retrying a matching TC reply on TCP.
-fn exchange(
-    server: Endpoint,
-    query: &Message,
-    wire: &[u8],
-    deadline: Instant,
-    epoch: Option<u64>,
-    active: &dyn Fn() -> bool,
-) -> io::Result<Message> {
-    let udp: UdpSocket = server.socket(Type::DGRAM, Protocol::UDP)?.into();
-    udp.connect(server.address)?;
-    let udp_deadline = deadline.min(Instant::now() + UDP_TIMEOUT);
-    udp.set_write_timeout(Some(remaining(udp_deadline)?))?;
-    check_active(epoch, active)?;
-    udp.send(wire)?;
-    let mut buffer = [0; MAX_PACKET + 1];
-    loop {
-        udp.set_read_timeout(Some(remaining(udp_deadline)?))?;
-        let read = udp.recv(&mut buffer)?;
-        let Some(reply) = decode(&buffer[..read]) else {
-            continue;
-        };
-        if validate(query, &reply).is_none() {
-            continue;
-        }
-        if !reply.metadata.truncation {
-            return Ok(reply);
-        }
-        check_active(epoch, active)?;
-        let socket = server.socket(Type::STREAM, Protocol::TCP)?;
-        socket.connect_timeout(&server.address.into(), remaining(deadline)?)?;
-        let mut tcp: TcpStream = socket.into();
-        check_active(epoch, active)?;
-        write_frame(&mut tcp, wire, deadline)?;
-        let wire = read_frame(&mut tcp, deadline)?;
-        return decode(&wire)
-            .filter(|reply| !reply.metadata.truncation && validate(query, reply).is_some())
-            .ok_or_else(|| io::ErrorKind::InvalidData.into());
-    }
-}
-
-/// Checks that the selected resolver policy is still active before writing a question.
-fn check_active(epoch: Option<u64>, active: &dyn Fn() -> bool) -> io::Result<()> {
-    if !active() || epoch.is_some_and(|epoch| !scopes::current(epoch)) {
-        return Err(io::ErrorKind::Interrupted.into());
-    }
-    Ok(())
-}
-
 /// Returns the time left for a single blocking I/O call.
 fn remaining(deadline: Instant) -> io::Result<Duration> {
     deadline
@@ -434,14 +482,13 @@ fn read_frame(stream: &mut TcpStream, deadline: Instant) -> io::Result<Vec<u8>> 
     Ok(bytes)
 }
 
-/// Writes a DNS message and its length within the same absolute deadline.
-fn write_frame(stream: &mut TcpStream, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+/// Writes a DNS message and its length through the caller's bounded write operation.
+fn write_frame(bytes: &[u8], mut write: impl FnMut(&[u8]) -> io::Result<usize>) -> io::Result<()> {
     let length = u16::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidData)?;
     let frame = [length.to_be_bytes().as_slice(), bytes].concat();
     let mut remaining_bytes = frame.as_slice();
     while !remaining_bytes.is_empty() {
-        stream.set_write_timeout(Some(remaining(deadline)?))?;
-        let written = stream.write(remaining_bytes)?;
+        let written = write(remaining_bytes)?;
         if written == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }

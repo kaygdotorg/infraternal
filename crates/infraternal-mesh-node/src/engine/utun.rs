@@ -239,39 +239,25 @@ fn answer_resolver_query(rx: &mut UtunRx, packet: &[u8]) -> bool {
                         std::net::IpAddr::V6(pending.resolver),
                         std::net::IpAddr::V4(snapshot.1.local_address()),
                     ];
-                    let still_active = || {
-                        published.upgrade().is_some_and(|published| {
-                            published
-                                .read()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .as_ref()
-                                .is_some_and(|current| Arc::ptr_eq(current, &snapshot))
-                        })
-                    };
-                    if !still_active() {
+                    let Some(published) = published.upgrade() else {
                         return;
-                    }
+                    };
+                    let view = crate::upstream_dns::Snapshot::new(&published, &snapshot);
                     let dns = exchange
-                        .forward(&pending.query, &excluded, still_active)
+                        .forward(&pending.query, &excluded, &view)
                         .or_else(|| crate::dns::servfail_response(&pending.query));
                     let Some(packets) = dns.as_deref().and_then(|dns| pending.transport_reply(dns))
                     else {
                         return;
                     };
-                    if let (Some(fd), Some(published)) = (fd.upgrade(), published.upgrade()) {
-                        let active = published
-                            .read()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if active
-                            .as_ref()
-                            .is_some_and(|now| Arc::ptr_eq(now, &snapshot))
-                        {
+                    if let Some(fd) = fd.upgrade() {
+                        view.with_current(|| {
                             generation.deliver(|| {
                                 for packet in packets {
                                     write_dns_packet(&fd, &packet);
                                 }
                             });
-                        }
+                        });
                     }
                 });
         }

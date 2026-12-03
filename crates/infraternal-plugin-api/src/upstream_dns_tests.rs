@@ -71,12 +71,16 @@ fn retries_truncated_udp_over_tcp() {
             60,
             RData::A(Ipv4Addr::LOCALHOST.into()),
         ));
-        write_frame(&mut tcp, &reply.to_vec().unwrap(), deadline).unwrap();
+        write_frame(&reply.to_vec().unwrap(), |bytes| {
+            tcp.set_write_timeout(Some(remaining(deadline)?))?;
+            tcp.write(bytes)
+        })
+        .unwrap();
     });
     let request = question();
     let exchange = Exchange::admit().unwrap();
     let reply = exchange
-        .against(&request, &[Endpoint::unbound(address)], None, &|| true)
+        .against::<()>(&request, &[Endpoint::unbound(address)], None)
         .unwrap();
     assert_eq!(reply.metadata.id, request.metadata.id);
     assert_eq!(reply.answers.len(), 1);
@@ -106,7 +110,7 @@ fn dead_upstream_is_skipped_until_the_next_probe() {
     assert!(
         Exchange::admit()
             .unwrap()
-            .against(&question(), &[endpoint], None, &|| true)
+            .against::<()>(&question(), &[endpoint], None)
             .is_none()
     );
     let first = start.elapsed();
@@ -116,7 +120,7 @@ fn dead_upstream_is_skipped_until_the_next_probe() {
     assert!(
         Exchange::admit()
             .unwrap()
-            .against(&question(), &[endpoint], None, &|| true)
+            .against::<()>(&question(), &[endpoint], None)
             .is_none()
     );
     let second = start.elapsed();
@@ -131,20 +135,47 @@ fn dead_upstream_is_skipped_until_the_next_probe() {
     );
 }
 
-/// A job whose original mesh view retired stops before sending a DNS question.
+/// A view retiring after planning cannot send a datagram at the write boundary.
 #[test]
-fn retired_snapshot_cannot_start_forwarding() {
+fn retired_snapshot_cannot_write_udp() {
     let stub = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     stub.set_nonblocking(true).unwrap();
     let endpoint = Endpoint::unbound(stub.local_addr().unwrap());
     let exchange = Exchange::admit().unwrap();
-    assert!(
-        exchange
-            .against(&question(), &[endpoint], None, &|| false)
-            .is_none()
-    );
+    let expected = Arc::new(());
+    let published = RwLock::new(Some(Arc::clone(&expected)));
+    let view = Snapshot::new(&published, &expected);
+    assert!(exchange.is_active(Some(&view)));
+    *published.write().unwrap() = None;
+    let query = question();
+    let error = exchange
+        .exchange(endpoint, &query, &query.to_vec().unwrap(), Some(&view))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     assert_eq!(
         stub.recv(&mut [0; 64]).unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
+}
+
+/// Retirement between short writes stops the rest of a TCP frame.
+#[test]
+fn retired_snapshot_cannot_continue_a_tcp_frame() {
+    let exchange = Exchange::admit().unwrap();
+    let expected = Arc::new(());
+    let published = RwLock::new(Some(Arc::clone(&expected)));
+    let view = Snapshot::new(&published, &expected);
+    let mut writes = 0;
+    let error = write_frame(&[1, 2, 3], |_| {
+        let written = exchange.write_if_current(Some(&view), || {
+            assert!(published.try_write().is_err());
+            writes += 1;
+            Ok(1)
+        })?;
+        *published.write().unwrap() = None;
+        Ok(written)
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(writes, 1);
 }

@@ -99,11 +99,7 @@ pub(super) fn current(epoch: u64) -> bool {
 }
 
 /// Uses one immutable policy snapshot. It never holds the cache lock during discovery or a query.
-pub(super) fn system(
-    name: &Name,
-    excluded: &[IpAddr],
-    deadline: Instant,
-) -> Option<(u64, Vec<Endpoint>)> {
+pub(super) fn system(name: &Name, excluded: &[IpAddr], deadline: Instant) -> Option<Vec<Endpoint>> {
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     let discover_until = deadline.min(Instant::now() + DISCOVERY);
     let epoch = loop {
@@ -115,7 +111,7 @@ pub(super) fn system(
         {
             let scopes = Arc::clone(&snapshot.scopes);
             drop(cache);
-            return Some((epoch, select(&scopes, name, excluded)?));
+            return select(&scopes, name, excluded);
         }
         if !cache.loading {
             break epoch;
@@ -147,7 +143,7 @@ pub(super) fn system(
         scopes: Arc::clone(&scopes),
     });
     drop(cache);
-    Some((epoch, select(&scopes, name, excluded)?))
+    select(&scopes, name, excluded)
 }
 
 /// Mesh DNS uses an IPv6 service address or a Linux socket identified by its local IP.
@@ -622,14 +618,14 @@ mod tests {
                 ..Scope::default()
             },
             Scope {
-                domains: vec![parse_domain("vpn.example").unwrap()],
+                domains: vec![parse_domain("vpn.internal").unwrap()],
                 servers: vec![Endpoint::unbound(vpn.local_addr().unwrap())],
                 ..Scope::default()
             },
         ];
         for (name, expected, quiet) in [
             ("ordinary.example", &local, &vpn),
-            ("private.vpn.example", &vpn, &local),
+            ("private.vpn.internal", &vpn, &local),
         ] {
             let name = parse_domain(name).unwrap();
             let mut query = Message::query();
@@ -656,7 +652,7 @@ mod tests {
                 assert!(
                     Exchange::admit()
                         .unwrap()
-                        .against(&query, &scope.servers, None, &|| true)
+                        .against::<()>(&query, &scope.servers, None)
                         .is_some()
                 );
                 fixture.join().unwrap();

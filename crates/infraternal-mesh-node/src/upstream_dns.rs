@@ -1,6 +1,8 @@
 //! Names that must use upstream DNS, shared by the socket and tunnel paths.
 
-pub use infraternal_plugin_api::upstream_dns::{Exchange, Generation, invalidate, limit_udp};
+pub use infraternal_plugin_api::upstream_dns::{
+    Exchange, Generation, Snapshot, invalidate, limit_udp,
+};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 /// Process-wide list of protected exact server and relay host names that tunnel
