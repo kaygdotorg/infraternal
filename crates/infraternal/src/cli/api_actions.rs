@@ -1391,7 +1391,7 @@ mod tests {
         assert!(failure.message.starts_with("No person has that username."));
     }
 
-    /// Each People command encodes the arguments for its registered approval action.
+    /// Every hosted People request retains the exact action and target through CLI parsing.
     #[test]
     #[cfg(feature = "plugin-server")]
     fn every_people_command_encodes_the_registered_approval_request() {
