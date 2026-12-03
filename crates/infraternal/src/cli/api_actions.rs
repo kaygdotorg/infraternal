@@ -1391,7 +1391,7 @@ mod tests {
         assert!(failure.message.starts_with("No person has that username."));
     }
 
-    /// A scoped setup request completes the upgrade and carries exactly one identity.
+    /// Each People command encodes the arguments for its registered approval action.
     #[test]
     #[cfg(feature = "plugin-server")]
     fn every_people_command_encodes_the_registered_approval_request() {
