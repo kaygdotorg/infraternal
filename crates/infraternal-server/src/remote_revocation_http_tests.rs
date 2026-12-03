@@ -235,7 +235,7 @@ async fn revocation_rechecks_session_liveness_and_host_ownership() {
         )
         .await
         .status(),
-        StatusCode::UNAUTHORIZED
+        StatusCode::FORBIDDEN
     );
     sqlx::query("UPDATE users SET removed_at=NULL WHERE id='owner'")
         .execute(&pool)

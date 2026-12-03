@@ -2905,10 +2905,10 @@ mod tests {
         let (_, review) = dry_run(token).await;
         let review_token = review["review_token"].as_str().unwrap().to_owned();
         let real = json!({"host_id": host, "dry_run": false, "review_token": review_token});
-        let (status, removed) = post_key_action(&app, token, remove, real.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{removed}");
-        assert_eq!(removed["state"], "removed");
-        assert!(!host_is_live(&pool, host).await);
+        let (status, challenge) = post_key_action(&app, token, remove, real.clone()).await;
+        assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{challenge}");
+        assert_eq!(challenge["code"], "approval_needed");
+        assert!(host_is_live(&pool, host).await);
         let (status, refusal) = post_key_action(&app, token, remove, real).await;
         assert_eq!(
             (status, refusal["error"].as_str()),
@@ -2935,7 +2935,7 @@ mod tests {
                 ("denied", Some("review_invalid")),
                 ("failed", None),
                 ("complete", Some("dry_run")),
-                ("complete", Some("removed")),
+                ("pending", None),
                 ("denied", Some("review_invalid")),
             ]
         );
