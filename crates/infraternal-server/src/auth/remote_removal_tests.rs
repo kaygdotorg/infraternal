@@ -1940,7 +1940,7 @@ async fn forget_unreachable_host_ends_linked_console_sign_in() {
     .bind(host.as_bytes().as_slice())
     .bind([8_u8; 32].as_slice())
     .bind([9_u8; 32].as_slice())
-    .bind(NOW + 1000)
+    .bind(604_801_i64)
     .execute(&f.auth.pool)
     .await
     .unwrap();
