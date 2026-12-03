@@ -173,10 +173,10 @@ final class NativeConsoleModel: NSObject, ObservableObject {
 
     /// Pinned session capability. It is only persisted through Keychain.
     private var person: PersonSession?
-    /// Enrolled host or device UUID on this machine, when joined to the mesh (D427).
-    @Published var hostId: String?
-    /// Whether this Mac or iPhone is enrolled; enrolled devices require a non-empty `hostId` (D427).
-    @Published var enrolled: Bool
+    /// Current enrollment state driving sign-in gating and relink checks (D427, J1722 P2-D, P3-C).
+    @Published private(set) var enrollment: ConsoleEnrollment
+    /// Shared enrollment/session linkage state machine tested on both platforms.
+    private var enrollmentCoordinator: ConsoleEnrollmentCoordinator
     /// One mux state machine for this signed-in account.
     private var terminal = TerminalClient()
     /// Authentication and socket I/O.
@@ -200,37 +200,43 @@ final class NativeConsoleModel: NSObject, ObservableObject {
     /// Only a stable connection replenishes the automatic retry budget.
     private var connectedAt: ContinuousClock.Instant?
 
-    /// Prefill the machine's server and enrolled host identifier when already known.
-    init(origin: String, hostId: String? = nil, enrolled: Bool = false) {
+    /// Prefill the machine's server and current enrollment state.
+    init(origin: String, enrollment: ConsoleEnrollment = .notEnrolled) {
         self.origin = origin
-        self.hostId = hostId
-        self.enrolled = enrolled
+        self.enrollment = enrollment
+        self.enrollmentCoordinator = ConsoleEnrollmentCoordinator(enrollment: enrollment)
         super.init()
     }
 
-    /// True when an enrolled device is still waiting for its host UUID and cannot sign in yet (D427).
-    var awaitingHostId: Bool {
-        enrolled && (hostId ?? "").isEmpty
+    /// Plain explanation when sign-in is blocked by unknown status or missing host ID (J1722 P2-D).
+    var signInBlockedReason: String? {
+        enrollmentCoordinator.signInBlockedReason
     }
 
-    /// Update enrollment state and end any active session only when a new non-empty
-    /// host ID differs from the active session's linked host (J1722 P2-A).
-    /// A transient `nil` status or agent restart keeps the current sign-in alive.
-    func updateEnrollment(hostId: String?, enrolled: Bool) async {
-        self.hostId = hostId
-        self.enrolled = enrolled
-        guard enrolled,
-              let nextId = hostId, !nextId.isEmpty,
-              let active = person, active.hostId() != nextId
-        else { return }
+    /// True when sign-in is disabled until enrollment status and host ID are known.
+    var blocksSignIn: Bool {
+        enrollmentCoordinator.blocksSignIn
+    }
+
+    /// Update enrollment state and relink only when the shared coordinator requires it (J1722 P2-A, P3-C).
+    func updateEnrollment(_ updated: ConsoleEnrollment) async {
+        let needsRelink = enrollmentCoordinator.updateEnrollment(updated)
+        enrollment = enrollmentCoordinator.enrollment
+        guard needsRelink, person != nil else { return }
         await signOutForRelink()
     }
 
     /// End a session whose host linkage no longer matches this enrolled device.
     private func signOutForRelink() async {
-        guard !busy, let active = person else { return }
+        guard !busy, person != nil else { return }
         busy = true
         defer { busy = false }
+        await relinkActiveSession()
+    }
+
+    /// Revoke and clear the active session so the person can sign in linked to the current host ID.
+    private func relinkActiveSession() async {
+        guard let active = person else { return }
         _ = try? await network.post(active.signOutRequest())
         clearSession()
         status = "Sign in again to link Console to this device."
@@ -290,9 +296,10 @@ final class NativeConsoleModel: NSObject, ObservableObject {
             do {
                 if let record = try PersonKeychain.read() {
                     let saved = try PersonSession.restore(record: record)
-                    if enrolled, let expectedId = hostId, !expectedId.isEmpty, saved.hostId() != expectedId {
+                    if enrollmentCoordinator.didSaveSession(hostId: saved.hostId()) {
                         _ = try? await network.post(saved.signOutRequest())
                         try? PersonKeychain.remove()
+                        enrollmentCoordinator.didClearSession()
                         status = "Sign in again to link Console to this device."
                     } else {
                         person = saved
@@ -349,8 +356,8 @@ final class NativeConsoleModel: NSObject, ObservableObject {
     /// Run the app-only passkey handoff and save the accepted credential.
     func signIn() async {
         guard !busy, person == nil else { return }
-        guard !awaitingHostId else {
-            status = "Waiting for this device’s enrollment ID…"
+        if let reason = signInBlockedReason {
+            status = reason
             return
         }
         restored = true
@@ -358,7 +365,7 @@ final class NativeConsoleModel: NSObject, ObservableObject {
         status = ""
         defer { busy = false }
         do {
-            let attempt = try PersonSignIn(origin: origin, hostId: hostId)
+            let attempt = try PersonSignIn(origin: origin, hostId: enrollmentCoordinator.hostId)
             let callback = try await authenticate(attempt)
             let session = try attempt.finish(response: await network.post(attempt.redeemRequest(callback: callback)))
             do {
@@ -373,6 +380,10 @@ final class NativeConsoleModel: NSObject, ObservableObject {
             hasCredential = true
             origin = session.server()
             revision += 1
+            // Re-check against the latest enrollment in case status arrived while the sheet was open (J1722 P2-D).
+            if enrollmentCoordinator.didSaveSession(hostId: session.hostId()) {
+                await relinkActiveSession()
+            }
         } catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin {
             status = ""
         } catch ClientError.InvalidInput {
@@ -478,6 +489,7 @@ final class NativeConsoleModel: NSObject, ObservableObject {
         person = nil
         identity = nil
         hasCredential = false
+        enrollmentCoordinator.didClearSession()
         terminal = TerminalClient()
         selected = nil
         sessions = []
@@ -608,16 +620,13 @@ struct NativeConsole: View {
     /// The system deactivates the app while a web sheet is open.
     @Environment(\.scenePhase) private var phase
 
-    /// Enrolled host or device UUID on this machine, when joined to the mesh (D427).
-    private let hostId: String?
-    /// Whether this device is enrolled and must bind Console sign-ins to `hostId` (D427).
-    private let enrolled: Bool
+    /// Current device enrollment state driving Console linkage (D427, J1722 P2-D).
+    private let enrollment: ConsoleEnrollment
 
-    /// Seed the sign-in address and enrolled device identifier from the enclosing app.
-    init(server: String = "", hostId: String? = nil, enrolled: Bool = false) {
-        self.hostId = hostId
-        self.enrolled = enrolled
-        _model = StateObject(wrappedValue: NativeConsoleModel(origin: server, hostId: hostId, enrolled: enrolled))
+    /// Seed the sign-in address and device enrollment state from the enclosing app.
+    init(server: String = "", enrollment: ConsoleEnrollment = .notEnrolled) {
+        self.enrollment = enrollment
+        _model = StateObject(wrappedValue: NativeConsoleModel(origin: server, enrollment: enrollment))
     }
 
     /// Show passkey sign-in, then the live session controls and terminal.
@@ -654,9 +663,9 @@ struct NativeConsole: View {
                     .textContentType(.URL)
                     .autocorrectionDisabled()
                 Button("Sign in with passkey") { Task { await model.signIn() } }
-                    .disabled(model.busy || model.origin.isEmpty || model.awaitingHostId)
-                if model.awaitingHostId {
-                    Text("Waiting for this device’s enrollment ID before signing in.").font(.footnote)
+                    .disabled(model.busy || model.origin.isEmpty || model.blocksSignIn)
+                if let reason = model.signInBlockedReason {
+                    Text(reason).font(.footnote)
                 }
             }
             if !model.status.isEmpty { Text(model.status).font(.footnote) }
@@ -669,11 +678,8 @@ struct NativeConsole: View {
             }
         }
         .padding()
-        .onChange(of: hostId) { _, updated in
-            Task { await model.updateEnrollment(hostId: updated, enrolled: enrolled) }
-        }
-        .onChange(of: enrolled) { _, updated in
-            Task { await model.updateEnrollment(hostId: hostId, enrolled: updated) }
+        .onChange(of: enrollment) { _, updated in
+            Task { await model.updateEnrollment(updated) }
         }
         .task(id: phase == .active ? model.revision : -1) {
             if phase == .active { await model.watch() }

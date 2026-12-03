@@ -60,8 +60,7 @@ private struct RootView: View {
                         VStack {
                             NativeConsole(
                                 server: model.serverField,
-                                hostId: model.status?.host,
-                                enrolled: MacStatus.isEnrolled(model.status)
+                                enrollment: MacStatus.consoleEnrollment(model.status)
                             )
                             Button("Close") { showConsole = false }.padding(.bottom)
                         }.frame(minWidth: 640, minHeight: 440)
@@ -105,8 +104,7 @@ private struct MainView: View {
                 #if INFRATERNAL_NATIVE_CONSOLE
                 NativeConsole(
                     server: model.server,
-                    hostId: model.status?.host,
-                    enrolled: MacStatus.isEnrolled(model.status)
+                    enrollment: MacStatus.consoleEnrollment(model.status)
                 )
                 #else
                 CanvasArea(server: model.server, openInBrowser: model.openInBrowser)

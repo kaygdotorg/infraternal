@@ -16,6 +16,7 @@ xcrun --sdk macosx swiftc -swift-version 5 -D INFRATERNAL_RELAY_DIAGNOSTICS -o "
     "$repo/ios/Shared/TunnelEnd.swift" \
     "$repo/ios/Shared/TunnelStart.swift" \
     "$repo/ios/Shared/DeviceName.swift" \
+    "$repo/ios/Shared/ConsoleEnrollment.swift" \
     "$repo/ios/Shared/ApprovalWait.swift" \
     "$repo/ios/Shared/QRCode.swift" \
     "$repo/ios/Shared/DeviceStanding.swift" \

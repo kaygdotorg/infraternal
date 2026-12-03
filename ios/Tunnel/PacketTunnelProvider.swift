@@ -71,6 +71,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.profile = profile
             stopping = false
             enrolled = nil
+            cachedHostId = nil
             relayUnderlay.reset()
         }
         let forget = (options?["forget"] as? NSNumber)?.boolValue ?? false
@@ -78,7 +79,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let plan = StartPlan.of(join: join, forget: forget, savedHere: !forget && holdsSavedJoin(profile))
         if plan == .joinFresh {
             do {
-                try vault.eraseJoin(meshDirectory: Self.meshDirectoryURL)
+                try eraseSavedJoin()
             } catch {
                 completionHandler(error)
                 return
@@ -97,6 +98,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// The enrolled device UUID cached in memory so 2 s status reports never read Keychain (J1722 P3-A).
     private var cachedHostId: String?
+
+    /// Erase the saved join and mesh directory and clear the cached host ID (J1722 P3-B).
+    private func eraseSavedJoin() throws {
+        sessionLock.withLock { self.cachedHostId = nil }
+        try vault.eraseJoin(meshDirectory: Self.meshDirectoryURL)
+    }
+
+    /// Forget one saved enrollment key handle and clear the cached host ID (J1722 P3-B).
+    private func forgetSavedJoin(keyHandle: Data) {
+        sessionLock.withLock { self.cachedHostId = nil }
+        vault.forget(keyHandle: keyHandle)
+    }
 
     /// Extract the device's `host_id` from a saved enrollment JSON payload.
     private static func extractHostId(from enrolment: String) -> String? {
@@ -135,7 +148,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 restored = Enrolled(join: join, keyHandle: saved.keyHandle)
             } catch TunnelError.Join {
                 // Expired, altered or issued to another key: it can never work again.
-                vault.forget(keyHandle: saved.keyHandle)
+                forgetSavedJoin(keyHandle: saved.keyHandle)
                 endResume(.savedEnrolmentUnusable, keyHandle: saved.keyHandle)
                 return
             } catch {
@@ -389,6 +402,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         stopping = true
         enrolled = nil
         meshEnrolment = nil
+        cachedHostId = nil
         reconnect?.cancel()
         reconnect = nil
         stopWatchingUnderlay()
@@ -404,13 +418,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// End any session, wait until its node has released its files, then erase the
     /// saved join and the node's directory. Reports whether both are gone.
     private func eraseEverything() async -> Bool {
-        sessionLock.withLock {
-            self.cachedHostId = nil
-            return endSession()
-        }?.close()
+        sessionLock.withLock { endSession() }?.close()
         await teardowns.finished()
         do {
-            try vault.eraseJoin(meshDirectory: Self.meshDirectoryURL)
+            try eraseSavedJoin()
             return true
         } catch {
             logger.error("J580_FORGET_FAILED \(String(describing: type(of: error)), privacy: .public)")
@@ -595,10 +606,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 control = nil
                 meshSession = nil
                 meshEnrolment = nil
+                cachedHostId = nil
                 return true
             }
-        }, forget: { [vault] in
-            if let keyHandle { vault.forget(keyHandle: keyHandle) }
+        }, forget: { [weak self] in
+            if let keyHandle { self?.forgetSavedJoin(keyHandle: keyHandle) }
         }, cancelTunnel: { [weak self] end in
             self?.cancelTunnelWithError(end)
         })

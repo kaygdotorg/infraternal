@@ -37,8 +37,8 @@ const MAX_RESIZE_PIXELS: u16 = 16_384;
 const RESUME_NEXT: u64 = 1;
 /// Keep host inventory replies separate from open actions.
 const HOST_LIST_CALL: u32 = u32::MAX;
-/// Distinct control-stream Ping nonce used to pace Resize bursts when no input is in flight.
-const RESIZE_PACE_NONCE: u64 = 0x5245_535a;
+/// Base prefix for monotonic control-stream Ping nonces that pace idle Resize bursts (J1722 P3-A).
+const RESIZE_PACE_NONCE_BASE: u64 = 0x5245_535a_0000_0000;
 
 /// Delay before the next reconnect attempt. An offline or exhausted Console waits for a path event.
 #[uniffi::export]
@@ -171,10 +171,12 @@ struct Attachment {
     ready: bool,
     /// Last grid (cells and pixels) sent on this attachment, to suppress duplicate frames.
     reported_grid: Option<Grid>,
-    /// True after one Resize was sent during the current input flight window.
+    /// True after one Resize was sent during the current input flight or pace-Ping window.
     resize_in_flight: bool,
-    /// True when a newer grid is waiting for the next Ack to flush without overflowing the FIFO.
+    /// True when a newer grid is waiting for the next Ack or matching Pong to flush.
     resize_pending: bool,
+    /// Latest control-stream Ping nonce pacing an idle Resize; stale Pongs never release the gate.
+    resize_pace_nonce: Option<u64>,
 }
 
 /// One session cursor and the state needed to rebuild its stream on reconnect.
@@ -200,6 +202,8 @@ struct State {
     host_ids: HashSet<Uuid>,
     /// Most recently fitted terminal grid.
     grid: Option<Grid>,
+    /// Monotonic counter for idle Resize pace Pings so stale Pongs cannot release a newer gate.
+    resize_pace_counter: u64,
 }
 
 /// Shared protocol state used by both Apple apps.
@@ -394,8 +398,9 @@ impl TerminalClient {
         };
         state.grid = Some(grid);
         let mut output = TerminalUpdate::default();
+        let state = &mut *state;
         if let Some(attachment) = state.attachment.as_mut().filter(|a| a.ready) {
-            attachment.maybe_report_resize(grid, &mut output)?;
+            attachment.maybe_report_resize(grid, &mut state.resize_pace_counter, &mut output)?;
         }
         Ok(output)
     }
@@ -447,6 +452,7 @@ impl State {
             attachment.reported_grid = None;
             attachment.resize_in_flight = false;
             attachment.resize_pending = false;
+            attachment.resize_pace_nonce = None;
         }
     }
 
@@ -496,6 +502,7 @@ impl State {
             reported_grid: None,
             resize_in_flight: false,
             resize_pending: false,
+            resize_pace_nonce: None,
         });
         update
             .events
@@ -554,7 +561,7 @@ impl State {
             update.events.push(TerminalEvent::Ended);
             return Ok(());
         }
-        if attachment.receive(frame, self.grid, update)? {
+        if attachment.receive(frame, self.grid, &mut self.resize_pace_counter, update)? {
             self.attachment = None;
         }
         Ok(())
@@ -634,14 +641,19 @@ impl State {
                 }
             }
             Frame::Pong { nonce, .. } if self.welcomed => {
-                if nonce == RESIZE_PACE_NONCE
-                    && let Some(attachment) = self.attachment.as_mut().filter(|a| a.ready)
+                if let Some(attachment) = self.attachment.as_mut().filter(|a| a.ready)
+                    && attachment.resize_pace_nonce == Some(nonce)
                 {
                     attachment.resize_in_flight = false;
+                    attachment.resize_pace_nonce = None;
                     if attachment.resize_pending
                         && let Some(grid) = self.grid
                     {
-                        attachment.maybe_report_resize(grid, update)?;
+                        attachment.maybe_report_resize(
+                            grid,
+                            &mut self.resize_pace_counter,
+                            update,
+                        )?;
                     }
                 }
             }
@@ -751,10 +763,11 @@ impl Attachment {
     /// Emit a Resize frame whenever cells or pixels changed, pacing to at most one
     /// Resize in flight at a time (both with and without in-flight input) so drags
     /// never overflow the server's 8-slot FIFO, latest size wins, and the final size
-    /// is always delivered on the next `Ack` or control `Pong` (J1722 P2-C).
+    /// is always delivered on the next `Ack` or matching control `Pong` (J1722 P2-C, P3-A).
     fn maybe_report_resize(
         &mut self,
         grid: Grid,
+        pace_counter: &mut u64,
         update: &mut TerminalUpdate,
     ) -> Result<(), TerminalError> {
         if self.reported_grid == Some(grid) {
@@ -770,13 +783,12 @@ impl Attachment {
         self.resize_in_flight = true;
         self.resize_pending = false;
         if self.flight.is_empty() {
-            update.push(
-                0,
-                &Frame::Ping {
-                    nonce: RESIZE_PACE_NONCE,
-                    sent_us: 0,
-                },
-            )?;
+            *pace_counter = pace_counter.wrapping_add(1);
+            let nonce = RESIZE_PACE_NONCE_BASE ^ *pace_counter;
+            self.resize_pace_nonce = Some(nonce);
+            update.push(0, &Frame::Ping { nonce, sent_us: 0 })?;
+        } else {
+            self.resize_pace_nonce = None;
         }
         Ok(())
     }
@@ -786,6 +798,7 @@ impl Attachment {
         &mut self,
         frame: &Frame<'_>,
         grid: Option<Grid>,
+        pace_counter: &mut u64,
         update: &mut TerminalUpdate,
     ) -> Result<bool, TerminalError> {
         match *frame {
@@ -808,10 +821,11 @@ impl Attachment {
                 if self.ready {
                     self.flush_input(update)?;
                     self.resize_in_flight = false;
+                    self.resize_pace_nonce = None;
                     if self.resize_pending
                         && let Some(grid) = grid
                     {
-                        self.maybe_report_resize(grid, update)?;
+                        self.maybe_report_resize(grid, pace_counter, update)?;
                     }
                 }
             }
@@ -835,7 +849,7 @@ impl Attachment {
                 sub_id: 0,
                 event_json,
             } if event_json.len() <= 1024 => {
-                return self.notice(&parse(event_json)?, grid, update);
+                return self.notice(&parse(event_json)?, grid, pace_counter, update);
             }
             Frame::Close { .. } => {
                 self.ready = false;
@@ -860,6 +874,7 @@ impl Attachment {
         &mut self,
         notice: &Notice,
         grid: Option<Grid>,
+        pace_counter: &mut u64,
         update: &mut TerminalUpdate,
     ) -> Result<bool, TerminalError> {
         if uuid(&notice.session_id)? != self.id {
@@ -875,7 +890,7 @@ impl Attachment {
                     self.flight.clear();
                     self.flush_input(update)?;
                     if let Some(grid) = grid {
-                        self.maybe_report_resize(grid, update)?;
+                        self.maybe_report_resize(grid, pace_counter, update)?;
                     }
                     self.ready = true;
                     update.events.push(TerminalEvent::Ready);
@@ -1332,15 +1347,15 @@ mod tests {
             decode_muxed_frame(&first.messages[0]).unwrap().frame,
             Frame::Resize { cols: 80, rows: 24, px_w: 800, px_h: 600 }
         ));
-        assert!(matches!(
-            decode_muxed_frame(&first.messages[1]).unwrap().frame,
-            Frame::Ping { nonce: RESIZE_PACE_NONCE, .. }
-        ));
+        let first_nonce = match decode_muxed_frame(&first.messages[1]).unwrap().frame {
+            Frame::Ping { nonce, .. } => nonce,
+            other => panic!("expected pace Ping, got {other:?}"),
+        };
         // Exact duplicate emits nothing.
         let duplicate = client.resize(80, 24, 800, 600).unwrap();
         assert_eq!(duplicate.messages, [] as [Vec<u8>; 0]);
 
-        // Rapid pixel-drag with NOTHING in flight paces to zero extra frames until Pong,
+        // Rapid pixel-drag with NOTHING in flight paces to zero extra frames until matching Pong,
         // latest pixel size wins, and final size is delivered on Pong (J1722 P2-C).
         for px in 801..=820 {
             let drag = client.resize(80, 24, px, 603).unwrap();
@@ -1350,7 +1365,7 @@ mod tests {
             &client,
             0,
             &Frame::Pong {
-                nonce: RESIZE_PACE_NONCE,
+                nonce: first_nonce,
                 sent_us: 0,
             },
         );
@@ -1359,12 +1374,51 @@ mod tests {
             decode_muxed_frame(&settled.messages[0]).unwrap().frame,
             Frame::Resize { cols: 80, rows: 24, px_w: 820, px_h: 603 }
         ));
+        let second_nonce = match decode_muxed_frame(&settled.messages[1]).unwrap().frame {
+            Frame::Ping { nonce, .. } => nonce,
+            other => panic!("expected pace Ping, got {other:?}"),
+        };
+        assert_ne!(second_nonce, first_nonce, "pace Ping nonces must advance");
+        // Variant 19 (J1722 P3-A): a stale Pong from an earlier Ping must NOT release a newer gate.
+        let queued = client.resize(80, 24, 825, 603).unwrap();
+        assert_eq!(queued.messages, [] as [Vec<u8>; 0]);
+        let stale = receive(
+            &client,
+            0,
+            &Frame::Pong {
+                nonce: first_nonce,
+                sent_us: 0,
+            },
+        );
+        assert_eq!(
+            stale.messages,
+            [] as [Vec<u8>; 0],
+            "stale Pong must not clear the latest resize gate"
+        );
+        // Only the latest Pong releases the gate and delivers the queued size.
+        let latest = receive(
+            &client,
+            0,
+            &Frame::Pong {
+                nonce: second_nonce,
+                sent_us: 0,
+            },
+        );
+        assert_eq!(latest.messages.len(), 2);
+        assert!(matches!(
+            decode_muxed_frame(&latest.messages[0]).unwrap().frame,
+            Frame::Resize { cols: 80, rows: 24, px_w: 825, px_h: 603 }
+        ));
+        let third_nonce = match decode_muxed_frame(&latest.messages[1]).unwrap().frame {
+            Frame::Ping { nonce, .. } => nonce,
+            other => panic!("expected pace Ping, got {other:?}"),
+        };
         // Clear the pace gate with the matching Pong before starting the paste check.
         let idle = receive(
             &client,
             0,
             &Frame::Pong {
-                nonce: RESIZE_PACE_NONCE,
+                nonce: third_nonce,
                 sent_us: 0,
             },
         );
@@ -1415,5 +1469,41 @@ mod tests {
             },
         );
         assert_eq!(drained.messages, [] as [Vec<u8>; 0]);
+    }
+
+    /// Variant 20 (J1722 round 3): disconnect clears an in-flight resize gate so reconnect
+    /// immediately re-reports the fitted grid instead of stalling behind a lost Pong.
+    #[test]
+    fn disconnect_clears_resize_gate_for_reconnect() {
+        let client = TerminalClient::new();
+        client.connect().unwrap();
+        welcome(&client, 1);
+        client.select(SHELL.into()).unwrap();
+        fence(&client, 0);
+
+        // Leave a Resize in flight without ever delivering its Pong.
+        let first = client.resize(80, 24, 800, 600).unwrap();
+        assert_eq!(first.messages.len(), 2);
+
+        // Disconnect and reconnect on a fresh connection.
+        client.disconnect().unwrap();
+        client.connect().unwrap();
+        welcome(&client, 2);
+        let after_fence = receive(
+            &client,
+            1,
+            &Frame::Event {
+                sub_id: 0,
+                event_json: format!(r#"{{"type":"terminal.replay_complete","session_id":"{SHELL}","out_seq":"0"}}"#)
+                    .as_bytes(),
+            },
+        );
+        assert!(
+            after_fence.messages.iter().any(|msg| matches!(
+                decode_muxed_frame(msg).unwrap().frame,
+                Frame::Resize { cols: 80, rows: 24, px_w: 800, px_h: 600 }
+            )),
+            "reconnect fence must re-send Resize rather than staying blocked by pre-disconnect gate"
+        );
     }
 }

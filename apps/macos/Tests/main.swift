@@ -1280,26 +1280,62 @@ checks.test("the Accessibility pane carries the name this macOS shows") {
     checks.equal(Permission.screenRecording.paneName(major: 27), "Privacy & Security > Screen & System Audio Recording")
 }
 
-checks.test("Console relinks only on a non-empty different host id and lets an unenrolled Mac sign in") {
-    // Nil status and agent restarts (nil/empty hostId) must keep the active Console sign-in (J1722 P2-A).
-    checks.equal(MacStatus.shouldRelinkConsole(enrolled: true, activeHostId: "host-a", currentHostId: nil), false)
-    checks.equal(MacStatus.shouldRelinkConsole(enrolled: true, activeHostId: "host-a", currentHostId: ""), false)
-    checks.equal(MacStatus.shouldRelinkConsole(enrolled: true, activeHostId: "host-a", currentHostId: "host-a"), false)
-    checks.equal(MacStatus.shouldRelinkConsole(enrolled: true, activeHostId: "host-a", currentHostId: "host-b"), true)
-    checks.equal(MacStatus.shouldRelinkConsole(enrolled: true, activeHostId: nil, currentHostId: "host-a"), true)
-    checks.equal(MacStatus.shouldRelinkConsole(enrolled: false, activeHostId: nil, currentHostId: "host-a"), false)
-    // An unenrolled Mac (nil status or install == "none") is not marked enrolled (J1722 P2-B).
-    checks.equal(MacStatus.isEnrolled(nil), false)
+checks.test("Console blocks unknown status, relinks after mid-sheet enrollment, and keeps transient nil") {
+    // Nil status is unknown and blocks sign-in with an explanation (J1722 P2-D).
+    let unknown = MacStatus.consoleEnrollment(nil)
+    checks.equal(unknown, .unknown)
+    checks.equal(unknown.blocksSignIn, true)
+    checks.expect(unknown.signInBlockedReason != nil)
+    // An unenrolled Mac (install == "none") is allowed to sign in without a host ID (J1722 P2-B).
     let unenrolled = try JSONDecoder().decode(
         MacStatus.self,
         from: Data(#"{"version":"1.0","install":"none","helper":"none"}"#.utf8)
     )
-    checks.equal(MacStatus.isEnrolled(unenrolled), false)
+    let notEnrolled = MacStatus.consoleEnrollment(unenrolled)
+    checks.equal(notEnrolled, .notEnrolled)
+    checks.equal(notEnrolled.blocksSignIn, false)
+    checks.equal(notEnrolled.signInBlockedReason, nil)
+    // An enrolled Mac with missing host ID blocks sign-in with an explanation.
+    let waitingHost = try JSONDecoder().decode(
+        MacStatus.self,
+        from: Data(#"{"version":"1.0","install":"user","helper":"none"}"#.utf8)
+    )
+    let enrolledWaiting = MacStatus.consoleEnrollment(waitingHost)
+    checks.equal(enrolledWaiting, .enrolled(hostId: nil))
+    checks.equal(enrolledWaiting.blocksSignIn, true)
+    checks.expect(enrolledWaiting.signInBlockedReason != nil)
+    // An enrolled Mac with a host ID allows sign-in linked to that host ID.
     let enrolled = try JSONDecoder().decode(
         MacStatus.self,
         from: Data(#"{"version":"1.0","install":"user","helper":"none","host":"host-a"}"#.utf8)
     )
-    checks.equal(MacStatus.isEnrolled(enrolled), true)
+    let ready = MacStatus.consoleEnrollment(enrolled)
+    checks.equal(ready, .enrolled(hostId: "host-a"))
+    checks.equal(ready.blocksSignIn, false)
+    checks.equal(ready.hostId, "host-a")
+
+    // Shared coordinator used directly by NativeConsoleModel (J1722 P3-C):
+    // Transient unknown/nil/empty or matching host ID keeps the active sign-in alive (P2-A).
+    var coordinator = ConsoleEnrollmentCoordinator(enrollment: ready)
+    checks.equal(coordinator.didSaveSession(hostId: "host-a"), false)
+    checks.equal(coordinator.updateEnrollment(.unknown), false)
+    checks.equal(coordinator.updateEnrollment(.notEnrolled), false)
+    checks.equal(coordinator.updateEnrollment(.enrolled(hostId: nil)), false)
+    checks.equal(coordinator.updateEnrollment(.enrolled(hostId: "")), false)
+    checks.equal(coordinator.updateEnrollment(.enrolled(hostId: "host-a")), false)
+    // Only a non-empty different host ID triggers relink.
+    checks.equal(coordinator.updateEnrollment(.enrolled(hostId: "host-b")), true)
+    coordinator.didClearSession()
+    checks.equal(coordinator.updateEnrollment(.enrolled(hostId: "host-c")), false)
+
+    // Variant 21 (P2-D): enrollment arrives while the passkey sheet was open for an unlinked sign-in.
+    // updateEnrollment saw no active session yet, so didSaveSession must catch the mismatch and relink.
+    var midSheet = ConsoleEnrollmentCoordinator(enrollment: .notEnrolled)
+    checks.equal(midSheet.updateEnrollment(.enrolled(hostId: "host-a")), false)
+    checks.equal(midSheet.didSaveSession(hostId: nil), true)
+    midSheet.didClearSession()
+    // Restoring or saving a session that already matches does not relink.
+    checks.equal(midSheet.didSaveSession(hostId: "host-a"), false)
 }
 
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")

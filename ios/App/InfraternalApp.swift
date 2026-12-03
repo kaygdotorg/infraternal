@@ -32,13 +32,13 @@ struct InfraternalApp: App {
             TabView {
                 NativeConsole(
                     server: model.server,
-                    hostId: model.kept?.hostId ?? model.report?.hostId,
-                    enrolled: model.kept != nil || model.report?.keepsJoin == true
+                    enrollment: model.consoleEnrollment
                 )
                     .tabItem { Label("Console", systemImage: "terminal") }
                 ContentView(model: model)
                     .tabItem { Label("Mesh", systemImage: "network") }
             }
+            .task { await model.loadExistingProfile() }
         }
     }
 }
@@ -81,6 +81,8 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     @Published private(set) var forgetFailure: String?
     /// Whether Connect is reading or saving the VPN settings.
     @Published private(set) var preparingConnect = false
+    /// Whether the initial VPN profile read has completed (J1722 P2-D).
+    @Published private(set) var profileLoaded = false
 #if INFRATERNAL_RELAY_DIAGNOSTICS
     /// The last reading from the extension, refreshed by a diagnostics action.
     @Published private(set) var diagnostics: ExtensionDiagnostics?
@@ -97,6 +99,15 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     /// Where this phone stands, which decides what the screen offers.
     var standing: DeviceStanding {
         DeviceStanding.of(keepsJoin: kept != nil, joining: busy, tunnelUp: tunnelUp, forgetting: forgetting)
+    }
+
+    /// Enrollment state for the Console tab: unknown until the VPN profile has been loaded (J1722 P2-D).
+    var consoleEnrollment: ConsoleEnrollment {
+        guard profileLoaded else { return .unknown }
+        if kept != nil || report?.keepsJoin == true {
+            return .enrolled(hostId: kept?.hostId ?? report?.hostId)
+        }
+        return .notEnrolled
     }
 
     /// Read the server connection separately from the peer list.
@@ -387,6 +398,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             // The system returns only this app's own profiles.
             manager = managers.first
             kept = KeptJoin.load(from: .standard, profile: Self.profileID(of: manager))
+            profileLoaded = true
             guard let connection = manager?.connection else { return }
             tunnelUp = Self.isUp(connection.status)
             if tunnelUp {
