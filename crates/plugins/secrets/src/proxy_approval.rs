@@ -42,7 +42,7 @@ pub trait DeviceVerifier: Send + Sync {
 
 /// Fixed JSON field names and order for version one of the signing payload.
 #[derive(Serialize)]
-struct Approval<'a> {
+struct SignedScope<'a> {
     /// Exact grant ID.
     id: [u8; 16],
     /// Mesh node that can serve the grant.
@@ -66,7 +66,7 @@ struct Approval<'a> {
 /// # Errors
 /// Returns a serialization error if the scope cannot be encoded.
 pub fn approval_bytes(scope: &GrantScope) -> serde_json::Result<Vec<u8>> {
-    serde_json::to_vec(&Approval {
+    serde_json::to_vec(&SignedScope {
         id: scope.id,
         proxy_node: scope.proxy_node,
         proxy_identity: &scope.proxy_identity,
