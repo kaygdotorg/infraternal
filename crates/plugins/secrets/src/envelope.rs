@@ -13,7 +13,6 @@ use aes_gcm::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use hkdf::Hkdf;
-use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -99,13 +98,13 @@ pub struct VaultId(String);
 
 impl VaultId {
     /// Generates a fresh random opaque vault identifier.
-    #[must_use]
-    pub fn generate() -> Self {
-        let mut raw = [0u8; 16];
-        rand::rng().fill_bytes(&mut raw);
-        let mut hex_buf = [0u8; 32];
-        let hex = base16ct::lower::encode_str(&raw, &mut hex_buf).unwrap_or("");
-        Self(format!("{VAULT_ID_PREFIX}{hex}"))
+    ///
+    /// # Errors
+    ///
+    /// [`EnvelopeError::CryptoFailed`] if the operating system cannot supply random bytes.
+    pub fn generate() -> Result<Self, EnvelopeError> {
+        let hex = crate::os_random::hex::<16>().map_err(|_| EnvelopeError::CryptoFailed)?;
+        Ok(Self(format!("{VAULT_ID_PREFIX}{hex}")))
     }
 
     /// Parses and validates an opaque vault identifier string.
@@ -176,12 +175,15 @@ impl VaultKey {
         Self(bytes)
     }
 
-    /// Generates a fresh random 32-byte vault key.
-    #[must_use]
-    pub fn generate() -> Self {
-        let mut bytes = [0u8; 32];
-        rand::rng().fill_bytes(&mut bytes);
-        Self(bytes)
+    /// Generates a fresh random 32-byte vault key from the operating system.
+    ///
+    /// # Errors
+    ///
+    /// [`EnvelopeError::CryptoFailed`] if the operating system cannot supply
+    /// random bytes. There is no weaker fallback.
+    pub fn generate() -> Result<Self, EnvelopeError> {
+        let bytes = crate::os_random::array::<32>().map_err(|_| EnvelopeError::CryptoFailed)?;
+        Ok(Self(bytes))
     }
 
     /// Borrows the raw 32-byte key material for local cryptographic operations.
@@ -333,8 +335,8 @@ pub(crate) fn seal_vault_envelope(
     let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(enc_key));
     enc_key.zeroize();
 
-    let mut nonce_bytes = [0u8; NONCE_BYTES];
-    rand::rng().fill_bytes(&mut nonce_bytes);
+    let nonce_bytes =
+        crate::os_random::array::<NONCE_BYTES>().map_err(|_| EnvelopeError::CryptoFailed)?;
     let aad = build_aad(vault_id, generation, &binding);
 
     let ciphertext = cipher

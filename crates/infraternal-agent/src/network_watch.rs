@@ -502,11 +502,27 @@ mod macos {
 
     /// Spawn the macOS `PF_ROUTE` watcher task on the current Tokio runtime.
     pub(super) fn spawn(bus: NetworkChanges) -> Option<JoinHandle<()>> {
-        let fd = open_route_socket().ok()?;
+        let fd = match open_route_socket() {
+            Ok(fd) => fd,
+            Err(error) => {
+                eprintln!(
+                    "infraternal agent: macOS PF_ROUTE network-change watcher could not open socket: {error}; recovery will rely on power events and transport timers"
+                );
+                return None;
+            }
+        };
         // `infraternal-agent` denies `unsafe_code`; `OwnedFd` keeps the descriptor
         // open until `AsyncFd` deregisters and drops it.
         #[allow(deprecated)]
-        let async_fd = AsyncFd::new(fd).ok()?;
+        let async_fd = match AsyncFd::new(fd) {
+            Ok(async_fd) => async_fd,
+            Err(error) => {
+                eprintln!(
+                    "infraternal agent: macOS PF_ROUTE network-change watcher could not register socket: {error}; recovery will rely on power events and transport timers"
+                );
+                return None;
+            }
+        };
         Some(tokio::spawn(async move {
             let mut coalescer = BurstCoalescer::default();
             let mut buffer = vec![0u8; 4096];

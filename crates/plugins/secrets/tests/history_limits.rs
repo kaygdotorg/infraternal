@@ -43,8 +43,8 @@ impl Node {
             _dir: dir,
             authority,
             store,
-            vault_id: VaultId::generate(),
-            vault_key: VaultKey::generate(),
+            vault_id: VaultId::generate().expect("os random"),
+            vault_key: VaultKey::generate().expect("os random"),
         }
     }
 
@@ -414,8 +414,8 @@ fn refused_save_keeps_history_the_item_limit_would_drop() {
 /// is refused, and a sealed file changes nothing until it is adopted.
 #[test]
 fn sealing_for_a_remote_node_applies_the_same_checks() {
-    let key = VaultKey::generate();
-    let vault_id = VaultId::generate();
+    let key = VaultKey::generate().expect("os random");
+    let vault_id = VaultId::generate().expect("os random");
     let mut db = new_kdbx_database();
     keep_one_version(&mut db);
     let id = login(&mut db, "kept");
@@ -476,7 +476,7 @@ fn a_shortened_large_value_has_no_lasting_cost() {
 /// A sealed update says which items lose old versions, before anything changes.
 #[test]
 fn a_sealed_update_reports_the_versions_it_drops() {
-    let key = VaultKey::generate();
+    let key = VaultKey::generate().expect("os random");
     let mut db = new_kdbx_database();
     let many = login(&mut db, "many");
     for round in 0..300 {
@@ -490,7 +490,14 @@ fn a_sealed_update_reports_the_versions_it_drops() {
     let few = login(&mut db, "few");
     edit(&mut db, few, EditableField::Notes, "once");
 
-    let sealed = seal_kdbx_update(&mut db, &VaultId::generate(), 0, &key, "req-count").unwrap();
+    let sealed = seal_kdbx_update(
+        &mut db,
+        &VaultId::generate().expect("os random"),
+        0,
+        &key,
+        "req-count",
+    )
+    .unwrap();
     let dropped = sealed.dropped_versions().to_vec();
     drop(sealed);
     assert_eq!(
@@ -502,11 +509,25 @@ fn a_sealed_update_reports_the_versions_it_drops() {
     assert!(dropped.contains(&(many, 200)), "{dropped:?}");
     assert!(dropped.contains(&(large, 25)), "{dropped:?}");
 
-    let sealed = seal_kdbx_update(&mut db, &VaultId::generate(), 0, &key, "req-count").unwrap();
+    let sealed = seal_kdbx_update(
+        &mut db,
+        &VaultId::generate().expect("os random"),
+        0,
+        &key,
+        "req-count",
+    )
+    .unwrap();
     sealed.adopt();
     assert_eq!(history_len(&db.entry(many).unwrap()), 100);
     assert_eq!(history_len(&db.entry(large).unwrap()), 5);
-    let again = seal_kdbx_update(&mut db, &VaultId::generate(), 0, &key, "req-count").unwrap();
+    let again = seal_kdbx_update(
+        &mut db,
+        &VaultId::generate().expect("os random"),
+        0,
+        &key,
+        "req-count",
+    )
+    .unwrap();
     assert_eq!(again.dropped_versions(), &[]);
 }
 

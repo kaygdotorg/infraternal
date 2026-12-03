@@ -52,6 +52,20 @@ struct Shared {
     waiting: StdMutex<HashSet<String>>,
     /// The approval ceremony of a request, by request ID: the newest one only.
     ceremonies: Mutex<HashMap<String, Ceremony>>,
+    /// A test's stop just before an approval's audit insert.
+    #[cfg(test)]
+    pause_before_audit: StdMutex<Option<AuditPause>>,
+}
+
+/// Stops an approval at its last step before the audit insert, so a test can
+/// move the clock exactly there.
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) struct AuditPause {
+    /// Notified when the approval has stopped.
+    pub(super) reached: Arc<tokio::sync::Notify>,
+    /// Notified by the test to let the approval go on.
+    pub(super) resume: Arc<tokio::sync::Notify>,
 }
 
 /// One passkey ceremony for approving one request from one session.
@@ -75,6 +89,8 @@ impl Default for SecretsUnlock {
             answered: watch::channel(()).0,
             waiting: StdMutex::default(),
             ceremonies: Mutex::default(),
+            #[cfg(test)]
+            pause_before_audit: StdMutex::default(),
         }))
     }
 }
@@ -152,32 +168,34 @@ fn caller(session: &Session) -> RelayCaller<'_> {
     }
 }
 
-/// Writes the audit row of one answer to `request`.
+/// Writes the audit row of one answer to `request` and returns the time the row
+/// records. That time is the later of `now` and the database clock, so an answer
+/// is judged against the same instant the audit trail shows for it.
 async fn audit(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     session: &Session,
     action: &str,
     request: &QrRequest,
     now: i64,
-) -> Result<()> {
+) -> Result<i64> {
     let detail = json!({
         "answering_session": session.session_incarnation,
         "asking_session": request.device_id,
         "asking_device": request.device_name,
         "asking_address": request.source_address,
     });
-    sqlx::query(
+    let recorded = sqlx::query_scalar(
         "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json) \
-         VALUES (?,?,?,0,MAX(?,unixepoch()),?)",
+         VALUES (?,?,?,0,MAX(?,unixepoch()),?) RETURNING occurred_at",
     )
     .bind(&session.user_id)
     .bind(action)
     .bind(&request.request_id)
     .bind(now)
     .bind(serde_json::to_string(&detail)?)
-    .execute(&mut **tx)
+    .fetch_one(&mut **tx)
     .await?;
-    Ok(())
+    Ok(recorded)
 }
 
 /// The result of a spawned answer.
@@ -310,11 +328,19 @@ impl SecretsUnlock {
         finished(tokio::spawn(async move {
             // Held across the writes, so a request is answered once.
             let mut relay = service.0.relay.lock().await;
+            // The proof check and the waits for the relay and the writer can each
+            // take long enough to cross the request's 60 s deadline, so the clock is
+            // read again after each wait and the checks run on the new time.
+            let now = super::http::current_time(&auth)?;
+            relay
+                .check_approval(caller(&session), &approval, now)
+                .map_err(Error::SecretsUnlock)?;
+            let mut tx = infraternal_plugin_api::storage::begin_immediate(&auth.pool).await?;
+            let now = super::http::current_time(&auth)?;
             let request = relay
                 .check_approval(caller(&session), &approval, now)
                 .map_err(Error::SecretsUnlock)?
                 .clone();
-            let mut tx = infraternal_plugin_api::storage::begin_immediate(&auth.pool).await?;
             require_live_session_tx(&mut tx, &session_hash, &session.user_id, now).await?;
             let registered: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM passkeys WHERE id=? AND user_id=?)",
@@ -326,10 +352,22 @@ impl SecretsUnlock {
             if !registered {
                 return Err(Error::Denied);
             }
-            audit(&mut tx, &session, "secrets.unlock.approve", &request, now).await?;
+            #[cfg(test)]
+            service.pause_before_audit().await;
+            // The queries above can wait too: the row takes a clock read of its own.
+            let now = super::http::current_time(&auth)?;
+            let recorded =
+                audit(&mut tx, &session, "secrets.unlock.approve", &request, now).await?;
+            // The row says when the approval happened. Judge the deadline on that
+            // same instant, so an approval cannot be audited after its request
+            // ended; the early return rolls the row back. Nothing waits between
+            // here and the answer, so the answer carries the same time.
+            relay
+                .check_approval(caller(&session), &approval, recorded)
+                .map_err(Error::SecretsUnlock)?;
             tx.commit().await?;
             relay
-                .approve(caller(&session), &approval, now)
+                .approve(caller(&session), &approval, recorded)
                 .map_err(Error::SecretsUnlock)?;
             drop(relay);
             service.0.answered.send_replace(());
@@ -437,6 +475,36 @@ impl SecretsUnlock {
             shared: &self.0,
             request_id,
         })
+    }
+
+    /// Makes the next approvals stop before their audit insert, for tests.
+    #[cfg(test)]
+    pub(super) fn pause_approvals_before_audit(&self) -> AuditPause {
+        let pause = AuditPause {
+            reached: Arc::default(),
+            resume: Arc::default(),
+        };
+        *self
+            .0
+            .pause_before_audit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(pause.clone());
+        pause
+    }
+
+    /// Stops here when a test asked for it; see [`AuditPause`].
+    #[cfg(test)]
+    async fn pause_before_audit(&self) {
+        let pause = self
+            .0
+            .pause_before_audit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.resume.notified().await;
+        }
     }
 
     /// How many approval ceremonies are open, for tests.

@@ -268,8 +268,20 @@ passkey tap. The stored credential powers hosted actions through
 credential when more than one is present.
 
 The hosted key actions are `status`, `hosts list`, `hosts add`, `hosts remove`,
-`hosts forget` and `sessions list`. `hosts add` streams each setup step and the captured
-remote setup failure detail. `hosts remove <id> --dry-run` shows what would be
+`hosts forget` and `sessions list`. Run `infraternal hosts add user@host[:port]`
+from a device that can reach the Linux target over SSH. Load your key into your
+local SSH agent, or enter the target's SSH password when prompted in a terminal.
+Verify the fingerprint with the host operator before accepting a new key.
+The target needs HTTPS access to `infraternal.com` and OpenSSH 8.1 or later to
+download and verify the server's signed release. The device that runs the command
+needs OpenSSH 8.5 or later: setup reads the numeric peer and host key from its
+diagnostic log, and an older client waits 30 seconds and then fails. Direct setup refuses configured
+SSH proxies. Use `--root` to consent to installing as root. Use a known host key
+and a loaded local SSH key when running with `--json`.
+If setup stops, run the same command from the same device. The CLI saves the
+attempt so it can finish a confirmed setup or remove the files from a failed one.
+
+`hosts remove <id> --dry-run` shows what would be
 removed and changes nothing. `hosts remove <id>` first shows that same dry run, asks
 `Type yes to confirm`, and only then removes the host and uninstalls its
 infraternal agent (D28). `--yes` skips the question for scripts; `--json` and

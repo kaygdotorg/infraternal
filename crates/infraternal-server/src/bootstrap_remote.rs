@@ -507,6 +507,7 @@ impl RemoteBackend {
             .remove(&host);
         Ok(())
     }
+    /// Reserve one host identity and destination for this exact setup batch.
     fn reserve_attempt(
         &self,
         authority: &Authority,
@@ -518,16 +519,18 @@ impl RemoteBackend {
         let mut attempts = self.attempts.lock().map_err(|_| unavailable())?;
         // Preflight can overlap while a key is prepared; reserve at publication
         // so only one concurrent attempt can issue for this destination.
-        if attempts.values().any(|attempt| {
-            attempt.owner == authority.owner
-                && attempt
-                    .destination
-                    .as_ref()
-                    .is_some_and(|(pending, trust)| {
-                        pending == address
-                            || lookup.is_some_and(|value| trust.as_deref() == Some(value))
-                    })
-        }) {
+        if attempts.contains_key(&host)
+            || attempts.values().any(|attempt| {
+                attempt.owner == authority.owner
+                    && attempt
+                        .destination
+                        .as_ref()
+                        .is_some_and(|(pending, trust)| {
+                            pending == address
+                                || lookup.is_some_and(|value| trust.as_deref() == Some(value))
+                        })
+            })
+        {
             return Err(being_added());
         }
         if attempts.len() >= 1600 {

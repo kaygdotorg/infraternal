@@ -98,7 +98,8 @@ pub(crate) fn registry_at(
 /// Create a registry whose embedded Mesh node may keep state apart from sessions.
 ///
 /// `mesh_state` is an internal server override. Remote hosts continue to use `state` for Mesh,
-/// matching their installed `--state` directory.
+/// matching their installed `--state` directory. `network_changes`, when present, wires Slice B's
+/// host network-change bus into the Mesh node's relay manager and macOS underlay listener (#580).
 /// # Errors
 /// Returns an error if the compiled plugin descriptors conflict with the plugin API.
 #[cfg_attr(
@@ -160,7 +161,7 @@ pub(crate) fn registry_at_with_mesh_state(
         );
         #[cfg(feature = "remote")]
         let plugin = match network_changes {
-            Some(changes) => plugin.with_network_changes(changes.clone()),
+            Some(changes) => plugin.with_network_changes(changes),
             None => plugin,
         };
         plugin
@@ -291,7 +292,7 @@ pub(crate) fn registry_at_with_mesh_state(
             mesh_state.or(state),
             installation,
             #[cfg(feature = "remote")]
-            network_changes.cloned(),
+            network_changes,
         )?))?;
     } else {
         match infraternal_plugin_mesh::macos_helper::registration_for_current_user() {
@@ -307,7 +308,7 @@ pub(crate) fn registry_at_with_mesh_state(
                     mesh_state.or(state),
                     installation,
                     #[cfg(feature = "remote")]
-                    network_changes.cloned(),
+                    network_changes,
                 )?))?;
             }
             // A helper is installed but its registration cannot be checked: say so, instead
@@ -342,11 +343,11 @@ fn darwin_mesh_plugin(
     state: Option<&std::path::Path>,
     enrolment: Option<&Installation>,
     #[cfg(feature = "remote")] network_changes: Option<
-        infraternal_plugin_api::network_change::NetworkChanges,
+        &infraternal_plugin_api::network_change::NetworkChanges,
     >,
 ) -> Result<infraternal_plugin_mesh::node_actions::MeshNodePlugin, PluginError> {
     #[cfg(feature = "remote")]
-    if let Some(changes) = network_changes.as_ref() {
+    if let Some(changes) = network_changes {
         infraternal_plugin_mesh::node_actions::set_macos_network_changes(changes.clone());
     }
     eprintln!("Infraternal Mesh daemon restoring local node");
@@ -368,18 +369,21 @@ fn darwin_mesh_plugin(
         "Infraternal Mesh daemon restore complete active={}",
         node.active()
     );
-    let plugin = match state {
-        Some(state) => {
-            infraternal_plugin_mesh::node_actions::MeshNodePlugin::from_node_at(node, state)
+    #[cfg(not(feature = "remote"))]
+    let network_changes = None;
+    Ok(if let Some(state) = state {
+        infraternal_plugin_mesh::node_actions::MeshNodePlugin::from_node_at(
+            node,
+            state,
+            network_changes,
+        )
+    } else {
+        let plugin = infraternal_plugin_mesh::node_actions::MeshNodePlugin::from_node(node);
+        match network_changes {
+            Some(changes) => plugin.with_network_changes(changes),
+            None => plugin,
         }
-        None => infraternal_plugin_mesh::node_actions::MeshNodePlugin::from_node(node),
-    };
-    #[cfg(feature = "remote")]
-    let plugin = match network_changes {
-        Some(changes) => plugin.with_network_changes(changes),
-        None => plugin,
-    };
-    Ok(plugin)
+    })
 }
 
 /// Node-state-backed proxy plugin, or the stateless one used by registry tests.

@@ -19,6 +19,10 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [dependencies]
+base64.workspace = true
+memchr = "2"
+serde.workspace = true
+serde_json.workspace = true
 clap = { workspace = true, optional = true }
 alacritty_terminal = { workspace = true, optional = true }
 # Reuse the server's pinned OpenSSL at the audited secure-allocation FFI boundary.

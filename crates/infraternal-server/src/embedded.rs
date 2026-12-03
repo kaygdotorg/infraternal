@@ -3694,79 +3694,36 @@ fn spawn_socketpair_agent_with_mesh_state(
     executable: &std::path::Path,
     mesh_state: Option<&std::path::Path>,
 ) -> Result<(UnixStream, Option<nix::unistd::Pid>), AgentError> {
-    use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, posix_spawn};
     use std::{
-        ffi::CString,
-        os::fd::AsRawFd,
-        os::unix::{ffi::OsStrExt, net::UnixStream as StdUnixStream},
+        os::unix::net::UnixStream as StdUnixStream,
+        process::{Command, Stdio},
     };
 
     let (parent, child) = StdUnixStream::pair().map_err(|_| AgentError::Unavailable)?;
-    let path =
-        CString::new(executable.as_os_str().as_bytes()).map_err(|_| AgentError::Unavailable)?;
-    let mut arguments = vec![
-        path.clone(),
-        CString::new("agent").map_err(|_| AgentError::Unavailable)?,
-        CString::new("--fd").map_err(|_| AgentError::Unavailable)?,
-        CString::new("3").map_err(|_| AgentError::Unavailable)?,
-    ];
-    if let Some(mesh_state) = mesh_state {
-        arguments.push(CString::new("--mesh-state").map_err(|_| AgentError::Unavailable)?);
-        arguments.push(
-            CString::new(mesh_state.as_os_str().as_bytes()).map_err(|_| AgentError::Unavailable)?,
-        );
-    }
-    let argv: Vec<_> = arguments.iter().map(CString::as_c_str).collect();
-    // posix_spawn can't change limits, so the child learns the soft open-file
-    // limit this server was started with, and gives it back to the shells it
-    // starts (#562). The server removed the variable from its own environment.
-    let handoff = infraternal_shim::open_files::launcher_soft_limit().map(|soft| {
-        (
-            std::ffi::OsString::from(infraternal_shim::open_files::HANDOFF_ENV),
-            std::ffi::OsString::from(soft.to_string()),
-        )
-    });
-    let environment = std::env::vars_os()
-        .chain(handoff)
-        .map(|(key, value)| {
-            let mut entry = key.as_os_str().as_bytes().to_vec();
-            entry.push(b'=');
-            entry.extend_from_slice(value.as_os_str().as_bytes());
-            CString::new(entry).map_err(|_| AgentError::Unavailable)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let envp: Vec<_> = environment.iter().collect();
-    let mut actions = PosixSpawnFileActions::init().map_err(|_| AgentError::Unavailable)?;
-    let child_fd = child.as_raw_fd();
-    actions
-        .add_dup2(child_fd, 3)
-        .map_err(|_| AgentError::Unavailable)?;
-    if child_fd != 3 {
-        actions
-            .add_close(child_fd)
-            .map_err(|_| AgentError::Unavailable)?;
-    }
-    // The parent may still be handling an inherited private input channel.
-    // Child stdin is always explicit, independent of startup import cleanup.
-    actions
-        .add_open(
-            0,
-            std::path::Path::new("/dev/null"),
-            nix::fcntl::OFlag::O_RDONLY,
-            nix::sys::stat::Mode::empty(),
-        )
-        .map_err(|_| AgentError::Unavailable)?;
-    let mut attributes = PosixSpawnAttr::init().map_err(|_| AgentError::Unavailable)?;
-    // Runtime workers inherit the server's early blocked reload mask. Child
-    // roles and PTY shells must start with their own normal signal policy.
-    infraternal_shim::prepare_spawn(&mut attributes).map_err(|_| AgentError::Unavailable)?;
-    let pid = posix_spawn(path.as_c_str(), &actions, &attributes, &argv, &envp)
-        .map_err(|_| AgentError::Unavailable)?;
-    drop(child);
     parent
         .set_nonblocking(true)
         .map_err(|_| AgentError::Unavailable)?;
     let stream = UnixStream::from_std(parent).map_err(|_| AgentError::Unavailable)?;
+    let mut command = Command::new(executable);
+    command.stdin(Stdio::null());
+    infraternal_shim::prepare_child(&mut command);
+    // Reserve a real, CLOEXEC slot in the parent. Only this handle is admitted
+    // after fork, without taking a fixed slot that might hold the exec error pipe.
+    let control = infraternal_shim::inherit_child_descriptor(&mut command, &child)
+        .map_err(|_| AgentError::Unavailable)?;
+    command.arg("agent").arg("--fd").arg(control.to_string());
+    if let Some(mesh_state) = mesh_state {
+        command.arg("--mesh-state").arg(mesh_state);
+    }
+    if let Some(soft) = infraternal_shim::open_files::launcher_soft_limit() {
+        command.env(infraternal_shim::open_files::HANDOFF_ENV, soft.to_string());
+    }
+    let process = command.spawn().map_err(|_| AgentError::Unavailable)?;
+    let pid = nix::unistd::Pid::from_raw(process.id().cast_signed());
+    // Command holds the reserved descriptor until it is dropped. The caller
+    // owns process reaping through the existing PID-based shutdown path.
+    drop(command);
+    drop(child);
     tracing::debug!(
         pid = pid.as_raw(),
         "started embedded infraternal agent over inherited socketpair"

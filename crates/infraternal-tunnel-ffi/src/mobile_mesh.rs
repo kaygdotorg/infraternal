@@ -138,7 +138,7 @@ pub(crate) struct MobileNode {
     /// When the most recently accepted policy started to apply.
     pub(crate) installed: SystemTime,
     /// Same private state directory protected by the node's store lease.
-    directory: PathBuf,
+    pub(crate) directory: PathBuf,
 }
 
 impl DeviceMeshSession {

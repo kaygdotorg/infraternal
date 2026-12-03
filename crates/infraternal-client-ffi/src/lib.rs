@@ -16,6 +16,12 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+/// Shared catalogue search alongside the other native client bindings.
+mod search;
+pub use search::{
+    NativeSearchError, NativeSearchIndex, NativeSearchRow, NativeSearchStep, NativeSearchWindow,
+};
+
 uniffi::setup_scaffolding!();
 
 /// An error reported by the iOS sign-in surface without echoing response data.

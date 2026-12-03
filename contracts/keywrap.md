@@ -38,6 +38,7 @@ server authentication still requires the server's login challenge.
 Passkey wrapping input key material (IKM) is the 32-byte `prf.results.first`.
 For legacy recovery envelopes only, the 32-byte BIP-39 entropy is IKM.
 New recovery envelopes use the browser-only v2 wrapping sibling specified below.
+The vector `contracts/vectors/secrets/recovery-wrap-v1.json` (made by `generate-recovery-wrap.mjs` with Node's own crypto) holds a recovery wrap and the same key under the passkey kind. The Rust core and the browser module both open it from the 32 bytes (`crates/plugins/secrets/tests/recovery_wrap_vector.rs`, `wasm/tests/exchange.mjs`); the module's `unlockWithRecovery` takes those 32 bytes, not words.
 Neither mnemonic UTF-8 nor BIP-39's PBKDF2 seed is wrapping material. There is
 no optional BIP-39 passphrase. Generate fresh random salt (32 bytes) and nonce
 (12 bytes) for **every wrapping operation**, including rewraps. Never reuse a

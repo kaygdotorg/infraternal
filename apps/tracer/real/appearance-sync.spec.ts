@@ -6,6 +6,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { WebSocketFrameDecoder } from "../../../packages/protocol/src/codec";
 import { isMacPlatform } from "../../../packages/ui/src/platform";
+import { choosePaletteValue } from "./palette";
 import { createThemeStore } from "../src/canvas/themes/model";
 import { cache, watchLayout } from "./layout-observer";
 import { expect, test, type Browser, type Page } from "playwright/test";
@@ -39,16 +40,6 @@ async function enrol(page: Page, server: { origin: string; token: string }): Pro
   await page.locator(".auth-check").click();
   await page.getByRole("button", { name: "Open infraternal" }).click();
   await expect(windows(page)).toHaveCount(1, { timeout: 150_000 });
-}
-
-/** Changes one palette value through the real command palette with the browser's platform shortcut. */
-async function choosePaletteValue(page: Page, value: string): Promise<void> {
-  await page.keyboard.press(await page.evaluate(isMacPlatform) ? "Meta+K" : "Control+Shift+K");
-  await expect(page.locator("#palette")).toBeVisible({ timeout: 10_000 });
-  await page.locator("#palette-input").fill(value);
-  const option = page.locator("#palette-results [role=option]").filter({ hasText: value }).first();
-  await expect(option).toBeVisible({ timeout: 10_000 });
-  await option.click();
 }
 
 /** Changes the browser's OS colour-scheme signal and waits until its media query reports the new value. */
