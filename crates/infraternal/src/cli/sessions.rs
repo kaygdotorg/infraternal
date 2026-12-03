@@ -65,16 +65,24 @@ pub fn run(action: &ActionDefinition, matches: &ArgMatches, json_output: bool) -
             next: "Use a saved session on this account and machine; check that the infraternal agent is running, then list sessions before retrying.".into(),
             data: json!({}) }
     });
-    if let Some(retry) = corrected_command(verb, &input, matches, json_output, &reply) {
-        reply.next = retry;
+    if let Some(hint) = typo_hint(
+        verb,
+        input["target"].as_str(),
+        input["last"].as_u64(),
+        matches,
+        json_output,
+        &reply,
+    ) {
+        reply.next = hint;
     }
     output(&command, reply, json_output)
 }
 
-/// Rebuild the failed invocation with the suggested session and the original CLI options.
-fn corrected_command(
+/// Offer a copyable read, or a target to confirm before repeating a write.
+fn typo_hint(
     verb: &str,
-    input: &Value,
+    original_target: Option<&str>,
+    last: Option<u64>,
     matches: &ArgMatches,
     json_output: bool,
     reply: &Reply,
@@ -83,8 +91,13 @@ fn corrected_command(
         return None;
     }
     let suggestion = reply.data["suggested_session"].as_str()?;
-    let (machine, _) = input["target"].as_str()?.split_once(':')?;
+    let (machine, _) = original_target?.split_once(':')?;
     let target = format!("{machine}:{suggestion}");
+    if verb != "read" {
+        return Some(format!(
+            "Confirm that {target} is the intended session before retrying."
+        ));
+    }
     let mut args = vec!["infraternal"];
     if json_output {
         args.push("--json");
@@ -95,24 +108,12 @@ fn corrected_command(
         state_argument = format!("--state={state}");
         args.push(&state_argument);
     }
-    args.push(verb);
-    let last;
-    if verb == "read" {
-        last = input["last"].as_u64()?.to_string();
-        args.extend(["--last", &last]);
-    }
-    let target_needs_separator = target.starts_with('-');
-    if target_needs_separator {
+    let last = last?.to_string();
+    args.extend(["read", "--last", &last]);
+    if target.starts_with('-') {
         args.push("--");
     }
     args.push(&target);
-    if verb == "send" {
-        let text = input["text"].as_str()?;
-        if text.starts_with('-') && !target_needs_separator {
-            args.push("--");
-        }
-        args.push(text);
-    }
     Some(
         args.into_iter()
             .map(retry_argument)

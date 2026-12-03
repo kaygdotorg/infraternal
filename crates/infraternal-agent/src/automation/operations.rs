@@ -92,7 +92,7 @@ fn label(session: &Session, names: &Names) -> String {
 fn row(session: &Session, names: &Names) -> Value {
     json!({"id": id(session), "name": label(session, names), "machine": "local"})
 }
-/// Suggest a visible session name so callers can keep their original command arguments.
+/// Suggest a visible session name for the caller to check before retrying.
 fn missing(wanted: &str, live: &[Session], names: &Names) -> Reply {
     let mut reply = Reply::error(
         4,
@@ -107,6 +107,7 @@ fn missing(wanted: &str, live: &[Session], names: &Names) -> Reply {
         .find(|n| similar(wanted, n))
     {
         let _ = write!(reply.message, " Did you mean \"{candidate}\"?");
+        reply.next = "Confirm the suggested session before retrying.".into();
         reply.data = json!({"suggested_session": candidate});
     }
     reply

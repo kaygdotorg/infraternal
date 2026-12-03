@@ -98,7 +98,7 @@ fn output_schema(verb: &str) -> JsonSchema {
             ["id".to_owned(), "name".to_owned(), "machine".to_owned()],
         )
     };
-    let properties = match verb {
+    let mut properties = match verb {
         "" => vec![(
             "sessions".to_owned(),
             JsonSchema::array(row(), "Available sessions on this account."),
@@ -132,5 +132,13 @@ fn output_schema(verb: &str) -> JsonSchema {
             ),
         ],
     };
+    if matches!(verb, "read" | "send" | "close") {
+        properties.push((
+            "suggested_session".to_owned(),
+            JsonSchema::string(
+                "Similar session name offered when the requested session is absent.",
+            ),
+        ));
+    }
     JsonSchema::object(properties, std::iter::empty())
 }
