@@ -356,11 +356,8 @@ pub fn plan_query(
         .iter()
         .any(|host| host.trim_end_matches('.').eq_ignore_ascii_case(&qname))
     {
-        return if may_forward {
-            Ok(QueryAction::Forward)
-        } else {
-            error_response(&request, ResponseCode::ServFail).map(QueryAction::Local)
-        };
+        // The upstream selector requires an explicit scope for private names.
+        return Ok(QueryAction::Forward);
     }
 
     let address = if label.contains('.') {
@@ -705,6 +702,7 @@ mod source_tests {
         let protected = vec![
             "test.ssh.kayg.org".to_owned(),
             "relay1.test.ssh.kayg.org".to_owned(),
+            "relay1.internal".to_owned(),
         ];
 
         // Known mesh host under D165 suffix answers locally.
@@ -743,6 +741,12 @@ mod source_tests {
                 &protected
             )
             .unwrap(),
+            QueryAction::Forward
+        );
+
+        // An exact private relay can use an explicit host resolver scope.
+        assert_eq!(
+            plan_query(&query_for("relay1.internal"), &records, source, &protected).unwrap(),
             QueryAction::Forward
         );
 
