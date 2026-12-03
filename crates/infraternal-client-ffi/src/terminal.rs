@@ -837,18 +837,6 @@ impl Attachment {
             } if event_json.len() <= 1024 => {
                 return self.notice(&parse(event_json)?, grid, update);
             }
-            Frame::Pong { nonce, .. } if self.welcomed => {
-                if nonce == RESIZE_PACE_NONCE
-                    && let Some(attachment) = self.attachment.as_mut().filter(|a| a.ready)
-                {
-                    attachment.resize_in_flight = false;
-                    if attachment.resize_pending
-                        && let Some(grid) = self.grid
-                    {
-                        attachment.maybe_report_resize(grid, update)?;
-                    }
-                }
-            }
             Frame::Close { .. } => {
                 self.ready = false;
                 update.events.push(TerminalEvent::Disconnected);
