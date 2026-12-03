@@ -2208,9 +2208,11 @@ pub(crate) async fn call_embedded_node(
         .target
         .parse::<std::num::NonZeroU16>()
         .map_or(request.target, |port| port.to_string());
-    // Native Console sessions have no web passkey window to renew; refuse clearly
-    // instead of returning a renew challenge they cannot answer.
-    if gate.is_native_console_session().await.map_err(refused)? {
+    if gate
+        .refuse_native_console_unpublish(&action, &target)
+        .await
+        .map_err(refused)?
+    {
         return Err(BrowserCallError::Governed(
             action.id,
             ActionError::Handler("Remove published services from the web app."),

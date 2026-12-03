@@ -254,29 +254,39 @@ impl Gate {
                 }))
             }
             Err(refusal) => {
-                let _ = self.refusal.set(refusal);
                 // The commit also keeps the tombstone the key check writes for an expired key.
-                self.count(
-                    &mut tx,
+                self.record_refusal(
+                    tx,
                     &call.action,
-                    self.caller.person(),
                     call.target.as_deref(),
-                    ("denied", refusal.code()),
+                    refusal,
                     now,
                 )
-                .await
-                .map_err(unavailable)?;
-                tx.commit().await.map_err(unavailable)?;
-                self.log(
-                    &call.action,
-                    self.caller.person(),
-                    call.target.as_deref(),
-                    ("denied", refusal.code()),
-                );
-                prune_if_due(&self.pool, now).await;
+                .await?;
                 Err(refusal)
             }
         }
+    }
+
+    /// Commit and log a denied attempt through the same audit path for every caller.
+    async fn record_refusal(
+        &self,
+        mut tx: Transaction<'static, Sqlite>,
+        action: &ActionDef,
+        target: Option<&str>,
+        refusal: Refusal,
+        now: i64,
+    ) -> Result<(), Refusal> {
+        let _ = self.refusal.set(refusal);
+        let person = self.caller.person();
+        let outcome = ("denied", refusal.code());
+        self.count(&mut tx, action, person, target, outcome, now)
+            .await
+            .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        self.log(action, person, target, outcome);
+        prune_if_due(&self.pool, now).await;
+        Ok(())
     }
 
     /// Window shared by browser admission and every commit recheck. J1576 supplies the
@@ -285,11 +295,16 @@ impl Gate {
         ADMIN_WINDOW_SECONDS
     }
 
-    /// Return whether the caller is a native Console session (which has no web passkey window).
+    /// Record a Publish removal denial for a native Console session, which cannot renew
+    /// the web passkey window. Return true once the denial is on record.
     ///
     /// # Errors
     /// Returns [`Refusal::Unavailable`] on a database error.
-    pub(crate) async fn is_native_console_session(&self) -> Result<bool, Refusal> {
+    pub(crate) async fn refuse_native_console_unpublish(
+        &self,
+        action: &ActionDef,
+        target: &str,
+    ) -> Result<bool, Refusal> {
         let Caller::Session { person, token_hash } = &self.caller else {
             return Ok(false);
         };
@@ -301,7 +316,14 @@ impl Gate {
         .fetch_optional(&self.pool)
         .await
         .map_err(unavailable)?;
-        Ok(native == Some(1))
+        if native != Some(1) {
+            return Ok(false);
+        }
+        let now = now()?;
+        let tx = begin_immediate(&self.pool).await.map_err(unavailable)?;
+        self.record_refusal(tx, action, Some(target), Refusal::NotPermitted, now)
+            .await?;
+        Ok(true)
     }
 
     /// Return the session's remaining admin-window deadline in Unix seconds for memory-only

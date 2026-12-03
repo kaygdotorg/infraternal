@@ -531,7 +531,7 @@ async fn exercise_publication_removal(case: QueueCase) {
     );
 }
 
-/// A native Console session has no web passkey window; refuse Publish removal clearly without a renew challenge.
+/// Refuse native Console Publish removal with web app guidance and one audit outcome.
 #[tokio::test]
 async fn native_console_publish_removal_refuses_without_renew_challenge() {
     let _guard = SERIAL.lock().await;
@@ -606,4 +606,20 @@ async fn native_console_publish_removal_refuses_without_renew_challenge() {
     assert_ne!(body["code"], "proof_required");
     assert_eq!(body["error"], "Remove published services from the web app.");
     server.abort();
+    let rows: Vec<(String, Option<String>, String, String, i64)> = sqlx::query_as(
+        "SELECT person_id,target_id,state,result,calls FROM action_audit WHERE action_id='proxy.unpublish'",
+    )
+    .fetch_all(&f.auth.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        [(
+            f.user,
+            Some("3001".to_owned()),
+            "denied".to_owned(),
+            "not_permitted".to_owned(),
+            1,
+        )]
+    );
 }
