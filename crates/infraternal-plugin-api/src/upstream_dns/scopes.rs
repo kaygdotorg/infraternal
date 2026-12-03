@@ -338,7 +338,7 @@ fn command(program: &str, args: &[&str], deadline: Instant) -> Option<String> {
         match reader.read(&mut buffer) {
             Ok(0) => break true,
             Ok(len) if captured.len() + len <= 64 * 1024 => {
-                captured.extend_from_slice(&buffer[..len])
+                captured.extend_from_slice(&buffer[..len]);
             }
             _ => break false,
         }

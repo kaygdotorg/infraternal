@@ -60,14 +60,16 @@ impl Endpoint {
     /// Make a socket on the selected family and preserve the resolver's interface for both transports.
     fn socket(self, kind: Type, protocol: Protocol) -> io::Result<Socket> {
         let socket = Socket::new(Domain::for_address(self.address), kind, Some(protocol))?;
-        if let Some(_interface) = self.interface {
-            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+        if let Some(interface) = self.interface {
             if self.address.is_ipv4() {
-                socket.bind_device_by_index_v4(Some(_interface))?;
+                socket.bind_device_by_index_v4(Some(interface))?;
             } else {
-                socket.bind_device_by_index_v6(Some(_interface))?;
+                socket.bind_device_by_index_v6(Some(interface))?;
             }
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+        if self.interface.is_some() {
             return Err(io::ErrorKind::Unsupported.into());
         }
         Ok(socket)
@@ -285,8 +287,10 @@ fn decode(packet: &[u8]) -> Option<Message> {
         return None;
     }
     let records: usize = packet[6..12]
-        .chunks_exact(2)
-        .map(|n| usize::from(u16::from_be_bytes([n[0], n[1]])))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&n| usize::from(u16::from_be_bytes(n)))
         .sum();
     if records > MAX_RECORDS {
         return None;
