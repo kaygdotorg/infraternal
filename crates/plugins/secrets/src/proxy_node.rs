@@ -800,6 +800,20 @@ mod tests {
     /// Withdrawing a grant invalidates the instance held by a live connection.
     #[test]
     fn released_scope_revokes_a_connection_that_already_borrowed_it() {
+        /// Accept only the synthetic proof for this fixture.
+        struct FixtureVerifier;
+        impl DeviceVerifier for FixtureVerifier {
+            /// Match the fixture proof without requiring a cryptographic implementation.
+            fn verify(
+                &self,
+                _: &str,
+                _: &[u8],
+                proof: &crate::proxy_approval::DeviceApproval,
+            ) -> bool {
+                proof.device == "test-device" && proof.signature == "test-proof"
+            }
+        }
+
         let source: IpAddr = "127.0.0.1".parse().unwrap();
         let mesh = MeshView {
             node: 2,
@@ -836,19 +850,6 @@ mod tests {
             device: "test-device".into(),
             signature: "test-proof".into(),
         });
-        /// Accept only the synthetic proof for this fixture.
-        struct FixtureVerifier;
-        impl DeviceVerifier for FixtureVerifier {
-            /// Match the fixture proof without requiring a cryptographic implementation.
-            fn verify(
-                &self,
-                _: &str,
-                _: &[u8],
-                proof: &crate::proxy_approval::DeviceApproval,
-            ) -> bool {
-                proof.device == "test-device" && proof.signature == "test-proof"
-            }
-        }
         let mut state = Active::from_mesh(&mesh, vec![scope], Some(&FixtureVerifier)).unwrap();
         let id = Uuid::from_bytes([5; 16]);
         let (_, connection) = state.get(source, id).unwrap();
