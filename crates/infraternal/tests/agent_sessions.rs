@@ -212,15 +212,12 @@ async fn detached_shim_is_discovered_and_replays_from_the_last_observed_offset()
     send(&mut session.peer, &Frame::ReadFrom(cursor))
         .await
         .unwrap();
-    // The shell is held at its FIFO, so this harmless no-op line is echoed by
-    // the PTY. Its output proves the earlier ReadFrom was consumed before the
-    // shell can produce replay-sensitive output after the barrier is released.
-    send(&mut session.peer, &Frame::Input(b":\n".to_vec()))
-        .await
-        .unwrap();
-    until(&mut session.peer, &mut cursor, b":\r\n").await;
-    barrier.write_all(b"resume\n").unwrap();
-    until(&mut session.peer, &mut cursor, b"AFTER_DROP\r\n").await;
+    // Resize while the shell is still held at its FIFO. bash's line editor
+    // reads the window size and writes the same value back each time it
+    // prepares a prompt. A resize that lands between that read and write is
+    // lost, so a resize sent just as the shell starts its next prompt raced it
+    // under load: `stty size` then printed the old "24 80" (#754, J1742d).
+    // Inside a command no prompt is being prepared, so nothing writes back.
     send(
         &mut session.peer,
         &Frame::Resize {
@@ -232,6 +229,16 @@ async fn detached_shim_is_discovered_and_replays_from_the_last_observed_offset()
     )
     .await
     .unwrap();
+    // The shell is held at its FIFO, so this harmless no-op line is echoed by
+    // the PTY. Its output proves the earlier ReadFrom and Resize were consumed
+    // before the shell can produce replay-sensitive output after the barrier
+    // is released.
+    send(&mut session.peer, &Frame::Input(b":\n".to_vec()))
+        .await
+        .unwrap();
+    until(&mut session.peer, &mut cursor, b":\r\n").await;
+    barrier.write_all(b"resume\n").unwrap();
+    until(&mut session.peer, &mut cursor, b"AFTER_DROP\r\n").await;
     send(&mut session.peer, &Frame::Input(b"stty size\n".to_vec()))
         .await
         .unwrap();
