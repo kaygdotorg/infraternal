@@ -6290,14 +6290,15 @@ access (#341 B19).
      2026-12-03, #580, #146, #223; extends D197, D235, D293 and D431):**
      "the authentication should always be handled by us over the network
      layer, like our mesh, the identity on the infra tunnel". The owner
-     added, "The identity lives with us." Our VNC, Screen, App and SSH
-     servers use infraternal identity on the mesh or tunnel and check
-     infraternal access rules. The same rule applies to future servers.
+     added, "The identity lives with us." Our Screen sharing server (its
+     Screen and App kinds, D431) and mesh SSH use infraternal identity on
+     the mesh or tunnel and check infraternal access rules. The same rule
+     applies to future servers.
      A client connecting to a machine without our infraternal agent uses
      that service's own credentials. For VNC this includes the password
      required by built-in macOS Screen Sharing.
      - **Rejected:** the earlier proposal to use an OS account password
-       to authenticate to our own VNC server.
+       to authenticate to a server we provide.
 
 436. **The server and infraternal agent run as separate services and users
      (owner, 2026-12-03, #580; amends D9, D229, D231 and D239, follows
