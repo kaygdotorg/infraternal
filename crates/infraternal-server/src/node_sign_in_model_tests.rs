@@ -71,6 +71,10 @@ enum Fault {
 
 /// The whole state of the triple, server, node and client.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "a model state is a flat record of independent facts; grouping them would hide the steps"
+)]
 struct M {
     /// The variant under test.
     fault: Fault,
@@ -170,6 +174,10 @@ struct Snap {
     /// The revision read with the rows.
     rev: u8,
     /// The generation of the row read, once read.
+    #[allow(
+        clippy::option_option,
+        reason = "outer: not read yet; inner: no row existed when it was read"
+    )]
     row_gen: Option<Option<u8>>,
     /// The grant read, once read.
     allowed: Option<bool>,
@@ -750,15 +758,17 @@ impl M {
         }
         // A person who is signed in and allowed keeps the open connection: when its
         // end is near and the sign-in reaches further, the renewal has been sent.
-        if state.alive && state.allowed && state.link_up {
-            if let Some((generation, ..)) = state.row {
-                let extendable = (state.t + MAXS).min(state.signin_end).min(CERT_END);
-                for &(g, end, ..) in &state.conns {
-                    assert!(
-                        !(g == generation && state.t + RENEW_BEFORE >= end && extendable > end),
-                        "Q6: an active connection was left to run out its end: {state:?}"
-                    );
-                }
+        if state.alive
+            && state.allowed
+            && state.link_up
+            && let Some((generation, ..)) = state.row
+        {
+            let extendable = (state.t + MAXS).min(state.signin_end).min(CERT_END);
+            for &(g, end, ..) in &state.conns {
+                assert!(
+                    !(g == generation && state.t + RENEW_BEFORE >= end && extendable > end),
+                    "Q6: an active connection was left to run out its end: {state:?}"
+                );
             }
         }
     }

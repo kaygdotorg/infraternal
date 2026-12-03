@@ -868,6 +868,7 @@ async fn the_applied_revision_is_published_only_after_a_complete_pass() {
     let send: Sender = Arc::new(|_, _, _, _| Box::pin(async { true }));
     // A grant that cannot be read: not complete, nothing published.
     let task = tokio::spawn(world.ends.clone().run(send.clone(), reading(None)));
+    // sleep: gives the engine time to try the unreadable grant; the assertion is that nothing is published.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!applied.has_changed().unwrap());
     task.abort();
@@ -1019,24 +1020,12 @@ async fn a_signed_in_person_gets_the_end_of_an_open_connection_renewed() {
     assert_eq!(due[0].until, now + 7 * day, "seven days from now at most");
     assert_eq!(due[0].account.as_deref(), Some("a"));
     // Hidden while out.
-    assert!(
-        world
-            .ends
-            .claim_renewals(now + 1, 64, cap)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let none = world.ends.claim_renewals(now + 1, 64, cap).await.unwrap();
+    assert_eq!(none.len(), 0, "nothing is due yet");
     // A refusal is retried later; an acceptance stores the end and schedules the next.
     world.ends.renewed(&due[0], None, now).await.unwrap();
-    assert!(
-        world
-            .ends
-            .claim_renewals(now + 60, 64, cap)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let none = world.ends.claim_renewals(now + 60, 64, cap).await.unwrap();
+    assert_eq!(none.len(), 0, "nothing is due yet");
     let later = now + 3_700;
     let again = world.ends.claim_renewals(later, 64, cap).await.unwrap();
     assert_eq!(again.len(), 1);
