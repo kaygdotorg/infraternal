@@ -3863,6 +3863,7 @@ mod tests {
     }
 
     /// Capture a real initiation at this path and return its authenticated response.
+    /// An earlier handshake can still send an empty keepalive while this one starts.
     #[cfg(feature = "relay")]
     async fn held_handshake_response(
         path: &tokio::net::UdpSocket,
@@ -3872,26 +3873,30 @@ mod tests {
             noise::TunnResult,
             packet::{Packet, WgKind},
         };
-        let mut buffer = [0_u8; 256];
-        let (len, initiator) = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            path.recv_from(&mut buffer),
-        )
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut buffer = [0_u8; 256];
+            loop {
+                let (len, initiator) = path
+                    .recv_from(&mut buffer)
+                    .await
+                    .expect("read handshake initiation");
+                let packet = Packet::copy_from(&buffer[..len])
+                    .try_into_wg()
+                    .expect("WireGuard packet");
+                match peer.handle_incoming_packet(packet) {
+                    TunnResult::WriteToNetwork(WgKind::HandshakeResp(response)) => {
+                        return (response.into_bytes().to_vec(), initiator);
+                    }
+                    TunnResult::WriteToTunnel(packet) if packet.is_empty() => {}
+                    result => panic!(
+                        "the test peer must authenticate and answer the initiation from \
+                         {initiator}: {result:?}"
+                    ),
+                }
+            }
+        })
         .await
         .expect("handshake initiation arrived")
-        .expect("read handshake initiation");
-        let packet = Packet::copy_from(&buffer[..len])
-            .try_into_wg()
-            .expect("WireGuard initiation");
-        let result = peer.handle_incoming_packet(packet);
-        let TunnResult::WriteToNetwork(WgKind::HandshakeResp(response)) = result else {
-            // Name the refusal (for example a replayed timestamp) so a failure explains itself.
-            panic!(
-                "the test peer must authenticate and answer the initiation from {initiator}: \
-                 {result:?}"
-            );
-        };
-        (response.into_bytes().to_vec(), initiator)
     }
 
     /// A response to the earlier relay initiation cannot finish the direct move.
