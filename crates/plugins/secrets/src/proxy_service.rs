@@ -317,6 +317,16 @@ impl CredentialProxy {
         Ok(())
     }
 
+    /// Retain sealed cache entries only for the newly effective grants.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_active_keys<'a>(
+        &self,
+        grants: impl Iterator<Item = &'a Grant>,
+    ) -> Result<(), VaultFailure> {
+        self.vault
+            .set_active_keys(grants.map(|grant| grant.key_name().to_owned()).collect())
+    }
+
     /// Renew a short account credential without prompting for a second passkey.
     ///
     /// # Errors
@@ -393,15 +403,15 @@ impl CredentialProxy {
         let vault = Arc::clone(&self.vault);
         let key_name = key_name.to_owned();
         let destination = request.destination.clone();
-        let approval = grant
-            .once_approval(&origin)
-            .map(|(id, until)| (id, until.min(expiry)));
+        // The bearer bounds this request. The immutable approval bounds the
+        // spent record, including requests made with a later bearer.
+        let approval = grant.once_approval(&origin);
         let key = tokio::task::spawn_blocking(move || {
             let current = now().map_err(|_| VaultFailure::Unavailable)?;
             if current >= expiry {
                 return Err(VaultFailure::Unavailable);
             }
-            vault.for_destination(&key_name, &destination, approval, current)
+            vault.for_destination_until(&key_name, &destination, approval, current, expiry)
         })
         .await;
         let key = match key {

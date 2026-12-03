@@ -379,7 +379,9 @@ async fn push_credential_proxy(
     refresh: bool,
     sent: &mut Option<(infraternal_mesh::model::NodeId, u64, Vec<u8>)>,
 ) -> bool {
-    use infraternal_plugin_secrets::proxy_policy::{ASSIGNMENT_ACTION, Assignment};
+    use infraternal_plugin_secrets::proxy_policy::{
+        ASSIGNMENT_ACTION, Assignment, AssignmentChunk, MAX_PROXY_GRANTS,
+    };
     if channel.is_server() {
         return true;
     }
@@ -418,56 +420,85 @@ async fn push_credential_proxy(
     if !assignment.assigned && assignment.generation == 0 && sent.is_none() {
         return true;
     }
-    let Ok(mut input) = serde_json::to_vec(&assignment) else {
+    let Ok(input) = serde_json::to_vec(&assignment) else {
         return false;
     };
-    if input.len() > infraternal_plugin_api::MAX_ACTION_BYTES {
-        let disabled = Assignment {
-            node: node.0,
-            generation: 0,
-            assigned: false,
-            grants: Vec::new(),
-        };
-        let Ok(safe) = serde_json::to_vec(&disabled) else {
-            return false;
-        };
-        input = safe;
-    }
     if sent.as_ref().is_some_and(|(id, applied, previous)| {
         *id == node && *applied == version && previous == &input
     }) {
         return true;
     }
-    match channel.call(ASSIGNMENT_ACTION, input.clone()).await {
-        Ok(reply) => {
-            let Some(result) = parse_coordination_reply::<serde_json::Value>(&reply) else {
+    let Assignment {
+        node: assigned_node,
+        generation,
+        assigned,
+        grants,
+    } = assignment;
+    let total = grants.len();
+    if total > MAX_PROXY_GRANTS {
+        return false;
+    }
+    let ids: std::collections::BTreeSet<_> = grants
+        .iter()
+        .map(|scope| uuid::Uuid::from_bytes(scope.id))
+        .collect();
+    let mut grants = grants.into_iter();
+    for offset in 0..total.max(1) {
+        let chunk = AssignmentChunk {
+            offset,
+            total,
+            assignment: Assignment {
+                node: assigned_node,
+                generation,
+                assigned,
+                grants: grants.next().into_iter().collect(),
+            },
+        };
+        let Ok(bytes) = serde_json::to_vec(&chunk) else {
+            return false;
+        };
+        if bytes.len() > infraternal_plugin_api::MAX_ACTION_BYTES {
+            return false;
+        }
+        let reply = match channel.call(ASSIGNMENT_ACTION, bytes).await {
+            Ok(reply) => reply,
+            // An unbound legacy node has no role to suspend.
+            Err(infraternal_plugin_api::node_channel::CALL_REFUSED)
+                if !assigned && generation == 0 =>
+            {
+                break;
+            }
+            _ => return false,
+        };
+        let Some(result) = parse_coordination_reply::<serde_json::Value>(&reply) else {
+            return false;
+        };
+        let complete = offset + 1 == total.max(1);
+        if result["accepted"] != true || result["complete"] != complete {
+            return false;
+        }
+        if !complete {
+            continue;
+        }
+        if assigned {
+            let Some(pin) = result["proxy_identity"].as_str() else {
                 return false;
             };
-            if result["accepted"] != true {
+            if !store.record_proxy_identity(node, generation, pin).await {
                 return false;
             }
-            if assignment.assigned {
-                let Some(pin) = result["proxy_identity"].as_str() else {
-                    return false;
-                };
-                if !store
-                    .record_proxy_identity(node, assignment.generation, pin)
-                    .await
-                {
-                    return false;
-                }
-            }
-            infraternal_plugin_secrets::proxy_policy::applied(node.0, assignment.generation);
-            *sent = Some((node, version, input));
-            true
         }
-        // Nodes built before D415 have no role to withdraw.
-        Err(infraternal_plugin_api::node_channel::CALL_REFUSED) if !assignment.assigned => {
-            *sent = Some((node, version, input));
-            true
+        let Ok(active) = serde_json::from_value::<Vec<uuid::Uuid>>(result["active_grants"].clone())
+        else {
+            return false;
+        };
+        if active.len() > total || active.iter().any(|id| !ids.contains(id)) {
+            return false;
         }
-        _ => false,
+        infraternal_plugin_secrets::proxy_policy::applied(node.0, generation, active);
     }
+    *sent = Some((node, version, input));
+    true
 }
 
 /// One event-driven worker belongs to the generic plugin lifecycle; disabling

@@ -15,6 +15,8 @@ pub const CREDENTIAL_TTL_SECS: i64 = 300;
 
 /// Private mesh control action that applies a coordinator's proxy snapshot.
 pub const ASSIGNMENT_ACTION: &str = "mesh.credential_proxy.assign";
+/// Bound one complete grant set without shortening the device proof.
+pub const MAX_PROXY_GRANTS: usize = 64;
 
 /// Role and complete current grants delivered by the authenticated coordinator.
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -28,6 +30,69 @@ pub struct Assignment {
     pub assigned: bool,
     /// Approved and currently unrevoked scopes for this node only.
     pub grants: Vec<GrantScope>,
+}
+
+/// One bounded part of a snapshot sent on the authenticated control channel.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssignmentChunk {
+    /// The index of the first grant in this part.
+    pub offset: usize,
+    /// Number of grants in the complete snapshot.
+    pub total: usize,
+    /// Same role and revision on every part, with at most one scope per part.
+    pub assignment: Assignment,
+}
+
+/// At most one incomplete transfer per coordinator connection.
+#[derive(Default)]
+pub struct AssignmentTransfer {
+    /// Count and snapshot being assembled. Nothing here authorizes a request.
+    pending: Option<(usize, Assignment)>,
+}
+
+impl AssignmentTransfer {
+    /// A new first part replaces an interrupted transfer. Only a complete set
+    /// can be applied and acknowledged.
+    ///
+    /// # Errors
+    /// Rejects out-of-order, inconsistent or oversized snapshots.
+    pub fn receive(&mut self, chunk: AssignmentChunk) -> Result<Option<Assignment>, Refusal> {
+        let AssignmentChunk {
+            offset,
+            total,
+            assignment,
+        } = chunk;
+        let previous = self.pending.take();
+        if total > MAX_PROXY_GRANTS
+            || assignment.grants.len() != usize::from(total != 0)
+            || !assignment.assigned && total != 0
+            || total != 0 && offset >= total
+        {
+            return Err(Refusal::Approval);
+        }
+        let complete = if offset == 0 {
+            assignment
+        } else {
+            let (expected, mut pending) = previous.ok_or(Refusal::Approval)?;
+            if expected != total
+                || pending.grants.len() != offset
+                || pending.node != assignment.node
+                || pending.generation != assignment.generation
+                || pending.assigned != assignment.assigned
+            {
+                return Err(Refusal::Approval);
+            }
+            pending.grants.extend(assignment.grants);
+            pending
+        };
+        if complete.grants.len() == total {
+            Ok(Some(complete))
+        } else {
+            self.pending = Some((total, complete));
+            Ok(None)
+        }
+    }
 }
 
 /// One process-local signal for committed coordinator mutations.
@@ -45,17 +110,42 @@ pub fn coordinator_updates() -> watch::Receiver<()> {
     CHANGES.subscribe()
 }
 
-/// Most recent acknowledged role version for each proxy in this process.
-static ACKS: std::sync::LazyLock<watch::Sender<std::collections::BTreeMap<u64, i64>>> =
+/// Most recent acknowledged role version and the grant IDs actually activated.
+struct Acknowledgment {
+    /// Role generation accepted by the authenticated node.
+    generation: i64,
+    /// IDs verified and ready at that node.
+    grants: Vec<uuid::Uuid>,
+}
+
+/// Latest acknowledgment per node on this coordinator process.
+static ACKS: std::sync::LazyLock<watch::Sender<std::collections::BTreeMap<u64, Acknowledgment>>> =
     std::sync::LazyLock::new(|| watch::channel(std::collections::BTreeMap::new()).0);
 
 /// Record a positive acknowledgment from a node's authenticated control channel.
-pub fn applied(node: u64, generation: i64) {
+pub fn applied(node: u64, generation: i64, grants: Vec<uuid::Uuid>) {
     if generation > 0 {
         ACKS.send_modify(|acks| {
-            acks.insert(node, generation);
+            if acks
+                .get(&node)
+                .is_none_or(|ack| ack.generation <= generation)
+            {
+                acks.insert(node, Acknowledgment { generation, grants });
+            }
+        });
+    } else {
+        ACKS.send_modify(|acks| {
+            acks.remove(&node);
         });
     }
+}
+
+/// Report an active grant only after the authenticated proxy included its ID.
+#[must_use]
+pub fn grant_is_active(node: u64, grant: uuid::Uuid) -> bool {
+    ACKS.borrow()
+        .get(&node)
+        .is_some_and(|ack| ack.grants.contains(&grant))
 }
 
 /// Wait a short time for a durable revocation to reach the proxy listener.
@@ -65,7 +155,7 @@ pub async fn await_applied(node: u64, generation: i64) -> bool {
         std::time::Duration::from_secs(3),
         acks.wait_for(|acks| {
             acks.get(&node)
-                .is_some_and(|version| *version >= generation)
+                .is_some_and(|ack| ack.generation >= generation)
         }),
     )
     .await
@@ -243,8 +333,9 @@ impl HostApproval {
     }
 }
 
-/// Coordinator order and deadline assigned only after a fresh app approval.
+/// Order and deadline reserved before a device signs a host decision.
 #[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostDecisionStamp {
     /// Proxy configuration generation that ordered this choice.
     pub generation: i64,
@@ -324,6 +415,14 @@ impl Grant {
         verifier: &dyn crate::proxy_approval::DeviceVerifier,
     ) -> Result<Self, Refusal> {
         use crate::proxy_approval::{CONTEXT, approval_bytes};
+        match (&scope.host_approval, scope.host_decision) {
+            (None, None) => {}
+            (Some(_), Some(stamp))
+                if stamp.generation > 0
+                    && stamp.once_until > 0
+                    && scope.expires_at.is_none_or(|end| stamp.once_until <= end) => {}
+            _ => return Err(Refusal::Approval),
+        }
         let proof = scope
             .device_approval
             .as_ref()

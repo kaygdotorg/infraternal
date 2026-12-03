@@ -21,6 +21,108 @@ fn key_policy(host: &str) -> KeyPolicy {
     }
 }
 
+/// Spending a choice survives both an expired bearer and a reopened vault.
+#[tokio::test]
+async fn allow_once_cannot_be_spent_after_bearer_renewal() {
+    use crate::proxy_policy::{CREDENTIAL_TTL_SECS, HostApproval, HostDecisionStamp};
+
+    let time = now().unwrap();
+    let origin = "https://127.0.0.1:1";
+    let destination = Destination {
+        method: "GET".into(),
+        url: format!("{origin}/"),
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let directory = scratch.path().join("vault");
+    let id = VaultId::generate();
+    let key = VaultKey::generate();
+    let vault = ProxyVault::new(directory.clone(), id.clone(), key.clone()).unwrap();
+    let synthetic = zeroize::Zeroizing::new(base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        VaultKey::generate().as_bytes(),
+    ));
+    vault
+        .add(
+            "fixture",
+            &key_policy("stored.example.com"),
+            &synthetic,
+            time,
+        )
+        .unwrap();
+    let proxy = CredentialProxy::new(7, vault, scratch.path().join("audit.jsonl")).unwrap();
+    let proof = RenewalKey::generate();
+    let caller = MeshPeer {
+        node: 1,
+        credential_proxy: false,
+    };
+    let approval_deadline = time + 2 * CREDENTIAL_TTL_SECS;
+    let grant = Grant::from_approval(GrantScope {
+        id: [3; 16],
+        proxy_node: 7,
+        account: Account {
+            node: caller.node,
+            uid: 4,
+            name: "fixture".into(),
+            node_name: "fixture-node".into(),
+        },
+        key_name: "fixture".into(),
+        expires_at: None,
+        renewal_verifier: proof.verifier(),
+        host_approval: Some(HostApproval {
+            origin: origin.into(),
+            choice: HostChoice::Once,
+        }),
+        host_decision: Some(HostDecisionStamp {
+            generation: 1,
+            once_until: approval_deadline,
+        }),
+        proxy_identity: None,
+        device_approval: None,
+    })
+    .unwrap();
+    let first = proxy.authority.renew(&grant, caller, &proof, time).unwrap();
+    let renewed_at = first.expires_at() + 1;
+    let _ = proxy
+        .execute(
+            &grant,
+            Use {
+                caller,
+                credential: &first,
+                destination: &destination,
+                body: Bytes::new(),
+            },
+        )
+        .await;
+    assert!(
+        proxy
+            .recent_uses()
+            .unwrap()
+            .iter()
+            .any(|row| row.result == UseResult::HostAllowedOnce)
+    );
+    let renewed = proxy
+        .authority
+        .renew(&grant, caller, &proof, renewed_at)
+        .unwrap();
+    assert_eq!(
+        proxy
+            .authority
+            .authorize(&grant, caller, &renewed, renewed_at),
+        Ok("fixture")
+    );
+    drop(proxy);
+    let reopened = ProxyVault::new(directory, id, key).unwrap();
+    assert!(matches!(
+        reopened.for_destination(
+            "fixture",
+            &destination,
+            grant.once_approval(origin),
+            renewed_at
+        ),
+        Err(VaultFailure::HostApprovalRequired)
+    ));
+}
+
 /// The recent page reads the newest rows without parsing older entries.
 #[test]
 fn recent_audit_ignores_records_outside_the_recent_page() {
@@ -358,6 +460,7 @@ async fn request_latency_fixture() {
     let mut direct = Vec::new();
     let mut proxied = Vec::new();
     let mut added = Vec::new();
+    let mut added_reopening = Vec::new();
     let mut stages = [
         Vec::new(),
         Vec::new(),
@@ -377,6 +480,10 @@ async fn request_latency_fixture() {
         let outcome = proxy.client.send(&endpoint, key, Bytes::new()).await;
         let base = start.elapsed().as_micros();
         assert_eq!(outcome.outcome, Outcome::Acknowledged);
+        proxy
+            .vault
+            .set_active_keys(["latency".to_owned()].into())
+            .unwrap();
         let start = Instant::now();
         let reply = proxy
             .execute(
@@ -391,6 +498,29 @@ async fn request_latency_fixture() {
             .await;
         let with_proxy = start.elapsed().as_micros();
         assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+        let start = Instant::now();
+        proxy.vault.set_active_keys(Default::default()).unwrap();
+        let reply = proxy
+            .execute(
+                &grant,
+                Use {
+                    caller: peer,
+                    credential: &credential,
+                    destination: &destination,
+                    body: Bytes::new(),
+                },
+            )
+            .await;
+        assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+        let reopening = start.elapsed().as_micros();
+        proxy
+            .vault
+            .set_active_keys(["latency".to_owned()].into())
+            .unwrap();
+        let _ = proxy
+            .vault
+            .for_destination("latency", &destination, None, now().unwrap())
+            .unwrap();
         // Measure separate operations. The percentiles need not add up to total overhead.
         let start = Instant::now();
         let cold = ProxyVault::new(root.clone(), vault_id.clone(), vault_key.clone()).unwrap();
@@ -433,6 +563,8 @@ async fn request_latency_fixture() {
         let _ = proxy.renew(&grant, peer, &enrollment).unwrap();
         let renewal = start.elapsed().as_micros();
         if sample >= 5 {
+            added_reopening
+                .push(i128::try_from(reopening).unwrap() - i128::try_from(base).unwrap());
             for (stage, value) in stages
                 .iter_mut()
                 .zip([reopen, warm, audit, tls, filter, renewal])
@@ -463,7 +595,12 @@ async fn request_latency_fixture() {
             samples[19], samples[37]
         );
     }
-    for (name, mut samples) in [("direct", direct), ("proxy", proxied), ("added", added)] {
+    for (name, mut samples) in [
+        ("direct", direct),
+        ("proxy", proxied),
+        ("added_sealed", added),
+        ("added_reopening", added_reopening),
+    ] {
         samples.sort_unstable();
         println!(
             "J1531_LATENCY {name} samples=40 p50_us={} p95_us={}",

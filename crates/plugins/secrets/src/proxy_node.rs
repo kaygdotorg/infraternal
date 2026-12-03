@@ -24,7 +24,7 @@ use nix::{
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::{self, Read as _, Write as _},
     net::{IpAddr, SocketAddr},
@@ -59,6 +59,12 @@ const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const DIRECTORY: &str = "credential-proxy";
 /// Persisted role marker. The listener also needs a fresh coordinator snapshot.
 const ROLE_MARKER: &str = "assigned";
+/// Durable replay boundary for coordinator snapshots.
+const SNAPSHOT_MARKER: &str = "grant-set.json";
+/// A standing grant has no expiry. Refuse updates before a tombstone can be lost.
+const MAX_KNOWN_GRANTS: usize = 16_384;
+/// Bound disk input before decoding the root-owned replay state.
+const MAX_SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024;
 /// Private file holding a random ID and the KDBX key.
 const VAULT_IDENTITY: &str = "vault.identity";
 /// Stable TLS private key published before any approved account can connect.
@@ -72,7 +78,89 @@ struct State {
     directory: PathBuf,
 }
 
+/// Metadata needed to reject revisions and withdrawals across restarts.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantSet {
+    /// Enrollment identity, so a new enrollment cannot revive old state.
+    node: u64,
+    /// Greatest applied coordinator revision.
+    generation: i64,
+    /// Full immutable scope fingerprints for the most recent complete snapshot.
+    grants: BTreeMap<Uuid, [u8; 32]>,
+    /// IDs removed from a complete snapshot. A standing approval can be replayed indefinitely.
+    withdrawn: BTreeSet<Uuid>,
+    /// Last acknowledged role state.
+    assigned: bool,
+}
+
+impl GrantSet {
+    /// Accept only monotonic snapshots and reject restoration of a withdrawn ID.
+    fn apply(&mut self, assignment: &Assignment) -> io::Result<()> {
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        if assignment.generation <= 0
+            || assignment.generation < self.generation
+            || self.node != 0 && self.node != assignment.node
+            || !assignment.assigned && !assignment.grants.is_empty()
+            || assignment.generation == self.generation && assignment.assigned && !self.assigned
+        {
+            return Err(invalid());
+        }
+        let mut next = BTreeMap::new();
+        for scope in &assignment.grants {
+            let id = Uuid::from_bytes(scope.id);
+            let encoded = serde_json::to_vec(scope).map_err(io::Error::other)?;
+            let hash = ring::digest::digest(&ring::digest::SHA256, &encoded);
+            let fingerprint = hash.as_ref().try_into().map_err(|_| invalid())?;
+            if self.withdrawn.contains(&id)
+                || match self.grants.get(&id) {
+                    Some(current) => *current != fingerprint,
+                    None => self.generation == assignment.generation,
+                }
+                || next.insert(id, fingerprint).is_some()
+            {
+                return Err(invalid());
+            }
+        }
+        let removed = self.grants.keys().filter(|id| !next.contains_key(id));
+        if self.withdrawn.len() + removed.clone().count() + next.len() > MAX_KNOWN_GRANTS {
+            return Err(invalid());
+        }
+        self.withdrawn.extend(removed.copied());
+        self.node = assignment.node;
+        self.generation = assignment.generation;
+        self.assigned = assignment.assigned;
+        self.grants = next;
+        Ok(())
+    }
+}
+
 impl State {
+    /// Commit the replay boundary under the same lock as other role state.
+    fn record_snapshot(&self, assignment: &Assignment) -> io::Result<()> {
+        let _guard = self.guard()?;
+        let mut last = match private_options()
+            .read(true)
+            .open(self.directory.join(SNAPSHOT_MARKER))
+        {
+            Ok(file) => {
+                checked_file(&file)?;
+                if file.metadata()?.len() > MAX_SNAPSHOT_BYTES {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                serde_json::from_reader(file.take(MAX_SNAPSHOT_BYTES)).map_err(io::Error::other)?
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => GrantSet::default(),
+            Err(error) => return Err(error),
+        };
+        last.apply(assignment)?;
+        let encoded = serde_json::to_vec(&last).map_err(io::Error::other)?;
+        if u64::try_from(encoded.len()).map_or(true, |size| size > MAX_SNAPSHOT_BYTES) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.publish_private(SNAPSHOT_MARKER, &encoded)
+    }
+
     /// Open only a root-owned role directory under trusted installer state.
     fn open(node: &Path) -> io::Result<Self> {
         if !Uid::effective().is_root() || !node.is_absolute() {
@@ -341,7 +429,13 @@ impl NodeProxy {
         if !assignment.assigned {
             *current = None;
             if node_state.join(DIRECTORY).try_exists()? {
-                State::open(node_state)?.set_assigned(assignment.node, false)?;
+                let state = State::open(node_state)?;
+                state.set_assigned(assignment.node, false)?;
+                // A broken coordinator link is a local suspension. Only a
+                // positive revision commits a withdrawal.
+                if assignment.generation > 0 {
+                    state.record_snapshot(&assignment)?;
+                }
             }
             return Ok(());
         }
@@ -354,6 +448,11 @@ impl NodeProxy {
             .find(|address| address.is_ipv4())
             .map(|address| SocketAddr::new(*address, PORT))
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
+        let state = State::open(node_state)?;
+        if let Err(error) = state.record_snapshot(&assignment) {
+            *current = None;
+            return Err(error);
+        }
         let mut active = match Active::from_mesh(mesh, assignment.grants, verifier) {
             Ok(active) => active,
             Err(error) => {
@@ -361,7 +460,6 @@ impl NodeProxy {
                 return Err(error);
             }
         };
-        let state = State::open(node_state)?;
         if let Some(existing) = current
             .as_mut()
             .filter(|proxy| proxy.address == address && !proxy.worker.is_finished())
@@ -419,6 +517,15 @@ impl NodeProxy {
     pub fn identity(&self) -> &str {
         &self.pin
     }
+
+    /// Return the grants whose device proof and listener pin were verified.
+    #[must_use]
+    pub fn active_grants(&self) -> Vec<Uuid> {
+        self.active.read().map_or_else(
+            |_| Vec::new(),
+            |active| active.grants.keys().copied().collect(),
+        )
+    }
 }
 
 /// Install lasting decisions before admitting calls under the new snapshot.
@@ -426,7 +533,9 @@ fn apply_host_policies(proxy: &CredentialProxy, active: &Active) -> io::Result<(
     for grant in active.grants.values() {
         proxy.apply_host_policy(grant).map_err(vault_error)?;
     }
-    Ok(())
+    proxy
+        .set_active_keys(active.grants.values().map(Arc::as_ref))
+        .map_err(vault_error)
 }
 
 impl Drop for NodeProxy {

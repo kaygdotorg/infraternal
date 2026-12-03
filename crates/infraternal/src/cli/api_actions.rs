@@ -434,12 +434,15 @@ const PEOPLE_APPROVAL: AppApproval = AppApproval {
     fragment: "people-request",
 };
 
+/// URL fragment for opening the credential proxy approval in the app.
+const PROXY_GRANT_FRAGMENT: &str = "proxy-grant";
+
 /// Credential proxy grants use the same browser handoff as People changes.
 #[cfg(feature = "plugin-secrets")]
 const PROXY_APPROVAL: AppApproval = AppApproval {
     start: "/auth/proxy-grant-start",
     result: "/auth/proxy-grant-result",
-    fragment: "proxy-grant",
+    fragment: PROXY_GRANT_FRAGMENT,
 };
 
 /// Convert the shared passkey receipt to the People command's output format.
@@ -488,8 +491,10 @@ async fn poll_app_approval(
             &json!({"token":request.as_str()}),
         )
         .await?;
-        match reply["state"].as_str() {
+        let state = reply["state"].as_str();
+        match state {
             Some("pending") => {}
+            Some("pending_activation") if flow.fragment == PROXY_GRANT_FRAGMENT => {}
             Some("done") => return Ok(reply),
             Some("refused") => {
                 let message = reply["message"].as_str().map_or_else(
@@ -503,7 +508,11 @@ async fn poll_app_approval(
         if tokio::time::Instant::now() >= end {
             return Err(ActionFailure::new(
                 Exit::Failed,
-                "Passkey approval timed out. Run the command again.",
+                if state == Some("pending_activation") {
+                    "The app saved the grant. The proxy has not activated it."
+                } else {
+                    "Passkey approval timed out. Run the command again."
+                },
             ));
         }
         tokio::time::sleep(Duration::from_secs(3)).await;

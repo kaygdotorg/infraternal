@@ -132,6 +132,9 @@ pub struct MeshNodePlugin {
     /// The assigned credential proxy, withdrawn when mesh or control authority ends.
     #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
     credential_proxy: Option<infraternal_plugin_secrets::proxy_node::NodeProxy>,
+    /// One bounded, incomplete proxy snapshot from the coordinator.
+    #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+    proxy_transfer: infraternal_plugin_secrets::proxy_policy::AssignmentTransfer,
     /// Shared host network-change bus handed in by the infraternal agent for
     /// relay recovery and macOS power-event publication (J1552 P2-5, #580).
     network_changes: Option<infraternal_plugin_api::network_change::NetworkChanges>,
@@ -218,6 +221,8 @@ impl MeshNodePlugin {
             proxy_containment: None,
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
             credential_proxy: None,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            proxy_transfer: Default::default(),
             network_changes: None,
             dump: None,
         }
@@ -242,6 +247,8 @@ impl MeshNodePlugin {
             relays: None,
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
             credential_proxy: None,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            proxy_transfer: Default::default(),
             network_changes: None,
             dump: None,
         }
@@ -294,6 +301,8 @@ impl MeshNodePlugin {
             relays,
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
             credential_proxy: None,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            proxy_transfer: Default::default(),
             network_changes: network_changes.cloned(),
             dump: None,
         }
@@ -304,7 +313,15 @@ impl MeshNodePlugin {
     fn assign_credential_proxy(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
         use infraternal_plugin_api::mesh_view::{MeshPeer, MeshView};
         use infraternal_plugin_secrets::proxy_node::NodeProxy;
-        let assignment = serde_json::from_slice(input).map_err(|_| PluginError::Rejected)?;
+        let chunk = serde_json::from_slice(input).map_err(|_| PluginError::Rejected)?;
+        let Some(assignment) = self
+            .proxy_transfer
+            .receive(chunk)
+            .map_err(|_| PluginError::Rejected)?
+        else {
+            return serde_json::to_vec(&json!({"accepted": true, "complete": false}))
+                .map_err(|_| PluginError::Rejected);
+        };
         let mut owner = self.owner.lock().map_err(|_| PluginError::Rejected)?;
         let path = owner.path.clone().ok_or(PluginError::Rejected)?;
         let node = owner.node()?;
@@ -342,13 +359,14 @@ impl MeshNodePlugin {
             None,
         )
         .is_ok();
-        let proxy_identity = self
-            .credential_proxy
-            .as_ref()
-            .filter(|_| accepted)
-            .map(NodeProxy::identity);
-        serde_json::to_vec(&json!({"accepted": accepted, "proxy_identity": proxy_identity}))
-            .map_err(|_| PluginError::Rejected)
+        let active = self.credential_proxy.as_ref().filter(|_| accepted);
+        serde_json::to_vec(&json!({
+            "accepted": accepted,
+            "complete": true,
+            "proxy_identity": active.map(NodeProxy::identity),
+            "active_grants": active.map_or_else(Vec::new, NodeProxy::active_grants),
+        }))
+        .map_err(|_| PluginError::Rejected)
     }
 
     /// Attach the shared host [`infraternal_plugin_api::network_change::NetworkChanges`]
@@ -429,6 +447,8 @@ impl Default for MeshNodePlugin {
             relays: None,
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
             credential_proxy: None,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            proxy_transfer: Default::default(),
             network_changes: None,
             dump: None,
         }

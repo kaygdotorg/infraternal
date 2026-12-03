@@ -250,4 +250,39 @@ fn device_approval_cannot_be_reused_for_another_user_or_key() {
         Grant::from_device_approval(scope, &witness),
         Err(Refusal::Approval)
     ));
+
+    let mut scope = test_grant(None).scope;
+    scope.host_approval = Some(HostApproval {
+        origin: "https://api.example.com:443".into(),
+        choice: HostChoice::Once,
+    });
+    let stamp = HostDecisionStamp {
+        generation: 5,
+        once_until: 100,
+    };
+    scope.host_decision = Some(stamp);
+    let witness = Witness(approval_bytes(&scope).unwrap());
+    scope.device_approval = Some(DeviceApproval {
+        device: "fixture-device".into(),
+        signature: "fixture-proof".into(),
+    });
+    let scope = Grant::from_device_approval(scope, &witness).unwrap().scope;
+    for changed in [
+        HostDecisionStamp {
+            generation: 6,
+            ..stamp
+        },
+        HostDecisionStamp {
+            once_until: 101,
+            ..stamp
+        },
+    ] {
+        let mut changed_scope: GrantScope =
+            serde_json::from_slice(&serde_json::to_vec(&scope).unwrap()).unwrap();
+        changed_scope.host_decision = Some(changed);
+        assert!(matches!(
+            Grant::from_device_approval(changed_scope, &witness),
+            Err(Refusal::Approval)
+        ));
+    }
 }

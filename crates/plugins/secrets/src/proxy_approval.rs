@@ -1,6 +1,6 @@
 //! Device approval bytes checked by the credential proxy before activating a grant.
 
-use crate::proxy_policy::{Account, GrantScope, HostApproval};
+use crate::proxy_policy::{Account, GrantScope, HostApproval, HostDecisionStamp};
 use serde::{Deserialize, Serialize};
 
 /// Domain for device-approved credential proxy scopes.
@@ -59,9 +59,11 @@ struct SignedScope<'a> {
     renewal_verifier: [u8; 32],
     /// Any origin decision selected by the device.
     host_approval: &'a Option<HostApproval>,
+    /// Order and exclusive deadline displayed to and approved by the device.
+    host_decision: Option<HostDecisionStamp>,
 }
 
-/// Encode the exact scope. The coordinator delivery order and signature are separate.
+/// Encode the exact policy the device approves, including the host decision stamp.
 ///
 /// # Errors
 /// Returns a serialization error if the scope cannot be encoded.
@@ -75,5 +77,6 @@ pub fn approval_bytes(scope: &GrantScope) -> serde_json::Result<Vec<u8>> {
         expires_at: scope.expires_at,
         renewal_verifier: scope.renewal_verifier,
         host_approval: &scope.host_approval,
+        host_decision: scope.host_decision,
     })
 }

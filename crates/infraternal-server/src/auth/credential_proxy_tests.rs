@@ -75,6 +75,12 @@ async fn app_tap_is_required_and_a_standing_caller_cannot_become_a_proxy() {
         .await
         .unwrap();
     assert!(shown["scope"]["expires_at"].is_null());
+    assert!(
+        shown["scope"]["host_decision"]["generation"]
+            .as_i64()
+            .unwrap()
+            > 0
+    );
     assert_eq!(shown["scope"]["account"]["name"], "ci-bot");
     assert_eq!(shown["scope"]["account"]["node_name"], "account");
     assert_eq!(pending["account_name"], "ci-bot");
@@ -135,6 +141,7 @@ async fn app_tap_is_required_and_a_standing_caller_cannot_become_a_proxy() {
         .unwrap();
     let approved = f.auth.proxy_grant_result(&key, code, NOW).await.unwrap();
     assert_eq!(approved["grant"], approval["grant"]);
+    assert_eq!(approved["state"], "pending_activation");
     assert!(matches!(
         f.auth.proxy_set_role(&key, 101, true, NOW).await,
         Err(Error::Denied)

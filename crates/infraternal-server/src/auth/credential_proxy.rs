@@ -7,7 +7,7 @@
 use super::{Auth, Error, Result, TapAction, crypto, hash, random, require_tap_tx};
 use infraternal_plugin_secrets::proxy_approval::DeviceApproval;
 use infraternal_plugin_secrets::proxy_policy::{
-    Grant, GrantScope, HostApproval, HostDecisionStamp,
+    Grant, GrantScope, HostApproval, HostDecisionStamp, MAX_PROXY_GRANTS,
 };
 use serde_json::{Value, json};
 use sqlx::{Row as _, Sqlite, Transaction};
@@ -57,11 +57,6 @@ impl Auth {
             .bind(program_node)
             .fetch_one(&mut *tx)
             .await?;
-        let scope_json = serde_json::to_string(&scope)?;
-        if scope_json.len() > infraternal_plugin_api::MAX_ACTION_BYTES - 256 {
-            return Err(Error::Invalid);
-        }
-        Grant::from_approval(scope).map_err(|_| Error::Invalid)?;
         sqlx::query("DELETE FROM credential_proxy_grants WHERE approved_at IS NULL AND request_deadline<=MAX(?,unixepoch())")
             .bind(now).execute(&mut *tx).await?;
         let pending: i64 = sqlx::query_scalar(
@@ -71,6 +66,17 @@ impl Auth {
             return Err(Error::Throttled);
         }
         let deadline = now.saturating_add(DRAFT_SECS);
+        // Reserve the order before app review. A slow approval cannot overtake
+        // a later request for the same origin. The delivery revision is separate.
+        scope.host_decision = Some(HostDecisionStamp {
+            generation: bump_generation(&mut tx, proxy_node).await?,
+            once_until: expires_at.unwrap_or(i64::MAX).min(deadline),
+        });
+        let scope_json = serde_json::to_string(&scope)?;
+        if scope_json.len() > infraternal_plugin_api::MAX_ACTION_BYTES - 256 {
+            return Err(Error::Invalid);
+        }
+        Grant::from_approval(scope).map_err(|_| Error::Invalid)?;
         sqlx::query(
             "INSERT INTO credential_proxy_grants
              (id,request_hash,requester,requester_key_hash,request_deadline,proxy_node,program_node,scope_json,expires_at)
@@ -169,18 +175,16 @@ impl Auth {
         let generation = bump_generation(&mut tx, row.get("proxy_node")).await?;
         scope.host_approval = host_approval.clone();
         scope.device_approval = Some(device_approval);
-        scope.host_decision = host_approval.as_ref().map(|_| HostDecisionStamp {
-            generation,
-            once_until: scope
-                .expires_at
-                .unwrap_or(i64::MAX)
-                .min(now.saturating_add(DRAFT_SECS)),
-        });
+        if host_approval.is_none() {
+            scope.host_decision = None;
+        } else if scope.host_decision.is_none() {
+            return Err(Error::Denied);
+        }
         let detail = account_detail(&scope);
         let serialized_scope = serde_json::to_string(&scope)?;
         Grant::from_approval(scope).map_err(|_| Error::Invalid)?;
-        let active_bytes: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(length(CAST(scope_json AS BLOB)) + 1),0)
+        let active_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)
              FROM credential_proxy_grants WHERE proxy_node=? AND approved_at IS NOT NULL
                AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>MAX(?,unixepoch()))",
         )
@@ -188,10 +192,9 @@ impl Auth {
         .bind(now)
         .fetch_one(&mut *tx)
         .await?;
-        if usize::try_from(active_bytes).map_or(true, |bytes| {
-            bytes.saturating_add(serialized_scope.len())
-                > infraternal_plugin_api::MAX_ACTION_BYTES - 256
-        }) {
+        if usize::try_from(active_count).map_or(true, |count| count >= MAX_PROXY_GRANTS)
+            || serialized_scope.len() > infraternal_plugin_api::MAX_ACTION_BYTES - 256
+        {
             return Err(Error::Conflict);
         }
         require_tap_tx(
@@ -237,6 +240,7 @@ impl Auth {
         tx.commit().await?;
         infraternal_plugin_secrets::proxy_policy::coordinator_changed();
         let mut receipt = detail;
+        receipt["state"] = json!("pending_activation");
         receipt["grant"] = json!(id);
         Ok(receipt)
     }
@@ -253,7 +257,7 @@ impl Auth {
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
         let person = self.proxy_operator(&mut tx, &key).await?;
         let row = sqlx::query(
-            "SELECT id,approved_at,scope_json FROM credential_proxy_grants
+            "SELECT id,approved_at,revoked_at,scope_json FROM credential_proxy_grants
              WHERE request_hash=? AND requester=? AND requester_key_hash=?
                AND request_deadline>MAX(?,unixepoch())",
         )
@@ -267,9 +271,18 @@ impl Auth {
         tx.commit().await?;
         let scope: GrantScope = serde_json::from_str(row.get("scope_json"))?;
         let mut receipt = account_detail(&scope);
-        if row.get::<Option<i64>, _>("approved_at").is_some() {
-            receipt["state"] = json!("done");
-            receipt["grant"] = json!(row.get::<&str, _>("id"));
+        if row.get::<Option<i64>, _>("revoked_at").is_some()
+            || scope.expires_at.is_some_and(|expiry| expiry <= now)
+        {
+            receipt["state"] = json!("refused");
+            receipt["message"] = json!("This grant has ended.");
+        } else if row.get::<Option<i64>, _>("approved_at").is_some() {
+            let id_str: &str = row.get("id");
+            let id = Uuid::parse_str(id_str).map_err(|_| Error::Invalid)?;
+            let active =
+                infraternal_plugin_secrets::proxy_policy::grant_is_active(scope.proxy_node, id);
+            receipt["state"] = json!(if active { "done" } else { "pending_activation" });
+            receipt["grant"] = json!(id_str);
             receipt["proxy_identity"] = json!(scope.proxy_identity);
             receipt["proxy_node"] = json!(scope.proxy_node);
         } else {

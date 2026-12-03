@@ -9,15 +9,19 @@ use crate::{
     proxy_policy::{Destination, HostChoice},
     verify_and_open_vault_envelope,
 };
+use aes_gcm::{
+    Aes256Gcm, Nonce,
+    aead::{Aead, KeyInit},
+};
 use keepass::{Database, db::fields};
 use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::Mutex,
 };
 use zeroize::Zeroizing;
 
@@ -203,16 +207,59 @@ pub struct ProxyVault {
     key: VaultKey,
     /// Shared path for the advisory lock on writes by the daemon or the CLI.
     directory: PathBuf,
-    /// Keeps one opened generation for read-only requests; edits re-check the store.
-    opened: Mutex<Option<OpenedVault>>,
+    /// A proxy-local wrapping key independent of the persistent KDBX key.
+    cache_key: VaultKey,
+    /// Only live grant keys can be held as sealed entries.
+    cache: Mutex<KeyCache>,
 }
 
-/// The last authenticated envelope and its parsed bounded database.
-struct OpenedVault {
-    /// Matches the complete disk envelope, including its authenticated metadata.
-    envelope: crate::VaultEnvelope,
-    /// Keep protected fields in the KDBX database's own storage.
-    db: Arc<Database>,
+/// Metadata and encrypted key material for the last authenticated vault generation.
+#[derive(Default)]
+struct KeyCache {
+    /// Names currently required by active grants.
+    active: BTreeSet<String>,
+    /// Compare the entire envelope before using any saved entry.
+    envelope: Option<crate::VaultEnvelope>,
+    /// Recent active keys, held as ciphertext even between concurrent uses.
+    keys: BTreeMap<String, CachedKey>,
+}
+
+/// Store the per-key policy next to its independently sealed credential.
+struct CachedKey {
+    /// Public authorization policy for this exact key.
+    policy: KeyPolicy,
+    /// Unique AEAD nonce under the per-process key.
+    nonce: [u8; 12],
+    /// Ciphertext followed by the AEAD tag.
+    sealed: Vec<u8>,
+}
+
+impl CachedKey {
+    /// Seal the already validated ASCII credential without keeping a plaintext cache.
+    fn seal(cipher: &Aes256Gcm, policy: KeyPolicy, value: &str) -> Result<Self, VaultFailure> {
+        let nonce = rand::random();
+        let sealed = cipher
+            .encrypt(&Nonce::from(nonce), value.as_bytes())
+            .map_err(|_| VaultFailure::Unavailable)?;
+        Ok(Self {
+            policy,
+            nonce,
+            sealed,
+        })
+    }
+
+    /// Decode the credential only for its authorized HTTP request.
+    fn open(&self, cipher: &Aes256Gcm) -> Result<Zeroizing<String>, VaultFailure> {
+        let value = cipher
+            .decrypt(&Nonce::from(self.nonce), self.sealed.as_slice())
+            .map_err(|_| VaultFailure::Unavailable)?;
+        String::from_utf8(value)
+            .map(Zeroizing::new)
+            .map_err(|error| {
+                drop(Zeroizing::new(error.into_bytes()));
+                VaultFailure::Unavailable
+            })
+    }
 }
 
 impl ProxyVault {
@@ -232,12 +279,22 @@ impl ProxyVault {
             id,
             key,
             directory,
-            opened: Mutex::new(None),
+            cache_key: VaultKey::generate(),
+            cache: Mutex::new(KeyCache::default()),
         };
         let guard = vault.edit_guard()?;
         vault.store.set_role_enabled(true);
         drop(guard);
         Ok(vault)
+    }
+
+    /// Drop material as soon as no active grant names its key.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn set_active_keys(&self, active: BTreeSet<String>) -> Result<(), VaultFailure> {
+        let mut cache = self.cache.lock().map_err(|_| VaultFailure::Unavailable)?;
+        cache.keys.retain(|name, _| active.contains(name));
+        cache.active = active;
+        Ok(())
     }
 
     /// Add a named key and its policy through the local node management path.
@@ -312,19 +369,13 @@ impl ProxyVault {
         if approval.choice == HostChoice::Once {
             return Ok(());
         }
-        let (db, _) = self.open_for_read(now)?;
-        let (_, policy) = match Self::entry_policy(&db, name) {
+        let _guard = self.edit_guard()?;
+        let (mut db, generation) = self.load(now)?;
+        let (entry, mut policy) = match Self::entry_policy(&db, name) {
             Ok(entry) => entry,
             Err(VaultFailure::Unavailable) => return Ok(()),
             Err(error) => return Err(error),
         };
-        if policy.decision_is_current(&approval.origin, version) {
-            return Ok(());
-        }
-        drop(db);
-        let _guard = self.edit_guard()?;
-        let (mut db, generation) = self.load(now)?;
-        let (entry, mut policy) = Self::entry_policy(&db, name)?;
         if policy.decision_is_current(&approval.origin, version) {
             return Ok(());
         }
@@ -345,12 +396,26 @@ impl ProxyVault {
     }
 
     /// Read the key only after destination check and any app-approved host change.
+    #[cfg(test)]
     pub(crate) fn for_destination(
         &self,
         name: &str,
         destination: &Destination,
         approval: Option<([u8; 16], i64)>,
         now: i64,
+    ) -> Result<StoredKey, VaultFailure> {
+        self.for_destination_until(name, destination, approval, now, i64::MAX)
+    }
+
+    /// Check the request deadline again after taking the vault lock. Keep the
+    /// spent record through the independent approval deadline.
+    pub(crate) fn for_destination_until(
+        &self,
+        name: &str,
+        destination: &Destination,
+        approval: Option<([u8; 16], i64)>,
+        now: i64,
+        request_deadline: i64,
     ) -> Result<StoredKey, VaultFailure> {
         let began = std::time::Instant::now();
         let origin = destination
@@ -359,25 +424,17 @@ impl ProxyVault {
             .ok_or(VaultFailure::Invalid)?;
         // Stored hosts need only a read. Unknown hosts and app choices retry
         // under the file lock before they change persistent key policy.
-        let (db, _) = self.open_for_read(now)?;
-        let (entry, mut policy) = Self::entry_policy(&db, name)?;
-        let current = policy.use_host(&origin, None, now);
-        let needs_update = matches!(current, Err(VaultFailure::HostApprovalRequired))
-            || approval.is_some()
-                && matches!(
-                    current,
-                    Ok((false, None)) | Err(VaultFailure::HostApprovalPending)
-                );
-        if !needs_update {
-            let (pass_response, applied) = current?;
-            return Self::stored(&db, entry, policy, pass_response, applied);
+        if let Some(key) = self.read_key(name, &origin, approval.is_some(), now) {
+            return key;
         }
-        drop(db);
         let _guard = self.edit_guard()?;
         let (mut db, generation) = self.load(now)?;
         let (entry, mut policy) = Self::entry_policy(&db, name)?;
         let elapsed = i64::try_from(began.elapsed().as_secs()).unwrap_or(i64::MAX);
         let now = now.saturating_add(elapsed);
+        if now >= request_deadline {
+            return Err(VaultFailure::Unavailable);
+        }
         let decision = policy.use_host(&origin, approval, now);
         if matches!(decision, Err(VaultFailure::HostApprovalRequired)) {
             policy
@@ -525,24 +582,52 @@ impl ProxyVault {
         Ok((self.open_envelope(&envelope)?, envelope.generation))
     }
 
-    /// Reuse the parsed vault only if the authenticated committed envelope is unchanged.
-    fn open_for_read(&self, now: i64) -> Result<(Arc<Database>, u64), VaultFailure> {
-        let mut cached = self.opened.lock().map_err(|_| VaultFailure::Unavailable)?;
-        let Some(envelope) = self.read_envelope(now)? else {
-            *cached = None;
-            return Ok((Arc::new(kdbx::new_kdbx_database()), 0));
+    /// Read a checked key or return `None` when host policy needs a durable update.
+    fn read_key(
+        &self,
+        name: &str,
+        origin: &str,
+        once: bool,
+        now: i64,
+    ) -> Option<Result<StoredKey, VaultFailure>> {
+        let read = || -> Result<Option<StoredKey>, VaultFailure> {
+            let mut cache = self.cache.lock().map_err(|_| VaultFailure::Unavailable)?;
+            let envelope = self.read_envelope(now)?;
+            if cache.envelope != envelope {
+                cache.keys.clear();
+                cache.envelope = envelope;
+            }
+            let cipher = Aes256Gcm::new_from_slice(self.cache_key.as_bytes())
+                .map_err(|_| VaultFailure::Unavailable)?;
+            if let Some(cached) = cache.keys.get(name) {
+                let Some(decision) = cached.policy.read_host(origin, once, now) else {
+                    return Ok(None);
+                };
+                decision?;
+                return Ok(Some(StoredKey {
+                    injection: cached.policy.injection.clone(),
+                    value: cached.open(&cipher)?,
+                    pass_response: true,
+                    applied: None,
+                }));
+            }
+            let envelope = cache.envelope.as_ref().ok_or(VaultFailure::Unavailable)?;
+            let db = self.open_envelope(envelope)?;
+            let (entry, policy) = Self::entry_policy(&db, name)?;
+            let Some(decision) = policy.read_host(origin, once, now) else {
+                return Ok(None);
+            };
+            decision?;
+            let key = Self::stored(&db, entry, policy.clone(), true, None)?;
+            if cache.active.contains(name) {
+                cache.keys.insert(
+                    name.to_owned(),
+                    CachedKey::seal(&cipher, policy, &key.value)?,
+                );
+            }
+            Ok(Some(key))
         };
-        if let Some(opened) = cached.as_ref().filter(|opened| opened.envelope == envelope) {
-            return Ok((Arc::clone(&opened.db), envelope.generation));
-        }
-        *cached = None;
-        let db = Arc::new(self.open_envelope(&envelope)?);
-        let generation = envelope.generation;
-        *cached = Some(OpenedVault {
-            envelope,
-            db: Arc::clone(&db),
-        });
-        Ok((db, generation))
+        read().transpose()
     }
 
     /// Read the current encrypted envelope through the Secrets store.
@@ -615,6 +700,29 @@ impl KeyPolicy {
             })
     }
 
+    /// Resolve read-only policy. A missing decision needs the vault write path.
+    fn read_host(&self, origin: &str, once: bool, now: i64) -> Option<Result<(), VaultFailure>> {
+        if self.host_policy.mode == HostMode::DenyAll {
+            return Some(Err(VaultFailure::HostDenied));
+        }
+        if let Some(allowed) = self.stored_host(origin) {
+            return Some(allowed.then_some(()).ok_or(VaultFailure::HostDenied));
+        }
+        if self.host_policy.mode == HostMode::Any {
+            return Some(Ok(()));
+        }
+        if !once
+            && self
+                .host_policy
+                .pending
+                .get(origin)
+                .is_some_and(|until| *until > now)
+        {
+            return Some(Err(VaultFailure::HostApprovalPending));
+        }
+        None
+    }
+
     /// Resolve the same key host for all grants while keeping once choices independent.
     fn use_host(
         &mut self,
@@ -622,18 +730,8 @@ impl KeyPolicy {
         approval: Option<([u8; 16], i64)>,
         now: i64,
     ) -> Result<(bool, Option<HostChoice>), VaultFailure> {
-        if self.host_policy.mode == HostMode::DenyAll {
-            return Err(VaultFailure::HostDenied);
-        }
-        if let Some(allowed) = self.stored_host(host) {
-            return if allowed {
-                Ok((true, None))
-            } else {
-                Err(VaultFailure::HostDenied)
-            };
-        }
-        if self.host_policy.mode == HostMode::Any {
-            return Ok((true, None));
+        if let Some(decision) = self.read_host(host, approval.is_some(), now) {
+            return decision.map(|()| (true, None));
         }
         self.host_policy.spent.retain(|_, expires| *expires > now);
         match approval {
