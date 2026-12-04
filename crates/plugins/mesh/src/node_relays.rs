@@ -161,6 +161,16 @@ struct Recovery {
     parked_race: bool,
 }
 
+/// Keep a coordinator replay separate from the durable fallback during startup.
+struct StartupReplacement {
+    relays: Vec<RelayEntry>,
+    /// The saved pool gets a head start only while a pair needs a carrier.
+    offer_at: Option<Instant>,
+}
+
+/// Leave room for a replacement dial inside the two-second recovery race.
+const SAVED_RELAY_HEAD_START: Duration = Duration::from_millis(500);
+
 impl Recovery {
     /// Record the intent to use a relay without changing the selected carrier.
     fn new(generation: u64, reason: Reason, notify: bool) -> Self {
@@ -228,7 +238,7 @@ struct State {
     /// The relay list already committed to disk.
     saved_relays: Vec<RelayEntry>,
     /// A replay received before the saved carriers have established a pair.
-    startup_replacement: Option<Vec<RelayEntry>>,
+    startup_replacement: Option<StartupReplacement>,
     /// The desired list that finished resolution and reached the carrier pool.
     resolved_relays: Vec<RelayEntry>,
     /// Stale starts are rejected before they can create carrier drivers.
@@ -243,6 +253,37 @@ struct State {
 }
 
 impl State {
+    /// A pending pair can use a carrier during its current recovery attempt.
+    fn needs_carrier(&self) -> bool {
+        self.recovery
+            .values()
+            .any(|pair| pair.path == PublishedPath::Pending && !pair.parked_race)
+    }
+
+    /// Offer the replacement to the existing pool. Only peer proof can save it.
+    fn offer_startup_replacement(&mut self) -> bool {
+        let Some(replacement) = self.startup_replacement.take() else {
+            return false;
+        };
+        self.relays = replacement.relays;
+        self.request_replacement();
+        true
+    }
+
+    /// Arm one deadline across repeated copies of the same coordinator replay.
+    fn arm_startup_replacement(&mut self) -> Option<Instant> {
+        if !self.needs_carrier() {
+            return None;
+        }
+        let replacement = self.startup_replacement.as_mut()?;
+        if replacement.offer_at.is_some() {
+            return None;
+        }
+        let offer_at = Instant::now() + SAVED_RELAY_HEAD_START;
+        replacement.offer_at = Some(offer_at);
+        Some(offer_at)
+    }
+
     /// Invalidates a worker that has reserved a start, even before it installs paths.
     fn retire_start(&mut self) -> bool {
         if self.paths_starting.take().is_none() {
@@ -265,10 +306,7 @@ impl State {
 
     /// Reserves paths for a queued replacement or the first pair that needs one.
     fn begin_paths(&mut self, credentials: CredentialSource) -> Option<PathsStart> {
-        let wanted = self
-            .recovery
-            .values()
-            .any(|pair| pair.path == PublishedPath::Pending && !pair.parked_race);
+        let wanted = self.needs_carrier();
         let replace =
             std::mem::take(&mut self.starting) && (self.paths.is_some() || !self.relays.is_empty());
         let first = self.paths.is_none()
@@ -677,8 +715,8 @@ impl RelayManager {
         #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
         let names_changed = state
             .startup_replacement
-            .as_deref()
-            .map_or(relays_changed, |staged| staged != relays)
+            .as_ref()
+            .map_or(relays_changed, |staged| staged.relays != relays)
             || state
                 .pending_relays
                 .as_deref()
@@ -733,10 +771,20 @@ impl RelayManager {
         });
         let relays = if !relays.is_empty()
             && !state.saved_relays.is_empty()
+            && state.relays != relays
             && (!running_saved || state.startup_replacement.is_some())
             && state.saved_relays != relays
         {
-            state.startup_replacement = Some(relays.to_vec());
+            if state
+                .startup_replacement
+                .as_ref()
+                .is_none_or(|pending| pending.relays != relays)
+            {
+                state.startup_replacement = Some(StartupReplacement {
+                    relays: relays.to_vec(),
+                    offer_at: None,
+                });
+            }
             state.saved_relays.clone()
         } else {
             state.startup_replacement = None;
@@ -796,6 +844,7 @@ impl RelayManager {
             state.schedule.pairs.clear();
             state.schedule_initialized = false;
             state.recovery.clear();
+            state.startup_replacement = None;
             state.direct_answers = None;
             #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
             {
@@ -965,9 +1014,8 @@ impl RelayManager {
 
     /// Start or reconcile the pool in the background. Relay names resolve outside the plugin lock.
     fn start_paths(&self) {
-        if let Some(start) = begin_paths(&self.state) {
-            self.spawn(run_paths(self.owner.clone(), self.state.clone(), start));
-        }
+        let (owner, state) = (self.owner.clone(), self.state.clone());
+        self.spawn(async move { start_paths_now(owner, state) });
     }
 
     /// Whether any relay is listed, so a configuration needs relay deadlines at all.
@@ -1271,11 +1319,44 @@ fn begin_paths(state: &Arc<Mutex<State>>) -> Option<PathsStart> {
 /// function on purpose: `run_paths` spawns `judge`, and `judge` calling `run_paths` directly
 /// would make the two futures contain each other's types.
 fn start_paths_now(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>) {
+    arm_startup_trial(&owner, &state);
     if let Some(start) = begin_paths(&state) {
         spawn(run_paths(owner, state, start));
     }
 }
 
+/// Wake once during an active recovery to let a replayed list get a dial.
+fn arm_startup_trial(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>) {
+    let Some(offer_at) = lock(state).arm_startup_replacement() else {
+        return;
+    };
+    let (owner, state) = (owner.clone(), state.clone());
+    spawn(async move {
+        // sleep: give the last proved list one short attempt before trying the replay.
+        tokio::time::sleep_until(offer_at).await;
+        let offered = {
+            let mut state = lock(&state);
+            if !state
+                .startup_replacement
+                .as_ref()
+                .is_some_and(|replacement| replacement.offer_at == Some(offer_at))
+            {
+                return;
+            }
+            if state.needs_carrier() {
+                state.offer_startup_replacement()
+            } else {
+                if let Some(replacement) = &mut state.startup_replacement {
+                    replacement.offer_at = None;
+                }
+                false
+            }
+        };
+        if offered {
+            start_paths_now(owner, state);
+        }
+    });
+}
 /// Take the node's next pool transition and shut down any pending mesh-down pool first.
 async fn pool_turn(state: &Mutex<State>) -> tokio::sync::OwnedMutexGuard<()> {
     let lifecycle = lock(state).pool_lifecycle.clone();
@@ -1331,13 +1412,13 @@ async fn race_paths(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>, starte
         let running = state.paths.as_ref().map(|paths| paths.running.clone());
         let mut release = Vec::new();
         for (node, generation) in pairs {
+            if let Some(paths_generation) = state.paths.as_ref().map(|paths| paths.generation) {
+                refresh_path(&mut state, node, paths_generation);
+            }
             if state.recovery.get(&node).is_some_and(|request| {
                 request.race_started == Some(started)
                     && request.generation == generation
                     && !matches!(request.path, PublishedPath::Relay(_))
-                    && running
-                        .as_ref()
-                        .is_none_or(|paths| paths.active_carrier(label(node)).is_none())
             }) {
                 if let Some(endpoint) = state.recovery.get_mut(&node).and_then(Recovery::park_race)
                 {
@@ -1533,17 +1614,10 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
                     let reconcile = {
                         let mut state = lock(&events_state);
                         refresh_path(&mut state, node, generation);
-                        if state.paths.as_ref().is_some_and(|paths| {
+                        state.paths.as_ref().is_some_and(|paths| {
                             paths.generation == generation
                                 && paths.running.active_carrier(peer).is_some()
-                        }) && let Some(relays) = state.startup_replacement.take()
-                        {
-                            state.relays = relays;
-                            state.request_replacement();
-                            true
-                        } else {
-                            false
-                        }
+                        }) && state.offer_startup_replacement()
                     };
                     if reconcile {
                         start_paths_now(owner.clone(), events_state.clone());
@@ -1747,6 +1821,7 @@ async fn attach_relay(
     node: NodeId,
     generation: u64,
 ) {
+    arm_startup_trial(owner, state);
     let (peer, paths, race_started) = {
         let state = lock(state);
         let Some(pair) = state
@@ -1798,7 +1873,7 @@ async fn attach_relay(
         .await
     {
         Ok(endpoint) => {
-            record_registration(&paths, state, node, generation, endpoint).await;
+            record_registration(&paths, state, node, generation, race_started, endpoint).await;
         }
         Err(error) => tracing::warn!(kind = ?error.kind(), "relay: could not set up the pair"),
     }
@@ -1858,6 +1933,7 @@ async fn record_registration(
     state: &Mutex<State>,
     node: NodeId,
     generation: u64,
+    race_started: Option<SystemTime>,
     endpoint: SocketAddr,
 ) {
     let current = {
@@ -1868,7 +1944,11 @@ async fn record_registration(
             .filter(|current| std::ptr::eq(current.running.as_ref(), paths))
             .map(|current| current.generation);
         match (state.recovery.get_mut(&node), paths_generation) {
-            (Some(request), Some(paths_generation)) if request.generation == generation => {
+            (Some(request), Some(paths_generation))
+                if request.generation == generation
+                    && !request.parked_race
+                    && request.race_started == race_started =>
+            {
                 request.endpoint = Some(endpoint);
                 // A link can publish while the registration future is still returning.
                 refresh_path(&mut state, node, paths_generation);
@@ -2343,8 +2423,42 @@ mod stale_relay_path_review_tests {
             .unwrap();
         let state = Arc::new(Mutex::new(State::default()));
 
-        record_registration(&paths, &state, node, 9, local).await;
+        record_registration(&paths, &state, node, 9, None, local).await;
         assert!(!paths.has_registered_peer_for_test(host));
+        paths.shutdown(false).await;
+    }
+
+    /// An expired race can remove its late registration while another peer keeps this pool.
+    #[tokio::test]
+    async fn parked_race_releases_its_late_registration_only() {
+        let node = NodeId(5);
+        let host = label(node);
+        let other = label(NodeId(6));
+        let paths = idle_paths(host);
+        let mut updater = TestUpdater;
+        paths
+            .relay_with_endpoint(&mut updater, other, &test_peer(4))
+            .await
+            .unwrap();
+        let local = paths
+            .relay_with_endpoint(&mut updater, host, &test_peer(3))
+            .await
+            .unwrap();
+        let started = SystemTime::now();
+        let mut request = Recovery::new(9, Reason::RecoveryRace, true);
+        request.race_started = Some(started);
+        let _ = request.park_race();
+        let state = Mutex::new(State {
+            paths: Some(Paths {
+                running: paths.clone(),
+                generation: 1,
+            }),
+            recovery: BTreeMap::from([(node, request)]),
+            ..State::default()
+        });
+        record_registration(&paths, &state, node, 9, Some(started), local).await;
+        assert!(!paths.has_registered_peer_for_test(host));
+        assert!(paths.has_registered_peer_for_test(other));
         paths.shutdown(false).await;
     }
 
