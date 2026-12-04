@@ -2525,6 +2525,45 @@ async fn console_revocation_publishes_only_after_commit() {
     assert!(f.auth.session(&console, NOW).await.is_err());
 }
 
+/// A standalone Console revocation and a device removal both wake the engine that
+/// tells nodes to cut the direct terminals of a sign-in that ended, exactly as a
+/// logout does; neither depends on a plugin being enabled.
+#[tokio::test]
+async fn console_revocation_wakes_the_engine_that_cuts_direct_terminals() {
+    let mut f = fixture().await;
+    let host = owned_host(&f).await;
+    let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = woken.clone();
+    f.auth.on_sign_out(std::sync::Arc::new(move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    // The person revokes a Console login by its number.
+    let console = redeem_native_console(&mut f, Some(host)).await.unwrap();
+    let number: i64 = sqlx::query_scalar("SELECT login_sequence FROM sessions WHERE token_hash=?")
+        .bind(hash(&console))
+        .fetch_one(&f.auth.pool)
+        .await
+        .unwrap();
+    let request: super::native_sign_in::RevokeConsole =
+        serde_json::from_value(serde_json::json!({ "id": number.to_string() })).unwrap();
+    f.auth
+        .native_revoke(&f.session, request, NOW)
+        .await
+        .unwrap();
+    assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // A device removal ends linked Console logins and wakes it too.
+    let second = redeem_native_console(&mut f, Some(host)).await.unwrap();
+    let mut tx = f.auth.pool.begin().await.unwrap();
+    let revoked = Auth::revoke_host_console_sessions_tx(&mut tx, host, NOW)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(!revoked.is_empty(), "the second login was linked to the device");
+    let _ = second;
+    f.auth.publish_console_revocations(revoked);
+    assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
 /// Approving a host removal ends the host's native Console session and closes its live WebSocket.
 #[tokio::test]
 async fn approved_host_removal_ends_native_console_session_and_socket() {
