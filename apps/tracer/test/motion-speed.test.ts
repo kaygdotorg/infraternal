@@ -57,6 +57,9 @@ const ALLOWED: Array<{ file: string; has: string; why: string }> = [
   { file: "packages/ui/src/window-resize.ts", has: "duration: HOLD_MS", why: "press-and-hold progress cue, as long as the hold itself; cancelled at the hold time" },
   // The reflow's duration comes from `flipEasing(cfg)` (visualDuration x 1000); its own test below checks that, and every
   // `flip.play` visualDuration is scanned by the spring rule.
+  // A phone page's sticky-row hand-off is driven by the scroll position (`animation-timeline: --sh-scroll`), not by time: it has no duration, so no curve
+  // can make it start slowly, and `linear` is the only easing that keeps the heading exactly under the finger. Any other would make it lag the scroll.
+  { file: "apps/tracer/shell.css", has: "animation-timing-function: linear", why: "scroll-linked, not timed: the finger's position is the clock, and linear keeps the heading under it" },
   { file: "apps/tracer/src/canvas/layout/flip.ts", has: "{ duration, easing: css }", why: "duration from flipEasing, checked by its own test and the spring scan" },
   // The windows prototype mock staggers its sections and windows (`delay = index * 45`, `enter(entry, delay)`); each item's
   // own motion is 160-280 ms on EASE_OUT. A stagger offsets items against each other; it is not a slower motion.
