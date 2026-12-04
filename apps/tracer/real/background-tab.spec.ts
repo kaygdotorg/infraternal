@@ -16,7 +16,7 @@
  * `TRACER_BACKGROUND_LINK_ONLY=1` measures without a terminal (no key, no echo) where the host cannot open one; the
  * server probes only routes with an attached terminal, so that mode sees client probes alone.
  */
-import { expect, test, type CDPSession, type Page } from "playwright/test";
+import { expect, test, type Browser, type CDPSession, type Page } from "playwright/test";
 import { readdirSync, readFileSync } from "node:fs";
 import { personName, startRealServer, type RealServer } from "./server";
 import { WebSocketFrameDecoder } from "../../../packages/protocol/src/codec";
@@ -130,13 +130,13 @@ const setVisibility = (page: Page, hidden: boolean): Promise<void> => page.evalu
   document.dispatchEvent(new Event("visibilitychange"));
 }, hidden);
 
-test("a background tab stays quiet and answers its first key promptly on return", async ({ browser }) => {
-  test.setTimeout(120_000 + hiddenDurations.reduce((sum, ms) => sum + ms + 30_000, 0));
+/** Exercise one browser lifecycle against a fresh private server and an attached shell. */
+async function exerciseBackgroundTab(browser: Browser, check: "idle" | "resume"): Promise<void> {
   const server: RealServer = await startRealServer({ latencyMs: Number(process.env.MOBILE_ONE_WAY_MS ?? 75), remoteListen: `127.0.0.1:${Number(process.env.TRACER_TEST_PORT ?? 4444) + 1001}` });
   const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 393, height: 852 }, isMobile: true, hasTouch: true });
   const page = await context.newPage();
   try {
-    const hiddenWork = await watchHiddenWork(page);
+    const hiddenWork = check === "idle" ? await watchHiddenWork(page) : undefined;
     const cdp = await context.newCDPSession(page);
     await cdp.send("Network.enable");
     await cdp.send("Performance.enable");
@@ -261,21 +261,28 @@ test("a background tab stays quiet and answers its first key promptly on return"
     // app work even when a browser would otherwise defer it during a real tab switch.
     await setVisibility(page, true);
     // sleep: Measure quiet after a fixed settle window so one-off visibility work cannot count as recurring work.
-    await page.waitForTimeout(HIDDEN_SETTLE_MS);
-    const beforeWork = await hiddenWork();
+    await page.waitForTimeout(check === "idle" ? HIDDEN_SETTLE_MS : 1000);
+    const beforeWork = await hiddenWork?.();
     const hidden = await sample("hidden");
-    const afterWork = await hiddenWork();
-    const activity = {
-      timers: afterWork.timers - beforeWork.timers,
-      idle: afterWork.idle - beforeWork.idle,
-      observers: afterWork.observers - beforeWork.observers,
-      frameRequests: afterWork.frameRequests - beforeWork.frameRequests,
-      frames: afterWork.frames - beforeWork.frames,
-      relayFrames: hidden.appIn + hidden.appOut + hidden.nativePingIn + hidden.nativePongOut,
-    };
-    console.log(`METRIC background_hidden_app_work ${JSON.stringify(activity)}`);
+    if (hiddenWork && beforeWork) {
+      const afterWork = await hiddenWork();
+      const activity = {
+        timers: afterWork.timers - beforeWork.timers,
+        idle: afterWork.idle - beforeWork.idle,
+        observers: afterWork.observers - beforeWork.observers,
+        frameRequests: afterWork.frameRequests - beforeWork.frameRequests,
+        frames: afterWork.frames - beforeWork.frames,
+        relayFrames: hidden.appIn + hidden.appOut + hidden.nativePingIn + hidden.nativePongOut,
+      };
+      console.log(`METRIC background_hidden_app_work ${JSON.stringify(activity)}`);
+      if (strict) {
+        expect(activity).toEqual({ timers: 0, idle: 0, observers: 0, frameRequests: 0, frames: 0, relayFrames: 0 });
+      }
+      return;
+    }
     if (strict) {
-      expect(activity).toEqual({ timers: 0, idle: 0, observers: 0, frameRequests: 0, frames: 0, relayFrames: 0 });
+      expect(hidden.appPingOut).toBe(0);
+      expect(hidden.appPingIn + hidden.nativePingIn).toBe(0);
     }
     await setVisibility(page, false);
     await page.waitForTimeout(1000);
@@ -315,4 +322,13 @@ test("a background tab stays quiet and answers its first key promptly on return"
     try { await context.close(); }
     finally { await server.dispose(); }
   }
+}
+
+test("a settled hidden tab has no recurring app work", async ({ browser }) => {
+  await exerciseBackgroundTab(browser, "idle");
+});
+
+test("a frozen background tab answers its first key promptly on return", async ({ browser }) => {
+  test.setTimeout(120_000 + hiddenDurations.reduce((sum, ms) => sum + ms + 30_000, 0));
+  await exerciseBackgroundTab(browser, "resume");
 });
