@@ -19,7 +19,7 @@
 //! the AI tool. Standard output carries protocol messages only.
 
 use crate::cli::api_actions::{Remote, RemoteFailure};
-use infraternal_plugin_api::{ActionDef, Effect, authority::Surface};
+use infraternal_plugin_api::{ActionDef, Effect, JsonSchema, authority::Surface};
 use serde_json::{Value, json};
 use std::{future::Future, process::ExitCode};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -37,6 +37,44 @@ const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
 /// The longest message line read. Inputs are an action's few fields.
 const MAX_MESSAGE: usize = 64 * 1024;
+
+/// Describe the JSON-RPC response lines this command writes to standard output.
+pub(crate) fn output_schema() -> JsonSchema {
+    let mut result = JsonSchema::empty_object().with_description("Method-specific response.");
+    result.additional_properties = Some(true);
+    let error = JsonSchema::object(
+        [
+            (
+                "code".to_owned(),
+                JsonSchema::integer("JSON-RPC error code."),
+            ),
+            ("message".to_owned(), JsonSchema::string("What went wrong.")),
+            (
+                "data".to_owned(),
+                JsonSchema::any("Optional error details."),
+            ),
+        ],
+        ["code".to_owned(), "message".to_owned()],
+    );
+    JsonSchema::object(
+        [
+            (
+                "jsonrpc".to_owned(),
+                JsonSchema::string("JSON-RPC version 2.0."),
+            ),
+            (
+                "id".to_owned(),
+                JsonSchema::any("Echoed request ID, or null for an invalid request."),
+            ),
+            ("result".to_owned(), result),
+            ("error".to_owned(), error),
+        ],
+        ["jsonrpc".to_owned(), "id".to_owned()],
+    )
+    .with_description(
+        "One JSON-RPC object per output line. Each reply carries a result or an error.",
+    )
+}
 
 /// The actions offered as tools: the same entries every other surface is built from.
 fn actions() -> Vec<ActionDef> {

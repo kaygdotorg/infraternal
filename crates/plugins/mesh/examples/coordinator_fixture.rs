@@ -114,6 +114,97 @@ async fn attach_all(
     }
     Ok(members)
 }
+
+/// Compile the route reported by the small-model fixture through the same store that feeds peers.
+async fn routed_policy(
+    service: &MeshService,
+    pool: &sqlx::SqlitePool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let store = service.dataplane();
+    let mut members = Vec::new();
+    for (index, name) in ["server", "fixture-router", "fixture-client"]
+        .into_iter()
+        .enumerate()
+    {
+        let (node, _) = store
+            .attach_named(
+                name,
+                PublicKey([u8::try_from(index + 1)?; 32]),
+                Some("127.0.0.1:18742".parse()?),
+                index == 0,
+                Some(name),
+            )
+            .await?;
+        store
+            .record_routes(node, Some(&[]))
+            .await
+            .map_err(|_| "fixture route capability refused")?;
+        members.push(node);
+    }
+    let router = members[1];
+    let client = members[2];
+    let network = "192.0.2.0/24";
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM mesh_state WHERE singleton=1")
+        .fetch_one(pool)
+        .await?;
+    service
+        .execute(
+            "owner",
+            "mesh.default.set",
+            &serde_json::to_vec(&json!({"default_policy":"Deny", "expected_revision":revision}))?,
+            1000,
+        )
+        .await
+        .map_err(|_| "fixture default policy refused")?;
+    store
+        .record_routes(router, Some(&[network.parse()?]))
+        .await
+        .map_err(|_| "fixture route advertisement refused")?;
+    let approved = service
+        .execute(
+            "owner",
+            "mesh.route.approve",
+            &serde_json::to_vec(
+                &json!({"node_id": router, "network": network, "masquerade":false}),
+            )?,
+            1000,
+        )
+        .await
+        .map_err(|_| "fixture route approval refused")?;
+    let route = approved["route_id"]
+        .as_u64()
+        .ok_or("fixture route has no ID")?;
+    let grant_name = "fixture-service-https";
+    service
+        .execute(
+            "owner",
+            "mesh.grant.create",
+            &serde_json::to_vec(&json!({
+                "name":grant_name, "from":{"Node":client}, "to":{"Network":route},
+                "both_ways":false, "ports":{"Ports":[{"protocol":"Tcp", "number":8443}]}
+            }))?,
+            1000,
+        )
+        .await
+        .map_err(|_| "fixture route grant refused")?;
+    let config = store
+        .config(client)
+        .await
+        .map_err(|_| "fixture policy compilation refused")?;
+    let peer = config
+        .peers
+        .get(&router)
+        .ok_or("fixture policy is missing its router")?;
+    println!(
+        "{}",
+        serde_json::to_string(&json!({
+            "owner":"fixture-owner", "source":"fixture-client", "router":"fixture-router",
+            "destination":"fixture-service", "address":"192.0.2.42", "grant":grant_name,
+            "default_policy":config.default_policy, "routes":peer.networks.through
+        }))?
+    );
+    Ok(())
+}
 /// Serve production-schema coordinator requests over stdin and return JSON responses.
 ///
 /// The optional arguments seed public-only peers and select a persistent SQLite
@@ -121,7 +212,13 @@ async fn attach_all(
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments = std::env::args().skip(1);
-    let extra_members_count: u64 = arguments.next().map_or(Ok(0), |value| value.parse())?;
+    let first = arguments.next();
+    let policy_only = first.as_deref() == Some("--routed-policy");
+    let extra_members_count: u64 = if policy_only {
+        0
+    } else {
+        first.map_or(Ok(0), |value| value.parse())?
+    };
     let state_path: Option<PathBuf> = arguments.next().map(PathBuf::from);
     let connect_options = state_path.map_or_else(
         || sqlx::sqlite::SqliteConnectOptions::new().in_memory(true),
@@ -140,6 +237,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     sqlx::query("INSERT OR IGNORE INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(&pool).await?;
     let service = MeshService::new(pool.clone());
+    if policy_only {
+        return routed_policy(&service, &pool).await;
+    }
     let store = service.dataplane();
     let mut members: Option<Vec<NodeId>> = None;
     let mut peer_identities: Option<Vec<Identity>> = None;

@@ -49,6 +49,7 @@ pub(crate) fn run_action(
 ) -> ExitCode {
     let definition = action;
     let command = definition.command.join(" ");
+    let accepts_state = definition.input_schema.properties.contains_key("state");
     let Some(action) = action.hosted else {
         return ExitCode::FAILURE;
     };
@@ -59,7 +60,12 @@ pub(crate) fn run_action(
     };
     let result = (|| {
         let mut action_exit = Exit::Ok;
-        let mut input = if arguments.get_flag("input_stdin") {
+        // Each component declares the shared options it accepts. Clap rejects
+        // lookups for options outside that command's schema.
+        let properties = &definition.input_schema.properties;
+        let reads_stdin =
+            properties.contains_key("input_stdin") && arguments.get_flag("input_stdin");
+        let mut input = if reads_stdin {
             let mut bytes = Vec::new();
             io::stdin()
                 .take((infraternal_plugin_api::MAX_ACTION_BYTES + 1) as u64)
@@ -73,8 +79,12 @@ pub(crate) fn run_action(
             json!({})
         };
         add_cli_values(definition, arguments, &mut input)?;
+        let explicit_state = accepts_state
+            .then(|| arguments.get_one::<String>("state"))
+            .flatten()
+            .map(PathBuf::from);
         let state = action_state(
-            arguments.get_one::<String>("state").map(PathBuf::from),
+            explicit_state,
             &infraternal_status::Roots::detect(),
             nix::unistd::Uid::effective().is_root(),
         )
@@ -105,7 +115,7 @@ pub(crate) fn run_action(
     })();
     match result {
         Ok(exit) => ExitCode::from(exit.code()),
-        Err(error) => refuse(json_output, &command, &error),
+        Err(error) => refuse(json_output, &command, accepts_state, &error),
     }
 }
 
@@ -176,7 +186,7 @@ fn component_error_result(command: &str, value: &Value) -> Option<(CommandResult
 mod tests;
 
 /// Say which of the possible causes it was, and the one thing to do about it.
-fn refuse(json_output: bool, command: &str, error: &io::Error) -> ExitCode {
+fn refuse(json_output: bool, command: &str, accepts_state: bool, error: &io::Error) -> ExitCode {
     let cause = error
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<Cause>());
@@ -184,7 +194,11 @@ fn refuse(json_output: bool, command: &str, error: &io::Error) -> ExitCode {
         (Some(Cause::NoRuntimeDirectory), _) => (
             "The infraternal agent's runtime directory could not be found.",
             "XDG_RUNTIME_DIR is not set, or it is not a private directory of this account.",
-            "Run this command in a login session of the account that runs the infraternal agent, or pass --state.",
+            if accepts_state {
+                "Run this command in a login session of the account that runs the infraternal agent, or pass --state."
+            } else {
+                "Run this command in a login session of the account that runs the infraternal agent."
+            },
             Exit::Unreachable,
         ),
         (Some(Cause::UntrustedSystemUnit), _) => (
@@ -284,7 +298,7 @@ pub(crate) fn add_cli_values(
                 .and_then(|value| serde_json::Number::from_f64(*value))
                 .map(Value::Number),
             JsonSchemaType::String => matches.get_one::<String>(name).map(|value| json!(value)),
-            JsonSchemaType::Object => matches
+            JsonSchemaType::Any | JsonSchemaType::Object => matches
                 .get_one::<String>(name)
                 .map(|value| parse_cli_value(schema, value))
                 .transpose()?,
@@ -307,6 +321,7 @@ pub(crate) fn add_cli_values(
     Ok(())
 }
 
+/// Parse an argument as its declared JSON value and reject the wrong top-level shape.
 fn parse_cli_value(schema: &JsonSchema, value: &str) -> io::Result<Value> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, Cause::BadInput);
     match schema.schema_type {
@@ -322,7 +337,7 @@ fn parse_cli_value(schema: &JsonSchema, value: &str) -> io::Result<Value> {
             .parse::<bool>()
             .map(Value::Bool)
             .map_err(|_| invalid()),
-        JsonSchemaType::Object | JsonSchemaType::Array => {
+        JsonSchemaType::Any | JsonSchemaType::Object | JsonSchemaType::Array => {
             let parsed: Value = serde_json::from_str(value).map_err(|_| invalid())?;
             let has_expected_shape = match schema.schema_type {
                 JsonSchemaType::Object => parsed.is_object(),

@@ -130,8 +130,11 @@ pub const CORE_API_ACTIONS: &[ActionDef] = &[
     },
     ActionDef {
         id: "sessions.list",
-        summary: "List terminal sessions.",
-        instructions: &["Read the current person's session snapshot."],
+        summary: "List your terminal sessions on the server.",
+        instructions: &[
+            "Read the current person's server session snapshot.",
+            "From a saved shell, run `infraternal sessions local --json` to list saved sessions on that machine.",
+        ],
         input: SchemaRef("Empty"),
         output: SchemaRef("sessions.snapshot"),
         permission: Permission::One("authenticated"),

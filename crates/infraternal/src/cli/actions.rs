@@ -268,13 +268,15 @@ fn mcp_action() -> ActionDefinition {
         "Offer infraternal's actions to an AI tool as an MCP server.",
         "Use this as the command an AI tool starts to manage a signed-in server.",
         [
-            "Sign in first: infraternal sign-in <server> --scope settings:write --scope mesh:write; leave out the scopes the tool should not have.",
+            "Sign in with the scopes your tools need. Server update status needs `settings:read`.",
             "Set the AI tool to start infraternal mcp as its MCP server over standard input and output. Add --server when this machine is signed in to more than one.",
             "Each tool is one action: the server's updates and the publish node assignment. The server checks the key and records every call.",
+            r#"For a read-only example, send one JSON object per line to `infraternal mcp`. Discover tools with `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`."#,
+            r#"Read update status with `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"release_update_status","arguments":{}}}`."#,
             "Inside its approved scopes a key needs no passkey tap; a missing scope is named in the tool's answer.",
         ],
         JsonSchema::empty_object(),
-        JsonSchema::command_result(),
+        crate::mcp::output_schema(),
         ActionContract::new(
             ActionTarget::Global,
             ActionEffect::Write,
@@ -1022,6 +1024,7 @@ fn up_system_action() -> ActionDefinition {
     .hidden()
 }
 
+/// Register skill discovery and the optional command path whose instructions it prints.
 fn skill_action() -> ActionDefinition {
     ActionDefinition::new(
         ["skill"],
@@ -1042,6 +1045,7 @@ fn skill_action() -> ActionDefinition {
         ),
     )
     .with_cli_handler(CliHandler::Skill)
+    .with_cli_positionals(["command"])
     .with_example("skill status", "Print the generated skill for status.")
 }
 
