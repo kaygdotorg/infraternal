@@ -118,6 +118,10 @@
 .sh-root .ui-window-action { width: var(--sh-icon-button); height: var(--sh-icon-button); }
 .sh-root :is(.ui-window-action, .ui-window-mark) svg.is-line, .sh-root .ui-window-action svg { width: var(--sh-icon); height: var(--sh-icon); stroke-width: var(--sh-stroke); }
 :root[data-shell-type] .ui-window-menu-item svg { stroke-width: var(--sh-stroke); }
+/* A row with a second line is a two-line row like every other list: the same height token, the stack gap between its lines, and room above and
+   below its words that the next row's words do not crowd (J1752: "Online" stood tight on "Copy link"). */
+:root[data-shell-type] .ui-window-menu-item.has-detail { min-height: var(--sh-row-two); padding-block: var(--sh-space-8); }
+:root[data-shell-type] .ui-window-menu-item.has-detail > span { gap: var(--sh-gap-stack); }
 /* A breadcrumb's parent stays in narrow headers (the product hides only a terminal's user name there). */
 .sh-root .ui-window-user[data-parent] { display: inline; white-space: pre; min-width: 0; }
 :root[data-shell-type] :is(h1, h2, h3, .group-label, .ui-ts-title, .ui-kv-group, .ui-sidebar-card-header, .sh-block-workspaces .bm-head) { font-family: var(--sh-heading-font, var(--font-ui)); }
@@ -255,16 +259,18 @@
 .sh-root[data-phone] .sh-body:has(> .sh-h1[hidden]) { --sh-clear: max(var(--sh-space-16), env(safe-area-inset-top)); }
 .sh-root[data-phone] .sh-h1 { padding-top: max(var(--sh-space-16), env(safe-area-inset-top)); }
 .sh-root[data-phone] .sh-body > .sh-content { padding-bottom: calc(var(--sh-dock-height, 8rem) + var(--sh-space-8)); }
-.sh-root[data-phone] .sh-sidebar { position: absolute; z-index: var(--z-sidebar); inset: 0; visibility: hidden; transform: translateX(-100%); padding-top: max(var(--sh-sidebar-pad), env(safe-area-inset-top)); transition: transform var(--t-panel) var(--ease-drawer), visibility 0s linear var(--t-panel); }
+/* The sidebar is a slide-over panel over the page it came from (owner, 2026-12-04: "not a separate full page"): a panel as wide as the
+   screen less a strip of the page (--sh-panel-peek), never wider than --sh-panel-max, over a dimmed scrim that closes it on a tap.
+   The page stays where it is; nothing is pushed aside. */
+.sh-root[data-phone] .sh-sidebar { position: absolute; z-index: var(--z-sidebar); inset: 0 auto 0 0; width: min(calc(100% - var(--sh-panel-peek)), var(--sh-panel-max)); border-right: 1px solid var(--sh-line); background: color-mix(in oklab, var(--bg) 88%, transparent); -webkit-backdrop-filter: blur(var(--sh-bar-blur)); backdrop-filter: blur(var(--sh-bar-blur)); visibility: hidden; transform: translateX(-100%); padding-top: max(var(--sh-sidebar-pad), env(safe-area-inset-top)); transition: transform var(--t-panel) var(--ease-drawer), visibility 0s linear var(--t-panel); }
 .sh-root[data-phone-sidebar] .sh-sidebar { visibility: visible; transform: none; transition: transform var(--t-panel) var(--ease-drawer); }
-/* The open sidebar pushes the page and the bar aside, so nothing is covered. */
-.sh-root[data-phone] :is(.sh-main, .sh-dock) { transition: transform var(--t-panel) var(--ease-drawer); }
-.sh-root[data-phone-sidebar] :is(.sh-main, .sh-dock) { transform: translateX(100%); }
+.sh-root[data-phone]::after { content: ""; position: absolute; z-index: calc(var(--z-sidebar) - 1); inset: 0; background: color-mix(in oklab, #000 38%, transparent); opacity: 0; pointer-events: none; transition: opacity var(--t-panel) var(--ease-out); }
+.sh-root[data-phone-sidebar]::after { opacity: 1; pointer-events: auto; }
 .sh-root[data-phone] .sh-sidebar-title { display: block; padding: var(--sh-title-gap) var(--sh-space-8) 0; }
 /* The title says the section, so its head is only for the tree's own structure. */
 .sh-root[data-phone] .sh-tree .bm-head { position: absolute; visibility: hidden; height: 0; overflow: hidden; }
 .sh-root[data-phone] :is(.sh-sidebar-edge, .sh-sidebar-open, .sh-tree .bm-marker) { display: none; }
-@media (prefers-reduced-motion: reduce) { .sh-root[data-phone] :is(.sh-sidebar, .sh-main, .sh-dock) { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .sh-root[data-phone] :is(.sh-sidebar, .sh-main, .sh-dock), .sh-root[data-phone]::after { transition: none; } }
 
 .sh-main { position: relative; min-inline-size: 0; min-block-size: 0; }
 .sh-root[data-phone] :is(.sh-content, .sh-live-body) { overscroll-behavior-x: none; }

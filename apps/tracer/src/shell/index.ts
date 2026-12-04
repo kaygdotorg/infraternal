@@ -577,6 +577,9 @@ export function mountShell(options: ShellOptions): Shell {
     if (sidebarOpen && triggeredByKeyboard()) sidebar.focus();
   };
 
+  // A tap on the dimmed page beside the slide-over closes it. The scrim is the root's own pseudo-element, so that tap lands on the root itself.
+  root.addEventListener("click", (event) => { if (narrow.matches && sidebarOpen && event.target === root) { sidebarOpen = false; syncSidebar(); } }, { signal });
+
   const sidebar = createShellSidebar({
     shell: root, core, ...(options.person ? { person: options.person } : {}),
     phone: () => narrow.matches,

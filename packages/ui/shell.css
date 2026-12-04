@@ -92,7 +92,8 @@
 .ui-accent-options button[aria-pressed="true"] { border-color: var(--accent) !important; box-shadow: 0 0 0 1px var(--accent); }
 .ui-accent-swatch::before { content: ""; inline-size: 1.125rem; block-size: 1.125rem; border-radius: 50%; background: var(--swatch); }
 .ui-accent-custom input[type="color"] { inline-size: 1.75rem; block-size: 1.75rem; padding: 0; border: 0; background: transparent; cursor: pointer; }
-.ui-accent-check { display: block; margin-block-start: var(--sh-space-8, 0.5rem); color: var(--ui-text-secondary); font: var(--sh-type-detail, var(--ui-type-label)); }
+.ui-accent-check { display: block; color: var(--ui-text-secondary); font: var(--sh-type-detail, var(--ui-type-label)); }
+.ui-accent-check:not(:empty) { margin-block-start: var(--sh-space-8, 0.5rem); }
 .ui-accent-check[data-low-contrast] { color: var(--warn); }
 
 /* ---- Select (select.ts, from the J1472 study) ------------------------------------------------------------------- */
@@ -133,16 +134,18 @@
 @property --ui-edge-bottom { syntax: "<length>"; inherits: false; initial-value: 0px; }
 @property --ui-edge-bottom-run { syntax: "<length>"; inherits: false; initial-value: 0px; }
 /* ---- Edge (edge.ts): content under something fixed blurs more the nearer it is; no band, no line ----------------- */
-.ui-edge { --ui-edge-blur: 14px; --ui-edge-wash: 78%; position: absolute; z-index: var(--z-content); visibility: hidden; pointer-events: none; }
+.ui-edge { --ui-edge-blur: 12px; --ui-edge-wash: 64%; position: absolute; z-index: var(--z-content); visibility: hidden; pointer-events: none; }
 .ui-edge[data-on] { visibility: visible; }
 /* Three layers: each blurs more over a shorter strip. A mask fades each one out, so their sum has no step. */
 .ui-edge > i { position: absolute; inset: 0; -webkit-mask-image: linear-gradient(var(--ui-edge-way, to top), transparent var(--ui-edge-from), #000 var(--ui-edge-to)); mask-image: linear-gradient(var(--ui-edge-way, to top), transparent var(--ui-edge-from), #000 var(--ui-edge-to)); -webkit-backdrop-filter: blur(var(--ui-edge-step)); backdrop-filter: blur(var(--ui-edge-step)); }
-/* The first fifth of the run, at the edge's far end, stays sharp, so a line that stands just clear of the edge is read whole. */
-.ui-edge > i:nth-child(1) { --ui-edge-step: calc(var(--ui-edge-blur) / 7); --ui-edge-from: calc(var(--ui-edge-run) * 0.2); --ui-edge-to: var(--ui-edge-run); }
-.ui-edge > i:nth-child(2) { --ui-edge-step: calc(var(--ui-edge-blur) / 3); --ui-edge-from: calc(var(--ui-edge-run) * 0.5); --ui-edge-to: calc(var(--ui-edge-run) * 1.2); }
-.ui-edge > i:nth-child(3) { --ui-edge-step: var(--ui-edge-blur); --ui-edge-from: calc(var(--ui-edge-run) * 0.85); --ui-edge-to: calc(var(--ui-edge-run) * 1.7); }
+/* The first fifth of the run, at the edge's far end, stays sharp, so a line that stands just clear of the edge is read whole. The ramp is
+   gentle (owner, 2026-12-04: "it progresses too hard too fast"): each layer is a smaller step of the one above (1/12, 1/4 and the full
+   blur), and each takes a longer way to reach its strength, so the blur grows over about twice the old distance. */
+.ui-edge > i:nth-child(1) { --ui-edge-step: calc(var(--ui-edge-blur) / 12); --ui-edge-from: calc(var(--ui-edge-run) * 0.2); --ui-edge-to: calc(var(--ui-edge-run) * 1.1); }
+.ui-edge > i:nth-child(2) { --ui-edge-step: calc(var(--ui-edge-blur) / 4); --ui-edge-from: calc(var(--ui-edge-run) * 0.55); --ui-edge-to: calc(var(--ui-edge-run) * 1.6); }
+.ui-edge > i:nth-child(3) { --ui-edge-step: var(--ui-edge-blur); --ui-edge-from: calc(var(--ui-edge-run) * 1); --ui-edge-to: calc(var(--ui-edge-run) * 2.4); }
 /* The wash of the page colour, strongest at the screen's edge and gone where the edge ends. */
-.ui-edge::after { content: ""; position: absolute; inset: 0; background: linear-gradient(var(--ui-edge-way, to top), transparent 0, color-mix(in oklab, var(--bg) calc(var(--ui-edge-wash) * 0.55), transparent) var(--ui-edge-run), color-mix(in oklab, var(--bg) var(--ui-edge-wash), transparent) 100%); }
+.ui-edge::after { content: ""; position: absolute; inset: 0; background: linear-gradient(var(--ui-edge-way, to top), transparent 0, color-mix(in oklab, var(--bg) calc(var(--ui-edge-wash) * 0.4), transparent) var(--ui-edge-run), color-mix(in oklab, var(--bg) var(--ui-edge-wash), transparent) 100%); }
 .ui-edge[data-side="bottom"] { --ui-edge-way: to bottom; }
 /* In place of the blur, a soft fade of the content itself: for reduced transparency, and for a device that cannot keep
    its frame rate with the blur on (edge.ts sets data-edge="fade"). Never a solid band. */
