@@ -128,7 +128,8 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     open: (target, where) => shell?.open(target, where),
     refreshNavigation: () => shell?.refreshNavigation(),
     phoneBar: {
-      choices: registry.sections().filter((id) => id !== "settings").map((id) => ({ id, title: sectionLabel(id) })),
+      // Only places that have a live entry in the shell can be in the bar, so only those are offered.
+      get choices() { return (shell?.sections() ?? []).filter(({ id }) => id !== "settings").map(({ id, label }) => ({ id, title: label })); },
       defaults: defaultTabs,
       get: () => tabs,
       set(next) { tabs = [...next]; writeLocal("tracer.shell.phone-tabs", tabs.join(",")); for (const redraw of tabListeners) redraw(); },
@@ -202,7 +203,11 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     ...mounted,
     isTerminal: (target) => Boolean(target.closest(".terminal-host")),
     search: () => core.showPalette(),
-    sections: () => mounted.sections().filter((section) => section.id === "settings" || tabs.includes(section.id)),
+    // The bar shows the Visible places in the order the user set, and Settings beside them.
+    sections: () => {
+      const all = mounted.sections();
+      return [...tabs.flatMap((id) => all.filter((section) => section.id === id)), ...all.filter((section) => section.id === "settings")];
+    },
     get quickTerminal() { return quick?.available() ? () => quick?.toggle("pointer") : undefined; },
     menuItems() {
       const machine = machineRow();

@@ -92,32 +92,59 @@ function mountWindowEdges(body: HTMLElement, edges: NonNullable<SettingsDependen
   return () => { row.dispose(); group.root.remove(); };
 }
 
-/** Offers only sections this phone bar can open. The last four choices fit beside Settings. */
+/** The most tabs the phone's bar shows beside Settings. */
+const MAX_TABS = 4;
+
+/**
+ * The phone's tab bar as two lists, Visible and Hidden (owner, 2026-12-04). A switch moves a place between them; dragging a row does too, and
+ * inside Visible it also sets the order the bar shows. Visible holds at most {@link MAX_TABS}: a fifth never drops another silently, the change
+ * is refused with one plain line that names a tab to turn off first. Offers only sections this phone bar can open. Built on the shared grouped
+ * list (switch rows and touch or mouse drag live there); this function only decides what a move means.
+ */
 function mountPhoneTabs(body: HTMLElement, bar: NonNullable<SettingsDependencies["phoneBar"]>): () => void {
-  const group = createInsetGroup();
-  group.root.prepend(settingsHeading("In the tab bar"));
-  const rows = bar.choices.map(({ id, title }) => {
-    const row = createSettingRow({
-      id: `tab-${id}`, title, explain: "", layout: "inline", value: bar.get().includes(id),
-      spec: { kind: "switch", default: bar.defaults.includes(id) },
-      onSave(on) {
-        const others = bar.get().filter((tab) => tab !== id);
-        bar.set(on === true ? [...others, id].slice(-4) : others);
-        sync();
-      },
-    });
-    row.root.classList.add("ui-list-tint");
-    group.card.append(row.root);
-    return { id, row };
-  });
-  /** A fifth selection removes the oldest one in every open Tab bar window. */
-  const sync = (): void => {
-    const tabs = bar.get();
-    for (const { id, row } of rows) row.set(tabs.includes(id));
+  const titles = (): Map<string, string> => new Map(bar.choices.map(({ id, title }) => [id, title] as const));
+  const visible = (): string[] => bar.get().filter((id, index, all) => titles().has(id) && all.indexOf(id) === index).slice(0, MAX_TABS);
+  /** The one plain line that says why a change was refused; empty when the last change went through. */
+  const note = document.createElement("div");
+  note.className = "ui-grouped-empty";
+  note.setAttribute("role", "status");
+  note.hidden = true;
+  const say = (line: string): void => { note.textContent = line; note.hidden = line === ""; };
+  const full = (): void => {
+    const last = visible().at(-1);
+    say(`Visible is full. Turn off ${last ? titles().get(last) : "a tab"} first.`);
   };
-  const off = bar.onChange?.(sync);
-  body.append(group.root);
-  return () => { off?.(); for (const { row } of rows) row.dispose(); group.root.remove(); };
+  const list = createGroupedList({
+    label: "Tab bar", stage: body, onSelect() {},
+    onToggle(id, on) {
+      const now = visible();
+      if (on && now.length >= MAX_TABS) { full(); return false; }
+      say("");
+      bar.set(on ? [...now, id] : now.filter((tab) => tab !== id));
+    },
+    onReorder(id, { group, index }) {
+      const now = visible();
+      const rest = now.filter((tab) => tab !== id);
+      if (group === "hidden") { say(""); bar.set(rest); return; }
+      if (!now.includes(id) && rest.length >= MAX_TABS) { full(); return; }
+      say("");
+      bar.set([...rest.slice(0, index), id, ...rest.slice(index)]);
+    },
+  });
+  const draw = (): void => {
+    const shown = visible();
+    const names = titles();
+    const item = (id: string) => ({ id, title: names.get(id) ?? id, toggle: { on: shown.includes(id), label: `Show ${names.get(id) ?? id} in the tab bar` } });
+    const hidden = bar.choices.map(({ id }) => id).filter((id) => !shown.includes(id));
+    list.set([
+      { id: "visible", heading: "Visible", items: shown.map(item), empty: "No place is visible. Settings stays." },
+      { id: "hidden", heading: "Hidden", items: hidden.map(item), empty: "Every place is visible." },
+    ], list.selected || shown[0] || hidden[0] || "");
+  };
+  const off = bar.onChange?.(draw);
+  draw();
+  body.append(note, list.root);
+  return () => { off?.(); list.dispose(); note.remove(); };
 }
 
 /** Mounts supported Settings targets and publishes the same targets to the command palette. */

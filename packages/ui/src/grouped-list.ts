@@ -12,9 +12,16 @@
  * - the list keeps one tab stop: the selected row.
  *
  * `set` redraws; rows are matched by id, so focus and the open menu survive a refresh that keeps a row.
+ *
+ * Two opt-in extras serve lists the user arranges (the phone's tab bar):
+ * - `toggle` on an item adds a switch at the row's end and `onToggle` hears it; returning `false` refuses the change and the switch goes back;
+ * - `onReorder` lets a row be dragged to another place, in its own group or into another. A mouse starts after a few pixels; a finger starts
+ *   after a still press of {@link HOLD} ms, so a scroll is never taken for a drag. The list only reports where the row was dropped; the owner
+ *   changes its data and calls `set`. A press holds a timer only while it lasts: nothing runs when the list is idle.
  */
 import { createInsetGroup } from "./inset-group";
 import { attachRowMenu, type RowAction, type RowMenu } from "./row-menu";
+import { enhanceSwitch } from "./switch";
 
 /** One row. `icon` is inner SVG markup on the shared 24 px grid; `mark` is ready-made markup (a host mark). */
 export interface ListItem {
@@ -28,6 +35,8 @@ export interface ListItem {
   mark?: string;
   /** A small status badge on the icon; the words for it belong in `detail` or `trailing`, never colour alone. */
   tone?: "ok" | "warn" | "danger" | "off";
+  /** A switch at the end of the row. `label` is what it says to assistive technology ("Show Docs in the tab bar"). */
+  toggle?: { on: boolean; label: string };
 }
 
 /** Rows that share a heading; a group without a heading is a plain card. */
@@ -35,6 +44,8 @@ export interface ListGroup {
   id: string;
   heading?: string;
   items: readonly ListItem[];
+  /** A quiet line shown while the group has no rows. It also gives a dragged row somewhere to land. */
+  empty?: string;
 }
 
 /** What a list tells its owner. */
@@ -61,6 +72,10 @@ export interface GroupedListOptions {
   swipeEdge?: number;
   /** A mouse press that moved far enough to be a drag of the row (touch uses the long-press menu instead). */
   onDragStart?(id: string, label: string, event: PointerEvent): void;
+  /** A row's switch changed. Return `false` to refuse; the switch then returns to its old state. */
+  onToggle?(id: string, on: boolean): boolean | void;
+  /** A row was dropped at `index` among the rows of `group` (not counting the dragged row). The owner updates its data and calls `set`. */
+  onReorder?(id: string, to: { group: string; index: number }): void;
 }
 
 /** A built list. */
@@ -77,6 +92,10 @@ export interface GroupedList {
 
 /** Travel before a mouse press on a row becomes a drag. */
 const DRAG_SLOP = 6;
+/** A still finger-press this long (ms) picks a row up for `onReorder`; moving before it means the user is scrolling. */
+export const HOLD = 250;
+/** How far a finger may drift during the hold before the press is a scroll instead. */
+const HOLD_SLOP = 10;
 
 /** Builds a list; the caller mounts `root` and fills it with `set`. */
 export function createGroupedList(options: GroupedListOptions): GroupedList {
@@ -141,8 +160,114 @@ export function createGroupedList(options: GroupedListOptions): GroupedList {
     leaf.append(text);
     if (item.trailing) { const trailing = document.createElement("span"); trailing.className = "ui-grouped-trailing"; trailing.textContent = item.trailing; leaf.append(trailing); }
     row.append(leaf);
+    if (item.toggle) {
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = item.toggle.on;
+      input.setAttribute("aria-label", item.toggle.label);
+      enhanceSwitch(input);
+      row.dataset.toggle = "";
+      row.append(input);
+    }
     return row;
   };
+
+  root.addEventListener("change", (event) => {
+    const input = event.target as HTMLInputElement;
+    const row = input.closest<HTMLElement>(".ui-grouped-row");
+    if (!row?.dataset.id || !input.classList.contains("ui-switch")) return;
+    if (options.onToggle?.(row.dataset.id, input.checked) === false) {
+      input.checked = !input.checked;
+      input.setAttribute("aria-checked", String(input.checked));
+    }
+  }, { signal });
+
+  // ---- reorder by drag ---------------------------------------------------------------------------------------------------
+  let swallowClickUntil = 0;
+  let dragging = false;
+  /** The place under a pointer height: the group, and how many other rows lie above it. Falls to the nearest group in a gap. */
+  const placeAt = (y: number, dragged: HTMLElement): { section: HTMLElement; index: number; others: HTMLElement[] } | undefined => {
+    const sections = [...root.children].filter((child): child is HTMLElement => child instanceof HTMLElement && child.dataset.group !== undefined);
+    let best: HTMLElement | undefined, distance = Infinity;
+    for (const section of sections) {
+      const box = section.getBoundingClientRect();
+      const gap = y < box.top ? box.top - y : y > box.bottom ? y - box.bottom : 0;
+      if (gap < distance) { distance = gap; best = section; }
+    }
+    if (!best) return undefined;
+    const others = [...best.querySelectorAll<HTMLElement>(".ui-grouped-row")].filter((row) => row !== dragged);
+    const index = others.filter((row) => { const box = row.getBoundingClientRect(); return box.top + box.height / 2 < y; }).length;
+    return { section: best, index, others };
+  };
+  const clearMarks = (): void => {
+    for (const mark of root.querySelectorAll("[data-drop],[data-drop-into]")) { mark.removeAttribute("data-drop"); mark.removeAttribute("data-drop-into"); }
+  };
+  const mark = (place: NonNullable<ReturnType<typeof placeAt>>): void => {
+    clearMarks();
+    const { others, index, section } = place;
+    if (others.length === 0) section.dataset.dropInto = "";
+    else if (index < others.length) others[index]!.dataset.drop = "before";
+    else others[others.length - 1]!.dataset.drop = "after";
+  };
+  /** Starts the drag of `row` from the press `down` and follows the pointer until it lifts. */
+  const lift = (row: HTMLElement, down: PointerEvent): void => {
+    dragging = true;
+    root.dataset.reordering = "";
+    row.dataset.dragging = "";
+    try { root.setPointerCapture(down.pointerId); } catch { /* the press already ended */ }
+    const stop = new AbortController();
+    const finish = (drop: boolean, lastY: number): void => {
+      stop.abort();
+      const place = drop ? placeAt(lastY, row) : undefined;
+      clearMarks();
+      delete row.dataset.dragging;
+      row.style.removeProperty("transform");
+      delete root.dataset.reordering;
+      dragging = false;
+      swallowClickUntil = performance.now() + 400;
+      if (place && row.dataset.id) options.onReorder!(row.dataset.id, { group: place.section.dataset.group ?? "", index: place.index });
+    };
+    let y = down.clientY;
+    root.addEventListener("pointermove", (move) => {
+      y = move.clientY;
+      row.style.transform = `translateY(${move.clientY - down.clientY}px)`;
+      const place = placeAt(y, row);
+      if (place) mark(place);
+    }, { signal: stop.signal });
+    root.addEventListener("pointerup", () => finish(true, y), { signal: stop.signal });
+    root.addEventListener("pointercancel", () => finish(false, y), { signal: stop.signal });
+    root.addEventListener("lostpointercapture", () => { if (dragging) finish(false, y); }, { signal: stop.signal });
+    window.addEventListener("keydown", (key) => { if (key.key === "Escape") finish(false, y); }, { signal: stop.signal });
+  };
+  if (options.onReorder) {
+    // A held finger must not scroll the page once the row is picked up; the browser decides that at the first move, so it is stopped here.
+    root.addEventListener("touchmove", (event) => { if (dragging) event.preventDefault(); }, { signal, passive: false });
+    root.addEventListener("click", (event) => { if (performance.now() < swallowClickUntil) { event.stopPropagation(); event.preventDefault(); } }, { signal, capture: true });
+    root.addEventListener("contextmenu", (event) => { if (dragging || performance.now() < swallowClickUntil) event.preventDefault(); }, { signal });
+    root.addEventListener("pointerdown", (down) => {
+      if (down.button !== 0 || dragging) return;
+      const target = down.target as Element;
+      const row = target.closest<HTMLElement>(".ui-grouped-row");
+      if (!row?.dataset.id || target.closest(".ui-switch")) return;
+      const stop = new AbortController();
+      const end = (): void => { stop.abort(); window.clearTimeout(timer); };
+      let timer = 0;
+      if (down.pointerType === "mouse") {
+        window.addEventListener("pointermove", (move) => {
+          if (Math.hypot(move.clientX - down.clientX, move.clientY - down.clientY) < DRAG_SLOP) return;
+          end();
+          lift(row, down);
+        }, { signal: stop.signal });
+      } else {
+        timer = window.setTimeout(() => { end(); lift(row, down); }, HOLD);
+        window.addEventListener("pointermove", (move) => {
+          if (Math.hypot(move.clientX - down.clientX, move.clientY - down.clientY) > HOLD_SLOP) end();
+        }, { signal: stop.signal });
+      }
+      window.addEventListener("pointerup", end, { signal: stop.signal });
+      window.addEventListener("pointercancel", end, { signal: stop.signal });
+    }, { signal });
+  }
 
   root.addEventListener("click", (event) => {
     const row = (event.target as Element).closest<HTMLElement>(".ui-grouped-row");
@@ -235,8 +360,15 @@ export function createGroupedList(options: GroupedListOptions): GroupedList {
         const focused = root.contains(document.activeElement) ? (document.activeElement as Element).closest<HTMLElement>(".ui-grouped-row")?.dataset.id : undefined;
         root.replaceChildren(...groups.map((group) => {
           const { root: section, card } = createInsetGroup(group.heading);
+          section.dataset.group = group.id;
           card.setAttribute("role", "presentation");
           card.append(...group.items.map(build));
+          if (group.items.length === 0 && group.empty) {
+            const empty = document.createElement("div");
+            empty.className = "ui-grouped-empty";
+            empty.textContent = group.empty;
+            card.append(empty);
+          }
           return section;
         }));
         if (focused) { const row = rowOf(focused); if (row) leafOf(row).focus({ preventScroll: true }); }
