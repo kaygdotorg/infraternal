@@ -9,6 +9,7 @@
  */
 import { expect, test, type Page } from "playwright/test";
 
+/** The shared grouped list that holds the Visible and Hidden sections. */
 const LIST = ".ui-grouped-list[aria-label='Tab bar']";
 
 /** Opens the Tab bar page on a phone. `fresh` forgets earlier choices; a reload keeps them. */
@@ -41,7 +42,9 @@ const rowIds = (page: Page, group: "visible" | "hidden") =>
 const barIds = (page: Page) =>
   page.locator(".sh-tabbar [data-tab]").evaluateAll((tabs) => tabs.map((tab) => (tab as HTMLElement).dataset.tab!).filter((id) => id !== "settings"));
 
+/** The switch on the row of place `id`. */
 const switchOf = (page: Page, id: string) => page.locator(`${LIST} .ui-grouped-row[data-id='${id}'] .ui-switch`);
+/** The one plain line that says a change was refused; absent when none is shown. */
 const line = (page: Page) => page.locator("[role='status'].ui-grouped-empty:not([hidden])");
 
 /** Presses a row with a finger, holds `holdMs`, moves to `toY` and lifts. */
