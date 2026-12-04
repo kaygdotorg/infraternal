@@ -1460,14 +1460,45 @@ def packet_count(namespace: str, table: str) -> int:
                for expr in item.get("rule", {}).get("expr", []) if "counter" in expr)
 
 
+def ungranted_services_blocked(topology: Topology, target: str) -> bool:
+    """Bind both listeners before showing that the port-only peer cannot reach them."""
+    for protocol in ("tcp", "udp"):
+        probe = FlowProbe(topology, target, protocol, 18231)
+        try:
+            if probe.first_after(time.monotonic(), 0.6) is not None:
+                return False
+        finally:
+            probe.stop()
+    return True
+
+
 def flow_cut(topology: Topology, members: list, pingers: list[Pinger], target: str, case: str) -> dict:
     """Cut a running flow without opening a new socket or sending an echo request."""
     protocol = "udp" if case in {"active-udp-cut", "cut-before-first-check"} else "tcp"
-    port = 5211 if case == "port-only-tcp-cut" else 18231
+    port_only = case == "port-only-tcp-cut"
+    port = 5211 if port_only else 18231
+    if port_only:
+        apply_nft(topology.nodes["A"], """table ip port_only_echo {
+            chain input {
+                type filter hook input priority 300; policy accept;
+                icmp type echo-reply icmp id 0x4966 icmp sequence 0 ip length 40 @th,64,32 0x49666470 counter
+            }
+        }""")
     flow = FlowProbe(topology, target, protocol, port)
     pingers.append(flow)
     assert flow.first_after(time.monotonic(), 3) is not None, "flow did not establish before cut"
     assert not any(relay_status(member).get("relayed") for member in members)
+    checks = 0
+    denied_direct = None
+    if port_only:
+        until = time.monotonic() + 2
+        while time.monotonic() < until:
+            checks = packet_count(topology.nodes["A"], "port_only_echo")
+            if checks > 0:
+                break
+            # sleep: wait for the monitor's first reply before testing the denied services.
+            time.sleep(0.05)
+        denied_direct = ungranted_services_blocked(topology, target)
     started = time.monotonic()
     installed = block_direct(topology, ("A",), case)
     blocked_checks = 0
@@ -1479,10 +1510,13 @@ def flow_cut(topology: Topology, members: list, pingers: list[Pinger], target: s
     wake_at = [None, None]
     replies, notices = wait_for_relay(members, [flow], installed, case, wake_at)
     first = replies[0]
+    denied_relay = ungranted_services_blocked(topology, target) if port_only and first is not None else None
     via = [next((pair.get("via") for pair in relay_status(member).get("relayed", [])), None)
            for member in members]
     return {"case": case, "via": via, "control_wakes": notices,
             "blocked_checks_before_cut": blocked_checks,
+            "port_only_checks": checks, "services_blocked_direct": denied_direct,
+            "services_blocked_relay": denied_relay,
             "blocked_direct_packets": blocked_direct_packets(topology, ("A",)),
             "first_wake_ms": round((wake_at[0] - started) * 1000, 3) if wake_at[0] is not None else None,
             "first_reply_ms": round((installed - started + first) * 1000, 3) if first is not None else None}
@@ -2179,6 +2213,9 @@ def outer(args: argparse.Namespace) -> int:
             and (args.direct_case != "coordinator-resumes" or sum(cut["control_wakes"]) >= 2)
             and (args.direct_case not in {"established-tcp-cut", "port-only-tcp-cut"}
                  or cut.get("first_wake_ms") is not None and cut["first_wake_ms"] < 2_000)
+            and (args.direct_case != "port-only-tcp-cut" or
+                 cut.get("port_only_checks", 0) > 0 and cut.get("services_blocked_direct")
+                 and cut.get("services_blocked_relay"))
         ]
         spread = {"min_ms": min(recovered, default=None), "p50_ms": percentile(recovered, 0.5),
                   "p95_ms": percentile(recovered, 0.95), "max_ms": max(recovered, default=None)}

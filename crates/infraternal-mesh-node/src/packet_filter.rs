@@ -601,6 +601,10 @@ impl PacketFilter {
             return false;
         };
         let peer = &policy.peers[peer_index];
+        #[cfg(feature = "relay")]
+        if let Some(kind) = crate::link_check::kind(packet) {
+            return peer.check_link_echo(&policy, parsed.key, direction, kind, now);
+        }
         let peer_id = peer.node;
         // Checked before the peer's flow cell is looked up: a stateless message never touches
         // flow state, so it must not create a cell either.
@@ -1483,6 +1487,12 @@ struct PeerAccess {
     ipv6: Ipv6Addr,
     inbound: TrafficPolicy,
     outbound: TrafficPolicy,
+    /// The installed peer has an application or routed grant in at least one direction.
+    #[cfg(feature = "relay")]
+    link_check_allowed: bool,
+    /// One timestamp per request and reply direction. Allocate only after a check arrives.
+    #[cfg(feature = "relay")]
+    link_check_next: OnceLock<Arc<Mutex<[Option<Instant>; 4]>>>,
     access_ssh: Option<bool>,
     /// Networks behind this peer that this node may start into, with the grant (D197 M3).
     through: Vec<(Network, TrafficPolicy)>,
@@ -1504,6 +1514,10 @@ impl PeerAccess {
             ipv6: policy.peer.addresses.ipv6,
             inbound: policy.inbound.clone(),
             outbound: policy.outbound.clone(),
+            #[cfg(feature = "relay")]
+            link_check_allowed: policy.has_network_access(),
+            #[cfg(feature = "relay")]
+            link_check_next: OnceLock::new(),
             access_ssh: policy.access_ssh,
             through: policy
                 .networks
@@ -1521,6 +1535,40 @@ impl PeerAccess {
                 .collect(),
             flows: OnceLock::new(),
         }
+    }
+
+    /// Admit only the fixed-size echo between the exact node addresses. The exception
+    /// does not allocate a flow and cannot authorize related ICMP or a service port.
+    #[cfg(feature = "relay")]
+    fn check_link_echo(
+        &self,
+        policy: &CompiledPolicy,
+        key: FlowKey,
+        direction: Direction,
+        kind: crate::link_check::Kind,
+        now: Instant,
+    ) -> bool {
+        if !self.link_check_allowed
+            || !matches!(policy.route_access(self, key, direction), RouteAccess::Host)
+        {
+            return false;
+        }
+        let slot = match (direction, kind) {
+            (Direction::HostToMesh, crate::link_check::Kind::Request) => 0,
+            (Direction::HostToMesh, crate::link_check::Kind::Reply) => 1,
+            (Direction::MeshToHost, crate::link_check::Kind::Request) => 2,
+            (Direction::MeshToHost, crate::link_check::Kind::Reply) => 3,
+        };
+        let mut next = self
+            .link_check_next
+            .get_or_init(Arc::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if next[slot].is_some_and(|until| now < until) {
+            return false;
+        }
+        next[slot] = now.checked_add(Duration::from_millis(1000 / crate::link_check::RATE));
+        true
     }
 
     /// Whether `address` is one of the peer's own mesh addresses.

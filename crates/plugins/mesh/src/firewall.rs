@@ -1047,6 +1047,24 @@ fn render_with_aliases(
         script,
         " set proxy_ingress_ports {{ type inet_service;{proxy_ingress_ports} }}"
     );
+    #[cfg(feature = "relay")]
+    if !fence {
+        let peers = config
+            .peers
+            .values()
+            .filter(|peer| peer.has_network_access())
+            .map(|peer| peer.peer.addresses.ipv4.to_string())
+            .collect::<Vec<_>>();
+        let elements = if peers.is_empty() {
+            String::new()
+        } else {
+            format!(" elements = {{ {} }};", peers.join(", "))
+        };
+        let _ = writeln!(
+            script,
+            " set link_check_peers {{ type ipv4_addr;{elements} }}"
+        );
+    }
     for (direction, inbound) in [("incoming", true), ("outgoing", false)] {
         for (family, ipv6) in [("ipv4_addr", false), ("ipv6_addr", true)] {
             let suffix = if ipv6 { "6" } else { "4" };
@@ -1117,6 +1135,10 @@ fn render_with_aliases(
             }
         }
         let _ = writeln!(script, " chain {direction} {{");
+        #[cfg(feature = "relay")]
+        if !fence {
+            render_link_check(&mut script, config.addresses.ipv4, direction, inbound);
+        }
         // Exact retirement removes both kernel tuple directions. Loose TCP
         // tracking can nevertheless classify a continuation as a fresh flow.
         // Only an initiating SYN may create replacement TCP state [164,242].
@@ -1157,7 +1179,7 @@ fn render_with_aliases(
                 }
             }
         }
-        // ICMP errors are RELATED; unsolicited ICMP and all other protocols obey All or deny.
+        // Related errors follow their flow. Other ICMP obeys the ordinary application grant.
         let _ = writeln!(script, "  drop\n }}");
     }
     render_connection_checks(&mut script, connections);
@@ -1213,6 +1235,34 @@ fn render_with_aliases(
         " chain ingress {{ type filter hook prerouting priority -310; policy accept; {delivery} }}\n}}"
     );
     script
+}
+
+/// Permit only the bounded host-to-host D235 echo, ahead of application conntrack checks.
+/// The meter has no expiry timer. Only installed peer addresses and two types can add keys.
+#[cfg(feature = "relay")]
+fn render_link_check(
+    script: &mut String,
+    local: std::net::Ipv4Addr,
+    direction: &str,
+    inbound: bool,
+) {
+    use infraternal_mesh_node::link_check::{IDENTIFIER, MAGIC, PACKET_LEN, RATE};
+
+    let (peer, local_field) = if inbound {
+        ("saddr", "daddr")
+    } else {
+        ("daddr", "saddr")
+    };
+    let shape = format!(
+        "ip {local_field} {local} ip {peer} @link_check_peers ip hdrlength 5 ip length {PACKET_LEN} \
+         ip frag-off & 0x3fff == 0 icmp type {{ echo-request, echo-reply }} icmp code 0 \
+         icmp id {IDENTIFIER} icmp sequence 0 @th,64,32 {:#010x}",
+        u32::from_be_bytes(MAGIC),
+    );
+    let _ = writeln!(
+        script,
+        "  {shape} meter link_check_{direction} size 8192 {{ ip {peer} . icmp type limit rate {RATE}/second burst 1 packets }} accept\n  {shape} drop"
+    );
 }
 
 /// Rules that drop packets for this node's own mesh addresses unless they came in on the mesh

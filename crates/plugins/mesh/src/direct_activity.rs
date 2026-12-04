@@ -6,11 +6,11 @@
 
 use crate::{
     dataplane::Config,
-    direct_monitor_echo::ECHO_MAGIC,
     netlink::{self, Socket},
     policy::model::NodeId,
     wireguard::INTERFACE,
 };
+use infraternal_mesh_node::link_check::MAGIC;
 use nix::{
     fcntl::{FcntlArg, OFlag, fcntl},
     sys::socket::{NetlinkAddr, SockProtocol, recvfrom},
@@ -124,7 +124,7 @@ fn rules(config: &Config, group: u16) -> String {
             result,
             "add chain inet {TABLE} {hook} {{ type filter hook {hook} priority 300; policy accept; }}\n\
              add rule inet {TABLE} {hook} {interface} \"{INTERFACE}\" icmp type {{ echo-request, echo-reply }} @th,64,32 {:#010x} return",
-            u32::from_be_bytes(ECHO_MAGIC)
+            u32::from_be_bytes(MAGIC)
         );
         if hook != "forward" {
             let _ = writeln!(result, "add chain inet {TABLE} {chain}");

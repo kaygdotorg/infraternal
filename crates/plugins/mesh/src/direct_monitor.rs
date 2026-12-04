@@ -1,6 +1,6 @@
 //! Check the authenticated tunnel when outbound application traffic uses it.
-//! D235 currently leaves port-only grants unable to send this check. Such a flow can keep
-//! working while the direct path is healthy, but the monitor cannot detect its silent cut.
+//! D235 allows one outstanding echo for an authorised pair, including port-only peers.
+//! The check leaves application grants unchanged.
 
 use super::{Owner, OwnerUpdater, Reason, State, lock, request_relay, retry_on_traffic};
 use crate::{
@@ -351,7 +351,7 @@ fn sample_path(
             let Some(policy) = config
                 .peers
                 .get(&node)
-                .filter(|policy| echo::allowed(policy))
+                .filter(|policy| policy.has_network_access())
             else {
                 return Ok(None);
             };

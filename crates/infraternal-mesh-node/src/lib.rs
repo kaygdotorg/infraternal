@@ -41,6 +41,9 @@ pub mod direct_proof;
 /// Limit handshake work and admit installed identities.
 #[cfg(all(unix, feature = "engine"))]
 pub mod handshake_admission;
+/// The fixed-size echo allowed for an authorised pair's link check.
+#[cfg(feature = "relay")]
+pub mod link_check;
 /// Enforce grants at a node’s packet boundaries.
 #[cfg(feature = "engine")]
 pub mod packet_filter;

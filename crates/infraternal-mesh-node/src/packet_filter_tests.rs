@@ -99,6 +99,45 @@ fn grant(protocol: Protocol, number: u16) -> TrafficPolicy {
     TrafficPolicy::Ports(BTreeSet::from([Port { protocol, number }]))
 }
 
+/// A port grant allows only the reserved echo, with no new flow or ordinary ICMP permission.
+#[cfg(feature = "relay")]
+#[test]
+fn port_grant_allows_only_a_bounded_link_echo() {
+    let policy = config(grant(Protocol::Tcp, 5211), TrafficPolicy::None);
+    let filter = PacketFilter::new(&policy, MeshProxyIngress::default()).expect("mesh filter");
+    let mut check = icmp4(PEER4, LOCAL4, 8, 0);
+    check.resize(usize::from(crate::link_check::PACKET_LEN), 0);
+    check[2..4].copy_from_slice(&crate::link_check::PACKET_LEN.to_be_bytes());
+    check[20..].copy_from_slice(&crate::link_check::request(7));
+    let now = Instant::now();
+    assert!(filter.check_at(&mut check, Direction::MeshToHost, now));
+    assert!(!filter.check_at(&mut check, Direction::MeshToHost, now));
+    assert!(filter.check_at(
+        &mut check,
+        Direction::MeshToHost,
+        now + Duration::from_millis(500)
+    ));
+    assert!(!filter.check(&mut icmp4(PEER4, LOCAL4, 8, 1), Direction::MeshToHost));
+    assert!(!filter.check(
+        &mut tcp4(PEER4, LOCAL4, 40_000, 18231, SYN),
+        Direction::MeshToHost
+    ));
+    assert!(!filter.check(
+        &mut udp4(PEER4, LOCAL4, 40_000, 18231),
+        Direction::MeshToHost
+    ));
+    assert!(filter.check(
+        &mut tcp4(PEER4, LOCAL4, 40_000, 5211, SYN),
+        Direction::MeshToHost
+    ));
+    let denied = PacketFilter::new(
+        &config(TrafficPolicy::None, TrafficPolicy::None),
+        MeshProxyIngress::default(),
+    )
+    .expect("denied peer");
+    assert!(!denied.check(&mut check, Direction::MeshToHost));
+}
+
 /// Find peer ids that collided in the old shared-shard layout, so the test keeps covering that regression.
 fn legacy_shard(peer: NodeId) -> usize {
     let mut hasher = DefaultHasher::new();
