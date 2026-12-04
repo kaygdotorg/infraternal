@@ -1335,14 +1335,17 @@ def direct_cut_round(topology: Topology, members: list, pingers: list[Pinger],
 
 def blocked_direct_packets(topology: Topology, sides: tuple) -> list[int]:
     """Confirm the cut intercepted underlay packets on each selected side."""
-    blocked = []
-    for side in sides:
-        rules = json.loads(ns(topology.nodes[side], "nft", "-j", "list", "table", "ip", "direct_cut"))
-        blocked.append(sum(expr["counter"]["packets"] for item in rules["nftables"]
-                           for expr in item.get("rule", {}).get("expr", []) if "counter" in expr))
+    blocked = [packet_count(topology.nodes[side], "direct_cut") for side in sides]
     if not all(blocked):
         raise RuntimeError("the fixture did not intercept direct UDP on every cut side")
     return blocked
+
+
+def packet_count(namespace: str, table: str) -> int:
+    """Read the packet counters in one fixture table."""
+    rules = json.loads(ns(namespace, "nft", "-j", "list", "table", "ip", table))
+    return sum(expr["counter"]["packets"] for item in rules["nftables"]
+               for expr in item.get("rule", {}).get("expr", []) if "counter" in expr)
 
 
 def flow_cut(topology: Topology, members: list, pingers: list[Pinger], target: str, case: str) -> dict:
@@ -1394,19 +1397,37 @@ with socket.socket() as stream:
 
 
 def wait_for_direct_again(topology: Topology, members: list, sides: tuple, pinger: Pinger) -> bool:
-    """Restore UDP and wait for replies while both ends report a direct data path."""
+    """Restore UDP and prove the next cut's rule will intercept real direct traffic."""
     for side in sides:
         ns(topology.nodes[side], "nft", "delete", "table", "ip", "direct_cut")
-    deadline = time.monotonic() + 55
-    while time.monotonic() < deadline:
-        if all(any(row["path"] == "Direct" for row in peer_view(node).get("rows", []))
-               for node in members):
-            replied = pinger.first_after(time.monotonic(), 2, sent_after=True) is not None
-            pinger.stop()
-            return replied
-        # sleep: space the fixture's status reads while the direct path settles.
-        time.sleep(0.1)
-    return False
+    namespaces = [topology.nodes[side] for side in sides]
+    for side, namespace in zip(sides, namespaces, strict=True):
+        other = "B" if side == "A" else "A"
+        # WireGuard transport data has type 4 and is larger than an empty keepalive.
+        apply_nft(namespace, f"""table ip direct_return {{
+            chain count {{
+                type filter hook output priority filter; policy accept;
+                ip daddr {topology.public_address[other]} meta l4proto udp udp length > 40 @th,64,32 0x04000000 counter
+            }}
+        }}""")
+    try:
+        deadline = time.monotonic() + 55
+        while time.monotonic() < deadline:
+            if all(any(row["path"] == "Direct" for row in peer_view(node).get("rows", []))
+                   for node in members):
+                before = [packet_count(namespace, "direct_return") for namespace in namespaces]
+                if pinger.first_after(time.monotonic(), 2, sent_after=True) is not None and all(
+                    packet_count(namespace, "direct_return") > count
+                    for namespace, count in zip(namespaces, before, strict=True)
+                ):
+                    pinger.stop()
+                    return True
+            # sleep: space the fixture's status reads while the direct path settles.
+            time.sleep(0.1)
+        return False
+    finally:
+        for namespace in namespaces:
+            ns(namespace, "nft", "delete", "table", "ip", "direct_return")
 
 
 def wait_for_relay(
