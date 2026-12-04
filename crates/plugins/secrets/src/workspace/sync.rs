@@ -1309,7 +1309,7 @@ mod tests {
         let approved = delayed
             .recover_restored(&key, None, DEFAULT_RESTORE_VIEW, APPEND)
             .unwrap();
-        assert!(approved.initial_view.is_empty());
+        assert_eq!(approved.initial_view, Vec::<u32>::new());
         assert_eq!(
             delayed
                 .recovery_edits(approved.common)
