@@ -1027,13 +1027,15 @@ the revision, any parent revision and digest, and the decoded sealed bytes.
 The first revision is 1 and its parent is null. Later revisions add 1 to the
 parent revision. Revisions are at most 2^53 − 1.
 
-The client serializes up to 48 KiB of plaintext, including the layout, recent
-writer receipts and a suffix of up to 64 recent ancestor checkpoints. It uses the existing account DEK with the Secrets
-HKDF-SHA256 and AES-256-GCM helper. The account, revision and parent are
+The client serializes up to 48 KiB of CBOR plaintext, including the layout,
+recent writer receipts and a suffix of up to 64 recent ancestor checkpoints.
+It uses the existing account DEK with the Secrets HKDF-SHA256 and AES-256-GCM
+helper. The account, revision and parent are
 authenticated. The `sealed` field is unpadded base64url. It contains a
 32-byte salt, a 12-byte nonce, the ciphertext and the 16-byte authentication
 tag. The platform holds the encrypted journal and its independent checkpoint
-across reloads. The journal uses a separate encryption context. The checkpoint
+across reloads. The journal also uses CBOR, with a separate encryption context.
+The client parses both in the wiped plaintext buffer. The checkpoint
 checks coordinator progress. The client relies on local storage to return its
 latest atomic write. Journals sealed at the same coordinator head are
 indistinguishable by that checkpoint alone. Adapter

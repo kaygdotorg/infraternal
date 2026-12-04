@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     io::{self, Write},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// Maximum number of recent writer receipts in one snapshot.
 const MAX_WRITERS: usize = 128;
@@ -23,17 +23,15 @@ const MAX_CACHE_BYTES: usize = 3 * MAX_WORKSPACE_BYTES;
 
 /// Keeps the recovery archive small enough to write alongside the active journal.
 const MAX_HISTORY_BYTES: usize = MAX_CACHE_BYTES;
-/// An active journal, recent confirmed edits, and their outer JSON fields.
+/// An active journal, recent confirmed edits, and their outer CBOR fields.
 const MAX_ENCRYPTED_JOURNAL_BYTES: usize = MAX_CACHE_BYTES + MAX_HISTORY_BYTES + 256;
 
-/// Persistent random identity, serialized as decimal digits in the journal.
-type WriterId = u128;
+/// Persistent random identity, stored as a fixed 16-byte value.
+type WriterId = [u8; 16];
 
 /// Draw a new writer identity from the same source as the Secrets vault IDs.
 fn new_writer() -> Result<WriterId, Error> {
-    crate::os_random::array()
-        .map(u128::from_le_bytes)
-        .map_err(|_| Error::RandomUnavailable)
+    crate::os_random::array().map_err(|_| Error::RandomUnavailable)
 }
 
 /// An authenticated receipt confirms a contiguous sequence from one writer.
@@ -60,7 +58,7 @@ struct Document<T> {
     ancestry: Bounded<Checkpoint, MAX_ANCESTORS>,
 }
 
-/// Bounds item allocation independently of the containing JSON byte limit.
+/// Bounds item allocation independently of the containing record byte limit.
 #[derive(Serialize)]
 #[serde(transparent)]
 struct Bounded<T, const N: usize>(VecDeque<T>);
@@ -275,8 +273,8 @@ impl Write for JournalSize {
     }
 }
 
-/// Collect JSON without ever growing the plaintext beyond its record limit.
-struct BoundedJson {
+/// Collect CBOR without ever growing the plaintext beyond its record limit.
+struct BoundedRecord {
     /// Wiped even when serialization stops partway through a record.
     bytes: Zeroizing<Vec<u8>>,
     /// Plaintext limit of the destination record.
@@ -285,7 +283,7 @@ struct BoundedJson {
     overflow: bool,
 }
 
-impl Write for BoundedJson {
+impl Write for BoundedRecord {
     fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
         if chunk.len() > self.limit - self.bytes.len() {
             self.overflow = true;
@@ -386,12 +384,12 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         minimum: Option<Checkpoint>,
     ) -> Result<Self, Error> {
         let bytes = decode(sealed, MAX_ENCRYPTED_JOURNAL_BYTES)?;
-        let plaintext = key.decrypt(&key.aad(b"journal", 0, None), &bytes)?;
+        let mut plaintext = key.decrypt(&key.aad(b"journal", 0, None), &bytes)?;
         let Local {
             active: state,
             mut history,
         }: Local<Journal<Option<Envelope>, Bounded<I, MAX_PENDING>>, History<I>> =
-            serde_json::from_slice(&plaintext).map_err(|_| Error::Invalid)?;
+            parse_record(&mut plaintext)?;
         check_size(&state)?;
         let head = state
             .head
@@ -423,7 +421,7 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
     /// # Errors
     /// Refuses a journal above its byte limit or a serialization/sealing failure.
     pub fn journal(&self, key: &WorkspaceKey<'_>) -> Result<String, Error> {
-        let plaintext = bounded_json(
+        let plaintext = bounded_record(
             &Local {
                 active: &self.state,
                 history: &self.history,
@@ -501,7 +499,7 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         }
         let result = self.accept_inner::<T>(key, envelope);
         if matches!(result, Err(Error::Rollback | Error::ReceiptRetired)) {
-            // JSON true is no longer than false, so this also fits the current journal.
+            // Both CBOR boolean values use one byte, so this fits the current journal.
             self.state.blocked = true;
         }
         result
@@ -634,7 +632,7 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
             self.state.writer,
             Receipt { through, revision },
         );
-        let plaintext = match bounded_json(&document, MAX_WORKSPACE_BYTES) {
+        let plaintext = match bounded_record(&document, MAX_WORKSPACE_BYTES) {
             Err(Error::TooLarge) => {
                 self.state.blocked = true;
                 return Err(Error::TooLarge);
@@ -717,13 +715,13 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
 }
 
 /// Serialize a record into a wiped buffer with a hard byte limit.
-fn bounded_json(value: &impl Serialize, limit: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let mut output = BoundedJson {
+fn bounded_record(value: &impl Serialize, limit: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let mut output = BoundedRecord {
         bytes: Zeroizing::new(Vec::new()),
         limit,
         overflow: false,
     };
-    serde_json::to_writer(&mut output, value).map_err(|_| {
+    serde_cbor_2::to_writer(&mut output, value).map_err(|_| {
         if output.overflow {
             Error::TooLarge
         } else {
@@ -731,6 +729,13 @@ fn bounded_json(value: &impl Serialize, limit: usize) -> Result<Zeroizing<Vec<u8
         }
     })?;
     Ok(output.bytes)
+}
+
+/// Decode using the plaintext slice itself as scratch, then wipe it on either result.
+fn parse_record<T: DeserializeOwned>(plaintext: &mut [u8]) -> Result<T, Error> {
+    let result = serde_cbor_2::de::from_mut_slice(plaintext).map_err(|_| Error::Invalid);
+    plaintext.zeroize();
+    result
 }
 
 /// Confirm that the exact journal representation fits before mutating durable state.
@@ -741,7 +746,7 @@ fn check_size(state: &impl Serialize) -> Result<(), Error> {
 /// Measure the serialized size without retaining another copy of the record.
 fn measure_size(state: &impl Serialize) -> Result<usize, Error> {
     let mut size = JournalSize::default();
-    serde_json::to_writer(&mut size, state).map_err(|_| {
+    serde_cbor_2::to_writer(&mut size, state).map_err(|_| {
         if size.0 > MAX_CACHE_BYTES {
             Error::TooLarge
         } else {
@@ -779,8 +784,8 @@ fn open_document<T: DeserializeOwned>(
     key: &WorkspaceKey<'_>,
     envelope: &Envelope,
 ) -> Result<(Checkpoint, Document<T>), Error> {
-    let (id, plaintext) = key.open(envelope)?;
-    let document: Document<T> = serde_json::from_slice(&plaintext).map_err(|_| Error::Invalid)?;
+    let (id, mut plaintext) = key.open(envelope)?;
+    let document: Document<T> = parse_record(&mut plaintext)?;
     let revision = id.revision;
     let count = u64::try_from(document.ancestry.len()).map_err(|_| Error::Invalid)?;
     if document.receipts.len() > MAX_WRITERS
@@ -1074,7 +1079,7 @@ mod tests {
             ancestry: Bounded(VecDeque::new()),
         };
         let initial = key
-            .seal(None, &serde_json::to_vec(&initial).unwrap())
+            .seal(None, &serde_cbor_2::to_vec(&initial).unwrap())
             .unwrap();
         let stale = initial.checkpoint().unwrap();
         writer.accept::<String>(&key, Some(initial)).unwrap();
@@ -1091,7 +1096,7 @@ mod tests {
             ancestry: Bounded(VecDeque::from([stale])),
         };
         let envelope = key
-            .seal(Some(stale), &serde_json::to_vec(&remote).unwrap())
+            .seal(Some(stale), &serde_cbor_2::to_vec(&remote).unwrap())
             .unwrap();
         assert_eq!(
             writer.accept::<String>(&key, Some(envelope.clone())),
@@ -1167,6 +1172,20 @@ mod tests {
         );
         recovery.current.queue(" revised".to_owned()).unwrap();
         assert!(recovery.current.prepare(&key, apply).unwrap().is_some());
+    }
+
+    /// Fragmented text is reassembled in the input and wiped on success or error.
+    #[test]
+    fn record_parser_wipes_its_in_place_scratch_on_success_and_error() {
+        let fragmented = [0x7f, 0x62, b'\\', b'"', 0x61, b'\n', 0xff];
+        let mut valid = fragmented;
+        assert_eq!(parse_record::<String>(&mut valid).unwrap(), "\\\"\n");
+        assert_eq!(valid, [0; 7]);
+
+        let mut trailing = [0; 8];
+        trailing[..fragmented.len()].copy_from_slice(&fragmented);
+        assert_eq!(parse_record::<String>(&mut trailing), Err(Error::Invalid));
+        assert_eq!(trailing, [0; 8]);
     }
 
     /// Verify account scope, authenticated revisions, randomized encryption, and input limits.
