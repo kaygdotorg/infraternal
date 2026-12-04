@@ -53,7 +53,7 @@ export interface RecordSectionSpec<T> {
   readonly empty: string;
 }
 
-/** Registers a section's list and record page: `#/<section>` and `#/<section>/<noun>/<id>`. */
+/** Registers a section's list and record page: `#/<section>` and `#/<section>/<noun, lower case>/<id>`. */
 export function registerRecordSection<T>(registry: WindowRegistry, spec: RecordSectionSpec<T>): void {
   const { section, source } = spec;
   registry.register({
@@ -62,7 +62,7 @@ export function registerRecordSection<T>(registry: WindowRegistry, spec: RecordS
     mount: (context) => mountList(context, spec),
   });
   registry.register({
-    section, kind: "record", list: "list", title: spec.noun, icon: lineIcon(spec.icon), route: suffixRoute([spec.noun], "required"),
+    section, kind: "record", list: "list", title: spec.noun, icon: lineIcon(spec.icon), route: suffixRoute([spec.noun.toLowerCase()], "required"),
     mount: (context) => mountRecord(context, spec),
   });
 }

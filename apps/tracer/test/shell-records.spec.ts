@@ -27,7 +27,7 @@ test("Containers groups by machine and a row opens its page beside the list", as
 
 test("a stopped container is restarted from its row menu and then reads Running", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  await open(page, "#/containers/Container/proxy");
+  await open(page, "#/containers/container/proxy");
   await expect(shown(page).getByText("Exited", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Restart", exact: true }).click();
   await expect(shown(page).getByText("Running", { exact: true })).toBeVisible();
@@ -36,7 +36,7 @@ test("a stopped container is restarted from its row menu and then reads Running"
 test("Publish shows an address and its audience, and its page copies the address", async ({ page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.setViewportSize({ width: 1440, height: 900 });
-  await open(page, "#/publish/Service/grafana");
+  await open(page, "#/publish/service/grafana");
   await expect(shown(page).getByText("https://grafana.example.com")).toBeVisible();
   await expect(shown(page).getByText("Sign-in required").first()).toBeVisible();
   await page.getByRole("button", { name: "Copy address", exact: true }).click();

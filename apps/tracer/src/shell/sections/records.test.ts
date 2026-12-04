@@ -17,7 +17,7 @@ test("each section has a list and a record address that read back to the same ta
   const views = createWindowRegistry();
   registerPublish(views, createPreviewPublishSource(), toast());
   registerContainers(views, createPreviewContainerSource(), toast());
-  for (const [hash, section, kind, ref] of [["#/publish", "publish", "list", ""], ["#/publish/Service/web", "publish", "record", "web"], ["#/containers", "containers", "list", ""], ["#/containers/Container/worker", "containers", "record", "worker"]] as const) {
+  for (const [hash, section, kind, ref] of [["#/publish", "publish", "list", ""], ["#/publish/service/web", "publish", "record", "web"], ["#/containers", "containers", "list", ""], ["#/containers/container/worker", "containers", "record", "worker"]] as const) {
     const address = parseAddress(views, hash);
     expect(address).toEqual({ section, target: { section, kind, ref } });
     expect(formatAddress(views, address!)).toBe(hash);
