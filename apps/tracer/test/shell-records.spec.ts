@@ -49,6 +49,6 @@ test("on a phone each section opens on its own page", async ({ browser }) => {
   await open(page, "#/publish");
   await expect(shown(page).getByText("docs.mesh.example.com")).toBeVisible();
   await open(page, "#/containers");
-  await expect(shown(page).getByText("cache-sync")).toBeVisible();
+  await expect(shown(page).getByText("cache-sync", { exact: true })).toBeVisible();
   await context.close();
 });
