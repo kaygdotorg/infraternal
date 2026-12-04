@@ -3940,8 +3940,9 @@ async fn cut_streams_the_rules_no_longer_allow<K>(
 
 /// A rule revision was applied: close each of this socket's terminal streams
 /// whose shell now runs as an account the person's rules no longer allow. The
-/// stream gets the final session-gone Close an attach-time refusal gets; the
-/// shell keeps running. A verdict that cannot be read closes nothing and is
+/// stream gets the final access-ended Close (4403) an attach-time refusal gets, or
+/// the session-gone Close (4404) when the shell is already gone; the shell itself
+/// keeps running. A verdict that cannot be read closes nothing and is
 /// reported as pending, so the caller looks again; a widening rule closes nothing. Only this socket's own streams are examined.
 #[cfg(feature = "remote")]
 async fn cut_streams_the_rules_no_longer_allow<K>(

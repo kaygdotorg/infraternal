@@ -1844,14 +1844,21 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                         Frame::Call {call_id, action_id: "node.sign_in.end", input_json} if stream == 0 => {
                             #[derive(Deserialize)]
                             #[serde(deny_unknown_fields)]
+                            /// The payload of `node.sign_in.end`: which connections the
+                            /// coordinator says must end (ids only, never a token).
                             struct SignInEnd {
+                                /// The sign-in whose connections end; the node knows it by
+                                /// the derived id, not the stored hash.
                                 sign_in: uuid::Uuid,
+                                /// One terminal of that sign-in; absent ends all of them.
                                 #[serde(default)]
                                 session: Option<uuid::Uuid>,
                                 /// Every generation up to this one is cut; absent cuts all.
                                 #[serde(default = "all_generations")]
                                 through: u64,
                             }
+                            /// The default of `through`: a payload that names no
+                            /// generation cuts every generation, as a sign-out does.
                             const fn all_generations() -> u64 {
                                 crate::node_sign_ins::ALL
                             }
@@ -1872,6 +1879,10 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                         Frame::Call {call_id, action_id: "node.sign_in.renew", input_json} if stream == 0 => {
                             #[derive(Deserialize)]
                             #[serde(deny_unknown_fields)]
+                            /// The payload of `node.sign_in.renew`: one signed renewal.
+                            /// The node verifies the signature, the pinned CA chain, this
+                            /// node's id and the deadline itself; nothing here is trusted
+                            /// before that.
                             struct SignInRenew {
                                 /// The signed renewal, lowercase hexadecimal.
                                 renewal: String,
