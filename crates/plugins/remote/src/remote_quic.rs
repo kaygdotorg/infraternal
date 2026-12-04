@@ -59,7 +59,7 @@ const BINDING_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The DER of each certificate, for the TLS library. Fails with the generic
 /// refusal if one cannot be encoded.
-fn certificates_der(
+pub(crate) fn certificates_der(
     certificates: &[X509],
 ) -> io::Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
     certificates
@@ -140,7 +140,7 @@ pub fn server_config(
     endpoint: &Identity,
     certificates: &[X509],
 ) -> io::Result<quinn::ServerConfig> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = infraternal_plugin_api::tls_hybrid::provider();
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots(certificates)?),
         provider.clone(),
@@ -927,6 +927,74 @@ mod tests {
         server.close(0u32.into(), b"");
         client_endpoint.close(0u32.into(), b"");
     }
+    /// A known CA and valid leaves cannot admit a classical-only QUIC peer in either direction.
+    #[tokio::test]
+    async fn remote_quic_refuses_classical_only_peers() {
+        let ca = root();
+        let server_identity = leaf(&ca, true);
+        let client = leaf(&ca, false);
+        let certificates = std::slice::from_ref(&ca.certificate);
+        let mut classical = rustls::crypto::aws_lc_rs::default_provider();
+        classical
+            .kx_groups
+            .retain(|group| group.name() == rustls::NamedGroup::X25519);
+        let classical = Arc::new(classical);
+        for classical_client in [false, true] {
+            let server_config = if classical_client {
+                server_config(&server_identity, certificates).unwrap()
+            } else {
+                let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                    Arc::new(roots(certificates).unwrap()),
+                    classical.clone(),
+                )
+                .build()
+                .unwrap();
+                let (chain, key) = identity(&server_identity).unwrap();
+                let mut tls = rustls::ServerConfig::builder_with_provider(classical.clone())
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .unwrap()
+                    .with_client_cert_verifier(verifier)
+                    .with_single_cert(chain, key)
+                    .unwrap();
+                tls.alpn_protocols = vec![ALPN.to_vec()];
+                quinn::ServerConfig::with_crypto(Arc::new(
+                    quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
+                ))
+            };
+            let client_config = if classical_client {
+                let (chain, key) = identity(&client).unwrap();
+                let mut tls = rustls::ClientConfig::builder_with_provider(classical.clone())
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .unwrap()
+                    .with_root_certificates(roots(certificates).unwrap())
+                    .with_client_auth_cert(chain, key)
+                    .unwrap();
+                tls.alpn_protocols = vec![ALPN.to_vec()];
+                quinn::ClientConfig::new(Arc::new(
+                    quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+                ))
+            } else {
+                client_config(&client, certificates).unwrap()
+            };
+            let address = "127.0.0.1:0".parse().unwrap();
+            let server = quinn::Endpoint::server(server_config, address).unwrap();
+            let mut endpoint = quinn::Endpoint::client(address).unwrap();
+            endpoint.set_default_client_config(client_config);
+            let dial = endpoint
+                .connect(server.local_addr().unwrap(), "localhost")
+                .unwrap();
+            let (dial, accept) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(dial, async { server.accept().await.unwrap().await })
+            })
+            .await
+            .unwrap();
+            assert!(
+                dial.is_err() && accept.is_err(),
+                "accepted a classical-only peer"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn wrong_server_name_never_yields_authenticated_connection() {
         let ca = root();

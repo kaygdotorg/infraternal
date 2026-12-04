@@ -54,6 +54,9 @@ pub mod stop_hook;
 #[cfg(feature = "socket-host")]
 pub mod storage;
 pub mod streams;
+/// TLS key exchange policy for infraternal endpoints (D434).
+#[cfg(feature = "tls-hybrid")]
+pub mod tls_hybrid;
 /// Shared list of system TLS root bundles, including the macOS one (#483).
 pub mod tls_roots;
 

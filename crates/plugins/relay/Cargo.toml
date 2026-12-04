@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = []
 # Node relay clients use the existing rustls, AWS-LC, and WebPKI TLS stack on every host.
-client-runtime = ["dep:bytes", "dep:quinn", "dep:aws-lc-rs", "dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:webpki"]
+client-runtime = ["infraternal-plugin-api/tls-hybrid", "dep:bytes", "dep:quinn", "dep:aws-lc-rs", "dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:webpki"]
 # The relay service still reads the server's PEM identity and tracks verified leaf expiry.
 runtime = ["client-runtime", "dep:openssl", "dep:rustix"]
 # Disposable certificates for tests and namespace fixtures; never shipped.

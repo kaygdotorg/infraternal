@@ -2432,6 +2432,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hickory-proto",
  "openssl",
+ "rustls",
  "serde",
  "serde_json",
  "socket2",
@@ -2610,6 +2611,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-openssl",
+ "tokio-rustls",
  "uuid",
  "zeroize",
 ]

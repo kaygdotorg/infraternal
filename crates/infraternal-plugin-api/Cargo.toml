@@ -9,6 +9,8 @@ license.workspace = true
 default = []
 # Public-root TLS clients opt in to the OpenSSL store helper they actually use.
 tls-roots = ["dep:openssl"]
+# D434 policy for TLS between infraternal peers.
+tls-hybrid = ["dep:rustls"]
 # Owned plugin operations and providers are opt-in above the terminal channel API.
 native-streams = ["native-wire", "global-work"]
 # Plugins retaining work beyond a socket opt in to synchronous withdrawal and joining.
@@ -31,6 +33,7 @@ getrandom = { workspace = true, optional = true }
 hickory-proto = { workspace = true, optional = true }
 socket2 = { version = "0.6", features = ["all"], optional = true }
 openssl = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, optional = true }

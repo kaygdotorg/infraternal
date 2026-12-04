@@ -37,7 +37,7 @@ async fn revoked_host_releases_its_registry_entry_and_retained_actor() {
 
 async fn connect_host(
     address: SocketAddr,
-    config: &openssl::ssl::SslConnector,
+    config: &remote_tls::ClientConfig,
 ) -> remote_tls::Connection {
     let connection = remote_tls::dial(address, "localhost", config)
         .await
@@ -141,7 +141,7 @@ async fn enrolled_clients(
     pool: &sqlx::SqlitePool,
     host: &Identity,
     material: crate::ca::CaMaterial,
-) -> Vec<(Uuid, openssl::ssl::SslConnector)> {
+) -> Vec<(Uuid, remote_tls::ClientConfig)> {
     let instant = now().unwrap();
     let root = material.issuer().clone();
     let authority = crate::ca::CertificateAuthority::from_material(material).unwrap();

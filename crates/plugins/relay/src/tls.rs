@@ -236,7 +236,7 @@ pub(crate) fn quic_server_config(tls: rustls::ServerConfig) -> io::Result<quinn:
 /// Build the mutual TLS configuration shared by both relay listeners.
 #[cfg(feature = "runtime")]
 pub(crate) fn stream_server_config(credentials: Credentials) -> io::Result<rustls::ServerConfig> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = infraternal_plugin_api::tls_hybrid::provider();
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         roots(&credentials.roots)?,
         provider.clone(),
@@ -350,7 +350,7 @@ pub fn client_config_with_signer(
 pub(crate) fn stream_client_config(
     credentials: ClientCredentials,
 ) -> io::Result<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = infraternal_plugin_api::tls_hybrid::provider();
     let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
         roots(&credentials.roots)?,
         provider.clone(),
@@ -391,4 +391,123 @@ pub(crate) fn leaf_host(der: &[u8]) -> Option<HostId> {
         .filter_map(|name| name.uri().and_then(HostId::from_uri))
         .collect::<Vec<_>>();
     (hosts.len() == 1).then(|| hosts.pop()).flatten()
+}
+
+/// Exercises the policy at the stream configuration shared by QUIC and TCP.
+#[cfg(all(test, feature = "test-support"))]
+mod hybrid_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::testing::{Authority, Purpose};
+
+    /// Both relay peers offer exactly the hybrid group.
+    #[test]
+    fn relay_tls_requires_the_hybrid_in_both_directions() {
+        let mut ca = Authority::new();
+        let server = stream_server_config(ca.issue(Purpose::Relay("localhost"))).unwrap();
+        let client = stream_client_config(
+            ca.issue(Purpose::Host(
+                HostId::parse("00000000-0000-0000-0000-000000000001").unwrap(),
+            ))
+            .try_into()
+            .unwrap(),
+        )
+        .unwrap();
+        for provider in [server.crypto_provider(), client.crypto_provider()] {
+            assert_eq!(
+                provider
+                    .kx_groups
+                    .iter()
+                    .map(|group| group.name())
+                    .collect::<Vec<_>>(),
+                [rustls::NamedGroup::X25519MLKEM768],
+            );
+        }
+    }
+
+    /// Try the real relay TLS settings against an authenticated peer on each side.
+    #[tokio::test]
+    async fn relay_handshake_rejects_classical_fallback() {
+        let mut ca = Authority::new();
+        let host = HostId::parse("00000000-0000-0000-0000-000000000001").unwrap();
+        let mut classical = rustls::crypto::aws_lc_rs::default_provider();
+        classical
+            .kx_groups
+            .retain(|group| group.name() == rustls::NamedGroup::X25519);
+        let classical = Arc::new(classical);
+        for side in [None, Some("server"), Some("client")] {
+            let server = ca.issue(Purpose::Relay("localhost"));
+            let client = ca.issue(Purpose::Host(host));
+            let server = if side == Some("server") {
+                let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                    roots(&server.roots).unwrap(),
+                    classical.clone(),
+                )
+                .build()
+                .unwrap();
+                let mut tls = rustls::ServerConfig::builder_with_provider(classical.clone())
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .unwrap()
+                    .with_client_cert_verifier(verifier)
+                    .with_single_cert(server.chain, server.key)
+                    .unwrap();
+                tls.alpn_protocols = vec![ALPN.to_vec()];
+                tls
+            } else {
+                stream_server_config(server).unwrap()
+            };
+            let client = if side == Some("client") {
+                let mut tls = rustls::ClientConfig::builder_with_provider(classical.clone())
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .unwrap()
+                    .with_root_certificates(roots(&client.roots).unwrap())
+                    .with_client_auth_cert(client.chain, client.key)
+                    .unwrap();
+                tls.alpn_protocols = vec![ALPN.to_vec()];
+                tls
+            } else {
+                stream_client_config(client.try_into().unwrap()).unwrap()
+            };
+            let (near, far) = tokio::io::duplex(16 * 1024);
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+            let (accept, dial) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(
+                    acceptor.accept(near),
+                    connector.connect(ServerName::try_from("localhost").unwrap(), far),
+                )
+            })
+            .await
+            .unwrap();
+            if side.is_some() {
+                assert!(
+                    accept.is_err() && dial.is_err(),
+                    "relay admitted a classical-only {side:?}"
+                );
+            } else {
+                let client = dial.unwrap();
+                let server = accept.unwrap();
+                let group = rustls::NamedGroup::X25519MLKEM768;
+                assert_eq!(
+                    client
+                        .get_ref()
+                        .1
+                        .negotiated_key_exchange_group()
+                        .unwrap()
+                        .name(),
+                    group
+                );
+                assert_eq!(
+                    server
+                        .get_ref()
+                        .1
+                        .negotiated_key_exchange_group()
+                        .unwrap()
+                        .name(),
+                    group
+                );
+            }
+        }
+    }
 }

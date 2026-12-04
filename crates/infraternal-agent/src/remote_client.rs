@@ -458,7 +458,7 @@ fn startup_advice_explains_the_local_recovery() {
 async fn dial_preferred(
     endpoint: &quinn::Endpoint,
     identity: &RemoteIdentity,
-    tls: &openssl::ssl::SslConnector,
+    tls: &remote_tls::ClientConfig,
 ) -> io::Result<Connected> {
     let address = identity
         .endpoint
