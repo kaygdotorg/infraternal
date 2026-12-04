@@ -710,6 +710,7 @@ pub async fn accept_bound(connection: &BindingConnection) -> io::Result<BoundStr
     })
 }
 
+/// Exercises authenticated QUIC with disposable deployment identities.
 #[cfg(test)]
 mod tests {
     use super::*;

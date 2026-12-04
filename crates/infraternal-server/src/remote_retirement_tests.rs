@@ -35,6 +35,7 @@ async fn revoked_host_releases_its_registry_entry_and_retained_actor() {
     );
 }
 
+/// Open and register the fixture host over the real private TLS listener.
 async fn connect_host(
     address: SocketAddr,
     config: &remote_tls::ClientConfig,
@@ -136,6 +137,7 @@ async fn old_expiry_cannot_remove_a_fresh_tls_replacement() {
     drop((first, second));
 }
 
+/// Enroll the fixture host identities and build their pinned TLS configs.
 async fn enrolled_clients(
     store: &EnrollmentStore,
     pool: &sqlx::SqlitePool,
