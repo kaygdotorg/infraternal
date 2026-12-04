@@ -1,7 +1,7 @@
 //! Scoped action requests and receipts. The browser verifies one tap for each immutable request.
 use super::{
     Auth, CEREMONY, Error, Result, Value, hash, json,
-    people::{CommandGrant, Role},
+    people::{CommandGrant, PeopleRefusal, Role},
     people_removal::PeopleRemoval,
     random,
 };
@@ -417,10 +417,13 @@ impl PeopleCommands {
         auth: &Auth,
         grant: &CommandGrant,
         refused: bool,
+        reason: Option<PeopleRefusal>,
         now: i64,
     ) -> Result<()> {
         let receipt = if refused {
-            grant.audit_refusal_if_unfinished(&auth.pool, now).await
+            grant
+                .audit_refusal_if_unfinished(&auth.pool, reason, now)
+                .await
         } else {
             Ok(())
         };
@@ -838,8 +841,15 @@ impl PeopleCommands {
                 }
                 auth.join_approval_changes.publish(&request, None);
             } else {
+                let reason = result
+                    .as_ref()
+                    .err()
+                    .filter(|_| {
+                        ReceiptScope::for_action(grant.action) == Some(ReceiptScope::People)
+                    })
+                    .map(PeopleRefusal::from_error);
                 service
-                    .settle_run(&auth, &grant, result.is_err(), now)
+                    .settle_run(&auth, &grant, result.is_err(), reason, now)
                     .await?;
             }
             result.map(drop)
@@ -1162,9 +1172,9 @@ impl PeopleCommands {
         now: i64,
     ) -> Result<Value> {
         Self::mark_expired(database, person, request, now).await?;
-        let row: Option<(i64, String, String, String, i64)> = sqlx::query_as(
+        let row: Option<(i64, String, String, String, Option<String>)> = sqlx::query_as(
             "SELECT id,json_extract(detail_json,'$.action'),json_extract(detail_json,'$.target'),
-                    action,json_extract(detail_json,'$.expires')
+                    action,detail_json -> '$.refusal_reason'
              FROM mesh_audit WHERE user_id=? AND resource=?
              AND action IN ('approval.run','approval.refused','approval.asked','approval.expired')
              AND json_extract(detail_json,'$.key')=?
@@ -1178,7 +1188,7 @@ impl PeopleCommands {
         .bind(now)
         .fetch_optional(&mut *database)
         .await?;
-        let (audit_id, action, target, phase, _) = row.ok_or(Error::Denied)?;
+        let (audit_id, action, target, phase, refusal_reason) = row.ok_or(Error::Denied)?;
         if ReceiptScope::for_action(&action) != Some(scope) {
             return Err(Error::Denied);
         }
@@ -1188,9 +1198,17 @@ impl PeopleCommands {
             "approval.expired" => ("expired", "expired"),
             _ => ("ask_again", "pending_request_lost"),
         };
-        Ok(json!({
+        let mut receipt = json!({
             "id": request, "state": state, "action": action, "target": target,
             "outcome": outcome, "audit_id": audit_id,
-        }))
+        });
+        if scope == ReceiptScope::People
+            && state == "refused"
+            && let Some(reason) = refusal_reason
+            && let Ok(reason) = serde_json::from_str::<PeopleRefusal>(&reason)
+        {
+            receipt["message"] = json!(reason.message());
+        }
+        Ok(receipt)
     }
 }

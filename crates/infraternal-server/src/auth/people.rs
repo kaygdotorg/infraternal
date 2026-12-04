@@ -465,6 +465,45 @@ pub(super) struct CommandGrant {
 #[cfg(feature = "remote")]
 pub(super) const APPROVAL_RETRY_SECONDS: i64 = 600;
 
+/// The fixed refusal reasons a People requester can recover from the audit receipt.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PeopleRefusal {
+    /// A name was taken after the approval was requested.
+    UsernameTaken,
+    /// Removing the administrator would leave no one able to unlock the server.
+    LastCaAdmin,
+    /// The server has no remaining places.
+    Full,
+    /// A writer refused the request for a reason the receipt does not disclose.
+    Other,
+}
+
+#[cfg(feature = "remote")]
+impl PeopleRefusal {
+    /// Map a People writer failure to the safe reason stored in its receipt.
+    pub(super) fn from_error(error: &Error) -> Self {
+        match error {
+            Error::Conflict => Self::UsernameTaken,
+            Error::PeopleLastCaAdmin => Self::LastCaAdmin,
+            Error::PeopleFull => Self::Full,
+            _ => Self::Other,
+        }
+    }
+
+    /// Return the established CLI message without copying raw writer error text.
+    pub(super) fn message(&self) -> &'static str {
+        match self {
+            Self::UsernameTaken => "That username is already in use.",
+            Self::LastCaAdmin => {
+                "Another admin must set up server unlock before you can make this change."
+            }
+            Self::Full => "All six places are taken.",
+            Self::Other => "The server refused the requested change.",
+        }
+    }
+}
+
 /// Save the safe receipt in the transaction that changes the account or invite.
 /// The audit stores only the request digest and caller's key digest.
 pub(super) async fn finish_command_receipt(
@@ -515,6 +554,7 @@ impl CommandGrant {
     pub(super) async fn audit_refusal_if_unfinished(
         &self,
         pool: &sqlx::SqlitePool,
+        reason: Option<PeopleRefusal>,
         now: i64,
     ) -> Result<()> {
         let mut tx = infraternal_plugin_api::storage::begin_immediate(pool).await?;
@@ -527,7 +567,7 @@ impl CommandGrant {
         .fetch_one(&mut *tx)
         .await?;
         if !finished {
-            self.audit(&mut *tx, "approval.refused", &self.target, now)
+            self.audit_with_reason(&mut *tx, "approval.refused", &self.target, now, reason)
                 .await?;
         }
         tx.commit().await?;
@@ -542,12 +582,28 @@ impl CommandGrant {
         target: &str,
         now: i64,
     ) -> Result<()> {
-        let detail = serde_json::json!({
+        self.audit_with_reason(database, phase, target, now, None)
+            .await
+    }
+
+    /// Write a receipt with an optional safe reason for a refused People mutation.
+    async fn audit_with_reason<'e>(
+        &self,
+        database: impl sqlx::SqliteExecutor<'e>,
+        phase: &'static str,
+        target: &str,
+        now: i64,
+        reason: Option<PeopleRefusal>,
+    ) -> Result<()> {
+        let mut detail = serde_json::json!({
             "key": self.key,
             "action": self.action,
             "target": target,
             "expires": self.expires,
         });
+        if let Some(reason) = reason {
+            detail["refusal_reason"] = serde_json::json!(reason);
+        }
         sqlx::query(
             "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
              VALUES (?,?,?,0,MAX(?,unixepoch()),?)",

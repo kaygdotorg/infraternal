@@ -175,7 +175,7 @@ impl PeopleCommands {
         tokio::spawn(async move {
             let result = proof.mesh.service.delete_approved_member(&proof, now).await;
             store
-                .settle_run(&auth, &proof.grant, result.is_err(), now)
+                .settle_run(&auth, &proof.grant, result.is_err(), None, now)
                 .await?;
             match result {
                 Ok(revision) => Ok(serde_json::json!({"ok": true, "revision": revision})),

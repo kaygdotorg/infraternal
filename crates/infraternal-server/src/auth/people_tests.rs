@@ -1592,7 +1592,7 @@ async fn j1474_reserved_name_at_tap_start_has_a_typed_code() {
     );
 }
 
-/// The approval page receives a taken-name code when the name becomes occupied.
+/// Both the approval page and requesting key learn when the name becomes occupied.
 #[cfg(feature = "remote")]
 #[tokio::test]
 async fn people_cli_browser_approval_reports_taken_name() {
@@ -1618,7 +1618,10 @@ async fn people_cli_browser_approval_reports_taken_name() {
         .execute(&f.auth.pool).await.unwrap();
     let send = |path: &str, body: Value| {
         let request = Request::post(path).header("content-type", "application/json");
-        let request = if path == "/auth/people-command-start" {
+        let request = if matches!(
+            path,
+            "/auth/people-command-start" | "/auth/people-command-result"
+        ) {
             request.header("authorization", format!("Bearer {key}"))
         } else {
             request
@@ -1675,13 +1678,30 @@ async fn people_cli_browser_approval_reports_taken_name() {
         NOW,
     )
     .await;
-    let refused = send("/auth/people-command-approve", json!({"token":token}))
-        .await
-        .unwrap();
+    let (receipt, refused) = tokio::join!(
+        send(
+            "/auth/people-command-result",
+            json!({"token":token,"wait":true}),
+        ),
+        send("/auth/people-command-approve", json!({"token":token})),
+    );
+    let refused = refused.unwrap();
     assert_eq!(refused.status(), 409);
     let refused: Value =
         serde_json::from_slice(&refused.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(refused["code"], "people_username_taken");
+
+    let receipt = receipt.unwrap();
+    assert_eq!(receipt.status(), 200);
+    let receipt: Value =
+        serde_json::from_slice(&receipt.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(receipt["state"], "refused");
+    assert_eq!(receipt["message"], "That username is already in use.");
+    let reopened = super::people_command::PeopleCommands::default();
+    assert_eq!(
+        reopened.result(&f.auth, &key, token, NOW).await.unwrap(),
+        receipt
+    );
 }
 
 /// A valid scoped key with a wrong name reaches a typed input error.

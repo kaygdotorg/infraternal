@@ -196,7 +196,7 @@ impl PeopleCommands {
             // The writer records the safe result with the revocation. Use
             // that row for the first and every later requester read.
             service
-                .settle_run(&auth, &grant, result.is_err(), now)
+                .settle_run(&auth, &grant, result.is_err(), None, now)
                 .await?;
             result
         })
