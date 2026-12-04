@@ -523,6 +523,24 @@ impl NodeEnds {
             .await
             .map_err(failed)?;
         }
+        // Audited with the record, in the same transaction: a session was let in
+        // (owner answer 2026-12-04: admission and every cut, not each renewal).
+        sqlx::query(
+            "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json) \
+             SELECT ?1,'terminal.admit',lower(hex(?2)),0,?3,json_object('host',lower(hex(?4)),\
+               'generation',?5,'opens',json(?6),'account',?7) \
+             WHERE EXISTS(SELECT 1 FROM users u WHERE u.id=?1)",
+        )
+        .bind(authorization.person)
+        .bind(&session)
+        .bind(created)
+        .bind(&host)
+        .bind(generation)
+        .bind(if authorization.opens { "true" } else { "false" })
+        .bind(authorization.account)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         self.wake.notify_one();
         Ok(signed)
@@ -595,6 +613,19 @@ impl NodeEnds {
         .bind(at)
         .bind(WHOLE.as_slice())
         .bind(give_up)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ())?;
+        // Every cut is audited in the transaction that makes it (owner answer
+        // 2026-12-04): a sign-in that ended cuts all of its terminals on the node.
+        sqlx::query(concat!(
+            "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json) \
+             SELECT a.person,'terminal.cut',lower(hex(a.session)),0,?1,\
+               json_object('reason','sign_in_ended','host',lower(hex(a.host)),'generation',a.generation) \
+             FROM node_authorizations a WHERE EXISTS(SELECT 1 FROM users u WHERE u.id=a.person) AND ",
+            dead!()
+        ))
+        .bind(at)
         .execute(&mut *tx)
         .await
         .map_err(|_| ())?;
@@ -716,6 +747,21 @@ impl NodeEnds {
                 )
                 .bind(&sign_in)
                 .bind(&session)
+                .bind(&host)
+                .bind(generation)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| ())?;
+                // A rule that no longer allows the shell's account is a cut.
+                sqlx::query(
+                    "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json) \
+                     SELECT ?1,'terminal.cut',lower(hex(?2)),0,?3,json_object('reason','rules_narrowed',\
+                       'host',lower(hex(?4)),'generation',?5) \
+                     WHERE EXISTS(SELECT 1 FROM users u WHERE u.id=?1)",
+                )
+                .bind(&person)
+                .bind(&session)
+                .bind(at)
                 .bind(&host)
                 .bind(generation)
                 .execute(&mut *tx)

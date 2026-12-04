@@ -1,6 +1,6 @@
 # New terminals while the coordinator is unreachable (design note)
 
-**Job:** J1527 · **Issue:** #580 · **Status:** design for the owner, nothing built.
+**Job:** J1527 · **Issue:** #580 · **Status:** owner-decided 2026-12-04 (see *Owner decisions*); the pass itself is not built, and the whole direct lane is gated off until it meets D434.
 **Source:** D426, D427 and the owner's words: "if the server is out the last rules
 should still apply." D427 sets the bound: at most 7 days.
 
@@ -25,10 +25,11 @@ A node admits a new terminal on an offline pass only when **all** hold:
 
 1. the pass verifies like any permission (grant key certificate chained to the
    pinned CA, signature, client proof over the TLS exporter, this node, in time);
-2. the node has not heard from the coordinator for 60 seconds on its own
-   control link (it observes this itself; an online node demands a fresh
+2. the machine itself saw the coordinator go quiet: it has not heard from the
+   coordinator for 60 seconds on its own control link, measured on the boot
+   clock (the node observes this itself; an online node demands a fresh
    15 minute permission, so a pass is not a way round a refusal that the
-   coordinator could still make);
+   coordinator could still make), and its elapsed time is trustworthy (below);
 3. the `sign_in` is not on the node's ended list (kept 8 days, already built; the 24 hour figure belongs only to the in-memory resume cache) and
    the person has no `terminal.login.revoke` standing;
 4. the pass's login grant allows the account asked for (the node checks the
@@ -118,7 +119,24 @@ a link-down timer on the node's boot clock, and a test for each row above.
 The wire format changes only by that field (the node already refuses unknown
 fields, so a node must be updated before passes are issued).
 
+## Owner decisions (2026-12-04)
+
+- **Offline pass:** "Only when the machine itself saw the coordinator go quiet,
+  and its clock is trustworthy." The node accepts a pass only during an outage
+  it observed itself, and only with trusted elapsed time: the boot clock for a
+  pass seen since this boot. After a reboot with no reliable time it refuses
+  every pass until it has heard from the coordinator again. A node never accepts
+  a pass because a client says the coordinator is down.
+- **Permit audit:** "Log when a session is let in and when it is cut." The
+  coordinator audits admission (`terminal.admit`) and every cut
+  (`terminal.cut`, with its reason: the sign-in ended, or the rules narrowed),
+  in the transaction that makes the change, into the existing audit table. A
+  15 minute renewal is not audited. Built in `node_sign_in.rs`.
+
 ## Questions for the owner
+
+Questions 1 to 3 below were put to the owner before these decisions; the two
+decisions above settle the pass trigger and the audit. The rest stay open.
 
 1. Pass lifetime: 7 days (D427, decided). The window after a theft while the
    coordinator is unreachable is up to 7 days; the signed removals note is what

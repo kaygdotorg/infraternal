@@ -640,6 +640,64 @@ async fn a_claimed_renewal_is_dropped_when_authority_changed_before_signing() {
     );
 }
 
+/// Admission and every cut are audited (owner answer 2026-12-04); a renewal is not.
+#[tokio::test]
+async fn admission_and_each_cut_are_audited_and_a_renewal_is_not() {
+    let world = World::new().await;
+    let now = 2_000_000;
+    let day = 86_400;
+    world
+        .sign_in("au", i64::try_from(now + 30 * day).unwrap())
+        .await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world
+        .permit("au", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    let count = |action: &'static str| {
+        let pool = world.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM mesh_audit WHERE action=?")
+                .bind(action)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(count("terminal.admit").await, 1);
+    assert_eq!(count("terminal.cut").await, 0);
+    // A renewal moves the end and writes no audit row.
+    sqlx::query("UPDATE node_authorizations SET stream_until=?, renew_at=?")
+        .bind(i64::try_from(now + day / 2).unwrap())
+        .bind(i64::try_from(now).unwrap())
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let revision = world.ends.revision().await.unwrap();
+    let due = world
+        .ends
+        .claim_renewals(now, 64, now + 100 * day, revision)
+        .await
+        .unwrap();
+    world
+        .ends
+        .renewed(&due[0], Some(now + day), now)
+        .await
+        .unwrap();
+    assert_eq!(
+        count("terminal.admit").await + count("terminal.cut").await,
+        1
+    );
+    // The sign-in ends: one cut is audited.
+    sqlx::query("DELETE FROM sessions WHERE token_hash='au'")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let grants: GrantReader = Arc::new(|_, _| Box::pin(async { Some(LoginGrant::default()) }));
+    world.ends.reconcile(now, &grants).await.unwrap();
+    assert_eq!(count("terminal.cut").await, 1);
+}
+
 /// A node that never answers delays no other: the second node is told while the
 /// first is still being tried, and the first end stays pending.
 #[tokio::test]
