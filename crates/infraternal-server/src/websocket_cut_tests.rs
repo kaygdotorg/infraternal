@@ -117,7 +117,7 @@ impl Cut {
     }
 
     /// Run `sql` on the pool's only connection.
-    async fn sql(&self, sql: &str) {
+    async fn sql(&self, sql: &'static str) {
         sqlx::query(sql).execute(&self.state.pool).await.unwrap();
     }
 }
