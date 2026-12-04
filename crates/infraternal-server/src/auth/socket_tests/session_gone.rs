@@ -568,6 +568,16 @@ async fn remote_session_reported_gone_closes_row_once_and_prunes() {
     .execute(&pool)
     .await
     .unwrap();
+    // The person also holds the owner's starter rule (any account on any host), so
+    // the rules allow the recorded account and the attach is not refused for it.
+    sqlx::query(
+        "INSERT OR IGNORE INTO login_rules (subject, account_kind, account, host_id, created_at) \
+         VALUES (?, 'any', NULL, NULL, unixepoch())",
+    )
+    .bind(&user)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let (stored_host, before_close): (Option<Vec<u8>>, Option<i64>) =
         sqlx::query_as("SELECT remote_host_id, closed_at FROM terminal_sessions WHERE id=?")
