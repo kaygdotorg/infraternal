@@ -911,7 +911,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 [[package]]
 name = "core-models"
 version = "0.0.7"
-source = "git+https://github.com/kaygdotorg/libcrux?rev=63523879b1d6e3226c63fde520e9a3bd2b2292ea#63523879b1d6e3226c63fde520e9a3bd2b2292ea"
+source = "git+https://github.com/kaygdotorg/libcrux?rev=f0b3b3715fe62f56031c0151aefa964a51e0aa17#f0b3b3715fe62f56031c0151aefa964a51e0aa17"
 dependencies = [
  "hax-lib",
  "pastey 0.2.3",
@@ -3156,7 +3156,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "libcrux-intrinsics"
 version = "0.0.10"
-source = "git+https://github.com/kaygdotorg/libcrux?rev=63523879b1d6e3226c63fde520e9a3bd2b2292ea#63523879b1d6e3226c63fde520e9a3bd2b2292ea"
+source = "git+https://github.com/kaygdotorg/libcrux?rev=f0b3b3715fe62f56031c0151aefa964a51e0aa17#f0b3b3715fe62f56031c0151aefa964a51e0aa17"
 dependencies = [
  "core-models",
  "hax-lib",
@@ -3166,7 +3166,7 @@ dependencies = [
 [[package]]
 name = "libcrux-macros"
 version = "0.0.4"
-source = "git+https://github.com/kaygdotorg/libcrux?rev=63523879b1d6e3226c63fde520e9a3bd2b2292ea#63523879b1d6e3226c63fde520e9a3bd2b2292ea"
+source = "git+https://github.com/kaygdotorg/libcrux?rev=f0b3b3715fe62f56031c0151aefa964a51e0aa17#f0b3b3715fe62f56031c0151aefa964a51e0aa17"
 dependencies = [
  "quote",
  "syn 3.0.10",
@@ -3175,7 +3175,7 @@ dependencies = [
 [[package]]
 name = "libcrux-ml-dsa"
 version = "0.0.12"
-source = "git+https://github.com/kaygdotorg/libcrux?rev=63523879b1d6e3226c63fde520e9a3bd2b2292ea#63523879b1d6e3226c63fde520e9a3bd2b2292ea"
+source = "git+https://github.com/kaygdotorg/libcrux?rev=f0b3b3715fe62f56031c0151aefa964a51e0aa17#f0b3b3715fe62f56031c0151aefa964a51e0aa17"
 dependencies = [
  "core-models",
  "hax-lib",
@@ -3189,7 +3189,7 @@ dependencies = [
 [[package]]
 name = "libcrux-platform"
 version = "0.0.4"
-source = "git+https://github.com/kaygdotorg/libcrux?rev=63523879b1d6e3226c63fde520e9a3bd2b2292ea#63523879b1d6e3226c63fde520e9a3bd2b2292ea"
+source = "git+https://github.com/kaygdotorg/libcrux?rev=f0b3b3715fe62f56031c0151aefa964a51e0aa17#f0b3b3715fe62f56031c0151aefa964a51e0aa17"
 dependencies = [
  "libc",
 ]
@@ -3197,7 +3197,7 @@ dependencies = [
 [[package]]
 name = "libcrux-secrets"
 version = "0.0.8"
-source = "git+https://github.com/kaygdotorg/libcrux?rev=63523879b1d6e3226c63fde520e9a3bd2b2292ea#63523879b1d6e3226c63fde520e9a3bd2b2292ea"
+source = "git+https://github.com/kaygdotorg/libcrux?rev=f0b3b3715fe62f56031c0151aefa964a51e0aa17#f0b3b3715fe62f56031c0151aefa964a51e0aa17"
 dependencies = [
  "crabgrind",
  "hax-lib",
@@ -3206,7 +3206,7 @@ dependencies = [
 [[package]]
 name = "libcrux-sha3"
 version = "0.0.12"
-source = "git+https://github.com/kaygdotorg/libcrux?rev=63523879b1d6e3226c63fde520e9a3bd2b2292ea#63523879b1d6e3226c63fde520e9a3bd2b2292ea"
+source = "git+https://github.com/kaygdotorg/libcrux?rev=f0b3b3715fe62f56031c0151aefa964a51e0aa17#f0b3b3715fe62f56031c0151aefa964a51e0aa17"
 dependencies = [
  "hax-lib",
  "libcrux-intrinsics",
@@ -3217,7 +3217,7 @@ dependencies = [
 [[package]]
 name = "libcrux-traits"
 version = "0.0.10"
-source = "git+https://github.com/kaygdotorg/libcrux?rev=63523879b1d6e3226c63fde520e9a3bd2b2292ea#63523879b1d6e3226c63fde520e9a3bd2b2292ea"
+source = "git+https://github.com/kaygdotorg/libcrux?rev=f0b3b3715fe62f56031c0151aefa964a51e0aa17#f0b3b3715fe62f56031c0151aefa964a51e0aa17"
 dependencies = [
  "libcrux-secrets",
  "rand 0.10.4",
