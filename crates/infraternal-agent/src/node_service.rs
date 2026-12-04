@@ -631,11 +631,15 @@ impl NodeService {
         tokio::pin!(serve);
         match signed_out.as_mut() {
             Some(signed_out) => {
-                tokio::select! {
-                    _ = &mut serve => {}
+                // Biased: the cut is looked at before the service on every poll. The
+                // grace that follows only lets a handler finish writing its goodbye;
+                // the handler itself stops serving the moment it sees the same cut,
+                // so no authority-bearing work runs in it.
+                tokio::select! { biased;
                     _ = signed_out.ended() => {
                         let _ = tokio::time::timeout(Duration::from_secs(2), &mut serve).await;
                     }
+                    _ = &mut serve => {}
                 }
             }
             None => {

@@ -266,9 +266,12 @@ impl Terminals {
         };
         let session = match admitted.signed_out.clone() {
             Some(mut watch) => {
-                tokio::select! {
-                    result = setup => result?,
+                // Biased: a cut or an elapsed bound that is already known is looked at
+                // first on every poll, so setup is never given another turn (no shell
+                // found or created, no connection accepted) once access has ended.
+                tokio::select! { biased;
                     _ = watch.ended() => return Err(refused("access ended, sign in again")),
+                    result = setup => result?,
                 }
             }
             None => setup.await?,
@@ -312,8 +315,10 @@ impl Terminals {
         // The relay stays alive (pinned, not dropped) while the goodbye is written:
         // dropping it closes the connection first.
         tokio::pin!(served);
-        tokio::select! {
-            result = &mut served => result,
+        // Biased for the same reason: once access has ended, the served connection
+        // is not polled again (no input, no output). The goodbye below only writes
+        // the final close; it spends no authority.
+        tokio::select! { biased;
             ended = signed_out.ended() => {
                 let mut bytes = Vec::new();
                 if infraternal_protocol::encode_frame_into(
@@ -326,6 +331,7 @@ impl Terminals {
                 }
                 Ok(())
             }
+            result = &mut served => result,
         }
     }
 }
