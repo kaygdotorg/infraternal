@@ -2415,9 +2415,12 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "dns-lookup",
+ "hickory-proto",
  "openssl",
+ "ring",
  "serde",
  "serde_json",
+ "socket2",
  "sqlx",
  "tokio",
  "unicode-width",

@@ -294,6 +294,8 @@ impl RotationKey {
 /// The serialized worker mutates the tunnel; enrollment binding scopes restored config to one host.
 pub struct Node<H: NodeHost> {
     state: NodeState<H>,
+    #[cfg(all(feature = "test-support", feature = "mesh-dns"))]
+    dns_refresh_count: usize,
 }
 
 /// Fields supplied by the engine's integration fixtures.
@@ -347,6 +349,8 @@ impl<H: NodeHost> Default for Node<H> {
                 binding: None,
                 network_status: H::NetworkStatus::default(),
             },
+            #[cfg(all(feature = "test-support", feature = "mesh-dns"))]
+            dns_refresh_count: 0,
         }
     }
 }
@@ -493,7 +497,18 @@ impl<H: NodeHost> Node<H> {
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn from_test_state(state: NodeState<H>) -> Self {
-        Self { state }
+        Self {
+            state,
+            #[cfg(feature = "mesh-dns")]
+            dns_refresh_count: 0,
+        }
+    }
+
+    /// Number of times [`Self::refresh_dns`] was called on this node in tests (#580).
+    #[cfg(all(feature = "test-support", feature = "mesh-dns"))]
+    #[must_use]
+    pub const fn dns_refresh_count(&self) -> usize {
+        self.dns_refresh_count
     }
 
     /// Inspect fixture state after exercising the shipping state machine.
@@ -591,6 +606,8 @@ impl<H: NodeHost> Node<H> {
                 store: Some(store),
                 ..Self::default().state
             },
+            #[cfg(all(feature = "test-support", feature = "mesh-dns"))]
+            dns_refresh_count: 0,
         };
         if node.enabled() {
             node.up_with_open(open)?;
@@ -1101,6 +1118,18 @@ impl<H: NodeHost> Node<H> {
             .worker
             .as_ref()
             .map_or_else(|| Ok(CounterMap::new()), Worker::counters)
+    }
+
+    /// Re-evaluate host DNS integration against the current protected host names (#580).
+    #[cfg(feature = "mesh-dns")]
+    pub fn refresh_dns(&mut self) {
+        #[cfg(feature = "test-support")]
+        {
+            self.dns_refresh_count += 1;
+        }
+        if let Some(worker) = self.state.worker.as_ref() {
+            let _ = worker.refresh_dns();
+        }
     }
 
     /// Whether this userspace node may start relayed sessions from both ends of a pair.

@@ -3739,7 +3739,7 @@ impl Node {
                 }
                 self.config = Some(config);
                 #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-                self.publish_dns(dns_records)?;
+                self.publish_dns(dns_records, false)?;
                 return Ok(());
             }
         }
@@ -3885,7 +3885,7 @@ impl Node {
             let _retire = crate::cutoff_measure::Stage::new(config.node, config.version, "retire");
             self.config = Some(config);
             #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-            self.publish_dns(dns_records)?;
+            self.publish_dns(dns_records, false)?;
             self.connection_cleanup_pending = true;
             return self.finish_connection_cleanup();
         }
@@ -4103,7 +4103,7 @@ impl Node {
         }
         self.config = Some(config);
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-        self.publish_dns(dns_records)?;
+        self.publish_dns(dns_records, false)?;
         self.connection_cleanup_pending = true;
         self.finish_connection_cleanup()
     }
@@ -4204,7 +4204,12 @@ impl Node {
 
     #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
     /// Routes the accepted suffixes through the host resolver, then swaps in their names.
-    fn publish_dns(&mut self, records: crate::dns::Records) -> io::Result<()> {
+    /// Relay changes require the host to remove any stale exact mesh entries first.
+    fn publish_dns(
+        &mut self,
+        records: crate::dns::Records,
+        require_host_dns: bool,
+    ) -> io::Result<()> {
         let resolver = self
             .dns_resolver
             .as_ref()
@@ -4213,11 +4218,27 @@ impl Node {
             crate::wireguard::INTERFACE,
             &records,
             nix::unistd::Uid::effective().as_raw(),
+            require_host_dns,
         ) {
+            if require_host_dns {
+                return Err(error);
+            }
             tracing::warn!("mesh DNS host resolver integration could not be updated: {error}");
         }
         resolver.publish(records);
         Ok(())
+    }
+
+    #[cfg(all(feature = "mesh-dns", feature = "relay", target_os = "linux"))]
+    /// Re-evaluates host split DNS for protected names. An inactive view is still pending (#580).
+    pub(crate) fn refresh_dns(&mut self) -> io::Result<bool> {
+        #[cfg(test)]
+        crate::dns_integration::note_dns_refresh();
+        let Some(config) = self.config.as_ref().filter(|_| self.active()) else {
+            return Ok(false);
+        };
+        self.publish_dns(crate::dns::Records::from_config(config)?, true)?;
+        Ok(true)
     }
     fn finish_connection_cleanup(&mut self) -> io::Result<()> {
         if self.connection_cleanup_pending {

@@ -26,6 +26,7 @@ fn inherited_flags_keep_public_parser_validation_and_values() {
                 .and_then(|fd| i32::try_from(*fd).ok()),
             state: parsed.matches.get_one::<String>("state").map(PathBuf::from),
             mesh_state: None,
+            mesh_server_host: None,
         };
         let inherited = Inherited::try_parse_from(
             std::iter::once("infraternal agent").chain(flags.iter().copied()),
@@ -55,14 +56,26 @@ fn inherited_agent_accepts_a_mesh_only_state_override() {
         "infraternal agent",
         "--fd=3",
         "--mesh-state=/var/lib/infraternal/mesh",
+        "--mesh-server-host=test.ssh.example.test",
     ])
     .expect("parse the internal Mesh state override");
     assert_eq!(parsed.options.state, None);
+    assert_eq!(
+        parsed.options.mesh_server_host.as_deref(),
+        Some("test.ssh.example.test")
+    );
     assert_eq!(
         parsed.options.mesh_state,
         Some(PathBuf::from("/var/lib/infraternal/mesh"))
     );
     assert!(Inherited::try_parse_from(["infraternal agent", "--fd=3", "--mesh-state",]).is_err());
+    assert!(
+        Inherited::try_parse_from([
+            "infraternal agent",
+            "--mesh-server-host=test.ssh.example.test"
+        ])
+        .is_err()
+    );
 }
 
 #[test]

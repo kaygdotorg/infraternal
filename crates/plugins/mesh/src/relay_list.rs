@@ -31,7 +31,7 @@ pub use infraternal_mesh_node::relay_list::{
 #[cfg(test)]
 use infraternal_mesh_node::relay_list::{MAX_PEM, MAX_ROOTS};
 
-/// The node's file for the last relay list it accepted, beside its other mesh state.
+/// The node's file for the latest public relay intent, beside its other mesh state.
 pub const FILE: &str = "mesh-relays.json";
 /// A saved relay list is an action-shaped record, so loading and saving share its frame bound.
 const MAX_FILE_BYTES: u64 = infraternal_plugin_api::MAX_ACTION_BYTES as u64;

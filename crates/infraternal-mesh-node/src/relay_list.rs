@@ -1,7 +1,7 @@
 //! Relay lists and role requests received over the authenticated coordinator link.
 
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 /// The coordinator-to-node action that carries a [`RelayList`].
 pub const ACTION: &str = "mesh.relays";
@@ -58,6 +58,18 @@ pub struct RelayEntry {
     /// This relay also accepts connections at [`STREAM_PATH`] on the enrolled HTTPS origin.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub websocket: bool,
+}
+
+impl RelayEntry {
+    /// The first listed address usable by the IPv4 relay path.
+    #[must_use]
+    pub fn listed_ipv4(&self) -> Option<SocketAddr> {
+        self.addresses
+            .iter()
+            .copied()
+            .find(IpAddr::is_ipv4)
+            .map(|address| SocketAddr::new(address, self.port))
+    }
 }
 
 /// The relay role a node runs (D402 Q3, Q4). It holds the relay leaf's private key, so it is
