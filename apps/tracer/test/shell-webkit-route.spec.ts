@@ -15,8 +15,8 @@ import { devices, webkit } from "playwright";
  * terminal. This spec guards the real preview build in WebKit. `#/secrets` joins when that section exists.
  */
 const routes = [
-  ["#/settings/themes", /Themes/],
-  ["#/mesh", /build-01|nix-cache|Mesh/],
+  ["#/settings/themes", /^Themes$/],
+  ["#/mesh", /build-01|nix-cache/],
 ] as const;
 
 for (const [hash, heading] of routes) {
@@ -31,7 +31,7 @@ for (const [hash, heading] of routes) {
       await page.goto(`/?mock=1&proto=product&fresh=1&theme=ink${hash}`);
       await expect(page.locator(".sh-root").first()).toBeVisible({ timeout: 20_000 });
       await expect.poll(() => page.evaluate(() => location.hash), { timeout: 10_000 }).toBe(hash);
-      await expect(page.locator(".sh-root .sh-content:visible", { hasText: heading }).first()).toBeVisible({ timeout: 15_000 });
+      await expect(page.locator(".sh-root").getByText(heading).filter({ visible: true }).first()).toBeVisible({ timeout: 15_000 });
       // The shell keeps the console page mounted but hidden, so only a visible terminal means the wrong page.
       await expect(page.locator(".sh-root .terminal-host:visible")).toHaveCount(0);
     } finally { await browser.close(); }
