@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 type Sent = Arc<Mutex<Vec<Message>>>;
 
 /// A socket sink that only records what is written to it.
-fn recording_sink(sent: &Sent) -> impl futures_util::Sink<Message, Error = axum::Error> + Unpin {
+fn recording_sink(sent: Sent) -> impl futures_util::Sink<Message, Error = axum::Error> + Unpin {
     Box::pin(futures_util::sink::unfold(
-        sent.clone(),
+        sent,
         |sent, message: Message| async move {
             sent.lock().unwrap().push(message);
             Ok::<_, axum::Error>(sent)
@@ -87,7 +87,7 @@ impl Cut {
 
     /// Apply the rule cut once; whether a stream is still owed a look.
     async fn cut(&mut self) -> Result<bool, ()> {
-        let mut sink = recording_sink(&self.sent);
+        let mut sink = recording_sink(self.sent.clone());
         let mut encode = Vec::new();
         cut_streams_the_rules_no_longer_allow(
             &self.state,
