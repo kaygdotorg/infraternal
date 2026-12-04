@@ -698,6 +698,78 @@ class Pinger:
         self.thread.join(timeout=5)
 
 
+FLOW_RECEIVER = r"""import socket,sys,time
+kind = socket.SOCK_DGRAM if sys.argv[2] == "udp" else socket.SOCK_STREAM
+with socket.socket(socket.AF_INET, kind) as listener:
+    listener.bind((sys.argv[1], 18231))
+    if kind == socket.SOCK_STREAM:
+        listener.listen(1)
+    print("ready", flush=True)
+    if kind == socket.SOCK_DGRAM:
+        while True:
+            print(listener.recv(64).decode().strip(), time.monotonic(), flush=True)
+    connection, _ = listener.accept()
+    with connection, connection.makefile() as stream:
+        for packet in stream:
+            print(packet.strip(), time.monotonic(), flush=True)
+"""
+
+FLOW_SENDER = r"""import socket,sys,time
+kind = socket.SOCK_DGRAM if sys.argv[2] == "udp" else socket.SOCK_STREAM
+with socket.socket(socket.AF_INET, kind) as sender:
+    if kind == socket.SOCK_STREAM:
+        sender.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sender.connect((sys.argv[1], 18231))
+    while True:
+        sender.sendall(f"{time.monotonic()}\n".encode())
+        time.sleep(0.05)  # Pace each fixture flow through the cut.
+"""
+
+
+class FlowProbe(Pinger):
+    """Measure receipt inside the namespace on one UDP socket or one TCP connection."""
+
+    def __init__(self, topology: Topology, address: str, protocol: str):
+        """Start a sink before sending, and record sender and receiver timestamps."""
+        self.process = subprocess.Popen(
+            ["ip", "netns", "exec", topology.nodes["B"], "python3", "-c", FLOW_RECEIVER, address, protocol],
+            stdout=subprocess.PIPE, text=True,
+        )
+        self.sender = None
+        self.replies = queue.Queue()
+        assert self.process.stdout is not None
+        try:
+            if (not select.select([self.process.stdout], [], [], 5)[0]
+                    or self.process.stdout.readline().strip() != "ready"):
+                raise RuntimeError("flow receiver did not bind")
+            self.thread = threading.Thread(target=self.drain, daemon=True)
+            self.thread.start()
+            self.sender = subprocess.Popen(
+                ["ip", "netns", "exec", topology.nodes["A"], "python3", "-c", FLOW_SENDER, address, protocol]
+            )
+        except BaseException:
+            self.stop()
+            raise
+
+    def drain(self) -> None:
+        """Use the namespace's shared monotonic clock to track packet delivery."""
+        assert self.process.stdout is not None
+        for line in self.process.stdout:
+            sent, received = map(float, line.split())
+            self.replies.put((received, (received - sent) * 1000))
+
+    def stop(self) -> None:
+        """Stop both fixture processes and discard their private sockets."""
+        if self.sender is not None and self.sender.poll() is None:
+            self.sender.kill()
+            self.sender.wait(timeout=5)
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait(timeout=5)
+        if hasattr(self, "thread"):
+            self.thread.join(timeout=5)
+
+
 def percentile(values: list[float], fraction: float) -> float | None:
     """Nearest-rank percentile, or None for no samples."""
     if not values:
@@ -1094,6 +1166,10 @@ def cut_direct(
     time.sleep(1)
     if case == "one-way":
         return one_way_delivery(topology, members, targets[0])
+    if case in {"active-udp-cut", "established-tcp-cut"}:
+        return flow_cut(topology, members, pingers, targets[0], case)
+    if case == "unanswered-syn":
+        return unanswered_syn(topology, members, pingers, targets[0])
     idle_switches = []
     if measure_idle:
         before = [thread_switches(node.pid) for node in members]
@@ -1109,8 +1185,10 @@ def cut_direct(
         result["returned_to_direct"] = wait_for_direct_again(topology, members, sides, pingers[-1])
         if result["returned_to_direct"]:
             result["second_cut"] = direct_cut_round(topology, members, pingers, targets, sides, case)
-    if case == "failed-replacement" and result["first_reply_ms"] is not None:
-        result["replacement"] = replace_relay_list(members, pingers[-1], listed)
+    if case in {"failed-replacement", "unreachable-replacement"} and result["first_reply_ms"] is not None:
+        result["replacement"] = replace_relay_list(
+            members, pingers[-1], listed, resolves=case == "unreachable-replacement",
+        )
     return {**result, "case": case, "phase_ms": phase_ms,
             "idle_window_s": DIRECT_CUT_IDLE_SECONDS if measure_idle else 0,
             "idle_context_switches": idle_switches}
@@ -1152,11 +1230,18 @@ for sequence in range(80):
             "relayed": [bool(relay_status(node).get("relayed")) for node in members]}
 
 
-def replace_relay_list(members: list, pinger: Pinger, listed: dict) -> dict:
-    """Keep an active relay usable while an invalid list is rejected, then apply a valid list."""
+def replace_relay_list(members: list, pinger: Pinger, listed: dict, resolves: bool) -> dict:
+    """Keep the live relay during a failed start, then apply the working list again."""
     member = members[0]
-    # The accepted name has no address in this private topology, which has no DNS uplink.
-    reply = member.call("mesh.relays", {"relays": [{"name": "unavailable.invalid", "port": RELAY_PORT}]})
+    # A numeric address passes resolution but the adjacent port has no relay listener.
+    # Without an address, resolution fails inside the private topology.
+    current = listed["relays"][0]
+    failed = (
+        {**current, "port": current["port"] + 1}
+        if resolves
+        else {"name": "unavailable.invalid", "port": RELAY_PORT}
+    )
+    reply = member.call("mesh.relays", {"relays": [failed]})
     assert reply.get("accepted"), reply
     # sleep: let the relay runtime finish rejecting the replacement before checking delivery.
     time.sleep(1)
@@ -1168,11 +1253,9 @@ def replace_relay_list(members: list, pinger: Pinger, listed: dict) -> dict:
             "valid_list_reply_ms": round(replied[0] * 1000, 3) if replied[0] is not None else None}
 
 
-def direct_cut_round(topology: Topology, members: list, pingers: list[Pinger],
-                     targets: list[str], sides: tuple, case: str) -> dict:
-    """Time the first post-cut replies through the retained relay path."""
+def block_direct(topology: Topology, sides: tuple, case: str) -> float:
+    """Cut underlay UDP and return the time the namespace rules took effect."""
     hook, address = ("input", "saddr") if case == "ingress" else ("output", "daddr")
-    started = time.monotonic()
     for side in sides:
         other = "B" if side == "A" else "A"
         apply_nft(topology.nodes[side], f"""table ip direct_cut {{
@@ -1181,7 +1264,14 @@ def direct_cut_round(topology: Topology, members: list, pingers: list[Pinger],
                 ip {address} {topology.public_address[other]} meta l4proto udp counter drop
             }}
         }}""")
-    installed = time.monotonic()
+    return time.monotonic()
+
+
+def direct_cut_round(topology: Topology, members: list, pingers: list[Pinger],
+                     targets: list[str], sides: tuple, case: str) -> dict:
+    """Time the first post-cut replies through the retained relay path."""
+    started = time.monotonic()
+    installed = block_direct(topology, sides, case)
     active = [Pinger(topology.nodes[side], target) for side, target in zip(sides, targets)]
     pingers.extend(active)
     replies, notices = wait_for_relay(members, active, installed, case)
@@ -1203,6 +1293,51 @@ def direct_cut_round(topology: Topology, members: list, pingers: list[Pinger],
         "control_wakes": notices,
         "via": via,
     }
+
+
+def flow_cut(topology: Topology, members: list, pingers: list[Pinger], target: str, case: str) -> dict:
+    """Cut a running flow without opening a new socket or sending an echo request."""
+    protocol = "udp" if case == "active-udp-cut" else "tcp"
+    flow = FlowProbe(topology, target, protocol)
+    pingers.append(flow)
+    assert flow.first_after(time.monotonic(), 3) is not None, "flow did not establish before cut"
+    started = time.monotonic()
+    installed = block_direct(topology, ("A",), case)
+    replies, notices = wait_for_relay(members, [flow], installed, case)
+    first = replies[0]
+    via = [next((pair.get("via") for pair in relay_status(member).get("relayed", [])), None)
+           for member in members]
+    return {"case": case, "via": via, "control_wakes": notices,
+            "first_reply_ms": round((installed - started + first) * 1000, 3) if first is not None else None}
+
+
+def unanswered_syn(topology: Topology, members: list, pingers: list[Pinger], target: str) -> dict:
+    """Drop one service's SYNs while the WireGuard path remains reachable."""
+    apply_nft(topology.nodes["B"], """table inet silent_service {
+        chain input {
+            type filter hook input priority filter; policy accept;
+            tcp dport 18231 counter drop
+        }
+    }""")
+    client = """import socket, sys
+with socket.socket() as stream:
+    stream.settimeout(3)
+    try:
+        stream.connect((sys.argv[1], 18231))
+    except TimeoutError:
+        sys.exit(0)
+    sys.exit(1)
+"""
+    ns(topology.nodes["A"], "python3", "-c", client, target)
+    notices = 0
+    while select.select([members[0].sock], [], [], 0)[0]:
+        stream, kind, body = members[0].read()
+        notices += (stream, kind) == (0, 0x34) and len(body) == 32
+    proof = Pinger(topology.nodes["A"], target)
+    pingers.append(proof)
+    direct = proof.first_after(time.monotonic(), 2) is not None
+    via = [bool(relay_status(member).get("relayed")) for member in members]
+    return {"case": "unanswered-syn", "direct_reply": direct, "control_wakes": notices, "relayed": via}
 
 
 def wait_for_direct_again(topology: Topology, members: list, sides: tuple, pinger: Pinger) -> bool:
@@ -1713,7 +1848,12 @@ def outer(args: argparse.Namespace) -> int:
                          for cut in cuts)
             print(json.dumps({"trials": len(cuts), "one_way_direct": stable}))
             return int(stable != len(cuts))
-        if args.direct_case == "failed-replacement":
+        if args.direct_case == "unanswered-syn":
+            stable = sum(cut.get("direct_reply") and cut.get("control_wakes") == 0
+                         and cut.get("relayed") == [False, False] for cut in cuts)
+            print(json.dumps({"trials": len(cuts), "healthy_path_kept": stable}))
+            return int(stable != len(cuts))
+        if args.direct_case in {"failed-replacement", "unreachable-replacement"}:
             recovered = sum(replacement.get("kept_working") and replacement.get("kept_relay")
                             and replacement.get("valid_list_reply_ms") is not None
                             for cut in cuts if (replacement := cut.get("replacement")))
@@ -1796,6 +1936,7 @@ def main() -> None:
         "one-sided", "two-sided", "one-sided-offline", "two-sided-offline", "loss-jitter",
         "startup-probe-loss", "ingress", "check-only-loss", "coordinator-resumes", "second-cut",
         "one-way", "failed-replacement",
+        "active-udp-cut", "established-tcp-cut", "unanswered-syn", "unreachable-replacement",
     ), help="select the traffic direction and coordinator availability for the direct-path proof")
     parser.add_argument("--skip-direct-idle", action="store_true", help="skip the 30 second idle baseline")
     parser.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)
