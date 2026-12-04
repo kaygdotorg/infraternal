@@ -203,7 +203,7 @@ struct State {
     starting: bool,
     /// Bumped by every start; a start that finishes after a newer one began closes its own.
     paths_generation: u64,
-    /// A first start is running, so pairs failing at the same deadline start it only once.
+    /// The generation of a start or replacement in progress.
     paths_starting: Option<u64>,
     /// Shared host network-change bus passed to each started [`RelayPaths`] (#580).
     network_changes: Option<NetworkChanges>,
