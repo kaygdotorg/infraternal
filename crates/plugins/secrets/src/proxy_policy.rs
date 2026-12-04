@@ -7,7 +7,7 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper::Method;
 use ring::hmac;
-use std::io;
+use std::{borrow::Cow, io};
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
@@ -340,34 +340,11 @@ pub(crate) const REQUEST_METHODS: &[Method] = &[
 /// One requested method and canonical HTTPS URL.
 #[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Destination {
+pub struct Destination<'a> {
     /// Case-sensitive HTTP method.
-    pub method: String,
-    /// The HTTPS URL whose effective origin the vault must authorize.
-    pub url: String,
-}
-
-impl Destination {
-    /// Parse a canonical HTTPS target and refuse tunnel and header-echo methods.
-    pub(crate) fn https_url(&self) -> Option<url::Url> {
-        if self.url.len() > 2048 {
-            return None;
-        }
-        let url = url::Url::parse(&self.url).ok()?;
-        (url.scheme() == "https"
-            && (url.as_str() == self.url
-                || url.port().is_none()
-                    && self.url == format!("https://{}:443{}", url.host_str()?, url.path()))
-            && https_origin(&url).is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && REQUEST_METHODS
-                .iter()
-                .any(|method| method.as_str() == self.method))
-        .then_some(url)
-    }
+    pub method: Cow<'a, str>,
+    /// Borrow the received header until the target is checked in wiping storage.
+    pub url: Cow<'a, str>,
 }
 
 /// Represent an HTTPS origin with its effective port, including the default.

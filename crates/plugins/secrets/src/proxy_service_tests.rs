@@ -30,7 +30,7 @@ async fn allow_once_cannot_be_spent_after_bearer_renewal() {
     let origin = "https://127.0.0.1:1";
     let destination = Destination {
         method: "GET".into(),
-        url: format!("{origin}/"),
+        url: format!("{origin}/").into(),
     };
     let scratch = tempfile::tempdir().unwrap();
     let directory = scratch.path().join("vault");
@@ -251,7 +251,7 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
     let address = loopback.local_addr().unwrap();
     let destination = Destination {
         method: "POST".into(),
-        url: format!("https://localhost:{}/status", address.port()),
+        url: format!("https://localhost:{}/status", address.port()).into(),
     };
     let credential_to_inject = VaultKey::generate().unwrap();
     let value = Zeroizing::new(URL_SAFE_NO_PAD.encode(credential_to_inject.as_bytes()));
@@ -438,7 +438,7 @@ struct RequestFixture {
     /// Upstream address for both direct and proxied calls.
     address: std::net::SocketAddr,
     /// Request destination allowed by the fixture policy.
-    destination: Destination,
+    destination: Destination<'static>,
     /// Synthetic key also used for direct requests.
     value: zeroize::Zeroizing<String>,
     /// Vault directory for the cold-read measurement.
@@ -469,7 +469,7 @@ impl RequestFixture {
     ) -> Self {
         let destination = Destination {
             method: "POST".into(),
-            url: format!("https://localhost:{}/request", address.port()),
+            url: format!("https://localhost:{}/request", address.port()).into(),
         };
         let value = zeroize::Zeroizing::new("synthetic-fixture-value".to_owned());
         let root = directory.join("vaults");
@@ -555,7 +555,7 @@ async fn request_latency_fixture() {
         peer,
         credential,
     } = RequestFixture::open(scratch.path(), address, client, true);
-    let endpoint = HttpsEndpoint::new(destination.clone()).unwrap();
+    let endpoint = HttpsEndpoint::new(&destination).unwrap();
     let mut direct = Vec::new();
     let mut proxied = Vec::new();
     let mut added = Vec::new();
@@ -646,7 +646,7 @@ async fn request_latency_fixture() {
             node_name: "build-01".into(),
             node: 1,
             key_name: "latency".into(),
-            host: endpoint.origin(),
+            host: Some(endpoint.origin()),
             time: now().unwrap(),
             result: UseResult::Started,
         };

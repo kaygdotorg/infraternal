@@ -40,7 +40,7 @@ pub struct Use<'a> {
     /// Short account credential presented over the authenticated channel.
     pub credential: &'a Credential,
     /// The requested method and HTTPS URL, checked against the local key policy.
-    pub destination: &'a Destination,
+    pub destination: &'a Destination<'a>,
     /// Only the body crosses to the approved HTTPS service.
     pub body: Bytes,
 }
@@ -541,8 +541,8 @@ impl CredentialProxy {
         let Ok(request_id) = crate::os_random::array() else {
             return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
         };
-        let endpoint = HttpsEndpoint::new(request.destination.clone());
-        let origin = endpoint.as_ref().and_then(HttpsEndpoint::origin);
+        let endpoint = HttpsEndpoint::new(request.destination);
+        let origin = endpoint.as_ref().map(HttpsEndpoint::origin);
         let mut audit = AuditRow {
             request: request_id,
             uid: grant.account().uid,
@@ -587,7 +587,6 @@ impl CredentialProxy {
         self.checkpoint(tests::CrashPhase::Started);
         let vault = Arc::clone(&self.vault);
         let key_name = key_name.to_owned();
-        let destination = request.destination.clone();
         // The bearer bounds this request. The immutable approval bounds the
         // spent record, including requests made with a later bearer.
         let approval = grant.once_approval(&origin);
@@ -596,7 +595,7 @@ impl CredentialProxy {
             if current >= expiry {
                 return Err(VaultFailure::Unavailable);
             }
-            vault.for_destination_until(&key_name, &destination, approval, current, expiry)
+            vault.for_origin_until(&key_name, &origin, approval, current, expiry)
         })
         .await;
         let key = match key {

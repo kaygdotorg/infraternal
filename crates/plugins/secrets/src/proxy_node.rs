@@ -905,9 +905,8 @@ async fn dispatch(
     if let Some(notify) = notify {
         let _ = notify.send(grant.revocations());
     }
-    let auth = one_header(request.headers(), "authorization")?;
     if request.method() == Method::POST && request.uri().path() == "/renew" {
-        let encoded = auth
+        let encoded = one_header(request.headers(), "authorization")?
             .strip_prefix("Renewal ")
             .filter(|value| value.len() == 43)?;
         let mut decoded = Zeroizing::new([0; 33]);
@@ -931,15 +930,14 @@ async fn dispatch(
     if request.uri().path() != "/use" {
         return None;
     }
+    let (parts, body) = request.into_parts();
+    let auth = one_header(&parts.headers, "authorization")?;
     let destination = Destination {
-        method: request.method().as_str().to_owned(),
-        url: one_header(request.headers(), "x-infraternal-target")?.to_owned(),
+        method: parts.method.as_str().into(),
+        url: one_header(&parts.headers, "x-infraternal-target")?.into(),
     };
     let credential = Credential::decode(auth.strip_prefix("Bearer ")?).ok()?;
-    let body = Limited::new(request.into_body(), MAX_REQUEST_BYTES)
-        .collect()
-        .await
-        .ok()?;
+    let body = Limited::new(body, MAX_REQUEST_BYTES).collect().await.ok()?;
     let body = Bytes::from_owner(crate::proxy_reply::copy_received_body(body.aggregate()));
     let reply = proxy
         .execute_with_delivery(

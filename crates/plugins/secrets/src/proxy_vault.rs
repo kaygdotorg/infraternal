@@ -6,7 +6,7 @@
 use crate::{
     SecretsNodeStore, StorageError, TransferAction, TransferAuthority, VaultId, VaultKey,
     kdbx::{self, EditableField},
-    proxy_policy::{Destination, HostChoice},
+    proxy_policy::HostChoice,
     verify_and_open_vault_envelope,
 };
 use aes_gcm::{
@@ -463,31 +463,30 @@ impl ProxyVault {
     pub(crate) fn for_destination(
         &self,
         name: &str,
-        destination: &Destination,
+        destination: &crate::proxy_policy::Destination<'_>,
         approval: Option<([u8; 16], i64)>,
         now: i64,
     ) -> Result<StoredKey, VaultFailure> {
-        self.for_destination_until(name, destination, approval, now, i64::MAX)
+        let endpoint =
+            crate::proxy_http::HttpsEndpoint::new(destination).ok_or(VaultFailure::Invalid)?;
+        self.for_origin_until(name, &endpoint.origin(), approval, now, i64::MAX)
     }
 
-    /// Check the request deadline again after taking the vault lock. Keep the
-    /// spent record through the independent approval deadline.
-    pub(crate) fn for_destination_until(
+    /// Authorize the origin already checked at the HTTP boundary.
+    /// Check the request deadline again under the lock. Keep the spent record
+    /// through the independent approval deadline.
+    pub(crate) fn for_origin_until(
         &self,
         name: &str,
-        destination: &Destination,
+        origin: &str,
         approval: Option<([u8; 16], i64)>,
         now: i64,
         request_deadline: i64,
     ) -> Result<StoredKey, VaultFailure> {
         let began = std::time::Instant::now();
-        let origin = destination
-            .https_url()
-            .and_then(|url| crate::proxy_policy::https_origin(&url))
-            .ok_or(VaultFailure::Invalid)?;
         // Stored hosts need only a read. Unknown hosts and app choices retry
         // under the file lock before they change persistent key policy.
-        if let Some(key) = self.read_key(name, &origin, approval.is_some(), now) {
+        if let Some(key) = self.read_key(name, origin, approval.is_some(), now) {
             return key;
         }
         let _guard = self.edit_guard()?;
@@ -498,7 +497,7 @@ impl ProxyVault {
         if now >= request_deadline {
             return Err(VaultFailure::Unavailable);
         }
-        let decision = policy.use_host(&origin, approval, now);
+        let decision = policy.use_host(origin, approval, now);
         if matches!(decision, Err(VaultFailure::HostApprovalRequired)) {
             policy
                 .host_policy
@@ -510,13 +509,13 @@ impl ProxyVault {
             policy
                 .host_policy
                 .pending
-                .insert(origin, now.saturating_add(PENDING_SECS));
+                .insert(origin.to_owned(), now.saturating_add(PENDING_SECS));
             self.save_policy(&mut db, generation, entry, &policy, now)?;
             return Err(VaultFailure::HostApprovalRequired);
         }
         let (pass_response, applied) = decision?;
         if applied.is_some() {
-            policy.host_policy.pending.remove(&origin);
+            policy.host_policy.pending.remove(origin);
             self.save_policy(&mut db, generation, entry, &policy, now)?;
         }
         Self::stored(&db, entry, policy, pass_response, applied)

@@ -160,9 +160,9 @@ fn request(matches: &ArgMatches) -> io::Result<Value> {
     let proof_file = Path::new(input("proof_file")?);
     let method = input("method")?;
     let url = input("url")?;
-    if HttpsEndpoint::new(Destination {
-        method: method.to_owned(),
-        url: url.to_owned(),
+    if HttpsEndpoint::new(&Destination {
+        method: method.into(),
+        url: url.into(),
     })
     .is_none()
     {
