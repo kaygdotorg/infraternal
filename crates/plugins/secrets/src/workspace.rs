@@ -108,6 +108,9 @@ pub enum Error {
     /// An authenticated snapshot contradicts a previously observed head.
     #[error("workspace history moved backwards or changed at a known revision")]
     Rollback,
+    /// The local journal conflicts with the version kept in protected storage.
+    #[error("workspace journal was replaced")]
+    JournalReplaced,
     /// An edit could not be applied to the authenticated layout.
     #[error("workspace edit could not be applied")]
     Edit,

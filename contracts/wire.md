@@ -1036,9 +1036,19 @@ authenticated. The `sealed` field is unpadded base64url. It contains a
 tag. The platform holds the encrypted journal and its independent checkpoint
 across reloads. The journal also uses CBOR, with a separate encryption context.
 The client parses both in the wiped plaintext buffer. The checkpoint
-checks coordinator progress. The client relies on local storage to return its
-latest atomic write. Journals sealed at the same coordinator head are
-indistinguishable by that checkpoint alone. Adapter
+checks coordinator progress. A separate journal stamp contains a stable local
+identity, a generation that advances on every seal, and a random seal ID.
+Where the platform has protected storage such as an OS keychain, keep that
+stamp there for each account and journal. Serialize these writes. Atomically
+write the ciphertext first, then pin its stamp before sending a save. On restore, the client
+rejects another identity, an older generation, or a different seal of the
+pinned generation. Treat a missing file with a protected stamp as a replacement
+too. Keep the stamp after a refusal. The client accepts a newer authenticated
+generation of the same journal after an interrupted write. Pin it before sending new
+edits. Keep the archived journal and its stamp before switching to a new local
+identity. A bootstrap without an existing stamp cannot prove local freshness.
+On a platform without protected storage, a valid older journal with the same
+coordinator checkpoint can still replace the current journal. Adapter
 types must wipe decoded layouts and edits when dropped. Clear those values,
 any recovery views, and any adapter-owned copies when Secrets locks.
 
