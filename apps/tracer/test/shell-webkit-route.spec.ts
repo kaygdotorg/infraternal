@@ -24,7 +24,7 @@ for (const [hash, heading] of routes) {
     let browser;
     try { browser = await webkit.launch(); } catch (error) { test.skip(true, `WebKit cannot start on this host: ${String(error).split("\n")[0]}`); return; }
     try {
-      const context = await browser.newContext({ ...devices["iPhone 15"], ...(test.info().project.use.baseURL ? { baseURL: test.info().project.use.baseURL } : {}) });
+      const context = await browser.newContext({ ...devices["iPhone 15"], baseURL: test.info().project.use.baseURL ?? "http://localhost:4621" });
       const page = await context.newPage();
       await page.request.post("/__mock/reset");
       await page.request.post("/__mock/mesh", { data: { grants: [{ id: "g1", from: "build-01", to: "nix-cache" }] } });
