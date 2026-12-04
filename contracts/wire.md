@@ -1045,11 +1045,14 @@ its stamp, then promote the staged file and sync the directory again. Pinning
 commits the edit. Acknowledge it or send the save only after that point.
 After interruption, authenticate the exact pinned seal in the active or staged
 file before staging again. If only the staged file matches, finish promoting
-it. If neither matches, keep the pin and report that the committed journal is
-missing or replaced. Keep the archived journal and its stamp before switching
-to a new local identity. Initial coordinator trust on a device with no trusted
-checkpoint remains an owner decision. An adapter can supply a trusted
-checkpoint when one is available.
+it. If promotion fails, read the pin before retrying because the edit may
+already be committed. If neither file matches, keep the pin and report that
+the committed journal is missing or replaced. If a protected slot has no pin,
+start a fresh journal only when both files are absent. Preserve any existing
+files for recovery and report the missing pin. Keep the archived journal and
+its stamp before switching to a new local identity. Initial coordinator trust
+on a device with no trusted checkpoint remains an owner decision. An adapter
+can supply a trusted checkpoint when one is available.
 On a platform without protected storage, a valid older journal with the same
 coordinator checkpoint can still replace the current journal. Adapter
 types must wipe decoded layouts and edits when dropped. Clear those values,

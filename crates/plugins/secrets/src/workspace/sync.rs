@@ -397,7 +397,10 @@ impl SealedJournal {
     /// After any interruption, resolve the pinned generation before staging again.
     ///
     /// # Errors
-    /// Returns the first error from platform storage.
+    /// Returns the first error from platform storage. Promotion can fail after
+    /// the pin has committed the edit. Read the pin and resolve the committed
+    /// file before retrying. A caller that acknowledges at the pin must finish
+    /// promotion before reusing the staged slot.
     pub fn commit<S: JournalStorage>(&self, storage: &mut S) -> Result<(), S::Error> {
         storage.stage(&self.sealed)?;
         storage.pin(self.stamp)?;
@@ -463,13 +466,22 @@ impl<I: Serialize> Sync<I> {
 }
 
 impl<I: Serialize + DeserializeOwned> Sync<I> {
-    /// Authenticate the journal against its protected stamp and coordinator checkpoint.
-    /// Use `None` for the stamp only when no protected stamp is available.
-    /// With protected storage, only the exact pinned seal can be opened.
+    /// Open a journal on a platform that has no protected storage.
+    /// The checkpoint checks coordinator history. It cannot detect a replacement
+    /// journal anchored at the same checkpoint.
     ///
     /// # Errors
-    /// Refuses malformed state, a foreign key, or a replaced journal or coordinator head.
-    pub fn restore(
+    /// Refuses malformed state, a foreign key, or a rejected coordinator head.
+    pub fn restore_unprotected(
+        key: &WorkspaceKey<'_>,
+        sealed: &str,
+        minimum: Option<Checkpoint>,
+    ) -> Result<Self, Error> {
+        Self::restore(key, sealed, minimum, None)
+    }
+
+    /// Decode one journal and check its exact stamp when using protected storage.
+    fn restore(
         key: &WorkspaceKey<'_>,
         sealed: &str,
         minimum: Option<Checkpoint>,
@@ -516,24 +528,40 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
     }
 
     /// Open the exact committed generation from the active or staged file.
+    /// With no pin, only the absence of both files permits a fresh journal.
+    /// Pass an existing unreadable or oversized file as `Some("")` if the
+    /// adapter rejects it before reading. Reserve `None` for a missing file.
     ///
     /// # Errors
-    /// Refuses the restore if neither file authenticates at the protected stamp.
+    /// Refuses existing files without a pin, or a pin without a matching file.
+    /// Report protected-storage read failures before calling this method.
     pub fn restore_committed(
         key: &WorkspaceKey<'_>,
         active: Option<&str>,
         staged: Option<&str>,
         minimum: Option<Checkpoint>,
-        stamp: JournalStamp,
-    ) -> Result<(Self, JournalSource), Error> {
+        stamp: Option<JournalStamp>,
+    ) -> Result<Option<(Self, JournalSource)>, Error> {
+        let Some(stamp) = stamp else {
+            return if active.is_none() && staged.is_none() {
+                Ok(None)
+            } else {
+                Err(Error::JournalReplaced)
+            };
+        };
         for (file, source) in [
             (active, JournalSource::Active),
             (staged, JournalSource::Staged),
         ] {
             let Some(sealed) = file else { continue };
             match Self::restore(key, sealed, minimum, Some(stamp)) {
-                Err(Error::JournalReplaced | Error::Authentication | Error::Invalid) => {}
-                result => return result.map(|sync| (sync, source)),
+                Err(
+                    Error::JournalReplaced
+                    | Error::Authentication
+                    | Error::Invalid
+                    | Error::TooLarge,
+                ) => {}
+                result => return result.map(|sync| Some((sync, source))),
             }
         }
         Err(Error::JournalReplaced)
@@ -823,13 +851,14 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         if self.state.pause != Pause::PreserveHistory {
             return Err(Error::Invalid);
         }
-        self.recover_inner(key, coordinator, view, apply)
+        self.recover_inner(key, coordinator, view, self.checkpoint, apply)
     }
 
     /// Adopt a restored coordinator only after explicit approval of the history change.
     ///
     /// # Errors
-    /// Refuses unless an unproven head paused saves. Also refuses an invalid coordinator.
+    /// Refuses if saves are running or the coordinator state is invalid.
+    /// Explicit approval also permits restore while a receipt or size refusal pauses saves.
     pub fn recover_restored<T: Default + DeserializeOwned>(
         &mut self,
         key: &WorkspaceKey<'_>,
@@ -837,10 +866,10 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         view: RestoreView,
         apply: impl FnMut(&mut T, &I) -> Result<(), Error>,
     ) -> Result<Recovery<I, T>, Error> {
-        if self.state.pause != Pause::CoordinatorRestore {
+        if self.state.pause == Pause::None {
             return Err(Error::Invalid);
         }
-        self.recover_inner(key, coordinator, view, apply)
+        self.recover_inner(key, coordinator, view, None, apply)
     }
 
     /// Seal the archive and create a clean writer at the approved recovery head.
@@ -849,6 +878,7 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         key: &WorkspaceKey<'_>,
         coordinator: Option<Envelope>,
         view: RestoreView,
+        minimum: Option<Checkpoint>,
         apply: impl FnMut(&mut T, &I) -> Result<(), Error>,
     ) -> Result<Recovery<I, T>, Error> {
         let local = self
@@ -861,9 +891,7 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
             .as_ref()
             .map(|head| open_document::<IgnoredAny>(key, head))
             .transpose()?;
-        if self.state.pause == Pause::PreserveHistory {
-            verify_progress(self.checkpoint, remote.as_ref())?;
-        }
+        verify_progress(minimum, remote.as_ref())?;
         let common = RecoveryPoint(common_checkpoint(local.as_ref(), remote.as_ref()));
         let mut current = Self::new()?;
         current.accept::<T>(key, coordinator)?;
@@ -1184,6 +1212,17 @@ mod tests {
             .recover(&key, Some(head.clone()), DEFAULT_RESTORE_VIEW, APPEND)
             .unwrap();
         assert_eq!(recovered.initial_view, (1..=140).collect::<Vec<_>>());
+        let approved = delayed
+            .recover_restored(&key, None, DEFAULT_RESTORE_VIEW, APPEND)
+            .unwrap();
+        assert!(approved.initial_view.is_empty());
+        assert_eq!(
+            delayed
+                .recovery_edits(approved.common)
+                .copied()
+                .collect::<Vec<_>>(),
+            [1],
+        );
 
         // This returning writer already saw its own receipt, so it can continue.
         returning.accept::<Vec<u32>>(&key, Some(head)).unwrap();
@@ -1402,10 +1441,18 @@ mod tests {
             restored.recover(&key, Some(older), DEFAULT_RESTORE_VIEW, apply),
             Err(Error::Rollback)
         ));
-        assert!(matches!(
-            restored.recover_restored(&key, None, DEFAULT_RESTORE_VIEW, apply),
-            Err(Error::Invalid)
-        ));
+        let from_empty = restored
+            .recover_restored(&key, None, DEFAULT_RESTORE_VIEW, apply)
+            .unwrap();
+        assert_eq!(from_empty.initial_view, "");
+        assert_eq!(
+            restored
+                .recovery_edits(from_empty.common)
+                .last()
+                .unwrap()
+                .len(),
+            MAX_WORKSPACE_BYTES
+        );
         let mut recovery = restored
             .recover(&key, Some(head), DEFAULT_RESTORE_VIEW, apply)
             .unwrap();
@@ -1498,7 +1545,7 @@ mod tests {
             Err(Error::JournalReplaced)
         ));
         let unprotected =
-            Sync::<u32>::restore(&key, &older.sealed, writer.checkpoint(), None).unwrap();
+            Sync::<u32>::restore_unprotected(&key, &older.sealed, writer.checkpoint()).unwrap();
         assert_eq!(
             unprotected.pending_edits().copied().collect::<Vec<_>>(),
             [2]
@@ -1565,8 +1612,9 @@ mod tests {
                 Some(&storage.active),
                 storage.staged.as_deref(),
                 None,
-                storage.pin,
+                Some(storage.pin),
             )
+            .unwrap()
             .unwrap();
             assert_eq!(
                 source,
@@ -1583,17 +1631,49 @@ mod tests {
                 expected
             );
             if stop == 3 {
+                let oversized = "A".repeat(2 * MAX_ENCRYPTED_JOURNAL_BYTES);
+                let (current, source) = Sync::<u32>::restore_committed(
+                    &key,
+                    Some(&oversized),
+                    storage.staged.as_deref(),
+                    None,
+                    Some(storage.pin),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(source, JournalSource::Staged);
+                assert_eq!(current.pending_edits().next(), Some(&4));
                 assert!(matches!(
                     Sync::<u32>::restore_committed(
                         &key,
                         Some(&older.sealed),
                         Some("corrupt"),
                         None,
-                        storage.pin
+                        Some(storage.pin)
                     ),
                     Err(Error::JournalReplaced)
                 ));
             }
+        }
+    }
+
+    /// Losing a protected pin cannot turn a staged or active file into a first commit.
+    #[test]
+    fn missing_protected_pin_requires_both_files_absent() {
+        let dek = AccountDek::generate().unwrap();
+        let key = WorkspaceKey::new("alice", &dek).unwrap();
+        let mut writer = Sync::<u32>::new().unwrap();
+        let sealed = writer.journal(&key).unwrap().sealed;
+        assert!(
+            Sync::<u32>::restore_committed(&key, None, None, None, None)
+                .unwrap()
+                .is_none()
+        );
+        for (active, staged) in [(Some(sealed.as_str()), None), (None, Some(sealed.as_str()))] {
+            assert!(matches!(
+                Sync::<u32>::restore_committed(&key, active, staged, None, None),
+                Err(Error::JournalReplaced)
+            ));
         }
     }
 
