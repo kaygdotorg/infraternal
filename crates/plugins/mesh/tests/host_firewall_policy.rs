@@ -1228,12 +1228,19 @@ fn listener_edits_report_the_paths_they_narrow() {
             ..Policy::default()
         };
         let mut reports = Vec::new();
-        for (source, interface, admitted) in [
-            ("198.18.0.2", "fixture0", true),
-            ("198.18.0.3", "fixture0", false),
-            ("198.18.0.2", "other0", false),
-            ("198.18.0.2", "fixture0", true),
+        for (source, interface, broad, admitted) in [
+            ("198.18.0.2", "fixture0", false, true),
+            ("198.18.0.3", "fixture0", false, false),
+            ("198.18.0.2", "other0", false, false),
+            ("198.18.0.2", "fixture0", false, true),
+            ("198.18.0.3", "fixture0", true, true),
+            ("198.18.0.3", "fixture0", false, false),
         ] {
+            policy.accept_interfaces = if broad {
+                vec![interface.to_owned()]
+            } else {
+                Vec::new()
+            };
             for listener in &mut policy.listeners {
                 listener.sources = vec![source.parse().expect("trial source")];
                 listener.interface = Some(interface.to_owned());
@@ -1252,7 +1259,7 @@ fn listener_edits_report_the_paths_they_narrow() {
     })
     .join()
     .expect("firewall edit trials");
-    for report in &result[1..3] {
+    for report in [&result[1], &result[2], &result[5]] {
         let warnings: Vec<_> = report
             .lines()
             .filter(|line| line.starts_with("host firewall: check changed listener ingress:"))

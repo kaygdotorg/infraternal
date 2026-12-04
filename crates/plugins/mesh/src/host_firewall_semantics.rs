@@ -265,8 +265,24 @@ pub(super) fn report_changed_listener_ingress(
     policy: &Policy,
     output: &mut String,
 ) {
+    let mut previous_paths = HostTable::default();
     for previous in &current.rules {
         if previous.verdict.as_deref() != Some("accept") {
+            continue;
+        }
+        if let [Selector::Interface(interfaces)] = previous.selectors.as_slice() {
+            for interface in interfaces {
+                for listener in &policy.listeners {
+                    // A broad accept covered this socket from every source on the
+                    // old interface, regardless of the listener rule's selectors.
+                    previous_paths.push_listener(&Listener {
+                        interface: Some(interface.clone()),
+                        address: listener.address,
+                        protocol: listener.protocol,
+                        sources: Vec::new(),
+                    });
+                }
+            }
             continue;
         }
         let still_listening = policy.listeners.iter().any(|listener| {
@@ -286,7 +302,17 @@ pub(super) fn report_changed_listener_ingress(
                 .iter()
                 .any(|selector| matches!(selector, Selector::DestinationPort { .. }))
         });
-        if still_listening && !desired.rules.iter().any(|rule| rule.covers(previous)) {
+        if still_listening {
+            previous_paths.push_rule(previous.clone());
+        }
+    }
+    for previous in &previous_paths.rules {
+        if !desired.rules.iter().any(|rule| rule.covers(previous))
+            && !previous_paths
+                .rules
+                .iter()
+                .any(|wider| wider != previous && wider.covers(previous))
+        {
             let _ = writeln!(
                 output,
                 "host firewall: check changed listener ingress: {}",
