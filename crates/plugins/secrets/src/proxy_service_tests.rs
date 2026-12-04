@@ -1,4 +1,4 @@
-//! Tests that refusals on the service entry point are audited and never dial upstream.
+//! Exercises proxy requests, audit recovery, and loopback latency.
 
 use super::*;
 use crate::{
@@ -385,80 +385,162 @@ fn tls_fixture() -> (tokio_rustls::TlsAcceptor, Client) {
     )
 }
 
+/// The loopback origin and real proxy used for crash and latency tests.
+struct RequestFixture {
+    /// Upstream address for both direct and proxied calls.
+    address: std::net::SocketAddr,
+    /// Request destination allowed by the fixture policy.
+    destination: Destination,
+    /// Disposable origin, with no connection to a live upstream.
+    server: tokio::task::JoinHandle<()>,
+    /// Synthetic key also used for direct requests.
+    value: zeroize::Zeroizing<String>,
+    /// Vault directory for the cold-read measurement.
+    root: PathBuf,
+    /// Vault identity for reopening the fixture.
+    vault_id: VaultId,
+    /// Key for reopening the fixture.
+    vault_key: VaultKey,
+    /// Proxy service under test.
+    proxy: CredentialProxy,
+    /// Isolated approval for the caller.
+    grant: Grant,
+    /// The caller's renewal proof.
+    enrollment: RenewalKey,
+    /// The caller's verified mesh identity.
+    peer: MeshPeer,
+    /// Short-lived bearer for the fixture request.
+    credential: Credential,
+}
+
+impl RequestFixture {
+    /// Open a loopback TLS origin and a proxy with a synthetic key and grant.
+    async fn open(directory: &std::path::Path, effect_path: Option<PathBuf>) -> Self {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use hyper_util::rt::TokioIo;
+        use tokio::net::TcpListener;
+        use zeroize::Zeroizing;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let destination = Destination {
+            method: "POST".into(),
+            url: format!("https://localhost:{}/request", address.port()),
+        };
+        let (acceptor, client) = tls_fixture();
+        let server = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (socket, _) = accepted.unwrap();
+                        let acceptor = acceptor.clone();
+                        let effect_path = effect_path.clone();
+                        connections.spawn(async move {
+                            let stream = acceptor.accept(socket).await.unwrap();
+                            let service = hyper::service::service_fn(move |_request| {
+                                let effect_path = effect_path.clone();
+                                async move {
+                                    if let Some(path) = effect_path {
+                                        OpenOptions::new().create(true).append(true).open(path)?
+                                            .write_all(b"request\n")?;
+                                    }
+                                    let mut response = Response::new(Full::new(Bytes::new()));
+                                    *response.status_mut() = StatusCode::NO_CONTENT;
+                                    Ok::<_, io::Error>(response)
+                                }
+                            });
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .keep_alive(false)
+                                .serve_connection(TokioIo::new(stream), service)
+                                .await;
+                        });
+                    }
+                    finished = connections.join_next(), if !connections.is_empty() => {
+                        finished.unwrap().unwrap();
+                    }
+                }
+            }
+        });
+        let key = VaultKey::generate().unwrap();
+        let value = Zeroizing::new(URL_SAFE_NO_PAD.encode(key.as_bytes()));
+        let root = directory.join("vaults");
+        let vault_id = VaultId::generate().unwrap();
+        let vault_key = VaultKey::generate().unwrap();
+        let vault = ProxyVault::new(root.clone(), vault_id.clone(), vault_key.clone()).unwrap();
+        vault
+            .add(
+                "latency",
+                &key_policy(&format!("https://localhost:{}", address.port())),
+                &value,
+                now().unwrap(),
+            )
+            .unwrap();
+        let enrollment = RenewalKey::generate().unwrap();
+        let grant = Grant::from_approval(GrantScope {
+            id: [3; 16],
+            proxy_node: 7,
+            account: Account {
+                node: 1,
+                uid: 4,
+                name: "ci-bot".into(),
+                node_name: "build-01".into(),
+            },
+            key_name: "latency".into(),
+            expires_at: None,
+            renewal_verifier: enrollment.verifier(),
+            host_approval: None,
+            host_decision: None,
+            proxy_identity: None,
+            device_approval: None,
+        })
+        .unwrap();
+        let mut proxy = CredentialProxy::new(7, vault, directory.join("audit")).unwrap();
+        proxy.client = client;
+        let peer = MeshPeer {
+            node: 1,
+            credential_proxy: false,
+        };
+        let credential = proxy.renew(&grant, peer, &enrollment).unwrap();
+        Self {
+            address,
+            destination,
+            server,
+            value,
+            root,
+            vault_id,
+            vault_key,
+            proxy,
+            grant,
+            enrollment,
+            peer,
+            credential,
+        }
+    }
+}
+
 /// Measure paired direct and proxied HTTPS calls against one loopback TLS origin.
 #[tokio::test]
 #[ignore = "latency measurement, run explicitly on the performance host"]
 async fn request_latency_fixture() {
     use crate::proxy_vault::StoredKey;
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use hyper_util::rt::TokioIo;
-    use std::{convert::Infallible, time::Instant};
-    use tokio::net::TcpListener;
-    use zeroize::Zeroizing;
+    use std::time::Instant;
 
     let scratch = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let destination = Destination {
-        method: "POST".into(),
-        url: format!("https://localhost:{}/request", address.port()),
-    };
-    let (acceptor, client) = tls_fixture();
-    let server = tokio::spawn(async move {
-        loop {
-            let (socket, _) = listener.accept().await.unwrap();
-            let stream = acceptor.accept(socket).await.unwrap();
-            let service = hyper::service::service_fn(|_request| async {
-                let mut response = Response::new(Full::new(Bytes::new()));
-                *response.status_mut() = StatusCode::NO_CONTENT;
-                Ok::<_, Infallible>(response)
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .keep_alive(false)
-                .serve_connection(TokioIo::new(stream), service)
-                .await;
-        }
-    });
-    let key = VaultKey::generate().unwrap();
-    let value = Zeroizing::new(URL_SAFE_NO_PAD.encode(key.as_bytes()));
-    let root = scratch.path().join("vaults");
-    let vault_id = VaultId::generate().unwrap();
-    let vault_key = VaultKey::generate().unwrap();
-    let vault = ProxyVault::new(root.clone(), vault_id.clone(), vault_key.clone()).unwrap();
-    vault
-        .add(
-            "latency",
-            &key_policy(&format!("https://localhost:{}", address.port())),
-            &value,
-            now().unwrap(),
-        )
-        .unwrap();
-    let enrollment = RenewalKey::generate().unwrap();
-    let grant = Grant::from_approval(GrantScope {
-        id: [3; 16],
-        proxy_node: 7,
-        account: Account {
-            node: 1,
-            uid: 4,
-            name: "ci-bot".into(),
-            node_name: "build-01".into(),
-        },
-        key_name: "latency".into(),
-        expires_at: None,
-        renewal_verifier: enrollment.verifier(),
-        host_approval: None,
-        host_decision: None,
-        proxy_identity: None,
-        device_approval: None,
-    })
-    .unwrap();
-    let mut proxy = CredentialProxy::new(7, vault, scratch.path().join("audit.jsonl")).unwrap();
-    proxy.client = client;
-    let peer = MeshPeer {
-        node: 1,
-        credential_proxy: false,
-    };
-    let credential = proxy.renew(&grant, peer, &enrollment).unwrap();
+    let RequestFixture {
+        address,
+        destination,
+        server,
+        value,
+        root,
+        vault_id,
+        vault_key,
+        proxy,
+        grant,
+        enrollment,
+        peer,
+        credential,
+    } = RequestFixture::open(scratch.path(), None).await;
     let endpoint = HttpsEndpoint::new(destination.clone()).unwrap();
     let mut direct = Vec::new();
     let mut proxied = Vec::new();
@@ -585,6 +667,92 @@ async fn request_latency_fixture() {
             added.push(i128::try_from(with_proxy).unwrap() - i128::try_from(base).unwrap());
         }
     }
+    let proxy = Arc::new(proxy);
+    let proof = Arc::new((grant, credential));
+    let destination = Arc::new(destination);
+    let endpoint = Arc::new(endpoint);
+    let value = Arc::new(value);
+    for lanes in [1, 4, 16] {
+        let mut direct = Vec::new();
+        let mut proxied = Vec::new();
+        let mut added = Vec::new();
+        for wave in 0..45 {
+            let (proxy, proof, destination, endpoint, value) =
+                (&proxy, &proof, &destination, &endpoint, &value);
+            let measure = |via_proxy: bool| async move {
+                let mut calls = tokio::task::JoinSet::new();
+                for lane in 0..lanes {
+                    let proxy = Arc::clone(proxy);
+                    let proof = Arc::clone(proof);
+                    let destination = Arc::clone(destination);
+                    let endpoint = Arc::clone(endpoint);
+                    let value = Arc::clone(value);
+                    calls.spawn(async move {
+                        let (grant, credential) = &*proof;
+                        let start = Instant::now();
+                        if via_proxy {
+                            let reply = proxy
+                                .execute(
+                                    grant,
+                                    Use {
+                                        caller: peer,
+                                        credential,
+                                        destination: &destination,
+                                        body: Bytes::new(),
+                                    },
+                                )
+                                .await;
+                            assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+                        } else {
+                            let reply = proxy
+                                .client
+                                .send(
+                                    &endpoint,
+                                    StoredKey {
+                                        value: (*value).clone(),
+                                        injection: Injection::Bearer,
+                                        pass_response: true,
+                                        applied: None,
+                                    },
+                                    Bytes::new(),
+                                    grant.revocations(),
+                                )
+                                .await;
+                            assert_eq!(reply.outcome, Outcome::Acknowledged);
+                        }
+                        (lane, i128::try_from(start.elapsed().as_micros()).unwrap())
+                    });
+                }
+                let mut samples = vec![0; lanes];
+                while let Some(sample) = calls.join_next().await {
+                    let (lane, elapsed) = sample.unwrap();
+                    samples[lane] = elapsed;
+                }
+                samples
+            };
+            // Alternate the order to balance origin and disk activity between the two waves.
+            let (base, via_proxy) = if wave % 2 == 0 {
+                (measure(false).await, measure(true).await)
+            } else {
+                let via_proxy = measure(true).await;
+                (measure(false).await, via_proxy)
+            };
+            if wave >= 5 {
+                added.extend(via_proxy.iter().zip(&base).map(|(via, base)| via - base));
+                direct.extend(base);
+                proxied.extend(via_proxy);
+            }
+        }
+        for (name, mut samples) in [("direct", direct), ("proxy", proxied), ("added", added)] {
+            samples.sort_unstable();
+            let count = samples.len();
+            println!(
+                "J1531_WAVES lanes={lanes} path={name} samples={count} p50_us={} p95_us={}",
+                samples[count / 2 - 1],
+                samples[count * 95 / 100 - 1],
+            );
+        }
+    }
     server.abort();
     let _ = server.await;
     for (name, mut samples) in [
@@ -671,65 +839,119 @@ fn crash_row(id: u8, result: UseResult) -> AuditRow {
     }
 }
 
-/// Child-only crash fixture. The parent kills this process at each acknowledged phase.
+/// Request boundaries where the test kills the isolated proxy process.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub(super) enum CrashPhase {
+    /// The grant is accepted and no audit append has started.
+    BeforeStarted,
+    /// The Started row is complete and the proxy has yet to call the origin.
+    Started,
+    /// The origin has replied and the final row has yet to start.
+    UpstreamReply,
+    /// The kernel has accepted only the first bytes of the final row.
+    TornFinal,
+    /// The final row is complete and the proxy has yet to return.
+    FinalRow,
+    /// The proxy has returned the successful reply.
+    Replied,
+}
+
+/// All crash positions in request order, shared by the test and its child.
+#[cfg(target_os = "linux")]
+const CRASH_PHASES: [CrashPhase; 6] = [
+    CrashPhase::BeforeStarted,
+    CrashPhase::Started,
+    CrashPhase::UpstreamReply,
+    CrashPhase::TornFinal,
+    CrashPhase::FinalRow,
+    CrashPhase::Replied,
+];
+
+/// Signal that the selected point was reached, then wait for the parent's SIGKILL.
+#[cfg(target_os = "linux")]
+fn stop_at_checkpoint(directory: &std::path::Path) -> ! {
+    std::fs::write(directory.join("at-phase"), []).unwrap();
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Drive the real proxy request and hold its background disk sync until SIGKILL.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn audit_crash_child() {
     let Some(directory) = std::env::var_os("INFRATERNAL_AUDIT_CRASH_DIRECTORY") else {
         return;
     };
-    let directory = std::path::PathBuf::from(directory);
-    let path = directory.join("audit");
-    let phase: u8 = std::env::var("INFRATERNAL_AUDIT_CRASH_PHASE")
+    let directory = PathBuf::from(directory);
+    let phase = CRASH_PHASES[std::env::var("INFRATERNAL_AUDIT_CRASH_PHASE")
         .unwrap()
-        .parse()
-        .unwrap();
-    let mut audit = Audit::open(path.clone()).unwrap();
-    let (hold_sync, sync_release) = std::sync::mpsc::channel::<()>();
-    let sync_marker = directory.join("sync-in-progress");
-    let worker_marker = sync_marker.clone();
-    audit.sync = AuditSync::start(move || {
-        std::fs::write(&worker_marker, [])?;
+        .parse::<usize>()
+        .unwrap()];
+    let RequestFixture {
+        mut proxy,
+        grant,
+        peer,
+        credential,
+        destination,
+        ..
+    } = RequestFixture::open(&directory, Some(directory.join("effect"))).await;
+    let (sync_started, sync_wait) = std::sync::mpsc::sync_channel(1);
+    let (_hold_sync, sync_release) = std::sync::mpsc::sync_channel::<()>(0);
+    Arc::get_mut(&mut proxy.audit).unwrap().sync = AuditSync::start(move || {
+        sync_started.send(()).map_err(io::Error::other)?;
         sync_release.recv().map_err(io::Error::other)
     })
     .unwrap();
-    let audit = Arc::new(audit);
-    if phase > 0 {
-        let pending = PendingUse::begin(Arc::clone(&audit), crash_row(2, UseResult::Started))
-            .await
+    let request = || Use {
+        caller: peer,
+        credential: &credential,
+        destination: &destination,
+        body: Bytes::new(),
+    };
+    // Leave a full earlier request in the log while the same disk barrier is blocked.
+    assert_eq!(
+        proxy.execute(&grant, request()).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let sync_wait = Mutex::new(sync_wait);
+    let audit = Arc::clone(&proxy.audit);
+    let checkpoint_directory = directory.clone();
+    proxy.audit_checkpoint = Some(Box::new(move |reached| {
+        let torn_final = phase == CrashPhase::TornFinal && reached == CrashPhase::UpstreamReply;
+        let returning = phase == CrashPhase::Replied && reached == CrashPhase::FinalRow;
+        if reached != phase && !torn_final && !returning {
+            return;
+        }
+        sync_wait
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2))
             .unwrap();
-        if phase > 1 {
-            std::fs::write(directory.join("effect"), b"once").unwrap();
+        if returning {
+            return;
         }
-        if phase == 3 {
-            // Model the prefix the kernel saw before an interrupted final write.
-            let data = serde_json::to_vec(&crash_row(2, UseResult::Acknowledged)).unwrap();
-            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-            file.write_all(&data[..data.len() / 2]).unwrap();
+        if torn_final {
+            // Model the bytes the kernel accepted during an interrupted final append.
+            let mut row = audit.recent().unwrap().pop().unwrap();
+            assert_eq!(row.result, UseResult::Started);
+            row.result = UseResult::Acknowledged;
+            let data = serde_json::to_vec(&row).unwrap();
+            OpenOptions::new()
+                .append(true)
+                .open(&audit.path)
+                .unwrap()
+                .write_all(&data[..data.len() / 2])
+                .unwrap();
         }
-        if phase >= 4 {
-            pending.finish(UseResult::Acknowledged).await.unwrap();
-            if phase == 5 {
-                std::fs::write(directory.join("reply"), b"done").unwrap();
-            }
-        } else {
-            // Keep the request alive until SIGKILL so Drop cannot write a result.
-            std::mem::forget(pending);
-        }
-    }
-    if phase > 0 {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !sync_marker.exists() {
-                // sleep: wait until the disk barrier has begun and is blocked.
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
-    }
-    std::fs::write(directory.join("at-phase"), []).unwrap();
-    std::future::pending::<()>().await;
-    drop(hold_sync);
+        stop_at_checkpoint(&checkpoint_directory);
+    }));
+    let reply = proxy.execute(&grant, request()).await;
+    assert_eq!(phase, CrashPhase::Replied);
+    assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+    std::fs::write(directory.join("reply"), []).unwrap();
+    stop_at_checkpoint(&directory);
 }
 
 /// Keep the complete prefix across SIGKILL and drop a torn final row without retrying the effect.
@@ -738,7 +960,7 @@ async fn audit_crash_child() {
 async fn audit_recovers_after_proxy_death_at_each_phase() {
     use std::os::unix::process::ExitStatusExt as _;
 
-    for phase in 0..=5 {
+    for (index, phase) in CRASH_PHASES.into_iter().enumerate() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("audit");
         {
@@ -751,7 +973,7 @@ async fn audit_recovers_after_proxy_death_at_each_phase() {
         let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "proxy_service::tests::audit_crash_child"])
             .env("INFRATERNAL_AUDIT_CRASH_DIRECTORY", directory.path())
-            .env("INFRATERNAL_AUDIT_CRASH_PHASE", phase.to_string())
+            .env("INFRATERNAL_AUDIT_CRASH_PHASE", index.to_string())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
@@ -759,7 +981,7 @@ async fn audit_recovers_after_proxy_death_at_each_phase() {
             while !directory.path().join("at-phase").exists() {
                 assert!(
                     child.try_wait().unwrap().is_none(),
-                    "fixture exited at phase {phase}"
+                    "fixture exited at phase {phase:?}"
                 );
                 // sleep: wait for the independent child to finish its selected phase.
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -773,28 +995,51 @@ async fn audit_recovers_after_proxy_death_at_each_phase() {
         let audit = Audit::open(path.clone()).unwrap();
         assert!(
             std::fs::read(&path).unwrap().ends_with(b"\n"),
-            "torn row remains after reopen at phase {phase}"
+            "torn row remains after reopen at phase {phase:?}"
         );
         audit.record(&crash_row(3, UseResult::Started)).unwrap();
-        let expected: Vec<_> = [
-            Some(([1; 16], UseResult::Started)),
-            Some(([1; 16], UseResult::Acknowledged)),
-            (phase > 0).then_some(([2; 16], UseResult::Started)),
-            (phase >= 4).then_some(([2; 16], UseResult::Acknowledged)),
-            Some(([3; 16], UseResult::Started)),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        let recovered: Vec<_> = audit
-            .recent()
-            .unwrap()
-            .into_iter()
-            .map(|row| (row.request, row.result))
-            .collect();
-        assert_eq!(recovered, expected, "phase {phase}");
-        assert_eq!(directory.path().join("effect").exists(), phase > 1);
-        assert_eq!(directory.path().join("reply").exists(), phase == 5);
+        let recovered = audit.recent().unwrap();
+        let mut results = vec![
+            UseResult::Started,
+            UseResult::Acknowledged,
+            UseResult::Started,
+            UseResult::Acknowledged,
+        ];
+        if phase >= CrashPhase::Started {
+            results.push(UseResult::Started);
+            if phase >= CrashPhase::FinalRow {
+                results.push(UseResult::Acknowledged);
+            }
+        }
+        results.push(UseResult::Started);
+        assert_eq!(
+            recovered.iter().map(|row| row.result).collect::<Vec<_>>(),
+            results,
+            "phase {phase:?}"
+        );
+        assert_eq!(recovered[0].request, [1; 16]);
+        assert_eq!(recovered[1].request, [1; 16]);
+        assert_eq!(recovered[2].request, recovered[3].request);
+        if phase >= CrashPhase::Started {
+            assert_ne!(recovered[2].request, recovered[4].request);
+        }
+        if phase >= CrashPhase::FinalRow {
+            assert_eq!(recovered[4].request, recovered[5].request);
+        }
+        assert_eq!(recovered.last().unwrap().request, [3; 16]);
+        let effect = if phase >= CrashPhase::UpstreamReply {
+            b"request\nrequest\n".as_slice()
+        } else {
+            b"request\n".as_slice()
+        };
+        assert_eq!(
+            std::fs::read(directory.path().join("effect")).unwrap(),
+            effect
+        );
+        assert_eq!(
+            directory.path().join("reply").exists(),
+            phase == CrashPhase::Replied
+        );
     }
 }
 

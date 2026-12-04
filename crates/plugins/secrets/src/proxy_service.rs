@@ -410,6 +410,9 @@ pub struct CredentialProxy {
     client: Client,
     /// Local use records with background disk sync.
     audit: Arc<Audit>,
+    /// Allow a process-kill test to pause at the exact request boundary.
+    #[cfg(all(test, target_os = "linux"))]
+    audit_checkpoint: Option<Box<dyn Fn(tests::CrashPhase) + Send + Sync>>,
 }
 
 impl CredentialProxy {
@@ -424,7 +427,17 @@ impl CredentialProxy {
             vault: Arc::new(vault),
             client: Client::new().map_err(|_| io::Error::other("proxy TLS unavailable"))?,
             audit: Arc::new(Audit::open(audit_path)?),
+            #[cfg(all(test, target_os = "linux"))]
+            audit_checkpoint: None,
         })
+    }
+
+    /// Pause the crash fixture at a request boundary if one is installed.
+    #[cfg(all(test, target_os = "linux"))]
+    fn checkpoint(&self, phase: tests::CrashPhase) {
+        if let Some(checkpoint) = &self.audit_checkpoint {
+            checkpoint(phase);
+        }
     }
 
     /// Apply a lasting host decision from a newly effective app grant.
@@ -521,9 +534,13 @@ impl CredentialProxy {
         let remaining = expiry.saturating_sub(time).unsigned_abs();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(remaining);
         audit.result = UseResult::Started;
+        #[cfg(all(test, target_os = "linux"))]
+        self.checkpoint(tests::CrashPhase::BeforeStarted);
         let Ok(pending) = PendingUse::begin(Arc::clone(&self.audit), audit.clone()).await else {
             return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
         };
+        #[cfg(all(test, target_os = "linux"))]
+        self.checkpoint(tests::CrashPhase::Started);
         let vault = Arc::clone(&self.vault);
         let key_name = key_name.to_owned();
         let destination = request.destination.clone();
@@ -584,7 +601,13 @@ impl CredentialProxy {
             () = tokio::time::sleep_until(deadline) => Reply::fixed(Outcome::UpstreamFailure),
             outcome = self.client.send(&endpoint, key, request.body, upstream_revocation) => outcome,
         };
+        #[cfg(all(test, target_os = "linux"))]
+        self.checkpoint(tests::CrashPhase::UpstreamReply);
         let written = pending.finish(reply.outcome.into()).await;
+        #[cfg(all(test, target_os = "linux"))]
+        if written.is_ok() {
+            self.checkpoint(tests::CrashPhase::FinalRow);
+        }
         // The socket also checks revocation at every write. A direct caller
         // must recheck here once the final row has reached the kernel.
         if *revoked.borrow() || tokio::time::Instant::now() >= deadline {
