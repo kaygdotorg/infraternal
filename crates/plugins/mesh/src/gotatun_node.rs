@@ -4246,12 +4246,17 @@ mod tests {
             .await;
         let _ = held_handshake_response(&direct, &mut peer).await;
         let (first_reply, initiator) = held_handshake_response(&direct, &mut peer).await;
+        let first_attempt = tokio::time::Instant::now();
         let _ = tokio::time::timeout(
             Duration::from_millis(3500),
             held_handshake_response(&direct, &mut peer),
         )
         .await
         .expect("second proof attempt must fire within 3.5 s (ATTEMPT = 2 s)");
+        assert!(
+            first_attempt.elapsed() >= Duration::from_millis(1500),
+            "a queued initiation does not exercise the retry timer"
+        );
         direct
             .send_to(&first_reply, initiator)
             .await
