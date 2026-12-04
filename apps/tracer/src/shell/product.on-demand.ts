@@ -15,6 +15,8 @@ import { ICON } from "../canvas/views/icons";
 import type { RowsSource } from "../canvas/settings-rows/source";
 import type { MeshSource } from "../canvas/mesh/source";
 import type { VaultSource } from "./sections/secrets-source";
+import type { PublishSource } from "./sections/publish.on-demand";
+import type { ContainerSource } from "./sections/containers.on-demand";
 import { mountShell, sectionLabel, type Shell } from "./index";
 import { createShellLayout } from "./layout";
 import { createWindowRegistry } from "./registry";
@@ -40,6 +42,10 @@ export interface ProductShellServices {
   readonly workspace?: EncryptedWorkspaceBinding;
   /** The account's vaults. Absent where no source exists, and then the shell has no Secrets section. */
   readonly secrets?: VaultSource;
+  /** Published services. Absent where no source exists, and then the shell has no Publish section. */
+  readonly publish?: PublishSource;
+  /** The containers on the account's machines. Absent where no source exists, and then the shell has no Containers section. */
+  readonly containers?: ContainerSource;
   readonly approval?: ScopedApproval;
   refreshInbox(): void;
 }
@@ -77,11 +83,11 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const [
     { mountShellAppearance }, { mountShellBackdrop },
     { addHostTarget, registerAddHosts }, { consoleNavigation, registerConsole },
-    { meshNavigation, registerMesh }, { registerSecrets, secretsNavigation }, { mountQuickTerminal, paletteAnchor }, { registerSettings }, { mountShellPhone }, { mountShellStrip },
+    { meshNavigation, registerMesh }, { registerSecrets, secretsNavigation }, { registerPublish }, { registerContainers }, { mountQuickTerminal, paletteAnchor }, { registerSettings }, { mountShellPhone }, { mountShellStrip },
   ] = await Promise.all([
     import("./appearance.on-demand"), import("./backdrop.on-demand"),
     import("./sections/add-host.on-demand"), import("./sections/console.on-demand"),
-    import("./sections/mesh.on-demand"), import("./sections/secrets.on-demand"), import("./sections/quick-terminal.on-demand"), import("./sections/settings.on-demand"),
+    import("./sections/mesh.on-demand"), import("./sections/secrets.on-demand"), import("./sections/publish.on-demand"), import("./sections/containers.on-demand"), import("./sections/quick-terminal.on-demand"), import("./sections/settings.on-demand"),
     import("./phone.on-demand"), import("./window-strip.on-demand"),
   ]);
   if (isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
@@ -110,6 +116,8 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   registerAddHosts(registry, services.addHosts);
   registerDocs(registry, core.toast);
   if (services.secrets) registerSecrets(registry, services.secrets, core.toast);
+  const publishNavigation = services.publish ? registerPublish(registry, services.publish, core.toast) : undefined;
+  const containersNavigation = services.containers ? registerContainers(registry, services.containers, core.toast) : undefined;
   // Navigation leads the empty catalogue, before the Settings provider.
   const offGo = core.addPaletteProvider(() => (shell?.sections() ?? []).map(({ id, label, icon }) => ({
     group: "Go to", title: label, label, hint: "section", glyph: "",
@@ -152,7 +160,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       commands, layout, stage: core.stage, canSave: () => canSave,
       say: (message) => { core.toast.show({ message, tone: "ok" }); },
     }),
-    navigation: () => [...consoleNavigation(services.console), ...meshNavigation(mesh), ...(services.secrets ? secretsNavigation(services.secrets) : [])],
+    navigation: () => [...consoleNavigation(services.console), ...meshNavigation(mesh), ...(services.secrets ? secretsNavigation(services.secrets) : []), ...(publishNavigation?.() ?? []), ...(containersNavigation?.() ?? [])],
     createStrip: (host) => mountShellStrip({
       ...host, layout, stage: core.stage,
       listWidth: () => cssPixels(core.stage, "--sh-min-list", 260),

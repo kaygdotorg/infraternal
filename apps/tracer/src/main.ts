@@ -675,7 +675,10 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
         ...(identity?.username ? { person: { name: identity.display_name ?? "", username: identity.username } } : {}),
         // Reload/reconnect regressions can select the real server store while retaining preview-only probes.
         // The preview build has invented vaults to try the Secrets section with; a production build has no source, so no section.
-        ...(__CLUSTERS_PREVIEW__ && productTestMode ? { secrets: (await import("./shell/sections/secrets-preview")).createPreviewVaultSource() } : {}),
+        ...(__CLUSTERS_PREVIEW__ && productTestMode ? await (async () => {
+          const [vaults, records] = await Promise.all([import("./shell/sections/secrets-preview"), import("./shell/sections/records-preview")]);
+          return { secrets: vaults.createPreviewVaultSource(), publish: records.createPreviewPublishSource(), containers: records.createPreviewContainerSource() };
+        })() : {}),
         ...(__CLUSTERS_PREVIEW__ && productTestMode && query.get("layout") !== "server" ? { previewStore: new (await import("./canvas/model/store")).LocalCanvasStore(activeUserId ?? "account") } : {}),
         ...(productTestMode ? { onFirstClient: (client: TerminalClient) => {
           if (generation === sessionGeneration) exposeProductTerminal(client);

@@ -50,6 +50,9 @@ export interface ProductShellOptions {
   previewStore?: CanvasStore;
   /** The vaults the Secrets section shows. Only the preview build supplies one today (no client for the Secrets plugin exists yet). */
   secrets?: import("../shell/sections/secrets-source").VaultSource;
+  /** Published services and containers: same rule as `secrets`, preview only until the machines report them. */
+  publish?: import("../shell/sections/publish.on-demand").PublishSource;
+  containers?: import("../shell/sections/containers.on-demand").ContainerSource;
   /** The embedded host's name and the person's login. */
   host: { name: string; user?: string };
   /** Layouts are kept per account. */
@@ -406,6 +409,8 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
       ...(options.person ? { person: options.person } : {}),
       ...(options.workspace ? { workspace: options.workspace } : {}),
       ...(options.secrets ? { secrets: options.secrets } : {}),
+      ...(options.publish ? { publish: options.publish } : {}),
+      ...(options.containers ? { containers: options.containers } : {}),
       console: { sessions, inventory, authority, appWindows, setupHandoffs },
       addHosts: { core, sessions, setupPendingHostIds, setupHandoffs, removal },
       settings: { settings, appWindows, startupHints, authority }, rows: productRows, refreshInbox,
