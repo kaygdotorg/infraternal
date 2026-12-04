@@ -686,6 +686,21 @@ impl NodeEnds {
         }
         drop_finished!("node_authorizations");
         drop_finished!("node_shells");
+        // A terminal's generation counter is kept only while something can still
+        // refer to it: a permission or a pending end for the terminal, or a
+        // terminal that can still be given a new permission. One that closed (or
+        // never appeared) and has neither is forgotten, so the table does not
+        // grow with every terminal ever opened.
+        sqlx::query(
+            "DELETE FROM node_generations WHERE \
+               NOT EXISTS(SELECT 1 FROM node_authorizations a WHERE a.session=node_generations.session) \
+               AND NOT EXISTS(SELECT 1 FROM node_ends e WHERE e.session=node_generations.session) \
+               AND (EXISTS(SELECT 1 FROM terminal_sessions t WHERE t.id=node_generations.session AND t.closed_at IS NOT NULL) \
+                    OR NOT EXISTS(SELECT 1 FROM terminal_sessions t WHERE t.id=node_generations.session))",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ())?;
         // The revision this pass applies is read in the same transaction as the
         // row sets below are decided from, so a rule change after it is a later pass.
         let (revision, applied): (i64, i64) =

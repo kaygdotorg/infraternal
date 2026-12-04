@@ -312,6 +312,43 @@ async fn an_unreadable_rule_cuts_nothing_and_a_same_name_rule_does_not_cut() {
     );
 }
 
+/// The generation counter of a terminal is kept while a permission, a pending end
+/// or an open terminal can still refer to it, and forgotten after that, so the
+/// table does not grow with every terminal ever opened (J1785 P2).
+#[tokio::test]
+async fn a_finished_terminals_generation_is_forgotten_and_a_live_ones_is_kept() {
+    let world = World::new().await;
+    world.sign_in("h", 9_000).await;
+    let host = Uuid::new_v4();
+    let (closed, open) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(closed).await;
+    world.terminal(open).await;
+    for session in [closed, open] {
+        world
+            .permit("h", session, host, None, &accounts(&["x"]))
+            .await;
+    }
+    let count = |session: Uuid| {
+        let pool = world.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM node_generations WHERE session=?")
+                .bind(session.as_bytes().as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!((count(closed).await, count(open).await), (1, 1));
+    sqlx::query("UPDATE terminal_sessions SET closed_at=1 WHERE id=?")
+        .bind(closed.as_bytes().as_slice())
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world.ends.reconcile(2_000, &reading(None)).await.unwrap();
+    assert_eq!(count(closed).await, 0, "closed, no permission, no end");
+    assert_eq!(count(open).await, 1, "an open terminal keeps its counter");
+}
+
 /// A closed terminal has no connection left: its row goes without an end. A
 /// permission nobody used (no terminal row) is dropped only after its grace.
 #[tokio::test]
