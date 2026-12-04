@@ -7,8 +7,8 @@
 //! If policy forbids a check, the old registration stays in use.
 
 use super::{
-    LinkId, Live, Path, Peer, PeerState, RelaySpec, Shared, advance_generation, live, lock,
-    publish, read,
+    Event, LinkId, Live, Path, Peer, PeerState, RelaySpec, Shared, advance_generation, emit, live,
+    lock, publish, read,
 };
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -28,6 +28,8 @@ struct Trial {
     link: LinkId,
     /// A new trial uses a different token even on the same link.
     token: u64,
+    /// A reply about a previous list may not commit the current list.
+    revision: u64,
 }
 
 impl Trial {
@@ -69,7 +71,7 @@ pub(super) fn start(
         return;
     };
     let token = shared.tokens.fetch_add(1, Ordering::Relaxed);
-    {
+    let revision = {
         let desired = read(&shared.desired);
         let mut state = lock(&peer.state);
         let leaving_previous = state.handoff_from == Some(previous)
@@ -90,7 +92,8 @@ pub(super) fn start(
         state.active = Some((index, id));
         state.selector.install(Some(Path::Relay(index)), now);
         advance_generation(peer);
-    }
+        *shared.list_revision.borrow()
+    };
     let shared = shared.clone();
     let peer = peer.clone();
     tokio::spawn(async move {
@@ -98,6 +101,7 @@ pub(super) fn start(
             carrier,
             link: id,
             token,
+            revision,
         };
         publish(&shared, &peer, false).await;
         let published = {
@@ -127,12 +131,15 @@ async fn finish(shared: &Arc<Shared>, peer: &Arc<Peer>, trial: &Trial, delivered
         state.handoff_trial = None;
         peer.handing_off.store(false, Ordering::Release);
         let confirmed = delivered
+            && trial.revision == *shared.list_revision.borrow()
             && live(shared, trial.carrier.index)
                 .is_some_and(|live| Arc::ptr_eq(&live, &trial.carrier))
             && state.links[trial.carrier.index] == Some(trial.link)
             && trial.carrier.listed(&desired);
         if confirmed {
             state.handoff_from = None;
+            *lock(&shared.proved_revision) = Some(trial.revision);
+            emit(shared, Event::CarriersChanged);
             shared.slot_changed.notify_one();
             false
         } else if let Some((previous, link)) = state.handoff_from.and_then(|previous| {

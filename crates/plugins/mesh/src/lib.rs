@@ -53,8 +53,8 @@ pub mod wireguard;
 /// Linux packet notifications used to start link checks on outbound traffic.
 #[cfg(all(feature = "relay", target_os = "linux"))]
 mod direct_activity;
-/// Authenticated tunnel echoes shared by direct checks and relay handoff.
-#[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+/// Authenticated tunnel echoes for the Linux direct-path monitor.
+#[cfg(all(feature = "relay", target_os = "linux"))]
 mod direct_monitor_echo;
 #[cfg(all(feature = "relay", target_os = "linux"))]
 pub mod seam;

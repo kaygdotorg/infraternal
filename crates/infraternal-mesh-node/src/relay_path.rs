@@ -1407,6 +1407,8 @@ struct Shared {
     desired: RwLock<Vec<RelaySpec>>,
     /// The relay list change last submitted to the slot watcher.
     list_revision: watch::Sender<u64>,
+    /// The last list revision that had peer proof on a candidate.
+    proved_revision: Mutex<Option<u64>>,
     /// Outbound data retries dead staged carriers without an idle timer.
     stage_traffic: connection::StageTraffic,
     /// Wakes after a peer starts carrying data or releases a slot.
@@ -1551,7 +1553,8 @@ pub struct RelayPaths {
 /// the proof of the move where the data plane can give one.
 type UseDirect = Arc<dyn Fn() -> io::Result<Option<DirectProof>> + Send + Sync>;
 
-/// Builds a fresh tunnel delivery check, or declines when policy disallows it.
+/// Builds a fresh tunnel delivery check that verifies the reply's actual ingress.
+/// An echo followed by a read of the peer's current endpoint cannot provide this proof.
 pub type HandoffProbe = Arc<
     dyn Fn() -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send>>>
         + Send
@@ -1624,7 +1627,8 @@ fn direct_moves(
 
 /// The selected data plane's relay callbacks for one configured peer (see `settle`).
 pub trait EndpointUpdater {
-    /// Return the authenticated path check for this peer when the data plane supports one.
+    /// Return the authenticated path check only if the data plane can bind the reply to
+    /// the candidate registration. A data plane without that evidence keeps the old carrier.
     fn handoff_probe(&self, _peer: &dataplane::Peer) -> Option<HandoffProbe> {
         None
     }
@@ -1835,6 +1839,7 @@ impl RelayPaths {
             relays: slots,
             desired: RwLock::new(relays),
             list_revision: watch::channel(0).0,
+            proved_revision: Mutex::new(None),
             stage_traffic: connection::StageTraffic::default(),
             slot_changed: tokio::sync::Notify::new(),
             peers: RwLock::new(HashMap::new()),
@@ -1860,10 +1865,17 @@ impl RelayPaths {
 
     /// Apply a new list on the existing drivers and shims without redialing live carriers.
     pub fn replace_relays(&self, relays: Vec<RelaySpec>) {
-        *write(&self.shared.desired) = relays;
-        self.shared
-            .list_revision
-            .send_modify(|revision| *revision = revision.wrapping_add(1));
+        {
+            let mut desired = write(&self.shared.desired);
+            if *desired == relays {
+                return;
+            }
+            *desired = relays;
+            self.shared
+                .list_revision
+                .send_modify(|revision| *revision = revision.wrapping_add(1));
+            *lock(&self.shared.proved_revision) = None;
+        }
         self.shared.slot_changed.notify_one();
     }
 
@@ -1887,10 +1899,13 @@ impl RelayPaths {
         })
     }
 
-    /// Whether any live pair still depends on a carrier outside the desired list.
-    pub fn handoff_pending(&self) -> bool {
+    /// Whether the current list has peer proof and no pair still needs an older carrier.
+    pub fn handoff_proved(&self) -> bool {
         let desired = read(&self.shared.desired);
-        read(&self.shared.peers).values().any(|peer| {
+        if *lock(&self.shared.proved_revision) != Some(*self.shared.list_revision.borrow()) {
+            return false;
+        }
+        !read(&self.shared.peers).values().any(|peer| {
             let state = lock(&peer.state);
             state.handoff_from.is_some()
                 || state.active.is_some_and(|(index, _)| {
@@ -2904,7 +2919,8 @@ enum StandbySwitch {
 /// Publish the standby on the first missed probe or a marker from the peer. Ordinary TCP
 /// packets can be in flight during QUIC setup, so they do not imply a switch.
 fn promote_tcp(shared: &Arc<Shared>, peer: &Arc<Peer>, primary: usize, reason: StandbySwitch) {
-    let standby = {
+    let (standby, trial) = {
+        let desired = read(&shared.desired);
         let mut state = lock(&peer.state);
         if state.handoff_trial.is_some() {
             return;
@@ -2927,12 +2943,20 @@ fn promote_tcp(shared: &Arc<Shared>, peer: &Arc<Peer>, primary: usize, reason: S
             }
             StandbySwitch::Peer(slot, id) => standby == (slot, id),
         };
-        if !current || !state.use_tcp(primary, shared.now()) {
+        if !current || state.active.is_none_or(|(index, _)| index != primary) {
             return;
         }
-        state.cancel_standby_deadline(primary);
-        advance_generation(peer);
-        standby
+        let trial = state
+            .handoff_from
+            .or_else(|| shared.retiring(primary, &desired).then_some(primary));
+        if trial.is_none() {
+            if !state.use_tcp(primary, shared.now()) {
+                return;
+            }
+            state.cancel_standby_deadline(primary);
+            advance_generation(peer);
+        }
+        (standby, trial)
     };
     if let StandbySwitch::Missed(_, token) = reason
         && let Some(live) = live(shared, standby.0)
@@ -2941,7 +2965,11 @@ fn promote_tcp(shared: &Arc<Shared>, peer: &Arc<Peer>, primary: usize, reason: S
             .client
             .send_datagram(probe_frame(standby.1, SWITCH_TO_STANDBY, token));
     }
-    switched(shared, peer);
+    if let Some(previous) = trial {
+        handoff::start(shared, peer, previous, standby.0, standby.1);
+    } else {
+        switched(shared, peer);
+    }
 }
 
 /// An answer to one of this node's probes arrived on relay `index`'s link `id`: record the

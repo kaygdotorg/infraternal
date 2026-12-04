@@ -1,7 +1,6 @@
 //! Verify the data path with an ordinary echo inside the authenticated tunnel.
 
 use crate::{dataplane::PeerPolicy, policy::rules::TrafficPolicy};
-#[cfg(target_os = "linux")]
 use socket2::SockFilter;
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::{
@@ -23,45 +22,10 @@ pub(crate) fn allowed(policy: &PeerPolicy) -> bool {
 pub(crate) struct Echo(tokio::net::UdpSocket);
 
 impl Echo {
-    /// Keep checks in the mesh and let the normal traffic rules handle them.
-    #[cfg(target_os = "linux")]
+    /// Keep checks in the mesh and filter unrelated replies before they can wake the reader.
     pub(crate) fn open() -> io::Result<Self> {
-        Self::open_at(None)
-    }
-
-    /// Bind a trial to the local mesh address and reuse the normal tunnel policy.
-    pub(crate) async fn check(source: Ipv4Addr, target: Ipv4Addr, nonce: u64) -> io::Result<()> {
-        let echo = Self::open_at(Some(source))?;
-        echo.send(target, nonce)?;
-        let answer = echo.matching_reply(target, nonce);
-        tokio::pin!(answer);
-        tokio::select! {
-            result = &mut answer => return result,
-            // The two peers can select the same candidate at slightly different times.
-            () = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
-        }
-        echo.send(target, nonce)?;
-        answer.await
-    }
-
-    /// A fresh nonce and the expected source bind a reply to this request.
-    async fn matching_reply(&self, target: Ipv4Addr, nonce: u64) -> io::Result<()> {
-        loop {
-            if self.receive().await? == (target, nonce) {
-                return Ok(());
-            }
-        }
-    }
-
-    /// On Linux, filter unrelated packets before they can wake any echo reader.
-    fn open_at(source: Option<Ipv4Addr>) -> io::Result<Self> {
         let socket = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4))?;
-        #[cfg(target_os = "linux")]
         socket.bind_device(Some(crate::wireguard::INTERFACE.as_bytes()))?;
-        if let Some(source) = source {
-            socket.bind(&SocketAddr::from((source, 0)).into())?;
-        }
-        #[cfg(target_os = "linux")]
         socket.attach_filter(&[
             SockFilter::new(0xb1, 0, 0, 0), // X = IPv4 header length.
             SockFilter::new(0x48, 0, 0, 0), // ICMP type and code.

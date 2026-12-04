@@ -677,6 +677,7 @@ async fn many_peers_fixture(
         relays: vec![watch::channel(Some(target)).0],
         desired: RwLock::new(vec![spec]),
         list_revision: watch::channel(0).0,
+        proved_revision: Mutex::new(None),
         stage_traffic: connection::StageTraffic::default(),
         slot_changed: tokio::sync::Notify::new(),
         live: vec![RwLock::new(Some(live.clone()))],

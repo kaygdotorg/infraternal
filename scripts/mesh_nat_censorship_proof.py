@@ -1200,6 +1200,9 @@ def cut_direct(
     if case == "successful-handoff" and result["first_reply_ms"] is not None:
         assert replacement is not None
         result["handoff"] = handoff(members, pingers[-1], replacement)
+    if case == "unproved-handoff" and result["first_reply_ms"] is not None:
+        assert replacement is not None and candidate_stats is not None
+        result["handoff"] = unproved_handoff(members, pingers[-1], listed, replacement, candidate_stats)
     if case == "restart-linked-handoff" and result["first_reply_ms"] is not None:
         assert replacement is not None and restart is not None and candidate_stats is not None
         result["replacement"] = restart_linked_handoff(
@@ -1309,8 +1312,27 @@ def handoff(members: list, pinger: Pinger, replacement: dict) -> dict:
             "elapsed_ms": round((time.monotonic() - start) * 1000, 3)}
 
 
+def unproved_handoff(members, pinger, listed, replacement, candidate_stats) -> dict:
+    """A linked, healthy replacement cannot commit without proof of the reply's ingress."""
+    for member in members:
+        reply = member.call("mesh.relays", replacement)
+        assert reply.get("accepted"), reply
+    until = time.monotonic() + 4
+    linked = 0
+    while time.monotonic() < until:
+        linked = max(linked, candidate_stats()["links"])
+        # sleep: keep traffic flowing across multiple candidate proof opportunities.
+        time.sleep(0.05)
+    saved = all(saved_relays(member) == listed["relays"] for member in members)
+    active = all(any(pair.get("via") == RELAY_NAME for pair in relay_status(member).get("relayed", []))
+                 for member in members)
+    delivered = pinger.first_after(time.monotonic(), 2, sent_after=True) is not None
+    return {"candidate_links": linked, "kept_startup_list": saved,
+            "kept_previous_carrier": active, "delivered": delivered}
+
+
 def restart_linked_handoff(members, pinger, listed, replacement, restart, candidate_stats) -> dict:
-    """Restart the sender after the new relay linked and dropped its tunnel data."""
+    """Replay a failed candidate during startup and stop the sender a second time."""
     member = members[0]
     members[1].call("mesh.relays", {"relays": listed["relays"] + replacement["relays"]})
     member.call("mesh.relays", replacement)
@@ -1322,21 +1344,21 @@ def restart_linked_handoff(members, pinger, listed, replacement, restart, candid
         linked = max(linked, stats["links"])
         dropped = stats["dropped"]
         saved = saved_relays(member)
-        if linked and dropped and saved != listed["relays"]:
-            break
-        # sleep: leave the damaged candidate enough time to receive the queued datagrams.
+        # sleep: leave the linked candidate time to receive any trial traffic.
         time.sleep(0.02)
-        if linked and dropped:
-            saved = saved_relays(member)
-            break
-    started = time.monotonic()
     members[0] = restart(member)
+    replayed = members[0].call("mesh.relays", replacement)
+    assert replayed.get("accepted"), replayed
+    after_replay = saved_relays(members[0])
+    started = time.monotonic()
+    members[0] = restart(members[0])
     replies, _ = wait_for_relay(members, [pinger], started, "restart-handoff")
     restored = any(pair.get("via") == RELAY_NAME for pair in relay_status(members[0]).get("relayed", []))
     return {
         "candidate_links": linked,
         "candidate_dropped_data": dropped,
         "kept_startup_list": saved == listed["relays"],
+        "kept_list_after_startup_replay": after_replay == listed["relays"],
         "restarted_on_previous_relay": restored,
         "restart_reply_ms": round(replies[0] * 1000, 3) if replies[0] is not None else None,
     }
@@ -1618,7 +1640,7 @@ def run_relay_profile(
         topology.create()
         topology.add_server()
         replacement = None
-        if direct_case in {"successful-handoff", "restart-linked-handoff", "handoff-return-on-old"}:
+        if direct_case in {"successful-handoff", "unproved-handoff", "restart-linked-handoff", "handoff-return-on-old"}:
             leaf = certificates["relays"][replacement_relay_name]
             replacement_process = subprocess.Popen(
                 ["nsenter", "-t", str(topology.node_pid["S"]), "-n", relay_fixture, "relay"],
@@ -2105,7 +2127,7 @@ def outer(args: argparse.Namespace) -> int:
                             and replacement.get("restart_reply_ms") is not None
                             and (args.direct_case != "restart-linked-handoff"
                                  or replacement.get("candidate_links", 0) > 0
-                                 and replacement.get("candidate_dropped_data", 0) > 0)
+                                 and replacement.get("kept_list_after_startup_replay"))
                             for cut in cuts if (replacement := cut.get("replacement")))
             print(json.dumps({"trials": len(cuts), "previous_relay_restored": recovered}))
             return int(recovered != len(cuts))
@@ -2115,6 +2137,13 @@ def outer(args: argparse.Namespace) -> int:
                             for cut in cuts)
             print(json.dumps({"trials": len(cuts), "handoff_completed": completed}))
             return int(completed != len(cuts))
+        if args.direct_case == "unproved-handoff":
+            kept = sum(handoff.get("candidate_links", 0) > 0
+                       and all(handoff.get(key) for key in
+                               ("kept_startup_list", "kept_previous_carrier", "delivered"))
+                       for cut in cuts if (handoff := cut.get("handoff")))
+            print(json.dumps({"trials": len(cuts), "unproved_handoff_kept": kept}))
+            return int(kept != len(cuts))
         if args.direct_case == "handoff-return-on-old":
             kept = sum(all(cut.get("handoff", {}).get(key)
                            for key in ("candidate_selected", "peer_kept_old_carrier", "echo_replies",
@@ -2204,7 +2233,7 @@ def main() -> None:
         "startup-probe-loss", "ingress", "check-only-loss", "coordinator-resumes", "second-cut",
         "one-way", "failed-replacement",
         "active-udp-cut", "established-tcp-cut", "unanswered-syn", "unreachable-replacement",
-        "successful-handoff", "restart-handoff", "restart-linked-handoff", "handoff-return-on-old",
+        "successful-handoff", "unproved-handoff", "restart-handoff", "restart-linked-handoff", "handoff-return-on-old",
         "port-only-tcp-cut", "cut-before-first-check",
     ), help="select the traffic direction and coordinator availability for the direct-path proof")
     parser.add_argument("--skip-direct-idle", action="store_true", help="skip the 30 second idle baseline")

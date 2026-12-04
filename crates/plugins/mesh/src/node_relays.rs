@@ -33,12 +33,11 @@ mod direct_monitor;
 mod stream_bridge;
 use crate::{
     dataplane::{Config, Peer},
-    direct_monitor_echo::{self, Echo},
     policy::model::NodeId,
     relay_list::{RelayEntry, RelayList},
     relay_path::{
-        self, DirectMove, EndpointUpdater, Event, HandoffProbe, PublishedPath, RelayPaths,
-        RouteMtuUpdater, TcpFallback, resolve_relays as resolve,
+        self, DirectMove, EndpointUpdater, Event, PublishedPath, RelayPaths, RouteMtuUpdater,
+        TcpFallback, resolve_relays as resolve,
     },
 };
 #[cfg(test)]
@@ -214,9 +213,11 @@ struct State {
     relay_directory: Option<std::path::PathBuf>,
     /// The relay list already committed to disk.
     saved_relays: Vec<RelayEntry>,
+    /// A replay received before the saved carriers have established a pair.
+    startup_replacement: Option<Vec<RelayEntry>>,
     /// The desired list that finished resolution and reached the carrier pool.
     resolved_relays: Vec<RelayEntry>,
-    /// Bumped by every start; a start that finishes after a newer one began closes its own.
+    /// Stale starts are rejected before they can create carrier drivers.
     paths_generation: u64,
     /// The generation of a start or replacement in progress.
     paths_starting: Option<u64>,
@@ -350,45 +351,6 @@ impl OwnerUpdater {
 }
 
 impl EndpointUpdater for OwnerUpdater {
-    /// Use the installed policy when each trial starts. Scope echoes to the two mesh addresses.
-    fn handoff_probe(&self, peer: &Peer) -> Option<HandoffProbe> {
-        let owner = self.0.clone();
-        let key = active_key(peer);
-        let endpoint = infraternal_mesh_node::direct_probe::canonical(peer.endpoint?);
-        Some(Arc::new(move || {
-            let addresses = OwnerUpdater(owner.clone())
-                .with_node(|node| {
-                    Ok(node.config().and_then(|config| {
-                        let peer = config.peers.values().find(|policy| {
-                            active_key(&policy.peer) == key && direct_monitor_echo::allowed(policy)
-                        })?;
-                        Some((config.addresses.ipv4, peer.peer.addresses.ipv4))
-                    }))
-                })
-                .ok()??;
-            let nonce = infraternal_mesh_node::direct_probe::challenge()?;
-            let owner = owner.clone();
-            Some(Box::pin(async move {
-                Echo::check(addresses.0, addresses.1, nonce).await?;
-                // The engine roams to the source of authenticated packets. A direct
-                // reply that bypassed the trial shim does not prove the relay.
-                let on_shim = OwnerUpdater(owner).with_node(|node| {
-                    Ok(node
-                        .counters()?
-                        .get(&key)
-                        .and_then(|counter| counter.endpoint)
-                        .map(infraternal_mesh_node::direct_probe::canonical)
-                        == Some(endpoint))
-                })?;
-                if on_shim {
-                    Ok(())
-                } else {
-                    Err(io::ErrorKind::NotConnected.into())
-                }
-            }))
-        }))
-    }
-
     fn starts_from_both_ends(&self) -> bool {
         self.with_node(|node| Ok(node.relay_starts_from_both_ends()))
             .unwrap_or(false)
@@ -666,18 +628,23 @@ impl RelayManager {
         let state = lock(&self.state);
         let relays_changed = state.relays != relays;
         #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
-        let names_changed = relays_changed
+        let names_changed = state
+            .startup_replacement
+            .as_deref()
+            .map_or(relays_changed, |staged| staged != relays)
             || state
                 .pending_relays
                 .as_deref()
                 .is_some_and(|pending| pending != relays);
         #[cfg(not(all(target_os = "linux", feature = "mesh-dns")))]
         let names_changed = relays_changed;
+        #[cfg(feature = "mesh-dns")]
+        let saved = state.saved_relays.clone();
         drop(state);
         if names_changed {
             #[cfg(feature = "mesh-dns")]
             crate::dns_integration::set_protected_relay_hosts(
-                relays.iter().map(|relay| relay.name.as_str()),
+                relays.iter().chain(&saved).map(|relay| relay.name.as_str()),
             );
             match refresh_dns() {
                 Ok(false) if !relays.is_empty() => return Ok(false),
@@ -699,12 +666,23 @@ impl RelayManager {
         {
             state.pending_relays = None;
         }
+        let relays = if !relays.is_empty()
+            && !state.saved_relays.is_empty()
+            && (state.paths.is_none() || state.startup_replacement.is_some())
+            && state.saved_relays != relays
+        {
+            state.startup_replacement = Some(relays.to_vec());
+            state.saved_relays.clone()
+        } else {
+            state.startup_replacement = None;
+            relays.to_vec()
+        };
         // Pairs installed while no relay was listed had no deadline; they get one now.
         let first_relays = state.relays.is_empty() && !relays.is_empty();
-        if relays_changed {
-            relays.clone_into(&mut state.relays);
+        if state.relays != relays {
+            state.relays = relays;
             state.request_replacement();
-            if relays.is_empty() {
+            if state.relays.is_empty() {
                 for pair in state.schedule.pairs.values_mut() {
                     pair.relayed = None;
                 }
@@ -729,7 +707,7 @@ impl RelayManager {
         let has_pool = state.paths.is_some()
             || state.paths_starting.is_some()
             || state.retiring_paths.is_some();
-        if !has_pool || state.relays.is_empty() {
+        if (!has_pool && state.saved_relays.is_empty()) || state.relays.is_empty() {
             persist_list(&mut state);
         }
         drop(state);
@@ -1339,7 +1317,24 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
                     let node = NodeId(u64::from_be_bytes(std::array::from_fn(|index| {
                         peer.0[8 + index]
                     })));
-                    refresh_path(&mut lock(&events_state), node, generation);
+                    let reconcile = {
+                        let mut state = lock(&events_state);
+                        refresh_path(&mut state, node, generation);
+                        if state.paths.as_ref().is_some_and(|paths| {
+                            paths.generation == generation
+                                && paths.running.active_carrier(peer).is_some()
+                        }) && let Some(relays) = state.startup_replacement.take()
+                        {
+                            state.relays = relays;
+                            state.request_replacement();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if reconcile {
+                        start_paths_now(owner.clone(), events_state.clone());
+                    }
                 }
                 Event::CarriersChanged | Event::RelayUp { .. } => {
                     let state = events_state.clone();
@@ -1347,7 +1342,7 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
                         let mut state = lock(&state);
                         if state.relays == state.resolved_relays
                             && state.paths.as_ref().is_some_and(|paths| {
-                                paths.generation == generation && !paths.running.handoff_pending()
+                                paths.generation == generation && paths.running.handoff_proved()
                             })
                         {
                             persist_list(&mut state);
