@@ -275,7 +275,7 @@ impl WebSocketState {
         let plugins = crate::plugins::compiled_with_hosts(
             &pool,
             public_origin,
-            #[cfg(feature = "release")]
+            #[cfg(any(feature = "release", feature = "secrets"))]
             auth.database(),
             #[cfg(feature = "remote")]
             hosts.clone(),

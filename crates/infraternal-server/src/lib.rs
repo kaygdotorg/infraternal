@@ -73,6 +73,9 @@ pub mod update_apply;
 /// Preserves the wire writer-ID clock across D295 database restores (#211).
 #[cfg(feature = "release")]
 mod update_writer_clock;
+/// Encrypted account workspace storage on the coordinator.
+#[cfg(feature = "secrets")]
+mod workspace_store;
 #[cfg(feature = "release")]
 pub use release_latest::{local_release_latest, release_service};
 #[cfg(feature = "parser-checks")]

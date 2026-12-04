@@ -20,7 +20,7 @@ desktop = ["native-streams", "remote", "dep:infraternal-plugin-desktop", "infrat
 staging-trust = []
 default = ["mesh", "proxy", "cli-plugin", "ssh", "release", "canvas", "secrets"]
 # The relay of QR unlock between signed-in browsers (#609).
-secrets = ["dep:infraternal-plugin-secrets"]
+secrets = ["dep:infraternal-plugin-secrets", "global-work"]
 canvas = ["dep:infraternal-plugin-canvas"]
 cli-plugin = []
 credential-proxy = ["remote", "mesh", "infraternal-plugin-mesh/credential-proxy", "infraternal-plugin-secrets/credential-proxy"]

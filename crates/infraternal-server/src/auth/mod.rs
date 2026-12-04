@@ -4,7 +4,8 @@
 //! Restarting invalidates pending ceremonies, never credentials. SQLite transactions serialize
 //! owner creation, recovery replacement, passkey limits and capability redemption.
 
-mod account_events;
+/// Coalescing notifications scoped to an authenticated account.
+pub(crate) mod account_events;
 pub(crate) use account_events::AccountSubscription;
 mod action_tap;
 mod binding;
@@ -64,6 +65,8 @@ pub(crate) use crypto::{hash, session_incarnation};
 #[cfg(feature = "remote")]
 pub(crate) use http::cookie as session_cookie_from_headers;
 pub use sessions::Session;
+#[cfg(feature = "secrets")]
+pub(crate) use sessions::require_live_session_rusqlite;
 use sessions::{insert_session, require_live_session_tx};
 pub use wraps::Wrap;
 use wraps::put_wrap;
