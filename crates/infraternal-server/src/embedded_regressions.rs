@@ -114,7 +114,10 @@ async fn retirement_mailbox_bypasses_a_full_ordinary_command_queue() {
             .try_send(Command::Call {
                 action_id: "review.pending".into(),
                 input_json: b"{}".to_vec(),
-                reply
+                reply: ActionReply {
+                    reply,
+                    publication: None,
+                },
             })
             .is_ok()
     );

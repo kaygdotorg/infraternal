@@ -35,6 +35,10 @@ mod people_ca;
 /// Passkey approval and receipt delivery for CLI People requests.
 #[cfg(feature = "remote")]
 mod people_command;
+#[cfg(feature = "remote")]
+pub(crate) use people_command::{
+    ApprovalDelivery, ApprovedHostRemoval, HostRemoveActor, HostRemoveIntent,
+};
 /// Account retirement and durable host login cleanup.
 #[cfg(feature = "remote")]
 mod people_removal;
@@ -265,6 +269,9 @@ pub struct Auth {
     ingress: Arc<Mutex<http::Ingress>>,
     device_sources: Arc<Mutex<devices::PendingSources>>,
     approval_ceremonies: Arc<Mutex<devices::ApprovalCeremonies>>,
+    /// Requests from action adapters share the device approval ceremonies.
+    #[cfg(feature = "remote")]
+    action_approvals: people_command::PeopleCommands,
     /// Approval commits wake only waiters that hold the matching poll capability.
     join_approval_changes: Arc<account_events::AccountEvents>,
     /// Cap long requests even when clients reuse a valid capability.
@@ -311,6 +318,31 @@ pub struct Auth {
 // any invalid/expired capability returns Denied; database failures return Storage.
 #[allow(clippy::missing_errors_doc)]
 impl Auth {
+    /// Record the immutable host removal after the event route authorizes the requester.
+    #[cfg(feature = "remote")]
+    pub(crate) async fn request_managed_host_removal(
+        &self,
+        identity: String,
+        person: String,
+        device: String,
+        intent: HostRemoveIntent,
+        surface: infraternal_plugin_api::authority::Surface,
+        address: Option<std::net::IpAddr>,
+        now: i64,
+    ) -> Result<ApprovalDelivery> {
+        self.action_approvals
+            .issue_host_remove(
+                self,
+                identity,
+                person,
+                device,
+                intent,
+                people_command::ApprovalSource { address, surface },
+                now,
+            )
+            .await
+    }
+
     /// Let sibling server adapters share the pool used by auth transactions.
     #[must_use]
     pub(crate) fn pool(&self) -> &SqlitePool {
@@ -389,6 +421,8 @@ impl Auth {
             ingress: Arc::default(),
             device_sources: Arc::default(),
             approval_ceremonies: Arc::default(),
+            #[cfg(feature = "remote")]
+            action_approvals: people_command::PeopleCommands::default(),
             join_approval_changes: Arc::default(),
             join_approval_waiters: Arc::new(tokio::sync::Semaphore::new(128)),
             recovery_changes: Arc::default(),

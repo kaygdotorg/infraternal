@@ -694,10 +694,16 @@ async fn a_scoped_key_marks_a_publish_node_over_http() {
 async fn a_browser_outside_the_admin_window_is_refused_every_update_write() {
     let server = server().await;
     let stale = server.session("owner", 901).await;
+    let rollback = infraternal_plugin_release::descriptor::UPDATE_ROLLBACK;
+    assert_eq!(
+        rollback.proof(),
+        infraternal_plugin_api::authority::Proof::AdminWindow,
+        "D432 keeps rollback under D410"
+    );
     let writes = [
         ("release.update.check", json!({})),
         ("release.update.apply", json!({})),
-        ("release.update.rollback", json!({})),
+        (rollback.id, json!({})),
         ("release.update.cancel", json!({})),
         ("release.update.settings", json!({"quiet_minutes": 9})),
         (PUBLISH_MARK, json!({"node": COVERED.to_string()})),

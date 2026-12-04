@@ -135,6 +135,13 @@ async fn the_tools_are_the_governed_registry_entries() {
             "mesh_publish_assignment_list",
             "mesh_publish_assignment_mark",
             "mesh_publish_assignment_unmark",
+            "people_invite_request",
+            "people_role_request",
+            "people_cancel_request",
+            "people_remove_request",
+            "people_approval_result",
+            "remote_host_remove",
+            "remote_host_approval_result",
         ]
     );
     for tool in tools {
@@ -156,11 +163,14 @@ async fn the_tools_are_the_governed_registry_entries() {
     };
     assert!(read("release_update_status"));
     assert!(!read("release_update_apply"));
-    // A roll back discards what was written since the database copy (J1494 S5).
+    // Rollback can discard writes since the backup. Person and host removal drop access.
     for tool in tools {
         assert_eq!(
             tool["annotations"]["destructiveHint"],
-            tool["name"] == "release_update_rollback",
+            matches!(
+                tool["name"].as_str(),
+                Some("release_update_rollback" | "people_remove_request" | "remote_host_remove")
+            ),
             "{}",
             tool["name"]
         );
@@ -182,7 +192,7 @@ async fn calls_reach_the_action_and_refusals_are_tool_errors() {
             "tools/call",
             &json!({"name":"release_update_settings","arguments":[1]}),
         )
-        + &request(4, "tools/call", &json!({"name":"remote_host_remove"}))
+        + &request(4, "tools/call", &json!({"name":"remote_host_uninstall"}))
         + &request(5, "resources/list", &json!({}));
     let replies = exchange(&done, &lines).await;
     assert_eq!(replies[0]["result"]["isError"], false);
@@ -272,14 +282,27 @@ async fn every_governed_tool_reaches_its_action() {
 /// MCP passes the exact challenge and issued delivery through the tool result.
 #[tokio::test]
 async fn the_tool_keeps_the_typed_challenge() {
-    let event = json!({
-        "type": "challenge", "action_id": "release.update.settings", "code": "approval_needed",
-        "challenge": {"kind": "oidc"}, "approval_url": "https://fixture.invalid/review",
-        "user_code": "ABCD", "request_id": "fixture", "expires": 1_800_000_000,
-    });
-    let server = Fake::answering(Err(ToolFailure::Challenge(event.clone())));
-    let input = request(1, "tools/call", &json!({"name":"release_update_settings"}));
-    let replies = exchange(&server, &input).await;
-    assert_eq!(replies[0]["result"]["isError"], true);
-    assert_eq!(replies[0]["result"]["structuredContent"], event);
+    for action in actions() {
+        let challenge = if action.fresh_passkey {
+            json!({"kind":"passkey","purpose":"approve_action"})
+        } else {
+            // A future OIDC continuation uses the same result contract.
+            json!({"kind":"oidc"})
+        };
+        let event = json!({
+            "type": "challenge", "action_id": action.id, "code": "approval_needed",
+            "challenge": challenge, "approval_url": "https://fixture.invalid/review",
+            "user_code": "ABCD", "request_id": "fixture", "expires": 1_800_000_000,
+        });
+        let params = json!({"name":tool_name(&action),"arguments":{}});
+        for input in [
+            request(1, "tools/call", &params),
+            stateless(1, "tools/call", params),
+        ] {
+            let server = Fake::answering(Err(ToolFailure::Challenge(event.clone())));
+            let replies = exchange(&server, &input).await;
+            assert_eq!(replies[0]["result"]["isError"], true, "{}", action.id);
+            assert_eq!(replies[0]["result"]["structuredContent"], event);
+        }
+    }
 }

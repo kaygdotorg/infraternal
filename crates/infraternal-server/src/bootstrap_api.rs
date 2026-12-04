@@ -2,7 +2,7 @@
 
 #[cfg(feature = "remote")]
 use crate::{
-    action_authority::{Caller, Gate},
+    action_authority::{Caller, Gate, OwnerGrant},
     api_actions::{ActionGuard, AuthorizedKey},
 };
 use crate::{
@@ -21,7 +21,7 @@ use axum::{
 };
 #[cfg(feature = "remote")]
 use infraternal_plugin_api::authority::{
-    ActionCall, Challenge, ChallengeEvent, Grant, Refusal, SURFACE_HEADER, Surface,
+    ActionCall, Challenge, ChallengeEvent, Refusal, SURFACE_HEADER, Surface,
 };
 #[cfg(feature = "remote")]
 use infraternal_plugin_ssh::model::{InstallMode, TargetAddress};
@@ -449,31 +449,8 @@ async fn authorized_api_key(api: &Api, identity: &AuthorizedKey, owner: &str) ->
             .await
 }
 
-/// Only the current owner may approve scoped root provisioning.
-#[cfg(feature = "remote")]
-struct RootInstallOwner;
-
-#[cfg(feature = "remote")]
-impl Grant for RootInstallOwner {
-    fn held<'a>(
-        &'a self,
-        tx: &'a mut sqlx::Transaction<'static, sqlx::Sqlite>,
-        person: &'a str,
-    ) -> infraternal_plugin_api::Operation<'a, Result<bool, Refusal>> {
-        Box::pin(async move {
-            sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1 AND removed_at IS NULL)",
-            )
-            .bind(person)
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(|_| Refusal::Unavailable)
-        })
-    }
-}
-
 /// A validated scoped root intent uses the governed route before any runner work.
-/// J1615 attaches delivery to this event and later claims the same approved request.
+/// The scoped root follow-up owns delivery and the separately reviewed runner.
 #[cfg(feature = "remote")]
 async fn scoped_root_challenge(
     api: &Api,
@@ -523,7 +500,7 @@ async fn root_challenge(
         .admit(&ActionCall {
             action,
             target: Some(target_id.to_owned()),
-            grant: &RootInstallOwner,
+            grant: &OwnerGrant,
         })
         .await;
     match result {

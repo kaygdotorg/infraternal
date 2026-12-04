@@ -2,6 +2,11 @@
 #![cfg(all(feature = "agent", feature = "server", target_os = "linux"))]
 #![allow(clippy::unwrap_used)]
 
+use infraternal_plugin_mesh::api as mesh_approval_fixture_api;
+/// Shared proof for exact removal in this fixture.
+#[path = "../fixtures/member_approval.rs"]
+mod member_approval;
+
 use infraternal_plugin_mesh::{
     api::MeshService, configuration, firewall::Firewall, node::Node, policy::model::PublicKey,
 };
@@ -10,6 +15,7 @@ use sqlx::sqlite::SqlitePoolOptions;
 
 const HOST: &str = "00000000-0000-4000-8000-000000000001";
 
+/// Verify that a live test node accepts the new identity after an approved removal.
 async fn reenroll(fallback: bool) {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
@@ -45,13 +51,7 @@ async fn reenroll(fallback: bool) {
     for chunk in configuration::chunks(None, &old).unwrap() {
         node.chunk(chunk).unwrap();
     }
-    service
-        .execute(
-            "owner",
-            "mesh.node.delete",
-            &serde_json::to_vec(&json!({"node_id":old_id.0})).unwrap(),
-            1_800_000_000,
-        )
+    member_approval::remove_member(&service, "owner", old_id.0, 1_800_000_000)
         .await
         .unwrap();
     assert!(

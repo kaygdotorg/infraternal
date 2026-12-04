@@ -190,7 +190,10 @@ async fn full_command_queue_pending_table_and_owner_links_preserve_real_cleanup(
                 .try_send(Command::Call {
                     action_id: "review.pending".into(),
                     input_json: b"{}".to_vec(),
-                    reply
+                    reply: ActionReply {
+                        reply,
+                        publication: None,
+                    },
                 })
                 .is_ok()
         );
@@ -201,7 +204,10 @@ async fn full_command_queue_pending_table_and_owner_links_preserve_real_cleanup(
         actor.commands.try_send(Command::Call {
             action_id: "review.pending".into(),
             input_json: b"{}".to_vec(),
-            reply
+            reply: ActionReply {
+                reply,
+                publication: None,
+            },
         }),
         Err(mpsc::error::TrySendError::Full(_))
     ));

@@ -1085,6 +1085,14 @@ async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
 
 /// Coordinator-side node worker checks against an in-memory node channel.
 #[cfg(test)]
+use crate::api as mesh_approval_fixture_api;
+/// Shared proof for the downstream removal tests.
+#[cfg(test)]
+#[path = "../fixtures/member_approval.rs"]
+mod member_approval;
+
+/// Exercises the coordinator against the production schema and a fixture channel.
+#[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
     use super::*;
@@ -1768,9 +1776,7 @@ mod tests {
             .unwrap();
         next_role().await;
 
-        let remove = serde_json::to_vec(&serde_json::json!({"node_id":node.0})).unwrap();
-        service
-            .execute("owner", "mesh.node.delete", &remove, 1001)
+        member_approval::remove_member(&service, "owner", node.0, 1001)
             .await
             .unwrap();
         next_role().await;
@@ -2378,6 +2384,7 @@ mod tests {
             .unwrap()
             .unwrap();
     }
+    /// A removed binding only receives a new configuration after the owner enrolls it again.
     #[tokio::test]
     async fn removed_binding_can_attach_only_after_authorized_reenrollment() {
         let service = service().await;
@@ -2399,13 +2406,7 @@ mod tests {
             )
             .await
             .unwrap();
-        service
-            .execute(
-                "owner",
-                "mesh.node.delete",
-                &serde_json::to_vec(&serde_json::json!({"node_id":old.0})).unwrap(),
-                1_800_000_000,
-            )
+        member_approval::remove_member(&service, "owner", old.0, 1_800_000_000)
             .await
             .unwrap();
         assert!(

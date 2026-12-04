@@ -389,7 +389,7 @@ fn hosted_server_actions() -> Vec<ActionDefinition> {
                     (
                         "yes".to_owned(),
                         JsonSchema::boolean(
-                            "Remove after showing the dry run, without asking. For scripts that already reviewed it.",
+                            "Skip the terminal confirmation after the dry run. Passkey approval is still required.",
                         ),
                     ),
                 ],
@@ -697,56 +697,36 @@ fn key_commands() -> [ActionDefinition; 2] {
 /// Describe commands that ask the browser to approve a People change.
 #[cfg(all(feature = "remote", feature = "plugin-server"))]
 fn people_commands() -> Vec<ActionDefinition> {
-    [
-        ("invite", "people.invite.request", "Invite one person."),
-        ("role", "people.role.request", "Change a person's role."),
-        ("cancel", "people.cancel.request", "Cancel an open invite."),
-        ("remove", "people.remove.request", "Remove one person."),
-    ]
-    .into_iter()
-    .map(|(command, id, summary)| {
-        let mut definition = infraternal_plugin_api::CORE_API_ACTIONS[2];
-        definition.id = id;
-        definition.summary = summary;
-        definition.instructions = &["Open the approval link and confirm with your passkey."];
-        definition.api_scope = Some("people:write");
-        definition.fresh_passkey = true;
-        definition.effect = if command == "remove" {
-            // The browser shows the exact removal before any passkey tap.
-            definition.dry_run = infraternal_plugin_api::DryRun::Required;
-            infraternal_plugin_api::Effect::Destructive
-        } else {
-            infraternal_plugin_api::Effect::Write
-        };
-        definition.input = infraternal_plugin_api::SchemaRef("people.request");
-        definition.output = infraternal_plugin_api::SchemaRef("people.receipt");
-        let mut fields = vec![(
-            "username".to_owned(),
-            JsonSchema::string("The person's username."),
-        )];
-        let mut positionals = vec!["username"];
-        if command == "role" {
-            fields.push((
-                "role".to_owned(),
-                JsonSchema::string("The new role: admin or member."),
-            ));
-            positionals.push("role");
-        }
-        if command == "invite" {
-            fields.push((
-                "admin".to_owned(),
-                JsonSchema::boolean("Invite as an Admin."),
-            ));
-        }
-        let required: Vec<_> = positionals.iter().map(|name| (*name).to_owned()).collect();
-        hosted_action(
-            definition,
-            &["people", command],
-            JsonSchema::object(fields, required),
-        )
-        .with_cli_positionals(positionals)
-    })
-    .collect()
+    infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS
+        .into_iter()
+        .map(|(command, definition)| {
+            let mut fields = vec![(
+                "username".to_owned(),
+                JsonSchema::string("The person's username."),
+            )];
+            let mut positionals = vec!["username"];
+            if command == "role" {
+                fields.push((
+                    "role".to_owned(),
+                    JsonSchema::string("The new role: admin or member."),
+                ));
+                positionals.push("role");
+            }
+            if command == "invite" {
+                fields.push((
+                    "admin".to_owned(),
+                    JsonSchema::boolean("Invite as an Admin."),
+                ));
+            }
+            let required: Vec<_> = positionals.iter().map(|name| (*name).to_owned()).collect();
+            hosted_action(
+                definition,
+                &["people", command],
+                JsonSchema::object(fields, required),
+            )
+            .with_cli_positionals(positionals)
+        })
+        .collect()
 }
 
 /// Carry the original action metadata into the CLI tree; only syntax and transport are adapted.

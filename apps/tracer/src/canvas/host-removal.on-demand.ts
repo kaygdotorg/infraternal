@@ -1,14 +1,14 @@
 /**
  * Registry-labelled host removal for both machine details and the palette [D16, D168]. The server
- * dry-runs it, then removes it inside the 15-minute admin window, with no passkey of its own (D339).
+ * dry-runs it and requires a passkey bound to the exact removal (D427).
  * Pending cleanup keeps both the host row and the manual uninstall copy action available.
  * Forget stops pending cleanup for a revoked host within the same admin window (D369, #591).
  * Different hosts are removed in parallel (the server admits eight at once); the same host is never worked on twice, and
- * removals that find the window closed share one passkey prompt (#519).
+ * each managed removal spends its own exact approval (D427).
  */
 import { ICON_INFO } from "../../../../packages/ui/src/icons";
 import { mountConfirmTip } from "../../../../packages/ui/src/tooltip";
-import { recoveryAuth as auth, type AuthStart } from "../auth";
+import { ActionApprovalCancelled, finishActionApproval, readHostApprovalReceipt, recoveryAuth as auth, refuseActionApproval, reviewActionApproval, startActionApproval, type AuthStart } from "../auth";
 import { confirmHostForget, confirmHostRemoval } from "./host-removal-confirm";
 import type { CoreScreen } from "../core-screen";
 import type { RemovalOutcome } from "./context";
@@ -28,6 +28,12 @@ class RemovalError extends Error {
 /** Send a bounded host-management step with the browser session and same-origin checks. */
 async function post<T>(path: string, body: unknown, failure = "Couldn't remove this host. Check your connection and try again."): Promise<T> {
   const response = await fetch(`/remote/hosts/${path}`, { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  if (response.status === 428 && path === "remove/finish") {
+    const challenge = await response.json() as HostRemovalChallenge;
+    if (challenge.type === "challenge" && challenge.action_id === "remote.host.remove"
+      && challenge.challenge?.kind === "passkey" && challenge.challenge.purpose === "approve_action"
+      && /^[A-Za-z0-9_-]{43}$/.test(challenge.request_id)) return challenge as T;
+  }
   if (!response.ok) throw new RemovalError(response.status === 401 ? "Your session has ended. Sign in again, then try again."
     : response.status === 403 ? "Your account doesn't have permission for this host. Refresh the host list and try again."
     : response.status === 429 ? "Too many host removals are running at once. Wait a moment, then try again."
@@ -88,23 +94,73 @@ async function renewWindow(id: string): Promise<void> {
   });
 }
 
-/** Remove only the reviewed host, renewing authority once if the admin window closes at either step. */
-async function removeReviewed(id: string, name: string): Promise<Result> {
-  /** A new review always binds the selected host to the current session before removal. */
-  let seen = renewals;
-  const run = async (): Promise<Result> => {
-    seen = renewals;
-    const start = await post<RemovalStart>("remove/start", { host_id: id, uninstall: true });
-    if (start.action.host_id !== id || start.action.uninstall !== true || typeof start.review !== "string") throw new Error("Host confirmation changed. Try again.");
-    return post<Result>("remove/finish", { host_id: id, review: start.review });
-  };
-  try { return await run(); }
-  catch (error) {
-    if (!(error instanceof RemovalError) || error.status !== 428) throw error;
-    // Someone else's renewal finished while this request was in flight: the window is already open again.
-    if (renewals === seen) await renewOnce(id, name);
-    return run();
+/** The route's one typed challenge for a confirmed host removal. */
+interface HostRemovalChallenge {
+  type: "challenge";
+  action_id: "remote.host.remove";
+  request_id: string;
+  challenge: { kind: "passkey"; purpose: "approve_action" };
+}
+
+/** Pause browser receipt waits while the page is hidden; wake once on visibilitychange. */
+function waitUntilVisible(): Promise<void> {
+  if (typeof document === "undefined" || document.visibilityState !== "hidden") return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onVisible = (): void => {
+      if (document.visibilityState === "hidden") return;
+      document.removeEventListener("visibilitychange", onVisible);
+      resolve();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+  });
+}
+
+/** Re-request the server's 15 s long-poll while pending and visible; stop on any terminal state. */
+async function waitForHostApprovalReceipt(requestId: string): Promise<Awaited<ReturnType<typeof readHostApprovalReceipt>> | undefined> {
+  for (;;) {
+    await waitUntilVisible();
+    const receipt = await readHostApprovalReceipt(requestId).catch(() => undefined);
+    if (!receipt || receipt.state !== "pending") return receipt;
   }
+}
+
+/** Spend the shared approval using the existing browser passkey confirmation. */
+async function removeReviewed(id: string): Promise<Result> {
+  const review = await post<RemovalStart>("remove/start", { host_id: id, uninstall: true });
+  if (review.action.host_id !== id || review.action.uninstall !== true || typeof review.review !== "string") {
+    throw new Error("Host confirmation changed. Try again.");
+  }
+  const event = await post<HostRemovalChallenge>("remove/finish", { host_id: id, review: review.review });
+  if (event.type !== "challenge") throw new Error("Couldn't start host approval. Try again.");
+  const approval = await reviewActionApproval(event.request_id);
+  const { kind, host_id, uninstall, host, effect } = approval.action;
+  if (kind !== "remote.host.remove" || host_id !== id || uninstall !== true
+    || !host || !effect) throw new Error("Host confirmation changed. Try again.");
+  const ceremony = await startActionApproval(event.request_id);
+  return new Promise<Result>((resolve, reject) => {
+    const refuse = (): void => {
+      void refuseActionApproval(event.request_id).then(
+        () => reject(new Error("Host removal was refused.")), reject,
+      );
+    };
+    mountConfirmTip(null, {
+      titleNode: Object.assign(document.createElement("span"), { textContent: `Remove ${host}?` }),
+      effect,
+      named: true, confirmLabel: "Confirm with passkey", cancelLabel: "Keep host",
+      onCancel: refuse,
+      onReplace: refuse,
+      onConfirm: () => {
+        void finishActionApproval<Result>(event.request_id, ceremony).catch(async (error: unknown) => {
+          if (error instanceof ActionApprovalCancelled) throw error;
+          const receipt = await waitForHostApprovalReceipt(event.request_id);
+          if (receipt?.state !== "done" || receipt.action !== "remote.host.remove"
+            || receipt.target !== id || !Number.isSafeInteger(receipt.audit_id)) throw error;
+          // The durable receipt confirms revocation. Cleanup can still change as the host reconnects.
+          return { state: "pending", host_id: id, host_cleanup: "unknown", message: "Access revoked. Refresh the host list to check cleanup." };
+        }).then(resolve, reject);
+      },
+    });
+  });
 }
 /** Forget one host, renewing the admin window once if it has closed (#563), like a removal does. */
 async function forgetReviewed(id: string, name: string): Promise<{ host_id: string; state: string; message: string }> {
@@ -167,7 +223,7 @@ export async function createHostRemoval(core: CoreScreen, removed: (id: string) 
       const go = async (): Promise<RemovalOutcome> => {
         running.add(id);
         try {
-          const result = await removeReviewed(id, name);
+          const result = await removeReviewed(id);
           if (!["removed", "pending"].includes(result.state) || result.host_id !== id) throw new Error("Couldn't confirm host removal. Refresh the host list to check its state.");
           if (result.state === "removed") removed(id);
           const manual = result.manual;
@@ -191,7 +247,7 @@ export async function createHostRemoval(core: CoreScreen, removed: (id: string) 
           } else {
             core.toast.show({ message: result.message, duration: 5000, ...(refused ? { tone: "error" as const } : result.state === "pending" ? { icon: ICON_INFO } : {}) });
           }
-          return { state: result.state === "removed" ? "removed" : "pending", message: refused || result.up_install ? result.message : asking ? `${name}: access revoked. It uninstalls infraternal as soon as it connects.` : result.state === "pending" ? `${name}: access revoked. The uninstall is still pending.` : `${name} was removed.` };
+          return { state: result.state === "removed" ? "removed" : "pending", message: refused || result.up_install || result.host_cleanup === "unknown" ? result.message : asking ? `${name}: access revoked. It uninstalls infraternal as soon as it connects.` : result.state === "pending" ? `${name}: access revoked. The uninstall is still pending.` : `${name} was removed.` };
         } catch (error) {
           const message = error instanceof Error ? error.message : "Host removal failed. Try again.";
           if (!(error instanceof Error) || !toasted.has(error)) core.toast.show({ message, tone: "error", duration: 6000 });
