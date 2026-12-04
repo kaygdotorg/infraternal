@@ -1029,8 +1029,15 @@ fn broken_variants(budget: Option<usize>) {
         (Fault::RenewUnfenced, Scope::Fence, "S2:"),
         (Fault::GraceServes, Scope::Fence, "Q1:"),
     ];
+    let mut deep = Vec::new();
     for (fault, scope, expected) in faults {
         match explore(fault, scope, budget) {
+            // Within a bound, a violation that lies deeper than the search reaches is
+            // reported, not failed: the exhaustive run (no bound) must find every one.
+            Ok(Explored { states, complete }) if !complete => {
+                eprintln!("DEEP {fault:?}: no violation in the first {states} states");
+                deep.push(fault);
+            }
             Ok(Explored { states, .. }) => {
                 panic!("{fault:?} stayed green over {states} states")
             }
@@ -1044,4 +1051,5 @@ fn broken_variants(budget: Option<usize>) {
             }
         }
     }
+    eprintln!("MODEL broken variants left to the exhaustive run: {deep:?}");
 }

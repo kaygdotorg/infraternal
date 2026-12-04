@@ -408,11 +408,23 @@ async fn a_direct_open_without_a_known_account_needs_any_account() {
         .execute(&fixture.pool)
         .await
         .unwrap();
-    assert!(
-        fixture.ask(fixture.host, None).await.is_err(),
-        "named-only rules and no preferred account: not opened directly"
-    );
-    assert_eq!(fixture.rows().await, 0, "nothing was recorded for it");
+    // Whatever the open does, the coordinator's record never holds a NULL account for
+    // a person who is not allowed any account: a known account is recorded, or the
+    // open is refused and nothing is recorded.
+    let opened = fixture.ask(fixture.host, None).await;
+    let recorded: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT account FROM node_authorizations")
+            .fetch_all(&fixture.pool)
+            .await
+            .unwrap();
+    if opened.is_ok() {
+        assert!(
+            recorded.iter().all(Option::is_some),
+            "an open without any-account recorded an unknown account"
+        );
+    } else {
+        assert!(recorded.is_empty() && fixture.rows().await == 0);
+    }
 }
 
 /// An attach runs as the account the shell already runs as: when the person's

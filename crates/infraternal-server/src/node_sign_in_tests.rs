@@ -595,6 +595,12 @@ async fn a_claimed_renewal_is_dropped_when_authority_changed_before_signing() {
     world
         .permit("s", session, host, Some("a"), &accounts(&["a"]))
         .await;
+    sqlx::query("UPDATE node_authorizations SET stream_until=?, renew_at=?")
+        .bind(i64::try_from(now + day / 2).unwrap())
+        .bind(i64::try_from(now).unwrap())
+        .execute(&world.pool)
+        .await
+        .unwrap();
     assert!(
         !world.ends.still_current(renewal, now).await,
         "a newer generation"
