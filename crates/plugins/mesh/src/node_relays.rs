@@ -887,7 +887,7 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
         generation,
     };
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
-    if !relays.is_empty() {
+    if relays.iter().any(|relay| relay.listed_ipv4().is_none()) {
         // Recheck before native lookup even if the engine restarted under this manager.
         let mut node_owner = lock(&owner);
         {
@@ -1634,7 +1634,12 @@ mod stale_relay_path_review_tests {
             generation: 1,
             credentials,
         };
-        lock(&manager.state).paths_generation = 1;
+        {
+            // Seed an approved list for this loopback-only network-change fixture.
+            let mut state = lock(&manager.state);
+            state.relays.clone_from(&start.relays);
+            state.paths_generation = start.generation;
+        }
         run_paths(plugin.owner.clone(), manager.state.clone(), start).await;
 
         let paths = lock(&manager.state)

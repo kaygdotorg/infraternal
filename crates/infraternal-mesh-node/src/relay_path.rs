@@ -1405,12 +1405,7 @@ pub async fn resolve_relays(relays: &[RelayEntry]) -> Vec<RelaySpec> {
         if specs.len() >= MAX_CONNECTED_RELAYS {
             break;
         }
-        let listed = relay
-            .addresses
-            .iter()
-            .find(|address| address.is_ipv4())
-            .map(|address| SocketAddr::new(*address, relay.port));
-        let address = match listed {
+        let address = match relay.listed_ipv4() {
             Some(address) => Some(address),
             None => infraternal_plugin_api::name_lookup::lookup_protected(&relay.name, relay.port)
                 .await
