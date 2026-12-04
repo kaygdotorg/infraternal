@@ -317,7 +317,9 @@ mod cap_review_r3 {
         let state = WebSocketState::new(auth, pool, EmbeddedAgent::from_test_socket(socket))
             .await
             .unwrap();
-        (state, user)
+        // These tests arm a progress callback on the pool's only connection and
+        // expect the next read to be their own: the rule engine stays out of it.
+        (state.without_rule_engine(), user)
     }
 
     /// Thirty-two simultaneous callers exhaust all four places, but only four

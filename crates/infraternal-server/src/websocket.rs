@@ -192,6 +192,9 @@ pub(crate) struct WebSocketState {
     plugin_descriptors: &'static [&'static PluginDescriptor],
     #[cfg(feature = "remote")]
     remote_hosts: crate::remote_runtime::RemoteHosts,
+    /// Stops the rule engine a test does not exercise (see [`Self::without_rule_engine`]).
+    #[cfg(all(test, feature = "remote"))]
+    rule_engine: tokio::task::AbortHandle,
     #[cfg(test)]
     handshake_timeout: Duration,
     #[cfg(test)]
@@ -298,6 +301,8 @@ impl WebSocketState {
         // The engine that tells nodes when a sign-in or a session must end
         // (contracts/node-service.md §7). It reads its work from the database, so
         // a sign-out only wakes it; it sleeps when nothing is tracked.
+        #[cfg(all(test, feature = "remote"))]
+        let rule_engine;
         #[cfg(feature = "remote")]
         {
             let ends = hosts.grant_keys().ends().clone();
@@ -309,10 +314,16 @@ impl WebSocketState {
                 cap: Arc::new(move || keys.certificate_end()),
             });
             auth.on_sign_out(Arc::new(move || wake.poke()));
-            tokio::spawn(ends.run(
+            let task = tokio::spawn(ends.run(
                 crate::node_sign_in::sender(hosts.clone()),
                 crate::node_sign_in::grant_reader(pool.clone()),
             ));
+            #[cfg(test)]
+            {
+                rule_engine = task.abort_handle();
+            }
+            #[cfg(not(test))]
+            drop(task);
         }
         let inventory_auth = auth.clone();
         let inventory_changes = session_changes.clone();
@@ -362,6 +373,8 @@ impl WebSocketState {
             plugin_descriptors: &[],
             #[cfg(feature = "remote")]
             remote_hosts: hosts,
+            #[cfg(all(test, feature = "remote"))]
+            rule_engine,
             #[cfg(test)]
             handshake_timeout: HANDSHAKE_TIMEOUT,
             #[cfg(test)]
@@ -473,6 +486,16 @@ impl WebSocketState {
     #[cfg(feature = "remote")]
     pub(crate) fn with_remote_hosts(mut self, hosts: crate::remote_runtime::RemoteHosts) -> Self {
         self.remote_hosts = hosts;
+        self
+    }
+
+    /// Stop the background rule engine, for a test that drives one SQLite
+    /// connection by hand and must be the only reader on it: the engine's own
+    /// queries would otherwise take the progress callback the test arms for its read.
+    #[cfg(test)]
+    pub(crate) fn without_rule_engine(self) -> Self {
+        #[cfg(feature = "remote")]
+        self.rule_engine.abort();
         self
     }
 
