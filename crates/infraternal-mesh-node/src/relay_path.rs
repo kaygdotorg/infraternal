@@ -778,6 +778,11 @@ impl PeerState {
         }
     }
 
+    /// Release the former slot only on traffic carried by the selected replacement.
+    fn confirm_handoff(&mut self, slot: usize) -> bool {
+        self.active.is_some_and(|(active, _)| active == slot) && self.handoff_from.take().is_some()
+    }
+
     /// Forget every link, request, probe and path of a removed registration and make its proof
     /// stale. Returns the relay slots that still hold a link or a request for it.
     fn retire(&mut self) -> Vec<usize> {
@@ -2476,8 +2481,7 @@ fn carried(shared: &Shared, peer: &Peer, slot: usize) {
         return;
     }
     let mut state = lock(&peer.state);
-    if state.handoff_from.is_some() && state.active.is_some_and(|(active, _)| active == slot) {
-        state.handoff_from = None;
+    if state.confirm_handoff(slot) {
         peer.handing_off.store(false, Ordering::Release);
         shared.slot_changed.notify_one();
     }
@@ -3884,6 +3888,18 @@ mod tests {
     use crate::peer_stats::Counters;
     use infraternal_mesh::path_choice::Path;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    /// A packet on the old link cannot release the old carrier during a handoff.
+    #[test]
+    fn only_replacement_data_releases_the_previous_slot() {
+        let mut pair = PeerState::new(2);
+        pair.active = Some((1, LinkId(2)));
+        pair.handoff_from = Some(0);
+        assert!(!pair.confirm_handoff(0));
+        assert_eq!(pair.handoff_from, Some(0));
+        assert!(pair.confirm_handoff(1));
+        assert_eq!(pair.handoff_from, None);
+    }
 
     /// The shim accepts only its engine's datagrams, preserves the relay prefix, and injects
     /// a reply into the same engine socket.
