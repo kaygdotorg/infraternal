@@ -385,6 +385,70 @@ fn real_shell_reconnect_resize_and_delivered_exit() {
     until(&mut peer, &mut seq, b"RESUME_OK\r\n");
     session.finish(peer, seq);
 }
+
+/// Force the old size back between a viewer resize and the program's next output.
+#[test]
+fn viewer_resize_is_reapplied_once_after_a_program_overwrite() {
+    let mut session = Session::new(8 * 1024 * 1024, false);
+    let mut peer = session.attach(0);
+    let mut seq = 0;
+    // Keep the program silent and disable input echo so only its marker can
+    // trigger the check. The reads let the viewer release each step in order.
+    send(
+        &mut peer,
+        Frame::Input(
+            br#"/bin/sh -c '
+stty -echo
+old=$(stty size)
+set -- $old
+printf "resize-%s\n" ready
+read -r _
+selected=$(stty size)
+stty rows "$1" cols "$2"
+printf "selected=%s overwritten=%s\n" "$selected" "$(stty size)"
+read -r _
+printf "recovered=%s\n" "$(stty size)"
+stty rows "$1" cols "$2"
+printf "second-%s\n" overwrite
+read -r _
+printf "later=%s\n" "$(stty size)"
+stty echo
+'
+"#
+            .to_vec(),
+        ),
+    );
+    until(&mut peer, &mut seq, b"resize-ready\r\n");
+    send(
+        &mut peer,
+        Frame::Resize {
+            cols: 91,
+            rows: 31,
+            px_w: 910,
+            px_h: 620,
+        },
+    );
+    // The input is processed after Resize on this same connection.
+    send(&mut peer, Frame::Input(b"\n".to_vec()));
+    let overwrite = until(&mut peer, &mut seq, b"overwritten=60 200\r\n");
+    assert!(
+        overwrite
+            .windows(b"selected=31 91".len())
+            .any(|bytes| bytes == b"selected=31 91")
+    );
+
+    send(&mut peer, Frame::Input(b"\n".to_vec()));
+    let recovered = until(&mut peer, &mut seq, b"second-overwrite\r\n");
+    assert!(
+        String::from_utf8_lossy(&recovered).contains("recovered=31 91\r\n"),
+        "the next output must restore the viewer size: {recovered:?}"
+    );
+
+    send(&mut peer, Frame::Input(b"\n".to_vec()));
+    until(&mut peer, &mut seq, b"later=60 200\r\n");
+    session.finish(peer, seq);
+}
+
 fn vim_path() -> PathBuf {
     // Resolve in the test runner: login shells deliberately scrub the inherited toolchain PATH.
     let vim = std::env::split_paths(&std::env::var_os("PATH").unwrap())

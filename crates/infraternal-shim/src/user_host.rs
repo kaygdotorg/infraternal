@@ -900,6 +900,7 @@ impl Session {
             // One parser/ring append per bounded batch also amortizes native
             // ownership walks and cold-page work, preserving byte order.
             if used > 0 {
+                self.pty.check_resize_after_output();
                 trace_host!(
                     PtyRead,
                     self.config.session,
