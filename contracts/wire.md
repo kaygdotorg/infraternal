@@ -1053,7 +1053,9 @@ files for recovery and report the missing pin. Keep the archived journal and
 its stamp before switching to a new local identity. Before a new device opens
 a coordinator snapshot, it must obtain a trusted workspace checkpoint from an
 already-trusted device through QR unlock or the recovery-key path. The first
-snapshot must match that checkpoint or prove descent from it. Initial account
+snapshot must match that checkpoint or prove descent from it. If the snapshot
+and queued edits exceed the journal limit together, archive the edits and
+open the verified snapshot directly using the same checkpoint. Initial account
 creation can use the checkpoint of its locally sealed root. A device can still
 open its authenticated local journal offline.
 On a platform without protected storage, a valid older journal with the same

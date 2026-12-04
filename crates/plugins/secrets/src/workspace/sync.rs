@@ -864,6 +864,30 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         self.recover_inner(key, coordinator, view, self.checkpoint, apply)
     }
 
+    /// Open a trusted first snapshot after a size refusal and archive the queued edits.
+    /// Supply the same independently trusted checkpoint required by `accept_initial_from`.
+    ///
+    /// # Errors
+    /// Refuses an established or unpaused writer, an invalid snapshot, a
+    /// snapshot without proof of descent, or a journal that cannot be sealed.
+    pub fn recover_initial_from<T: Default + DeserializeOwned>(
+        &mut self,
+        key: &WorkspaceKey<'_>,
+        coordinator: Envelope,
+        minimum: Checkpoint,
+    ) -> Result<Recovery<I, T>, Error> {
+        if self.checkpoint.is_some() || self.state.pause != Pause::PreserveHistory {
+            return Err(Error::Invalid);
+        }
+        self.recover_inner(
+            key,
+            Some(coordinator),
+            RestoreView::Coordinator,
+            Some(minimum),
+            |_, _| Ok(()),
+        )
+    }
+
     /// Adopt a restored coordinator only after explicit approval of the history change.
     ///
     /// # Errors
@@ -891,7 +915,7 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         minimum: Option<Checkpoint>,
         apply: impl FnMut(&mut T, &I) -> Result<(), Error>,
     ) -> Result<Recovery<I, T>, Error> {
-        if self.checkpoint.is_none() && coordinator.is_some() {
+        if self.checkpoint.is_none() && minimum.is_none() && coordinator.is_some() {
             return Err(Error::TrustedCheckpointRequired);
         }
         let local = self
@@ -907,8 +931,8 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         verify_progress(minimum, remote.as_ref())?;
         let common = RecoveryPoint(common_checkpoint(local.as_ref(), remote.as_ref()));
         let mut current = Self::new()?;
-        // The existing device authenticated this snapshot, then proved descent
-        // or explicitly approved the coordinator restore.
+        // The snapshot proved descent from an independent checkpoint or an
+        // established device explicitly approved the coordinator restore.
         current.accept_inner::<T>(key, coordinator, None)?;
         let initial_view = match view {
             RestoreView::Coordinator => current.offline(key, apply)?,
@@ -1179,6 +1203,59 @@ mod tests {
             .unwrap();
         assert_eq!(fresh.checkpoint(), Some(next.checkpoint().unwrap()));
         assert_eq!(fresh.offline(&key, APPEND).unwrap(), [1, 2]);
+    }
+
+    /// Open a trusted 40 KiB first snapshot without losing a queued 100 KiB edit.
+    #[test]
+    fn trusted_first_snapshot_recovers_after_a_size_refusal() {
+        let dek = AccountDek::generate().unwrap();
+        let key = WorkspaceKey::new("alice", &dek).unwrap();
+        let doc = Document {
+            layout: "r".repeat(40 * 1024),
+            receipts: BTreeMap::new(),
+            retired_through: 0,
+            ancestry: Bounded(VecDeque::new()),
+        };
+        let envelope = key
+            .seal(None, &serde_cbor_2::to_vec(&doc).unwrap())
+            .unwrap();
+        let trusted = envelope.checkpoint().unwrap();
+        let fork = key
+            .seal(None, &serde_cbor_2::to_vec(&doc).unwrap())
+            .unwrap();
+        let mut writer = Sync::new().unwrap();
+        let queued = "q".repeat(100 * 1024);
+        writer.queue(queued.clone()).unwrap();
+        assert_eq!(
+            writer.accept_initial_from::<String>(&key, Some(envelope.clone()), trusted),
+            Err(Error::TooLarge)
+        );
+        assert_eq!(
+            writer.accept_initial_from::<String>(&key, Some(envelope.clone()), trusted),
+            Err(Error::RecoveryRequired)
+        );
+        assert!(matches!(
+            writer.recover_initial_from::<String>(&key, fork, trusted),
+            Err(Error::Rollback)
+        ));
+        assert_eq!(writer.checkpoint(), None);
+        let recovered = writer
+            .recover_initial_from::<String>(&key, envelope, trusted)
+            .unwrap();
+        assert_eq!(recovered.initial_view, doc.layout);
+        assert_eq!(recovered.current.checkpoint(), Some(trusted));
+        assert_eq!(recovered.current.pending_edits().len(), 0);
+        let archive = Sync::<String>::restore(
+            &key,
+            &recovered.archived_journal.sealed,
+            recovered.archived_checkpoint,
+            Some(recovered.archived_journal.stamp),
+        )
+        .unwrap();
+        assert_eq!(
+            archive.recovery_edits(recovered.common).collect::<Vec<_>>(),
+            [&queued]
+        );
     }
 
     /// Reject stale or forked authenticated heads, including a missing head.
