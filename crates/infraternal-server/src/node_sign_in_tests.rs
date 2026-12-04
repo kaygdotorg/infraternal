@@ -526,6 +526,49 @@ async fn failed_ends_back_off_and_are_dropped_after_eight_days() {
     assert_eq!(world.ends.counts().await, (0, 0));
 }
 
+/// A second permission for the same sign-in and terminal (a second tab) keeps the
+/// first one's row, so the first connection is still renewed with its own exact
+/// generation; once the first's end has passed only the newer row stays (J1785 P2).
+#[tokio::test]
+async fn a_second_permission_does_not_strand_the_first_ones_renewal() {
+    let world = World::new().await;
+    world.sign_in("h", 9_000_000).await;
+    let (session, host) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    let first = world
+        .permit("h", session, host, None, &accounts(&["x"]))
+        .await;
+    let second = world
+        .permit("h", session, host, None, &accounts(&["x"]))
+        .await;
+    assert_eq!((first, second), (1, 2));
+    assert_eq!(
+        world.ends.counts().await.0,
+        2,
+        "one row for each generation"
+    );
+    sqlx::query("UPDATE node_authorizations SET renew_at=0")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let revision = world.ends.revision().await.unwrap();
+    let due = world
+        .ends
+        .claim_renewals(5_000_000, 64, u64::MAX, revision)
+        .await
+        .unwrap();
+    let mut generations: Vec<i64> = due.iter().map(|renewal| renewal.generation).collect();
+    generations.sort_unstable();
+    assert_eq!(generations, vec![1, 2], "both are renewed, each as itself");
+    // After the older one's end has passed it is dropped; the newer one stays.
+    sqlx::query("UPDATE node_authorizations SET stream_until=10 WHERE generation=1")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world.ends.reconcile(2_000, &reading(None)).await.unwrap();
+    assert_eq!(world.ends.counts().await.0, 1);
+}
+
 /// A node that comes back after a long outage gets its undelivered ends at once,
 /// not after the half-hour wait they had reached; an end another pass has claimed
 /// and a different host's ends are left alone (J1785 P2).

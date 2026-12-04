@@ -5,8 +5,11 @@
 //!
 //! Everything lives in the server's database, so a restart loses nothing:
 //!
-//! * `node_authorizations`: one row for every (sign-in, terminal, node) a
-//!   permission was issued for, with the account the shell runs as. A row is
+//! * `node_authorizations`: one row for every permission issued for a (sign-in,
+//!   terminal, node), keyed by its generation too, with the account the shell
+//!   runs as. Each is renewed with its own exact generation, so a second tab of
+//!   the same sign-in does not strand the first one's connection at its original
+//!   deadline; an older row goes once its end has passed. A row is
 //!   kept while the sign-in lives and the terminal runs: an admitted connection
 //!   outlives its permission, so forgetting at the permission's expiry would
 //!   leave it unreachable.
@@ -535,7 +538,7 @@ impl NodeEnds {
         if held != authorization.stream_until {
             sqlx::query(
                 "UPDATE node_authorizations SET stream_until=?, renew_at=? \
-                 WHERE sign_in=? AND session=? AND host=?",
+                 WHERE sign_in=? AND session=? AND host=? AND generation=?",
             )
             .bind(i64::try_from(held).map_err(|_| Refused::Unavailable)?)
             .bind(
@@ -545,6 +548,7 @@ impl NodeEnds {
             .bind(&sign_in)
             .bind(&session)
             .bind(&host)
+            .bind(generation)
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
@@ -686,6 +690,18 @@ impl NodeEnds {
         }
         drop_finished!("node_authorizations");
         drop_finished!("node_shells");
+        // An older permission of a terminal is kept only while its connection can
+        // still be open: once its end has passed, the newer row stands for the
+        // terminal. The newest row of a key is never dropped here.
+        sqlx::query(
+            "DELETE FROM node_authorizations WHERE stream_until<=?1 AND generation < \
+               (SELECT MAX(b.generation) FROM node_authorizations b WHERE b.sign_in=node_authorizations.sign_in \
+                  AND b.session=node_authorizations.session AND b.host=node_authorizations.host)",
+        )
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ())?;
         // A terminal's generation counter is kept only while something can still
         // refer to it: a permission or a pending end for the terminal, or a
         // terminal that can still be given a new permission. One that closed (or
@@ -1010,12 +1026,13 @@ impl NodeEnds {
                 now.saturating_add(RENEW_RETRY)
             };
             sqlx::query(
-                "UPDATE node_authorizations SET renew_at=? WHERE sign_in=? AND session=? AND host=?",
+                "UPDATE node_authorizations SET renew_at=? WHERE sign_in=? AND session=? AND host=? AND generation=?",
             )
             .bind(i64::try_from(next).map_err(|_| ())?)
             .bind(&sign_in)
             .bind(&session)
             .bind(&host)
+            .bind(row.get::<i64, _>("generation"))
             .execute(&mut *tx)
             .await
             .map_err(|_| ())?;
