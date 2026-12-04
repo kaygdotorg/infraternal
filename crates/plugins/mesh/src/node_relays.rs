@@ -151,7 +151,7 @@ struct State {
     /// The relay each relayed pair uses now, by pair label, from the paths' events.
     active: HashMap<HostId, Option<usize>>,
     schedule: Schedule,
-    /// The relay list changed; the next start replaces the paths.
+    /// A changed list or identity needs to replace running or starting paths.
     starting: bool,
     /// Bumped by every start; a start that finishes after a newer one began closes its own.
     paths_generation: u64,
@@ -162,6 +162,54 @@ struct State {
     /// The current engine gives out its probe receiver once. Reuse it when the relay
     /// list changes without an engine restart.
     direct_answers: Option<Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Answer>>>>,
+}
+
+impl State {
+    /// Invalidates a worker that has reserved a start, even before it installs paths.
+    fn retire_start(&mut self) -> bool {
+        if self.paths_starting.take().is_none() {
+            return false;
+        }
+        self.paths_generation = self.paths_generation.wrapping_add(1);
+        true
+    }
+
+    /// A list or identity change keeps the demand from any retired start.
+    fn request_replacement(&mut self) {
+        let was_starting = self.retire_start();
+        self.starting |= was_starting || self.paths.is_some();
+    }
+
+    /// Whether a worker still has the current list and the right to publish.
+    fn matches_start(&self, generation: u64, relays: &[RelayEntry]) -> bool {
+        self.paths_generation == generation && self.relays == relays
+    }
+
+    /// Reserves paths for a queued replacement or the first pair that needs one.
+    fn begin_paths(&mut self, credentials: CredentialSource) -> Option<PathsStart> {
+        let wanted = self
+            .schedule
+            .pairs
+            .values()
+            .any(|pair| pair.relayed.is_some());
+        let replace =
+            std::mem::take(&mut self.starting) && (self.paths.is_some() || !self.relays.is_empty());
+        let first = self.paths.is_none()
+            && self.paths_starting.is_none()
+            && wanted
+            && !self.relays.is_empty();
+        if !replace && !first {
+            return None;
+        }
+        self.paths_generation = self.paths_generation.wrapping_add(1);
+        let generation = self.paths_generation;
+        self.paths_starting = Some(generation);
+        Some(PathsStart {
+            relays: self.relays.clone(),
+            generation,
+            credentials,
+        })
+    }
 }
 
 /// Clears [`State::paths_starting`] when a start ends, whichever way it ends.
@@ -440,7 +488,7 @@ impl RelayManager {
         let first_relays = state.relays.is_empty() && !relays.is_empty();
         if relays_changed {
             relays.clone_into(&mut state.relays);
-            state.starting = true;
+            state.request_replacement();
             if relays.is_empty() {
                 for pair in state.schedule.pairs.values_mut() {
                     pair.relayed = None;
@@ -499,13 +547,9 @@ impl RelayManager {
     pub(super) fn identity_changed(&self) {
         {
             let mut state = lock(&self.state);
+            state.request_replacement();
             if state.paths.is_some() {
-                state.starting = true;
                 state.active.clear();
-            } else if state.paths_starting.is_some() {
-                // Invalidate a start that may already have read the previous host identity.
-                state.paths_generation = state.paths_generation.wrapping_add(1);
-                state.paths_starting = None;
             }
         }
         self.start_paths();
@@ -841,28 +885,7 @@ fn begin_paths(state: &Arc<Mutex<State>>) -> Option<PathsStart> {
         .get()
         .cloned()
         .or_else(|| test_credentials(None))?;
-    let mut state = lock(state);
-    let wanted = state
-        .schedule
-        .pairs
-        .values()
-        .any(|pair| pair.relayed.is_some());
-    let replace = std::mem::take(&mut state.starting) && state.paths.is_some();
-    let first = state.paths.is_none()
-        && state.paths_starting.is_none()
-        && wanted
-        && !state.relays.is_empty();
-    if !replace && !first {
-        return None;
-    }
-    state.paths_generation += 1;
-    let generation = state.paths_generation;
-    state.paths_starting = Some(generation);
-    Some(PathsStart {
-        relays: state.relays.clone(),
-        generation,
-        credentials,
-    })
+    lock(state).begin_paths(credentials)
 }
 
 /// Start the relay paths now if [`begin_paths`] says so, from inside a relay task. A plain
@@ -892,7 +915,7 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
         let mut node_owner = lock(&owner);
         {
             let state = lock(&state);
-            if state.paths_generation != generation || state.relays != relays {
+            if !state.matches_start(generation, &relays) {
                 return;
             }
         }
@@ -903,16 +926,19 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
         });
         if !ready {
             let mut state = lock(&state);
-            if state.pending_relays.is_none() {
-                state.pending_relays = Some(relays);
+            if state.matches_start(generation, &relays) {
+                if state.pending_relays.is_none() {
+                    state.pending_relays = Some(relays);
+                }
+                state.relays.clear();
+                state.retire_start();
             }
-            state.relays.clear();
             return;
         }
     }
     let old = {
         let mut state = lock(&state);
-        if state.paths_generation != generation || state.relays != relays {
+        if !state.matches_start(generation, &relays) {
             return;
         }
         state.paths.take()
@@ -920,11 +946,7 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
     if let Some(old) = old {
         old.running.shutdown(relays.is_empty()).await;
     }
-    let obsolete = {
-        let state = lock(&state);
-        state.paths_generation != generation || state.relays != relays
-    };
-    if relays.is_empty() || obsolete {
+    if relays.is_empty() || !lock(&state).matches_start(generation, &relays) {
         return;
     }
     let specs = resolve(&relays).await;
@@ -935,6 +957,9 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
     let network_changes = lock(&state).network_changes.clone();
     let started = {
         let mut owner = lock(&owner);
+        if !lock(&state).matches_start(generation, &relays) {
+            return;
+        }
         let Ok(node) = owner.node() else {
             return;
         };
@@ -990,21 +1015,26 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
         tracing::warn!("relay: the relay paths could not start");
         return;
     };
-    // A newer start began meanwhile: it owns the paths, so these close again.
-    let superseded = lock(&state).paths_generation != generation;
-    if superseded {
-        paths.close().await;
-        return;
-    }
-    let rejudge: Vec<(NodeId, u64)> = {
+    // A retiring list and the publication compete under the same state lock.
+    let publication = {
         let mut locked = lock(&state);
-        locked.paths = Some(Paths {
-            running: Arc::new(paths),
-            specs,
-        });
-        // Existing deadline tasks remain the sole owner of unrelayed pairs. Only pairs that
-        // already failed a direct-path check need an immediate judge on the replacement paths.
-        take_rejudges(&mut locked)
+        if locked.matches_start(generation, &relays) {
+            locked.paths = Some(Paths {
+                running: Arc::new(paths),
+                specs,
+            });
+            // Waiting pairs keep their deadline tasks. Rejudge pairs that already failed.
+            Ok(take_rejudges(&mut locked))
+        } else {
+            Err(paths)
+        }
+    };
+    let rejudge = match publication {
+        Ok(rejudge) => rejudge,
+        Err(retired) => {
+            retired.close().await;
+            return;
+        }
     };
     for (node, pair_generation) in rejudge {
         let owner = owner.clone();
@@ -1016,8 +1046,12 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
     let events_state = state.clone();
     spawn(async move {
         while let Some(event) = queue.recv().await {
+            let mut state = lock(&events_state);
+            if state.paths_generation != generation {
+                break;
+            }
             if let Event::Active { peer, relay } = event {
-                lock(&events_state).active.insert(peer, relay);
+                state.active.insert(peer, relay);
             }
         }
     });
@@ -1207,6 +1241,44 @@ mod tests {
         assert_eq!(take_rejudges(&mut state), vec![(failed, 12)]);
         assert_eq!(state.schedule.pairs[&waiting].relayed, None);
         assert_eq!(state.schedule.pairs[&failed].relayed, None);
+    }
+
+    /// Replacing the list during the first lookup retires it and preserves its demand.
+    #[test]
+    fn replacing_the_first_relay_start_queues_the_latest_list() {
+        let state = Arc::new(Mutex::new(State::default()));
+        let credentials: CredentialSource = Arc::new(|| Err(io::ErrorKind::NotConnected.into()));
+        let old = {
+            let mut state = lock(&state);
+            state.relays.push(RelayEntry {
+                name: "old-relay.internal".to_owned(),
+                port: 443,
+                addresses: Vec::new(),
+                websocket: false,
+            });
+            state
+                .schedule
+                .pairs
+                .insert(NodeId(1), pair(1, Some(Reason::NoHandshake)));
+            state.begin_paths(credentials.clone()).expect("first start")
+        };
+        let retiring = Starting {
+            state: state.clone(),
+            generation: old.generation,
+        };
+        let current = {
+            let mut state = lock(&state);
+            state.relays[0].name = "new-relay.internal".to_owned();
+            state.request_replacement();
+            state.schedule.pairs.clear();
+            assert!(!state.matches_start(old.generation, &old.relays));
+            state.begin_paths(credentials).expect("replacement start")
+        };
+        drop(retiring);
+        let state = lock(&state);
+        assert_eq!(current.relays[0].name, "new-relay.internal");
+        assert_eq!(state.paths_starting, Some(current.generation));
+        assert!(state.matches_start(current.generation, &current.relays));
     }
 
     /// The relay reason reads as the end of "because ...".
