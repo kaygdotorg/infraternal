@@ -10,8 +10,9 @@
  * Every return also records when the page first knows its link works: the first correlated Pong or, after a reconnect,
  * the first Welcome.
  *
- * Every number is printed as a `METRIC` line. `TRACER_MEASURE_ONLY=1` skips the assertions about probes, so an older
- * build can be measured the same way as a baseline. `TRACER_BACKGROUND_HIDDEN_MS` lists the hidden durations in ms.
+ * Every number is printed as a `METRIC` line. A settled hidden page must have zero app callbacks, frame requests
+ * and relay frames. CPU and renderer wakes are trial measurements. `TRACER_MEASURE_ONLY=1` skips idle assertions
+ * so an older build can still be measured. `TRACER_BACKGROUND_HIDDEN_MS` lists the hidden durations in ms.
  * `TRACER_BACKGROUND_LINK_ONLY=1` measures without a terminal (no key, no echo) where the host cannot open one; the
  * server probes only routes with an attached terminal, so that mode sees client probes alone.
  */
@@ -24,7 +25,47 @@ const strict = process.env.TRACER_MEASURE_ONLY !== "1";
 const linkOnly = process.env.TRACER_BACKGROUND_LINK_ONLY === "1";
 const hiddenDurations = (process.env.TRACER_BACKGROUND_HIDDEN_MS ?? "5000,30000").split(",").map(Number);
 const SAMPLE_MS = 10_000;
+const HIDDEN_SETTLE_MS = 35_000; // Let the final layout, cursor and visibility work settle before the idle check.
 const TICK_MS = 10; // USER_HZ is 100 on the Linux VMs.
+
+/** App work counters, separate from the browser engine's own rendering and timers. */
+type HiddenWork = { timers: number; idle: number; observers: number; frameRequests: number; frames: number };
+
+/** Install before the app loads so it cannot capture an unmeasured copy of a browser API. */
+async function watchHiddenWork(page: Page): Promise<() => Promise<HiddenWork>> {
+  await page.addInitScript(() => {
+    const work: HiddenWork = { timers: 0, idle: 0, observers: 0, frameRequests: 0, frames: 0 };
+    Object.defineProperty(window, "__tracerHiddenWork", { value: work });
+    /** Forward the original arguments and callback receiver without changing scheduling. */
+    function counted<T extends unknown[]>(callback: (...args: T) => void, key: keyof HiddenWork) {
+      return function (this: unknown, ...args: T): void {
+        if (document.hidden) work[key]++;
+        callback.apply(this, args);
+      };
+    }
+    for (const api of ["setTimeout", "setInterval"] as const) {
+      const schedule = window[api];
+      window[api] = (handler, delay, ...args) => schedule.call(window,
+        typeof handler === "function" ? counted(function (this: unknown, ...values) { handler.apply(this, values); }, "timers") : handler,
+        delay, ...args);
+    }
+    const frame = window.requestAnimationFrame;
+    window.requestAnimationFrame = (callback) => {
+      if (document.hidden) work.frameRequests++;
+      return frame.call(window, counted(callback, "frames"));
+    };
+    const idle = window.requestIdleCallback;
+    if (idle) window.requestIdleCallback = (callback, options) => idle.call(window, counted(callback, "idle"), options);
+    for (const api of ["IntersectionObserver", "ResizeObserver", "MutationObserver"] as const) {
+      Reflect.set(window, api, new Proxy(window[api], {
+        construct(target, [callback, ...args], newTarget) {
+          return Reflect.construct(target, [counted(callback, "observers"), ...args], newTarget);
+        },
+      }));
+    }
+  });
+  return () => page.evaluate(() => ({ ...(window as Window & { __tracerHiddenWork: HiddenWork }).__tracerHiddenWork }));
+}
 
 /** Frames the browser saw, by direction and kind. A control Ping/Pong is a native WebSocket frame. */
 interface Wire { appIn: number; appOut: number; nativePingIn: number; nativePongOut: number; appPingIn: number; appPingOut: number; outputIn: number }
@@ -94,6 +135,7 @@ test("a background tab stays quiet and answers its first key promptly on return"
   const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 393, height: 852 }, isMobile: true, hasTouch: true });
   const page = await context.newPage();
   try {
+    const hiddenWork = await watchHiddenWork(page);
     const cdp = await context.newCDPSession(page);
     await cdp.send("Network.enable");
     await cdp.send("Performance.enable");
@@ -214,13 +256,24 @@ test("a background tab stays quiet and answers its first key promptly on return"
     const visible = await sample("visible_idle");
     if (strict) expect(visible.appPingOut).toBe(0);
 
-    // B. Hidden but still running (a desktop background tab): nothing on the wire for liveness.
+    // B. Drive the hidden app state without freezing the page or throttling its APIs. This catches recurring
+    // app work even when a browser would otherwise defer it during a real tab switch.
     await setVisibility(page, true);
-    await page.waitForTimeout(1000);
+    await page.waitForTimeout(HIDDEN_SETTLE_MS);
+    const beforeWork = await hiddenWork();
     const hidden = await sample("hidden");
+    const afterWork = await hiddenWork();
+    const activity = {
+      timers: afterWork.timers - beforeWork.timers,
+      idle: afterWork.idle - beforeWork.idle,
+      observers: afterWork.observers - beforeWork.observers,
+      frameRequests: afterWork.frameRequests - beforeWork.frameRequests,
+      frames: afterWork.frames - beforeWork.frames,
+      relayFrames: hidden.appIn + hidden.appOut + hidden.nativePingIn + hidden.nativePongOut,
+    };
+    console.log(`METRIC background_hidden_app_work ${JSON.stringify(activity)}`);
     if (strict) {
-      expect(hidden.appPingOut).toBe(0);
-      expect(hidden.appPingIn + hidden.nativePingIn).toBe(0);
+      expect(activity).toEqual({ timers: 0, idle: 0, observers: 0, frameRequests: 0, frames: 0, relayFrames: 0 });
     }
     await setVisibility(page, false);
     await page.waitForTimeout(1000);
