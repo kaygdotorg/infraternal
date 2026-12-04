@@ -157,6 +157,8 @@ struct Recovery {
     path: PublishedPath,
     /// A restart, wake or network event that is racing a fresh direct handshake.
     race_started: Option<SystemTime>,
+    /// An expired race may resume on traffic without waiting for a prior direct handshake.
+    parked_race: bool,
 }
 
 impl Recovery {
@@ -171,6 +173,7 @@ impl Recovery {
             endpoint: None,
             path: PublishedPath::Pending,
             race_started: None,
+            parked_race: false,
         }
     }
 
@@ -181,7 +184,15 @@ impl Recovery {
         }
         self.next_attempt = now + self.delay;
         self.delay = (self.delay * 2).min(Duration::from_secs(4));
+        self.parked_race = false;
         true
+    }
+
+    /// Drop the race registration while remembering a request that app traffic can retry.
+    fn park_race(&mut self) -> Option<SocketAddr> {
+        self.race_started = None;
+        self.parked_race = self.path == PublishedPath::Pending;
+        self.endpoint.take()
     }
 }
 
@@ -257,7 +268,7 @@ impl State {
         let wanted = self
             .recovery
             .values()
-            .any(|pair| pair.path == PublishedPath::Pending);
+            .any(|pair| pair.path == PublishedPath::Pending && !pair.parked_race);
         let replace =
             std::mem::take(&mut self.starting) && (self.paths.is_some() || !self.relays.is_empty());
         let first = self.paths.is_none()
@@ -1293,6 +1304,7 @@ async fn race_paths(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>, starte
                     && state.recovery.get(node).is_none_or(|request| {
                         request.generation != pair.generation
                             || request.path == PublishedPath::Direct
+                            || request.parked_race
                     })
             })
             .map(|(node, pair)| (*node, pair.generation))
@@ -1327,10 +1339,7 @@ async fn race_paths(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>, starte
                         .as_ref()
                         .is_none_or(|paths| paths.active_carrier(label(node)).is_none())
             }) {
-                if let Some(endpoint) = state
-                    .recovery
-                    .remove(&node)
-                    .and_then(|request| request.endpoint)
+                if let Some(endpoint) = state.recovery.get_mut(&node).and_then(Recovery::park_race)
                 {
                     release.push((node, endpoint));
                 }
@@ -1343,7 +1352,7 @@ async fn race_paths(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>, starte
         let retired = !state
             .recovery
             .values()
-            .any(|request| request.path != PublishedPath::Direct);
+            .any(|request| request.path != PublishedPath::Direct && !request.parked_race);
         if retired {
             state.retire_start();
             if let Some(paths) = state.paths.take() {
@@ -1749,7 +1758,9 @@ async fn attach_relay(
             return;
         };
         let Some(request) = state.recovery.get(&node).filter(|request| {
-            request.generation == pair.generation && request.path == PublishedPath::Pending
+            request.generation == pair.generation
+                && request.path == PublishedPath::Pending
+                && !request.parked_race
         }) else {
             return;
         };
@@ -1831,6 +1842,9 @@ fn take_rejudges(state: &mut State) -> Vec<(NodeId, u64, Reason)> {
                     .or_insert_with(|| Recovery::new(pair.generation, reason, false));
             }
             let request = state.recovery.get_mut(node)?;
+            if request.parked_race {
+                return None;
+            }
             request.endpoint = None;
             request.path = PublishedPath::Pending;
             Some((*node, pair.generation, request.reason))
@@ -1948,6 +1962,36 @@ mod tests {
         assert_eq!(label(NodeId(7)), label(NodeId(7)));
         assert_ne!(label(NodeId(7)), label(NodeId(8)));
         assert_eq!(label(NodeId(1)).0[15], 1);
+    }
+
+    /// An expired race does no idle work. The next app packet can reopen the attempt.
+    #[test]
+    fn expired_race_waits_for_application_traffic() {
+        let node = NodeId(2);
+        let mut state = State {
+            relays: vec![RelayEntry {
+                name: "relay.test".into(),
+                port: 443,
+                addresses: vec![Ipv4Addr::LOCALHOST.into()],
+                websocket: false,
+            }],
+            ..State::default()
+        };
+        state.schedule.pairs.insert(node, pair(1, None));
+        let mut request = Recovery::new(1, Reason::RecoveryRace, true);
+        assert!(request.park_race().is_none());
+        state.recovery.insert(node, request);
+        let credentials: CredentialSource = Arc::new(|| Err(io::ErrorKind::NotConnected.into()));
+        assert!(state.begin_paths(credentials.clone()).is_none());
+        assert!(take_rejudges(&mut state).is_empty());
+        assert!(
+            state
+                .recovery
+                .get_mut(&node)
+                .unwrap()
+                .attempt(Instant::now())
+        );
+        assert!(state.begin_paths(credentials).is_some());
     }
 
     /// Replacing paths keeps one deadline task for waiting pairs and rejudges failures only.

@@ -3309,6 +3309,7 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
         .is_some()
         .then(|| lock(&peer.race_direct).take())
         .flatten();
+    let starting_in_race = race_direct.is_some();
     if let Some(proved) = race_direct
         && let Some(endpoint) = peer.engine_write(move || proved()).await.flatten()
     {
@@ -3446,6 +3447,7 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
         let peer = peer.clone();
         let prepare_handshake = peer.prepare_handshake.clone();
         let handshake_starter = peer.handshake_starter.clone();
+        let rehandshake = peer.rehandshake.clone();
         let initiates = peer.both_start || shared.local < peer.key;
         let fresh = carry::recently_changed(&shared);
         let generation = turn.relay_start;
@@ -3480,13 +3482,15 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
             if turn.relay_start == generation
                 && let Some((live, _)) = peer.current_relay()
             {
-                // A link formed within 30 s of a network change (including on a replaced
-                // relay connection) sends a fresh handshake even over a live session
-                // (J1487-3, W1), bounded through the shared per-slot carry budget
+                // A link formed after a network change sends a fresh handshake,
+                // even over a live session (J1487-3, W1). The shared per-slot carry budget
                 // (1/s, 128 pairs per turn, cursor rotation) so flapping with many peers
                 // cannot burst (J1551 P1).
                 if fresh || carry::recently_changed(&shared) {
                     carry::request_link_rehandshake(&shared, live.index, peer.host);
+                } else if starting_in_race {
+                    // Restart has no prior host network event to arm the carry queue.
+                    let _ = peer.engine_write(move || rehandshake()).await;
                 } else {
                     let _ = peer.engine_write(move || handshake_starter()).await;
                 }
