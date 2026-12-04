@@ -237,7 +237,7 @@ impl Inventory for Source {
                     self.hosts.5.publish();
                     if current {
                         // Ends that failed while it was away are due now.
-                        if let Ok(now) = crate::runtime::unix_seconds() {
+                        if let Ok(now) = crate::runtime::unix_seconds().map(i64::unsigned_abs) {
                             let _ = self.hosts.grant_keys().ends().host_reachable(id, now).await;
                         }
                         let facts = channel
