@@ -2589,7 +2589,7 @@ where
                 })
                 .await
                 .unwrap_or(Err(AgentError::Unavailable));
-                (call_id, result)
+                (call_id, result.map_err(BrowserCallError::Agent))
             });
             Ok(())
         }
