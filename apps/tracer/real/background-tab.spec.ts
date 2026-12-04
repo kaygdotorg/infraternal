@@ -20,53 +20,17 @@ import { expect, test, type Browser, type CDPSession, type Page } from "playwrig
 import { readdirSync, readFileSync } from "node:fs";
 import { personName, startRealServer, type RealServer } from "./server";
 import { WebSocketFrameDecoder } from "../../../packages/protocol/src/codec";
+import { hiddenActivity, QUIET_HIDDEN_WORK, watchHiddenWork, type InboxTimerChunks } from "./hidden-work";
 
 const strict = process.env.TRACER_MEASURE_ONLY !== "1";
 const linkOnly = process.env.TRACER_BACKGROUND_LINK_ONLY === "1";
 const hiddenDurations = (process.env.TRACER_BACKGROUND_HIDDEN_MS ?? "5000,30000").split(",").map(Number);
 const SAMPLE_MS = 10_000;
-/** Exclude work caused by the visibility transition and the last cursor blink from the idle sample. */
-const HIDDEN_SETTLE_MS = 35_000;
+/** Let the visibility notice cross the relay before counting idle work. */
+const HIDDEN_SETTLE_MS = 3000;
+/** Cover a full period of the longest known Inbox interval, including scheduling slack. */
+const HIDDEN_SAMPLE_MS = 70_000;
 const TICK_MS = 10; // USER_HZ is 100 on the Linux VMs.
-
-/** App work counters, separate from the browser engine's own rendering and timers. */
-type HiddenWork = { timers: number; idle: number; observers: number; frameRequests: number; frames: number };
-
-/** Install before the app loads so it cannot capture an unmeasured copy of a browser API. */
-async function watchHiddenWork(page: Page): Promise<() => Promise<HiddenWork>> {
-  await page.addInitScript(() => {
-    const work: HiddenWork = { timers: 0, idle: 0, observers: 0, frameRequests: 0, frames: 0 };
-    Object.defineProperty(window, "__tracerHiddenWork", { value: work });
-    /** Forward the original arguments and callback receiver without changing scheduling. */
-    function counted<T extends unknown[]>(callback: (...args: T) => void, key: keyof HiddenWork) {
-      return function (this: unknown, ...args: T): void {
-        if (document.hidden) work[key]++;
-        callback.apply(this, args);
-      };
-    }
-    for (const api of ["setTimeout", "setInterval"] as const) {
-      const schedule = window[api];
-      window[api] = (handler, delay, ...args) => schedule.call(window,
-        typeof handler === "function" ? counted(function (this: unknown, ...values) { handler.apply(this, values); }, "timers") : handler,
-        delay, ...args);
-    }
-    const frame = window.requestAnimationFrame;
-    window.requestAnimationFrame = (callback) => {
-      if (document.hidden) work.frameRequests++;
-      return frame.call(window, counted(callback, "frames"));
-    };
-    const idle = window.requestIdleCallback;
-    if (idle) window.requestIdleCallback = (callback, options) => idle.call(window, counted(callback, "idle"), options);
-    for (const api of ["IntersectionObserver", "ResizeObserver", "MutationObserver"] as const) {
-      Reflect.set(window, api, new Proxy(window[api], {
-        construct(target, [callback, ...args], newTarget) {
-          return Reflect.construct(target, [counted(callback, "observers"), ...args], newTarget);
-        },
-      }));
-    }
-  });
-  return () => page.evaluate(() => ({ ...(window as Window & { __tracerHiddenWork: HiddenWork }).__tracerHiddenWork }));
-}
 
 /** Frames the browser saw, by direction and kind. A control Ping/Pong is a native WebSocket frame. */
 interface Wire { appIn: number; appOut: number; nativePingIn: number; nativePongOut: number; appPingIn: number; appPingOut: number; outputIn: number }
@@ -101,26 +65,50 @@ function cpuTicks(serverPid: number): { server: number; browser: number } {
   return { server, browser };
 }
 
-/** Renderer main-thread tasks and timer fires while `run` waits. */
-async function traceDuring(cdp: CDPSession, run: () => Promise<void>): Promise<{ tasks: number; timers: number }> {
-  interface TraceEvent { name?: string; ph?: string; pid?: number; tid?: number; args?: { name?: string } }
+/** Renderer tasks, timers and native microtask bursts during one bounded trace. */
+async function traceDuring(cdp: CDPSession, run: () => Promise<void>, app?: Page) {
+  interface TraceEvent {
+    name?: string;
+    ph?: string;
+    pid?: number;
+    tid?: number;
+    ts?: number;
+    args?: { name?: string; microtask_count?: number; data?: { message?: string } };
+  }
   const events: TraceEvent[] = [];
   const collect = ({ value }: { value: TraceEvent[] }): void => { events.push(...value); };
   cdp.on("Tracing.dataCollected", collect);
-  await cdp.send("Tracing.start", { categories: "toplevel,devtools.timeline", transferMode: "ReportEvents" });
+  await cdp.send("Tracing.start", {
+    categories: app ? "toplevel,devtools.timeline,v8.execute" : "toplevel,devtools.timeline",
+    transferMode: "ReportEvents",
+  });
   try {
+    if (app) await app.evaluate(() => console.timeStamp("hidden-work-start"));
     await run();
+    if (app) await app.evaluate(() => console.timeStamp("hidden-work-end"));
   } finally {
-    const stopped = new Promise<void>((done) => cdp.once("Tracing.tracingComplete", () => done()));
+    const stopped = new Promise<boolean>((done) => cdp.once("Tracing.tracingComplete", (result) => done(result.dataLossOccurred)));
     await cdp.send("Tracing.end");
-    await stopped;
+    const lost = await stopped;
     cdp.off("Tracing.dataCollected", collect);
+    if (app && lost) throw new Error("Hidden-work trace lost events");
   }
   const main = new Set(events.filter((e) => e.ph === "M" && e.name === "thread_name" && e.args?.name === "CrRendererMain").map((e) => `${e.pid}:${e.tid}`));
   const onMain = (e: TraceEvent): boolean => main.has(`${e.pid}:${e.tid}`);
+  const start = events.find((e) => e.name === "TimeStamp" && e.args?.data?.message === "hidden-work-start");
+  const end = events.find((e) => e.name === "TimeStamp" && e.args?.data?.message === "hidden-work-end");
+  if (app && (start?.ts === undefined || end?.ts === undefined || start.pid !== end.pid || start.tid !== end.tid)) {
+    throw new Error("Hidden-work trace missed the app renderer's sample boundaries");
+  }
+  // Native async/await can drain a whole chain without calling the page's Promise.then wrapper.
+  const nativeMicrotaskBursts = start?.ts !== undefined && end?.ts !== undefined ? events.filter((e) =>
+    e.pid === start.pid && e.tid === start.tid && (e.ts ?? 0) > start.ts! && (e.ts ?? 0) < end.ts!
+    && (e.args?.microtask_count ?? 0) > 1,
+  ).length : 0;
   return {
     tasks: events.filter((e) => e.name === "RunTask" && e.ph === "X" && onMain(e)).length,
     timers: events.filter((e) => e.name === "TimerFire" && onMain(e)).length,
+    nativeMicrotaskBursts,
   };
 }
 
@@ -132,7 +120,7 @@ const setVisibility = (page: Page, hidden: boolean): Promise<void> => page.evalu
 
 /** Exercise one browser lifecycle against a fresh private server and an attached shell. */
 async function exerciseBackgroundTab(browser: Browser, check: "idle" | "resume"): Promise<void> {
-  const server: RealServer = await startRealServer({ latencyMs: Number(process.env.MOBILE_ONE_WAY_MS ?? 75), remoteListen: `127.0.0.1:${Number(process.env.TRACER_TEST_PORT ?? 4444) + 1001}` });
+  const server: RealServer = await startRealServer({ latencyMs: Number(process.env.MOBILE_ONE_WAY_MS ?? 75), remoteListen: "127.0.0.1:0" });
   const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 393, height: 852 }, isMobile: true, hasTouch: true });
   const page = await context.newPage();
   try {
@@ -201,16 +189,16 @@ async function exerciseBackgroundTab(browser: Browser, check: "idle" | "resume")
     // Let startup sampling, layout and the first prompt settle before sampling idle cost.
     await page.waitForTimeout(3000);
 
-    const sample = async (label: string): Promise<Wire> => {
+    const sample = async (label: string, duration = SAMPLE_MS, traceApp?: Page) => {
       const wireBefore = { ...wire };
       const cpuBefore = cpuTicks(server.pid);
       const taskBefore = await taskSeconds();
-      const trace = await traceDuring(cdp, () => new Promise((done) => setTimeout(done, SAMPLE_MS)));
+      const trace = await traceDuring(cdp, () => new Promise((done) => setTimeout(done, duration)), traceApp);
       const taskMs = (await taskSeconds() - taskBefore) * 1000;
       const cpuAfter = cpuTicks(server.pid);
       const seen = wireDelta(wire, wireBefore);
-      console.log(`METRIC background_${label} sample_ms=${SAMPLE_MS} renderer_main_tasks=${trace.tasks} timer_fires=${trace.timers} renderer_task_ms=${taskMs.toFixed(1)} browser_cpu_ms=${(cpuAfter.browser - cpuBefore.browser) * TICK_MS} server_cpu_ms=${(cpuAfter.server - cpuBefore.server) * TICK_MS} native_ping_in=${seen.nativePingIn} native_pong_out=${seen.nativePongOut} app_frames_in=${seen.appIn} app_frames_out=${seen.appOut} app_ping_in=${seen.appPingIn} app_ping_out=${seen.appPingOut}`);
-      return seen;
+      console.log(`METRIC background_${label} sample_ms=${duration} renderer_main_tasks=${trace.tasks} timer_fires=${trace.timers} renderer_task_ms=${taskMs.toFixed(1)} browser_cpu_ms=${(cpuAfter.browser - cpuBefore.browser) * TICK_MS} server_cpu_ms=${(cpuAfter.server - cpuBefore.server) * TICK_MS} native_ping_in=${seen.nativePingIn} native_pong_out=${seen.nativePongOut} app_frames_in=${seen.appIn} app_frames_out=${seen.appOut} app_ping_in=${seen.appPingIn} app_ping_out=${seen.appPingOut}`);
+      return { ...seen, nativeMicrotaskBursts: trace.nativeMicrotaskBursts };
     };
 
     /** Wake a frozen hidden page, type one key at once, and time the first frame, link proof and the key's echo. */
@@ -263,23 +251,31 @@ async function exerciseBackgroundTab(browser: Browser, check: "idle" | "resume")
     // sleep: Measure quiet after a fixed settle window so one-off visibility work cannot count as recurring work.
     await page.waitForTimeout(check === "idle" ? HIDDEN_SETTLE_MS : 1000);
     const beforeWork = await hiddenWork?.();
-    const hidden = await sample("hidden");
     if (hiddenWork && beforeWork) {
-      const afterWork = await hiddenWork();
+      const chunks: InboxTimerChunks = process.env.TRACER_HIDDEN_WORK_MAP
+        ? JSON.parse(readFileSync(process.env.TRACER_HIDDEN_WORK_MAP, "utf8"))
+        : {};
+      const longestDue = Math.max(0, ...beforeWork.timers.map(({ due }) => due - beforeWork.now));
+      if (strict && longestDue > HIDDEN_SAMPLE_MS) {
+        // A disallowed timer outside our bounded window still fails by being armed.
+        expect(hiddenActivity(beforeWork, beforeWork, chunks).violations.armed).toEqual([]);
+      }
+      const hidden = await sample("hidden", Math.max(HIDDEN_SAMPLE_MS, Math.ceil(Math.min(longestDue, HIDDEN_SAMPLE_MS)) + 2000), page);
+      const { violations, expectedInbox } = hiddenActivity(beforeWork, await hiddenWork(), chunks);
+      if (expectedInbox.length) {
+        test.info().annotations.push({ type: "expected failure", description: "J1791 (#765): two source-attributed Inbox intervals" });
+        console.log(`XFAIL J1791 (#765) Inbox timers ${JSON.stringify(expectedInbox)}`);
+      }
       const activity = {
-        timers: afterWork.timers - beforeWork.timers,
-        idle: afterWork.idle - beforeWork.idle,
-        observers: afterWork.observers - beforeWork.observers,
-        frameRequests: afterWork.frameRequests - beforeWork.frameRequests,
-        frames: afterWork.frames - beforeWork.frames,
+        ...violations,
+        nativeMicrotaskBursts: hidden.nativeMicrotaskBursts,
         relayFrames: hidden.appIn + hidden.appOut + hidden.nativePingIn + hidden.nativePongOut,
       };
       console.log(`METRIC background_hidden_app_work ${JSON.stringify(activity)}`);
-      if (strict) {
-        expect(activity).toEqual({ timers: 0, idle: 0, observers: 0, frameRequests: 0, frames: 0, relayFrames: 0 });
-      }
+      if (strict) expect(activity).toEqual({ ...QUIET_HIDDEN_WORK, nativeMicrotaskBursts: 0, relayFrames: 0 });
       return;
     }
+    const hidden = await sample("hidden");
     if (strict) {
       expect(hidden.appPingOut).toBe(0);
       expect(hidden.appPingIn + hidden.nativePingIn).toBe(0);
@@ -325,10 +321,85 @@ async function exerciseBackgroundTab(browser: Browser, check: "idle" | "resume")
 }
 
 test("a settled hidden tab has no recurring app work", async ({ browser }) => {
+  test.setTimeout(180_000);
   await exerciseBackgroundTab(browser, "idle");
 });
 
 test("a frozen background tab answers its first key promptly on return", async ({ browser }) => {
   test.setTimeout(120_000 + hiddenDurations.reduce((sum, ms) => sum + ms + 30_000, 0));
   await exerciseBackgroundTab(browser, "resume");
+});
+
+/** The six J1795 regressions plus the other posted-task and microtask entry points. */
+const hiddenCanaries = {
+  timer: "armed",
+  frame: "frameRequests",
+  slow: "armed",
+  observer: "observers",
+  idle: "idle",
+  channel: "messages",
+  postMessage: "messages",
+  microtask: "microtasks",
+} as const;
+
+for (const [variant, counter] of Object.entries(hiddenCanaries)) {
+  test(`hidden work probe rejects ${variant}`, async ({ page }) => {
+    const read = await watchHiddenWork(page);
+    await page.goto("data:text/html,<title>hidden work probe</title>");
+    await setVisibility(page, true);
+    const before = await read();
+    await page.evaluate((caseName) => {
+      if (caseName === "timer") window.setInterval(() => { void document.hidden; }, 1000);
+      if (caseName === "slow") {
+        const probe = document.createElement("span");
+        window.setInterval(() => { probe.textContent = String(Number(probe.textContent) + 1); }, 30_000);
+      }
+      if (caseName === "frame") {
+        const draw = (): void => { requestAnimationFrame(draw); };
+        requestAnimationFrame(draw);
+      }
+      if (caseName === "observer") {
+        const probe = document.createElement("span");
+        const observer = new MutationObserver(() => observer.disconnect());
+        observer.observe(probe, { attributes: true });
+        probe.setAttribute("data-j1795", "1");
+      }
+      if (caseName === "idle") requestIdleCallback(() => { void document.hidden; }, { timeout: 1000 });
+      if (caseName === "channel") {
+        const { port1, port2 } = new MessageChannel();
+        let count = 0;
+        port1.onmessage = () => {
+          if (++count < 64) port2.postMessage(null);
+          else { port1.close(); port2.close(); }
+        };
+        port2.postMessage(null);
+      }
+      if (caseName === "postMessage") window.postMessage(null, "*");
+      if (caseName === "microtask") {
+        let count = 0;
+        const next = (): void => { if (++count < 64) queueMicrotask(next); };
+        void Promise.resolve().then(next);
+      }
+    }, variant);
+    const score = async () => hiddenActivity(before, await read()).violations;
+    await expect.poll(async () => {
+      const work = await score();
+      if (counter === "armed") return work.armed.some(({ delay }) => delay === (variant === "slow" ? 30_000 : 1000));
+      return (work[counter] ?? 0) >= (variant === "channel" || variant === "microtask" ? 64 : 1);
+    }).toBe(true);
+    const work = await score();
+    expect(work).not.toEqual(QUIET_HIDDEN_WORK);
+    console.log(`METRIC hidden_work_canary variant=${variant} result=rejected counter=${counter}`);
+  });
+}
+
+test("hidden work probe rejects a native async continuation loop", async ({ page }) => {
+  await page.goto("data:text/html,<title>hidden async work probe</title>");
+  await setVisibility(page, true);
+  const cdp = await page.context().newCDPSession(page);
+  const trace = await traceDuring(cdp, () => page.evaluate(async () => {
+    for (let i = 0; i < 64; i++) await null;
+  }), page);
+  expect(trace.nativeMicrotaskBursts).toBeGreaterThan(0);
+  console.log("METRIC hidden_work_canary variant=native-async result=rejected counter=nativeMicrotaskBursts");
 });
