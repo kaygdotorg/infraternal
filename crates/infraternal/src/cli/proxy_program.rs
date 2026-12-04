@@ -351,6 +351,7 @@ impl ProxyTarget {
             let transport = SensitiveHeaderIo::new(socket, (header::AUTHORIZATION, value));
             let (mut sender, driver) = hyper::client::conn::http1::Builder::new()
                 .writev(false)
+                .wipe_read_buffers(true)
                 .handshake(TokioIo::new(transport))
                 .await
                 .map_err(|_| io::ErrorKind::Other)?;
@@ -384,9 +385,10 @@ impl ProxyTarget {
                 let body = Limited::new(reply.into_body(), max_body)
                     .collect()
                     .await
-                    .map_err(|_| io::ErrorKind::InvalidData)?
-                    .to_bytes();
-                Ok((status, Zeroizing::new(body.to_vec()), classical_tls))
+                    .map_err(|_| io::ErrorKind::InvalidData)?;
+                let body =
+                    infraternal_plugin_secrets::proxy_reply::copy_received_body(body.aggregate());
+                Ok((status, body, classical_tls))
             };
             tokio::pin!(result);
             tokio::select! {

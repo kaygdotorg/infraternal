@@ -240,5 +240,8 @@ opt-level = "z"
 
 # Keep the D289 SSH engine's transport fixes and optional algorithms reviewable.
 [patch.crates-io]
+# Opt-in credential proxy receive-buffer erasure (#609).
+hyper = { git = "https://github.com/kaygdotorg/hyper", rev = "741bef827b647b2ebc23dbb835157c088453b7b1" }
+rustls = { git = "https://github.com/kaygdotorg/rustls", rev = "a5f14bea619f662be0ee324daa27181987fc4ba5" }
 russh = { path = "vendor/russh" }
 russh-sftp = { path = "vendor/russh-sftp" }

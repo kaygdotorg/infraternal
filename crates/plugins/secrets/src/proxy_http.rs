@@ -141,7 +141,9 @@ impl Client {
         let socket = TcpStream::connect(checked.as_slice()).await.ok()?;
         let stream = self
             .tls
-            .connect(name, UpstreamSocket { socket, revocation })
+            .connect_with(name, UpstreamSocket { socket, revocation }, |connection| {
+                connection.enable_receive_buffer_wiping();
+            })
             .await
             .ok()?;
         let hybrid = stream
@@ -153,6 +155,7 @@ impl Client {
         let transport = SensitiveHeaderIo::new(stream, header);
         let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
             .writev(false)
+            .wipe_read_buffers(true)
             .handshake(TokioIo::new(transport))
             .await
             .ok()?;

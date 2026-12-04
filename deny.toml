@@ -56,4 +56,6 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/kaygdotorg/gotatun",
     "https://github.com/kaygdotorg/keepass-rs",
+    "https://github.com/kaygdotorg/hyper",
+    "https://github.com/kaygdotorg/rustls",
 ]

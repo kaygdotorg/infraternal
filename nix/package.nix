@@ -113,6 +113,8 @@ let
     # Fixed source hashes for commits pinned in Cargo.lock; required in the sandbox.
     outputHashes."gotatun-0.10.3" = "sha256-OvdNIAgCifkzf/USyyVrkkIeF/jwgnoA5ThrAUh7TEA=";
     outputHashes."keepass-0.0.0-placeholder-version" = "sha256-VPLVCyQ3TIozZMC875m1rDA8FqDOSoTWFMgU4sKvOhU=";
+    outputHashes."hyper-1.13.0" = "sha256-Y0H9ZpLy/GivVXsqE+BcFQDRq4YgJgabsywzTBoNVEQ=";
+    outputHashes."rustls-0.23.47" = "sha256-BgLGuMJHy5nIStZIpqPbCB/W10xKwN9Q8X8KrAwuXNY=";
   };
   bunDeps = stdenv.mkDerivation {
     # The name carries the lock's hash, so a changed lock is always fetched again

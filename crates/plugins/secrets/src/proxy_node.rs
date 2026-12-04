@@ -761,9 +761,15 @@ async fn serve(
                         let socket = DeliverySocket {
                             socket, role: role.clone(), delivery: Arc::clone(&delivery),
                         };
-                        let Ok(stream) = tls.accept(socket).await else { return };
+                        let Ok(stream) = tls
+                            .accept_with(socket, |connection| connection.enable_receive_buffer_wiping())
+                            .await
+                        else { return };
                         let _ = hyper::server::conn::http1::Builder::new()
-                            .keep_alive(false).serve_connection(TokioIo::new(stream), handler).await;
+                            .keep_alive(false)
+                            .wipe_read_buffers(true)
+                            .serve_connection(TokioIo::new(stream), handler)
+                            .await;
                     };
                     let mut close_role = role.clone();
                     tokio::select! {
@@ -900,12 +906,16 @@ async fn dispatch(
         let encoded = auth
             .strip_prefix("Renewal ")
             .filter(|value| value.len() == 43)?;
-        let bytes = Zeroizing::new(URL_SAFE_NO_PAD.decode(encoded).ok()?);
+        let mut decoded = Zeroizing::new([0; 33]);
         let mut key = Zeroizing::new([0; 32]);
-        if bytes.len() != key.len() {
+        if URL_SAFE_NO_PAD
+            .decode_slice(encoded, decoded.as_mut())
+            .ok()?
+            != key.len()
+        {
             return None;
         }
-        key.copy_from_slice(&bytes);
+        key.copy_from_slice(&decoded[..32]);
         let proof = RenewalKey::from_bytes(*key);
         let credential = proxy.renew(&grant, peer, &proof).ok()?;
         delivery.limit(credential.expires_at());
@@ -925,8 +935,8 @@ async fn dispatch(
     let body = Limited::new(request.into_body(), MAX_REQUEST_BYTES)
         .collect()
         .await
-        .ok()?
-        .to_bytes();
+        .ok()?;
+    let body = Bytes::from_owner(crate::proxy_reply::copy_received_body(body.aggregate()));
     let reply = proxy
         .execute_with_delivery(
             &grant,

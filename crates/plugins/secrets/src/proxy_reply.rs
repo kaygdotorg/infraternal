@@ -12,7 +12,7 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
 };
-use bytes::{Buf as _, Bytes};
+use bytes::{Buf, Bytes};
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::{HeaderMap, Response, StatusCode, body::Body, header};
 use zeroize::Zeroizing;
@@ -71,9 +71,7 @@ impl Reply {
         }
         // A rejected aggregate can contain the upstream key. Own and wipe
         // the aggregate we create. Hyper still manages its received frames.
-        let mut frames = collected.aggregate();
-        let mut bytes = Zeroizing::new(vec![0; frames.remaining()]);
-        frames.copy_to_slice(&mut bytes);
+        let bytes = copy_received_body(collected.aggregate());
         if contains_marker(&bytes, &markers) {
             return Self::fixed(Outcome::UpstreamFailure);
         }
@@ -106,6 +104,17 @@ impl Reply {
             header::HeaderValue::from_static("not post-quantum"),
         );
     }
+}
+
+/// Coalesce received frames without leaving a plaintext aggregate on free.
+///
+/// Reserve the full size up front so the backing allocation cannot grow
+/// after bytes are copied into it. The HTTP connection wipes the source frames.
+#[must_use]
+pub fn copy_received_body(mut frames: impl Buf) -> Zeroizing<Vec<u8>> {
+    let mut bytes = Zeroizing::new(vec![0; frames.remaining()]);
+    frames.copy_to_slice(&mut bytes);
+    bytes
 }
 
 /// Match the raw value and the common encodings created by HTTP serializers.

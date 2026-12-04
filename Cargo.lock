@@ -1999,8 +1999,7 @@ dependencies = [
 [[package]]
 name = "hyper"
 version = "1.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
+source = "git+https://github.com/kaygdotorg/hyper?rev=741bef827b647b2ebc23dbb835157c088453b7b1#741bef827b647b2ebc23dbb835157c088453b7b1"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2016,6 +2015,7 @@ dependencies = [
  "smallvec",
  "tokio",
  "want",
+ "zeroize",
 ]
 
 [[package]]
@@ -4261,8 +4261,7 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.23.47"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ac0e747c10d93d873fd4c50b26ef47ad92d1bfb48f6922003bb514070f6e88c"
+source = "git+https://github.com/kaygdotorg/rustls?rev=a5f14bea619f662be0ee324daa27181987fc4ba5#a5f14bea619f662be0ee324daa27181987fc4ba5"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
