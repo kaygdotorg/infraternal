@@ -1415,7 +1415,8 @@ def wait_for_relay(
     """Carry notices over the trusted fixture links while pings measure both directions."""
     notices = [0, 0]
     with ThreadPoolExecutor(max_workers=len(pingers)) as executor:
-        timeout = 10 if case == "restart-handoff" else 4 if case == "coordinator-resumes" else 2
+        # A TCP sender can wait for its next retransmit after the path is back.
+        timeout = {"restart-handoff": 10, "coordinator-resumes": 4, "established-tcp-cut": 4}.get(case, 2)
         replies = [executor.submit(pinger.first_after, installed, timeout, sent_after=True)
                    for pinger in pingers]
         while not all(reply.done() for reply in replies):
@@ -1979,11 +1980,13 @@ def outer(args: argparse.Namespace) -> int:
             and cut.get("via") == [RELAY_NAME] * 2
             and (required_wakes is None or [bool(n) for n in cut.get("control_wakes", [])] == required_wakes)
             and (args.direct_case != "coordinator-resumes" or sum(cut["control_wakes"]) >= 2)
+            and (args.direct_case != "established-tcp-cut"
+                 or cut.get("first_wake_ms") is not None and cut["first_wake_ms"] < 2_000)
         ]
         spread = {"min_ms": min(recovered, default=None), "p50_ms": percentile(recovered, 0.5),
                   "p95_ms": percentile(recovered, 0.95), "max_ms": max(recovered, default=None)}
         print(json.dumps({"cuts": len(cuts), "recovered": len(recovered), **spread}))
-        limit = 4_000 if args.direct_case == "coordinator-resumes" else 2_000
+        limit = 4_000 if args.direct_case in {"coordinator-resumes", "established-tcp-cut"} else 2_000
         return int(len(cuts) != len(recovered) or spread["max_ms"] >= limit)
     if args.relay_https_fixture:
         for row in rows:
