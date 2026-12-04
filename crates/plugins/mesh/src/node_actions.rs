@@ -217,7 +217,16 @@ fn plugin_action_message(error: PluginError, fallback: &'static str) -> &'static
     }
 }
 
-/// Starts saved Linux relay intent only after refreshing DNS for the active node.
+/// Serialises relay tests that change the process-wide protected DNS list.
+#[cfg(all(
+    test,
+    feature = "mesh-dns",
+    feature = "relay",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(super) static RELAY_DNS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Starts saved Linux relay paths once the node is active. Named paths also need host DNS.
 #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
 fn activate_restored_relays(manager: &relays::RelayManager, node: &mut Node) {
     if node.active() && manager.activate_pending(|| node.refresh_dns()) {
@@ -1609,14 +1618,6 @@ mod tests {
         assert!(!renewed["accepted"].as_bool().unwrap());
         assert!(renewed["serving"].as_u64().is_some());
     }
-
-    /// Serialises tests in this module that assert on the process-wide protected relay DNS list.
-    #[cfg(all(
-        feature = "mesh-dns",
-        feature = "relay",
-        any(target_os = "linux", target_os = "macos")
-    ))]
-    static RELAY_DNS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Pushing, changing, and clearing a non-empty relay list through `MeshNodePlugin::call`
     /// must never deadlock on `self.owner` and must keep protected relay host names current (#580).
