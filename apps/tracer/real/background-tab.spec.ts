@@ -18,7 +18,7 @@
  */
 import { expect, test, type CDPSession, type Page } from "playwright/test";
 import { readdirSync, readFileSync } from "node:fs";
-import { startRealServer, type RealServer } from "./server";
+import { personName, startRealServer, type RealServer } from "./server";
 import { WebSocketFrameDecoder } from "../../../packages/protocol/src/codec";
 
 const strict = process.env.TRACER_MEASURE_ONLY !== "1";
@@ -184,7 +184,7 @@ test("a background tab stays quiet and answers its first key promptly on return"
       element.dispatchEvent(new Event("input", { bubbles: true }));
     }, server.token);
     await page.getByRole("button", { name: "Continue", exact: true }).click();
-    await page.locator("#setup-username").fill("background_tab");
+    await page.locator("#setup-username").fill(personName("background_tab"));
     await page.locator("#setup-display-name").fill("Background tab");
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await page.getByRole("button", { name: "Create passkey" }).click();
