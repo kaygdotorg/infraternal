@@ -3650,7 +3650,13 @@ where
         .collect();
     for (stream, host, session) in candidates {
         match RuleRead::of(shell_account_verdict(state, user_id, host, session).await) {
-            RuleRead::Withdrawn => {}
+            RuleRead::Withdrawn => {
+                // A shell that is already gone is told as gone by its own Closed
+                // path (4404): access it can no longer reach is not "access ended".
+                if session_gone(&state.pool, user_id, &session).await? {
+                    continue;
+                }
+            }
             // A verdict that could not be read cuts nothing and stays owed.
             RuleRead::Owed => {
                 pending = true;
