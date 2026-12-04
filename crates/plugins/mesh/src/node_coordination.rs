@@ -369,6 +369,16 @@ async fn read_hostname(channel: &dyn NodeChannel) -> Option<String> {
     facts["hostname"].as_str().map(str::to_owned)
 }
 
+/// Snapshot progress and readiness receipts owned by one remote worker.
+#[cfg(feature = "credential-proxy")]
+#[derive(Default)]
+struct ProxyDelivery {
+    /// Last snapshot acknowledged by this channel, for duplicate suppression.
+    sent: Option<(infraternal_mesh::model::NodeId, u64, Vec<u8>)>,
+    /// Cleared when the worker loses its binding or its task is cancelled.
+    receipts: infraternal_plugin_secrets::proxy_policy::ProxyReceipts,
+}
+
 /// Deliver the proxy snapshot through the same admitted node channel as Mesh.
 #[cfg(feature = "credential-proxy")]
 async fn push_credential_proxy(
@@ -377,7 +387,7 @@ async fn push_credential_proxy(
     binding: Option<infraternal_mesh::model::NodeId>,
     installed: Option<&Snapshot>,
     refresh: bool,
-    sent: &mut Option<(infraternal_mesh::model::NodeId, u64, Vec<u8>)>,
+    delivery: &mut ProxyDelivery,
 ) -> bool {
     use infraternal_plugin_secrets::proxy_policy::{
         ASSIGNMENT_ACTION, Assignment, AssignmentChunk, MAX_PROXY_GRANTS,
@@ -385,6 +395,7 @@ async fn push_credential_proxy(
     if channel.is_server() {
         return true;
     }
+    let sent = &mut delivery.sent;
     let (node, version, assignment) = if let Some(node) = binding {
         let Some(version) = installed.map(Snapshot::proxy_revision) else {
             return true;
@@ -466,12 +477,7 @@ async fn push_credential_proxy(
             Err(infraternal_plugin_api::node_channel::CALL_REFUSED)
                 if !assigned && generation == 0 =>
             {
-                infraternal_plugin_secrets::proxy_policy::applied(
-                    node.0,
-                    0,
-                    Vec::new(),
-                    Vec::new(),
-                );
+                delivery.receipts.retain_node(None);
                 break;
             }
             _ => return false,
@@ -515,7 +521,9 @@ async fn push_credential_proxy(
         {
             return false;
         }
-        infraternal_plugin_secrets::proxy_policy::applied(node.0, generation, active, rejected);
+        delivery
+            .receipts
+            .applied(node.0, generation, active, rejected);
     }
     *sent = Some((node, version, input));
     true
@@ -535,7 +543,7 @@ pub async fn run(
     #[cfg(not(feature = "credential-proxy"))]
     let mut proxy_updates: Option<tokio::sync::watch::Receiver<()>> = None;
     #[cfg(feature = "credential-proxy")]
-    let mut proxy_sent = None;
+    let mut proxy_delivery = ProxyDelivery::default();
     #[cfg(feature = "credential-proxy")]
     let mut proxy_refresh = true;
     let mut proxy_retry: Option<tokio::time::Instant> = None;
@@ -926,20 +934,25 @@ pub async fn run(
             }
         }
         #[cfg(feature = "credential-proxy")]
-        if proxy_retry.is_none() {
-            if push_credential_proxy(
-                &store,
-                channel.as_ref(),
-                binding,
-                installed.as_ref(),
-                proxy_refresh,
-                &mut proxy_sent,
-            )
-            .await
-            {
-                proxy_refresh = false;
-            } else {
-                proxy_retry = Some(tokio::time::Instant::now() + UNKNOWN_SUPPORT_RETRY);
+        {
+            proxy_delivery
+                .receipts
+                .retain_node(binding.map(|node| node.0));
+            if proxy_retry.is_none() {
+                if push_credential_proxy(
+                    &store,
+                    channel.as_ref(),
+                    binding,
+                    installed.as_ref(),
+                    proxy_refresh,
+                    &mut proxy_delivery,
+                )
+                .await
+                {
+                    proxy_refresh = false;
+                } else {
+                    proxy_retry = Some(tokio::time::Instant::now() + UNKNOWN_SUPPORT_RETRY);
+                }
             }
         }
         if binding.is_none() {
@@ -1024,10 +1037,7 @@ pub async fn run(
                 publish_retry = None;
                 #[cfg(feature = "credential-proxy")]
                 {
-                    if let Some((node, _, _)) = &proxy_sent {
-                        infraternal_plugin_secrets::proxy_policy::applied(node.0, 0, Vec::new(), Vec::new());
-                    }
-                    proxy_sent = None;
+                    proxy_delivery = ProxyDelivery::default();
                     proxy_retry = None;
                     proxy_refresh = true;
                 }
@@ -1487,6 +1497,10 @@ mod tests {
                     // and the worker stops asking until it reads the identity again.
                     return Err(infraternal_plugin_api::node_channel::CALL_REFUSED);
                 }
+                #[cfg(feature = "credential-proxy")]
+                if action == infraternal_plugin_secrets::proxy_policy::ASSIGNMENT_ACTION {
+                    return Ok(br#"{"accepted":true,"complete":true,"active_grants":[]}"#.to_vec());
+                }
                 assert_eq!(action, "mesh.configure");
                 if !self.server && self.supports_server_paths() {
                     assert_eq!(
@@ -1586,6 +1600,36 @@ mod tests {
             .unwrap();
         service
     }
+    /// An acknowledged role withdrawal is live only while its remote worker owns the link.
+    #[cfg(feature = "credential-proxy")]
+    #[tokio::test]
+    async fn remote_proxy_receipt_ends_when_its_worker_is_aborted() {
+        use infraternal_plugin_secrets::proxy_policy::await_applied;
+
+        let service = service().await;
+        let store = service.dataplane();
+        let channel = Channel::new();
+        let (node, _) = store
+            .attach(channel.id(), channel.identity_key, None, false)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO credential_proxy_nodes(node_id,active,generation) VALUES(?,0,1)")
+            .bind(i64::try_from(node.0).unwrap())
+            .execute(&service.pool_for_tests())
+            .await
+            .unwrap();
+        let task = tokio::spawn(run(
+            store,
+            service,
+            channel,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        assert!(await_applied(node.0, 1).await);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!await_applied(node.0, 1).await);
+    }
+
     async fn names(service: &MeshService) -> Vec<String> {
         let now = i64::try_from(
             std::time::SystemTime::now()

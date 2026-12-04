@@ -325,6 +325,13 @@ The proxy verifies the server certificate, including for a private address.
 The proxy operator can set a key to `listed` to require explicit origin
 approval, or to `deny-all` to block use. An origin includes the effective port.
 
+The proxy appends a `Started` audit row before it contacts the service. It appends
+the result before it sends a reply. The kernel receives each complete row before
+the proxy continues. The proxy syncs groups of rows to disk in the background.
+A kernel crash or power loss can lose writes from a group that has yet to sync.
+If the log has a `started` row without a result for the same request ID, the
+outcome is unknown. Restarting the proxy never repeats that request.
+
 To renew a proxy's replay history, run `secrets proxy unmark <node>` and
 wait for the proxy to confirm the removal. Then run `secrets proxy mark <node>`.
 Removal revokes the existing grants and rotates the proxy TLS key. The vault

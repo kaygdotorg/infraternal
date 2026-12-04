@@ -2,7 +2,7 @@
 
 use super::*;
 use infraternal_plugin_secrets::proxy_policy::{
-    Account, GrantScope, HostApproval, HostChoice, RenewalKey,
+    Account, GrantScope, HostApproval, HostChoice, ProxyReceipts, RenewalKey,
 };
 
 /// A scoped CLI key can stage, but only the app's exact tap can approve a standing grant.
@@ -143,10 +143,16 @@ async fn app_tap_is_required_and_a_standing_caller_cannot_become_a_proxy() {
     assert_eq!(approved["grant"], approval["grant"]);
     assert_eq!(approved["state"], "pending_activation");
     let id = Uuid::parse_str(str_field(&approval, "grant")).unwrap();
-    infraternal_plugin_secrets::proxy_policy::applied(102, 1, Vec::new(), vec![id]);
+    let mut receipts = ProxyReceipts::default();
+    receipts.applied(102, 1, Vec::new(), vec![id]);
     let rejected = f.auth.proxy_grant_result(&key, code, NOW).await.unwrap();
-    infraternal_plugin_secrets::proxy_policy::applied(102, 0, Vec::new(), Vec::new());
     assert_eq!(rejected["state"], "refused");
+    receipts.applied(102, 2, vec![id], Vec::new());
+    let ready = f.auth.proxy_grant_result(&key, code, NOW).await.unwrap();
+    assert_eq!(ready["state"], "done");
+    drop(receipts);
+    let disconnected = f.auth.proxy_grant_result(&key, code, NOW).await.unwrap();
+    assert_eq!(disconnected["state"], "pending_activation");
     assert!(matches!(
         f.auth.proxy_set_role(&key, 101, true, NOW).await,
         Err(Error::Denied)

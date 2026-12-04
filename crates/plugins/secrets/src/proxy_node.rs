@@ -396,7 +396,7 @@ pub fn local_uses(node: &Path) -> io::Result<Vec<AuditRow>> {
     let state = State::open(node)?;
     let _guard = state.guard()?;
     state.require_assignment()?;
-    crate::proxy_service::read_audit(state.directory.join(AUDIT))
+    crate::proxy_service::read_audit(&state.directory.join(AUDIT))
 }
 
 /// Open only ordinary private files without following links or blocking on a pipe.
