@@ -4218,6 +4218,7 @@ impl Node {
             crate::wireguard::INTERFACE,
             &records,
             nix::unistd::Uid::effective().as_raw(),
+            require_host_dns,
         ) {
             if require_host_dns {
                 return Err(error);

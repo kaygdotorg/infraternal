@@ -14,7 +14,7 @@ use std::{
 use std::{
     fmt::Write as _,
     fs::{File, OpenOptions},
-    io::Write as _,
+    io::{Read as _, Write as _},
     net::Ipv4Addr,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::PathBuf,
@@ -691,11 +691,49 @@ impl DnsIntegration {
         interface: &str,
         records: &Records,
         effective_uid: u32,
+        strict: bool,
     ) -> io::Result<()> {
         let protected = protected_server_hosts();
-        let result = self.configure_inner(interface, records, effective_uid, &protected);
+        let result = self
+            .configure_inner(interface, records, effective_uid, &protected)
+            .and_then(|()| {
+                if strict {
+                    self.verify_hosts_for_lookup(effective_uid)
+                } else {
+                    Ok(())
+                }
+            });
         self.last_error = result.as_ref().err().map(ToString::to_string);
         result
+    }
+
+    /// Verifies the real hosts file before native relay lookup, repairing a restored old block.
+    #[cfg(target_os = "linux")]
+    fn verify_hosts_for_lookup(&self, effective_uid: u32) -> io::Result<()> {
+        let path = Path::new(HOSTS_PATH);
+        if effective_uid == 0 {
+            let expected = self
+                .linux
+                .as_ref()
+                .filter(|install| install.mode == LinuxMode::Hosts)
+                .map_or("", |install| install.hosts_block.as_str());
+            return write_hosts_block(path, expected, 0);
+        }
+        let mut file = match open_owned_hosts_file(path, 0) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let mut actual = String::new();
+        file.read_to_string(&mut actual)?;
+        if splice_hosts_block(&actual, "")? == actual {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "an owned mesh hosts block requires root to check or remove",
+            ))
+        }
     }
 
     /// Does the work of [`Self::configure`]; the wrapper keeps the status error current.
@@ -1424,13 +1462,37 @@ fn splice_hosts_block(existing: &str, block: &str) -> io::Result<String> {
 /// Unsafe file, damaged markers, or a failed write (for example a bind-mounted hosts file).
 #[cfg(target_os = "linux")]
 fn write_hosts_block(path: &Path, block: &str, owner_uid: u32) -> io::Result<()> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
+    let mut file = match open_owned_hosts_file(path, owner_uid) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound && block.is_empty() => {
             return Ok(());
         }
         Err(error) => return Err(error),
     };
+    let mode = file.metadata()?.mode() & 0o777;
+    let mut existing = String::new();
+    file.read_to_string(&mut existing)?;
+    let updated = splice_hosts_block(&existing, block)?;
+    if updated == existing {
+        return Ok(());
+    }
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    atomic_write(path, updated.as_bytes(), mode, parent)?;
+    // A new inode starts with the directory's default SELinux type; put the file's own back.
+    if let Ok(restorecon) = trusted_program("restorecon", RESTORECON_PATHS) {
+        let _ = run_commands(&restorecon, &[vec![path.display().to_string()]]);
+    }
+    Ok(())
+}
+
+/// Opens a regular hosts file without following links and checks the inode that will be read.
+#[cfg(target_os = "linux")]
+fn open_owned_hosts_file(path: &Path, owner_uid: u32) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
     if !metadata.file_type().is_file()
         || metadata.uid() != owner_uid
         || metadata.mode() & 0o022 != 0
@@ -1440,18 +1502,7 @@ fn write_hosts_block(path: &Path, block: &str, owner_uid: u32) -> io::Result<()>
             "the hosts file is not a safe, owned regular file",
         ));
     }
-    let existing = fs::read_to_string(path)?;
-    let updated = splice_hosts_block(&existing, block)?;
-    if updated == existing {
-        return Ok(());
-    }
-    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    atomic_write(path, updated.as_bytes(), metadata.mode() & 0o777, parent)?;
-    // A new inode starts with the directory's default SELinux type; put the file's own back.
-    if let Ok(restorecon) = trusted_program("restorecon", RESTORECON_PATHS) {
-        let _ = run_commands(&restorecon, &[vec![path.display().to_string()]]);
-    }
-    Ok(())
+    Ok(file)
 }
 
 /// Removes a managed hosts block left by an earlier process or a different resolver mode.

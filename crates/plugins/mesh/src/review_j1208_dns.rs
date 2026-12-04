@@ -89,7 +89,9 @@ fn review_j1208_foreign_namespace_never_reaches_resolved() {
         ]);
         let inner_index = mesh_ifindex();
         let mut integration = DnsIntegration::default();
-        let error = integration.configure("infraternal0", &records(), 0).err();
+        let error = integration
+            .configure("infraternal0", &records(), 0, false)
+            .err();
         let state = integration.state();
         let removed = integration.remove();
         (error, state, removed, inner_index)
@@ -131,7 +133,7 @@ fn review_j1208_owned_link_is_addressed_by_index_and_reverted_alone() {
     clear_calls();
     let mut integration = DnsIntegration::default();
     integration
-        .configure("infraternal0", &records(), 0)
+        .configure("infraternal0", &records(), 0, false)
         .expect("the owned link in resolved's namespace is configured");
     println!("J1208_OWNED_CALLS={:?}", changing_calls());
     assert_eq!(
@@ -145,7 +147,7 @@ fn review_j1208_owned_link_is_addressed_by_index_and_reverted_alone() {
     assert_eq!(integration.state().mode, "resolved");
     clear_calls();
     integration
-        .configure("infraternal0", &records(), 0)
+        .configure("infraternal0", &records(), 0, false)
         .expect("an unchanged snapshot is a no-op");
     assert!(changing_calls().is_empty(), "{:?}", changing_calls());
     integration.remove().expect("stop");
@@ -169,14 +171,14 @@ fn review_j1208_unowned_or_missing_link_is_refused() {
     clear_calls();
     let mut integration = DnsIntegration::default();
     let unowned = integration
-        .configure("infraternal0", &records(), 0)
+        .configure("infraternal0", &records(), 0, false)
         .expect_err("an unmarked link with the mesh name is not ours");
     println!("J1208_UNOWNED_ERROR={unowned}");
     assert!(changing_calls().is_empty(), "{:?}", changing_calls());
 
     ip(&["link", "del", "dev", "infraternal0"]);
     let missing = integration
-        .configure("infraternal0", &records(), 0)
+        .configure("infraternal0", &records(), 0, false)
         .expect_err("a missing mesh link is refused");
     println!("J1208_MISSING_ERROR={missing}");
     assert!(changing_calls().is_empty(), "{:?}", changing_calls());
@@ -196,7 +198,7 @@ fn review_j1208_vanished_link_is_not_reverted() {
     clear_calls();
     let mut integration = DnsIntegration::default();
     integration
-        .configure("infraternal0", &records(), 0)
+        .configure("infraternal0", &records(), 0, false)
         .expect("install on the owned link");
     ip(&["link", "del", "dev", "infraternal0"]);
     clear_calls();
@@ -225,7 +227,7 @@ fn review_j1208_server_name_is_not_routed_to_resolved() {
     clear_calls();
     let mut integration = DnsIntegration::default();
     integration
-        .configure("infraternal0", &snapshot, 0)
+        .configure("infraternal0", &snapshot, 0, false)
         .expect("internal survives while the server name is refused");
     println!("J1517_LINUX_RESOLVED_CALLS={:?}", changing_calls());
     assert_eq!(
@@ -260,7 +262,7 @@ fn review_j1679_public_suffix_keeps_native_resolver() {
     let native = fs::read("/etc/resolv.conf").expect("fixture resolver configuration");
     let mut integration = DnsIntegration::default();
     integration
-        .configure("infraternal0", &snapshot, 0)
+        .configure("infraternal0", &snapshot, 0, false)
         .expect("configure DNS");
     let calls = changing_calls();
     println!(
@@ -282,17 +284,17 @@ fn review_j1679_public_suffix_keeps_native_resolver() {
         fs::read("/etc/resolv.conf").expect("current resolver configuration"),
         native
     );
-    let hosts = fs::read_to_string(HOSTS_PATH).expect("fixture hosts file");
-    assert!(hosts.contains("laptop.coordinator.example.org laptop.internal"));
+    let old_hosts = fs::read_to_string(HOSTS_PATH).expect("fixture hosts file");
+    assert!(old_hosts.contains("laptop.coordinator.example.org laptop.internal"));
     assert!(
-        !hosts
+        !old_hosts
             .split_whitespace()
             .any(|word| word == "coordinator.example.org")
     );
     let relay = "laptop.coordinator.example.org";
     set_protected_relay_hosts([relay]);
     integration
-        .configure("infraternal0", &snapshot, 0)
+        .configure("infraternal0", &snapshot, 0, true)
         .expect("refresh DNS for new relay");
     let hosts = fs::read_to_string(HOSTS_PATH).expect("refreshed hosts file");
     assert!(!hosts.split_whitespace().any(|word| word == relay));
@@ -301,6 +303,27 @@ fn review_j1679_public_suffix_keeps_native_resolver() {
             .split_whitespace()
             .any(|word| word == "laptop.internal")
     );
+    fs::write(HOSTS_PATH, old_hosts).expect("fixture restores the earlier managed block");
+    integration
+        .configure("infraternal0", &snapshot, 0, true)
+        .expect("strict refresh repairs the restored block");
+    assert_eq!(
+        fs::read_to_string(HOSTS_PATH).expect("repaired hosts file"),
+        hosts
+    );
+    let mode = fs::metadata(HOSTS_PATH)
+        .expect("fixture file metadata")
+        .permissions();
+    fs::set_permissions(HOSTS_PATH, fs::Permissions::from_mode(0o666))
+        .expect("unsafe fixture mode");
+    assert_eq!(
+        integration
+            .configure("infraternal0", &snapshot, 0, true)
+            .expect_err("strict refresh refuses an unsafe hosts file")
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    fs::set_permissions(HOSTS_PATH, mode).expect("restore fixture mode");
     #[cfg(feature = "relay")]
     assert_native_public_lookup(
         &native,
