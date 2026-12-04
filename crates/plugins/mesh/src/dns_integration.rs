@@ -369,13 +369,113 @@ pub struct DnsIntegration {
     linux: Option<LinuxInstall>,
     /// The dnsmasq route stays aimed at this local listener across mesh address changes.
     #[cfg(target_os = "linux")]
-    host_forwarder: Option<crate::dns::Resolver>,
+    forwarder: std::sync::Arc<LinuxForwarder>,
     /// The saved route must stay pending if its resolver is unavailable after a restart.
     #[cfg(target_os = "linux")]
     recovering_mode: Option<LinuxMode>,
     /// Suffixes and address currently represented by the Mac resolver files.
     #[cfg(target_os = "macos")]
     macos: MacosDns,
+}
+
+/// A local endpoint shared by the policy publisher and the blocking resolver worker.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(crate) struct LinuxForwarder(std::sync::Mutex<ForwarderState>);
+
+/// Keeps the latest names until a backend first needs the local socket.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct ForwarderState {
+    records: Option<Records>,
+    listener: Option<crate::dns::Resolver>,
+    /// The suffixes this process currently publishes to the native hosts fallback.
+    hosts: Option<Vec<String>>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxForwarder {
+    /// Updates both the live listener and the view a later backend bind will use.
+    pub(crate) fn publish(&self, records: &Records) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let local = records.clone().for_local_listener(Ipv4Addr::LOCALHOST);
+        if let Some(listener) = &state.listener {
+            listener.publish(local.clone());
+        }
+        state.records = Some(local);
+    }
+
+    /// Starts the stable host-only socket before a resolver can send queries to it.
+    pub(crate) fn ensure(&self) -> io::Result<()> {
+        in_host_network_namespace()?;
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.listener.is_none() {
+            let records = state.records.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+            state.listener = Some(crate::dns::Resolver::bind_host_forwarder(records.clone())?);
+        }
+        Ok(())
+    }
+
+    /// Withdraws queued replies synchronously before the packet path can give names new owners.
+    pub(crate) fn withdraw(&self) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.records = None;
+        if let Some(listener) = &state.listener {
+            listener.withdraw();
+        }
+    }
+
+    /// Writes the latest policy to an exact hosts scope and remembers who owns the block.
+    fn set_hosts(&self, suffixes: Option<&[String]>) -> io::Result<String> {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let block = suffixes
+            .and_then(|suffixes| {
+                state
+                    .records
+                    .as_ref()
+                    .map(|records| render_hosts_block(records, suffixes))
+            })
+            .unwrap_or_default();
+        write_hosts_block(Path::new(HOSTS_PATH), &block, 0)?;
+        state.hosts = suffixes.map(<[String]>::to_vec);
+        Ok(block)
+    }
+
+    /// Checks the active hosts block under the same lock that publishes policy changes.
+    pub(crate) fn refresh_hosts(&self, strict: bool) -> io::Result<()> {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.hosts.is_none() && !strict {
+            return Ok(());
+        }
+        let block = match (state.hosts.as_deref(), state.records.as_ref()) {
+            (Some(suffixes), Some(records)) => render_hosts_block(records, suffixes),
+            _ => String::new(),
+        };
+        write_hosts_block(Path::new(HOSTS_PATH), &block, 0)
+    }
+
+    /// Drops the owned listener when removing the host integration.
+    fn remove(&self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ForwarderState::default();
+    }
 }
 
 /// Resolver state kept across failed macOS route and file operations.
@@ -726,12 +826,7 @@ impl DnsIntegration {
     fn verify_hosts_for_lookup(&self, effective_uid: u32) -> io::Result<()> {
         let path = Path::new(HOSTS_PATH);
         if effective_uid == 0 {
-            let expected = self
-                .linux
-                .as_ref()
-                .filter(|install| install.mode == LinuxMode::Hosts)
-                .map_or("", |install| install.hosts_block.as_str());
-            return write_hosts_block(path, expected, 0);
+            return self.forwarder.refresh_hosts(true);
         }
         let mut file = match open_owned_hosts_file(path, 0) {
             Ok(file) => file,
@@ -765,20 +860,10 @@ impl DnsIntegration {
         self.recovering_mode = mode;
     }
 
-    /// Publishes accepted names to an existing dnsmasq route even while cutover is pending.
-    ///
-    /// After a process restart, its surviving drop-in still names the same endpoint.
+    /// Shares the cheap listener publisher without sharing the resolver command lock.
     #[cfg(target_os = "linux")]
-    pub(crate) fn publish_pending_forwarder(&mut self, records: &Records) -> io::Result<()> {
-        if let Some(forwarder) = &self.host_forwarder {
-            forwarder.publish(records.clone().for_local_listener(Ipv4Addr::LOCALHOST));
-        } else if self.recovering_mode == Some(LinuxMode::NetworkManager) {
-            in_host_network_namespace()?;
-            self.host_forwarder = Some(crate::dns::Resolver::bind_host_forwarder(
-                records.clone().for_local_listener(Ipv4Addr::LOCALHOST),
-            )?);
-        }
-        Ok(())
+    pub(crate) fn forwarder(&self) -> std::sync::Arc<LinuxForwarder> {
+        self.forwarder.clone()
     }
 
     /// Switches host forwarding while both DNS addresses are live.
@@ -793,7 +878,7 @@ impl DnsIntegration {
             crate::wireguard::INTERFACE,
             records,
             nix::unistd::Uid::effective().as_raw(),
-            false,
+            true,
         )
     }
 
@@ -884,10 +969,14 @@ impl DnsIntegration {
             self.recovering_mode = None;
             if let Some(install) = self.linux.as_mut() {
                 install.valid = false;
-                remove_linux_install(install)?;
+                if install.mode == LinuxMode::Hosts {
+                    self.forwarder.set_hosts(None)?;
+                } else {
+                    remove_linux_install(install)?;
+                }
                 self.linux = None;
             }
-            self.host_forwarder = None;
+            self.forwarder.remove();
             // The stale cleanups edit host-wide files that a node in another network namespace
             // (a test fixture, a container sharing /etc) never wrote, so they run only from the
             // host's own namespace (#584).
@@ -931,11 +1020,7 @@ impl DnsIntegration {
             && current.mode == LinuxMode::NetworkManager
             && current.valid
         {
-            let forwarder = self
-                .host_forwarder
-                .as_ref()
-                .ok_or(io::ErrorKind::NotConnected)?;
-            forwarder.publish(records.clone().for_local_listener(Ipv4Addr::LOCALHOST));
+            self.forwarder.ensure()?;
             if current.address != address
                 || current.suffixes != suffixes
                 || !linux_install_is_intact(current)?
@@ -955,52 +1040,40 @@ impl DnsIntegration {
             && current.valid
             && needs_exact_hosts(&current.suffixes, &protected) == exact_names
         {
-            let block = render_hosts_block(records, suffixes);
-            if block != current.hosts_block || current.suffixes != suffixes {
-                write_hosts_block(Path::new(HOSTS_PATH), &block, 0)?;
-                current.hosts_block = block;
-                current.suffixes = suffixes.to_vec();
-            }
-            current.address = address;
-            return Ok(());
-        }
-        if let Some(current) = self.linux.as_mut()
-            && current.interface == interface
-            && current.address != address
-            && !exact_names
-            && current.mode == LinuxMode::Resolved
-            && current.valid
-        {
-            // An update error leaves the previous install and its cleanup recipe
-            // intact. The old and new DNS addresses both answer until a retry succeeds.
-            update_linux_resolver_address(current, address, suffixes, search)?;
-            current.address = address;
+            current.hosts_block = self.forwarder.set_hosts(Some(suffixes))?;
             current.suffixes = suffixes.to_vec();
-            current.search = search;
+            current.address = address;
             return Ok(());
         }
         if let Some(current) = self.linux.as_mut()
             && !exact_names
             && current.interface == interface
-            && current.address == address
-            && current.suffixes == suffixes
-            && current.search == search
-            && current.valid
             && current.mode == LinuxMode::Resolved
+            && current.valid
+            && linux_install_is_intact(current)?
         {
-            // Invalidate before any fallible inspection: an unsafe or missing file is not success.
-            current.valid = false;
-            current.valid = linux_install_is_intact(current)?;
-            if current.valid {
-                current.address = address;
-                return Ok(());
+            if current.suffixes != suffixes || current.search != search {
+                let ifindex = current.ifindex.ok_or(io::ErrorKind::NotConnected)?;
+                let program = trusted_program("resolvectl", RESOLVECTL_PATHS)?;
+                run_commands(
+                    &program,
+                    &resolved_route_commands(ifindex, suffixes, search),
+                )?;
+                current.suffixes = suffixes.to_vec();
+                current.search = search;
             }
+            current.address = address;
+            return Ok(());
         }
 
         if let Some(current) = self.linux.as_mut() {
             // Retain the cleanup recipe on error, never its previous success shortcut.
             current.valid = false;
-            remove_linux_install(current)?;
+            if current.mode == LinuxMode::Hosts {
+                self.forwarder.set_hosts(None)?;
+            } else {
+                remove_linux_install(current)?;
+            }
             self.linux = None;
         }
 
@@ -1032,6 +1105,7 @@ impl DnsIntegration {
             }
         };
         if exact_names {
+            clear_stale_networkmanager_dns()?;
             // The native resolver can combine default links and VPN routing policy. A
             // public suffix on the mesh listener would intercept that choice.
             if resolved_available && let Ok(program) = &resolvectl {
@@ -1108,7 +1182,8 @@ impl DnsIntegration {
             // be proven to be ours and visible to it, refuse outright: falling back to
             // NetworkManager or /etc/hosts would change the host's DNS from the wrong place.
             let ifindex = resolved_link(interface)?;
-            let commands = resolved_route_commands(ifindex, address, suffixes, search);
+            self.forwarder.ensure()?;
+            let commands = resolved_route_commands(ifindex, suffixes, search);
             match run_commands(resolvectl, &commands) {
                 Ok(()) => {
                     self.linux = Some(LinuxInstall {
@@ -1152,12 +1227,7 @@ impl DnsIntegration {
             && fallback_mode == Some(LinuxMode::NetworkManager)
             && let Ok(nmcli) = &nmcli
         {
-            let local = records.clone().for_local_listener(Ipv4Addr::LOCALHOST);
-            if let Some(forwarder) = &self.host_forwarder {
-                forwarder.publish(local);
-            } else {
-                self.host_forwarder = Some(crate::dns::Resolver::bind_host_forwarder(local)?);
-            }
+            self.forwarder.ensure()?;
             match install_networkmanager_dns(nmcli, suffixes) {
                 Ok(()) => {
                     self.linux = Some(LinuxInstall {
@@ -1203,8 +1273,7 @@ impl DnsIntegration {
         suffixes: &[String],
         search: bool,
     ) -> io::Result<()> {
-        let block = render_hosts_block(records, suffixes);
-        write_hosts_block(Path::new(HOSTS_PATH), &block, 0)?;
+        let block = self.forwarder.set_hosts(Some(suffixes))?;
         self.linux = Some(LinuxInstall {
             valid: true,
             interface: interface.to_owned(),
@@ -1245,34 +1314,6 @@ impl DnsIntegration {
     }
 }
 
-/// Changes the upstream for an existing Linux suffix route without removing that route first.
-#[cfg(target_os = "linux")]
-fn update_linux_resolver_address(
-    install: &LinuxInstall,
-    address: Ipv4Addr,
-    suffixes: &[String],
-    search: bool,
-) -> io::Result<()> {
-    match install.mode {
-        LinuxMode::Resolved => {
-            let ifindex = resolved_link(&install.interface)?;
-            if install.ifindex != Some(ifindex) {
-                return Err(io::ErrorKind::NotConnected.into());
-            }
-            let program = trusted_program("resolvectl", RESOLVECTL_PATHS)?;
-            if install.suffixes == suffixes && install.search == search {
-                run_commands(&program, &[resolved_dns_command(ifindex, address)])
-            } else {
-                run_commands(
-                    &program,
-                    &resolved_route_commands(ifindex, address, suffixes, search),
-                )
-            }
-        }
-        LinuxMode::NetworkManager | LinuxMode::Hosts => Err(io::ErrorKind::Unsupported.into()),
-    }
-}
-
 impl Drop for DnsIntegration {
     fn drop(&mut self) {
         let _ = self.remove();
@@ -1289,12 +1330,7 @@ impl Drop for DnsIntegration {
 /// look a name up in its own network namespace and then hand systemd-resolved a bare index,
 /// which resolved applies to whichever of its links has that number (#584).
 #[cfg(target_os = "linux")]
-fn resolved_route_commands(
-    ifindex: u32,
-    address: Ipv4Addr,
-    suffixes: &[String],
-    search: bool,
-) -> Vec<Vec<String>> {
+fn resolved_route_commands(ifindex: u32, suffixes: &[String], search: bool) -> Vec<Vec<String>> {
     let link = ifindex.to_string();
     let mut domains = vec!["domain".to_owned(), link.clone()];
     for suffix in suffixes {
@@ -1305,18 +1341,18 @@ fn resolved_route_commands(
     }
     vec![
         vec!["default-route".to_owned(), link.clone(), "no".to_owned()],
-        resolved_dns_command(ifindex, address),
+        resolved_dns_command(ifindex),
         domains,
     ]
 }
 
 /// Sets the DNS server for a proved mesh link while preserving its domain routing settings.
 #[cfg(target_os = "linux")]
-fn resolved_dns_command(ifindex: u32, address: Ipv4Addr) -> Vec<String> {
+fn resolved_dns_command(ifindex: u32) -> Vec<String> {
     vec![
         "dns".to_owned(),
         ifindex.to_string(),
-        format!("{address}:{}", crate::dns::DNS_PORT),
+        format!("{}:{}", Ipv4Addr::LOCALHOST, crate::dns::DNS_PORT),
     ]
 }
 
@@ -2651,7 +2687,6 @@ mod tests {
     fn resolved_route_is_per_link_and_covers_default_and_custom_suffixes() {
         let commands = resolved_route_commands(
             7,
-            Ipv4Addr::new(10, 254, 0, 2),
             &["internal".to_owned(), "mesh.kayg.org".to_owned()],
             false,
         );
@@ -2661,7 +2696,7 @@ mod tests {
             commands,
             vec![
                 vec!["default-route", "7", "no"],
-                vec!["dns", "7", "10.254.0.2:1053"],
+                vec!["dns", "7", "127.0.0.1:1053"],
                 vec!["domain", "7", "~internal", "~mesh.kayg.org"],
             ]
             .into_iter()
@@ -2953,12 +2988,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn resolved_search_domain_is_opt_in() {
-        let commands = resolved_route_commands(
-            7,
-            Ipv4Addr::new(10, 254, 0, 2),
-            &["internal".to_owned()],
-            true,
-        );
+        let commands = resolved_route_commands(7, &["internal".to_owned()], true);
         assert_eq!(commands[2], ["domain", "7", "~internal", "internal"]);
     }
 
@@ -3204,7 +3234,7 @@ mod tests {
             &protected,
         )
         .expect("D165 suffix and internal survive filtering");
-        let commands = resolved_route_commands(7, Ipv4Addr::new(10, 254, 0, 2), &suffixes, false);
+        let commands = resolved_route_commands(7, &suffixes, false);
         assert_eq!(
             commands[2],
             ["domain", "7", "~test.ssh.kayg.org", "~internal"]

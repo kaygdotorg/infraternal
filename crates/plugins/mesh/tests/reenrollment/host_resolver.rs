@@ -215,6 +215,29 @@ fn dns_host_stub_handoff_and_restart() {
         assert!(node.chunk(changed).unwrap());
         expect_answer(stub, false, "reenrolled.internal.", [10, 254, 0, 4].into());
     });
+    if backend == "resolved" {
+        let mut next = fixture_restart_snapshot(3, key);
+        next.version = 5;
+        next.dns_suffix = "other.home.arpa".to_owned();
+        let new_owner = serde_json::from_value(serde_json::json!({
+            "peer": {"key": super::PublicKey([9; 32]), "addresses": {"ipv4": "10.254.0.4", "ipv6": "fd01::9"},
+                "endpoint": null},
+            "inbound": "All", "outbound": "All"
+        })).unwrap();
+        next.upserted
+            .insert(infraternal_plugin_mesh::policy::model::NodeId(9), new_owner);
+        refuse_backend_update();
+        assert!(node.chunk(next.clone()).is_err());
+        assert_eq!(
+            UdpSocket::bind((Ipv4Addr::new(10, 254, 0, 4), 0))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AddrNotAvailable
+        );
+        expect_answer(stub, false, "reenrolled.internal.", [10, 254, 0, 3].into());
+        allow_backend_update();
+        assert!(node.chunk(next).unwrap());
+    }
     node.down().unwrap();
 
     let child_path = path.join("crash");
@@ -241,12 +264,8 @@ fn dns_host_stub_handoff_and_restart() {
         let mut node = Node::restore_with_engine(&child_path, EngineKind::GotaTun).unwrap();
         let key = node.config().unwrap().local_key.unwrap();
         let expected = Some([10, 254, 0, 3].into());
-        let upstream_answer = if backend == "networkmanager" {
-            let endpoint = (Ipv4Addr::LOCALHOST, infraternal_plugin_mesh::dns::DNS_PORT).into();
-            query(endpoint, false, "reenrolled.internal.")
-        } else {
-            super::dns_query("reenrolled", [10, 254, 0, 2].into())
-        };
+        let endpoint = (Ipv4Addr::LOCALHOST, infraternal_plugin_mesh::dns::DNS_PORT).into();
+        let upstream_answer = query(endpoint, false, "reenrolled.internal.");
         assert_eq!(upstream_answer, expected);
         let restored_us = stopped.elapsed().as_micros();
         // The stub can still have a request outstanding to the dead socket.
@@ -261,7 +280,12 @@ fn dns_host_stub_handoff_and_restart() {
         allow_backend_update();
         assert!(node.chunk(fixture_restart_snapshot(3, key)).unwrap());
         if backend == "networkmanager" {
-            expect_answer(stub, false, "reenrolled.mesh.test.", [10, 254, 0, 3].into());
+            expect_answer(
+                stub,
+                false,
+                "reenrolled.mesh.home.arpa.",
+                [10, 254, 0, 3].into(),
+            );
         }
         restored = Some(node);
     });

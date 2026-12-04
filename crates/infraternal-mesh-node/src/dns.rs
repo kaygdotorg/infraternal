@@ -176,6 +176,18 @@ impl Records {
         self
     }
 
+    /// Removes names whose packets can reach a different owner during policy apply.
+    #[must_use]
+    pub fn without_addresses(mut self, retired: &std::collections::BTreeSet<IpAddr>) -> Self {
+        self.names.retain(|_, address| {
+            !retired.contains(&IpAddr::V4(address.ipv4))
+                && address
+                    .ipv6
+                    .is_none_or(|ipv6| !retired.contains(&IpAddr::V6(ipv6)))
+        });
+        self
+    }
+
     /// Every name as `(host label, IPv4 address, IPv6 address)`, in label order.
     ///
     /// The hosts-file fallback uses it to publish the same names the resolver answers when the

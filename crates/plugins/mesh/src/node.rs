@@ -788,7 +788,7 @@ pub struct Node {
     #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
     pending_dns_handoff: Option<dns::PendingDnsHandoff>,
     #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-    dns_integration: crate::dns_integration::DnsIntegration,
+    dns_host: dns::HostDns,
     #[cfg(feature = "cutoff-measure")]
     refusing_at_ns: Option<u64>,
     /// Subnet routes this node installs and forwards, rebuilt from the applied snapshot (D197 M3).
@@ -827,7 +827,7 @@ impl Default for Node {
             #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
             pending_dns_handoff: None,
             #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-            dns_integration: crate::dns_integration::DnsIntegration::default(),
+            dns_host: dns::HostDns::default(),
             #[cfg(feature = "cutoff-measure")]
             refusing_at_ns: None,
             subnet: crate::subnet_routes::SubnetState::default(),
@@ -1087,7 +1087,7 @@ impl Node {
         if let Some(pending) = dns {
             node.restoring_dns = pending.old;
             node.pending_dns_handoff = Some(dns::PendingDnsHandoff);
-            node.dns_integration.recover_linux_mode(pending.resolver);
+            node.dns_host.recover(pending.resolver);
         }
         // Both links outlive their process (D332). A live one is this installation's only under
         // its engine's ownership proof; otherwise it is another node's, and so is the shared
@@ -1155,7 +1155,7 @@ impl Node {
         }
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
         if node.active()
-            && let Err(error) = node.finish_dns_handoff()
+            && let Err(error) = node.poll_dns_handoff(true)
         {
             tracing::warn!("mesh DNS handoff remains pending after restart: {error}");
         }
@@ -2463,7 +2463,7 @@ impl Node {
         self.enabled = false;
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
         {
-            self.dns_integration.remove()?;
+            self.dns_host.withdraw();
             self.dns_resolver = None;
             self.retiring_dns = None;
             self.pending_dns_handoff = None;
@@ -2562,6 +2562,8 @@ impl Node {
             store.discard_rotation_state()?;
             store.remove_private_key()?;
         }
+        #[cfg(feature = "mesh-dns")]
+        self.dns_host.remove()?;
         Ok(())
     }
     /// The public key this node currently presents as its identity, once it is up.
@@ -2580,7 +2582,7 @@ impl Node {
         let applied = self.apply_policy_chunk(chunk)?;
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
         if applied {
-            self.finish_dns_handoff()?;
+            self.poll_dns_handoff(true)?;
         }
         Ok(applied)
     }
@@ -3588,7 +3590,7 @@ impl Node {
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
         let dns_alias = self.dns_alias_for_apply(&config);
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-        let dns_reconcile = self.dns_ack_pending();
+        let dns_reconcile = self.needs_dns_handoff(&config);
         #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
         let dns_reconcile = false;
         #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
@@ -3970,8 +3972,12 @@ impl Node {
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
         let mut dns_pending = false;
         let mut previous_route_overrides = None;
+        #[cfg(feature = "mesh-dns")]
+        let old_alias = self.retiring_dns_address();
         let result = (|| {
-            #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+            #[cfg(feature = "mesh-dns")]
+            let retired_dns = self.fence_dns_ownership(&config)?;
+            #[cfg(feature = "mesh-dns")]
             self.release_reassigned_dns_alias(mesh_link.ifindex, dns_alias)?;
             if self
                 .config
@@ -3995,7 +4001,9 @@ impl Node {
                         .as_ref()
                         .is_none_or(|old| old.addresses.ipv4 != config.addresses.ipv4)
                 {
-                    Some(crate::dns::Resolver::bind_for_node(&config)?)
+                    Some(crate::dns::Resolver::bind_snapshot_for_node(
+                        dns_records.clone().without_addresses(&retired_dns),
+                    )?)
                 } else {
                     self.prepare_dns_resolver(config.addresses.ipv4)?
                 };
@@ -4080,7 +4088,7 @@ impl Node {
             // succeeded. If any rollback step fails, they stay withdrawn (J617 P2).
             self.restore_gotatun_policy(&moved);
             self.apply_fence(&fence, &config)?;
-            if let Some(old) = &self.config {
+            if let Some(old) = self.config.clone() {
                 if old.addresses != config.addresses {
                     // Rollback restores the old state quietly; only accepted changes are logged.
                     #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
@@ -4138,12 +4146,14 @@ impl Node {
                     mesh_mtu.1.max(crate::mesh_mtu::IPV6_MINIMUM_MTU),
                 )?;
                 #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-                let previous_dns_alias = self.retiring_dns.as_ref().map(|(_, alias)| *alias);
+                let previous_dns_alias = old_alias;
                 #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
                 let previous_dns_alias: Option<crate::policy::model::Addresses> = None;
+                #[cfg(feature = "mesh-dns")]
+                self.restore_dns_rollback(&old, old_alias)?;
                 self.firewall
-                    .install_pending_with_aliases(old, previous_dns_alias.as_slice())?;
-                self.firewall.complete(old)?;
+                    .install_pending_with_aliases(&old, previous_dns_alias.as_slice())?;
+                self.firewall.complete(&old)?;
             } else {
                 if self.engine_kind == EngineKind::Kernel {
                     // A transition without a rollback config has already retired the previous
@@ -4237,16 +4247,10 @@ impl Node {
             .collect()
     }
 
-    /// What the host resolver integration did, for `mesh status`.
+    /// Reports no host DNS integration when mesh DNS is compiled out.
+    #[cfg(not(feature = "mesh-dns"))]
     pub fn dns_state(&self) -> serde_json::Value {
-        #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-        {
-            serde_json::json!(self.dns_integration.state())
-        }
-        #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
-        {
-            serde_json::Value::Null
-        }
+        serde_json::Value::Null
     }
 
     fn finish_connection_cleanup(&mut self) -> io::Result<()> {

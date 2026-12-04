@@ -125,6 +125,8 @@ pub(crate) struct DnsHandoff {
     next: crate::policy::model::Addresses,
     /// Identity that accepted the replacement address.
     node: crate::policy::model::NodeId,
+    /// Accepted peer revision, even when the local binding did not change.
+    version: u64,
     /// Authority that allocated both addresses.
     authority_epoch: Option<String>,
     /// Resolver that owned the suffix route when the address changed.
@@ -136,6 +138,7 @@ impl DnsHandoff {
     /// Matches the local binding that committed the obligation.
     fn matches(&self, config: &Config) -> bool {
         self.node == config.node
+            && self.version == config.version
             && self.next == config.addresses
             && self.authority_epoch == config.authority_epoch
     }
@@ -183,6 +186,7 @@ impl Store {
             old,
             next: config.addresses,
             node: config.node,
+            version: config.version,
             authority_epoch: config.authority_epoch.clone(),
             resolver,
         };
@@ -1820,6 +1824,47 @@ pub(crate) mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    /// Staging a new revision with the same binding preserves the accepted DNS alias.
+    #[cfg(feature = "mesh-dns")]
+    #[test]
+    fn dns_journal_keeps_the_accepted_alias_until_the_same_binding_advances() {
+        let directory = Directory::new();
+        let (store, _) = Store::open(&directory.0).expect("open mesh store");
+        let accepted: Config = serde_json::from_value(serde_json::json!({
+            "node": 1, "version": 2, "name": "node", "dns_suffix": "internal",
+            "addresses": {"ipv4":"10.254.0.3", "ipv6":"fd01::3"}, "default_policy":"Deny",
+            "peers": {}
+        }))
+        .expect("accepted snapshot");
+        let mut candidate = accepted.clone();
+        candidate.version += 1;
+        let alias = crate::policy::model::Addresses {
+            ipv4: "10.254.0.2".parse().expect("IPv4 alias"),
+            ipv6: "fd01::2".parse().expect("IPv6 alias"),
+        };
+        store
+            .record_dns_handoff(None, &accepted, Some(alias), None)
+            .expect("record accepted");
+        store
+            .record_dns_handoff(Some(&accepted), &candidate, None, None)
+            .expect("stage candidate");
+        assert_eq!(
+            store
+                .pending_dns_handoff(Some(&accepted))
+                .expect("read accepted")
+                .and_then(|entry| entry.old),
+            Some(alias)
+        );
+        assert_eq!(
+            store
+                .pending_dns_handoff(Some(&candidate))
+                .expect("read candidate")
+                .expect("candidate entry")
+                .old,
+            None
+        );
+    }
+
     /// Keeps migration's exclusive directory lock out while a live store may write state.
     #[test]
     fn live_mesh_store_excludes_exclusive_migration_lock() {

@@ -696,6 +696,12 @@ impl RelayManager {
         }
     }
 
+    /// Reports saved relay intent still waiting for host DNS.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    pub(super) fn dns_pending(&self) -> bool {
+        lock(&self.state).pending_relays.is_some()
+    }
+
     /// Whether any relay is listed, so a configuration needs relay deadlines at all.
     pub(super) fn has_relays(&self) -> bool {
         !lock(&self.state).relays.is_empty()

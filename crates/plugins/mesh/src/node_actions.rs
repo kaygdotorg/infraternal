@@ -132,6 +132,10 @@ impl SharedOwner {
     ) -> Result<ConfigureResult, PluginError> {
         let mut lease = self.lease()?;
         let node = lease.node.as_mut().ok_or(PluginError::Rejected)?;
+        #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+        let old = node
+            .config()
+            .map(|config| (config.node, config.version, config.local_key));
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
         let applied = node.apply_policy_chunk(chunk);
         #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
@@ -140,8 +144,11 @@ impl SharedOwner {
         let _ = read_counters;
         let result = ConfigureResult {
             applied,
-            #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-            dns_ack_pending: node.dns_ack_pending(),
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            policy_changed: old
+                != node
+                    .config()
+                    .map(|config| (config.node, config.version, config.local_key)),
             config: node.config().cloned(),
             ipv4_only: ipv4_only(node),
             userspace_filter: access_enforcement(node) == "userspace",
@@ -162,19 +169,22 @@ impl SharedOwner {
         })
     }
 
-    /// Finishes the DNS handoff after policy observers receive the accepted view.
+    /// Advances DNS after the packet-policy observer has received the accepted view.
     #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-    fn finish_dns_ack(&self, version: u64) -> std::io::Result<bool> {
-        let mut lease = self.lease().map_err(|_| std::io::ErrorKind::NotConnected)?;
-        let node = lease
-            .node
-            .as_mut()
-            .ok_or(std::io::ErrorKind::NotConnected)?;
+    fn dns_pending(&self, version: u64) -> bool {
+        let Ok(mut lease) = self.lease() else {
+            return true;
+        };
+        let Some(node) = lease.node.as_mut() else {
+            return true;
+        };
         if node.config().is_none_or(|config| config.version != version) {
-            return Ok(false);
+            return true;
         }
-        node.finish_dns_handoff()?;
-        Ok(true)
+        if let Err(error) = node.poll_dns_handoff(false) {
+            tracing::warn!(%error, version, "mesh host DNS remains pending");
+        }
+        node.dns_ack_pending()
     }
 }
 
@@ -229,9 +239,9 @@ impl OwnerView {
 /// The configure reply and the committed state to publish to sibling components.
 struct ConfigureResult {
     applied: std::io::Result<bool>,
-    /// The host may still be routing requests to the retiring listener.
-    #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-    dns_ack_pending: bool,
+    /// Exact DNS replays must not invalidate the active credential assignment.
+    #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+    policy_changed: bool,
     config: Option<Config>,
     ipv4_only: bool,
     userspace_filter: bool,
@@ -560,18 +570,9 @@ impl MeshNodePlugin {
         #[cfg(target_os = "linux")]
         let _reads = chunk.last.then(|| self.configuration_reads()).transpose()?;
         let result = self.owner.configure(chunk, read_counters)?;
-        // Keep a DNS failure streak until cutover succeeds, even though policy
-        // has already applied and must reach the observers below.
-        #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-        let applied = if result.dns_ack_pending && matches!(result.applied, Ok(true)) {
-            true
-        } else {
-            configure_result(result.applied, &mut self.configure_failed)?
-        };
-        #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
         let applied = configure_result(result.applied, &mut self.configure_failed)?;
         #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
-        if applied {
+        if applied && result.policy_changed {
             self.credential_proxy = None;
             self.proxy_transfer = AssignmentTransfer::default();
         }
@@ -589,16 +590,13 @@ impl MeshNodePlugin {
                 .map_err(|error| node_action_error(&error))?;
         }
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-        if applied && result.dns_ack_pending {
+        if applied {
             let version = reply["version"].as_u64().ok_or(PluginError::Rejected)?;
-            let applied = configure_result(
-                self.owner.finish_dns_ack(version),
-                &mut self.configure_failed,
-            )?;
-            reply["applied"] = json!(applied);
+            reply["dns_pending"] = json!(self.owner.dns_pending(version));
         }
         #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
-        if reply["applied"].as_bool() == Some(true)
+        if applied
+            && reply["dns_pending"] != true
             && let Some(manager) = &self.relays
             && let Ok(mut lease) = self.owner.lease()
             && let Some(node) = lease.node.as_mut()
@@ -1358,8 +1356,17 @@ impl AgentPlugin for MeshNodePlugin {
                         any(target_os = "linux", target_os = "macos")
                     )))]
                     let websocket = false;
+                    #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
+                    let dns_pending = node.active()
+                        && self
+                            .relays
+                            .as_ref()
+                            .is_some_and(|manager| manager.dns_pending());
+                    #[cfg(not(all(feature = "relay", feature = "mesh-dns", target_os = "linux")))]
+                    let dns_pending = false;
                     json!(crate::relay_list::RelaysReply {
                         accepted,
+                        dns_pending,
                         serving,
                         websocket
                     })
