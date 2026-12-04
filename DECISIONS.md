@@ -2415,6 +2415,11 @@ access (#341 B19).
        A link always needs the person's own passkey; an administrator cannot
        approve one on their behalf (a visible machine grant is the stopgap).
      - *Later (owner, 2026-11-21, #557):* commercial code is not an ee/ directory: it lives in kayg/infraternal-enterprise (D277).
+     - *Later (owner, 2026-12-04, #705):* every authorised peer may answer
+       one bounded tunnel check: a tiny, rate-limited echo inside the tunnel
+       that opens no service. A peer with only a port grant (for example TCP
+       22) can then still be checked and recovered after a silent UDP stop.
+       Application access stays exactly as its grants say. Owner: "agreed".
 236. **Session rows say what is in them (owner, 2026-10-11):** a session's
      label is, in order, the name a person gave it, the foreground program
      (`htop`, `cargo test`), or the current folder's last component (`~` for
