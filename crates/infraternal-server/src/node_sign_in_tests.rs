@@ -547,7 +547,7 @@ async fn a_second_permission_does_not_strand_the_first_ones_renewal() {
         2,
         "one row for each generation"
     );
-    sqlx::query("UPDATE node_authorizations SET renew_at=0")
+    sqlx::query("UPDATE node_authorizations SET renew_at=0, stream_until=5100000")
         .execute(&world.pool)
         .await
         .unwrap();
@@ -732,8 +732,8 @@ async fn a_claimed_renewal_is_dropped_when_authority_changed_before_signing() {
         .await
         .unwrap();
     assert!(
-        !world.ends.still_current(renewal, now).await,
-        "a newer generation"
+        world.ends.still_current(renewal, now).await,
+        "the older permission keeps its own row and its own renewal"
     );
     // A committed rule revision the claim has not seen.
     let again = world
@@ -746,7 +746,11 @@ async fn a_claimed_renewal_is_dropped_when_authority_changed_before_signing() {
         )
         .await
         .unwrap();
-    assert_eq!(again.len(), 1);
+    assert_eq!(again.len(), 2, "each generation is renewed as itself");
+    let again: Vec<Renewal> = again
+        .into_iter()
+        .filter(|renewal| renewal.generation == 2)
+        .collect();
     let mut connection = world.pool.acquire().await.unwrap();
     bump_rules(&mut connection).await.unwrap();
     drop(connection);
@@ -1379,7 +1383,7 @@ async fn a_signed_in_person_gets_the_end_of_an_open_connection_renewed() {
     );
 }
 
-/// A renewal for a row that a newer generation replaced changes nothing.
+/// A renewal of an older generation changes nothing in the newer generation's row.
 #[tokio::test]
 async fn a_renewal_does_not_touch_a_row_a_newer_generation_replaced() {
     let world = World::new().await;
@@ -1415,10 +1419,11 @@ async fn a_renewal_does_not_touch_a_row_a_newer_generation_replaced() {
         .renewed(&due, Some(due.until), now)
         .await
         .unwrap();
-    let until: i64 = sqlx::query_scalar("SELECT stream_until FROM node_authorizations")
-        .fetch_one(&world.pool)
-        .await
-        .unwrap();
+    let until: i64 =
+        sqlx::query_scalar("SELECT stream_until FROM node_authorizations WHERE generation=2")
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
     assert_eq!(until, 4_000_000_000, "the newer permit's row is unchanged");
 }
 
