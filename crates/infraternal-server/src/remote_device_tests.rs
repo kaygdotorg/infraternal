@@ -33,25 +33,24 @@ pub(crate) fn der(tag: u8, body: &[u8]) -> Vec<u8> {
 /// for the client core that will hold it. Its CSR is built byte by byte, so it is not the server's
 /// own OpenSSL encoding being echoed back.
 pub(crate) struct RingDevice {
-    pair: ring::signature::EcdsaKeyPair,
-    random: ring::rand::SystemRandom,
+    pair: aws_lc_rs::signature::EcdsaKeyPair,
+    random: aws_lc_rs::rand::SystemRandom,
 }
 
 impl RingDevice {
     /// A fresh key.
     pub(crate) fn new() -> Self {
-        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
-        let random = ring::rand::SystemRandom::new();
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+        let random = aws_lc_rs::rand::SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &random).unwrap();
         let pair =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &random)
-                .unwrap();
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
         Self { pair, random }
     }
 
     /// The 65-byte uncompressed point.
     pub(crate) fn point(&self) -> Vec<u8> {
-        use ring::signature::KeyPair;
+        use aws_lc_rs::signature::KeyPair;
         self.pair.public_key().as_ref().to_vec()
     }
 

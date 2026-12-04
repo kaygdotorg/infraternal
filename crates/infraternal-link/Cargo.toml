@@ -12,7 +12,7 @@ default = []
 # The QUIC dial runtime, client TLS config and identity signer (and, with
 # native-streams, the datagram lanes). Hosts that never dial the server, such
 # as a terminal-only agent, leave QUIC out.
-quic = ["dep:quinn", "dep:rustls", "dep:ring"]
+quic = ["dep:quinn", "dep:rustls", "dep:aws-lc-rs"]
 # The join client (#580, L3): PKCS#10 over the signer, POST /remote/join with
 # hyper over tokio-rustls and the invitation's pinned root, and the reply's
 # chain and key checks. No OpenSSL, so it builds for iOS.
@@ -32,13 +32,13 @@ hyper-util = { workspace = true, optional = true }
 infraternal-plugin-api = { workspace = true }
 infraternal-protocol.workspace = true
 quinn = { workspace = true, optional = true }
-# TLS 1.3 with ring, the stack QUIC already uses; also the Ed25519 signer (D289).
-ring = { workspace = true, optional = true }
+# TLS 1.3 and the software identity signers share the AWS-LC backend (D434).
+aws-lc-rs = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 # The rustls project's tokio adapter, for the join's HTTPS (owner, #580 Q2,
-# 2026-11-25), with ring only (see the workspace entry).
+# 2026-11-25). The workspace selects AWS-LC for all native consumers.
 tokio-rustls = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 uuid.workspace = true

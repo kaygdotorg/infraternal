@@ -17,10 +17,10 @@
 //!
 //! Output is one line per fact (`outcome=…`, `relay_uid=…`, `exit=…`),
 //! for the evidence log. The password is never printed.
+use aws_lc_rs::{aead, agreement, hkdf, rand::SystemRandom};
 use base64::Engine as _;
 use infraternal_agent::{privilege_agent, privilege_relay_host};
 use infraternal_plugin_remote::privilege_relay::{Decoder, Frame};
-use ring::{aead, agreement, hkdf, rand::SystemRandom};
 use sha2::Digest as _;
 use std::{error::Error, io::Read as _, process::ExitCode};
 
@@ -28,7 +28,7 @@ use std::{error::Error, io::Read as _, process::ExitCode};
 type Failed = Box<dyn Error>;
 
 /// `ring` is built without `std`, so its error is mapped by hand.
-fn crypto(_: ring::error::Unspecified) -> Failed {
+fn crypto(_: aws_lc_rs::error::Unspecified) -> Failed {
     "the seal could not be made".into()
 }
 
@@ -45,13 +45,13 @@ fn seal(
     let e = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng).map_err(crypto)?;
     let e_pub = e.compute_public_key().map_err(crypto)?;
     let mut nonce = [0; 12];
-    ring::rand::SecureRandom::fill(&rng, &mut nonce).map_err(crypto)?;
+    aws_lc_rs::rand::SecureRandom::fill(&rng, &mut nonce).map_err(crypto)?;
     let mut sealed = vec![1];
     sealed.extend_from_slice(e_pub.as_ref());
     sealed.extend_from_slice(&nonce);
     let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, public);
     let mut body = secret.to_vec();
-    agreement::agree_ephemeral(e, &peer, |dh| {
+    agreement::agree_ephemeral(e, &peer, aws_lc_rs::error::Unspecified, |dh| {
         let mut salt = e_pub.as_ref().to_vec();
         salt.extend_from_slice(public);
         let info: [&[u8]; 4] = [

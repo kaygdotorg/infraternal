@@ -140,7 +140,7 @@ pub fn server_config(
     endpoint: &Identity,
     certificates: &[X509],
 ) -> io::Result<quinn::ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots(certificates)?),
         provider.clone(),

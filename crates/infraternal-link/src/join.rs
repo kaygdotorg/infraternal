@@ -443,7 +443,7 @@ fn chains_to_at(
 ) -> Result<(), JoinError> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca.clone()).map_err(|_| JoinError::Reply)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier =
         rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
             .build()
@@ -489,7 +489,7 @@ async fn post_pinned(
     use http_body_util::BodyExt;
     let network = |kind: io::ErrorKind| JoinError::Network(kind);
     let (host, port) = origin_host_port(origin)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = Arc::new(PinnedServer::new(root.clone(), provider.clone())?);
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -780,8 +780,8 @@ mod tests {
             PreparedJoin::new(invitation("https://example.test", Mode::Rootless), device()).err(),
             Some(JoinError::Invitation)
         );
-        let random = ring::rand::SystemRandom::new();
-        let document = ring::signature::Ed25519KeyPair::generate_pkcs8(&random).unwrap();
+        let random = aws_lc_rs::rand::SystemRandom::new();
+        let document = aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&random).unwrap();
         let host: Arc<dyn IdentitySigner> =
             Arc::new(Ed25519Pkcs8::from_pkcs8(document.as_ref()).unwrap());
         assert_eq!(

@@ -701,14 +701,13 @@ mod tests {
     /// so the two agree on the DER signature encoding.
     #[test]
     fn p256_request_signed_by_ring_is_admitted() {
-        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
-        let random = ring::rand::SystemRandom::new();
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+        let random = aws_lc_rs::rand::SystemRandom::new();
         for _ in 0..32 {
             let pkcs8 =
                 EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &random).unwrap();
             let pair =
-                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &random)
-                    .unwrap();
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
             let mut point = vec![0];
             point.extend(pair.public_key().as_ref());
             let spki = der(

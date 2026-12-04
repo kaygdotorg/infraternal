@@ -303,12 +303,11 @@ mod tests {
     /// a flipped bit and an Ed25519 signature on a P-256 key do not.
     #[test]
     fn signatures_verify_only_in_their_own_shape() {
-        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
-        let random = ring::rand::SystemRandom::new();
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+        let random = aws_lc_rs::rand::SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &random).unwrap();
         let pair =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &random)
-                .unwrap();
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
         let key = IdentityKey::from_raw(KeyAlgorithm::P256, pair.public_key().as_ref()).unwrap();
         let message = b"infraternal recovery transcript";
         let signature = pair.sign(&random, message).unwrap().as_ref().to_vec();

@@ -347,6 +347,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
 dependencies = [
  "aws-lc-sys",
+ "untrusted 0.7.1",
  "zeroize",
 ]
 
@@ -1773,7 +1774,7 @@ name = "gotatun-crypto"
 version = "0.1.0"
 source = "git+https://github.com/kaygdotorg/gotatun?rev=cfb799f3609bbe9611ce0c692b4eb653d2ca5652#cfb799f3609bbe9611ce0c692b4eb653d2ca5652"
 dependencies = [
- "ring",
+ "aws-lc-rs",
  "x25519-dalek",
 ]
 
@@ -2253,6 +2254,7 @@ dependencies = [
 name = "infraternal-agent"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base16ct",
  "base64 0.23.1",
  "bytes",
@@ -2270,7 +2272,6 @@ dependencies = [
  "nix 0.32.0",
  "openssl",
  "quinn",
- "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -2362,6 +2363,7 @@ dependencies = [
 name = "infraternal-link"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
  "http-body-util",
@@ -2370,7 +2372,6 @@ dependencies = [
  "infraternal-plugin-api",
  "infraternal-protocol",
  "quinn",
- "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -2403,8 +2404,10 @@ dependencies = [
 name = "infraternal-mesh-node"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "foldhash",
+ "getrandom 0.4.3",
  "gotatun",
  "hickory-proto",
  "infraternal-mesh",
@@ -2412,7 +2415,6 @@ dependencies = [
  "infraternal-plugin-relay",
  "ipnetwork",
  "nix 0.32.0",
- "ring",
  "serde",
  "serde_json",
  "socket2",
@@ -2427,9 +2429,9 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "dns-lookup",
+ "getrandom 0.4.3",
  "hickory-proto",
  "openssl",
- "ring",
  "serde",
  "serde_json",
  "socket2",
@@ -2499,6 +2501,7 @@ dependencies = [
 name = "infraternal-plugin-mesh"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "futures-util",
  "gotatun",
@@ -2516,7 +2519,6 @@ dependencies = [
  "nix 0.32.0",
  "openssl",
  "quinn",
- "ring",
  "security-framework",
  "serde",
  "serde_json",
@@ -2557,11 +2559,11 @@ dependencies = [
 name = "infraternal-plugin-relay"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "infraternal-plugin-api",
  "openssl",
  "quinn",
- "ring",
  "rustix",
  "rustls",
  "rustls-webpki",
@@ -2593,6 +2595,7 @@ dependencies = [
 name = "infraternal-plugin-remote"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "infraternal-link",
  "infraternal-plugin-api",
@@ -2602,7 +2605,6 @@ dependencies = [
  "nix 0.32.0",
  "openssl",
  "quinn",
- "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -2617,9 +2619,11 @@ name = "infraternal-plugin-secrets"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "aws-lc-rs",
  "base16ct",
  "base64 0.23.1",
  "bytes",
+ "getrandom 0.4.3",
  "hkdf",
  "http-body-util",
  "hyper",
@@ -2718,6 +2722,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "argon2",
+ "aws-lc-rs",
  "axum",
  "axum-server",
  "base16ct",
@@ -2752,7 +2757,6 @@ dependencies = [
  "qrcodegen",
  "quinn",
  "rand 0.10.4",
- "ring",
  "rusqlite",
  "serde",
  "serde_cbor_2",
@@ -3872,6 +3876,7 @@ version = "0.11.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "getrandom 0.4.3",
  "lru-slab",
@@ -4086,7 +4091,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted",
+ "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
 
@@ -4283,13 +4288,12 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.47"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ac0e747c10d93d873fd4c50b26ef47ad92d1bfb48f6922003bb514070f6e88c"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -4315,7 +4319,7 @@ dependencies = [
  "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -5741,6 +5745,12 @@ dependencies = [
  "crypto-common 0.2.2",
  "ctutils",
 ]
+
+[[package]]
+name = "untrusted"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
 
 [[package]]
 name = "untrusted"

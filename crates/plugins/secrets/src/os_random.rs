@@ -4,9 +4,9 @@
 //! buffers what it draws, so the bytes of an old key, and the state that can
 //! draw them again, stay in memory long after the key is wiped. Every key, wrap
 //! salt, AES-GCM nonce and every identifier (vault IDs, request IDs, temporary
-//! file suffixes) in this crate is drawn here instead, through `ring`'s
-//! `SystemRandom`, which asks the operating system on each call and keeps
-//! nothing. The crate does not depend on `rand` at all;
+//! file suffixes) in this crate is drawn here instead. Native calls use
+//! `getrandom` to ask the operating system directly. The browser draws from
+//! Web Crypto through `ring`. The crate does not depend on `rand` at all;
 //! `tests/os_random_guard.rs` asks cargo for the dependency list and fails if a
 //! user-space generator crate appears in it.
 //!
@@ -14,6 +14,7 @@
 //! error (`CryptoFailed`, or an I/O error for a temporary file name) and never
 //! fall back to a weaker source.
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use ring::rand::{SecureRandom as _, SystemRandom};
 
 /// The operating system could not supply random bytes.
@@ -28,10 +29,11 @@ pub(crate) struct RandomError;
 /// On failure `buf` is left all zero, so a caller that forgets to check cannot
 /// use a half-random key by accident.
 pub(crate) fn fill(buf: &mut [u8]) -> Result<(), RandomError> {
-    SystemRandom::new().fill(buf).map_err(|_| {
-        buf.fill(0);
-        RandomError
-    })
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let result = SystemRandom::new().fill(buf).map_err(|_| RandomError);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let result = getrandom::fill(buf).map_err(|_| RandomError);
+    result.inspect_err(|_| buf.fill(0))
 }
 
 /// Returns `N` fresh bytes from the operating system.

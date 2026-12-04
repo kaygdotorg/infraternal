@@ -7,7 +7,10 @@
 //! or actions.
 
 use crate::envelope::{VaultId, validate_request_id};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use aws_lc_rs::hmac;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

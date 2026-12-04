@@ -23,7 +23,8 @@ infraternal-plugin-relay = { version = "0.1.0", path = "../plugins/relay", optio
 bytes = { workspace = true, optional = true }
 foldhash = { version = "0.2", optional = true }
 hickory-proto = { workspace = true, optional = true }
-ring.workspace = true
+aws-lc-rs.workspace = true
+getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2 = { version = "0.6", optional = true }

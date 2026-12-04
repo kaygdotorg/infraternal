@@ -45,7 +45,7 @@
 //! HKDF output inside its types and doesn't wipe them when they drop; that is
 //! a limit of the library, accepted here because they live only for the
 //! one open call (J415 B12).
-use ring::{aead, agreement, hkdf, rand::SystemRandom};
+use aws_lc_rs::{aead, agreement, hkdf, rand::SystemRandom};
 use zeroize::Zeroizing;
 
 /// The only format version this infraternal agent opens.
@@ -119,7 +119,7 @@ impl SealKey {
     ///
     /// # Errors
     /// Fails only when the system random source fails.
-    pub fn new() -> Result<Self, ring::error::Unspecified> {
+    pub fn new() -> Result<Self, aws_lc_rs::error::Unspecified> {
         let private =
             agreement::EphemeralPrivateKey::generate(&agreement::X25519, &SystemRandom::new())?;
         let mut public = [0; 32];
@@ -142,12 +142,11 @@ impl SealKey {
         let (peer, _, _) = split(sealed)?;
         let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, peer);
         let seal_public = self.public;
-        agreement::agree_ephemeral(self.private, &peer, |dh| {
+        agreement::agree_ephemeral(self.private, &peer, OpenError::Refused, |dh| {
             let mut shared = Zeroizing::new([0; 32]);
             shared.copy_from_slice(dh);
             open_with_shared(&shared, &seal_public, binding, sealed)
         })
-        .map_err(|_| OpenError::Refused)?
     }
 }
 
@@ -169,8 +168,8 @@ fn split(sealed: &[u8]) -> Result<Parts<'_>, OpenError> {
 }
 
 /// The symmetric half of opening, once the X25519 agreement is done. Split out
-/// so the format can be pinned with a known-answer vector: `ring` can't load
-/// a fixed private key, so the vector starts from the shared secret.
+/// so the format can be pinned with a known-answer vector that starts from
+/// the shared secret.
 fn open_with_shared(
     shared: &[u8; 32],
     seal_public: &[u8; 32],
@@ -198,8 +197,8 @@ fn open_with_shared(
 ///
 /// # Errors
 /// The random source failed.
-pub fn random_token() -> Result<[u8; 32], ring::error::Unspecified> {
-    use ring::rand::SecureRandom as _;
+pub fn random_token() -> Result<[u8; 32], aws_lc_rs::error::Unspecified> {
+    use aws_lc_rs::rand::SecureRandom as _;
     let mut token = [0u8; 32];
     SystemRandom::new().fill(&mut token)?;
     Ok(token)
@@ -244,8 +243,8 @@ mod tests {
     //! The seal opens once, for exactly its binding, and matches the pinned vector.
     use super::*;
 
-    /// Seal `secret` to `seal_public` the way the browser does, with `ring`'s
-    /// own one-use key standing in for `WebCrypto`'s.
+    /// Seal `secret` to `seal_public` the way the browser does, with an
+    /// AWS-LC one-use key standing in for `WebCrypto`'s.
     fn seal(seal_public: &[u8; 32], binding: &Binding, secret: &[u8]) -> Vec<u8> {
         let rng = SystemRandom::new();
         let e = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng).unwrap();
@@ -255,7 +254,7 @@ mod tests {
         sealed.extend_from_slice(e_pub.as_ref());
         let nonce = [7; 12];
         sealed.extend_from_slice(&nonce);
-        agreement::agree_ephemeral(e, &peer, |dh| {
+        agreement::agree_ephemeral(e, &peer, OpenError::Refused, |dh| {
             let mut shared = [0; 32];
             shared.copy_from_slice(dh);
             let key = derive(&shared, &sealed[1..33], seal_public, binding).unwrap();
@@ -267,6 +266,7 @@ mod tests {
             )
             .unwrap();
             sealed.extend_from_slice(&body);
+            Ok(())
         })
         .unwrap();
         sealed

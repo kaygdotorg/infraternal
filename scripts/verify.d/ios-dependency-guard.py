@@ -2,7 +2,7 @@
 """Refuse crates in an iOS dependency tree that must never ship to an iPhone (#580, T3).
 
 The packet tunnel extension has a small memory budget and Apple's review rules
-behind it, and the shared client core is built there with rustls and ring only.
+behind it, and the shared client core is built there with rustls and AWS-LC (D434).
 This script reads the output of
 
     cargo tree --target aarch64-apple-ios -e normal,features --prefix none -p <crate>
@@ -11,7 +11,7 @@ on standard input and exits 1, naming every offender, when the tree contains:
 
 - `openssl*` (including `openssl-sys`, `openssl-src`, `tokio-openssl`),
 - `sqlx*`, `libsqlite3-sys`,
-- `aws-lc*`,
+- `ring`, whose use is limited to browser WebAssembly,
 - the `rt-multi-thread` feature of `tokio` (the extension runs one current-thread
   runtime).
 
@@ -28,7 +28,7 @@ FORBIDDEN_PACKAGES = (
     re.compile(r"openssl"),
     re.compile(r"^sqlx"),
     re.compile(r"^libsqlite3-sys$"),
-    re.compile(r"^aws-lc"),
+    re.compile(r"^ring$"),
 )
 
 # (package, feature) pairs that must not be switched on.

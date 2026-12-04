@@ -361,8 +361,8 @@ rust_ios_client_crates() {
 
 # The "iOS compile" row (#580, T4). Type-checks the iOS client crates for the
 # device and the Simulator from Linux, with the same Zig C toolchain as the
-# macOS row (ring, the one C dependency of the proposed extension set, compiles
-# through it), so a break for iOS shows up without kayg@std. Nothing is linked
+# macOS row, so a break in the Rust or C build shows up without kayg@std.
+# Nothing is linked
 # and no Apple SDK is needed. The shipped static libraries are still built on
 # std (scripts/ios, plan step F2). SKIP off Linux.
 rust_check_ios_compile() {
@@ -406,7 +406,7 @@ rust_check_windows_compile() {
 # The "iOS dependency guard" row (#580, T3). `cargo tree` for aarch64-apple-ios
 # resolves the iOS dependency graph without building anything, so it needs no
 # SDK and no linker. scripts/verify.d/ios-dependency-guard.py fails the row when
-# openssl, sqlx, libsqlite3-sys, aws-lc or tokio's rt-multi-thread are in it.
+# openssl, sqlx, libsqlite3-sys, ring or tokio's rt-multi-thread are in it.
 # Its own tests run first, so a broken checker cannot pass the row.
 rust_check_ios_dependency_guard() {
     local failed=0 crate tree

@@ -179,7 +179,7 @@ pub(crate) fn client_tls_config(
     roots: &[CertificateDer<'static>],
 ) -> io::Result<rustls::ClientConfig> {
     let key = identity.certified_key().map_err(|_| denied())?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| denied())?
@@ -236,10 +236,20 @@ pub async fn connect(
     Ok(connection)
 }
 
-/// Tests for the bounds this module enforces before any handshake.
+/// Tests for the transport policy and bounds this module applies before a handshake.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The native TLS provider offers the hybrid group first (D434).
+    #[test]
+    fn native_provider_prefers_the_hybrid_group() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(
+            provider.kx_groups.first().map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
 
     /// Zero, inverted and over-long timer intervals are refused as invalid input.
     #[test]

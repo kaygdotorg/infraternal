@@ -122,7 +122,7 @@ impl GrantSet {
             }
             let id = Uuid::from_bytes(scope.id);
             let encoded = serde_json::to_vec(scope).map_err(io::Error::other)?;
-            let hash = ring::digest::digest(&ring::digest::SHA256, &encoded);
+            let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &encoded);
             let fingerprint = hash.as_ref().try_into().map_err(|_| invalid())?;
             if self.withdrawn.contains(&id)
                 || match self.grants.get(&id) {

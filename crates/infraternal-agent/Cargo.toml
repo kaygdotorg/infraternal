@@ -58,7 +58,7 @@ zeroize = { workspace = true, optional = true }
 # login-session placement replaces them, so the feature stays Linux-only.
 infraternal-shim = { workspace = true, features = ["async-fd", "host-login"] }
 # Linux nodes relay pairs that cannot go direct and can serve the relay role (D402).
-# Every engine it uses is already in the binary (quinn, rustls, ring, openssl; D176).
+# Every engine it uses is already in the binary (quinn, rustls, AWS-LC and OpenSSL; D434).
 infraternal-plugin-mesh = { path = "../plugins/mesh", version = "0.1.0", optional = true, default-features = false, features = ["agent", "relay"] }
 # Labels published login images executable on SELinux hosts (#401). Already
 # shipped by the proxy plugin; safe fd-based calls keep this crate unsafe-free.
@@ -91,7 +91,7 @@ infraternal-plugin-remote = { path = "../plugins/remote", version = "0.1.0", def
 infraternal-link = { workspace = true, features = ["test-support"] }
 
 # The root upgrade's real-host proof driver seals like the browser (#399).
-ring.workspace = true
+aws-lc-rs.workspace = true
 
 # Real-host proof of the root upgrade's host half (#399); never shipped.
 [[example]]

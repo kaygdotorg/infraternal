@@ -165,7 +165,7 @@ impl TryFrom<Credentials> for ClientCredentials {
 
     /// Build a signer for a host's exported private key.
     fn try_from(credentials: Credentials) -> io::Result<Self> {
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
         let identity = CertifiedKey::from_der(credentials.chain, credentials.key, &provider)
             .map_err(|_| denied())?;
         Ok(Self {
@@ -236,7 +236,7 @@ pub(crate) fn quic_server_config(tls: rustls::ServerConfig) -> io::Result<quinn:
 /// Build the mutual TLS configuration shared by both relay listeners.
 #[cfg(feature = "runtime")]
 pub(crate) fn stream_server_config(credentials: Credentials) -> io::Result<rustls::ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         roots(&credentials.roots)?,
         provider.clone(),
@@ -350,7 +350,7 @@ pub fn client_config_with_signer(
 pub(crate) fn stream_client_config(
     credentials: ClientCredentials,
 ) -> io::Result<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
         roots(&credentials.roots)?,
         provider.clone(),

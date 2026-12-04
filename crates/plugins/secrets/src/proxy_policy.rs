@@ -4,8 +4,8 @@
 //! transport supplies the authenticated mesh node. The local key's vault
 //! entry owns the one host policy.
 
+use aws_lc_rs::hmac;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ring::hmac;
 use std::io;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
