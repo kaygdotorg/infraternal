@@ -11,6 +11,17 @@ and files use the same listener, key and permission, each with its own grant
 kind and handler. The route through the server (contracts/wire.md) does not
 change and stays the fallback.
 
+**Runtime gate (D434).** This lane is off in every shipping build:
+`infraternal_plugin_api::direct_lane_enabled()` is false unless the `direct-lane`
+feature is on, and only test builds of the server and agent turn it on. While off,
+the coordinator signs no permission or renewal, the permit endpoint answers
+unavailable, and the node's listener does not start; every client uses the server
+route. The permit and renewal signatures are Ed25519 only and the listener's TLS
+uses OpenSSL without the hybrid key-exchange group, which D434 (post-quantum on by
+default, no switch) does not allow to ship. The gate comes off when the shared
+hybrid signer (`infraternal-sig`) and the AWS-LC TLS path are on `dev` and replace
+them; the sizes in this contract are then recalculated.
+
 ```
 client ──1 ask for a permission──▶ coordinator      (only to start)
 client ──2 TLS, node.admit, service frames──▶ node  (no coordinator)
