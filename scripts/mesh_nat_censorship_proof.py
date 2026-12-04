@@ -850,6 +850,7 @@ def peer_view(node: object) -> dict[str, object]:
         {
             "path": row.get("path"),
             "endpoint": row.get("peer", {}).get("endpoint"),
+            "engine_endpoint": row.get("counters", {}).get("endpoint"),
             "handshake_secs": row.get("counters", {}).get("handshake_secs"),
             "sent_bytes": row.get("counters", {}).get("sent_bytes"),
             "received_bytes": row.get("counters", {}).get("received_bytes"),
@@ -1734,9 +1735,6 @@ def wait_for_relay(
                    for pinger in pingers]
         next_sample = installed
         while not all(reply.done() for reply in replies):
-            if sample is not None and time.monotonic() >= next_sample:
-                sample()
-                next_sample = time.monotonic() + 0.1
             readable, _, _ = select.select([node.sock for node in members], [], [], 0.02)
             for index, node in enumerate(members):
                 if node.sock not in readable:
@@ -1748,6 +1746,9 @@ def wait_for_relay(
                     notices[index] += 1
                     if not case.endswith("-offline") and (case != "coordinator-resumes" or sum(notices) > 1):
                         members[1 - index].send(kind, body)
+            if sample is not None and time.monotonic() >= next_sample:
+                sample()
+                next_sample = time.monotonic() + 0.1
         return [reply.result() for reply in replies], notices
 
 

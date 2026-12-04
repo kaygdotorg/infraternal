@@ -593,12 +593,14 @@ mod tests {
             authority.issue(Purpose::Host(HostId([1; 16]))),
             events,
         )?;
+        let spec = RelaySpec {
+            name: name.to_owned(),
+            address: Some(server.local_addr()?),
+            websocket: false,
+        };
+        write(&paths.shared.desired).push(spec.clone());
         paths.shared.relays[0].send_replace(Some(slots::Target {
-            spec: RelaySpec {
-                name: name.to_owned(),
-                address: Some(server.local_addr()?),
-                websocket: false,
-            },
+            spec,
             standby_for: None,
             staged: true,
         }));
