@@ -96,13 +96,11 @@ async fn workspace_real_socket_save_restore_and_push() {
     }
 }
 
-/// Time prepare through viewer delivery with both storage orders on the same builder.
+/// Time durable acknowledgment and viewer delivery with interleaved storage orders.
 #[tokio::test]
 async fn workspace_full_save_includes_local_durability() {
     let _serial = SERIAL.lock().await;
-    for pin_before_promote in [false, true] {
-        measure_full_save(pin_before_promote).await;
-    }
+    measure_full_save().await;
 }
 
 /// Filesystem-backed timing stand-in for a protected slot, in an isolated directory.
@@ -144,7 +142,7 @@ impl JournalStorage for DiskJournal {
 }
 
 /// Use a real workspace client and socket, with actual file and directory syncs.
-async fn measure_full_save(pin_before_promote: bool) {
+async fn measure_full_save() {
     let (f, path) = workspace_fixture().await;
     let (f, address, server) =
         socket_fixture_with_tcp(f, Some(Duration::from_secs(10)), true).await;
@@ -159,8 +157,13 @@ async fn measure_full_save(pin_before_promote: bool) {
         layout.clone_from(edit);
         Ok(())
     };
-    let mut stages: [Vec<u128>; 5] = std::array::from_fn(|_| Vec::new());
-    for id in 1..=128 {
+    const SAMPLES: usize = 128;
+    let mut orders: [[Vec<u128>; 7]; 2] =
+        std::array::from_fn(|_| std::array::from_fn(|_| Vec::with_capacity(SAMPLES)));
+    for sample in 0..2 * SAMPLES {
+        // Reverse the order every pair to balance the position within each pair.
+        let pin_before_promote = sample % 4 == 1 || sample % 4 == 2;
+        let id = u32::try_from(sample + 1).unwrap();
         let start = Instant::now();
         sync.queue("x".repeat(4096)).unwrap();
         let envelope = sync.prepare(&key, apply).unwrap().unwrap();
@@ -168,11 +171,11 @@ async fn measure_full_save(pin_before_promote: bool) {
         let sealed = Instant::now();
         let checkpoint = envelope.checkpoint().unwrap();
         let mut disk = DiskJournal(fixture.to_path_buf());
-        let (durability, pin) = tokio::task::spawn_blocking(move || {
+        let (durability, pin, ack, ready) = tokio::task::spawn_blocking(move || {
             let start = Instant::now();
             let mut measured = TimedJournal {
                 disk: &mut disk,
-                pin: Duration::ZERO,
+                pin: None,
             };
             if pin_before_promote {
                 journal.commit(&mut measured).unwrap();
@@ -181,7 +184,9 @@ async fn measure_full_save(pin_before_promote: bool) {
                 measured.promote().unwrap();
                 measured.pin(journal.stamp).unwrap();
             }
-            (start.elapsed(), measured.pin)
+            let ready = Instant::now();
+            let (pin, ack) = measured.pin.unwrap();
+            (ready - start, pin, ack, ready)
         })
         .await
         .unwrap();
@@ -202,23 +207,30 @@ async fn measure_full_save(pin_before_promote: bool) {
         );
         sync.accept::<String>(&key, event.envelope).unwrap();
         assert_eq!(sync.checkpoint(), Some(checkpoint));
-        for (samples, duration) in stages.iter_mut().zip([
+        // The task completes promotion before the next iteration can stage.
+        for (samples, duration) in orders[usize::from(pin_before_promote)].iter_mut().zip([
             sealed - start,
             durability,
             pin,
+            ack - start,
+            ready - ack,
             sent.elapsed(),
             start.elapsed(),
         ]) {
             samples.push(duration.as_micros());
         }
     }
-    let [seal, durability, pin, network, total] = stages.map(|mut samples| {
-        samples.sort_unstable();
-        samples[126]
-    });
-    eprintln!(
-        "WORKSPACE_FULL_SAVE samples=128 layout_bytes=4096 pin_before_promote={pin_before_promote} prepare_and_seal_p99_us={seal} durability_p99_us={durability} pin_p99_us={pin} socket_and_accept_p99_us={network} total_p99_us={total}"
-    );
+    for (order, stages) in orders.into_iter().enumerate() {
+        let [seal, durability, pin, ack, reuse, network, total] = stages.map(|mut samples| {
+            assert_eq!(samples.len(), SAMPLES);
+            samples.sort_unstable();
+            samples[(SAMPLES * 99).div_ceil(100) - 1]
+        });
+        let pin_before_promote = order == 1;
+        eprintln!(
+            "WORKSPACE_FULL_SAVE samples={SAMPLES} layout_bytes=4096 pin_before_promote={pin_before_promote} prepare_and_seal_p99_us={seal} durability_p99_us={durability} pin_p99_us={pin} durable_ack_p99_us={ack} ack_to_slot_ready_p99_us={reuse} socket_and_accept_p99_us={network} total_p99_us={total}"
+        );
+    }
     drop((socket, viewer));
     server.abort();
     let _ = server.await;
@@ -231,8 +243,8 @@ async fn measure_full_save(pin_before_promote: bool) {
 struct TimedJournal<'a> {
     /// Real filesystem fixture.
     disk: &'a mut DiskJournal,
-    /// Most recent durable stamp write duration.
-    pin: Duration,
+    /// Duration of the stamp write and the instant at which it is durable.
+    pin: Option<(Duration, Instant)>,
 }
 
 impl JournalStorage for TimedJournal<'_> {
@@ -245,7 +257,8 @@ impl JournalStorage for TimedJournal<'_> {
     fn pin(&mut self, stamp: JournalStamp) -> std::io::Result<()> {
         let start = Instant::now();
         self.disk.pin(stamp)?;
-        self.pin = start.elapsed();
+        let ack = Instant::now();
+        self.pin = Some((ack - start, ack));
         Ok(())
     }
 
