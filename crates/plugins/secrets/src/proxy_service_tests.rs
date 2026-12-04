@@ -654,3 +654,239 @@ async fn cancelled_use_records_a_terminal_result() {
     .await
     .unwrap();
 }
+
+/// Build a synthetic row with a unique request ID and no request or reply data.
+#[cfg(target_os = "linux")]
+fn crash_row(id: u8, result: UseResult) -> AuditRow {
+    AuditRow {
+        request: [id; 16],
+        uid: 4,
+        account_name: "fixture".into(),
+        node_name: "isolated".into(),
+        node: 1,
+        key_name: "fixture".into(),
+        host: None,
+        time: 1,
+        result,
+    }
+}
+
+/// Child-only crash fixture. The parent kills this process at each acknowledged phase.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn audit_crash_child() {
+    let Some(directory) = std::env::var_os("INFRATERNAL_AUDIT_CRASH_DIRECTORY") else {
+        return;
+    };
+    let directory = std::path::PathBuf::from(directory);
+    let path = directory.join("audit");
+    let phase: u8 = std::env::var("INFRATERNAL_AUDIT_CRASH_PHASE")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut audit = Audit::open(path.clone()).unwrap();
+    let (hold_sync, sync_release) = std::sync::mpsc::channel::<()>();
+    let sync_marker = directory.join("sync-in-progress");
+    let worker_marker = sync_marker.clone();
+    audit.sync = AuditSync::start(move || {
+        std::fs::write(&worker_marker, [])?;
+        sync_release.recv().map_err(io::Error::other)
+    })
+    .unwrap();
+    let audit = Arc::new(audit);
+    if phase > 0 {
+        let pending = PendingUse::begin(Arc::clone(&audit), crash_row(2, UseResult::Started))
+            .await
+            .unwrap();
+        if phase > 1 {
+            std::fs::write(directory.join("effect"), b"once").unwrap();
+        }
+        if phase == 3 {
+            // Model the prefix the kernel saw before an interrupted final write.
+            let data = serde_json::to_vec(&crash_row(2, UseResult::Acknowledged)).unwrap();
+            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(&data[..data.len() / 2]).unwrap();
+        }
+        if phase >= 4 {
+            pending.finish(UseResult::Acknowledged).await.unwrap();
+            if phase == 5 {
+                std::fs::write(directory.join("reply"), b"done").unwrap();
+            }
+        } else {
+            // Keep the request alive until SIGKILL so Drop cannot write a result.
+            std::mem::forget(pending);
+        }
+    }
+    if phase > 0 {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !sync_marker.exists() {
+                // sleep: wait until the disk barrier has begun and is blocked.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    std::fs::write(directory.join("at-phase"), []).unwrap();
+    std::future::pending::<()>().await;
+    drop(hold_sync);
+}
+
+/// Keep the complete prefix across SIGKILL and drop a torn final row without retrying the effect.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn audit_recovers_after_proxy_death_at_each_phase() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    for phase in 0..=5 {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("audit");
+        {
+            let audit = Audit::open(path.clone()).unwrap();
+            audit.record(&crash_row(1, UseResult::Started)).unwrap();
+            audit
+                .record(&crash_row(1, UseResult::Acknowledged))
+                .unwrap();
+        }
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "proxy_service::tests::audit_crash_child"])
+            .env("INFRATERNAL_AUDIT_CRASH_DIRECTORY", directory.path())
+            .env("INFRATERNAL_AUDIT_CRASH_PHASE", phase.to_string())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !directory.path().join("at-phase").exists() {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "fixture exited at phase {phase}"
+                );
+                // sleep: wait for the independent child to finish its selected phase.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        child.kill().await.unwrap();
+        let status = child.wait().await.unwrap();
+        assert_eq!(status.signal(), Some(nix::libc::SIGKILL));
+        let audit = Audit::open(path.clone()).unwrap();
+        assert!(
+            std::fs::read(&path).unwrap().ends_with(b"\n"),
+            "torn row remains after reopen at phase {phase}"
+        );
+        audit.record(&crash_row(3, UseResult::Started)).unwrap();
+        let expected: Vec<_> = [
+            Some(([1; 16], UseResult::Started)),
+            Some(([1; 16], UseResult::Acknowledged)),
+            (phase > 0).then_some(([2; 16], UseResult::Started)),
+            (phase >= 4).then_some(([2; 16], UseResult::Acknowledged)),
+            Some(([3; 16], UseResult::Started)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let recovered: Vec<_> = audit
+            .recent()
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.request, row.result))
+            .collect();
+        assert_eq!(recovered, expected, "phase {phase}");
+        assert_eq!(directory.path().join("effect").exists(), phase > 1);
+        assert_eq!(directory.path().join("reply").exists(), phase == 5);
+    }
+}
+
+/// Dropping a final-row waiter leaves one row and does not block a second request.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn audit_cancelled_final_waiter_keeps_both_results() {
+    use std::{future::Future as _, task::Poll};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit");
+    let audit = Arc::new(Audit::open(path.clone()).unwrap());
+    let first = PendingUse::begin(Arc::clone(&audit), crash_row(1, UseResult::Started))
+        .await
+        .unwrap();
+    let second = PendingUse::begin(Arc::clone(&audit), crash_row(2, UseResult::Started))
+        .await
+        .unwrap();
+    let locked = Audit::lock_disk(&File::open(path).unwrap(), FlockArg::LockExclusive).unwrap();
+    let mut cancelled = Box::pin(first.finish(UseResult::Acknowledged));
+    std::future::poll_fn(|context| {
+        assert!(cancelled.as_mut().poll(context).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(cancelled);
+    drop(locked);
+    second.finish(UseResult::Acknowledged).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let rows = audit.recent().unwrap();
+            if rows.len() >= 4 {
+                let mut rows: Vec<_> = rows
+                    .into_iter()
+                    .map(|row| (row.request, row.result))
+                    .collect();
+                let first = ([1; 16], UseResult::Acknowledged);
+                let second = ([2; 16], UseResult::Acknowledged);
+                assert_eq!(
+                    rows.drain(..2).collect::<Vec<_>>(),
+                    [([1; 16], UseResult::Started), ([2; 16], UseResult::Started)]
+                );
+                assert!(rows == [first, second] || rows == [second, first]);
+                break;
+            }
+            // sleep: let the detached final append finish after its waiter was dropped.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// After a disk error, keep already written rows and refuse subsequent requests.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn audit_sync_failure_stops_new_writes_without_discarding_rows() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit");
+    let mut audit = Audit::open(path.clone()).unwrap();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    audit.sync = AuditSync::start(move || {
+        wait.recv().map_err(io::Error::other)?;
+        Err(io::Error::other("fixture disk error"))
+    })
+    .unwrap();
+    audit.record(&crash_row(1, UseResult::Started)).unwrap();
+    audit
+        .record(&crash_row(1, UseResult::Acknowledged))
+        .unwrap();
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while audit.sync.healthy().is_ok() {
+            // sleep: wait for the background worker to publish the disk error.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(audit.record(&crash_row(2, UseResult::Started)).is_err());
+    let reopened = Audit::open(path).unwrap();
+    let recovered: Vec<_> = reopened
+        .recent()
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.request, row.result))
+        .collect();
+    assert_eq!(
+        recovered,
+        [
+            ([1; 16], UseResult::Started),
+            ([1; 16], UseResult::Acknowledged)
+        ]
+    );
+}
