@@ -1773,7 +1773,7 @@ impl RelayPaths {
         events: mpsc::Sender<Event>,
         underlay: Option<watch::Receiver<bool>>,
     ) -> Self {
-        let slots = slots::initial(relays.clone(), fallback.is_some());
+        let slots = slots::initial(&relays, fallback.is_some());
         let shared = Arc::new(Shared {
             local: secret.public(),
             secret,
@@ -3114,7 +3114,7 @@ async fn request_everywhere(shared: &Arc<Shared>, peer: &Arc<Peer>) {
         let Some(connection) = live(shared, index) else {
             continue;
         };
-        let send = {
+        let should_request = {
             let mut state = lock(&peer.state);
             // Every relay, not only while unlinked: a second link is the pair's ready
             // alternative, both for a failover and for a measured move.
@@ -3124,7 +3124,7 @@ async fn request_everywhere(shared: &Arc<Shared>, peer: &Arc<Peer>) {
             }
             send
         };
-        if !send {
+        if !should_request {
             continue;
         }
         let sent = if let Some(token) = shared.secret.token(&peer.key, &connection.target.spec.name)

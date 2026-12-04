@@ -16,8 +16,8 @@ pub(super) struct Target {
 pub(super) type Slot = watch::Sender<Option<Target>>;
 
 /// Fill the initial slots in coordinator order, then use spare slots for HTTPS standbys.
-pub(super) fn initial(relays: Vec<RelaySpec>, fallback: bool) -> Vec<Slot> {
-    let targets = targets(&relays, fallback);
+pub(super) fn initial(relays: &[RelaySpec], fallback: bool) -> Vec<Slot> {
+    let targets = targets(relays, fallback);
     (0..MAX_CONNECTED_RELAYS)
         .map(|index| watch::channel(targets.get(index).cloned()).0)
         .collect()
@@ -76,7 +76,7 @@ mod tests {
     fn same_relay_reuses_the_live_carrier() {
         let old = relay("old", 1);
         let new = relay("old", 2);
-        let current: Vec<_> = initial(vec![old], true)
+        let current: Vec<_> = initial(&[old], true)
             .iter()
             .map(|slot| slot.borrow().clone())
             .collect();
@@ -91,7 +91,7 @@ mod tests {
     fn a_candidate_waits_until_a_carrier_is_unprotected() {
         let old = [relay("a", 1), relay("b", 2), relay("c", 3), relay("d", 4)];
         let new = relay("e", 5);
-        let current: Vec<_> = initial(old.to_vec(), true)
+        let current: Vec<_> = initial(&old, true)
             .iter()
             .map(|slot| slot.borrow().clone())
             .collect();
@@ -162,7 +162,7 @@ pub(super) fn reconcile(
                     *slot = Some(Target {
                         standby_for,
                         ..target
-                    })
+                    });
                 }
             }
         }
