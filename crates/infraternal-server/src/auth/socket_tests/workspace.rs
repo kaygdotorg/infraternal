@@ -7,6 +7,7 @@ use infraternal_plugin_secrets::{
     unlock::AccountDek,
     workspace::{
         MAX_WORKSPACE_BYTES, SAVE_ACTION, SaveRequest, SaveResult, StateEvent, WorkspaceKey,
+        sync::{JournalStamp, JournalStorage, Sync},
     },
 };
 use std::time::Instant;
@@ -92,6 +93,164 @@ async fn workspace_real_socket_save_restore_and_push() {
     let _serial = SERIAL.lock().await;
     for nodelay in [false, true] {
         measure_socket(nodelay).await;
+    }
+}
+
+/// Time prepare through viewer delivery with both storage orders on the same builder.
+#[tokio::test]
+async fn workspace_full_save_includes_local_durability() {
+    let _serial = SERIAL.lock().await;
+    for pin_before_promote in [false, true] {
+        measure_full_save(pin_before_promote).await;
+    }
+}
+
+/// Filesystem-backed timing stand-in for a protected slot, in an isolated directory.
+struct DiskJournal(std::path::PathBuf);
+
+impl DiskJournal {
+    /// Write and sync one file, then sync its directory entry.
+    fn write(&self, name: &str, value: &[u8]) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut file = std::fs::File::create(self.0.join(name))?;
+        file.write_all(value)?;
+        file.sync_all()?;
+        std::fs::File::open(&self.0)?.sync_all()
+    }
+
+    /// Rename within the fixture and durably commit the new directory entry.
+    fn replace(&self, from: &str, to: &str) -> std::io::Result<()> {
+        std::fs::rename(self.0.join(from), self.0.join(to))?;
+        std::fs::File::open(&self.0)?.sync_all()
+    }
+}
+
+impl JournalStorage for DiskJournal {
+    type Error = std::io::Error;
+
+    fn stage(&mut self, sealed: &str) -> std::io::Result<()> {
+        self.write("staged", sealed.as_bytes())
+    }
+
+    fn pin(&mut self, stamp: JournalStamp) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec(&stamp)?;
+        self.write("pin.tmp", &bytes)?;
+        self.replace("pin.tmp", "pin")
+    }
+
+    fn promote(&mut self) -> std::io::Result<()> {
+        self.replace("staged", "journal")
+    }
+}
+
+/// Use a real workspace client and socket, with actual file and directory syncs.
+async fn measure_full_save(pin_before_promote: bool) {
+    let (f, path) = workspace_fixture().await;
+    let (f, address, server) =
+        socket_fixture_with_tcp(f, Some(Duration::from_secs(10)), true).await;
+    let (mut socket, incarnation) = connect(address, &f.session).await;
+    let (mut viewer, _) = connect(address, &f.session).await;
+    subscribe(&mut viewer, 9).await;
+    let fixture = infraternal_test_support::SocketTempDir::new("workspace.sock").unwrap();
+    let mut sync = Sync::new().unwrap();
+    let dek = AccountDek::from_bytes(f.dek);
+    let key = WorkspaceKey::new(&f.user, &dek).unwrap();
+    let apply = |layout: &mut String, edit: &String| {
+        layout.clone_from(edit);
+        Ok(())
+    };
+    let mut stages: [Vec<u128>; 5] = std::array::from_fn(|_| Vec::new());
+    for id in 1..=128 {
+        let start = Instant::now();
+        sync.queue("x".repeat(4096)).unwrap();
+        let envelope = sync.prepare(&key, apply).unwrap().unwrap();
+        let journal = sync.journal(&key).unwrap();
+        let sealed = Instant::now();
+        let checkpoint = envelope.checkpoint().unwrap();
+        let mut disk = DiskJournal(fixture.to_path_buf());
+        let (durability, pin) = tokio::task::spawn_blocking(move || {
+            let start = Instant::now();
+            let mut measured = TimedJournal {
+                disk: &mut disk,
+                pin: Duration::ZERO,
+            };
+            if pin_before_promote {
+                journal.commit(&mut measured).unwrap();
+            } else {
+                measured.stage(&journal.sealed).unwrap();
+                measured.promote().unwrap();
+                measured.pin(journal.stamp).unwrap();
+            }
+            (start.elapsed(), measured.pin)
+        })
+        .await
+        .unwrap();
+        let input = serde_json::to_vec(&SaveRequest {
+            session_incarnation: incarnation.clone(),
+            envelope,
+        })
+        .unwrap();
+        let sent = Instant::now();
+        let ((ok, reply), (event, _)) = tokio::join!(
+            plugin_lifecycle::exchange(&mut socket, id, SAVE_ACTION, &input),
+            read_workspace(&mut viewer, 9),
+        );
+        assert!(ok);
+        assert_eq!(
+            serde_json::from_value::<SaveResult>(reply).unwrap(),
+            SaveResult::Saved { checkpoint }
+        );
+        sync.accept::<String>(&key, event.envelope).unwrap();
+        assert_eq!(sync.checkpoint(), Some(checkpoint));
+        for (samples, duration) in stages.iter_mut().zip([
+            sealed - start,
+            durability,
+            pin,
+            sent.elapsed(),
+            start.elapsed(),
+        ]) {
+            samples.push(duration.as_micros());
+        }
+    }
+    let [seal, durability, pin, network, total] = stages.map(|mut samples| {
+        samples.sort_unstable();
+        samples[126]
+    });
+    eprintln!(
+        "WORKSPACE_FULL_SAVE samples=128 layout_bytes=4096 pin_before_promote={pin_before_promote} prepare_and_seal_p99_us={seal} durability_p99_us={durability} pin_p99_us={pin} socket_and_accept_p99_us={network} total_p99_us={total}"
+    );
+    drop((socket, viewer));
+    server.abort();
+    let _ = server.await;
+    f.auth.close_database().await;
+    f.auth.pool.close().await;
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Measure the protected-slot write separately within the durability stage.
+struct TimedJournal<'a> {
+    /// Real filesystem fixture.
+    disk: &'a mut DiskJournal,
+    /// Most recent durable stamp write duration.
+    pin: Duration,
+}
+
+impl JournalStorage for TimedJournal<'_> {
+    type Error = std::io::Error;
+
+    fn stage(&mut self, sealed: &str) -> std::io::Result<()> {
+        self.disk.stage(sealed)
+    }
+
+    fn pin(&mut self, stamp: JournalStamp) -> std::io::Result<()> {
+        let start = Instant::now();
+        self.disk.pin(stamp)?;
+        self.pin = start.elapsed();
+        Ok(())
+    }
+
+    fn promote(&mut self) -> std::io::Result<()> {
+        self.disk.promote()
     }
 }
 
