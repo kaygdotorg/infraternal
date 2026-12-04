@@ -68,6 +68,9 @@ use sessions::{insert_session, require_live_session_tx};
 pub use wraps::Wrap;
 use wraps::put_wrap;
 mod migration_compat;
+/// Runs the server's legacy history normalization on an isolated comparison copy.
+#[doc(hidden)]
+pub use migration_compat::normalize_production_index;
 #[cfg(test)]
 mod migration_compat_tests;
 #[cfg(test)]
@@ -174,6 +177,9 @@ pub enum Error {
     Database(#[from] infraternal_db::Error),
     #[error("migration failed")]
     Migration(#[from] sqlx::migrate::MigrateError),
+    /// A migration on the D379 writer failed during startup.
+    #[error("migration failed")]
+    DatabaseMigration(#[source] infraternal_db::Error),
     /// The database file was named by a relative path (see
     /// `open_session_database`). Start the server with an absolute `--data`.
     #[error("the database path must be absolute")]
@@ -400,9 +406,16 @@ impl Auth {
             .build()
             .map_err(|_| Error::Invalid)?;
         migration_compat::normalize_production_index(&pool).await?;
-        migration_compat::MIGRATIONS.run(&pool).await?;
-        // After the migrations, so the pool opens a file whose schema is current.
         let db = open_session_database(&pool).await?;
+        if let Some(db) = &db {
+            if let Err(error) = db.migrate(migration_compat::RUNNER_MIGRATIONS).await {
+                db.close().await;
+                return Err(Error::DatabaseMigration(error));
+            }
+        } else {
+            // SQLx fixtures without an on-disk WAL keep their existing connection and runner.
+            migration_compat::MIGRATIONS.run(&pool).await?;
+        }
         let recovery_clock = Arc::new(recovery::Clock::load(&pool).await?);
         recovery_clock.start_checkpointing(pool.clone());
         #[cfg(test)]
@@ -522,8 +535,9 @@ const SQLX_IN_MEMORY: &str = "file:sqlx-in-memory-";
 /// or `None` when `pool` is not a database file on disk (#473, slice 2).
 ///
 /// The port moves call sites one slice at a time, so both drivers share the
-/// file for a while. sqlx still owns the schema: its migrations ran before
-/// this is called, and the pool only opens the existing file
+/// file for a while. The legacy pool has already opened the file and retagged
+/// the historical index if needed. The D379 writer applies pending migrations
+/// before the server begins to serve. This function opens the existing file
 /// (`create_if_missing: false`). The pool gets two readers, not the default
 /// seven, because only the session reads use them so far; the eight sqlx
 /// connections still serve everything else, and each reader costs a thread

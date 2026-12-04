@@ -800,6 +800,7 @@ async fn build_router_core(
         #[cfg(feature = "release")]
         drop(crate::release_latest::start_updates(
             pool.clone(),
+            auth.database(),
             &config.data_dir,
             config.listen,
             executable.clone(),

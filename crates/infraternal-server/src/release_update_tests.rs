@@ -897,9 +897,12 @@ async fn owner_controls_need_a_fresh_owner_and_reach_the_applier() {
         &trust,
     )));
     let recorder = Arc::new(Recorder(std::sync::Mutex::default()));
-    let service =
-        infraternal_plugin_release::service::ReleaseService::new(pool.clone(), Arc::new(lookup))
-            .with_applier(recorder.clone());
+    let service = infraternal_plugin_release::service::ReleaseService::new(
+        pool.clone(),
+        crate::release_store::storage(pool.clone(), None),
+        Arc::new(lookup),
+    )
+    .with_applier(recorder.clone());
     let owner = OwnerHost(pool.clone());
     let host: &dyn infraternal_plugin_api::SocketHost = &owner;
     let call = |action: &'static str, input: &'static [u8]| {
@@ -1204,9 +1207,12 @@ async fn the_local_control_socket_updates_without_a_passkey_and_refuses_other_ac
         &trust,
     )));
     let recorder = Arc::new(Recorder(std::sync::Mutex::default()));
-    let service =
-        infraternal_plugin_release::service::ReleaseService::new(pool.clone(), Arc::new(lookup))
-            .with_applier(recorder.clone());
+    let service = infraternal_plugin_release::service::ReleaseService::new(
+        pool.clone(),
+        crate::release_store::storage(pool.clone(), None),
+        Arc::new(lookup),
+    )
+    .with_applier(recorder.clone());
     let me = nix::unistd::geteuid().as_raw();
     let local = crate::release_control::LocalRelease::new(pool.clone(), service.clone());
     let server = serve_control(&release.root, me, local.clone());

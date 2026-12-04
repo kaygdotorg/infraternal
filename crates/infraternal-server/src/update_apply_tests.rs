@@ -346,25 +346,26 @@ async fn advance_and_settle(duration: Duration) {
 #[tokio::test]
 async fn effective_quiet_reads_saved_minutes_falls_back_to_default_and_honors_override() {
     let pool = quiet_settings_pool().await;
+    let storage = crate::release_store::storage(pool.clone(), None);
     // Nothing saved: default 5-minute quiet window applies.
-    assert_eq!(effective_quiet(&pool, None, None).await, QUIET);
+    assert_eq!(effective_quiet(storage.as_ref(), None, None).await, QUIET);
 
     // Saved N minutes is read immediately on the next call.
     save_release_settings(&pool, r#"{"quiet_minutes":12}"#).await;
     assert_eq!(
-        effective_quiet(&pool, None, None).await,
+        effective_quiet(storage.as_ref(), None, None).await,
         Duration::from_mins(12)
     );
 
     // Changing the saved value takes effect on the next call without a restart.
     save_release_settings(&pool, r#"{"quiet_minutes":2}"#).await;
     assert_eq!(
-        effective_quiet(&pool, None, None).await,
+        effective_quiet(storage.as_ref(), None, None).await,
         Duration::from_mins(2)
     );
 
     assert_eq!(
-        effective_quiet(&pool, None, Some(9)).await,
+        effective_quiet(storage.as_ref(), None, Some(9)).await,
         Duration::from_mins(9)
     );
 
@@ -377,7 +378,7 @@ async fn effective_quiet_reads_saved_minutes_falls_back_to_default_and_honors_ov
     ] {
         save_release_settings(&pool, raw).await;
         assert_eq!(
-            effective_quiet(&pool, None, None).await,
+            effective_quiet(storage.as_ref(), None, None).await,
             QUIET,
             "out-of-range {raw} must fall back to default"
         );
@@ -386,7 +387,7 @@ async fn effective_quiet_reads_saved_minutes_falls_back_to_default_and_honors_ov
     // The test/staging timing override still takes precedence over a saved quiet window.
     save_release_settings(&pool, r#"{"quiet_minutes":60}"#).await;
     assert_eq!(
-        effective_quiet(&pool, Some(Duration::from_secs(7)), None).await,
+        effective_quiet(storage.as_ref(), Some(Duration::from_secs(7)), None).await,
         Duration::from_secs(7)
     );
 }

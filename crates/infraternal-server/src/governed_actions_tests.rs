@@ -223,20 +223,21 @@ impl Channel {
             inner: test_services::engine(format!("{}{}", older.trust, newer.trust)),
             hold: hold.clone(),
         });
+        let storage = crate::release_store::storage(pool.clone(), None);
         let updater = Updater::new(
             data,
             bucket.origin.clone(),
             RUNNING.into(),
             SERVER_IMAGE.into(),
             engine.clone(),
-            settings_reader(pool.clone()),
+            settings_reader(storage.clone()),
         );
         let lookup = VerifiedLookup::new(data.to_owned(), bucket.origin.clone(), engine)
             .with_updates(Ok(()))
             .with_updater(Arc::new(updater));
         let applied = Arc::new(Recorder::default());
-        let service =
-            ReleaseService::new(pool.clone(), Arc::new(lookup)).with_applier(applied.clone());
+        let service = ReleaseService::new(pool.clone(), storage, Arc::new(lookup))
+            .with_applier(applied.clone());
         test_services::install(data, service);
         Self {
             _bucket: bucket,

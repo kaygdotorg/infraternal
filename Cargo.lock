@@ -2552,10 +2552,11 @@ name = "infraternal-plugin-release"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "infraternal-db",
  "infraternal-plugin-api",
  "infraternal-protocol",
+ "infraternal-test-support",
  "nix 0.32.0",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2",
@@ -2729,6 +2730,7 @@ dependencies = [
  "quinn",
  "rand 0.10.4",
  "ring",
+ "rusqlite",
  "serde",
  "serde_cbor_2",
  "serde_json",

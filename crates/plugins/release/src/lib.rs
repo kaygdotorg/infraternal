@@ -13,6 +13,9 @@ pub mod retention;
 pub mod service;
 #[cfg(feature = "server")]
 mod socket;
+/// Release preferences and commit-time authority on the server database.
+#[cfg(feature = "server")]
+pub mod storage;
 /// A caller the check always admits, for this crate's own tests.
 #[cfg(all(test, feature = "server"))]
 mod test_caller;

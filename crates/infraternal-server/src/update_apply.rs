@@ -527,6 +527,7 @@ pub fn startup(data: &Path) -> Result<(), &'static str> {
 pub(crate) fn start(
     updater: Arc<Updater>,
     pool: sqlx::SqlitePool,
+    storage: Arc<dyn infraternal_plugin_release::storage::ReleaseStorage>,
     data: PathBuf,
     listen: SocketAddr,
     artifact: &'static str,
@@ -548,7 +549,15 @@ pub(crate) fn start(
                 return;
             }
         }
-        quiet_window(&updater, &pool, &data, artifact, timing.quiet).await;
+        quiet_window(
+            &updater,
+            &pool,
+            storage.as_ref(),
+            &data,
+            artifact,
+            timing.quiet,
+        )
+        .await;
     });
 }
 
@@ -691,14 +700,14 @@ impl Timing {
 /// otherwise the owner's saved `quiet_minutes` setting (falling back to [`QUIET`] when
 /// none is saved or the saved value is out of range).
 async fn effective_quiet(
-    pool: &sqlx::SqlitePool,
+    storage: &dyn infraternal_plugin_release::storage::ReleaseStorage,
     quiet_override: Option<Duration>,
     saved: Option<u32>,
 ) -> Duration {
     if let Some(quiet) = quiet_override {
         return quiet;
     }
-    let minutes = infraternal_plugin_release::service::quiet_minutes(pool, saved).await;
+    let minutes = infraternal_plugin_release::service::quiet_minutes(storage, saved).await;
     Duration::from_mins(u64::from(minutes))
 }
 
@@ -707,6 +716,7 @@ async fn effective_quiet(
 async fn quiet_window(
     updater: &Updater,
     pool: &sqlx::SqlitePool,
+    storage: &dyn infraternal_plugin_release::storage::ReleaseStorage,
     data: &Path,
     artifact: &'static str,
     quiet_override: Option<Duration>,
@@ -715,7 +725,7 @@ async fn quiet_window(
         data,
         || {
             effective_quiet(
-                pool,
+                storage,
                 quiet_override,
                 update::status(data, infraternal_plugin_api::VERSION).quiet_minutes,
             )

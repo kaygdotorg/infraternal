@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Run the owner-only D379 comparison on an online backup in private tmpfs (D421).
+set +x
+set -euo pipefail
+umask 077
+ulimit -c 0
+
+# Emit a fixed failure phase. File paths and SQLite diagnostics stay private.
+fail() {
+    printf 'errors=1 phase=%s\n' "$1" >&2
+    exit 1
+}
+
+[[ $# == 2 && $EUID == 0 ]] || fail arguments_or_owner
+[[ $1 == /* && $2 == /* && -f $1 && -x $1 && -f $2 ]] || fail paths
+[[ $(stat -f -c '%T' /dev/shm 2>/dev/null) == tmpfs ]] || fail tmpfs
+
+checker=$1
+source_db=$2
+scratch=$(mktemp -d /dev/shm/d379.XXXXXXXXXX 2>/dev/null) || fail scratch
+# Remove all snapshots, sidecars and temporary SQLite files even when a check fails.
+cleanup() {
+    status=$?
+    trap - EXIT
+    if ! rm -rf -- "$scratch" >/dev/null 2>&1; then
+        fail cleanup
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+[[ $(stat -c '%u:%a' "$scratch" 2>/dev/null) == 0:700 ]] || fail scratch_permissions
+
+export TMPDIR="$scratch" SQLITE_TMPDIR="$scratch"
+# Bound the live backup if a writer keeps restarting it. Compare opens only private copies.
+timeout --kill-after=5s 5m nice -n 10 "$checker" snapshot "$source_db" "$scratch/snapshot.sqlite" 2>/dev/null ||
+    fail snapshot
+timeout --kill-after=5s 15m nice -n 10 "$checker" compare "$scratch" 2>/dev/null ||
+    fail comparison
