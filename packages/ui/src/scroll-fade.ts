@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/**
+ * The shared scroll fade: one helper that marks a scrolling box so the stylesheet can fade the end that has more to see. A page's tall bodies
+ * use it down the page; a phone's strip of action buttons uses it sideways. Nothing here runs at rest.
+ */
+
 /**
  * Scroll fade (D160): a body that scrolls inside a card must never end at a hard edge in the middle of a row. This marks the
  * scrolling element with `data-fade` (`top`, `bottom` or `top bottom`) while there is more to see in that direction, and the
