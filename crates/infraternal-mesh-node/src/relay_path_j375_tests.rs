@@ -191,6 +191,7 @@ async fn stale_relay_callback_must_not_overwrite_direct_path_budget() {
                 name: "relay.mesh.test".into(),
             },
             standby_for: None,
+            staged: false,
         },
     ));
     let maximum = live.client.max_datagram_size();
@@ -244,9 +245,11 @@ async fn stale_relay_callback_must_not_overwrite_direct_path_budget() {
         network: watch::channel(NetworkChange::default()).0,
         carry: carry::Budget::new(0),
         fallback: None,
+        https_registrations: connection::HttpsRegistrations::default(),
         relays: vec![],
         desired: RwLock::default(),
-        list_revision: AtomicU64::new(0),
+        list_revision: watch::channel(0).0,
+        stage_traffic: connection::StageTraffic::default(),
         slot_changed: tokio::sync::Notify::new(),
         live: vec![],
         peers: RwLock::new(HashMap::from([(host, peer.clone())])),

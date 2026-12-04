@@ -2,18 +2,126 @@
 
 use super::{
     BACKOFF, BACKOFF_MAX, BACKOFF_RECENT_MAX, BACKOFF_WITH_STANDBY_MAX, CONNECT,
-    CONNECT_BEFORE_TCP, CONNECT_RECENT, Dialed, Event, Live, MOBILE_BACKOFF_MAX, Peer,
-    RECENT_HEALTH, RelaySpec, STALE_WINDOW, Session, SessionNotices, Shared, carry, emit, inbound,
-    live, lock, read, request_everywhere, settle, slots, stale, stale_backoff, watch_relay_mtu,
-    write,
+    CONNECT_BEFORE_TCP, CONNECT_RECENT, Dialed, Event, Live, MAX_CONNECTED_RELAYS,
+    MOBILE_BACKOFF_MAX, Peer, RECENT_HEALTH, RelaySpec, STALE_WINDOW, Session, SessionNotices,
+    Shared, carry, emit, inbound, live, lock, millis, read, request_everywhere, settle, slots,
+    stale, stale_backoff, watch_relay_mtu, write,
 };
 use infraternal_plugin_relay::{client::Client, stream, wire::Notice};
 use std::{
+    collections::HashMap,
     future::pending,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU8, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, watch};
+
+/// Delays for failed candidates are timestamps. Only actual traffic wakes the slots.
+pub(super) struct StageTraffic {
+    waiting: AtomicU8,
+    ready: [AtomicU64; MAX_CONNECTED_RELAYS],
+    wakes: [Notify; MAX_CONNECTED_RELAYS],
+}
+
+impl Default for StageTraffic {
+    fn default() -> Self {
+        Self {
+            waiting: AtomicU8::new(0),
+            ready: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
+            wakes: std::array::from_fn(|_| Notify::new()),
+        }
+    }
+}
+
+impl StageTraffic {
+    /// A packet wakes each parked slot whose retry time has arrived.
+    pub(super) fn wake(&self, epoch: Instant) {
+        self.wake_at(|| epoch.elapsed());
+    }
+
+    /// Read the clock only when a staged relay has a retry waiting.
+    fn wake_at(&self, now: impl FnOnce() -> Duration) {
+        let waiting = self.waiting.load(Ordering::Acquire);
+        if waiting == 0 {
+            return;
+        }
+        let now = millis(now());
+        for index in 0..MAX_CONNECTED_RELAYS {
+            if waiting & (1 << index) == 0 {
+                continue;
+            }
+            let ready = self.ready[index].load(Ordering::Relaxed);
+            if now >= ready
+                && self.ready[index]
+                    .compare_exchange(ready, u64::MAX, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                self.wakes[index].notify_one();
+            }
+        }
+    }
+
+    /// Wait until fresh traffic after the retry time, with no scheduled wake.
+    async fn wait(&self, index: usize, ready: Duration) {
+        let _stage = StageWait {
+            traffic: self,
+            index,
+        };
+        self.ready[index].store(millis(ready), Ordering::Relaxed);
+        self.waiting.fetch_or(1 << index, Ordering::Release);
+        while self.ready[index].load(Ordering::Relaxed) != u64::MAX {
+            self.wakes[index].notified().await;
+        }
+    }
+}
+
+/// Disarm a traffic wait if a list or network change wakes the driver first.
+struct StageWait<'a> {
+    traffic: &'a StageTraffic,
+    index: usize,
+}
+
+impl Drop for StageWait<'_> {
+    fn drop(&mut self) {
+        self.traffic
+            .waiting
+            .fetch_and(!(1 << self.index), Ordering::Release);
+        self.traffic.ready[self.index].store(u64::MAX, Ordering::Relaxed);
+    }
+}
+
+/// Keep HTTPS registration ownership with the dial and then with the live carrier.
+#[derive(Default)]
+pub(super) struct HttpsRegistrations(Mutex<HashMap<String, Weak<AsyncMutex<()>>>>);
+
+impl HttpsRegistrations {
+    /// A contending slot waits without dialing or replacing an existing registration.
+    async fn acquire(&self, relay: &str) -> OwnedMutexGuard<()> {
+        let owner = {
+            let mut registrations = lock(&self.0);
+            registrations.retain(|_, owner| owner.strong_count() > 0);
+            match registrations.get(relay).and_then(Weak::upgrade) {
+                Some(owner) => owner,
+                None => {
+                    let owner = Arc::new(AsyncMutex::new(()));
+                    registrations.insert(relay.to_owned(), Arc::downgrade(&owner));
+                    owner
+                }
+            }
+        };
+        owner.lock_owned().await
+    }
+}
+
+/// A connection keeps its HTTPS registration until the driver closes the carrier.
+struct Connected {
+    client: Session,
+    notices: SessionNotices,
+    https: Option<OwnedMutexGuard<()>>,
+}
 
 /// Keep one relay connected, apply its notices, and repair pairs when it goes.
 pub(super) async fn drive(shared: Arc<Shared>, index: usize) {
@@ -24,9 +132,11 @@ pub(super) async fn drive(shared: Arc<Shared>, index: usize) {
     let mut udp_unreachable_until = None;
     let mut underlay = shared.underlay.clone();
     let mut changes = shared.network.subscribe();
+    let mut lists = shared.list_revision.subscribe();
     let mut target = shared.relays[index].subscribe();
     loop {
         let selected = target.borrow_and_update().clone();
+        let _ = lists.borrow_and_update();
         let Some(selected) = selected else {
             if target.changed().await.is_err() {
                 return;
@@ -86,7 +196,15 @@ pub(super) async fn drive(shared: Arc<Shared>, index: usize) {
             }
             connection = dial_target(&shared, &selected, connect_deadline, try_udp) => connection,
         };
-        if let Some((client, notices, dialed_target)) = connection {
+        if let Some((
+            Connected {
+                client,
+                notices,
+                https: _registration,
+            },
+            dialed_target,
+        )) = connection
+        {
             if matches!(client, Session::Tcp(_)) && try_udp {
                 udp_unreachable_until = Some(Instant::now() + RECENT_HEALTH);
             }
@@ -142,12 +260,19 @@ pub(super) async fn drive(shared: Arc<Shared>, index: usize) {
         tokio::select! {
             Ok(()) = target.changed() => failures = 0,
             () = underlay_changed(&mut underlay) => failures = 0,
+            Ok(()) = lists.changed(), if selected.staged => failures = 0,
             // Any change may be the one that brought the network up.
             Ok(()) = changes.changed() => {
                 failures = 0;
                 udp_unreachable_until = None;
             }
-            () = tokio::time::sleep(backoff) => {}
+            () = async {
+                if selected.staged {
+                    shared.stage_traffic.wait(index, shared.now() + backoff).await;
+                } else {
+                    tokio::time::sleep(backoff).await;
+                }
+            } => {}
         }
     }
 }
@@ -159,7 +284,7 @@ async fn dial_target(
     target: &slots::Target,
     deadline: Duration,
     try_udp: bool,
-) -> Option<(Session, SessionNotices, slots::Target)> {
+) -> Option<(Connected, slots::Target)> {
     let next = read(&shared.desired)
         .iter()
         .find(|entry| entry.name == target.spec.name)
@@ -173,13 +298,12 @@ async fn dial_target(
     if let Some(address) = next {
         let mut preferred = target.clone();
         preferred.spec.address = Some(address);
-        if let Some((session, notices)) = connect(shared, &preferred.spec, deadline, try_udp).await
-        {
-            return Some((session, notices, preferred));
+        if let Some(connection) = connect(shared, &preferred.spec, deadline, try_udp).await {
+            return Some((connection, preferred));
         }
     }
-    let (session, notices) = connect(shared, &target.spec, deadline, try_udp).await?;
-    Some((session, notices, target.clone()))
+    let connection = connect(shared, &target.spec, deadline, try_udp).await?;
+    Some((connection, target.clone()))
 }
 
 /// Wake on an underlay change or when the provider retires. Desktop relays have no monitor.
@@ -226,7 +350,7 @@ async fn connect(
     spec: &RelaySpec,
     deadline: Duration,
     try_udp: bool,
-) -> Option<(Session, SessionNotices)> {
+) -> Option<Connected> {
     let fallback = shared.fallback.as_ref().filter(|_| spec.websocket);
     if try_udp
         && let Some(address) = spec.address
@@ -241,19 +365,25 @@ async fn connect(
         if let Ok((client, notices)) =
             Client::connect(&quic.endpoint, config, address, &spec.name, deadline).await
         {
-            return Some((
-                Session::Quic(Box::new(client)),
-                SessionNotices::Quic(notices),
-            ));
+            return Some(Connected {
+                client: Session::Quic(Box::new(client)),
+                notices: SessionNotices::Quic(notices),
+                https: None,
+            });
         }
     }
     let fallback = fallback?;
+    let registration = shared.https_registrations.acquire(&spec.name).await;
     let credentials = (fallback.credentials)().ok()?;
     let (client, notices) =
         stream::Client::connect_with_signer(&fallback.open, credentials, &spec.name, CONNECT)
             .await
             .ok()?;
-    Some((Session::Tcp(client), SessionNotices::Tcp(notices)))
+    Some(Connected {
+        client: Session::Tcp(client),
+        notices: SessionNotices::Tcp(notices),
+        https: Some(registration),
+    })
 }
 
 /// Apply control notices until the stream ends or its underlay is replaced.
@@ -339,6 +469,9 @@ async fn serve(
     };
     live.client.close();
     reader.abort();
+    if let Session::Tcp(client) = &live.client {
+        client.wait_closed().await;
+    }
     *write(&shared.live[index]) = None;
     shared.slot_changed.notify_one();
     carry::connection_ended(shared);
@@ -355,4 +488,51 @@ async fn serve(
         settle(shared, peer).await;
     }
     moved
+}
+
+#[cfg(test)]
+mod tests {
+    //! Registration ownership lasts through the carrier's lifetime.
+
+    use super::*;
+
+    /// A second slot cannot dial the same HTTPS relay while the live owner holds it.
+    #[tokio::test]
+    async fn another_slot_waits_for_the_https_registration() {
+        let owners = HttpsRegistrations::default();
+        let live = owners.acquire("relay").await;
+        let other_relay = owners.acquire("other").await;
+        let competing = owners.acquire("relay");
+        tokio::pin!(competing);
+        tokio::select! {
+            biased;
+            _ = &mut competing => panic!("the live relay still owns HTTPS"),
+            () = std::future::ready(()) => {}
+        }
+        drop(live);
+        drop(competing.await);
+        drop(other_relay);
+    }
+
+    /// A failed candidate stays parked past its retry time until a packet arrives.
+    #[tokio::test]
+    async fn staged_retry_waits_for_traffic_after_backoff() {
+        let traffic = StageTraffic::default();
+        let ready = Duration::from_secs(2);
+        let wait = traffic.wait(0, ready);
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            () = &mut wait => panic!("a staged retry must wait for traffic"),
+            () = std::future::ready(()) => {}
+        }
+        traffic.wake_at(|| Duration::from_secs(1));
+        tokio::select! {
+            biased;
+            () = &mut wait => panic!("the backoff must elapse before traffic retries"),
+            () = std::future::ready(()) => {}
+        }
+        traffic.wake_at(|| ready);
+        wait.await;
+    }
 }

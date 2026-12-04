@@ -1381,12 +1381,16 @@ struct Shared {
     /// Shared per-relay-slot budget for post-change fresh rehandshakes ([`carry`]).
     carry: carry::Budget,
     fallback: Option<TcpFallback>,
+    /// The slot dialing or serving each relay's HTTPS registration.
+    https_registrations: connection::HttpsRegistrations,
     /// Stable carrier slots. A driver sleeps until its slot has a target.
     relays: Vec<slots::Slot>,
     /// The newest list accepted by the manager.
     desired: RwLock<Vec<RelaySpec>>,
     /// The relay list change last submitted to the slot watcher.
-    list_revision: AtomicU64,
+    list_revision: watch::Sender<u64>,
+    /// Outbound data retries dead staged carriers without an idle timer.
+    stage_traffic: connection::StageTraffic,
     /// Wakes after a peer starts carrying data or releases a slot.
     slot_changed: tokio::sync::Notify,
     live: Vec<RwLock<Option<Arc<Live>>>>,
@@ -1511,7 +1515,8 @@ pub trait RelayObserver {
 /// The relayed pairs of one node, over an ordered list of relays.
 pub struct RelayPaths {
     shared: Arc<Shared>,
-    drivers: Vec<JoinHandle<()>>,
+    /// Join canceled dials before another pool can open carriers.
+    drivers: Mutex<Vec<JoinHandle<()>>>,
     shims: Mutex<HashMap<HostId, JoinHandle<()>>>,
     /// Serializes shim creation, removal and shutdown so two judges cannot orphan a socket.
     add_peer_lock: tokio::sync::Mutex<()>,
@@ -1790,10 +1795,12 @@ impl RelayPaths {
             network: watch::channel(NetworkChange::default()).0,
             carry: carry::Budget::new(slots.len()),
             fallback,
+            https_registrations: connection::HttpsRegistrations::default(),
             live: slots.iter().map(|_| RwLock::new(None)).collect(),
             relays: slots,
             desired: RwLock::new(relays),
-            list_revision: AtomicU64::new(0),
+            list_revision: watch::channel(0).0,
+            stage_traffic: connection::StageTraffic::default(),
             slot_changed: tokio::sync::Notify::new(),
             peers: RwLock::new(HashMap::new()),
             events,
@@ -1809,7 +1816,7 @@ impl RelayPaths {
         drivers.push(tokio::spawn(watch_slots(shared.clone())));
         Self {
             shared,
-            drivers,
+            drivers: Mutex::new(drivers),
             shims: Mutex::new(HashMap::new()),
             add_peer_lock: tokio::sync::Mutex::new(()),
             stopped: AtomicBool::new(false),
@@ -1819,7 +1826,9 @@ impl RelayPaths {
     /// Apply a new list on the existing drivers and shims without redialing live carriers.
     pub fn replace_relays(&self, relays: Vec<RelaySpec>) {
         *write(&self.shared.desired) = relays;
-        self.shared.list_revision.fetch_add(1, Ordering::Release);
+        self.shared
+            .list_revision
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
         self.shared.slot_changed.notify_one();
     }
 
@@ -2028,22 +2037,24 @@ impl RelayPaths {
     /// An old reader releases the queue when its relay paths shut down.
     #[must_use]
     pub fn with_retained_direct_probes(
-        mut self,
+        self,
         probes: DirectProbes,
         answers: Arc<tokio::sync::Mutex<mpsc::Receiver<Answer>>>,
     ) -> Self {
         if self.shared.probes.set(probes.clone()).is_err() {
             return self;
         }
-        self.drivers.push(tokio::spawn(direct_rounds(
+        let mut drivers = lock(&self.drivers);
+        drivers.push(tokio::spawn(direct_rounds(
             self.shared.clone(),
             probes.clone(),
         )));
-        self.drivers.push(tokio::spawn(direct_answers(
+        drivers.push(tokio::spawn(direct_answers(
             self.shared.clone(),
             probes,
             answers,
         )));
+        drop(drivers);
         self
     }
 
@@ -2106,12 +2117,12 @@ impl RelayPaths {
     /// A sleep notice leaves both paths alone.
     #[must_use]
     pub fn with_network_changes(
-        mut self,
+        self,
         changes: &infraternal_plugin_api::network_change::NetworkChanges,
     ) -> Self {
         let shared = self.shared.clone();
         let mut receiver = changes.subscribe();
-        self.drivers.push(tokio::spawn(async move {
+        lock(&self.drivers).push(tokio::spawn(async move {
             while let Some(event) = receiver.recv().await {
                 if event.kind.is_recovery_trigger() {
                     let woke = matches!(
@@ -2365,8 +2376,12 @@ impl RelayPaths {
     pub async fn shutdown(&self, restore_direct: bool) {
         let _serial = self.add_peer_lock.lock().await;
         self.stopped.store(true, Ordering::Release);
-        for task in &self.drivers {
+        let drivers = std::mem::take(&mut *lock(&self.drivers));
+        for task in &drivers {
             task.abort();
+        }
+        for task in drivers {
+            let _ = task.await;
         }
         for (_, task) in lock(&self.shims).drain() {
             task.abort();
@@ -2401,8 +2416,12 @@ impl RelayPaths {
             }
         }
         for slot in &self.shared.live {
-            if let Some(live) = write(slot).take() {
+            let live = write(slot).take();
+            if let Some(live) = live {
                 live.client.close();
+                if let Session::Tcp(client) = &live.client {
+                    client.wait_closed().await;
+                }
             }
         }
         if let Some(quic) = &self.shared.quic {
@@ -2415,7 +2434,7 @@ impl RelayPaths {
 
 impl Drop for RelayPaths {
     fn drop(&mut self) {
-        for task in &self.drivers {
+        for task in lock(&self.drivers).iter() {
             task.abort();
         }
         for (_, task) in lock(&self.shims).drain() {
@@ -2435,7 +2454,7 @@ async fn watch_slots(shared: Arc<Shared>) {
     loop {
         shared.slot_changed.notified().await;
         let changed = reconcile_slots(&shared);
-        let revision = shared.list_revision.load(Ordering::Acquire);
+        let revision = *shared.list_revision.borrow();
         if changed || revision != reported {
             reported = revision;
             if shared.events.send(Event::CarriersChanged).await.is_err() {
@@ -2451,9 +2470,11 @@ fn reconcile_slots(shared: &Shared) -> bool {
     let peers = read(&shared.peers);
     let mut states: Vec<_> = peers.values().map(|peer| lock(&peer.state)).collect();
     let mut protected = [false; MAX_CONNECTED_RELAYS];
+    let mut proven = [false; MAX_CONNECTED_RELAYS];
     for state in &states {
         if let Some((slot, _)) = state.active {
             protected[slot] = true;
+            proven[slot] |= state.handoff_from.is_none();
         }
         if let Some(slot) = state.handoff_from {
             protected[slot] = true;
@@ -2464,7 +2485,14 @@ fn reconcile_slots(shared: &Shared) -> bool {
         .iter()
         .map(|slot| slot.borrow().clone())
         .collect();
-    let next = slots::reconcile(&current, &desired, &protected, shared.fallback.is_some());
+    let mut next = slots::reconcile(&current, &desired, &protected, shared.fallback.is_some());
+    for (target, proven) in next.iter_mut().zip(proven) {
+        if let Some(target) = target
+            && proven
+        {
+            target.staged = false;
+        }
+    }
     let standbys: Arc<[Option<usize>]> = next
         .iter()
         .map(|target| target.as_ref().and_then(|target| target.standby_for))
@@ -2533,6 +2561,11 @@ async fn outbound(shared: Arc<Shared>, peer: Arc<Peer>) {
         if peer.socket.try_recv(&mut buffer).is_err() {
             continue;
         }
+        // Only real tunnel data may wake a staged carrier.
+        let carries_data = direct_probe::is_traffic(&buffer[wire::HEADER..]);
+        if carries_data {
+            shared.stage_traffic.wake(shared.epoch);
+        }
         let Some((live, id)) = read(&peer.active)
             .clone()
             .or_else(|| standby_link(&shared, &peer))
@@ -2541,8 +2574,6 @@ async fn outbound(shared: Arc<Shared>, peer: Arc<Peer>) {
             continue;
         };
         buffer[..wire::HEADER].copy_from_slice(&id.0.to_be_bytes());
-        // Whether this packet is data worth a probe round, decided before the buffer is sent.
-        let carries_data = direct_probe::is_traffic(&buffer[wire::HEADER..]);
         match live.client.send_datagram(buffer.freeze()) {
             Ok(()) => {
                 shared.counters.sent.fetch_add(1, Ordering::Relaxed);
@@ -4484,6 +4515,7 @@ mod relay_identity_refresh_tests {
                     name: "r.example.org".into(),
                 },
                 standby_for: None,
+                staged: false,
             },
         ));
         *write(&shim.active) = Some((live, infraternal_plugin_relay::wire::LinkId(1)));

@@ -9,9 +9,10 @@
 //!   connections, and each connection also ends when its leaf expires (`relay::Relay`). A
 //!   renewed leaf is swapped in for new handshakes without a restart. The key stays in
 //!   memory only: the role lives as long as the coordinator keeps sending it.
-//! - **The relay paths** (D402 Q2, D285): one [`RelayPaths`] for the listed relays, keyed by
-//!   the relays' names and addresses and the host leaf, started only once a pair needs a relay
-//!   (see [`begin_paths`]), so a node whose pairs all go direct holds no relay connection.
+//! - **The relay paths** (D402 Q2, D285): one [`RelayPaths`] starts when a pair first needs a
+//!   relay (see [`begin_paths`]). Lists reconcile the same slots and shims. Withdrawal,
+//!   mesh shutdown and identity changes retire the pool before startup may open another.
+//!   A node whose pairs all go direct holds no relay connection.
 //!   After a complete configuration,
 //!   every peer this node may exchange packets with gets one deadline [`GRACE`] after its
 //!   configuration was installed. A pair with no `WireGuard` handshake since then is relayed
@@ -191,6 +192,10 @@ struct State {
     pending_relays: Option<Vec<RelayEntry>>,
     role: Option<Role>,
     paths: Option<Paths>,
+    /// A mesh-down pool that must finish closing before any new drivers can start.
+    retiring_paths: Option<Arc<RelayPaths>>,
+    /// Serializes carrier shutdown and creation across all generations of this node.
+    pool_lifecycle: Arc<tokio::sync::Mutex<()>>,
     /// Relay requests and their shim registrations, keyed by installed peer.
     recovery: BTreeMap<NodeId, Recovery>,
     schedule: Schedule,
@@ -200,7 +205,7 @@ struct State {
     attaching: BTreeMap<NodeId, u64>,
     #[cfg(target_os = "linux")]
     wake_sender: Option<tokio::sync::broadcast::Sender<infraternal_protocol::RelayWake>>,
-    /// A changed list or identity needs to replace running or starting paths.
+    /// The list changed and needs reconciliation on the current pool.
     starting: bool,
     /// A committed mesh key requires new pair tokens and shims.
     reidentify: bool,
@@ -681,7 +686,10 @@ impl RelayManager {
         } else {
             Vec::new()
         };
-        if state.paths.is_none() || state.relays.is_empty() {
+        let has_pool = state.paths.is_some()
+            || state.paths_starting.is_some()
+            || state.retiring_paths.is_some();
+        if !has_pool || state.relays.is_empty() {
             persist_list(&mut state);
         }
         drop(state);
@@ -696,7 +704,7 @@ impl RelayManager {
     pub(super) fn mesh_down(&self) {
         #[cfg(target_os = "linux")]
         lock(&self.monitor).take();
-        let paths = {
+        let retire = {
             let mut state = lock(&self.state);
             state.paths_generation = state.paths_generation.wrapping_add(1);
             state.paths_starting = None;
@@ -712,10 +720,16 @@ impl RelayManager {
                     state.pending_relays = Some(relays);
                 }
             }
-            state.paths.take().map(|paths| paths.running)
+            if let Some(paths) = state.paths.take() {
+                state.retiring_paths = Some(paths.running);
+            }
+            state.retiring_paths.is_some()
         };
-        if let Some(paths) = paths {
-            self.spawn(async move { paths.shutdown(false).await });
+        if retire {
+            let state = self.state.clone();
+            self.spawn(async move {
+                let _serial = pool_turn(&state).await;
+            });
         }
     }
 
@@ -865,8 +879,7 @@ impl RelayManager {
             .ok()
     }
 
-    /// Start (or replace) the relay paths in the background, when they are needed: names
-    /// resolve and the host leaf is read there, never under the plugin lock.
+    /// Start or reconcile the pool in the background. Relay names resolve outside the plugin lock.
     fn start_paths(&self) {
         if let Some(start) = begin_paths(&self.state) {
             self.spawn(run_paths(self.owner.clone(), self.state.clone(), start));
@@ -1095,11 +1108,9 @@ fn persist_list(state: &mut State) {
 
 /// Whether the relay paths should start now, and with what.
 ///
-/// They start only once some pair requests a relay, and are replaced
-/// when the list changed while they run. A node whose pairs all go direct never connects to
-/// a relay, so it pays no keep-alive wakeups (D81); the first relayed pair waits one QUIC
-/// handshake more after its 5.5 s deadline. The slow-keep-alive home relay (D402 Q5) replaces
-/// this in slice 1b.
+/// The pool starts when a pair first requests a relay. Ordinary list changes reuse it.
+/// Withdrawal and identity changes close it. A node whose pairs stay direct skips relay
+/// keepalives (D81), and its first relayed pair waits for a QUIC handshake after install grace.
 fn begin_paths(state: &Arc<Mutex<State>>) -> Option<PathsStart> {
     let credentials = CREDENTIALS
         .get()
@@ -1117,8 +1128,19 @@ fn start_paths_now(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>) {
     }
 }
 
-/// Start the relay paths for `start.relays`, replacing running ones, then move every pair
-/// that wants a relay onto them.
+/// Take the node's next pool transition and shut down any pending mesh-down pool first.
+async fn pool_turn(state: &Mutex<State>) -> tokio::sync::OwnedMutexGuard<()> {
+    let lifecycle = lock(state).pool_lifecycle.clone();
+    let serial = lifecycle.lock_owned().await;
+    let retiring = lock(state).retiring_paths.take();
+    if let Some(paths) = retiring {
+        paths.shutdown(false).await;
+    }
+    serial
+}
+
+/// Reconcile a live pool in place. An identity rebuild or withdrawal shuts it down before
+/// another pool can start.
 async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: PathsStart) {
     let PathsStart {
         relays,
@@ -1157,6 +1179,8 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
             return;
         }
     }
+    let specs = resolve(&relays).await;
+    let _serial = pool_turn(&state).await;
     if relays.is_empty() {
         let old = {
             let mut state = lock(&state);
@@ -1172,7 +1196,6 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
     }
     // Keep the live paths and their registrations through resolution and setup. A failed
     // replacement leaves both the engine endpoint and the manager's path state usable.
-    let specs = resolve(&relays).await;
     if specs.is_empty() {
         tracing::warn!("relay: no transport is reachable for the listed relays");
         return;
@@ -1197,7 +1220,21 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
     if let Some(old) = old_identity {
         old.running.shutdown(false).await;
     }
-    let network_changes = lock(&state).network_changes.clone();
+    let fallback = credentials()
+        .ok()
+        .and_then(|host| host.websocket)
+        .map(|open| TcpFallback {
+            open,
+            credentials: {
+                let credentials = credentials.clone();
+                Arc::new(move || credentials()?.credentials().try_into())
+            },
+        });
+    let client_config = move || {
+        credentials()
+            .map(HostLeaf::credentials)
+            .and_then(infraternal_plugin_relay::tls::client_config)
+    };
     let started = {
         let mut owner = lock(&owner);
         if !lock(&state).matches_start(generation, &relays) {
@@ -1209,70 +1246,44 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
         let (Ok(secret), Some(port)) = (node_pair_secret(node), node.listen_port()) else {
             return;
         };
+        // Check the generation and publish the pool in one turn before its drivers
+        // can outlive this generation. The lifecycle guard already retired its predecessor.
+        let mut locked = lock(&state);
+        if locked.paths_generation != generation {
+            return;
+        }
         let probes = node.direct_probes().and_then(|(probes, answers)| {
-            let mut state = lock(&state);
             if let Some(answers) = answers {
-                state.direct_answers = Some(Arc::new(tokio::sync::Mutex::new(answers)));
+                locked.direct_answers = Some(Arc::new(tokio::sync::Mutex::new(answers)));
             }
-            state
+            locked
                 .direct_answers
                 .clone()
                 .map(|answers| (probes, answers))
         });
         let (events, queue) = tokio::sync::mpsc::channel(256);
-        let fallback = credentials()
-            .ok()
-            .and_then(|host| host.websocket)
-            .map(|open| TcpFallback {
-                open,
-                credentials: {
-                    let credentials = credentials.clone();
-                    Arc::new(move || credentials()?.credentials().try_into())
-                },
-            });
-        let source = credentials.clone();
-        let client_config = move || {
-            source()
-                .map(HostLeaf::credentials)
-                .and_then(infraternal_plugin_relay::tls::client_config)
-        };
         RelayPaths::start_with_fallback(secret, port, specs, client_config, fallback, events)
             .map(|paths| match probes {
                 Some((probes, answers)) => paths.with_retained_direct_probes(probes, answers),
                 _ => paths,
             })
-            .map(|paths| match network_changes.as_ref() {
+            .map(|paths| match locked.network_changes.as_ref() {
                 Some(changes) => paths.with_network_changes(changes),
                 None => paths,
             })
-            .map(|paths| (paths, queue))
+            .map(|paths| {
+                locked.resolved_relays = relays;
+                locked.paths = Some(Paths {
+                    running: Arc::new(paths),
+                    generation,
+                });
+                (queue, take_rejudges(&mut locked))
+            })
     };
-    let Ok((paths, mut queue)) = started else {
+    let Ok((mut queue, rejudge)) = started else {
         tracing::warn!("relay: the relay paths could not start");
         return;
     };
-    let paths = Arc::new(paths);
-    let installed = {
-        let mut locked = lock(&state);
-        if locked.matches_start(generation, &relays) {
-            locked.resolved_relays = relays;
-            let old = locked.paths.replace(Paths {
-                running: paths.clone(),
-                generation,
-            });
-            Some((old, take_rejudges(&mut locked)))
-        } else {
-            None
-        }
-    };
-    // A newer start began meanwhile: it owns the paths, so these close again.
-    let Some((old, rejudge)) = installed else {
-        paths.shutdown(false).await;
-        return;
-    };
-    if let Some(old) = old {
-        old.running.shutdown(false).await;
-    }
     for (node, pair_generation, _) in rejudge {
         let owner = owner.clone();
         let state = state.clone();
@@ -2046,6 +2057,33 @@ mod stale_relay_path_review_tests {
         record_registration(&paths, &state, node, 9, local).await;
         assert!(!paths.has_registered_peer_for_test(host));
         paths.shutdown(false).await;
+    }
+
+    /// The next pool turn waits for teardown and sees the old shims gone.
+    #[tokio::test]
+    async fn a_new_pool_cannot_start_during_retirement() {
+        let host = label(NodeId(5));
+        let paths = idle_paths(host);
+        let mut updater = TestUpdater;
+        paths
+            .relay_with_endpoint(&mut updater, host, &test_peer(3))
+            .await
+            .unwrap();
+        let state = Mutex::new(State::default());
+        let original = pool_turn(&state).await;
+        lock(&state).retiring_paths = Some(paths.clone());
+
+        let next = pool_turn(&state);
+        tokio::pin!(next);
+        tokio::select! {
+            biased;
+            _ = &mut next => panic!("pool creation overlapped retirement"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(paths.has_registered_peer_for_test(host));
+        drop(original);
+        let _next = next.await;
+        assert!(!paths.has_registered_peer_for_test(host));
     }
 
     /// Unresolvable or IPv6-only entries in the first four slots do not starve later IPv4 relays.

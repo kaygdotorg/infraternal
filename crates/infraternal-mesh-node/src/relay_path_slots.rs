@@ -10,6 +10,8 @@ pub(super) struct Target {
     pub(super) spec: RelaySpec,
     /// Initial QUIC slot when this target is its HTTPS standby.
     pub(super) standby_for: Option<usize>,
+    /// A candidate added while a pair still depends on an older carrier.
+    pub(super) staged: bool,
 }
 
 /// The configured target for a carrier. An empty slot keeps its driver parked.
@@ -33,6 +35,7 @@ fn targets(relays: &[RelaySpec], fallback: bool) -> Vec<Target> {
         .map(|spec| Target {
             spec: spec.clone(),
             standby_for: None,
+            staged: false,
         })
         .collect();
     if fallback {
@@ -49,6 +52,7 @@ fn targets(relays: &[RelaySpec], fallback: bool) -> Vec<Target> {
                         name: targets[index].spec.name.clone(),
                     },
                     standby_for: Some(index),
+                    staged: false,
                 });
             }
         }
@@ -83,6 +87,9 @@ pub(super) fn reconcile(
     fallback: bool,
 ) -> Vec<Option<Target>> {
     let mut current = current.to_vec();
+    let stage_new = current.iter().zip(protected).any(|(slot, protected)| {
+        *protected && slot.as_ref().is_some_and(|old| !allowed(old, desired))
+    });
     let targets = targets(desired, fallback);
     for (index, slot) in current.iter_mut().enumerate() {
         if !protected[index]
@@ -93,9 +100,19 @@ pub(super) fn reconcile(
             *slot = None;
         }
     }
-    let mut mapped = Vec::new();
+    let mut mapped: Vec<Option<usize>> = Vec::new();
     for target in targets {
         let standby_for = target.standby_for.and_then(|primary| mapped[primary]);
+        // A retained primary from a full list already owns HTTPS fallback. Moving that
+        // registration to a spare slot would disconnect any pair using it.
+        if let Some(primary) = standby_for
+            && current[primary]
+                .as_ref()
+                .is_some_and(|owner| owner.spec.websocket)
+        {
+            mapped.push(Some(primary));
+            continue;
+        }
         let existing = current
             .iter()
             .position(|slot| slot.as_ref().is_some_and(|old| matches(old, &target)));
@@ -107,6 +124,7 @@ pub(super) fn reconcile(
                 None => {
                     *slot = Some(Target {
                         standby_for,
+                        staged: stage_new,
                         ..target
                     });
                 }
@@ -145,6 +163,23 @@ mod tests {
             reconcile(&current, &[new], &[true, false, false, false], true),
             current
         );
+    }
+
+    /// Shrinking a full pool keeps the existing inline HTTPS registration as the only owner.
+    #[test]
+    fn shrinking_a_full_pool_reuses_its_inline_https_carrier() {
+        let dual = RelaySpec {
+            websocket: true,
+            ..relay("a", 1)
+        };
+        let full = [dual.clone(), relay("b", 2), relay("c", 3), relay("d", 4)];
+        let current: Vec<_> = initial(&full, true)
+            .iter()
+            .map(|slot| slot.borrow().clone())
+            .collect();
+        let next = reconcile(&current, &[dual], &[true, false, false, false], true);
+        assert_eq!(next[0], current[0]);
+        assert_eq!(next.iter().flatten().count(), 1);
     }
 
     /// Even a completely different list waits when all four carriers still carry pairs.

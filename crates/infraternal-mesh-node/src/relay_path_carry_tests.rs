@@ -609,6 +609,7 @@ async fn many_peers_fixture(
     let target = slots::Target {
         spec: spec.clone(),
         standby_for: None,
+        staged: false,
     };
     let live = Arc::new(Live::new(
         0,
@@ -671,9 +672,11 @@ async fn many_peers_fixture(
         network: watch::channel(NetworkChange::default()).0,
         carry: carry::Budget::new(1),
         fallback: None,
+        https_registrations: connection::HttpsRegistrations::default(),
         relays: vec![watch::channel(Some(target)).0],
         desired: RwLock::new(vec![spec]),
-        list_revision: AtomicU64::new(0),
+        list_revision: watch::channel(0).0,
+        stage_traffic: connection::StageTraffic::default(),
         slot_changed: tokio::sync::Notify::new(),
         live: vec![RwLock::new(Some(live.clone()))],
         peers: RwLock::new(peers),
