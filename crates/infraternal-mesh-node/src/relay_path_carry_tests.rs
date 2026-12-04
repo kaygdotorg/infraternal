@@ -842,7 +842,7 @@ async fn release_ends_every_engine_write_of_the_old_registration() {
     publish(shared, &old, true).await;
     request_everywhere(shared, &old).await;
     assert_eq!(pair.ends[0].recorder.rehandshakes(), before);
-    assert_eq!(lock(&old.state).requested, vec![false]);
+    assert_eq!(lock(&old.state).requested, vec![false; shared.relays.len()]);
     pair.close().await;
 }
 
