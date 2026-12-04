@@ -536,8 +536,12 @@ mod tests {
                     panic!("{} must carry its shared hosted definition", path.join(" "))
                 });
             assert_eq!(hosted.id, action_id);
-            // D333: inside its scope a key needs no further tap, removal included.
-            assert!(!hosted.fresh_passkey, "{action_id}");
+            // D427 binds host removal to an exact tap. Ordinary scoped calls keep D333.
+            assert_eq!(
+                hosted.fresh_passkey,
+                action_id == "remote.host.remove",
+                "{action_id}"
+            );
         }
 
         let matches = build(&registry)

@@ -63,6 +63,27 @@ const PRUNE_INTERVAL_SECONDS: i64 = 3600;
 /// When this process last pruned the action audit.
 static LAST_PRUNE: AtomicI64 = AtomicI64::new(i64::MIN);
 
+/// A governed action on the server machine may require its current owner.
+pub(crate) struct OwnerGrant;
+
+impl Grant for OwnerGrant {
+    fn held<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'static, Sqlite>,
+        person: &'a str,
+    ) -> infraternal_plugin_api::Operation<'a, Result<bool, Refusal>> {
+        Box::pin(async move {
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1 AND removed_at IS NULL)",
+            )
+            .bind(person)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(unavailable)
+        })
+    }
+}
+
 /// Whether a local caller with kernel uid `peer` is the local operator of a server whose process
 /// runs as `server` (D400): root, or the server's own account. Nobody else.
 #[must_use]
@@ -71,6 +92,13 @@ pub fn caller_allowed(peer: u32, server: u32) -> bool {
 }
 
 /// Who an adapter authenticated. Each variant carries only what the check reads again.
+#[cfg_attr(
+    test,
+    allow(
+        clippy::large_enum_variant,
+        reason = "Auth's test-only clocks add size without affecting production callers"
+    )
+)]
 #[derive(Clone)]
 pub(crate) enum Caller {
     /// A process on the server machine, identified by the kernel's peer credentials.
@@ -226,35 +254,96 @@ impl Gate {
                 }))
             }
             Err(refusal) => {
-                let _ = self.refusal.set(refusal);
                 // The commit also keeps the tombstone the key check writes for an expired key.
-                self.count(
-                    &mut tx,
-                    &call.action,
-                    self.caller.person(),
-                    call.target.as_deref(),
-                    ("denied", refusal.code()),
-                    now,
-                )
-                .await
-                .map_err(unavailable)?;
-                tx.commit().await.map_err(unavailable)?;
-                self.log(
-                    &call.action,
-                    self.caller.person(),
-                    call.target.as_deref(),
-                    ("denied", refusal.code()),
-                );
-                prune_if_due(&self.pool, now).await;
+                self.record_refusal(tx, &call.action, call.target.as_deref(), refusal, now)
+                    .await?;
                 Err(refusal)
             }
         }
+    }
+
+    /// Commit and log a denied attempt through the same audit path for every caller.
+    async fn record_refusal(
+        &self,
+        mut tx: Transaction<'static, Sqlite>,
+        action: &ActionDef,
+        target: Option<&str>,
+        refusal: Refusal,
+        now: i64,
+    ) -> Result<(), Refusal> {
+        let _ = self.refusal.set(refusal);
+        let person = self.caller.person();
+        let outcome = ("denied", refusal.code());
+        self.count(&mut tx, action, person, target, outcome, now)
+            .await
+            .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        self.log(action, person, target, outcome);
+        prune_if_due(&self.pool, now).await;
+        Ok(())
     }
 
     /// Window shared by browser admission and every commit recheck. J1576 supplies the
     /// running Auth's configured duration here when it lands.
     const fn admin_window_seconds() -> i64 {
         ADMIN_WINDOW_SECONDS
+    }
+
+    /// Record a Publish removal denial for a native Console session, which cannot renew
+    /// the web passkey window. Return true once the denial is on record.
+    ///
+    /// # Errors
+    /// Returns [`Refusal::Unavailable`] on a database error.
+    pub(crate) async fn refuse_native_console_unpublish(
+        &self,
+        action: &ActionDef,
+        target: &str,
+    ) -> Result<bool, Refusal> {
+        let Caller::Session { person, token_hash } = &self.caller else {
+            return Ok(false);
+        };
+        let native: Option<i64> = sqlx::query_scalar(
+            "SELECT native_console FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1",
+        )
+        .bind(token_hash)
+        .bind(person)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        if native != Some(1) {
+            return Ok(false);
+        }
+        let now = now()?;
+        let tx = begin_immediate(&self.pool).await.map_err(unavailable)?;
+        self.record_refusal(tx, action, Some(target), Refusal::NotPermitted, now)
+            .await?;
+        Ok(true)
+    }
+
+    /// Return the session's remaining admin-window deadline in Unix seconds for memory-only
+    /// rechecks after durable admission.
+    ///
+    /// # Errors
+    /// Returns [`Refusal::NotPermitted`] when the session is gone or not a browser session, or
+    /// [`Refusal::Unavailable`] on a database error.
+    pub(crate) async fn session_window_deadline(&self) -> Result<i64, Refusal> {
+        let Caller::Session { person, token_hash } = &self.caller else {
+            return Err(Refusal::NotPermitted);
+        };
+        let row: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT fresh, expires FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1",
+        )
+        .bind(token_hash)
+        .bind(person)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        let Some((fresh, expires)) = row else {
+            return Err(Refusal::NotPermitted);
+        };
+        Ok(fresh
+            .saturating_add(Self::admin_window_seconds())
+            .min(expires))
     }
 
     /// The check itself, inside the caller's writer transaction. Returns the account the call
@@ -561,6 +650,10 @@ impl Admission for Admitted {
             .target
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target);
+    }
+
+    fn note_refusal(&self, refusal: Refusal) {
+        let _ = self.note::<()>(Err(refusal));
     }
 
     fn recheck<'a>(&'a self, grant: &'a dyn Grant) -> Operation<'a, Result<(), Refusal>> {

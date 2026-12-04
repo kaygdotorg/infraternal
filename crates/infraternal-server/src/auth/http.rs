@@ -1,6 +1,4 @@
 //! Same-origin HTTP adapter. Cookies are capabilities; mutation requests require the pinned Origin.
-#[cfg(feature = "remote")]
-use super::people_command::PeopleCommands;
 #[cfg(feature = "secrets")]
 use super::secrets_unlock::{self, SecretsUnlock};
 use super::{Auth, Error, Wrap, device_approval::ApprovalTarget};
@@ -44,7 +42,7 @@ pub(crate) fn router_with_invitation_issuer(
         auth,
         invitation_issuer,
         people_removal: None,
-        people_commands: PeopleCommands::default(),
+        host_removal: None,
         #[cfg(feature = "secrets")]
         unlock: SecretsUnlock::default(),
     })
@@ -58,6 +56,7 @@ pub(crate) fn runtime_router(
     store: crate::enrollment::EnrollmentStore,
     agent: crate::embedded::EmbeddedAgent,
     hosts: crate::remote_runtime::RemoteHosts,
+    host_removal: Option<crate::remote_removal::Removal>,
 ) -> Router {
     router_with_state(HttpState {
         auth,
@@ -65,7 +64,7 @@ pub(crate) fn runtime_router(
         people_removal: Some(super::people_removal::PeopleRemoval::new(
             store, agent, hosts,
         )),
-        people_commands: PeopleCommands::default(),
+        host_removal,
         #[cfg(feature = "secrets")]
         unlock: SecretsUnlock::default(),
     })
@@ -79,8 +78,9 @@ struct HttpState {
     invitation_issuer: Option<crate::remote_http::InvitationIssuer>,
     #[cfg(feature = "remote")]
     people_removal: Option<super::people_removal::PeopleRemoval>,
+    /// Executes the exact host removal claimed during the shared approval finish.
     #[cfg(feature = "remote")]
-    people_commands: PeopleCommands,
+    host_removal: Option<crate::remote_removal::Removal>,
     /// Open QR unlock requests (#609).
     #[cfg(feature = "secrets")]
     unlock: SecretsUnlock,
@@ -96,7 +96,7 @@ impl HttpState {
             #[cfg(feature = "remote")]
             people_removal: None,
             #[cfg(feature = "remote")]
-            people_commands: PeopleCommands::default(),
+            host_removal: None,
             #[cfg(feature = "secrets")]
             unlock: SecretsUnlock::default(),
         }
@@ -199,6 +199,26 @@ struct UnlockApproval {
 #[serde(deny_unknown_fields)]
 struct Token {
     token: String,
+}
+
+/// The original key can wait for a change to its exact approval request.
+#[cfg(feature = "remote")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalPoll {
+    token: String,
+    #[serde(default)]
+    wait: bool,
+}
+
+/// Passkey proof for the shared ceremony started for one action request.
+#[cfg(feature = "remote")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FinishActionApproval {
+    token: String,
+    ceremony: String,
+    proof: Value,
 }
 
 /// Reserve one place. Missing role means Member.
@@ -678,26 +698,105 @@ async fn execute(
                 .as_ref()
                 .ok_or(Error::RemoteUnavailable)?;
             let key = command_bearer(headers)?;
-            state
-                .people_commands
-                .start(auth, key, body(value)?, now)
-                .await?
+            let challenge = auth
+                .action_approvals
+                .start_from(
+                    auth,
+                    key,
+                    body(value)?,
+                    super::people_command::ApprovalSource {
+                        address: (!source.is_unspecified()).then_some(source),
+                        surface: infraternal_plugin_api::authority::Surface::reported(
+                            headers
+                                .get(infraternal_plugin_api::authority::SURFACE_HEADER)
+                                .and_then(|value| value.to_str().ok()),
+                        ),
+                    },
+                    now,
+                )
+                .await?;
+            return Ok((StatusCode::PRECONDITION_REQUIRED, Json(challenge)).into_response());
         }
         #[cfg(feature = "remote")]
         "people-command-result" => {
             let key = command_bearer(headers)?;
+            let b: ApprovalPoll = body(value)?;
+            if b.wait {
+                auth.action_approvals
+                    .wait_for_result(auth, key, &b.token, false, now)
+                    .await?
+            } else {
+                auth.action_approvals
+                    .result(auth, key, &b.token, now)
+                    .await?
+            }
+        }
+        #[cfg(feature = "remote")]
+        "action-approval-refuse" => {
             let b: Token = body(value)?;
-            state
-                .people_commands
-                .result(auth, key, &b.token, now)
+            auth.action_approvals
+                .refuse(auth, cookie(headers)?, &b.token, now)
+                .await?;
+            json!({"state":"refused"})
+        }
+        #[cfg(feature = "remote")]
+        "action-approval-result" => {
+            let b: ApprovalPoll = body(value)?;
+            if !headers.contains_key(header::AUTHORIZATION) {
+                let token = cookie(headers)?;
+                if b.wait {
+                    auth.action_approvals
+                        .wait_for_browser_host_result(auth, token, &b.token, now)
+                        .await?
+                } else {
+                    auth.action_approvals
+                        .browser_host_result(auth, token, &b.token, now)
+                        .await?
+                }
+            } else if b.wait {
+                let key = command_bearer(headers)?;
+                auth.action_approvals
+                    .wait_for_result(auth, key, &b.token, true, now)
+                    .await?
+            } else {
+                let key = command_bearer(headers)?;
+                auth.action_approvals
+                    .result_scoped(auth, key, &b.token, true, now)
+                    .await?
+            }
+        }
+        #[cfg(feature = "remote")]
+        "people-command-review" | "action-approval-review" => {
+            let b: Token = body(value)?;
+            auth.action_approvals
+                .review(auth, cookie(headers)?, &b.token, now)
                 .await?
         }
         #[cfg(feature = "remote")]
-        "people-command-review" => {
+        "action-approve-start" => {
             let b: Token = body(value)?;
-            state
-                .people_commands
-                .review(auth, cookie(headers)?, &b.token, now)
+            auth.action_approvals
+                .approval_start(auth, cookie(headers)?, &b.token, now)
+                .await?
+        }
+        #[cfg(feature = "remote")]
+        "action-approve-finish" => {
+            let b: FinishActionApproval = body(value)?;
+            let removal = state
+                .people_removal
+                .as_ref()
+                .ok_or(Error::RemoteUnavailable)?;
+            auth.action_approvals
+                .approval_finish(
+                    auth,
+                    removal,
+                    state.host_removal.as_ref(),
+                    cookie(headers)?,
+                    &b.token,
+                    &b.ceremony,
+                    b.proof,
+                    now,
+                )
                 .await?
         }
         #[cfg(feature = "remote")]
@@ -707,8 +806,7 @@ async fn execute(
                 .people_removal
                 .as_ref()
                 .ok_or(Error::RemoteUnavailable)?;
-            state
-                .people_commands
+            auth.action_approvals
                 .approve(auth, removal, cookie(headers)?, &b.token, now)
                 .await?;
             json!({"ok":true})
@@ -1340,18 +1438,22 @@ async fn ingress(
     now: i64,
     session_admitted: bool,
 ) -> super::Result<()> {
-    // CLI approval polling uses its own bearer capability, never a browser cookie.
-    if !matches!(
-        action,
-        "device-start"
-            | "device-redeem"
-            | "people-command-start"
-            | "people-command-result"
-            | "proxy-grant-start"
-            | "proxy-grant-result"
-            | "proxy-grant-revoke"
-            | "proxy-set-role"
-    ) && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(auth.origin())
+    // A browser receipt uses the original session and the installed Origin check.
+    let scoped_receipt =
+        action == "action-approval-result" && headers.contains_key(header::AUTHORIZATION);
+    if !scoped_receipt
+        && !matches!(
+            action,
+            "device-start"
+                | "device-redeem"
+                | "people-command-start"
+                | "people-command-result"
+                | "proxy-grant-start"
+                | "proxy-grant-result"
+                | "proxy-grant-revoke"
+                | "proxy-set-role"
+        )
+        && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(auth.origin())
     {
         return Err(Error::Denied);
     }

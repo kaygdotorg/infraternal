@@ -532,28 +532,75 @@ export async function changePeople<T>(user: string, device: string, action: Extr
   return result;
 }
 
-/** The immutable People request the server associated with a key. */
-export interface PeopleCommandReview {
+/** The immutable action and observed context supplied by the approval route. */
+export interface ActionApprovalReview {
   request: string;
   user_id: string;
+  requester: string;
   device: string;
+  reported_surface: string;
+  observed_source: string | null;
+  user_code: string;
+  expires: number;
   action: {
-    kind: "invite" | "role" | "cancel" | "remove";
-    username: string;
+    kind: "invite" | "role" | "cancel" | "remove" | "remote.host.remove" | "mesh.node.delete";
+    username?: string;
     role?: "admin" | "member";
+    host?: string;
+    host_id?: string;
+    uninstall?: boolean;
+    target?: string | { kind: "manual"; value: string };
+    effect?: string;
   };
 }
 
-/** Read a temporary CLI request using the signed-in browser identity. */
-export function reviewPeopleCommand(token: string): Promise<PeopleCommandReview> {
-  return post("people-command-review", { token });
+/** Read the exact server review using the signed-in browser identity. */
+export function reviewActionApproval(token: string): Promise<ActionApprovalReview> {
+  return post("action-approval-review", { token });
 }
 
-/** Approve just this request, with the passkey for the requesting key's account. */
-export async function approvePeopleCommand(token: string, review: PeopleCommandReview, device: string): Promise<void> {
-  await unlockWithPasskey(device, review.user_id, async () => {
-    await post("people-command-approve", { token });
-  }, { kind: "people.command", request: review.request });
+/** Prepare the one passkey request before the user presses Approve. */
+export function startActionApproval(token: string): Promise<AuthStart> {
+  return post("action-approve-start", { token });
+}
+
+/** Start WebAuthn directly from the click and spend only this request's ceremony. */
+export async function finishActionApproval<T>(token: string, start: AuthStart): Promise<T> {
+  let assertion: Credential | null;
+  try {
+    assertion = await navigator.credentials.get({ publicKey: requestOptions(start.options.publicKey) });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "NotAllowedError") {
+      return cancelActionApproval(token);
+    }
+    throw error;
+  }
+  if (!(assertion instanceof PublicKeyCredential)) return cancelActionApproval(token);
+  return post<T>("action-approve-finish", { token, ceremony: start.ceremony, proof: credentialProof(assertion) });
+}
+
+/** The platform ended the prompt and the server released the untouched approval. */
+export class ActionApprovalCancelled extends AuthError {}
+
+/** Refuse before submitting a proof. A failed finish reply can still refer to a committed action. */
+async function cancelActionApproval(token: string): Promise<never> {
+  await refuseActionApproval(token);
+  throw new ActionApprovalCancelled("Passkey confirmation was cancelled or timed out.");
+}
+
+/** End the pending request without spending a passkey or running its action. */
+export function refuseActionApproval(token: string): Promise<{ state: "refused" }> {
+  return post("action-approval-refuse", { token });
+}
+
+/** Wait for the safe receipt of a managed removal started by this browser session. */
+export function readHostApprovalReceipt(token: string): Promise<{
+  state: string;
+  action: string;
+  target: string;
+  audit_id: number;
+}> {
+  return post("action-approval-result", { token, wait: true });
 }
 
 /** Completes a UV-required passkey login and verifies its DEK envelope locally. */

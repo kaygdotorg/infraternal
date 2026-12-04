@@ -550,7 +550,8 @@ impl EnrollmentStore {
         Ok(())
     }
 
-    /// Persist owner-authorized denial, then wait for durable host acceptance.
+    /// Simulate owner-authorized denial in the isolated Mesh proof fixture.
+    #[cfg(any(test, feature = "mesh-transport-proof"))]
     /// # Errors
     /// Refuses wrong owner, unknown host, invalid time and storage failure.
     pub async fn revoke(&self, owner: &str, host: Uuid, now: i64) -> Result<(), EnrollmentError> {
@@ -574,7 +575,8 @@ impl EnrollmentStore {
         self.commit_revocation(transaction, host, now).await
     }
 
-    /// HTTP authority is rechecked in the serialized intent write, including logout or
+    #[cfg(test)]
+    /// Fixture-only authority is rechecked in the serialized intent write, including logout or
     /// role change racing a request. Cancellation follows authorization, before commit.
     pub(crate) async fn revoke_for_session(
         &self,
@@ -725,6 +727,7 @@ impl EnrollmentStore {
 
     /// Preserve the synchronous revocation contract for callers that require a
     /// durable host receipt. Only this request's watch is retained while offline.
+    #[cfg(any(feature = "ssh", feature = "mesh-transport-proof", test))]
     pub(crate) async fn commit_revocation(
         &self,
         transaction: sqlx::Transaction<'static, sqlx::Sqlite>,
@@ -1107,12 +1110,54 @@ pub(crate) mod tests {
             store.retire_from_installation(&request, 271).await,
             Err(EnrollmentError::Denied)
         ));
-        request.host_id = Uuid::from_u128(43);
+        let other = Uuid::from_u128(43);
+        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootless',1002,100)")
+            .bind(other.as_bytes().as_slice()).execute(&pool).await.unwrap();
+        let other_key = PKey::generate_ed25519().unwrap();
+        let other_public: [u8; 32] = other_key.raw_public_key().unwrap().try_into().unwrap();
+        let other_digest = openssl::sha::sha256(&other_public);
+        let mut other_certificate = certificate(2, 100);
+        other_certificate.public_key = crate::identity_key::IdentityKey::Ed25519(other_public);
+        let invite = store
+            .issue("owner", other, Mode::Rootless, 100, &other_digest)
+            .await
+            .unwrap();
+        store
+            .redeem(
+                invite.secret(),
+                other,
+                Mode::Rootless,
+                100,
+                &other_certificate,
+            )
+            .await
+            .unwrap();
+
+        let mut foreign = Request {
+            host_id: other,
+            fingerprint: request.fingerprint,
+            signed_at: request.signed_at,
+            signature: Vec::new(),
+            unfinished: false,
+        };
+        // The signature is valid for the changed target. The enrolled certificate
+        // still belongs to the first installation and cannot retire the second.
+        foreign.signature = Signer::new_without_digest(&key)
+            .unwrap()
+            .sign_oneshot_to_vec(&transcript(&foreign))
+            .unwrap();
         assert!(matches!(
-            store.retire_from_installation(&request, 150).await,
+            store.retire_from_installation(&foreign, 150).await,
             Err(EnrollmentError::Denied)
         ));
-        request.host_id = host;
+        assert!(store.admit(&[2; 32], 150).await.is_ok());
+        let foreign_intent: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM remote_host_removals WHERE host_id=?)")
+                .bind(other.as_bytes().as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!foreign_intent);
         assert!(store.admit(&[1; 32], 150).await.is_ok());
         store.retire_from_installation(&request, 150).await.unwrap();
         assert!(store.admit(&[1; 32], 150).await.is_err());

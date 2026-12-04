@@ -139,6 +139,7 @@ impl PeopleRemoval {
             now,
         )
         .await?;
+        super::people::finish_command_receipt(&mut tx, command, &target, now).await?;
         let retirement = auth
             .retire_people_ca(&mut tx, &actor, &target, command.is_some(), now)
             .await?;

@@ -84,7 +84,10 @@ impl WeakRuntime {
         self.0.upgrade().map(|inner| PluginRuntime { inner })
     }
 }
+/// Own the loaded server plugins and share their live worker services.
 struct Runtime {
+    #[cfg(all(feature = "mesh", feature = "remote"))]
+    mesh: Option<infraternal_plugin_mesh::api::MeshService>,
     entries: Vec<Arc<Entry>>,
     role: &'static str,
     store: Option<sqlx::SqlitePool>,
@@ -102,11 +105,39 @@ impl Drop for Runtime {
         }
     }
 }
+/// Runtime state, lifecycle epoch, and commit fence for one registered server plugin.
 struct Entry {
     plugin: Arc<dyn Plugin>,
     enabled: AtomicBool,
     epoch: AtomicU64,
     tasks: Mutex<Vec<Arc<Task>>>,
+    #[cfg(all(feature = "mesh", feature = "remote"))]
+    mesh_commit: tokio::sync::RwLock<()>,
+}
+
+/// The Mesh instance that reviewed an approval. Switching Mesh off retires it.
+#[cfg(all(feature = "mesh", feature = "remote"))]
+#[derive(Clone)]
+pub(crate) struct MeshApprovalRuntime {
+    /// The service that publishes changes to the instance's live watchers.
+    pub(crate) service: infraternal_plugin_mesh::api::MeshService,
+    entry: Arc<Entry>,
+    epoch: u64,
+}
+
+#[cfg(all(feature = "mesh", feature = "remote"))]
+impl MeshApprovalRuntime {
+    /// Only the generation that issued the review can delete its member.
+    pub(crate) fn active(&self) -> bool {
+        self.entry.enabled.load(Ordering::Acquire)
+            && self.entry.epoch.load(Ordering::Acquire) == self.epoch
+    }
+
+    /// Order the irreversible commit and its notification against retirement.
+    pub(crate) async fn commit_guard(&self) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+        let guard = self.entry.mesh_commit.read().await;
+        self.active().then_some(guard)
+    }
 }
 // Wake socket lifecycle delivery even when a worker returns, panics or is cancelled.
 struct WorkerWake(watch::Sender<()>);
@@ -235,11 +266,15 @@ impl PluginRuntime {
                     enabled: AtomicBool::new(enabled),
                     epoch: AtomicU64::new(1),
                     tasks: Mutex::new(Vec::new()),
+                    #[cfg(all(feature = "mesh", feature = "remote"))]
+                    mesh_commit: tokio::sync::RwLock::new(()),
                 })
             })
             .collect();
         Self {
             inner: Arc::new(Runtime {
+                #[cfg(all(feature = "mesh", feature = "remote"))]
+                mesh: None,
                 entries,
                 role,
                 store: None,
@@ -248,6 +283,17 @@ impl PluginRuntime {
                 changed: watch::channel(()).0,
             }),
         }
+    }
+    /// Use the Mesh plugin's own service so deletion wakes its live watchers.
+    #[cfg(all(feature = "mesh", feature = "remote"))]
+    pub(crate) fn mesh_approval_runtime(&self) -> Option<MeshApprovalRuntime> {
+        let entry = self.device_mesh_entry()?;
+        let runtime = MeshApprovalRuntime {
+            service: self.inner.mesh.clone()?,
+            entry: entry.clone(),
+            epoch: entry.epoch.load(Ordering::Acquire),
+        };
+        runtime.active().then_some(runtime)
     }
     /// Restore durable switches before sharing a newly constructed runtime.
     ///
@@ -367,6 +413,7 @@ impl PluginRuntime {
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<(), PluginError> {
         self.switch(id, enabled, None).await
     }
+    /// Toggle a plugin's enabled state, fencing active Mesh deletion commits before retiring tasks.
     async fn switch(
         &self,
         id: &str,
@@ -418,6 +465,14 @@ impl PluginRuntime {
             self.persist_setting(id, enabled, host).await?;
         }
         let tasks = {
+            // A deletion holds the reader through commit and publication. Release
+            // this guard before persisting the switch, which may need SQLite's writer.
+            #[cfg(all(feature = "mesh", feature = "remote"))]
+            let _mesh_commit = if id == "mesh" && !enabled {
+                Some(entry.mesh_commit.write().await)
+            } else {
+                None
+            };
             let mut tasks = entry
                 .tasks
                 .lock()
@@ -1443,7 +1498,7 @@ pub(crate) async fn compiled_with_hosts(
                 pool: pool.clone(),
                 hosts: hosts.clone(),
                 #[cfg(feature = "mesh")]
-                mesh: Some(mesh_service),
+                mesh: Some(mesh_service.clone()),
             }),
         )),
         // Append features so existing discovery positions remain stable.
@@ -1460,9 +1515,16 @@ pub(crate) async fn compiled_with_hosts(
             public_origin,
         )),
     ];
-    PluginRuntime::new(plugins, "server")
-        .with_store(pool.clone())
-        .await
+    let runtime = PluginRuntime::new(plugins, "server");
+    #[cfg(all(feature = "mesh", feature = "remote"))]
+    let runtime = {
+        let mut runtime = runtime;
+        Arc::get_mut(&mut runtime.inner)
+            .ok_or(PluginError::RoleUnavailable)?
+            .mesh = Some(mesh_service);
+        runtime
+    };
+    runtime.with_store(pool.clone()).await
 }
 
 #[cfg(test)]

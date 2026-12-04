@@ -273,20 +273,7 @@ pub const ACTIONS: &[ActionDef] = &[
         permission: One("mesh.manage_nodes"),
         effect: Effect::Write,
     },
-    ActionDef {
-        target: infraternal_plugin_api::Target::Node,
-        dry_run: infraternal_plugin_api::DryRun::Required,
-        opens: None,
-        api_scope: None,
-        fresh_passkey: false,
-        id: "mesh.node.delete",
-        summary: "Remove a host",
-        instructions: DESTRUCTIVE,
-        input: infraternal_plugin_api::SchemaRef("NodeIdInput"),
-        output: infraternal_plugin_api::SchemaRef("Revision"),
-        permission: One("mesh.manage_nodes"),
-        effect: Effect::Destructive,
-    },
+    DELETE_NODE,
     ActionDef {
         target: infraternal_plugin_api::Target::Node,
         dry_run: infraternal_plugin_api::DryRun::Unsupported,
@@ -452,6 +439,26 @@ const PUBLISH_WHO: &str = "You need to be the owner or an administrator, or hold
 const PUBLISH_NODE_INPUT: infraternal_plugin_api::SchemaRef = infraternal_plugin_api::SchemaRef(
     r#"{"type":"object","properties":{"node":{"type":"string","minLength":1,"maxLength":253,"description":"Mesh name or node number."}},"required":["node"],"additionalProperties":false}"#,
 );
+
+/// Remove one Mesh member after an exact passkey approval (D427).
+pub const DELETE_NODE: ActionDef = ActionDef {
+    target: infraternal_plugin_api::Target::Node,
+    dry_run: infraternal_plugin_api::DryRun::Required,
+    opens: None,
+    api_scope: None,
+    fresh_passkey: true,
+    id: "mesh.node.delete",
+    summary: "Remove a host",
+    instructions: &[
+        "Sign in to the server.",
+        "Review the affected nodes and access rules.",
+        "Approve this exact removal with your passkey.",
+    ],
+    input: infraternal_plugin_api::SchemaRef("NodeIdInput"),
+    output: infraternal_plugin_api::SchemaRef("Revision"),
+    permission: One("mesh.manage_nodes"),
+    effect: Effect::Destructive,
+};
 
 /// List the mesh nodes that hold the Publish role (#640, D410).
 pub const PUBLISH_LIST: ActionDef = ActionDef {

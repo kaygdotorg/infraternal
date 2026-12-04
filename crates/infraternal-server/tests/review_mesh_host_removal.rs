@@ -1,5 +1,5 @@
 //! Verifies host revocation withdraws public Mesh reach from the production coordinator [134,166], #173.
-#![cfg(all(feature = "remote", feature = "mesh"))]
+#![cfg(feature = "mesh-transport-proof")]
 #![allow(clippy::unwrap_used)]
 
 use infraternal_plugin_mesh::{
@@ -13,6 +13,7 @@ use infraternal_server::enrollment::EnrollmentStore;
 use serde_json::json;
 use sqlx::sqlite::SqlitePoolOptions;
 
+/// Exercise Mesh policy withdrawal with the isolated retirement fixture.
 #[tokio::test]
 async fn revoked_remote_host_is_withdrawn_from_mesh_peer_policy() {
     let pool = SqlitePoolOptions::new()
@@ -65,9 +66,8 @@ async fn revoked_remote_host_is_withdrawn_from_mesh_peer_policy() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    // This is the public production authority transaction. The fresh host
-    // removal ceremony delegates to its same commit_revocation finalizer.
-    // A refused uninstall cannot be trusted to erase the removed node's key.
+    // The proof fixture shares the revocation finalizer with the production
+    // writer. The Mesh policy must withdraw this key before any host reply.
     EnrollmentStore::new(pool.clone())
         .revoke("owner", host, 1_800_000_001)
         .await

@@ -18,6 +18,7 @@ fn addhost_timeline(step: &'static str) {
 }
 use crate::{
     account_sockets::{AccountSlot, AccountSockets, TAKEOVER_WAIT, Viewer},
+    action_authority::{Caller, Gate, OwnerGrant},
     auth::Auth,
     plugins::{Dispatch, PluginRuntime, SocketPlugins},
     stream_close::{
@@ -40,6 +41,7 @@ use axum::{
 };
 use bytes::{Bytes, BytesMut};
 use futures_util::{FutureExt, SinkExt, Stream, StreamExt};
+use infraternal_plugin_api::authority::{ActionCall, ActionError, Surface};
 use infraternal_plugin_api::{ActionDef, Operation, Permission, PluginDescriptor, SocketHost};
 use infraternal_protocol::{
     CLOSE_SESSION_GONE, DecodeError, Frame, MAX_FRAME_LEN, SESSION_GONE_REASON, decode_muxed_frame,
@@ -122,7 +124,13 @@ pub(super) const MAX_SOCKET_BUFFER: usize = MAX_FRAME_LEN + 10;
 const SOCKET_READ_CHUNK: usize = 32 * 1024;
 const MAX_CREDIT: u64 = 8 * 1024 * 1024;
 
-type PendingPluginCall = (u32, Result<Vec<u8>, AgentError>);
+/// Distinguish server-side admission from a failure on the node leg.
+pub(crate) enum BrowserCallError {
+    Agent(AgentError),
+    Governed(&'static str, ActionError),
+}
+/// Result of one in-flight browser plugin call paired with its wire call ID.
+type PendingPluginCall = (u32, Result<Vec<u8>, BrowserCallError>);
 /// Running and waiting plugin calls of one socket (#556).
 type PluginCalls = crate::plugin_calls::PluginCalls<PendingPluginCall>;
 
@@ -352,7 +360,14 @@ impl WebSocketState {
     }
 
     /// Bind this socket to the generic host authority bridge without starting features.
-    pub(crate) fn plugin_socket(self: &Arc<Self>, user: &str, token: &str) -> SocketPlugins {
+    pub(crate) fn plugin_socket(
+        self: &Arc<Self>,
+        user: &str,
+        token: &str,
+        source: Option<std::net::IpAddr>,
+    ) -> SocketPlugins {
+        #[cfg(not(all(feature = "mesh", feature = "remote")))]
+        let _ = source;
         #[cfg(any(test, feature = "native-streams"))]
         let host: Arc<dyn SocketHost> =
             Arc::new_cyclic(|weak: &std::sync::Weak<PluginHost>| PluginHost {
@@ -360,6 +375,8 @@ impl WebSocketState {
                 state: Arc::clone(self),
                 user: user.to_owned(),
                 hash: crate::auth::hash(token),
+                #[cfg(all(feature = "mesh", feature = "remote"))]
+                source,
                 incarnation: crate::auth::session_incarnation(token),
                 token: token.to_owned(),
             });
@@ -368,6 +385,8 @@ impl WebSocketState {
             state: Arc::clone(self),
             user: user.to_owned(),
             hash: crate::auth::hash(token),
+            #[cfg(all(feature = "mesh", feature = "remote"))]
+            source,
             incarnation: crate::auth::session_incarnation(token),
             token: token.to_owned(),
         });
@@ -521,6 +540,7 @@ pub(crate) fn router(state: WebSocketState) -> Router {
 async fn upgrade(
     State(state): State<Arc<WebSocketState>>,
     headers: HeaderMap,
+    source: Option<axum::Extension<crate::runtime::ClientAddress>>,
     ws: WebSocketUpgrade,
 ) -> Response {
     // A new release on trial takes no terminal traffic until the trial commits (#211 S4).
@@ -567,7 +587,16 @@ async fn upgrade(
             let _permit = permit;
             // Held until `run_socket` has marked the connection row inactive, so the freed slot and row go together.
             let viewer = user_slot.viewer();
-            run_socket(socket, state, session.user_id, session_token, owner, viewer).await;
+            run_socket(
+                socket,
+                state,
+                session.user_id,
+                session_token,
+                owner,
+                viewer,
+                source.map(|axum::Extension(source)| source.0),
+            )
+            .await;
             drop(user_slot);
         })
 }
@@ -629,6 +658,7 @@ async fn run_socket(
     session_token: String,
     owner: bool,
     viewer: Arc<Viewer>,
+    client_source: Option<std::net::IpAddr>,
 ) {
     // One absolute budget covers server Hello, authority reads, client Hello and Resume.
     // Starting a fresh five seconds after a slow initial write would retain admission too long.
@@ -772,7 +802,7 @@ async fn run_socket(
     // bounded queue instead of being refused (plugin_calls.rs, #556).
     // Shutdown below aborts and joins every call before releasing socket state.
     let mut pending_plugin_calls = PluginCalls::new();
-    let mut plugins = state.plugin_socket(&user_id, &session_token);
+    let mut plugins = state.plugin_socket(&user_id, &session_token, client_source);
     plugins.set_peer_capabilities(peer_capabilities);
     let mut output_open = true;
     // Welcome certifies that the non-renewing proof lease and initial expiry
@@ -1059,8 +1089,17 @@ async fn run_socket(
                     let Some(Ok((call_id, result))) = plugin_call else { loop_result = Err(()); break; };
                     let (ok, json) = match result {
                         Ok(json) => (true, json),
-                        Err(AgentError::OpenRefused(reason)) => {
+                        Err(BrowserCallError::Agent(AgentError::OpenRefused(reason))) => {
                             let Ok(json) = reason.json() else { break; };
+                            (false, json)
+                        }
+                        Err(BrowserCallError::Governed(action, error)) => {
+                            let reply = if let Some(event) = error.challenge_event(action) {
+                                serde_json::to_vec(&event)
+                            } else {
+                                serde_json::to_vec(&json!({"error":error.message()}))
+                            };
+                            let Ok(json) = reply else { break; };
                             (false, json)
                         }
                         Err(_) => (false, br#"{"error":"action unavailable"}"#.to_vec()),
@@ -2139,6 +2178,87 @@ fn token_hash(token: &[u8; 32]) -> [u8; 32] {
     Sha256::digest(token).into()
 }
 
+/// Check D432 in the caller's task and pass a memory-only dispatch token to the embedded actor.
+/// The node-local CLI still calls its own component directly.
+pub(crate) async fn call_embedded_node(
+    auth: &crate::auth::Auth,
+    user_id: &str,
+    gate: Gate,
+    agent: &EmbeddedAgent,
+    action: ActionDef,
+    input: Vec<u8>,
+) -> Result<Vec<u8>, BrowserCallError> {
+    use crate::embedded::CheckedPublication;
+    use infraternal_plugin_api::publication::{UnpublishRequest, valid_selector};
+
+    let refused = |reason| BrowserCallError::Governed(action.id, ActionError::Refused(reason));
+    let request: UnpublishRequest = serde_json::from_slice(&input).map_err(|_| {
+        BrowserCallError::Governed(
+            action.id,
+            ActionError::Handler("Give a local port or exact published DNS name."),
+        )
+    })?;
+    if !valid_selector(&request.target) {
+        return Err(BrowserCallError::Governed(
+            action.id,
+            ActionError::Handler("Give a local port or exact published DNS name."),
+        ));
+    }
+    let target = request
+        .target
+        .parse::<std::num::NonZeroU16>()
+        .map_or(request.target, |port| port.to_string());
+    if gate
+        .refuse_native_console_unpublish(&action, &target)
+        .await
+        .map_err(refused)?
+    {
+        return Err(BrowserCallError::Governed(
+            action.id,
+            ActionError::Handler("Remove published services from the web app."),
+        ));
+    }
+    // Subscribe before the durable check so any revocation landing during or after
+    // admission is visible to the actor's memory-only guard.
+    let revoked = auth.revocation_events(user_id);
+    let admission = gate
+        .admit(&ActionCall {
+            action,
+            target: Some(target),
+            grant: &OwnerGrant,
+        })
+        .await
+        .map_err(refused)?;
+    let window_deadline = match gate.session_window_deadline().await {
+        Ok(deadline) => deadline,
+        Err(reason) => {
+            admission.note_refusal(reason);
+            admission.finish(Err("publish removal refused")).await;
+            return Err(refused(reason));
+        }
+    };
+    let Ok(now) = crate::runtime::unix_seconds() else {
+        admission.finish(Err("publish removal failed")).await;
+        return Err(BrowserCallError::Agent(AgentError::Unavailable));
+    };
+    let remaining = u64::try_from(window_deadline.saturating_sub(now)).unwrap_or_default();
+    let monotonic_deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(remaining);
+    let checked = CheckedPublication {
+        admission,
+        revoked,
+        window_deadline,
+        monotonic_deadline,
+    };
+    agent
+        .call_with_publication_admission(action.id.to_owned(), input, Some(checked))
+        .await
+        .map_err(|error| match error {
+            AgentError::Governed(reason) => refused(reason),
+            other => BrowserCallError::Agent(other),
+        })
+}
+
 /// Validates one browser frame and routes it without allocating a second terminal payload. A plugin call goes
 /// to `pending_plugin_calls`, which runs it now or queues it behind the busy ones (#556); only a full queue refuses.
 /// `fresh_after_resume` says the socket asked to resume but was welcomed as a fresh connection (#569).
@@ -2241,7 +2361,7 @@ where
                             serde_json::to_vec(&json!({"session_id":session_id,"account":opened.account,"requested_account":opened.requested_account,"fallback":opened.fallback,"note":opened.note}))
                                 .map_err(|_| AgentError::Unavailable)
                         });
-                    (call_id, result)
+                    (call_id, result.map_err(BrowserCallError::Agent))
                 });
                 return Ok(());
             }
@@ -2286,7 +2406,7 @@ where
                 })
                 .await
                 .unwrap_or(Err(AgentError::Unavailable));
-                (call_id, result)
+                (call_id, result.map_err(BrowserCallError::Agent))
             });
             Ok(())
         }
@@ -2295,28 +2415,46 @@ where
             action_id,
             input_json,
         } if stream_id == CONTROL_STREAM => {
-            let action = state.action(action_id);
             // Node-side actions retain their owner-only grant source. Mesh tag roles
             // authorize Mesh operations, never host-wide reads or configuration.
             // A valid unlocked session alone must not forward work to leg B.
-            let authorized = action_id.len() <= 128
+            if action_id.len() <= 128
                 && input_json.len() <= infraternal_plugin_api::MAX_ACTION_BYTES
-                && action.is_some_and(|action| {
+                && let Some(action) = state.action(action_id).filter(|action| {
                     owner
                         && match action.permission {
                             Permission::One(permission) => !permission.is_empty(),
                             Permission::Any(permissions) => !permissions.is_empty(),
                         }
+                })
+                && pending_plugin_calls.has_room()
+            {
+                let gate = (action.id == "proxy.unpublish").then(|| Gate {
+                    pool: state.pool.clone(),
+                    surface: Surface::Web,
+                    caller: Caller::Session {
+                        person: user_id.to_owned(),
+                        token_hash: crate::auth::hash(session_token),
+                    },
+                    refusal: Arc::default(),
                 });
-            if authorized && pending_plugin_calls.has_room() {
+                let auth = state.auth.clone();
+                let person = user_id.to_owned();
                 let agent = state.agent.clone();
-                let action_id = action_id.to_owned();
-                let input_json = input_json.to_vec();
+                let input = input_json.to_vec();
                 pending_plugin_calls.submit(false, async move {
-                    let result =
-                        tokio::time::timeout(BACKEND_TIMEOUT, agent.call(action_id, input_json))
-                            .await
-                            .unwrap_or(Err(AgentError::Unavailable));
+                    let result = tokio::time::timeout(BACKEND_TIMEOUT, async {
+                        if let Some(gate) = gate {
+                            call_embedded_node(&auth, &person, gate, &agent, action, input).await
+                        } else {
+                            agent
+                                .call(action.id.to_owned(), input)
+                                .await
+                                .map_err(BrowserCallError::Agent)
+                        }
+                    })
+                    .await
+                    .unwrap_or(Err(BrowserCallError::Agent(AgentError::Unavailable)));
                     (call_id, result)
                 });
                 return Ok(());
@@ -3925,6 +4063,8 @@ struct PluginHost {
     token: String,
     hash: String,
     incarnation: String,
+    #[cfg(all(feature = "mesh", feature = "remote"))]
+    source: Option<std::net::IpAddr>,
 }
 impl SocketHost for PluginHost {
     fn session_incarnation(&self) -> Option<&str> {
@@ -4020,6 +4160,32 @@ impl SocketHost for PluginHost {
     fn live(&self) -> Operation<'_, bool> {
         Box::pin(session_is_live(&self.state, &self.user, &self.token))
     }
+    #[cfg(all(feature = "mesh", feature = "remote"))]
+    fn request_mesh_member_deletion(
+        &self,
+        node: u64,
+    ) -> Operation<
+        '_,
+        Result<
+            infraternal_plugin_api::authority::ChallengeEvent<'static>,
+            infraternal_plugin_api::authority::Refusal,
+        >,
+    > {
+        Box::pin(async move {
+            use infraternal_plugin_api::authority::Refusal;
+            let mesh = self
+                .state
+                .plugins
+                .mesh_approval_runtime()
+                .ok_or(Refusal::NotPermitted)?;
+            let now = unix_seconds().map_err(|()| Refusal::Unavailable)?;
+            self.state
+                .auth
+                .request_mesh_member_deletion(mesh, &self.token, node, self.source, now)
+                .await
+        })
+    }
+
     fn admit<'a>(
         &'a self,
         call: &'a infraternal_plugin_api::authority::ActionCall<'_>,

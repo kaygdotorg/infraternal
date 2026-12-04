@@ -191,6 +191,7 @@ impl Auth {
             now,
         )
         .await?;
+        finish_command_receipt(&mut tx, command, &id, now).await?;
         #[cfg(feature = "remote")]
         if let Some(retirement) = retirement {
             return super::committed::run(Box::pin(async move {
@@ -279,6 +280,7 @@ impl Auth {
             now,
         )
         .await?;
+        finish_command_receipt(&mut tx, command, &id, now).await?;
         let invite = self.people_invite_link(id, expires, &secret)?;
         tx.commit().await?;
         Ok(invite)
@@ -362,6 +364,7 @@ impl Auth {
             now,
         )
         .await?;
+        finish_command_receipt(&mut tx, command, &id, now).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -440,10 +443,124 @@ async fn places_used(tx: &mut Transaction<'_, Sqlite>, now: i64) -> Result<i64> 
 /// The identity and deadline authenticated by a browser tap for a CLI request.
 #[derive(Clone)]
 pub(super) struct CommandGrant {
+    /// Digest of the request identifier for the receipt lookup.
     pub(super) request: String,
+    /// Digest of the request and its canonical action for the passkey tap.
+    pub(super) binding: String,
+    /// Account holding the scope that requested the change.
     pub(super) person: String,
+    /// Digest of the exact requesting key.
     pub(super) key: String,
+    /// The command name in the action catalogue.
+    pub(super) action: &'static str,
+    /// Stable target selected before the browser reviews the action.
+    pub(super) target: String,
+    /// The proof held by the shared approval ceremony's one claimed request.
+    pub(super) verified: Option<std::sync::Arc<super::VerifiedPasskey>>,
+    /// Last instant at which the request can authorize a write.
     pub(super) expires: i64,
+}
+
+/// How long an authenticated caller can recover a safe receipt after the request ends.
+#[cfg(feature = "remote")]
+pub(super) const APPROVAL_RETRY_SECONDS: i64 = 600;
+
+/// Save the safe receipt in the transaction that changes the account or invite.
+/// The audit stores only the request digest and caller's key digest.
+pub(super) async fn finish_command_receipt(
+    tx: &mut Transaction<'_, Sqlite>,
+    command: Option<&CommandGrant>,
+    target: &str,
+    now: i64,
+) -> Result<()> {
+    let Some(command) = command else {
+        return Ok(());
+    };
+    command.audit(&mut **tx, "approval.run", target, now).await
+}
+
+impl CommandGrant {
+    /// Recheck the exact approver in the transaction that can make the change.
+    pub(super) async fn authorize_approver(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        session_hash: &str,
+        proof: &super::VerifiedPasskey,
+        now: i64,
+    ) -> Result<()> {
+        if proof.user() != self.person {
+            return Err(Error::Denied);
+        }
+        super::require_live_session_tx(tx, session_hash, &self.person, now).await?;
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM passkeys WHERE id=? AND user_id=?)
+             AND ?>MAX(?,unixepoch()) AND ?>MAX(?,unixepoch())",
+        )
+        .bind(proof.credential())
+        .bind(&self.person)
+        .bind(self.expires)
+        .bind(now)
+        .bind(proof.expires())
+        .bind(now)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !live {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+
+    /// A cancelled writer may have committed before it could send a reply.
+    #[cfg(feature = "remote")]
+    pub(super) async fn audit_refusal_if_unfinished(
+        &self,
+        pool: &sqlx::SqlitePool,
+        now: i64,
+    ) -> Result<()> {
+        let mut tx = infraternal_plugin_api::storage::begin_immediate(pool).await?;
+        let finished: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM mesh_audit WHERE resource=? AND user_id=?
+              AND action IN ('approval.run','approval.refused','approval.expired'))",
+        )
+        .bind(&self.request)
+        .bind(&self.person)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !finished {
+            self.audit(&mut *tx, "approval.refused", &self.target, now)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Record one outcome without retaining the link code or any passkey proof.
+    pub(super) async fn audit<'e>(
+        &self,
+        database: impl sqlx::SqliteExecutor<'e>,
+        phase: &'static str,
+        target: &str,
+        now: i64,
+    ) -> Result<()> {
+        let detail = serde_json::json!({
+            "key": self.key,
+            "action": self.action,
+            "target": target,
+            "expires": self.expires,
+        });
+        sqlx::query(
+            "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
+             VALUES (?,?,?,0,MAX(?,unixepoch()),?)",
+        )
+        .bind(&self.person)
+        .bind(phase)
+        .bind(&self.request)
+        .bind(now)
+        .bind(detail.to_string())
+        .execute(database)
+        .await?;
+        Ok(())
+    }
 }
 
 /// Check the operative role in the transaction that spends the action's proof.
@@ -479,14 +596,28 @@ pub(super) async fn spend_admin_tap(
         {
             return Err(Error::Denied);
         }
+        if let Some(verified) = &command.verified {
+            command
+                .authorize_approver(tx, session, verified, now)
+                .await?;
+            command
+                .audit(&mut **tx, "approval.approved", &command.target, now)
+                .await?;
+            return Ok(user);
+        }
         bound = TapAction::PeopleCommand {
-            request: command.request.clone(),
+            request: command.binding.clone(),
         };
         &bound
     } else {
         action
     };
     super::require_tap_tx(tx, session, &user, action, now).await?;
+    if let Some(command) = command {
+        command
+            .audit(&mut **tx, "approval.approved", &command.target, now)
+            .await?;
+    }
     Ok(user)
 }
 

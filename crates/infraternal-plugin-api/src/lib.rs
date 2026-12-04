@@ -33,6 +33,8 @@ pub mod name_lookup;
 pub mod network_change;
 pub mod node_channel;
 pub mod present;
+/// Shared publication removal request and selector validation.
+pub mod publication;
 pub mod release_version;
 /// Shared upstream DNS transport for split DNS and server-link lookups.
 #[cfg(feature = "upstream-dns")]
@@ -155,6 +157,96 @@ pub const CORE_API_ACTIONS: &[ActionDef] = &[
         fresh_passkey: false,
     },
 ];
+/// The People mutations can be requested with an approved key. Only the
+/// approval ceremony can make the change (D425).
+pub const PEOPLE_APPROVAL_ACTIONS: [(&str, ActionDef); 4] = [
+    (
+        "invite",
+        people_approval(
+            "people.invite.request",
+            "Invite one person.",
+            Effect::Write,
+            r#"{"type":"object","properties":{"username":{"type":"string"},"role":{"enum":["member","admin"]}},"required":["username"],"additionalProperties":false}"#,
+        ),
+    ),
+    (
+        "role",
+        people_approval(
+            "people.role.request",
+            "Change a person's role.",
+            Effect::Write,
+            r#"{"type":"object","properties":{"username":{"type":"string"},"role":{"enum":["member","admin"]}},"required":["username","role"],"additionalProperties":false}"#,
+        ),
+    ),
+    (
+        "cancel",
+        people_approval(
+            "people.cancel.request",
+            "Cancel an open invite.",
+            Effect::Write,
+            PERSON_NAME,
+        ),
+    ),
+    (
+        "remove",
+        people_approval(
+            "people.remove.request",
+            "Remove one person.",
+            Effect::Destructive,
+            PERSON_NAME,
+        ),
+    ),
+];
+
+/// The common input for selecting an account or an invitation by username.
+const PERSON_NAME: &str = r#"{"type":"object","properties":{"username":{"type":"string"}},"required":["username"],"additionalProperties":false}"#;
+
+/// Define an action request without duplicating the approval scope between adapters.
+const fn people_approval(
+    id: &'static str,
+    summary: &'static str,
+    effect: Effect,
+    schema: &'static str,
+) -> ActionDef {
+    ActionDef {
+        id,
+        summary,
+        instructions: &["Open the approval link and confirm with your passkey."],
+        effect,
+        input: SchemaRef(schema),
+        output: SchemaRef("people.receipt"),
+        api_scope: Some("people:write"),
+        fresh_passkey: true,
+        dry_run: if matches!(effect, Effect::Destructive) {
+            DryRun::Required
+        } else {
+            DryRun::Unsupported
+        },
+        ..CORE_API_ACTIONS[2]
+    }
+}
+
+/// Read the result of a People approval using the same live key that asked.
+pub const PEOPLE_APPROVAL_RESULT: ActionDef = ActionDef {
+    id: "people.approval.result",
+    summary: "Read the result of a People approval.",
+    instructions: &["Send the request value returned when the action asked for approval."],
+    input: SchemaRef(
+        r#"{"type":"object","properties":{"token":{"type":"string"}},"required":["token"],"additionalProperties":false}"#,
+    ),
+    output: SchemaRef("people.receipt"),
+    api_scope: Some("people:write"),
+    ..CORE_API_ACTIONS[2]
+};
+
+/// Read a scoped host action's approval result with the exact key that asked.
+pub const HOST_APPROVAL_RESULT: ActionDef = ActionDef {
+    id: "remote.host.approval.result",
+    summary: "Read the result of a host action approval.",
+    api_scope: Some("hosts:write"),
+    ..PEOPLE_APPROVAL_RESULT
+};
+
 /// List your own active API keys without exposing bearer secrets (#741).
 pub const KEYS_LIST: ActionDef = ActionDef {
     id: "keys.list",
@@ -281,6 +373,14 @@ pub trait SocketHost: Send + Sync {
     fn live(&self) -> Operation<'_, bool>;
     /// The host checks owner and fresh session authority at a feature switch.
     fn may_configure(&self) -> Operation<'_, bool>;
+    /// Ask the server's shared action route for an exact Mesh member removal.
+    #[cfg(feature = "socket-host")]
+    fn request_mesh_member_deletion(
+        &self,
+        _node: u64,
+    ) -> Operation<'_, Result<authority::ChallengeEvent<'static>, authority::Refusal>> {
+        Box::pin(async { Err(authority::Refusal::NotPermitted) })
+    }
     /// Admit one governed action for this caller: the single authority check (D318).
     ///
     /// Only the host knows how it authenticated its caller, so only the host can ask the

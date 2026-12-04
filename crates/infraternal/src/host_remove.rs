@@ -1,7 +1,6 @@
 //! Adapts the remote plugin's removal action to private-stdin HTTPS requests and organized CLI
-//! results [16][168][202], #87. The start is the dry run; the finish sends its review, inside the
-//! session's admin window (D339). A removal deletes infraternal and its state and nothing else
-//! (D398): it asks the host for no access report and shows none.
+//! results [16][168][202], #87. The finish step exchanges the dry run for an exact approval
+//! link (D427). Approval can remove the installation and its data (D398).
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -23,11 +22,11 @@ struct Input {
 pub(crate) enum Step {
     /// The dry run.
     Start,
-    /// The removal, with the review from the dry run.
+    /// Ask for approval of the removal reviewed in the dry run.
     Finish,
 }
 impl Step {
-    /// `--finish` removes and its absence is the dry run.
+    /// Use `--finish` to submit the dry-run review.
     pub(crate) fn from_flags(finish: bool) -> Self {
         if finish { Self::Finish } else { Self::Start }
     }
@@ -68,6 +67,27 @@ pub(crate) fn run(server: &str, host: Uuid, step: Step, machine: bool) -> ExitCo
         // The review or the result of the hosted action travels in `data`; the
         // sentence says which step the person is on.
         Ok(value) => {
+            if !machine
+                && value["type"] == "challenge"
+                && url::Url::parse(server)
+                    .ok()
+                    .and_then(|server| {
+                        crate::cli::api_actions::print_action_approval(
+                            &server,
+                            "action-approval",
+                            &value,
+                        )
+                    })
+                    .is_none()
+            {
+                return super::output::refuse(
+                    false,
+                    infraternal_plugin_remote::REMOVE.id,
+                    "The server returned an invalid approval link.",
+                    "Run the host removal dry run again.",
+                    Exit::NotAllowed,
+                );
+            }
             let result = command_result(value, step == Step::Finish, machine);
             emit(result, machine, Exit::Ok)
         }
@@ -75,7 +95,7 @@ pub(crate) fn run(server: &str, host: Uuid, step: Step, machine: bool) -> ExitCo
             machine,
             infraternal_plugin_remote::REMOVE.id,
             "Host removal was refused.",
-            "Use an owner session signed in within 15 minutes, and a review from its dry run on standard input.",
+            "Use a live owner session and pass the dry-run review on standard input.",
             Exit::NotAllowed,
         ),
     }
@@ -83,6 +103,14 @@ pub(crate) fn run(server: &str, host: Uuid, step: Step, machine: bool) -> ExitCo
 /// Present the dry run or final response, keeping structured fields for scripts.
 /// Human output hides the private review but includes any manual uninstall command.
 fn command_result(value: Value, finish: bool, machine: bool) -> CommandResult<Value> {
+    if finish && value["type"] == "challenge" && value["action_id"] == "remote.host.remove" {
+        return CommandResult::new(
+            "remove-host",
+            CommandState::Pending,
+            "Approval needed.",
+            value,
+        );
+    }
     let (state, message, next) = if finish {
         (
             if value["state"] == "pending" {
@@ -100,7 +128,7 @@ fn command_result(value: Value, finish: bool, machine: bool) -> CommandResult<Va
         (
             CommandState::Pending,
             "Review what removing this host does.".to_owned(),
-            "To remove it, pass the session and the review on standard input with --finish within two minutes.",
+            "To ask for approval, pass the session and review on standard input with --finish within two minutes.",
         )
     };
     // A short pending status must not hide the separate ownership-checked
@@ -132,7 +160,7 @@ fn denied() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
 }
 /// Post `body` to `path` on `server` over verified TLS with the session cookie,
-/// and read a bounded JSON answer. Anything but 200 is refused.
+/// and read a bounded JSON answer or a typed approval challenge.
 async fn request(server: &str, cookie: &str, path: &str, body: Value) -> io::Result<Value> {
     use http_body_util::BodyExt;
     let url = url::Url::parse(server).map_err(|_| denied())?;
@@ -174,6 +202,7 @@ async fn request(server: &str, cookie: &str, path: &str, body: Value) -> io::Res
             url[url::Position::BeforeHost..url::Position::AfterPort].to_owned(),
         )
         .header("origin", url.origin().ascii_serialization())
+        .header(infraternal_plugin_api::authority::SURFACE_HEADER, "cli")
         .header("cookie", cookie)
         .header("content-type", "application/json")
         .body(http_body_util::Full::new(bytes::Bytes::from(
@@ -181,7 +210,11 @@ async fn request(server: &str, cookie: &str, path: &str, body: Value) -> io::Res
         )))
         .map_err(|_| denied())?;
     let response = sender.send_request(request).await.map_err(|_| denied())?;
-    if response.status() != hyper::StatusCode::OK {
+    let status = response.status();
+    if !matches!(
+        status,
+        hyper::StatusCode::OK | hyper::StatusCode::PRECONDITION_REQUIRED
+    ) {
         return Err(denied());
     }
     let bytes = http_body_util::Limited::new(response.into_body(), 32768)
@@ -190,7 +223,13 @@ async fn request(server: &str, cookie: &str, path: &str, body: Value) -> io::Res
         .map_err(|_| denied())?
         .to_bytes();
     drop(task);
-    serde_json::from_slice(&bytes).map_err(|_| denied())
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| denied())?;
+    if status == hyper::StatusCode::PRECONDITION_REQUIRED
+        && (value["type"] != "challenge" || value["action_id"] != "remote.host.remove")
+    {
+        return Err(denied());
+    }
+    Ok(value)
 }
 struct Connection(tokio::task::JoinHandle<()>);
 impl Drop for Connection {

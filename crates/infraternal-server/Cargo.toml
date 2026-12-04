@@ -128,7 +128,7 @@ required-features = ["remote"]
 
 [[example]]
 name = "mesh_revocation_fixture"
-required-features = ["remote", "mesh"]
+required-features = ["mesh-transport-proof"]
 
 [[example]]
 name = "mesh_relay_https_fixture"

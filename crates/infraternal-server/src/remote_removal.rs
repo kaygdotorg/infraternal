@@ -1,13 +1,13 @@
 //! Records host removal denial, retains pending cleanup details and forgets owned SSH pins [16][168][198], #87.
 //!
-//! A removal is a dry run, then the removal. In the browser both run inside the 15-minute
-//! admin window that a sign-in tap opens (D333, D339): the dry run returns a single-use review
-//! bound to the session, the host and the uninstall choice for `REVIEW_SECONDS`. With an API
-//! key, the action route issues its own review token (D28, D333).
+//! A dry run returns a one-use review bound to the caller, host and uninstall choice.
+//! The shared action ceremony must approve that exact request before its writer runs (D427).
 //! D369 Forget archives an unreachable retirement and cancels its pending cleanup without touching the machine.
 //! Forget deletes the removal row; its details survive only in `mesh_audit.detail_json`.
 use crate::{
-    auth::Auth, enrollment::EnrollmentStore, remote_inventory::host_display_name,
+    auth::{ApprovedHostRemoval, Auth, HostRemoveActor, HostRemoveIntent},
+    enrollment::EnrollmentStore,
+    remote_inventory::host_display_name,
     remote_runtime::RemoteHosts,
 };
 use serde_json::{Value, json};
@@ -34,7 +34,7 @@ struct Pending {
     expires: i64,
 }
 
-/// What authorizes one removal. Both are rechecked inside the publish transaction.
+/// Authority for Forget, which only stops cleanup of an already revoked host.
 enum RemovalAuthority {
     /// D339: a browser session inside its admin window, with this session's live review.
     AdminWindow,
@@ -42,6 +42,15 @@ enum RemovalAuthority {
     /// completed in the same transaction as the removal.
     ApiKey { key_hash: String, audit_id: i64 },
 }
+/// Only an exact claimed approval can reach the managed removal writer in production.
+enum RemovalProof {
+    /// Proof created by the shared request service.
+    Approved(Box<ApprovedHostRemoval>),
+    /// Existing storage fixtures exercise outbox behavior after admission.
+    #[cfg(test)]
+    Fixture(RemovalAuthority),
+}
+
 /// Shared host-removal authority, bounded reviews and session-bound renewal challenges.
 #[derive(Clone)]
 pub(crate) struct Removal {
@@ -55,6 +64,27 @@ pub(crate) struct Removal {
     taps: Arc<Mutex<HashMap<String, Pending>>>,
     admission: Arc<Semaphore>,
 }
+/// The live requester must own the exact host they asked to remove.
+struct OwnsHost(Uuid);
+
+impl infraternal_plugin_api::authority::Grant for OwnsHost {
+    /// Check the target's current ownership in the gate's writer transaction.
+    fn held<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'static, sqlx::Sqlite>,
+        person: &'a str,
+    ) -> infraternal_plugin_api::Operation<
+        'a,
+        Result<bool, infraternal_plugin_api::authority::Refusal>,
+    > {
+        Box::pin(async move {
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND owner_id=? AND revoked_at IS NULL)")
+                .bind(self.0.as_bytes().as_slice()).bind(person).fetch_one(&mut **tx).await
+                .map_err(|_| infraternal_plugin_api::authority::Refusal::Unavailable)
+        })
+    }
+}
+
 impl Removal {
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
@@ -192,8 +222,8 @@ impl Removal {
         uninstall: bool,
         now: i64,
     ) -> Result<Value, crate::auth::Error> {
-        // D339: the dry run runs inside the admin window; the removal rechecks it.
-        let session = self.auth.fresh_session(token, now).await?;
+        // D427 spends proof only after the named dry run.
+        let session = self.auth.session(token, now).await?;
         let address = self.removal_address(&session.user_id, host).await?;
         let mut pending = self.pending.lock().await;
         pending.retain(|_, request| request.expires > now);
@@ -281,6 +311,159 @@ impl Removal {
         Ok(crate::access_report::dismiss(&self.pool, &session.user_id, host, person, now).await?)
     }
 
+    /// Freeze the reviewed browser request and ask for its exact passkey tap.
+    pub(crate) async fn request_browser_removal(
+        &self,
+        token: &str,
+        host: Uuid,
+        review: Option<&str>,
+        surface: infraternal_plugin_api::authority::Surface,
+        address: Option<std::net::IpAddr>,
+        now: i64,
+    ) -> Result<infraternal_plugin_api::authority::ChallengeEvent<'static>, crate::auth::Error>
+    {
+        use crate::action_authority::Caller;
+        let session = self.auth.session(token, now).await?;
+        let identity = crate::auth::hash(token);
+        let uninstall = if let Some(review) = review {
+            let mut pending = self.pending.lock().await;
+            let entry = pending
+                .get(review)
+                .filter(|entry| {
+                    entry.host == host
+                        && entry.hash == identity
+                        && entry.user == session.user_id
+                        && entry.expires > now
+                })
+                .ok_or(crate::auth::Error::Denied)?;
+            let uninstall = entry.uninstall;
+            pending.remove(review);
+            uninstall
+        } else {
+            false // The former revocation route only removes access.
+        };
+        let caller = Caller::Session {
+            person: session.user_id.clone(),
+            token_hash: identity.clone(),
+        };
+        self.challenge(
+            caller,
+            identity,
+            session.user_id,
+            session.device,
+            host,
+            uninstall,
+            HostRemoveActor::Session,
+            surface,
+            address,
+            now,
+        )
+        .await
+    }
+
+    /// Freeze one scoped request after its dry-run review has been spent.
+    pub(crate) async fn request_key_removal(
+        &self,
+        key: &crate::api_actions::AuthorizedKey,
+        host: Uuid,
+        audit_id: i64,
+        surface: infraternal_plugin_api::authority::Surface,
+        address: Option<std::net::IpAddr>,
+        now: i64,
+    ) -> Result<infraternal_plugin_api::authority::ChallengeEvent<'static>, crate::auth::Error>
+    {
+        let caller = crate::action_authority::Caller::Key {
+            auth: Box::new(self.auth.clone()),
+            person: key.person_id.clone(),
+            key_hash: key.key_id.clone(),
+        };
+        self.challenge(
+            caller,
+            key.key_id.clone(),
+            key.person_id.clone(),
+            key.device.clone(),
+            host,
+            true,
+            HostRemoveActor::Key { audit_id },
+            surface,
+            address,
+            now,
+        )
+        .await
+    }
+
+    /// Ask the common action gate for the proof before creating a request.
+    async fn challenge(
+        &self,
+        caller: crate::action_authority::Caller,
+        identity: String,
+        person: String,
+        device: String,
+        host: Uuid,
+        uninstall: bool,
+        actor: HostRemoveActor,
+        surface: infraternal_plugin_api::authority::Surface,
+        address: Option<std::net::IpAddr>,
+        now: i64,
+    ) -> Result<infraternal_plugin_api::authority::ChallengeEvent<'static>, crate::auth::Error>
+    {
+        use infraternal_plugin_api::authority::{ActionCall, Challenge, Refusal};
+        let name = display_name(&self.removal_address(&person, host).await?).to_owned();
+        let descriptor = infraternal_plugin_remote::REMOVE;
+        let action = descriptor.with_api_access(descriptor.api_scope, true);
+        let gate = crate::action_authority::Gate {
+            pool: self.pool.clone(),
+            surface,
+            caller,
+            refusal: Arc::default(),
+        };
+        match gate
+            .admit(&ActionCall {
+                action,
+                target: Some(host.to_string()),
+                grant: &OwnsHost(host),
+            })
+            .await
+        {
+            Err(Refusal::Challenge(challenge @ Challenge::APPROVE_ACTION)) => {
+                let intent = HostRemoveIntent {
+                    host,
+                    name,
+                    uninstall,
+                    actor,
+                };
+                let delivery = self
+                    .auth
+                    .request_managed_host_removal(
+                        identity, person, device, intent, surface, address, now,
+                    )
+                    .await?;
+                Ok(delivery.challenge(descriptor.id, challenge))
+            }
+            _ => Err(crate::auth::Error::Denied),
+        }
+    }
+
+    /// Perform the one approved host removal without accepting caller-supplied arguments.
+    pub(crate) async fn apply_approval(
+        &self,
+        proof: ApprovedHostRemoval,
+        now: i64,
+    ) -> Result<Value, crate::auth::Error> {
+        let _permit = admit(&self.admission)?;
+        let (host, uninstall, person, expires) = proof.target();
+        let entry = Pending {
+            hash: String::new(),
+            user: person.to_owned(),
+            host,
+            uninstall,
+            expires,
+        };
+        self.publish(entry, RemovalProof::Approved(Box::new(proof)), now)
+            .await
+    }
+
+    #[cfg(test)]
     /// Remove the host a review from this session's dry run named. A review for another host
     /// is refused without spending it.
     pub(crate) async fn finish_host(
@@ -301,7 +484,8 @@ impl Removal {
         }
         self.finish(token, id, now).await
     }
-    /// Complete a reviewed removal for a browser session: look the review up by its token, then publish it under one permit.
+    #[cfg(test)]
+    /// Complete a fixture removal to exercise the downstream outbox.
     async fn finish(&self, token: &str, id: &str, now: i64) -> Result<Value, crate::auth::Error> {
         let hash = crate::auth::hash(token);
         let entry = {
@@ -321,7 +505,11 @@ impl Removal {
         tokio::spawn(async move {
             let _permit = permit;
             service
-                .publish(entry, RemovalAuthority::AdminWindow, now)
+                .publish(
+                    entry,
+                    RemovalProof::Fixture(RemovalAuthority::AdminWindow),
+                    now,
+                )
                 .await
         })
         .await
@@ -350,6 +538,7 @@ impl Removal {
     /// D333: inside its `hosts:write` scope an API key removes a host with no further tap. The
     /// key, its owner and the host are rechecked in the publish transaction, which also
     /// completes the key's audit row. The agent is always uninstalled (D334: no retain).
+    #[cfg(test)]
     pub(crate) async fn remove_with_key(
         &self,
         key_hash: &str,
@@ -374,7 +563,9 @@ impl Removal {
         // As for the browser path: a dropped request must not abandon an accepted uninstall.
         tokio::spawn(async move {
             let _permit = permit;
-            service.publish(entry, authority, now).await
+            service
+                .publish(entry, RemovalProof::Fixture(authority), now)
+                .await
         })
         .await
         .map_err(|_| crate::auth::Error::Denied)?
@@ -658,7 +849,7 @@ impl Removal {
     async fn publish(
         &self,
         entry: Pending,
-        authority: RemovalAuthority,
+        authority: RemovalProof,
         now: i64,
     ) -> Result<Value, crate::auth::Error> {
         let mut tx = self.pool.begin().await?;
@@ -670,7 +861,13 @@ impl Removal {
             .await?;
         let live = now.max(crate::runtime::unix_seconds().map_err(|_| crate::auth::Error::Denied)?);
         let audit_id = match &authority {
-            RemovalAuthority::AdminWindow => {
+            RemovalProof::Approved(proof) => {
+                let audit_id = proof.authorize(&self.auth, &mut tx, live).await?;
+                proof.record_run(&mut tx, live).await?;
+                audit_id
+            }
+            #[cfg(test)]
+            RemovalProof::Fixture(RemovalAuthority::AdminWindow) => {
                 // Owner, host and session are rechecked under the writer lock, and the admin
                 // window by both clocks (`fresh_session_tx`), so a logout, role loss or the
                 // window closing after the dry run refuses the removal.
@@ -693,7 +890,8 @@ impl Removal {
                 }
                 None
             }
-            RemovalAuthority::ApiKey { key_hash, audit_id } => {
+            #[cfg(test)]
+            RemovalProof::Fixture(RemovalAuthority::ApiKey { key_hash, audit_id }) => {
                 // J90 judges the key with its own clock inside this writer transaction.
                 let key_user = self
                     .auth
