@@ -1,8 +1,8 @@
-//! Passes bounded replies from stored hosts while blocking accidental credential echoes.
+//! Passes bounded replies when the key policy allows them, with checks for credential echoes.
 //!
-//! Only reviewed, app-approved hosts may supply response data. An upstream
-//! that deliberately encodes a key in arbitrary data is outside that trust
-//! boundary. This filter blocks direct values and common wire encodings.
+//! The Community default permits normal replies. A listed policy restricts
+//! normal replies to saved hosts. The filter checks direct values and common
+//! wire encodings. A permitted service can still deliberately encode a key.
 
 use crate::{
     proxy_http::{Outcome, authorization_header},
