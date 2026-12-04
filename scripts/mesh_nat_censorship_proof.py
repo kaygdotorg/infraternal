@@ -1240,7 +1240,7 @@ for sequence in range(80):
 
 def saved_relays(member) -> list:
     """Read the node's private restart list, which contains public relay entries."""
-    return json.loads((member.state / "mesh" / "mesh-relays.json").read_text())["relays"]
+    return json.loads((member.state / "mesh-relays.json").read_text())["relays"]
 
 
 def replace_relay_list(members: list, pinger: Pinger, listed: dict, resolves: bool, restart=None) -> dict:
