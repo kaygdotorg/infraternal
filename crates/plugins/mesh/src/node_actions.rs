@@ -687,6 +687,10 @@ impl AgentPlugin for MeshNodePlugin {
     }
 
     fn preferred_server(&self) -> Option<std::net::IpAddr> {
+        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+        if let Some(relays) = &self.relays {
+            relays.restore_schedule();
+        }
         let mut owner = self.owner.lock().ok()?;
         let node = owner.node().ok()?;
         if !node.enabled() || !node.active() {
@@ -1145,6 +1149,12 @@ impl AgentPlugin for MeshNodePlugin {
             && let (Some(relays), Some((config, _))) = (&self.relays, &observed_config)
         {
             relays.configured(config.as_ref(), started, relay_counters.as_ref());
+        }
+        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+        if matches!(action, "mesh.up" | "mesh.status" | "mesh.identity")
+            && let Some(relays) = &self.relays
+        {
+            relays.restore_schedule();
         }
         #[cfg(all(feature = "relay", target_os = "linux"))]
         if action == "mesh.relays"

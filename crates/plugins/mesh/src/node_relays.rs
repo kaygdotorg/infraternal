@@ -194,6 +194,8 @@ struct State {
     /// Relay requests and their shim registrations, keyed by installed peer.
     recovery: BTreeMap<NodeId, Recovery>,
     schedule: Schedule,
+    /// The restored or newly applied mesh has populated its relay schedule.
+    schedule_initialized: bool,
     /// One Link request per pair and configuration generation.
     attaching: BTreeMap<NodeId, u64>,
     #[cfg(target_os = "linux")]
@@ -700,6 +702,7 @@ impl RelayManager {
             state.paths_starting = None;
             state.starting = false;
             state.schedule.pairs.clear();
+            state.schedule_initialized = false;
             state.recovery.clear();
             state.direct_answers = None;
             #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
@@ -892,11 +895,46 @@ impl RelayManager {
         started: SystemTime,
         counters: Option<&CounterMap>,
     ) {
+        self.configure_schedule(config, started, counters, false);
+    }
+
+    /// Seed relay deadlines from the retained mesh when the plugin restores lazily.
+    pub(super) fn restore_schedule(&self) {
+        {
+            let state = lock(&self.state);
+            if state.schedule_initialized || state.relays.is_empty() {
+                return;
+            }
+        }
+        let started = SystemTime::now();
+        if let Ok(Some((config, counters))) = OwnerUpdater(self.owner.clone()).with_node(|node| {
+            Ok(node
+                .config()
+                .filter(|_| node.active())
+                .cloned()
+                .map(|config| (config, node.counters().ok())))
+        }) {
+            self.configure_schedule(Some(&config), started, counters.as_ref(), true);
+        }
+    }
+
+    /// Apply one snapshot, keeping a restored snapshot from replacing a newer schedule.
+    fn configure_schedule(
+        &self,
+        config: Option<&Config>,
+        started: SystemTime,
+        counters: Option<&CounterMap>,
+        restored: bool,
+    ) {
         let Some(config) = config else {
             return;
         };
         let (relays_listed, changes) = {
             let mut state = lock(&self.state);
+            if restored && state.schedule_initialized {
+                return;
+            }
+            state.schedule_initialized = true;
             let listed = !state.relays.is_empty();
             let changes = state
                 .schedule
