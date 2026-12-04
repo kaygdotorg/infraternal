@@ -10,7 +10,7 @@ default = []
 # Node relay clients use the existing rustls, ring, and WebPKI TLS stack on every host.
 client-runtime = ["dep:bytes", "dep:quinn", "dep:ring", "dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:webpki"]
 # The relay service still reads the server's PEM identity and tracks verified leaf expiry.
-runtime = ["client-runtime", "dep:openssl"]
+runtime = ["client-runtime", "dep:openssl", "dep:rustix"]
 # Disposable certificates for tests and namespace fixtures; never shipped.
 test-support = ["runtime"]
 
@@ -34,6 +34,12 @@ tokio-rustls = { workspace = true, optional = true }
 bytes.workspace = true
 quinn.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["event", "fs", "net"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["pipe"] }
 
 [lints]
 workspace = true

@@ -1,8 +1,8 @@
 //! Aggregate refusal totals across carriers and relay replacements. One process
-//! worker owns stderr. Admission and role shutdown only update its batch.
+//! worker sends best-effort summaries. Admission and shutdown only update its batch.
 
 use std::{
-    io::{self, Write},
+    io,
     sync::{Arc, Condvar, LazyLock, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -126,10 +126,62 @@ fn report(mailbox: &Mailbox, interval: Duration, write: impl Fn(Totals)) {
     }
 }
 
-/// The embedded process already sends stderr to the service journal.
-pub(crate) fn write_summary([alpn, certificate, hello]: Totals) {
-    let _ = writeln!(
-        io::stderr().lock(),
-        "relay connection refusals alpn_mismatch={alpn} certificate_rejected={certificate} malformed_hello={hello}"
+/// Use the inherited service stderr without taking Rust's stderr lock.
+/// The embedded process needs that lock to print its own exit error.
+pub(crate) fn write_summary(totals: Totals) {
+    #[cfg(unix)]
+    try_write_summary(totals);
+    #[cfg(not(unix))]
+    let _ = totals;
+}
+
+/// Leave a congested stderr alone. In particular, Linux reports a pipe as
+/// writable only when it has a free buffer, so a nearly full pipe can still
+/// carry a short exit diagnostic without the summary taking its last bytes.
+#[cfg(unix)]
+fn try_write_summary([alpn, certificate, hello]: Totals) {
+    use rustix::{
+        event::{PollFd, PollFlags, Timespec, poll},
+        io::Errno,
+        net::{SendFlags, send},
+    };
+
+    let stderr = io::stderr();
+    let mut fds = [PollFd::new(&stderr, PollFlags::OUT)];
+    if poll(&mut fds, Some(&Timespec::default())) != Ok(1)
+        || !fds[0].revents().contains(PollFlags::OUT)
+    {
+        return;
+    }
+    let line = format!(
+        "relay connection refusals alpn_mismatch={alpn} certificate_rejected={certificate} malformed_hello={hello}\n"
     );
+    let line = line.as_bytes();
+
+    // The journal owns a socket. Set non-blocking behavior on this send only.
+    #[cfg(target_os = "linux")]
+    let send_flags = SendFlags::DONTWAIT | SendFlags::NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let send_flags = SendFlags::DONTWAIT;
+    if send(&stderr, line, send_flags) != Err(Errno::NOTSOCK) {
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+
+        // Reopen the pipe or file with independent flags. A dup shares flags
+        // with stderr and would change how the embedded CLI prints errors.
+        let flags =
+            OFlags::WRONLY | OFlags::NONBLOCK | OFlags::APPEND | OFlags::CLOEXEC | OFlags::NOCTTY;
+        if let Ok(fd) = open("/proc/self/fd/2", flags, Mode::empty()) {
+            // One write keeps a short pipe line atomic. Do not retry on EAGAIN.
+            let _ = rustix::io::write(fd, line);
+        }
+    }
+    // There is no equivalent to reopening a Linux proc fd on macOS. The
+    // process worker is detached and this write takes no Rust stderr lock.
+    #[cfg(not(target_os = "linux"))]
+    let _ = rustix::io::write(stderr, line);
 }

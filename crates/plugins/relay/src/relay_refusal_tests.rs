@@ -1,9 +1,9 @@
 //! Check refusal logging on the two relay listeners with real TLS on loopback.
 use super::*;
-use crate::{
-    refusals::write_summary,
-    testing::{Authority, Purpose},
-};
+#[cfg(unix)]
+use crate::refusals::write_summary;
+use crate::testing::{Authority, Purpose};
+#[cfg(unix)]
 use std::process::Command;
 
 /// Name on the disposable relay certificate.
@@ -88,6 +88,7 @@ async fn refused(relay: &Relay, config: rustls::ClientConfig, quic: bool, malfor
 
 /// Closing a relay flushes the unfinished batch from both carriers. The child
 /// uses the service stderr writer and waits for its completion signal.
+#[cfg(unix)]
 #[tokio::test]
 async fn refusal_totals_reach_stderr() {
     const CHILD: &str = "INFRATERNAL_RELAY_REFUSAL_CHILD";
@@ -102,11 +103,23 @@ async fn refusal_totals_reach_stderr() {
             .output()
             .unwrap();
         assert!(child.status.success(), "{child:?}");
-        let stderr = String::from_utf8(child.stderr).unwrap();
-        assert_eq!(
-            stderr.lines().collect::<Vec<_>>(),
-            ["relay connection refusals alpn_mismatch=2 certificate_rejected=2 malformed_hello=2"]
-        );
+        let expected =
+            "relay connection refusals alpn_mismatch=2 certificate_rejected=2 malformed_hello=2\n";
+        assert_eq!(child.stderr, expected.as_bytes());
+
+        // Services can inherit a journal socket instead of a pipe.
+        use std::{io::Read, os::fd::OwnedFd, os::unix::net::UnixStream, process::Stdio};
+        let (mut reader, writer) = UnixStream::pair().unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(CHILD, "1")
+            .stderr(Stdio::from(OwnedFd::from(writer)))
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        let mut stderr = String::new();
+        reader.read_to_string(&mut stderr).unwrap();
+        assert_eq!(stderr, expected);
         return;
     }
 
@@ -139,6 +152,78 @@ async fn refusal_totals_reach_stderr() {
         .await
         .unwrap()
         .unwrap();
+}
+
+/// The exit message fits in the pipe even when the optional report does not.
+#[cfg(target_os = "linux")]
+#[test]
+fn full_stderr_pipe_leaves_room_for_exit_diagnostic() {
+    const CHILD: &str = "INFRATERNAL_RELAY_REFUSAL_PIPE_CHILD";
+    const DIAGNOSTIC: &str = "infraternal agent failed: test exit";
+    if std::env::var_os(CHILD).is_some() {
+        let (finished, done) = std::sync::mpsc::channel();
+        let reporter = Refusals::start(Duration::ZERO, move |counts| {
+            write_summary(counts);
+            finished.send(()).unwrap();
+        })
+        .unwrap();
+        reporter.record(crate::refusals::Reason::Alpn);
+
+        // Try the exit diagnostic even if the reporter gets stuck. This is
+        // the same stderr lock that the embedded CLI takes on error.
+        let report = done.recv_timeout(Duration::from_secs(1));
+        eprintln!("{DIAGNOSTIC}");
+        report.expect("report writer returned without waiting for the pipe");
+        return;
+    }
+
+    // At 82 bytes only the diagnostic fits. At 100 bytes either line
+    // would fit on its own, so the reporter must leave that room alone.
+    for room in [82, 100] {
+        check_exit_diagnostic(CHILD, DIAGNOSTIC, room);
+    }
+}
+
+/// Run the child without draining its stderr. Reap it even if the writer stalls.
+#[cfg(target_os = "linux")]
+fn check_exit_diagnostic(child_flag: &str, diagnostic: &str, room: usize) {
+    use std::{
+        io::{Read, Write},
+        process::Stdio,
+    };
+
+    let (mut reader, mut writer) = std::io::pipe().unwrap();
+    let filled = rustix::pipe::fcntl_getpipe_size(&writer).unwrap() - room;
+    writer.write_all(&vec![b'x'; filled]).unwrap();
+    let (_, module) = module_path!().split_once("::").unwrap();
+    // Move the only write end to the child so that reading to EOF after exit
+    // needs no drain or close from a second writer.
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("{module}::full_stderr_pipe_leaves_room_for_exit_diagnostic"),
+            "--nocapture",
+        ])
+        .env(child_flag, "1")
+        .stderr(Stdio::from(writer))
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("exit diagnostic stalled while stderr had room for it");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "{status}");
+    let mut output = Vec::new();
+    reader.read_to_end(&mut output).unwrap();
+    assert_eq!(&output[filled..], format!("{diagnostic}\n").as_bytes());
 }
 
 /// Start a disposable role using the same reporter as its replacement.
