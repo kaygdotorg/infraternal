@@ -239,10 +239,10 @@ fn handshake_failure(error: io::Error) -> io::Error {
         .get_ref()
         .and_then(|source| source.downcast_ref::<rustls::Error>())
     {
-        Some(rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoKxGroupsInCommon))
-        | Some(rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure)) => {
-            tls_hybrid::required()
-        }
+        Some(
+            rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoKxGroupsInCommon)
+            | rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure),
+        ) => tls_hybrid::required(),
         Some(_) => denied(),
         None if error.kind() == io::ErrorKind::InvalidData => denied(),
         None => error,
@@ -647,7 +647,7 @@ tokio::task_local! {
     static REFUSED_LEAF: RefCell<Option<Refusal>>;
 }
 
-/// Record failures for the explained WebSocket accept without changing WebPKI's verdict.
+/// Record failures for the explained WebSocket accept without changing `WebPKI`'s verdict.
 #[derive(Debug)]
 struct RecordRefusal(Arc<dyn ClientCertVerifier>);
 
@@ -747,7 +747,7 @@ fn peer_leaf(stream: &Stream) -> io::Result<X509> {
     X509::from_der(leaf.as_ref()).map_err(|_| denied())
 }
 
-/// Describe a handshake that ended before WebPKI recorded a certificate verdict.
+/// Describe a handshake that ended before `WebPKI` recorded a certificate verdict.
 fn refused_handshake(error: &io::Error) -> Refusal {
     let reason = match error
         .get_ref()
@@ -775,7 +775,7 @@ pub async fn accept_over_explained(
     let (handshake, refusal) = REFUSED_LEAF
         .scope(RefCell::new(None), async {
             let handshake = accept_tls(socket, config).await;
-            (handshake, REFUSED_LEAF.with(|slot| slot.take()))
+            (handshake, REFUSED_LEAF.with(RefCell::take))
         })
         .await;
     let stream = handshake.map_err(|error| {
@@ -964,6 +964,7 @@ pub mod tests {
         }
     }
     /// Serve a trusted leaf with the requested ALPN and one classical group.
+    #[cfg(test)]
     fn classical_server(server: &Identity, protocol: &'static [u8]) -> openssl::ssl::Ssl {
         use openssl::ssl::{AlpnError, Ssl, SslAcceptor, SslMethod, SslVersion, select_next_proto};
         let mut peer = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
