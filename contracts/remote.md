@@ -450,26 +450,18 @@ The remote plugin declares `remote.host.remove` once. Its summary and instructio
 supply the UI label, CLI help and `infraternal skill remote.host.remove` output.
 `POST /remote/hosts/actions` returns that definition only to a live server owner.
 
-In the browser, removal is a dry run, then the removal, both inside the 15-minute
-admin window a sign-in tap opens (D333, D339). It has no passkey ceremony of its own.
-`POST /remote/hosts/remove/start` accepts `host_id` and optional `uninstall`
-(default true), under the exact same-origin session policy. It is the dry run: it
-changes nothing and returns `{review, review_expires_in: 120, action: {id, label,
-host_id, host, uninstall}}`. A bounded private registry binds the review to that
-host, uninstall choice, original session and owner, for 120 seconds. The finish
-body is `{host_id, review}`. The removal transaction rechecks the live session,
-owner, host and admin window. A foreign host UUID is refused without spending the
-review. A replay, an expired review, another session, logout, lost owner authority
-or a closed admin window is refused. Each removal is still recorded in
-`remote_host_removals`.
+Browser removal starts with a dry run and spends a passkey for the exact removal
+(D427). `POST /remote/hosts/remove/start` accepts `host_id` and optional
+`uninstall` (default true). The 120-second review binds the host, uninstall
+choice, original session and owner. The finish body is `{host_id, review}`.
+It starts the shared approval for that reviewed intent. The writer rechecks
+the live session, host, owner and proof before it commits. Each removal is
+recorded in `remote_host_removals`.
 
-With an API key (D333), `POST /v1/actions/remote.host.remove` takes `host_id` and a
-required `dry_run`. `dry_run: true` returns the review (host, label, and that the
-agent is uninstalled) and changes nothing. `dry_run: false` removes the host with no
-further passkey tap: inside one writer transaction the key is rechecked for
-`hosts:write` (J90, clock read in the transaction), its account must be the owner's
-and own the host, and the key's audit row is completed with the removal. The agent
-is always uninstalled (D334). Every call is audited.
+With an API key, `POST /v1/actions/remote.host.remove` first takes
+`dry_run: true`. The confirmed call issues the shared approval link. The
+writer rechecks the requesting key, owner and host, spends the approval,
+and completes the key's audit. Local uninstall on the machine uses D430.
 
 D28 ("dry run first") is enforced by the route for every `DryRun::Required` action.
 A successful dry run also returns `review_token` and `review_expires_in` (120 s).

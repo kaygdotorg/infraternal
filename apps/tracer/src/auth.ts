@@ -151,6 +151,7 @@ export const DEVICE_APPROVAL_SCOPES = new Set([
   "mesh:read",
   "mesh:write",
   "secrets:proxy",
+  "security:admin-window",
 ]);
 
 /**
@@ -321,21 +322,27 @@ export async function checkSetupToken(token: string): Promise<void> {
 }
 
 /** How long an API key may go unused before it stops working, in days. Owner only: anyone else gets `undefined`. */
-export async function readKeyLifetime(): Promise<number | undefined> {
+export function readKeyLifetime(): Promise<number | undefined> {
+  return readSecuritySetting("api_key_lifetime_days");
+}
+
+/** Read the live owner setting for the Settings source. */
+export function readAdminWindow(): Promise<number | undefined> {
+  return readSecuritySetting("admin_window_minutes");
+}
+
+/** A person without owner rights gets no server setting control. */
+async function readSecuritySetting(field: "api_key_lifetime_days" | "admin_window_minutes"): Promise<number | undefined> {
   try {
-    const days = (await post<{ api_key_lifetime_days?: unknown }>("security-settings", {})).api_key_lifetime_days;
-    return typeof days === "number" ? days : undefined;
+    const value = (await post<Partial<Record<typeof field, unknown>>>("security-settings", {}))[field];
+    return typeof value === "number" ? value : undefined;
   } catch (error: unknown) {
     if (error instanceof AuthError && (error.status === 401 || error.status === 403)) return undefined;
     throw error;
   }
 }
 
-/**
- * Sets that lifetime. The server wants a passkey tap bound to this exact value (D336): a plain sign-in authorizes no
- * security-settings change. So a refusal is answered once with a passkey confirmation that names the action and the new
- * value (a user action, as for a device approval), then the same request again; a second refusal is final.
- */
+/** Set the key lifetime after a tap for the exact number of days. */
 export async function writeKeyLifetime(days: number, device: string): Promise<void> {
   const body = { api_key_lifetime_days: days };
   try {
@@ -344,6 +351,16 @@ export async function writeKeyLifetime(days: number, device: string): Promise<vo
     if (!(error instanceof AuthError) || (error.status !== 401 && error.status !== 403)) throw error;
     await loginWithPasskey(device, { kind: "security.settings", api_key_lifetime_days: days });
     await post("security-settings-update", body);
+  }
+}
+
+/** Set the browser admin window after a tap for the exact number of minutes. */
+export async function writeAdminWindow(minutes: number, device: string): Promise<void> {
+  await loginWithPasskey(device, { kind: "security.admin-window", admin_window_minutes: minutes });
+  try {
+    await post("security-settings-update", { admin_window_minutes: minutes });
+  } catch (error: unknown) {
+    if (await readAdminWindow().catch(() => undefined) !== minutes) throw error;
   }
 }
 
@@ -494,6 +511,7 @@ export type TapAction =
   | { kind: "passkey.add" }
   | { kind: "recovery.rotate" }
   | { kind: "security.settings"; api_key_lifetime_days: number }
+  | { kind: "security.admin-window"; admin_window_minutes: number }
   | { kind: "people.invite"; username: string; role: "admin" | "member" }
   | { kind: "people.invite.rotate" | "people.invite.cancel"; id: string }
   | { kind: "people.remove"; id: string }
@@ -543,12 +561,13 @@ export interface ActionApprovalReview {
   user_code: string;
   expires: number;
   action: {
-    kind: "invite" | "role" | "cancel" | "remove" | "remote.host.remove" | "mesh.node.delete";
+    kind: "invite" | "role" | "cancel" | "remove" | "remote.host.remove" | "mesh.node.delete" | "security.admin-window.update";
     username?: string;
     role?: "admin" | "member";
     host?: string;
     host_id?: string;
     uninstall?: boolean;
+    admin_window_minutes?: number;
     target?: string | { kind: "manual"; value: string };
     effect?: string;
   };

@@ -45,6 +45,7 @@
 use crate::update::{
     APPLIED, Applied, Confirmed, Locked, NOT_APPLIED, UNDONE, now, open_private, status_of,
 };
+use infraternal_plugin_api::authority::RestartAudit;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -62,6 +63,11 @@ pub const FROM: &str = "from.json";
 pub const MANUAL: &str = "the owner rolled the update back";
 /// The marker of a switch in flight, inside `updates/`.
 pub const PENDING: &str = "pending.json";
+/// Durable intent written before either rollback-copy rename.
+const HANDOFF: &str = "previous-handoff.json";
+/// This name is outside the update sweep until the new boot pointer is durable.
+const HELD_PREVIOUS: &str = "previous-held";
+
 /// The database file every server keeps in its data folder.
 pub const DATABASE: &str = "infraternal.sqlite";
 /// The largest `pending.json` accepted.
@@ -109,8 +115,54 @@ pub enum Phase {
     Switching,
     /// B started and runs its health check.
     Trial,
+    /// B passed its health check and is publishing the boot pointer.
+    Commit,
     /// B failed and is execing A.
     Rollback,
+}
+
+/// One receipt per immutable admission, outside the active switch marker.
+const FORWARD_RECEIPT_PREFIX: &str = "forward-audit-";
+
+/// The terminal switch results carried across a restart to the originating audit row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ForwardOutcome {
+    /// The new release passed its checks and committed.
+    Applied,
+    /// The switch left the server on the previous release.
+    Undone,
+    /// The server could not finish the switch.
+    NotApplied,
+    /// The running release gave up undoing a failed trial.
+    UndoFailed,
+    /// The previous release serves without restoring the database copy.
+    NotRestored,
+}
+
+impl ForwardOutcome {
+    /// The stable result recorded by update status and audit.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Applied => APPLIED,
+            Self::Undone => UNDONE,
+            Self::NotApplied => NOT_APPLIED,
+            Self::UndoFailed => UNDO_FAILED,
+            Self::NotRestored => NOT_RESTORED,
+        }
+    }
+}
+
+/// The exact audit row, verified target and result of a manual forward switch.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardReceipt {
+    /// The pending audit row's identity.
+    pub audit: RestartAudit,
+    /// The verified release named by the audit row.
+    pub version: String,
+    /// The on-disk switch result.
+    pub outcome: ForwardOutcome,
 }
 
 /// The switch in flight, written by A before the exec and updated by B (`pending.json`).
@@ -137,6 +189,9 @@ pub struct Pending {
     /// How many times B came back after its undo exec failed (see [`MAX_UNDO_ATTEMPTS`]).
     #[serde(default)]
     pub undo_attempts: u32,
+    /// The pending governed write for a manually requested forward switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_audit: Option<RestartAudit>,
     /// The live terminal sessions A served when it began the switch, as simple-form
     /// UUIDs. B's trial passes only once B lists every one of them whose shim is still
     /// alive; sessions that exited meanwhile do not count (owner, 2026-11-21, J1085 F4).
@@ -166,6 +221,22 @@ pub struct Switch {
     path: PathBuf,
     /// The S3 folder lock.
     lock: Locked,
+}
+
+/// A private rollback copy, kept apart from the last good backup until the switch.
+pub struct PreparedPrevious {
+    /// The private folder is removed on drop unless the switch publishes it.
+    folder: crate::update::Download,
+    /// Digest of the running image kept in the folder.
+    pub sha256: String,
+}
+
+impl PreparedPrevious {
+    /// Where the server can copy the database before publishing the switch.
+    #[must_use]
+    pub fn database_copy(&self) -> PathBuf {
+        self.folder.path.join(DATABASE)
+    }
 }
 
 /// Install the confirmed release as `releases/<version>/` and keep it locked.
@@ -257,16 +328,17 @@ impl Switch {
         digest(&self.image)
     }
 
-    /// Replace `previous/` with a copy of the running image (read from `running`, the
-    /// kernel's handle on it) and return its SHA-256 as hex.
-    ///
-    /// The copy is written into a fresh `download-*` folder (swept if abandoned) and
-    /// renamed into place, so `previous/` is always whole.
+    /// Prepare the running release in a private folder without replacing the last backup.
     /// # Errors
-    /// The copy could not be written or saved.
-    pub fn save_previous(&self, running: &File, artifact: &str) -> Result<String, &'static str> {
+    /// The running image could not be copied into the private folder.
+    pub fn prepare_previous(
+        &self,
+        running: &File,
+        artifact: &str,
+        web: Option<&Path>,
+    ) -> Result<PreparedPrevious, &'static str> {
         let saved = "the previous release could not be kept";
-        let mut folder = self.lock.download()?;
+        let folder = self.lock.download()?;
         let mut copy = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -289,47 +361,71 @@ impl Switch {
             offset += count as u64;
         }
         copy.sync_all().map_err(|_| saved)?;
+        if let Some(web) = web {
+            let target = folder.path.join(crate::web::FOLDER);
+            if let Err(reason) = crate::web::mirror(web, &target) {
+                remove_entry(&self.lock, &target)?;
+                tracing::warn!(reason, outcome = "previous_web_not_kept", "update_prepare");
+            }
+        }
         sync(&folder.path).map_err(|()| saved)?;
-        let previous = self.lock.directory().join("previous");
-        remove_entry(&self.lock, &previous)?;
-        std::fs::rename(&folder.path, &previous).map_err(|_| saved)?;
-        folder.published = true;
-        self.lock.sync()?;
-        Ok(hex(&hasher.finalize()))
+        Ok(PreparedPrevious {
+            folder,
+            sha256: hex(&hasher.finalize()),
+        })
     }
 
-    /// Keep the running release's web build beside its image in `previous/web/` (hard
-    /// links), after [`Switch::save_previous`], so a manual roll back that starts the
-    /// previous release again also serves its own web build (#211 S6).
-    ///
-    /// `web` is the running release's own web folder ([`crate::web::release_web`]);
-    /// `None` (an image outside `releases/`, or a release without one) keeps nothing.
+    /// Publish the trial backup after saving a durable reference to the current
+    /// rollback copy. A crash before the boot pointer commits restores that copy.
     /// # Errors
-    /// The links could not be made or saved.
-    pub fn save_previous_web(&self, web: Option<&Path>) -> Result<(), &'static str> {
-        let Some(web) = web else {
-            return Ok(());
+    /// The journal or either backup rename could not be made durable.
+    pub fn publish_previous(&self, mut prepared: PreparedPrevious) -> Result<(), &'static str> {
+        let saved = "the previous release could not be kept";
+        let updates = self.lock.directory();
+        let previous = updates.join("previous");
+        let held = updates.join(HELD_PREVIOUS);
+        recover_previous(&self.lock, None)?;
+        if std::fs::symlink_metadata(&held).is_ok() {
+            return Err(saved);
+        }
+        let had_previous = match std::fs::symlink_metadata(&previous) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return Err(saved),
         };
-        let saved = "the previous release's web build could not be kept";
-        // Mirrored into a sweepable folder first, so `previous/web/` is whole or absent;
-        // the emptied folder is removed when `folder` drops.
-        let folder = self.lock.download()?;
-        crate::web::mirror(web, &folder.path.join(crate::web::FOLDER))?;
-        let target = self
-            .lock
-            .directory()
-            .join("previous")
-            .join(crate::web::FOLDER);
-        remove_entry(&self.lock, &target)?;
-        std::fs::rename(folder.path.join(crate::web::FOLDER), &target).map_err(|_| saved)?;
-        sync(&self.lock.directory().join("previous")).map_err(|()| saved)
+        write_private_marker(
+            &self.lock,
+            HANDOFF,
+            &PreviousHandoff {
+                to_version: self.version.clone(),
+                had_previous,
+            },
+            saved,
+        )?;
+        if had_previous {
+            std::fs::rename(&previous, &held).map_err(|_| saved)?;
+            self.lock.sync()?;
+        }
+        std::fs::rename(&prepared.folder.path, &previous).map_err(|_| saved)?;
+        prepared.folder.published = true;
+        self.lock.sync()
     }
 
-    /// Where the server writes its D295 database copy (`VACUUM INTO`), after
-    /// [`Switch::save_previous`]. The file does not exist yet.
-    #[must_use]
-    pub fn database_copy(&self) -> PathBuf {
-        self.lock.directory().join("previous").join(DATABASE)
+    /// Return an unauthorized update to staging without changing the boot pointer or backup.
+    /// # Errors
+    /// The verified release could not be moved back to staging.
+    pub fn restore_stage(self, reason: &'static str, current: &str) -> Result<(), &'static str> {
+        let release = self
+            .path
+            .parent()
+            .ok_or("the staged release has no folder")?;
+        remove_entry(&self.lock, &release.join(crate::web::FOLDER))?;
+        let updates = self.lock.directory();
+        std::fs::rename(release, updates.join("staged"))
+            .map_err(|_| "the release could not be returned to staging")?;
+        let mut state = status_of(updates, current);
+        state.applied = Some(record(&self.version, NOT_APPLIED, Some(reason)));
+        self.lock.write_state(&state)
     }
 
     /// Write `pending.json` (phase [`Phase::Switching`]): the last step before the exec.
@@ -348,11 +444,60 @@ impl Switch {
     pub fn abandon(self, current: &str, reason: &'static str) -> Result<(), &'static str> {
         let updates = self.lock.directory().to_owned();
         remove_pending(&self.lock)?;
+        recover_previous(&self.lock, None)?;
         remove_entry(&self.lock, &updates.join("releases").join(&self.version))?;
         let mut state = status_of(&updates, current);
         state.applied = Some(record(&self.version, NOT_APPLIED, Some(reason)));
         self.lock.write_state(&state)
     }
+}
+
+/// Recover a prepared replacement of the rollback copy without guessing which rename ran.
+#[derive(Serialize, Deserialize)]
+struct PreviousHandoff {
+    /// Only a durable boot pointer to this version releases the previous rollback copy.
+    to_version: String,
+    /// Distinguish no original copy from a crash before moving the original copy aside.
+    had_previous: bool,
+}
+
+/// Resolve a backup handoff after a refused switch, interrupted process or healthy commit.
+/// The update lock keeps both the candidate and the held copy out of competing writers.
+fn recover_previous(lock: &Locked, committed: Option<&str>) -> Result<(), &'static str> {
+    let updates = lock.directory();
+    let marker = updates.join(HANDOFF);
+    if !marker
+        .try_exists()
+        .map_err(|_| "the backup journal could not be read")?
+    {
+        return Ok(());
+    }
+    let mut bytes = Vec::new();
+    open_private(&marker)?
+        .take(MAX_PENDING + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "the backup journal could not be read")?;
+    let handoff: PreviousHandoff =
+        serde_json::from_slice(&bytes).map_err(|_| "the backup journal could not be read")?;
+    let previous = updates.join("previous");
+    let held = updates.join(HELD_PREVIOUS);
+    if let Some(version) = committed {
+        if version != handoff.to_version {
+            return Err("the backup journal names a different release");
+        }
+        remove_entry(lock, &held)?;
+    } else if held
+        .try_exists()
+        .map_err(|_| "the held backup could not be read")?
+    {
+        remove_entry(lock, &previous)?;
+        std::fs::rename(&held, &previous).map_err(|_| "the held backup could not be restored")?;
+        lock.sync()?;
+    } else if !handoff.had_previous {
+        remove_entry(lock, &previous)?;
+    }
+    std::fs::remove_file(marker).map_err(|_| "the backup journal could not be removed")?;
+    lock.sync()
 }
 
 /// What a starting server must do about a switch in flight; see [`resume`].
@@ -368,6 +513,13 @@ pub enum Resume {
     /// The switch was finished at this start (as the previous release), or B gave up
     /// undoing itself ([`UNDO_FAILED`]); the outcome is recorded.
     Finished(&'static str),
+    /// A forward marker settled after restart. The server can finish its original audit row.
+    ForwardSettled {
+        /// The action identity and exact target carried across exec.
+        pending: Pending,
+        /// The terminal outcome of the switch.
+        outcome: &'static str,
+    },
 }
 
 /// Decide, before the database opens, what this starting server does about a switch
@@ -409,14 +561,21 @@ pub fn resume_with(
     before_swap: impl FnOnce(&Path, &Path),
 ) -> Result<Resume, &'static str> {
     let updates = data.join("updates");
-    if std::fs::symlink_metadata(updates.join(PENDING)).is_err() {
+    if std::fs::symlink_metadata(updates.join(PENDING)).is_err()
+        && std::fs::symlink_metadata(updates.join(HANDOFF)).is_err()
+    {
         return Ok(Resume::Idle);
     }
     let lock = Locked::open(&updates)?;
     let Some(mut pending) = read_pending(&updates) else {
         remove_pending(&lock)?;
+        recover_previous(&lock, None)?;
         return Ok(Resume::Idle);
     };
+    if let Some(receipt) = recorded_forward(&lock, &pending) {
+        finish_recorded(&lock, &pending, receipt.outcome)?;
+        return Ok(finished_resume(pending, receipt.outcome));
+    }
     let own = own()?;
     if own == pending.to_sha256 {
         // A trial that cannot be recorded must not run at all: the caller then stays
@@ -428,6 +587,13 @@ pub fn resume_with(
                 pending.phase = Phase::Trial;
                 record(&pending)?;
                 Ok(Resume::Trial(pending))
+            }
+            Phase::Commit => {
+                commit_locked(&lock, &pending)?;
+                Ok(Resume::ForwardSettled {
+                    pending,
+                    outcome: APPLIED,
+                })
             }
             // B started again mid-trial (a reload or a restart into B): it is not
             // healthy as far as anyone can tell, so its trial fails.
@@ -448,7 +614,7 @@ pub fn resume_with(
     let outcome = if own == pending.from_sha256 {
         let reason = match pending.phase {
             Phase::Switching => DID_NOT_START,
-            Phase::Trial => STOPPED_IN_TRIAL,
+            Phase::Trial | Phase::Commit => STOPPED_IN_TRIAL,
             Phase::Rollback => undo_reason(pending.reason.as_deref()),
         };
         // B never ran after a failed exec, so the database is still A's own.
@@ -466,14 +632,26 @@ pub fn resume_with(
         remove_entry(&lock, &updates.join("releases").join(&pending.to_version))?;
         state.applied = Some(record(&pending.to_version, UNDONE, Some(reason)));
         state.paused = Some(pending.to_version.clone());
-        UNDONE
+        ForwardOutcome::Undone
     } else {
         state.applied = Some(record(&pending.to_version, NOT_APPLIED, Some(INTERRUPTED)));
-        NOT_APPLIED
+        ForwardOutcome::NotApplied
     };
-    remove_pending(&lock)?;
     lock.write_state(&state)?;
-    Ok(Resume::Finished(outcome))
+    finish_pending(&lock, &pending, outcome)?;
+    Ok(finished_resume(pending, outcome))
+}
+
+/// Preserve the action identity as a startup hint while its receipt stays on disk.
+fn finished_resume(pending: Pending, outcome: ForwardOutcome) -> Resume {
+    if pending.forward_audit.is_some() {
+        Resume::ForwardSettled {
+            pending,
+            outcome: outcome.as_str(),
+        }
+    } else {
+        Resume::Finished(outcome.as_str())
+    }
 }
 
 /// The recorded reason for an undo B began with `reason`: one of the reasons B gives
@@ -514,36 +692,166 @@ pub fn settle_served(
     own: impl FnOnce() -> Result<String, &'static str>,
 ) -> Result<Option<&'static str>, &'static str> {
     let updates = data.join("updates");
-    if std::fs::symlink_metadata(updates.join(PENDING)).is_err() {
+    if std::fs::symlink_metadata(updates.join(PENDING)).is_err()
+        && std::fs::symlink_metadata(updates.join(HANDOFF)).is_err()
+    {
         return Ok(None);
     }
     let lock = Locked::open(&updates)?;
     let Some(pending) = read_pending(&updates) else {
         remove_pending(&lock)?;
+        recover_previous(&lock, None)?;
         return Ok(None);
     };
+    if let Some(receipt) = recorded_forward(&lock, &pending) {
+        finish_recorded(&lock, &pending, receipt.outcome)?;
+        return Ok(Some(receipt.outcome.as_str()));
+    }
     let own = own()?;
+    if own == pending.to_sha256 && pending.phase == Phase::Commit {
+        commit_locked(&lock, &pending)?;
+        return Ok(Some(APPLIED));
+    }
     let mut state = status_of(&updates, current);
-    let reason = if own == pending.from_sha256 {
-        let reason = if pending.phase == Phase::Switching {
-            DID_NOT_START
+    let (reason, outcome) = if own == pending.from_sha256 {
+        let (reason, outcome) = if pending.phase == Phase::Switching {
+            (DID_NOT_START, ForwardOutcome::Undone)
         } else {
-            NOT_RESTORED
+            (NOT_RESTORED, ForwardOutcome::NotRestored)
         };
         remove_entry(&lock, &updates.join("releases").join(&pending.to_version))?;
         state.paused = Some(pending.to_version.clone());
         state.applied = Some(record(&pending.to_version, UNDONE, Some(reason)));
-        reason
+        (reason, outcome)
     } else if own == pending.to_sha256 {
         state.applied = Some(record(&pending.to_version, NOT_APPLIED, Some(UNDO_FAILED)));
-        UNDO_FAILED
+        (UNDO_FAILED, ForwardOutcome::UndoFailed)
     } else {
         state.applied = Some(record(&pending.to_version, NOT_APPLIED, Some(INTERRUPTED)));
-        INTERRUPTED
+        (INTERRUPTED, ForwardOutcome::NotApplied)
     };
-    remove_pending(&lock)?;
     lock.write_state(&state)?;
+    finish_pending(&lock, &pending, outcome)?;
     Ok(Some(reason))
+}
+
+/// Read the private receipts for manual switches that still need an audit acknowledgement.
+#[must_use]
+pub fn forward_receipts(data: &Path) -> Vec<ForwardReceipt> {
+    let Ok(entries) = std::fs::read_dir(data.join("updates")) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(FORWARD_RECEIPT_PREFIX) && name.ends_with(".json")
+        })
+        .filter_map(|entry| read_forward_receipt(&entry.path()))
+        .collect()
+}
+
+/// Remove the same receipt after SQLite records its outcome or confirms its audit is gone.
+/// # Errors
+/// The updates folder cannot be locked, the switch still needs its receipt for cleanup,
+/// or the receipt cannot be removed.
+pub fn acknowledge_forward_receipt(
+    data: &Path,
+    receipt: &ForwardReceipt,
+) -> Result<(), &'static str> {
+    if infraternal_plugin_api::release_version::channel(&receipt.version).is_none() {
+        return Err("the update audit receipt has an invalid release");
+    }
+    let lock = Locked::try_open(&data.join("updates"))?;
+    let name = forward_receipt_name(&receipt.audit)
+        .ok_or("the update audit receipt has an invalid admission")?;
+    let path = lock.directory().join(name);
+    if read_forward_receipt(&path).as_ref() != Some(receipt) {
+        return Ok(());
+    }
+    if let Some(pending) = read_pending(lock.directory())
+        && pending.forward_audit.as_ref() == Some(&receipt.audit)
+        && pending.to_version == receipt.version
+    {
+        return Err("the switch still needs its receipt for recovery");
+    }
+    std::fs::remove_file(path).map_err(|_| "the update audit receipt could not be removed")?;
+    lock.sync()
+}
+
+/// Read a terminal receipt if the active switch stopped after saving its outcome.
+fn recorded_forward(lock: &Locked, pending: &Pending) -> Option<ForwardReceipt> {
+    let audit = pending.forward_audit.as_ref()?;
+    let name = forward_receipt_name(audit)?;
+    read_forward_receipt(&lock.directory().join(name))
+        .filter(|receipt| receipt.audit == *audit && receipt.version == pending.to_version)
+}
+
+/// The private filename for a canonical admission ID.
+fn forward_receipt_name(audit: &RestartAudit) -> Option<String> {
+    let admission = uuid::Uuid::parse_str(&audit.admission).ok()?.simple();
+    if admission.to_string() != audit.admission {
+        return None;
+    }
+    Some(format!("{FORWARD_RECEIPT_PREFIX}{admission}.json"))
+}
+
+/// Read a bounded regular file whose name and validated contents agree.
+fn read_forward_receipt(path: &Path) -> Option<ForwardReceipt> {
+    let mut bytes = Vec::new();
+    open_private(path)
+        .ok()?
+        .take(MAX_PENDING + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_PENDING {
+        return None;
+    }
+    let receipt: ForwardReceipt = serde_json::from_slice(&bytes).ok()?;
+    infraternal_plugin_api::release_version::channel(&receipt.version)?;
+    let name = forward_receipt_name(&receipt.audit)?;
+    (path.file_name()?.to_str()? == name).then_some(receipt)
+}
+
+/// Keep the terminal result durable before final cleanup can discard the switch details.
+fn finish_pending(
+    lock: &Locked,
+    pending: &Pending,
+    outcome: ForwardOutcome,
+) -> Result<(), &'static str> {
+    if let Some(audit) = &pending.forward_audit {
+        let name = forward_receipt_name(audit)
+            .ok_or("the update audit receipt has an invalid admission")?;
+        let receipt = ForwardReceipt {
+            audit: audit.clone(),
+            version: pending.to_version.clone(),
+            outcome,
+        };
+        write_private_marker(
+            lock,
+            &name,
+            &receipt,
+            "the update audit receipt could not be saved",
+        )?;
+        finish_recorded(lock, pending, outcome)
+    } else if outcome == ForwardOutcome::Applied {
+        finish_recorded(lock, pending, outcome)
+    } else {
+        remove_pending(lock)?;
+        recover_previous(lock, None)
+    }
+}
+
+/// Finish backup cleanup without replaying a database restore or a boot pointer change.
+fn finish_recorded(
+    lock: &Locked,
+    pending: &Pending,
+    outcome: ForwardOutcome,
+) -> Result<(), &'static str> {
+    let committed = (outcome == ForwardOutcome::Applied).then_some(pending.to_version.as_str());
+    recover_previous(lock, committed)?;
+    remove_pending(lock)
 }
 
 /// Whether a switch is in flight here (`pending.json` exists). A server never starts
@@ -553,8 +861,9 @@ pub fn in_flight(data: &Path) -> bool {
     std::fs::symlink_metadata(data.join("updates").join(PENDING)).is_ok()
 }
 
-/// Make B the release that starts (its health check passed): point `current` at
-/// `releases/<B>`, remove the marker and record the outcome.
+/// Make B the release that starts after its health check and record the outcome.
+/// Point `current` at `releases/<B>`. For a manual apply, leave a separate
+/// receipt until the server acknowledges its durable audit.
 ///
 /// `previous/` (A and the database copy) is kept until the next update (D295), for a
 /// manual roll back. Retention of older release folders runs after the trial opens to
@@ -564,25 +873,29 @@ pub fn in_flight(data: &Path) -> bool {
 /// # Errors
 /// The marker no longer describes this trial, or the pointer could not be saved.
 pub fn commit(data: &Path, trial: &Pending) -> Result<(), &'static str> {
-    let saved = "the update could not be committed";
     let updates = data.join("updates");
     let lock = Locked::open(&updates)?;
     if read_pending(&updates).as_ref() != Some(trial) {
         return Err("the update marker changed during the health check");
     }
-    let temporary = updates.join("current.tmp");
-    let _ = std::fs::remove_file(&temporary);
-    std::os::unix::fs::symlink(Path::new("releases").join(&trial.to_version), &temporary)
-        .map_err(|_| saved)?;
-    std::fs::rename(&temporary, updates.join("current")).map_err(|_| saved)?;
-    lock.sync()?;
-    remove_pending(&lock)?;
-    let mut state = status_of(&updates, &trial.to_version);
+    commit_locked(&lock, trial)
+}
+
+/// Finish a healthy trial or replay one whose boot pointer was already saved.
+fn commit_locked(lock: &Locked, trial: &Pending) -> Result<(), &'static str> {
+    if trial.phase != Phase::Commit {
+        let mut committed = trial.clone();
+        committed.phase = Phase::Commit;
+        write_pending(lock, &committed)?;
+    }
+    point_current(lock, &trial.to_version)?;
+    let mut state = status_of(lock.directory(), &trial.to_version);
     state.applied = Some(record(&trial.to_version, APPLIED, None));
     if state.paused.as_deref() == Some(trial.to_version.as_str()) {
         state.paused = None;
     }
-    lock.write_state(&state)
+    lock.write_state(&state)?;
+    finish_pending(lock, trial, ForwardOutcome::Applied)
 }
 
 /// What B needs to exec A again: the kept image, its expected SHA-256 and A's argv\[0\].
@@ -788,6 +1101,7 @@ pub fn begin_manual_rollback(
         started: now(),
         reason: Some(MANUAL.to_owned()),
         undo_attempts: 0,
+        forward_audit: None,
         sessions: Vec::new(),
     };
     if let Err(reason) = write_pending(&lock, &pending) {
@@ -821,6 +1135,60 @@ pub(crate) fn point_current(lock: &Locked, version: &str) -> Result<(), &'static
         .map_err(|_| saved)?;
     std::fs::rename(&temporary, updates.join("current")).map_err(|_| saved)?;
     lock.sync()
+}
+
+/// Publish only when the boot pointer and its image match the serving process.
+/// Wait for the updater's lock before checking both so startup can repair the CLI during a check.
+/// # Errors
+/// The lock stayed busy, the updates folder is unsafe, or the publication task failed.
+pub async fn with_running_boot_image(
+    data: &Path,
+    version: &str,
+    artifact: &str,
+    running_image: &Path,
+    publish: impl FnOnce() + Send + 'static,
+) -> Result<(), &'static str> {
+    use std::os::unix::fs::MetadataExt as _;
+    if infraternal_plugin_api::release_version::channel(version).is_none() {
+        return Ok(());
+    }
+    let updates = data.join("updates");
+    let target = Path::new("releases").join(version);
+    let points_here = || std::fs::read_link(updates.join("current")).as_ref().ok() == Some(&target);
+    if !points_here() {
+        return Ok(());
+    }
+    // Give an in-progress update check its normal deadline while keeping this wait cancellable.
+    let lock = tokio::time::timeout(crate::update::CHECK_LIMIT, Locked::wait(&updates))
+        .await
+        .map_err(|_| "the update lock stayed busy during CLI repair")??;
+    if !points_here() {
+        return Ok(());
+    }
+    let boot_image = updates.join(target).join(artifact);
+    let running_image = running_image.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        let (Ok(boot), Ok(running)) = (open_private(&boot_image), File::open(running_image)) else {
+            return;
+        };
+        let (Ok(boot_metadata), Ok(running_metadata)) = (boot.metadata(), running.metadata())
+        else {
+            return;
+        };
+        let same_inode = (boot_metadata.dev(), boot_metadata.ino())
+            == (running_metadata.dev(), running_metadata.ino());
+        // A warm exec runs from a sealed copy, so identical bytes can have different inodes.
+        if same_inode
+            || (boot_metadata.len() == running_metadata.len()
+                && digest(&boot)
+                    .is_ok_and(|expected| digest(&running).is_ok_and(|actual| expected == actual)))
+        {
+            publish();
+        }
+    })
+    .await
+    .map_err(|_| "the CLI repair task did not finish")
 }
 
 /// SHA-256 of everything in `file`, as lowercase hex, read with positional reads.
@@ -876,9 +1244,23 @@ fn read_pending(updates: &Path) -> Option<Pending> {
 
 /// Replace `pending.json` atomically (private temporary file, flush, rename, flush folder).
 fn write_pending(lock: &Locked, pending: &Pending) -> Result<(), &'static str> {
-    let saved = "the update marker could not be saved";
+    write_private_marker(
+        lock,
+        PENDING,
+        pending,
+        "the update marker could not be saved",
+    )
+}
+
+/// Publish a private JSON marker before its dependent file changes can begin.
+fn write_private_marker(
+    lock: &Locked,
+    name: &str,
+    value: &impl Serialize,
+    saved: &'static str,
+) -> Result<(), &'static str> {
     let updates = lock.directory();
-    let temporary = updates.join("pending.json.tmp");
+    let temporary = updates.join(format!("{name}.tmp"));
     let _ = std::fs::remove_file(&temporary);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -887,11 +1269,11 @@ fn write_pending(lock: &Locked, pending: &Pending) -> Result<(), &'static str> {
         .custom_flags(nix::libc::O_NOFOLLOW)
         .open(&temporary)
         .map_err(|_| saved)?;
-    let bytes = serde_json::to_vec(pending).map_err(|_| saved)?;
+    let bytes = serde_json::to_vec(value).map_err(|_| saved)?;
     file.write_all(&bytes)
         .and_then(|()| file.sync_all())
         .map_err(|_| saved)?;
-    std::fs::rename(&temporary, updates.join(PENDING)).map_err(|_| saved)?;
+    std::fs::rename(&temporary, updates.join(name)).map_err(|_| saved)?;
     lock.sync()
 }
 

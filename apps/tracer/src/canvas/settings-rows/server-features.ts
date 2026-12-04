@@ -5,7 +5,7 @@
  *
  * It uses the server's own feature switch, the owner actions `plugins.list` and `plugins.set_enabled`, over the canvas
  * connection, so the Settings row and any other caller change the same stored setting. The server lets the owner switch a
- * feature only within 15 minutes of a passkey sign-in. When it refuses, the row asks for the passkey once, reconnects so
+ * feature only within the browser admin window. When it refuses, the row asks for the passkey once, reconnects so
  * the connection carries the fresh sign-in, and tries again; a second refusal is final and the row says so.
  */
 import type { SettingBacking } from "../views/settings-outline";
@@ -45,7 +45,7 @@ export function appWindowsBacking(link: FeatureLink): SettingBacking {
       try {
         await set(value);
         return;
-      } catch { /* most often a sign-in older than 15 minutes: confirm once, below */ }
+      } catch { /* most often a passkey tap outside the admin window: confirm once, below */ }
       try {
         await link.confirmAndReconnect();
         await set(value);

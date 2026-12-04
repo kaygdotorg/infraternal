@@ -684,7 +684,7 @@ pub struct MeshService {
     /// One admitted receipt finalizer per service; waiting workers remain cancelable.
     receipt_finalizer: std::sync::Arc<tokio::sync::Semaphore>,
     // Request-local authority is never installed in the shared service.
-    fresh_authority: Option<String>,
+    fresh_authority: Option<(String, infraternal_plugin_api::AdminWindow)>,
     store: crate::store::Store,
     invalid_hosts: crate::diagnostics::InvalidHosts,
     list_diagnostics: StorageDiagnostics,
@@ -821,9 +821,13 @@ impl MeshService {
     /// Bind the browser's admin-window authority to the transaction that commits the edit.
     /// Direct service callers remain responsible for authenticating their adapter.
     #[must_use]
-    pub fn with_fresh_authority(&self, token_hash: String) -> Self {
+    pub fn with_fresh_authority(
+        &self,
+        token_hash: String,
+        window: infraternal_plugin_api::AdminWindow,
+    ) -> Self {
         let mut request = self.clone();
-        request.fresh_authority = Some(token_hash);
+        request.fresh_authority = Some((token_hash, window));
         request
     }
 
@@ -1079,7 +1083,10 @@ impl MeshService {
                     &settings,
                     crate::route_api::Actor::User {
                         id: actor,
-                        fresh: self.fresh_authority.as_deref(),
+                        fresh: self
+                            .fresh_authority
+                            .as_ref()
+                            .map(|(hash, window)| (hash.as_str(), window)),
                     },
                     request,
                     now,
@@ -1098,7 +1105,9 @@ impl MeshService {
                     action,
                     input,
                     now,
-                    self.fresh_authority.as_deref(),
+                    self.fresh_authority
+                        .as_ref()
+                        .map(|(hash, window)| (hash.as_str(), window)),
                 )
                 .await?;
                 if action == "mesh.default.set" || action == "mesh.rotation.interval.set" {
@@ -1992,7 +2001,8 @@ impl MeshService {
         Ok(tx)
     }
 
-    /// Commit a Mesh mutation, fencing approved member deletions against plugin retirement, and publish the change.
+    /// Recheck browser authority and fence approved member deletion against plugin retirement
+    /// before committing the mutation and publishing its change.
     async fn finish_change(
         &self,
         mut tx: Transaction<'static, Sqlite>,
@@ -2017,13 +2027,13 @@ impl MeshService {
             .execute(&mut *tx).await.map_err(|error| map_sql_error(error))?;
         // Re-read inside the writer transaction after all waits, immediately before
         // commit. Denial rolls back inventory, revision and audit together [28].
-        if let Some(token_hash) = &self.fresh_authority
+        if let Some((token_hash, window)) = &self.fresh_authority
             && !infraternal_plugin_api::fresh_session_tx(
                 &mut tx,
                 token_hash,
                 actor,
                 now,
-                infraternal_plugin_api::ADMIN_WINDOW_SECONDS,
+                window.seconds(),
             )
             .await
             .map_err(|error| map_sql_error(error))?

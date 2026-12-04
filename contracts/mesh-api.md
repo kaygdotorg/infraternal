@@ -164,7 +164,7 @@ of the other tags on affected hosts, because node tag metadata changes.
 
 Browser node/tag/grant deletion, membership removal, grant endpoint moves, and
 role definition/assignment require a passkey tap within the browser's
-15-minute admin window (D28, D333: one tap starts 15 minutes of admin actions).
+admin window (D28, D333, D423). The window defaults to 60 minutes.
 So do the writes that create or widen access: `mesh.grant.create`,
 `mesh.grant.rename` and `mesh.tag.member.add` (D209, D375 A4, #733). No API key
 can call any of these three. Freshness is checked at admission and

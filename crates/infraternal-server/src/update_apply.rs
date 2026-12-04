@@ -35,10 +35,11 @@
 //! the quiet window. `INFRATERNAL_STAGING_FAULTS` gives named releases one fault each
 //! (see [`StagingFault`]). Together they let a real root server prove every rollback
 //! path without publishing anything.
+use infraternal_plugin_api::authority::{Admission, RestartAudit, ServerAdmin, Surface};
 use infraternal_plugin_release::{
-    apply::{self, Pending, Phase, Resume, Switch, Undo},
+    apply::{self, Pending, Phase, PreparedPrevious, Resume, Switch, Undo},
     cli_link,
-    update::{self, Updater},
+    update::{self, Confirmed, Updater},
 };
 use std::{
     net::SocketAddr,
@@ -74,11 +75,6 @@ pub enum SwitchRequest {
         reply: oneshot::Sender<Result<(), ()>>,
     },
 }
-
-/// Set when the owner asks to apply now (#211 S5): the next attempt skips the quiet window.
-static FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Wakes the quiet-window task when [`FORCE`] is set.
-static NOW: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// The restart loop's inbox; `None` until the CLI registers with [`switch_requests`].
 static SWITCHES: Mutex<Option<mpsc::Sender<SwitchRequest>>> = Mutex::new(None);
@@ -210,15 +206,18 @@ pub struct ServerApplier {
     data: PathBuf,
     /// The server image's file name inside a release folder.
     artifact: &'static str,
+    /// The server database holds both the original caller and the copy for this update.
+    pool: sqlx::SqlitePool,
 }
 
 impl ServerApplier {
     /// An applier for the data folder `data` on a platform whose server image is `artifact`.
     #[must_use]
-    pub fn new(data: &Path, artifact: &'static str) -> Self {
+    pub fn new(data: &Path, artifact: &'static str, pool: sqlx::SqlitePool) -> Self {
         Self {
             data: data.to_owned(),
             artifact,
+            pool,
         }
     }
 
@@ -267,13 +266,13 @@ impl ServerApplier {
 }
 
 impl infraternal_plugin_release::applier::UpdateApplier for ServerApplier {
-    /// Wakes the quiet-window task and tells it to skip the quiet window for the staged release. The
-    /// task confirms the stage again (the channel may have withdrawn it) and does the whole switch, so
-    /// `release` is dropped here to free the folder lock for it. The answer means "started": a switch
-    /// that fails afterwards is recorded in the history and shown in the state, not returned here.
+    /// Give the worker the exact verified image, update lock and original caller.
+    /// The response confirms acceptance. The update history records the actual switch.
     fn apply(
         &self,
-        release: update::Confirmed,
+        release: Confirmed,
+        caller: Arc<dyn Admission>,
+        audit: Option<RestartAudit>,
     ) -> infraternal_plugin_api::Operation<
         '_,
         Result<infraternal_plugin_release::applier::Started, &'static str>,
@@ -282,10 +281,31 @@ impl infraternal_plugin_release::applier::UpdateApplier for ServerApplier {
             if apply::in_flight(&self.data) {
                 return Err("an earlier update switch has not finished");
             }
+            if switch_sender().is_none() {
+                return Err("this server has no restart control to switch with");
+            }
             let to = release.version().to_owned();
-            drop(release);
-            FORCE.store(true, std::sync::atomic::Ordering::SeqCst);
-            NOW.notify_one();
+            let pool = self.pool.clone();
+            let artifact = self.artifact;
+            let data = self.data.clone();
+            // This task owns the switch even if the browser closes after accepting it.
+            // The verified image already holds the folder lock used by automatic apply.
+            tokio::spawn(async move {
+                if let Err(reason) = switch_confirmed(
+                    &pool,
+                    &data,
+                    artifact,
+                    release,
+                    Some(caller.as_ref()),
+                    audit,
+                )
+                .await
+                {
+                    caller.finish(Err(reason)).await;
+                    tracing::info!(reason, "manual_update_not_applied");
+                    settle_forward_receipts(&pool, &data).await;
+                }
+            });
             Ok(infraternal_plugin_release::applier::Started {
                 to,
                 lost_since: None,
@@ -305,7 +325,7 @@ impl infraternal_plugin_release::applier::UpdateApplier for ServerApplier {
         Result<infraternal_plugin_release::applier::Started, &'static str>,
     > {
         Box::pin(async move {
-            let applier = Self::new(&self.data, self.artifact);
+            let applier = Self::new(&self.data, self.artifact, self.pool.clone());
             let (waiting, cancelled) = oneshot::channel();
             let task = tokio::spawn(async move {
                 let result = applier
@@ -317,6 +337,9 @@ impl infraternal_plugin_release::applier::UpdateApplier for ServerApplier {
                 admission
                     .finish(result.as_ref().map(|_| ()).map_err(|reason| *reason))
                     .await;
+                if result.is_err() {
+                    settle_forward_receipts(&applier.pool, &applier.data).await;
+                }
                 result
             });
             let result = task.await.map_err(|_| "the roll back could not finish")?;
@@ -352,7 +375,7 @@ impl ServerApplier {
             self.artifact,
         )
         .ok_or("there is no earlier version to go back to")?;
-        let applier = Self::new(&self.data, self.artifact);
+        let applier = Self::new(&self.data, self.artifact, self.pool.clone());
         let target = review.version.unwrap_or_else(|| plan.to_version.clone());
         let copy_id = review.copy_id.unwrap_or_else(|| plan.copy_id.clone());
         let caller = admission.clone();
@@ -507,7 +530,7 @@ pub fn startup(data: &Path) -> Result<(), &'static str> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pending);
             TRIAL_OPEN.send_replace(true);
         }
-        Ok(Resume::Finished(outcome)) => {
+        Ok(Resume::Finished(outcome) | Resume::ForwardSettled { outcome, .. }) => {
             tracing::warn!(outcome, "update_switch_finished");
         }
         Err(apply::TRIAL_NOT_RECORDED) => {
@@ -540,7 +563,15 @@ pub(crate) fn start(
     let timing = Timing::from_environment();
     tokio::spawn(async move {
         if trial.is_none() {
-            settle_served(&data).await;
+            recover_served_update(
+                &pool,
+                &data,
+                infraternal_plugin_api::VERSION,
+                artifact,
+                Path::new("/proc/self/exe"),
+                publish_cli_link,
+            )
+            .await;
         }
         if let Some(trial) = trial {
             // A trial ends in an exec (undo) or a commit; only after a commit does this
@@ -559,6 +590,30 @@ pub(crate) fn start(
         )
         .await;
     });
+}
+
+/// Finish update recovery once this release can serve and publish its CLI.
+async fn recover_served_update(
+    pool: &sqlx::SqlitePool,
+    data: &Path,
+    running: &str,
+    artifact: &str,
+    running_image: &Path,
+    publish: impl FnOnce(&Path, &str, &str) + Send + 'static,
+) {
+    settle_served(data).await;
+    let repair = {
+        let (publish_data, publish_version, publish_artifact) =
+            (data.to_owned(), running.to_owned(), artifact.to_owned());
+        apply::with_running_boot_image(data, running, artifact, running_image, move || {
+            publish(&publish_data, &publish_version, &publish_artifact);
+        })
+        .await
+    };
+    if let Err(reason) = repair {
+        tracing::warn!(reason, "update_cli_link_repair_failed");
+    }
+    settle_forward_receipts(pool, data).await;
 }
 
 /// This release serves and is not on trial: settle any marker its start could not
@@ -753,38 +808,23 @@ async fn quiet_window_with<Q, QFut, F, Fut>(
     let mut changes = update::changes();
     loop {
         let state = update::status(data, infraternal_plugin_api::VERSION);
-        let forced = FORCE.load(std::sync::atomic::Ordering::SeqCst);
-        if !may_apply(&state, forced) {
-            // Nothing to apply, or automatic apply is off and nobody asked: wait for a change
-            // of state or for the owner's explicit apply (J1130).
-            tokio::select! {
-                result = changes.changed() => if result.is_err() { return },
-                () = NOW.notified() => {}
+        if !may_apply(&state) {
+            if changes.changed().await.is_err() {
+                return;
             }
             continue;
         }
-        let window = if forced {
-            Duration::ZERO
-        } else {
-            let quiet = read_quiet().await;
-            let idle = idle_for();
-            if idle < quiet {
-                // Sleep until the window could close; typing meanwhile only moves it. A state
-                // or setting change wakes the wait so a shorter quiet window takes effect
-                // without waiting out the previous sleep, and "Update now" ends the wait at once.
-                tokio::select! {
-                    () = tokio::time::sleep(quiet.saturating_sub(idle)) => {}
-                    result = changes.changed() => if result.is_err() { return },
-                    () = NOW.notified() => {}
-                }
-                continue;
+        let window = read_quiet().await;
+        let idle = idle_for();
+        if idle < window {
+            // Typing moves the window. A state change can shorten it while we wait.
+            tokio::select! {
+                () = tokio::time::sleep(window.saturating_sub(idle)) => {}
+                result = changes.changed() => if result.is_err() { return },
             }
-            quiet
-        };
-        // The owner's request skips the quiet window for this one attempt (an update never
-        // waits for it when the owner asked for it by name); a failure is not forced again.
+            continue;
+        }
         let outcome = attempt(window).await;
-        FORCE.store(false, std::sync::atomic::Ordering::SeqCst);
         match outcome {
             // The restart loop is about to exec the new release.
             Ok(()) => return std::future::pending().await,
@@ -797,15 +837,13 @@ async fn quiet_window_with<Q, QFut, F, Fut>(
     }
 }
 
-/// Whether the quiet-window task may start a switch: a release is staged and not paused,
-/// and either the owner asked for it by name (`forced`) or automatic apply is on (J1130).
-/// With automatic apply off the server still checks and stages, but never switches alone.
-fn may_apply(state: &update::UpdateState, forced: bool) -> bool {
-    let ready = state
-        .staged
-        .as_ref()
-        .is_some_and(|staged| state.paused.as_ref() != Some(staged));
-    ready && (state.automatic || forced)
+/// The quiet-window worker only applies a ready release while automatic apply is on.
+fn may_apply(state: &update::UpdateState) -> bool {
+    state.automatic
+        && state
+            .staged
+            .as_ref()
+            .is_some_and(|staged| state.paused.as_ref() != Some(staged))
 }
 
 /// Why one apply attempt stopped.
@@ -833,6 +871,23 @@ async fn switch_once(
     if crate::update_activity::idle_for() < quiet {
         return Err(Retry::Soon);
     }
+    let result = switch_confirmed(pool, data, artifact, confirmed, None, None).await;
+    if result.is_err() {
+        settle_forward_receipts(pool, data).await;
+    }
+    result.map_err(Retry::Later)
+}
+
+/// Install the verified candidate and hand it to the restart loop while the lock is held.
+/// The manual caller's live authority is checked again after the slow copy.
+async fn switch_confirmed(
+    pool: &sqlx::SqlitePool,
+    data: &Path,
+    artifact: &'static str,
+    confirmed: Confirmed,
+    caller: Option<&dyn Admission>,
+    audit: Option<RestartAudit>,
+) -> Result<(), &'static str> {
     let to_version = confirmed.version().to_owned();
     // The running release's own web build, kept with its image so a manual roll back
     // serves it again (#211 S6). Resolved before install, which may replace `current`.
@@ -841,38 +896,31 @@ async fn switch_once(
         let switch = apply::install(confirmed, artifact)?;
         let running = std::fs::File::open("/proc/self/exe")
             .map_err(|_| "the running image could not be read")?;
-        let from_sha256 = switch.save_previous(&running, artifact)?;
-        // Only a later manual roll back needs it, so a failure never blocks the update:
-        // that roll back would then serve `--web-root` (or no web build).
-        if let Err(reason) = switch.save_previous_web(running_web.as_deref()) {
-            tracing::warn!(reason, outcome = "previous_web_not_kept", "update_prepare");
-        }
+        let previous = switch.prepare_previous(&running, artifact, running_web.as_deref())?;
         let to_sha256 = switch.digest()?;
-        Ok::<_, &'static str>((switch, from_sha256, to_sha256))
+        Ok::<_, &'static str>((switch, previous, to_sha256))
     })
     .await
-    .map_err(|_| Retry::Later("the update could not be prepared"))?;
-    let (switch, from_sha256, to_sha256) = prepared.map_err(Retry::Later)?;
-    let give_up = |switch: Switch, reason: &'static str| {
-        let _ = switch.abandon(infraternal_plugin_api::VERSION, reason);
-        crate::update_activity::freeze(false);
-        Retry::Later(reason)
-    };
+    .map_err(|_| "the update could not be prepared")?;
+    let (switch, previous, to_sha256) = prepared?;
     // The new release must list these again before it commits (owner, 2026-11-21).
     let Some(sessions) = live_sessions(registered_inventory().as_ref()) else {
-        return Err(give_up(switch, "the live sessions could not be listed"));
+        return Err(abandon_switch(
+            switch,
+            "the live sessions could not be listed",
+        ));
     };
     // From the copy to the exec no terminal input is taken, so nothing the copy lacks
     // is acknowledged to a shim (J1085); a refused switch admits it again.
     crate::update_activity::freeze(true);
     // D295: one online copy of the database, right before the switch.
-    if let Err(reason) = copy_database(pool, &switch.database_copy()).await {
-        return Err(give_up(switch, reason));
+    if let Err(reason) = copy_database(pool, &previous.database_copy()).await {
+        return Err(abandon_switch(switch, reason));
     }
     let pending = Pending {
         phase: Phase::Switching,
         from_version: infraternal_plugin_api::VERSION.to_owned(),
-        from_sha256,
+        from_sha256: previous.sha256.clone(),
         from_path: running_path(),
         to_version: to_version.clone(),
         to_sha256,
@@ -880,49 +928,103 @@ async fn switch_once(
         started: now(),
         reason: None,
         undo_attempts: 0,
+        forward_audit: audit,
         sessions: sessions
             .iter()
             .map(|id| uuid::Uuid::from_bytes(*id).simple().to_string())
             .collect(),
     };
-    if let Err(reason) = switch.begin(&pending) {
-        return Err(give_up(switch, reason));
-    }
-    let sender = SWITCHES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let Some(sender) = sender else {
-        return Err(give_up(
+    let Some(sender) = switch_sender() else {
+        return Err(abandon_switch(
             switch,
             "this server has no restart control to switch with",
         ));
     };
+    publish_switch(pool, switch, previous, &pending, caller, &sender).await
+}
+
+/// Remove the unused installation and unfreeze input when no switch will happen.
+fn abandon_switch(switch: Switch, reason: &'static str) -> &'static str {
+    let _ = switch.abandon(infraternal_plugin_api::VERSION, reason);
+    crate::update_activity::freeze(false);
+    reason
+}
+
+/// The only publication path for a prepared forward switch. A manual request still
+/// needs live authority after waiting for a restart slot and a database writer.
+pub(crate) async fn publish_switch(
+    pool: &sqlx::SqlitePool,
+    switch: Switch,
+    previous: PreparedPrevious,
+    pending: &Pending,
+    caller: Option<&dyn Admission>,
+    sender: &mpsc::Sender<SwitchRequest>,
+) -> Result<(), &'static str> {
+    let Ok(permit) = sender.reserve().await else {
+        return Err(abandon_switch(switch, "the restart control is not running"));
+    };
+    let authority = match manual_switch_writer(pool, caller).await {
+        Ok(authority) => authority,
+        Err(reason) => {
+            let restored = switch.restore_stage(reason, infraternal_plugin_api::VERSION);
+            crate::update_activity::freeze(false);
+            restored?;
+            return Err(reason);
+        }
+    };
+    if let Err(reason) = switch
+        .publish_previous(previous)
+        .and_then(|()| switch.begin(pending))
+    {
+        return Err(abandon_switch(switch, reason));
+    }
     tracing::info!(
         from = pending.from_version,
-        to = to_version,
+        to = pending.to_version,
         "update_switch_requested"
     );
     let (reply, answer) = oneshot::channel();
-    if let Err(mpsc::error::SendError(request)) =
-        sender.send(SwitchRequest::Apply { switch, reply }).await
-    {
-        let SwitchRequest::Apply { switch, .. } = request else {
-            unreachable!("the request sent was an apply");
-        };
-        return Err(give_up(switch, "the restart control is not running"));
-    }
+    permit.send(SwitchRequest::Apply { switch, reply });
+    drop(authority);
     match answer.await {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(switch)) => Err(give_up(
+        Ok(Err(switch)) => Err(abandon_switch(
             switch,
             "the new release was refused for the switch",
         )),
         Err(_) => {
             crate::update_activity::freeze(false);
-            Err(Retry::Later("the restart control dropped the switch"))
+            Err("the restart control dropped the switch")
         }
     }
+}
+
+/// Get the live restart control without holding its lock through an await.
+fn switch_sender() -> Option<mpsc::Sender<SwitchRequest>> {
+    SWITCHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Hold the writer after a final live authority check and through the switch handoff.
+async fn manual_switch_writer(
+    pool: &sqlx::SqlitePool,
+    caller: Option<&dyn Admission>,
+) -> Result<Option<sqlx::Transaction<'static, sqlx::Sqlite>>, &'static str> {
+    let Some(caller) = caller else {
+        return Ok(None);
+    };
+    // The local operator's authority is fixed by the control socket, not by SQLite.
+    if caller.surface() == Surface::Local {
+        caller.recheck(&ServerAdmin).await?;
+        return Ok(None);
+    }
+    let mut writer = infraternal_plugin_api::storage::begin_immediate(pool)
+        .await
+        .map_err(|_| "the update authority could not be checked")?;
+    caller.check(&mut writer, &ServerAdmin).await?;
+    Ok(Some(writer))
 }
 
 /// Write the D295 database copy to `path` with `VACUUM INTO`, make it private (0600)
@@ -961,6 +1063,92 @@ pub(crate) async fn copy_database(
     .ok()
     .and_then(Result::ok)
     .ok_or("the database copy could not be synced")
+}
+
+/// Retry terminal audits at startup and after a switch attempt. There is no audit timer.
+async fn settle_forward_receipts(pool: &sqlx::SqlitePool, data: &Path) {
+    for receipt in apply::forward_receipts(data) {
+        match settle_forward_audit(pool, &receipt).await {
+            Ok(ForwardSettlement::Conflict) => {
+                tracing::warn!("update_audit_outcome_conflict");
+                continue;
+            }
+            Ok(ForwardSettlement::Settled | ForwardSettlement::Orphaned) => {}
+            Err(error) => {
+                tracing::warn!(error_kind = ?error, "update_audit_settlement_failed");
+                continue;
+            }
+        }
+        let data = data.to_owned();
+        let acknowledged = tokio::task::spawn_blocking(move || {
+            apply::acknowledge_forward_receipt(&data, &receipt)
+        })
+        .await;
+        if !matches!(acknowledged, Ok(Ok(()))) {
+            tracing::warn!("update_audit_receipt_retained");
+        }
+    }
+}
+
+/// What SQLite confirmed about the terminal switch receipt.
+#[derive(Debug, PartialEq, Eq)]
+enum ForwardSettlement {
+    /// The exact audit row records this outcome.
+    Settled,
+    /// Restore or retention removed this admission. Its receipt can expire after cleanup.
+    Orphaned,
+    /// The matching row has a different, explicit outcome. Keep the receipt for investigation.
+    Conflict,
+}
+
+/// Persist or confirm the exact terminal audit in a fully synced SQLite commit.
+async fn settle_forward_audit(
+    pool: &sqlx::SqlitePool,
+    receipt: &apply::ForwardReceipt,
+) -> Result<ForwardSettlement, sqlx::Error> {
+    use sqlx::Connection as _;
+    let mut connection = crate::action_authority::durable_audit_writer(pool).await?;
+    let mut writer = connection.begin_with("BEGIN IMMEDIATE").await?;
+    let row = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM action_audit WHERE id=? AND action_id=? AND target_id=? AND minute IS NULL
+         AND substr(actor_id,-33)=?",
+    )
+    .bind(receipt.audit.row)
+    .bind(infraternal_plugin_release::descriptor::UPDATE_APPLY.id)
+    .bind(&receipt.version)
+    .bind(crate::action_authority::restart_audit_suffix(
+        &receipt.audit,
+    ))
+    .fetch_optional(&mut *writer)
+    .await?;
+    let Some(row) = row else {
+        writer.rollback().await?;
+        return Ok(ForwardSettlement::Orphaned);
+    };
+    let (state, reason) = if receipt.outcome == apply::ForwardOutcome::Applied {
+        ("complete", "")
+    } else {
+        ("failed", receipt.outcome.as_str())
+    };
+    let saved = sqlx::query(
+        "UPDATE action_audit SET state=?, result=?,
+         completed_at=CASE WHEN result='unfinished' THEN unixepoch() ELSE COALESCE(completed_at, unixepoch()) END
+         WHERE id=?
+           AND (state='pending' OR (state='failed' AND result='unfinished') OR (state=? AND result=?))",
+    )
+    .bind(state)
+    .bind(reason)
+    .bind(row)
+    .bind(state)
+    .bind(reason)
+    .execute(&mut *writer)
+    .await?;
+    writer.commit().await?;
+    Ok(if saved.rows_affected() == 1 {
+        ForwardSettlement::Settled
+    } else {
+        ForwardSettlement::Conflict
+    })
 }
 
 /// The new release's trial: health within [`TRIAL_LIMIT`], then commit or undo.
@@ -1028,6 +1216,7 @@ async fn run_trial(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                     TRIAL_OPEN.send_replace(false);
+                    settle_forward_receipts(pool, &data).await;
                     // Prune older downloaded releases only after the trial has committed
                     // and terminals are open, in its own blocking task under the updates
                     // lock so slow deletions never delay the update (#580, D414).

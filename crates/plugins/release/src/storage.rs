@@ -2,7 +2,7 @@
 
 use infraternal_db::rusqlite::{OptionalExtension as _, Transaction, params};
 use infraternal_db::{Database, Error as DatabaseError};
-use infraternal_plugin_api::{ADMIN_WINDOW_SECONDS, Operation};
+use infraternal_plugin_api::{AdminWindow, Operation};
 
 /// Read the switch and channel using one snapshot of the settings row.
 pub const CHANNEL_SETTINGS_SQL: &str = "SELECT enabled,COALESCE(json_extract(settings,'$.channel'),'stable') FROM plugin_settings WHERE role='server' AND plugin='release'";
@@ -29,6 +29,8 @@ pub struct Authority {
     pub user: String,
     /// The socket's session hash.
     pub token_hash: String,
+    /// Shared policy read again under the database writer lock.
+    pub admin_window: AdminWindow,
 }
 
 /// The operations needed by release settings and update controls.
@@ -99,7 +101,7 @@ fn is_fresh(
             auth.user,
             now,
             now,
-            ADMIN_WINDOW_SECONDS,
+            auth.admin_window.seconds(),
             now
         ],
         |row| row.get(0),

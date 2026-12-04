@@ -487,6 +487,7 @@ async fn root_challenge(
     let action = infraternal_plugin_ssh::manifest::START
         .with_api_access(infraternal_plugin_ssh::manifest::START.api_scope, true);
     let gate = Gate {
+        admin_window: api.auth.admin_window.clone(),
         pool: api.auth.pool().clone(),
         surface,
         caller: Caller::Key {

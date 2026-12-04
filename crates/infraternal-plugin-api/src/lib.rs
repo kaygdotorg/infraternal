@@ -66,7 +66,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
 };
 #[cfg(feature = "socket-host")]
@@ -74,13 +74,43 @@ use tokio::sync::mpsc;
 
 /// The interface version compiled into every descriptor.
 pub const API_VERSION: u16 = 1;
-/// How recent the tap must be that one per-action change spends (D333: key approval, passkey
-/// and recovery-key changes, security settings) [28].
-pub const FRESH_SECONDS: i64 = 300;
-/// D333: "In the browser, one tap starts 15 minutes of admin actions without taps." Admin
-/// actions (plugin switches, mesh and release settings, node approvals, key revocation) accept
-/// a session whose tap is at most this old. Per-action changes still spend their own tap.
-pub const ADMIN_WINDOW_SECONDS: i64 = 900;
+/// Default time after a passkey tap for ordinary browser admin actions (D423).
+pub const DEFAULT_ADMIN_WINDOW_MINUTES: i64 = 60;
+
+/// Whether the owner can use this duration for the browser admin window (D423).
+#[must_use]
+pub const fn valid_admin_window_minutes(minutes: i64) -> bool {
+    minutes >= 5 && minutes <= 1440
+}
+
+/// The running server's shared browser admin window. Clones see the same policy changes.
+#[derive(Clone, Debug)]
+pub struct AdminWindow(Arc<AtomicI64>);
+
+impl Default for AdminWindow {
+    /// Create the default policy for a new server.
+    fn default() -> Self {
+        Self(Arc::new(AtomicI64::new(DEFAULT_ADMIN_WINDOW_MINUTES * 60)))
+    }
+}
+
+impl AdminWindow {
+    /// Read the current window for a Rust comparison or SQL bind. This is one atomic load.
+    #[must_use]
+    pub fn seconds(&self) -> i64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Publish a validated duration. The server serializes policy writes around the commit.
+    ///
+    /// # Panics
+    /// Debug builds reject a caller that supplies an out-of-range duration.
+    pub fn publish_minutes(&self, minutes: i64) {
+        debug_assert!(valid_admin_window_minutes(minutes));
+        self.0.store(minutes * 60, Ordering::Release);
+    }
+}
+
 /// What a browser is told when a change needs a newer passkey tap than its session has. Pages match
 /// this text to say "sign in again", so a change to it is a protocol change.
 pub const CONFIRM_AGAIN: &str = "confirm with your passkey again";
@@ -160,8 +190,29 @@ pub const CORE_API_ACTIONS: &[ActionDef] = &[
         fresh_passkey: false,
     },
 ];
-/// The People mutations can be requested with an approved key. Only the
-/// approval ceremony can make the change (D425).
+/// Read the browser admin policy without creating an approval request.
+pub const ADMIN_WINDOW_READ: ActionDef = ActionDef {
+    id: "security.admin-window.read",
+    summary: "Show the browser admin window.",
+    input: SchemaRef("empty"),
+    output: SchemaRef("admin-window"),
+    permission: Permission::One("server.configure"),
+    api_scope: None,
+    ..CORE_API_ACTIONS[2]
+};
+
+/// Request an exact-value passkey approval for the browser admin policy.
+pub const ADMIN_WINDOW_UPDATE: ActionDef = ActionDef {
+    id: "security.admin-window.update",
+    summary: "Change the browser admin window.",
+    instructions: &["Open the approval link and confirm the duration with your passkey."],
+    input: SchemaRef("admin-window"),
+    fresh_passkey: true,
+    effect: Effect::Write,
+    ..ADMIN_WINDOW_READ
+};
+
+/// People mutations accept scoped key requests and run only after approval (D425).
 pub const PEOPLE_APPROVAL_ACTIONS: [(&str, ActionDef); 4] = [
     (
         "invite",
@@ -372,6 +423,10 @@ pub trait SocketHost: Send + Sync {
         &'a self,
         operation: Operation<'a, Result<(), ()>>,
     ) -> Operation<'a, Result<(), ()>>;
+    /// Return the shared window for checks made inside a hosted write's own transaction.
+    fn admin_window(&self) -> AdminWindow {
+        AdminWindow::default()
+    }
     fn fresh(&self, now: i64) -> Operation<'_, bool>;
     fn live(&self) -> Operation<'_, bool>;
     /// The host checks owner and fresh session authority at a feature switch.

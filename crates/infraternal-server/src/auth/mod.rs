@@ -101,6 +101,26 @@ const DAY: i64 = 86_400;
 const SESSION: i64 = 30 * DAY;
 const CEREMONY: i64 = 300;
 
+/// A verified passkey bound to one reviewed root promotion attempt.
+#[cfg(all(feature = "ssh", feature = "remote"))]
+pub(crate) struct PromotionApproval {
+    attempt: Uuid,
+    passkey: VerifiedPasskey,
+}
+
+#[cfg(all(feature = "ssh", feature = "remote"))]
+impl PromotionApproval {
+    /// The attempt this one-use ceremony approved.
+    pub(crate) const fn attempt(&self) -> Uuid {
+        self.attempt
+    }
+
+    /// Credential evidence the writer checks under the SQLite writer lock.
+    pub(crate) const fn passkey(&self) -> &VerifiedPasskey {
+        &self.passkey
+    }
+}
+
 /// Fresh real passkey verification without a browser session or implied role.
 /// Construction stays inside the verifier; identifiers alone cannot forge it.
 pub struct VerifiedPasskey {
@@ -137,7 +157,7 @@ impl VerifiedPasskey {
 pub enum Error {
     #[error("authorization failed")]
     Denied,
-    /// The caller is a signed-in account, but its 15-minute admin window (D333) has closed.
+    /// The caller is a signed-in account, but its admin window (D333) has closed.
     /// Every route that needs the window answers this the same way: HTTP 428, so the page can
     /// offer the quick passkey renewal (#498, #563). It is not an authorization failure.
     #[error("confirm with your passkey again")]
@@ -271,6 +291,10 @@ pub struct Auth {
     webauthn: Arc<Webauthn>,
     origin: String,
     system_service: bool,
+    /// Shared with socket plugins and SQL writers. Ordinary checks do one atomic load.
+    pub(crate) admin_window: infraternal_plugin_api::AdminWindow,
+    /// Serializes durable admin-window writes and publication to the shared cache.
+    admin_window_update: Arc<tokio::sync::Mutex<()>>,
     pending: Arc<Mutex<Pending>>,
     ingress: Arc<Mutex<http::Ingress>>,
     device_sources: Arc<Mutex<devices::PendingSources>>,
@@ -420,6 +444,7 @@ impl Auth {
             // SQLx fixtures without an on-disk WAL keep their existing connection and runner.
             migration_compat::MIGRATIONS.run(&pool).await?;
         }
+        let admin_window = security_settings::load_admin_window(&pool).await?;
         let recovery_clock = Arc::new(recovery::Clock::load(&pool).await?);
         recovery_clock.start_checkpointing(pool.clone());
         #[cfg(test)]
@@ -434,6 +459,8 @@ impl Auth {
             webauthn: Arc::new(webauthn),
             origin: url.origin().ascii_serialization(),
             system_service: false,
+            admin_window,
+            admin_window_update: Arc::default(),
             pending: Arc::default(),
             ingress: Arc::default(),
             device_sources: Arc::default(),

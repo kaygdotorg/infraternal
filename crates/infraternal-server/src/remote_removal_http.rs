@@ -100,7 +100,9 @@ async fn body(
         }
     })?;
     if fresh {
-        session.require_admin_window(now).map_err(|e| failure(&e))?;
+        session
+            .require_admin_window(&api.auth.admin_window, now)
+            .map_err(|e| failure(&e))?;
     }
     let permit = api
         .admission

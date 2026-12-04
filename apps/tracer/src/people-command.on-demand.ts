@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Review the exact action and approve or refuse it in the existing sign-in card. */
-import { ActionApprovalCancelled, checkSession, finishActionApproval, refuseActionApproval, reviewActionApproval, startActionApproval, type ActionApprovalReview, type AuthStart } from "./auth";
+import { ActionApprovalCancelled, checkSession, finishActionApproval, keyLifetimeLabel, refuseActionApproval, reviewActionApproval, startActionApproval, type ActionApprovalReview, type AuthStart } from "./auth";
 import { BRAND_MARK, KEY_MARK } from "./auth-marks";
 import { mountOnboarding, safeAuthMessage } from "./onboarding";
 
@@ -13,6 +13,7 @@ function describe(action: ActionApprovalReview["action"]): string {
     case "cancel": return `Cancel the invite for ${action.username}?`;
     case "remove": return `Remove ${action.username} from this server?`;
     case "remote.host.remove": return `Remove ${action.host ?? "this host"}?`;
+    case "security.admin-window.update": return `Set the browser admin window to ${keyLifetimeLabel((action.admin_window_minutes ?? 0) * 60)}?`;
     case "mesh.node.delete": return `Remove ${action.target ?? "this host"} from Mesh?`;
   }
 }

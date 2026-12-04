@@ -77,8 +77,7 @@ impl Surface {
 pub enum Proof {
     /// A read: a live session or an in-scope key.
     Live,
-    /// An ordinary admin change: in the browser a passkey tap in the last 15 minutes; an approved
-    /// key inside its scope needs no further tap.
+    /// An ordinary admin change uses the configured browser admin window or an approved key scope.
     AdminWindow,
     /// One of D333's tap-each-time changes: its own passkey approval on every surface (D425).
     EachTime,
@@ -356,6 +355,16 @@ pub struct ActionCall<'a> {
     pub grant: &'a dyn Grant,
 }
 
+/// The exact identity of a pending write handed to another server process.
+#[cfg(feature = "socket-host")]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RestartAudit {
+    /// SQLite's row number. A database restore can reuse it.
+    pub row: i64,
+    /// A unique admission ID. It stays the same through a restore or retry.
+    pub admission: String,
+}
+
 /// A call the check admitted. The handler holds it while it works; it is the only way to ask
 /// the same question again and to record the outcome.
 #[cfg(feature = "socket-host")]
@@ -394,6 +403,16 @@ pub trait Admission: Send + Sync {
             self.finish(Ok(())).await;
             Ok(())
         })
+    }
+
+    /// Save the verified target and give the next server the pending write's stable identity.
+    /// An unrecorded local call returns no audit.
+    fn persist_restart_target(
+        &self,
+        target: String,
+    ) -> Operation<'_, Result<Option<RestartAudit>, &'static str>> {
+        self.name_target(target);
+        Box::pin(async { Ok(None) })
     }
 
     /// Complete this call's audit entry with what happened.

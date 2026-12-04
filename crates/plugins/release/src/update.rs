@@ -90,7 +90,7 @@ pub const MAX_IMAGE: u64 = 128 * 1024 * 1024;
 pub const RESERVE: u64 = 64 * 1024 * 1024;
 /// Longest one whole check may take, downloads included. Each network step also has
 /// the downloader's own 30 s inactivity bound.
-const CHECK_LIMIT: Duration = Duration::from_mins(10);
+pub(crate) const CHECK_LIMIT: Duration = Duration::from_mins(10);
 /// The largest `state.json` the status reader accepts.
 const MAX_STATE: u64 = 4096;
 
@@ -1412,7 +1412,7 @@ impl Locked {
     /// cancelled, and the switch's runtime shutdown waited its full 4 s for one, which
     /// added 4 s of downtime to every update whose switch met a periodic check. Waits
     /// are rare and short (a check or a switch), so the retry costs nothing measurable.
-    async fn wait(directory: &Path) -> Result<Self, &'static str> {
+    pub(crate) async fn wait(directory: &Path) -> Result<Self, &'static str> {
         loop {
             match Self::try_open(directory) {
                 Err(BUSY) => tokio::time::sleep(LOCK_RETRY).await,

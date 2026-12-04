@@ -234,11 +234,11 @@ fn release_service_with_storage(
             infraternal_plugin_release::service::settings_reader(storage.clone()),
         )));
     }
-    let service = ReleaseService::new(pool, storage, Arc::new(lookup));
+    let service = ReleaseService::new(pool.clone(), storage, Arc::new(lookup));
     // S4 does the switching and the undo; the owner controls only decide who may ask for them (#211 S5).
     match availability {
         Ok(artifact) => service.with_applier(Arc::new(crate::update_apply::ServerApplier::new(
-            state, artifact,
+            state, artifact, pool,
         ))),
         Err(_) => service,
     }

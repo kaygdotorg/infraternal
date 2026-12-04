@@ -7,7 +7,7 @@
 //!
 //! - **Calls** on the control stream (stream 0) whose action id starts with
 //!   `mesh.`. Destructive actions, and writes that create or widen access, need
-//!   a passkey tap from the last 15 minutes ([`needs_admin_window`]), not just
+//!   a passkey tap inside the admin window ([`needs_admin_window`]), not just
 //!   an unlocked socket [D333].
 //! - **Watches** (subscriptions) on their own streams. A watch starts with a
 //!   `snapshot` event, then gets `changed` notices, `resync` snapshots after
@@ -640,7 +640,7 @@ where
             let service = if requires_fresh {
                 state
                     .mesh
-                    .with_fresh_authority(host.token_hash().to_owned())
+                    .with_fresh_authority(host.token_hash().to_owned(), host.admin_window())
             } else {
                 state.mesh.clone()
             };

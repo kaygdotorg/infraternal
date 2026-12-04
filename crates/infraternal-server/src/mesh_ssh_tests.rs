@@ -231,18 +231,38 @@ async fn only_the_owner_changes_settings() {
     let plugin = fixture().await;
     let input = br#"{"host":"server","enabled":true}"#;
     assert_eq!(
-        plugin.call("bob", "bob-token", "mesh-ssh.set", input).await,
+        plugin
+            .call(
+                "bob",
+                "bob-token",
+                &AdminWindow::default(),
+                "mesh-ssh.set",
+                input
+            )
+            .await,
         Err(REFUSED)
     );
     assert_eq!(
         plugin
-            .call("kayg", "wrong-token", "mesh-ssh.set", input)
+            .call(
+                "kayg",
+                "wrong-token",
+                &AdminWindow::default(),
+                "mesh-ssh.set",
+                input
+            )
             .await,
         Err(REFUSED)
     );
     let changes = plugin.changes.subscribe();
     plugin
-        .call("kayg", "kayg-token", "mesh-ssh.set", input)
+        .call(
+            "kayg",
+            "kayg-token",
+            &AdminWindow::default(),
+            "mesh-ssh.set",
+            input,
+        )
         .await
         .unwrap();
     assert!(changes.has_changed().unwrap());
@@ -258,13 +278,20 @@ async fn rules_are_listed_added_and_removed() {
         .call(
             "kayg",
             "kayg-token",
+            &AdminWindow::default(),
             "mesh-ssh.login-rule-add",
             br#"{"subject":"bob","account_kind":"named","account":"deploy","host":"server"}"#,
         )
         .await
         .unwrap();
     let listed = plugin
-        .call("kayg", "kayg-token", "mesh-ssh.login-rules", b"{}")
+        .call(
+            "kayg",
+            "kayg-token",
+            &AdminWindow::default(),
+            "mesh-ssh.login-rules",
+            b"{}",
+        )
         .await
         .unwrap();
     let rules = listed["rules"].as_array().unwrap();
@@ -282,6 +309,7 @@ async fn rules_are_listed_added_and_removed() {
         .call(
             "kayg",
             "kayg-token",
+            &AdminWindow::default(),
             "mesh-ssh.login-rule-remove",
             serde_json::to_vec(&json!({ "id": added["id"] }))
                 .unwrap()
@@ -296,6 +324,7 @@ async fn rules_are_listed_added_and_removed() {
             .call(
                 "kayg",
                 "kayg-token",
+                &AdminWindow::default(),
                 "mesh-ssh.login-rule-add",
                 br#"{"subject":"bob","account_kind":"any","account":"root","host":null}"#,
             )
@@ -307,6 +336,7 @@ async fn rules_are_listed_added_and_removed() {
             .call(
                 "kayg",
                 "kayg-token",
+                &AdminWindow::default(),
                 "mesh-ssh.login-rule-add",
                 br#"{"subject":"bob","account_kind":"named","account":"x","host":"not-a-host"}"#,
             )
@@ -429,10 +459,10 @@ async fn every_issued_certificate_is_recorded_for_audit() {
     assert_eq!(row, ("host".into(), r#"["db-01"]"#.into()));
 }
 
-/// Move one person's passkey tap outside the browser's 15-minute admin window.
+/// Move one person's passkey tap outside the browser's admin window.
 async fn close_window(plugin: &MeshSshPlugin, person: &str) {
     sqlx::query("UPDATE sessions SET fresh=unixepoch()-? WHERE user_id=?")
-        .bind(infraternal_plugin_api::ADMIN_WINDOW_SECONDS + 1)
+        .bind(AdminWindow::default().seconds() + 1)
         .bind(person)
         .execute(&plugin.pool)
         .await
@@ -450,7 +480,13 @@ async fn only_an_administrator_is_asked_to_tap_again() {
     let changes = plugin.changes.subscribe();
     assert_eq!(
         plugin
-            .call("kayg", "kayg-token", "mesh-ssh.set", input)
+            .call(
+                "kayg",
+                "kayg-token",
+                &AdminWindow::default(),
+                "mesh-ssh.set",
+                input
+            )
             .await,
         Err("confirm with your passkey again")
     );
@@ -460,11 +496,25 @@ async fn only_an_administrator_is_asked_to_tap_again() {
     );
     assert!(!plugin.enabled("server").await);
     assert_eq!(
-        plugin.call("bob", "bob-token", "mesh-ssh.set", input).await,
+        plugin
+            .call(
+                "bob",
+                "bob-token",
+                &AdminWindow::default(),
+                "mesh-ssh.set",
+                input
+            )
+            .await,
         Err(REFUSED)
     );
     plugin
-        .call("kayg", "kayg-token", "mesh-ssh.login-rules", b"{}")
+        .call(
+            "kayg",
+            "kayg-token",
+            &AdminWindow::default(),
+            "mesh-ssh.login-rules",
+            b"{}",
+        )
         .await
         .unwrap();
 }
@@ -481,6 +531,7 @@ async fn every_setting_change_is_audited_with_its_content() {
                 .call(
                     "kayg",
                     "kayg-token",
+                    &AdminWindow::default(),
                     action,
                     &serde_json::to_vec(&input).unwrap(),
                 )

@@ -704,14 +704,7 @@ async fn execute(
                     auth,
                     key,
                     body(value)?,
-                    super::people_command::ApprovalSource {
-                        address: (!source.is_unspecified()).then_some(source),
-                        surface: infraternal_plugin_api::authority::Surface::reported(
-                            headers
-                                .get(infraternal_plugin_api::authority::SURFACE_HEADER)
-                                .and_then(|value| value.to_str().ok()),
-                        ),
-                    },
+                    approval_source(headers, source),
                     now,
                 )
                 .await?;
@@ -723,7 +716,13 @@ async fn execute(
             let b: ApprovalPoll = body(value)?;
             if b.wait {
                 auth.action_approvals
-                    .wait_for_result(auth, key, &b.token, false, now)
+                    .wait_for_result(
+                        auth,
+                        key,
+                        &b.token,
+                        super::people_command::ReceiptScope::People,
+                        now,
+                    )
                     .await?
             } else {
                 auth.action_approvals
@@ -740,9 +739,15 @@ async fn execute(
             json!({"state":"refused"})
         }
         #[cfg(feature = "remote")]
-        "action-approval-result" => {
+        "action-approval-result" | "admin-window-cli-result" => {
+            use super::people_command::ReceiptScope;
+            let scope = if action == "admin-window-cli-result" {
+                ReceiptScope::AdminWindow
+            } else {
+                ReceiptScope::Hosts
+            };
             let b: ApprovalPoll = body(value)?;
-            if !headers.contains_key(header::AUTHORIZATION) {
+            if scope == ReceiptScope::Hosts && !headers.contains_key(header::AUTHORIZATION) {
                 let token = cookie(headers)?;
                 if b.wait {
                     auth.action_approvals
@@ -756,12 +761,12 @@ async fn execute(
             } else if b.wait {
                 let key = command_bearer(headers)?;
                 auth.action_approvals
-                    .wait_for_result(auth, key, &b.token, true, now)
+                    .wait_for_result(auth, key, &b.token, scope, now)
                     .await?
             } else {
                 let key = command_bearer(headers)?;
                 auth.action_approvals
-                    .result_scoped(auth, key, &b.token, true, now)
+                    .result_scoped(auth, key, &b.token, scope, now)
                     .await?
             }
         }
@@ -1181,6 +1186,30 @@ async fn execute(
                 api_key: zeroize::Zeroizing::new(auth.device_redeem(&b.token, now).await?),
             })?
         }
+        #[cfg(feature = "remote")]
+        "admin-window-cli-read" => {
+            let _: Empty = body(value)?;
+            auth.cli_admin_window(
+                command_bearer(headers)?,
+                approval_source(headers, source).surface,
+            )
+            .await?
+        }
+        #[cfg(feature = "remote")]
+        "admin-window-cli-update" => {
+            let settings: super::security_settings::WindowDuration = body(value)?;
+            let event = auth
+                .action_approvals
+                .start_admin_window(
+                    auth,
+                    command_bearer(headers)?,
+                    settings.admin_window_minutes,
+                    approval_source(headers, source),
+                    now,
+                )
+                .await?;
+            return Ok((StatusCode::PRECONDITION_REQUIRED, Json(event)).into_response());
+        }
         "security-settings" => {
             let _: Empty = body(value)?;
             auth.security_settings(cookie(headers)?, now).await?
@@ -1279,6 +1308,19 @@ async fn require_signed_out(auth: &Auth, headers: &HeaderMap, now: i64) -> super
         return Err(Error::InviteSignedIn);
     }
     Ok(())
+}
+
+/// Bind the trusted IP and the reported adapter to the one shared approval review.
+#[cfg(feature = "remote")]
+fn approval_source(headers: &HeaderMap, source: IpAddr) -> super::people_command::ApprovalSource {
+    super::people_command::ApprovalSource {
+        address: (!source.is_unspecified()).then_some(source),
+        surface: infraternal_plugin_api::authority::Surface::reported(
+            headers
+                .get(infraternal_plugin_api::authority::SURFACE_HEADER)
+                .and_then(|value| value.to_str().ok()),
+        ),
+    }
 }
 
 /// CLI request and receipt endpoints accept bearer authority alone.
@@ -1452,6 +1494,9 @@ async fn ingress(
                 | "proxy-grant-result"
                 | "proxy-grant-revoke"
                 | "proxy-set-role"
+                | "admin-window-cli-read"
+                | "admin-window-cli-update"
+                | "admin-window-cli-result"
         )
         && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(auth.origin())
     {

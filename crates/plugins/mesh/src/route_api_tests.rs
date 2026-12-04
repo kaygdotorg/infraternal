@@ -106,7 +106,7 @@ async fn an_advertised_network_is_routed_only_after_the_owner_approves_it() {
         &settings,
         Actor::User {
             id: "owner",
-            fresh: Some("no-such-session"),
+            fresh: Some(("no-such-session", &AdminWindow::default())),
         },
         Request::Approve(Approve {
             node_id: router.0,

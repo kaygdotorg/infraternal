@@ -434,19 +434,24 @@ impl ReleaseService {
         // No caller, nobody to admit. The local operator is a host like every other caller.
         let host = host.ok_or("not permitted")?;
         let target = self.named_target(definition.id, input).await;
-        authority::dispatch(
-            host,
-            ActionCall {
-                action: definition,
-                target,
-                grant: &ServerAdmin,
-            },
-            |admission| async move {
-                self.run_update(definition.id, input, admission)
-                    .await
-                    .map_err(ActionError::from)
-            },
-        )
+        let call = ActionCall {
+            action: definition,
+            target,
+            grant: &ServerAdmin,
+        };
+        if definition.id == UPDATE_APPLY.id {
+            let admission = host.admit(&call).await?;
+            let result = self.update_apply(input, Arc::clone(&admission)).await;
+            if let Err(reason) = result {
+                admission.finish(Err(reason)).await;
+            }
+            return result.map_err(ActionError::from);
+        }
+        authority::dispatch(host, call, |admission| async move {
+            self.run_update(definition.id, input, admission)
+                .await
+                .map_err(ActionError::from)
+        })
         .await
     }
 
@@ -497,9 +502,6 @@ impl ReleaseService {
     ) -> Result<Value, &'static str> {
         if action == UPDATE_CHECK.id {
             return self.update_check(input, admission).await;
-        }
-        if action == UPDATE_APPLY.id {
-            return self.update_apply(input, admission.as_ref()).await;
         }
         if action == UPDATE_SETTINGS.id {
             return self.update_settings(input, admission.as_ref()).await;
@@ -607,18 +609,23 @@ impl ReleaseService {
     async fn update_apply(
         &self,
         input: &[u8],
-        admission: &dyn authority::Admission,
+        admission: Arc<dyn authority::Admission>,
     ) -> Result<Value, &'static str> {
         let Versioned { version } = parse_versioned(input).map_err(|_| "invalid input")?;
         let updater = self.lookup.updater()?;
-        let confirmed = updater.confirm_staged_for(admission).await?;
+        let confirmed = updater.confirm_staged_for(admission.as_ref()).await?;
         if version.as_deref().is_some_and(|v| v != confirmed.version()) {
             return Err("a different release is staged");
         }
-        admission.name_target(confirmed.version().to_owned());
+        let audit = admission
+            .persist_restart_target(confirmed.version().to_owned())
+            .await?;
         // Authority is checked again right before the switch, after the slow re-verification.
         admission.recheck(&ServerAdmin).await?;
-        self.applier.apply(confirmed).await.and_then(to_json)
+        self.applier
+            .apply(confirmed, admission, audit)
+            .await
+            .and_then(to_json)
     }
 
     /// `release.update.settings`: save automatic apply and the quiet window in the update state.
@@ -702,6 +709,7 @@ fn authority(host: &dyn SocketHost) -> Authority {
     Authority {
         user: host.user_id().to_owned(),
         token_hash: host.token_hash().to_owned(),
+        admin_window: host.admin_window(),
     }
 }
 

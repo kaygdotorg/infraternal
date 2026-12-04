@@ -61,6 +61,11 @@ test("the numbers the owner gave are in the table", () => {
   expect(text("join-code")).toBe("10 min");
   expect(text("browser-session")).toBe("30 d");
   expect(text("app-key")).toBe("30 d");
+  expect(text("admin-window")).toBe("60 min");
+  for (const [minutes, ok] of [[4, false], [5, true], [1440, true], [1441, false]] as const) {
+    expect(parseValue(get("admin-window"), String(minutes), 60).ok).toBe(ok);
+  }
+  expect(locate(visibleMap(false), "you.admin-window")).toBeUndefined();
   expect(parseValue(get("browser-session"), "91", 43200).ok).toBe(false);
   expect(parseValue(get("app-key"), "365", 43200).ok).toBe(true);
   expect(parseValue(get("app-key"), "366", 43200).ok).toBe(false);
@@ -77,7 +82,7 @@ test("an administrator sees every row; others only the personal ones, and no row
 
 test("a window's docs link points at a page, and only the windows the owner named have one", () => {
   const linked = spots(SETTINGS_MAP).filter((s) => s.group.docs).map((s) => `${s.comp.id}.${s.group.id}`);
-  expect(linked).toEqual(["terminal.multiplexer", "you.passkeys", "you.recovery", "you.apps", "you.devices", "machines.new-machines", "mesh.keys"]);
+  expect(linked).toEqual(["terminal.multiplexer", "you.passkeys", "you.admin-window", "you.recovery", "you.apps", "you.devices", "machines.new-machines", "mesh.keys"]);
   for (const { group } of spots(SETTINGS_MAP)) if (group.docs) expect(["reference/keys", "terminal/multiplexer"]).toContain(group.docs.page);
 });
 
@@ -121,7 +126,7 @@ test("the owner's map: rows, windows and their order", () => {
   expect(SETTINGS_MAP.map((c) => `${c.title}: ${c.groups.map((g) => g.title).join(", ")}`)).toEqual([
     "Appearance: Themes, Layout",
     "Terminal: Typing, Hosts, Scrollback, Multiplexer",
-    "You: Profile, Passkeys, Recovery, Apps, Devices",
+    "You: Profile, Passkeys, Admin Window, Recovery, Apps, Devices",
     "People: Everyone",
     // App Windows: the server switch for Mac app windows (#146, D349).
     "Machines: New Machines, Updates, App Windows",

@@ -57,7 +57,10 @@ async fn default_switch_requires_owner_freshness_and_the_preview_revision() {
         .unwrap();
     assert_eq!(preview["total_pairs"], 4);
     let input = read(json!({"default_policy":desired,"expected_revision":preview["revision"]}));
-    let fresh = service.with_fresh_authority("fixture-authority".into());
+    let fresh = service.with_fresh_authority(
+        "fixture-authority".into(),
+        infraternal_plugin_api::AdminWindow::default(),
+    );
     assert_eq!(
         fresh
             .execute("owner", "mesh.default.set", &input, now)
@@ -136,7 +139,10 @@ async fn rotation_read_exposes_the_seven_day_interval_and_each_mesh_node() {
 #[tokio::test]
 async fn rotation_interval_change_requires_a_fresh_owner_confirmation() {
     let (pool, service, _store, now) = fixture().await;
-    let fresh = service.with_fresh_authority("fixture-authority".into());
+    let fresh = service.with_fresh_authority(
+        "fixture-authority".into(),
+        infraternal_plugin_api::AdminWindow::default(),
+    );
     let revision: i64 = sqlx::query_scalar("SELECT revision FROM mesh_state WHERE singleton=1")
         .fetch_one(&pool)
         .await
@@ -192,6 +198,7 @@ async fn rotation_interval_change_requires_a_fresh_owner_confirmation() {
     assert_eq!(audit, 1);
 }
 
+/// Open the production schema and start with an owner whose admin window has closed.
 async fn fixture() -> (
     sqlx::SqlitePool,
     MeshService,
@@ -211,7 +218,7 @@ async fn fixture() -> (
         sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES(?,?,?,'fixture',?,?)").bind(id).bind(id).bind(owner).bind(id).bind(id).execute(&pool).await.unwrap();
     }
     let now = 1_800_000_000_i64;
-    sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES('fixture-authority','owner','fixture',?,?,1)").bind(now+1000).bind(now-1000).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES('fixture-authority','owner','fixture',?,?,1)").bind(now+1000).bind(now-3601).execute(&pool).await.unwrap();
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
     store

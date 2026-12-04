@@ -13,6 +13,7 @@ use infraternal_plugin_mesh::{
     store::Store,
 };
 use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
+
 async fn pool() -> SqlitePool {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)

@@ -372,7 +372,7 @@ impl PluginRuntime {
                     host.token_hash(),
                     host.user_id(),
                     now,
-                    infraternal_plugin_api::ADMIN_WINDOW_SECONDS,
+                    host.admin_window().seconds(),
                 )
                 .await
                 .map_err(|_| PluginError::Storage)?

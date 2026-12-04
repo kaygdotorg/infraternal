@@ -33,7 +33,7 @@ async fn login_rule_add_refused_when_freshness_expires_during_writer_wait() {
     .await;
 }
 
-/// Send `action` while another writer holds the database, let the 15-minute window close during
+/// Send `action` while another writer holds the database, let the admin window close during
 /// the wait, and require a refusal that leaves no node, revision, rule or audit change.
 async fn refused_when_freshness_expires_during_writer_wait(action: &str, input_json: &[u8]) {
     let _guard = SERIAL.lock().await;
@@ -87,7 +87,7 @@ async fn refused_when_freshness_expires_during_writer_wait(action: &str, input_j
     read_welcome(&mut socket).await;
     let now = crate::websocket::now_seconds().unwrap();
     // Two seconds before the browser's admin window (D333) closes.
-    let age = infraternal_plugin_api::ADMIN_WINDOW_SECONDS - 2;
+    let age = f.auth.admin_window.seconds() - 2;
     sqlx::query("UPDATE sessions SET fresh=?,expires=?")
         .bind(now - age)
         .bind(now + 30 * 86400)

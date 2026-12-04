@@ -1,6 +1,6 @@
 //! Adapts legacy fixture databases to the release service while the server ports to D379.
 
-use infraternal_plugin_api::{ADMIN_WINDOW_SECONDS, Operation, fresh_session_tx};
+use infraternal_plugin_api::{Operation, fresh_session_tx};
 use infraternal_plugin_release::storage::{
     Authority, CHANNEL_ADMIN_SQL, CHANNEL_ENABLED_SQL, CHANNEL_SETTINGS_SQL, OWNER_SQL, QUIET_SQL,
     ReleaseStorage, SAVE_CHANNEL_SQL,
@@ -50,7 +50,7 @@ async fn check_write_authority(
             &authority.token_hash,
             &authority.user,
             now,
-            ADMIN_WINDOW_SECONDS,
+            authority.admin_window.seconds(),
         )
         .await
         .map_err(unavailable)?
