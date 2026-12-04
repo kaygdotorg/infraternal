@@ -920,16 +920,19 @@ mod input_ack_order_tests {
     fn j1710_solo_shim_exit_drain_clears_transient_status() {
         const FIXTURE: &str = "INFRATERNAL_SOLO_SHIM_EXIT_DRAIN_FIXTURE";
         if std::env::var_os(FIXTURE).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
+            let mut fixture = std::process::Command::new(std::env::current_exe().unwrap());
+            fixture
                 .args([
                     "--exact",
                     "session::input_ack_order_tests::j1710_solo_shim_exit_drain_clears_transient_status",
                     "--test-threads=1",
                     "--nocapture",
                 ])
-                .env(FIXTURE, "1")
-                .output()
-                .unwrap();
+                .env(FIXTURE, "1");
+            // libtest's main thread starts before this test runs, so the
+            // child's mask must block SIGCHLD from exec on (#754).
+            crate::pty::block_sigchld_after_exec(&mut fixture);
+            let output = fixture.output().unwrap();
             assert!(
                 output.status.success(),
                 "isolated solo-shim fixture failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
@@ -940,12 +943,16 @@ mod input_ack_order_tests {
             return;
         }
 
-        // Block SIGCHLD on the test thread before spawning the shim thread so
-        // every thread in this isolated child process has SIGCHLD masked and
-        // `run_with_retention`'s signalfd always receives the PTY exit signal.
-        let mut sigchld = SigSet::empty();
-        sigchld.add(Signal::SIGCHLD);
-        sigchld.thread_block().unwrap();
+        // `run_with_retention`'s signalfd sees the PTY exit only when no
+        // thread in this process can take SIGCHLD. If any thread can, the
+        // signal may be discarded there; when the PTY drains before the child
+        // is reapable, the shim then waits for an exit it never hears about.
+        // The parent test blocks SIGCHLD before exec, so this thread inherits
+        // the block from libtest's main thread.
+        assert!(
+            SigSet::thread_get_mask().unwrap().contains(Signal::SIGCHLD),
+            "run this fixture through its parent test, which blocks SIGCHLD in every thread"
+        );
 
         let state = std::env::var_os("INFRATERNAL_TEST_STATE_ROOT")
             .map_or_else(std::env::temp_dir, PathBuf::from)

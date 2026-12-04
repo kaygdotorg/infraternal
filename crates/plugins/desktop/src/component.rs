@@ -363,6 +363,7 @@ mod tests {
     struct NativeChildFixture {
         group: Option<nix::unistd::Pid>,
         helper: Option<Child>,
+        lifetime: Option<std::process::ChildStdin>,
         native_pid: Option<nix::unistd::Pid>,
         subreaper: bool,
     }
@@ -377,12 +378,13 @@ mod tests {
             let mut fixture = Self {
                 group: None,
                 helper: None,
+                lifetime: None,
                 native_pid: None,
                 subreaper: false,
             };
             nix::sys::prctl::set_child_subreaper(true).unwrap();
             fixture.subreaper = true;
-            let program = r"import os, signal
+            let program = r"import os, signal, time
 ready_read, ready_write = os.pipe()
 child = os.fork()
 if child == 0:
@@ -390,7 +392,13 @@ if child == 0:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     os.write(ready_write, b'1')
     os.close(ready_write)
-    signal.pause()
+    # The Rust test owns the only writer. Even SIGKILL of the test closes it.
+    os.read(0, 1)
+    group = os.getpgrp()
+    os.killpg(group, signal.SIGTERM)
+    # Give the helper a short grace before killing every remaining member.
+    time.sleep(0.1)
+    os.killpg(group, signal.SIGKILL)
 else:
     os.close(ready_write)
     os.read(ready_read, 1)
@@ -398,13 +406,16 @@ else:
     print(child, flush=True)
     signal.pause()
 ";
-            let helper = Command::new("python3")
+            let mut helper = Command::new("python3")
                 .args(["-c", program])
                 .process_group(0)
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
             fixture.group = Some(Pid::from_raw(i32::try_from(helper.id()).unwrap()));
+            // Keep the pipe open when DesktopComponent takes and retires the leader.
+            fixture.lifetime = helper.stdin.take();
             fixture.helper = Some(helper);
 
             let mut line = String::new();
@@ -440,12 +451,15 @@ else:
                 .expect("the helper is still owned by the fixture")
         }
 
-        /// Kill and reap the private process group, then restore this process's subreaper flag.
+        /// Close the lifetime pipe to trigger group shutdown, then reap adopted children.
         fn cleanup(&mut self) {
+            drop(self.lifetime.take());
             if let Some(group) = self.group.take() {
-                let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+                // Startup failed before the native child confirmed it owns cleanup.
+                if self.native_pid.is_none() {
+                    let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+                }
                 if let Some(mut helper) = self.helper.take() {
-                    let _ = helper.kill();
                     let _ = helper.wait();
                 }
                 loop {
@@ -496,9 +510,9 @@ else:
 
         // A stopped main process does not prove that its native framework children
         // have retired. The child blocks in a syscall and uses no CPU load loop.
+        let component = DesktopComponent::new(PathBuf::new(), PathBuf::new());
         let mut fixture = NativeChildFixture::start();
         let native_pid = fixture.native_pid();
-        let component = DesktopComponent::new(PathBuf::new(), PathBuf::new());
         *component.child.lock().unwrap() = Some(fixture.take_helper());
         // This fixture drives one component; do not require a multi-thread runtime
         // feature in the production dependency just to run its shutdown test.

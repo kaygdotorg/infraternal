@@ -14,7 +14,7 @@ use infraternal_plugin_ssh::{
     trust::TrustedOpenSsh,
 };
 use std::{
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, symlink},
     path::Path,
     process::Command,
     time::Duration,
@@ -66,25 +66,15 @@ fn rig(root: &Path, key: &str) -> TrustedOpenSsh {
             .success()
     );
     let ssh = root.join("ssh");
-    std::fs::write(
+    std::fs::write(root.join("host-key"), format!("{key}\n")).unwrap();
+    // A sibling test can fork while a script is open for writing. It holds
+    // that writer until exec, which can make this test's own exec fail with
+    // ETXTBSY. The checked-in script reads each test's data beside its link.
+    symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/direct-password-ssh"),
         &ssh,
-        format!(
-            "#!/bin/sh\n\
-             for a in \"$@\"; do [ \"$a\" = -G ] && exec /usr/bin/ssh -F '{config}' \"$@\"; done\n\
-             : > '{root}/spawned'\n\
-             echo 'debug1: sshconnect.c:ssh_connect_direct():522 (bin=ssh, pid=1): Connecting to fixture [127.0.0.1] port 22.' >&2\n\
-             echo 'debug1: sshconnect.c:verify_host_key():1514 (bin=ssh, pid=1): Server host key: ssh-ed25519 {key}' >&2\n\
-             sleep 1\n\
-             INFRATERNAL_PROMPT_FIXTURE=\"$INFRATERNAL_SSH_ASKPASS_SOCKET\" \"$SSH_ASKPASS\" \"user@fixture's password: \"\n\
-             echo $? > '{root}/delivered'\n\
-             echo 'Permission denied (password).' >&2\n\
-             exit 255\n",
-            config = config.display(),
-            root = root.display(),
-        ),
     )
     .unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
     TrustedOpenSsh::new(
         OpenSsh {
             ssh,
