@@ -12,7 +12,7 @@ use openssl::{
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::remote_device_tests::RingDevice;
+use crate::remote_device_tests::SoftwareDevice;
 
 /// Retains structured join diagnostics for assertions without installing a global subscriber.
 #[derive(Clone, Default)]
@@ -1694,7 +1694,7 @@ async fn a_machine_join_stores_the_name_the_machine_asked_with() {
         let start = start_join(
             &app,
             json!({"host_id": host, "hostname": asked, "mode": mode, "execution_uid": uid,
-                   "key_fingerprint": RingDevice::new().fingerprint()}),
+                   "key_fingerprint": SoftwareDevice::new().fingerprint()}),
         )
         .await;
         assert_eq!(start.status(), StatusCode::OK, "{asked}");
@@ -1745,7 +1745,7 @@ async fn a_device_joins_with_its_p256_key_and_is_admitted_only_as_a_device() {
     // /remote/join reads wall time, so the approval is stamped at the wall clock.
     let now = super::now().unwrap();
     auth.set_test_http_time(now);
-    let device = RingDevice::new();
+    let device = SoftwareDevice::new();
     let host = Uuid::new_v4();
     let start = start_join(
         &app,
@@ -1808,7 +1808,7 @@ async fn a_device_joins_with_its_p256_key_and_is_admitted_only_as_a_device() {
     );
 
     // A request for another key is refused, whatever its signature.
-    let other = RingDevice::new();
+    let other = SoftwareDevice::new();
     let refused = request(
         &app,
         "/remote/join",
@@ -1839,7 +1839,7 @@ async fn a_ring_signed_device_csr_is_certified_and_admitted() {
     let (app, auth, pool, store, token) = device_app().await;
     let now = super::now().unwrap();
     auth.set_test_http_time(now);
-    let device = RingDevice::new();
+    let device = SoftwareDevice::new();
     let host = Uuid::new_v4();
     let start = start_join(
         &app,
@@ -1943,7 +1943,7 @@ async fn device_requests_that_do_not_fit_the_mode_are_refused() {
     let (app, auth, pool, _store, token) = device_app().await;
     let now = super::now().unwrap();
     auth.set_test_http_time(now);
-    let device = RingDevice::new();
+    let device = SoftwareDevice::new();
     for body in [
         json!({"host_id": Uuid::new_v4(), "hostname": "p", "mode": "device", "execution_uid": 0,
                "key_fingerprint": device.fingerprint()}),

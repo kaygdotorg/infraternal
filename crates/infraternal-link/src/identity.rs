@@ -181,7 +181,7 @@ impl Ed25519Pkcs8 {
     /// # Errors
     /// The document is not an Ed25519 PKCS#8 key.
     pub fn from_pkcs8(document: &[u8]) -> Result<Self, SignError> {
-        // The same loader rustls's ring provider uses for Ed25519 PKCS#8 keys.
+        // Accept the PKCS#8 v1 shape written by OpenSSL and verify any v2 public key.
         aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(document)
             .map(|pair| Self { pair })
             .map_err(|_| SignError)
@@ -275,7 +275,7 @@ impl IdentitySigner for SoftwareP256 {
     }
 }
 
-/// Tests for the Ed25519 signer and the rustls adapter, with keys made by ring.
+/// Tests for the Ed25519 signer and the rustls adapter, with keys made by AWS-LC.
 #[cfg(test)]
 mod tests {
     use super::*;

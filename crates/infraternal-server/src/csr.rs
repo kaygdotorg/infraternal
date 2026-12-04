@@ -696,11 +696,9 @@ mod tests {
         assert!(ValidatedCsr::parse_as(&ed25519, KeyAlgorithm::P256).is_err());
     }
 
-    /// A request signed by a second, independent implementation (ring, which
-    /// the client core signs with) passes the server's OpenSSL verification,
-    /// so the two agree on the DER signature encoding.
+    /// Verify that OpenSSL accepts the DER signature from the client core's AWS-LC provider.
     #[test]
-    fn p256_request_signed_by_ring_is_admitted() {
+    fn p256_request_signed_by_aws_lc_is_admitted() {
         use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
         let random = aws_lc_rs::rand::SystemRandom::new();
         for _ in 0..32 {

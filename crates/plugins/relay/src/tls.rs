@@ -1,4 +1,4 @@
-//! Relay connection identities and transport settings on quinn + rustls + ring (D176) [131,313].
+//! Relay connection identities and transport settings on Quinn and rustls with AWS-LC (D176, D434).
 //!
 //! Both ends authenticate with certificates from the deployment CA: a relay
 //! presents a relay leaf (server purpose, its DNS name and exactly one

@@ -169,7 +169,7 @@ impl IdentityKey {
     ///
     /// Ed25519 takes exactly 64 bytes and signs the whole message (RFC 8032).
     /// P-256 takes one strict DER `ECDSA-Sig-Value` of at most 72 bytes over
-    /// SHA-256 of the message, the form a Secure Enclave and ring produce; the
+    /// SHA-256 of the message, the form a Secure Enclave and AWS-LC produce; the
     /// fixed-width `r || s` form is refused. Any other input is `false`, never an error.
     #[must_use]
     pub fn verify(&self, message: &[u8], signature: &[u8]) -> bool {
@@ -299,7 +299,7 @@ mod tests {
     }
 
     /// Signatures verify only under their own key and algorithm, in their
-    /// canonical shape: a ring P-256 signature verifies, a raw `r || s` one,
+    /// canonical shape: an AWS-LC P-256 signature verifies, a raw `r || s` one,
     /// a flipped bit and an Ed25519 signature on a P-256 key do not.
     #[test]
     fn signatures_verify_only_in_their_own_shape() {

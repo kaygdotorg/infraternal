@@ -362,8 +362,7 @@ rust_ios_client_crates() {
 # The "iOS compile" row (#580, T4). Type-checks the iOS client crates for the
 # device and the Simulator from Linux, with the same Zig C toolchain as the
 # macOS row, so a break in the Rust or C build shows up without kayg@std.
-# Nothing is linked
-# and no Apple SDK is needed. The shipped static libraries are still built on
+# The check needs no Apple SDK or link step. We build the shipped static libraries on
 # std (scripts/ios, plan step F2). SKIP off Linux.
 rust_check_ios_compile() {
     local failed=0 target

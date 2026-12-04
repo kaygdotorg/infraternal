@@ -11,9 +11,9 @@
 //! 3. [`SealKey::open`] consumes the key and returns the password in a buffer
 //!    that wipes itself when dropped.
 //!
-//! **Each key opens at most one sealed password.** `ring` only offers
-//! *ephemeral* X25519 private keys, and agreeing consumes them, so a second
-//! open of the same key cannot even be written. The key is never on disk.
+//! **Each key opens at most one sealed password.** `SealKey::open` consumes
+//! the key, and AWS-LC consumes the ephemeral private key during agreement.
+//! The key is never on disk.
 //!
 //! # Format, version 1
 //!
@@ -40,11 +40,8 @@
 //! agent's key: that agent opens the seal, so the password is only as safe
 //! as that key (J415, question 4).
 //!
-//! What is wiped: the copy of the shared secret this module makes, and the
-//! opened password. `ring` keeps its own copies of the X25519 result and the
-//! HKDF output inside its types and doesn't wipe them when they drop; that is
-//! a limit of the library, accepted here because they live only for the
-//! one open call (J415 B12).
+//! This module wipes its copy of the shared secret and the opened password
+//! when their buffers drop. AWS-LC manages its own internal buffers.
 use aws_lc_rs::{aead, agreement, hkdf, rand::SystemRandom};
 use zeroize::Zeroizing;
 
@@ -387,10 +384,9 @@ mod tests {
     /// symmetric half. The keys are RFC 7748 §6.1's Alice (the browser's
     /// ephemeral key) and Bob (the host's seal key); RFC 7748 publishes their
     /// shared secret, which is the `dh` below. Made with Python
-    /// `cryptography` (evidence `j416/evidence/kat.py`). ring can't load a
-    /// fixed private key, so this side starts from the published secret; the
-    /// browser's sealer imports both private keys and must produce `sealed`
-    /// byte for byte with the nonce `00 01 … 0b`.
+    /// `cryptography` (evidence `j416/evidence/kat.py`). This test starts from
+    /// the published secret. The browser's sealer imports both private
+    /// keys and must produce `sealed` byte for byte with the nonce `00 01 … 0b`.
     pub(super) const FIXED_KEYS: [&str; 5] = [
         // browser private (RFC 7748 Alice)
         "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",

@@ -131,7 +131,7 @@ fn der(tag: u8, content: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Tests for the request's exact bytes and signatures, with keys made by ring.
+/// Tests for the request's exact bytes and signatures, with keys made by AWS-LC.
 #[cfg(test)]
 mod tests {
     use super::*;
