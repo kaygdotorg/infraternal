@@ -7,6 +7,10 @@ mod authority_watchdog;
 #[path = "websocket_busy_edge_tests.rs"]
 pub(super) mod busy_edges;
 
+#[cfg(feature = "remote")]
+#[path = "websocket_cut_tests.rs"]
+mod rule_cut;
+
 async fn database() -> (SqlitePool, String, [u8; 16]) {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)

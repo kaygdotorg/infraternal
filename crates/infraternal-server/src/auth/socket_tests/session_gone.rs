@@ -166,6 +166,49 @@ async fn an_ended_or_unknown_session_gets_the_final_close_without_losing_the_soc
     server.abort();
 }
 
+/// A live terminal that belongs to another person looks exactly like one that does
+/// not exist: the same final close and reason, and no attach reaches the host.
+/// Nothing tells a person whether an id they guessed is somebody else's.
+#[tokio::test]
+async fn another_persons_live_session_looks_like_a_missing_one() {
+    let _guard = SERIAL.lock().await;
+    let (f, address, server) = socket_fixture().await;
+    let other = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO users(id,name,username,owner,recovery_hash) VALUES (?,'other','other',0,'t')",
+    )
+    .bind(&other)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    let foreign = [0x61_u8; 16];
+    sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen) VALUES(?,?,1,1)")
+        .bind(foreign.as_slice())
+        .bind(&other)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let mut results = Vec::new();
+    for session in [foreign, [0x62_u8; 16]] {
+        let mut socket = welcomed(address, &f.session).await;
+        let seen = attach_and_fence(
+            &mut socket,
+            &session,
+            CLOSE_SESSION_GONE,
+            SESSION_GONE_REASON,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            vec![(1, "gone".to_owned())],
+            "no attach may reach the infraternal agent"
+        );
+        results.push(seen);
+    }
+    assert_eq!(results[0], results[1], "foreign and missing are the same");
+    server.abort();
+}
+
 #[tokio::test]
 async fn the_infraternal_agent_saying_gone_reaches_the_browser_as_the_final_close() {
     host_close_preserves_socket(CLOSE_SESSION_GONE, SESSION_GONE_REASON).await;

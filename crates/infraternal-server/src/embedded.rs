@@ -188,6 +188,22 @@ enum ForwardInput {
 }
 
 impl AttachmentHandle {
+    /// A handle on no host: its channels have no receivers, so every send fails.
+    /// For tests of the socket's bookkeeping, which never reach a host.
+    #[cfg(test)]
+    pub(crate) fn detached_for_test(stream_id: u32) -> Self {
+        let (commands, _) = mpsc::channel(1);
+        let (input, _) = mpsc::channel(1);
+        let (_, input_acked) = watch::channel(0);
+        Self(Arc::new(AttachmentHandleInner {
+            id: 1,
+            stream_id,
+            input,
+            input_acked,
+            commands,
+        }))
+    }
+
     /// The server-opened, even-numbered leg-B stream corresponding to this client attachment.
     #[must_use]
     pub fn stream_id(&self) -> u32 {
