@@ -1020,8 +1020,20 @@ mod tests {
             device: "test-device".into(),
             signature: "test-proof".into(),
         });
-        let mut state = Active::from_mesh(&mesh, vec![scope], Some(&FixtureVerifier)).unwrap();
         let id = Uuid::from_bytes([5; 16]);
+        let mut wrong: GrantScope =
+            serde_json::from_slice(&serde_json::to_vec(&scope).unwrap()).unwrap();
+        wrong.device_approval.as_mut().unwrap().signature = "wrong-proof".into();
+        let rejected = Active::from_mesh(&mesh, vec![wrong], Some(&FixtureVerifier)).unwrap();
+        assert!(rejected.rejected.contains(&id));
+        assert!(rejected.get(source, id).is_none());
+        let unverified: GrantScope =
+            serde_json::from_slice(&serde_json::to_vec(&scope).unwrap()).unwrap();
+        let pending = Active::from_mesh(&mesh, vec![unverified], None).unwrap();
+        assert!(pending.rejected.is_empty());
+        assert!(pending.get(source, id).is_none());
+
+        let mut state = Active::from_mesh(&mesh, vec![scope], Some(&FixtureVerifier)).unwrap();
         let (_, connection) = state.get(source, id).unwrap();
         let revocations = connection.revocations();
         assert!(!*revocations.borrow());
@@ -1089,6 +1101,11 @@ mod tests {
         reopened.withdrawn.clear();
         assert!(!reopened.apply(&old_scope, Some("replacement-pin")).unwrap());
         assert!(reopened.grants.is_empty());
+        let mut fresh = snapshot(6, true, true);
+        fresh.grants[0].id = [6; 16];
+        fresh.grants[0].proxy_identity = Some("replacement-pin".into());
+        assert!(!reopened.apply(&fresh, Some("replacement-pin")).unwrap());
+        assert!(reopened.grants.contains_key(&Uuid::from_bytes([6; 16])));
     }
 
     /// A ready reply cannot write after its bearer expires or its selected grant closes.
