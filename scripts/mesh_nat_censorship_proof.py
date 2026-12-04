@@ -1462,6 +1462,7 @@ def restart_linked_handoff(
             members, [pinger], started, "restart-race",
             sample=lambda: trace.append(restart_sample(topology, members, started)),
         )
+    trace.append(restart_sample(topology, members, started))
     via = [next((pair.get("via") for pair in relay_status(member).get("relayed", [])), None)
            for member in members]
     return {

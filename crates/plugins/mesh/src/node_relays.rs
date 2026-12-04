@@ -1014,8 +1014,16 @@ impl RelayManager {
 
     /// Start or reconcile the pool in the background. Relay names resolve outside the plugin lock.
     fn start_paths(&self) {
-        let (owner, state) = (self.owner.clone(), self.state.clone());
-        self.spawn(async move { start_paths_now(owner, state) });
+        if let Some(start) = begin_paths(&self.state) {
+            self.spawn(run_paths(self.owner.clone(), self.state.clone(), start));
+        }
+        if let Some(offer_at) = lock(&self.state).arm_startup_replacement() {
+            self.spawn(offer_startup_trial(
+                self.owner.clone(),
+                self.state.clone(),
+                offer_at,
+            ));
+        }
     }
 
     /// Whether any relay is listed, so a configuration needs relay deadlines at all.
@@ -1330,33 +1338,40 @@ fn arm_startup_trial(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>) {
     let Some(offer_at) = lock(state).arm_startup_replacement() else {
         return;
     };
-    let (owner, state) = (owner.clone(), state.clone());
-    spawn(async move {
-        // sleep: give the last proved list one short attempt before trying the replay.
-        tokio::time::sleep_until(offer_at).await;
-        let offered = {
-            let mut state = lock(&state);
-            if state
-                .startup_replacement
-                .as_ref()
-                .is_none_or(|replacement| replacement.offer_at != Some(offer_at))
-            {
-                return;
-            }
-            if state.needs_carrier() {
-                state.offer_startup_replacement()
-            } else {
-                if let Some(replacement) = &mut state.startup_replacement {
-                    replacement.offer_at = None;
-                }
-                false
-            }
-        };
-        if offered {
-            start_paths_now(owner, state);
-        }
-    });
+    spawn(offer_startup_trial(owner.clone(), state.clone(), offer_at));
 }
+
+/// A new replay, mesh-down or early carrier can supersede this deadline.
+async fn offer_startup_trial(
+    owner: Arc<Mutex<Owner>>,
+    state: Arc<Mutex<State>>,
+    offer_at: Instant,
+) {
+    // sleep: give the last proved list one short attempt before trying the replay.
+    tokio::time::sleep_until(offer_at).await;
+    let offered = {
+        let mut state = lock(&state);
+        if state
+            .startup_replacement
+            .as_ref()
+            .is_none_or(|replacement| replacement.offer_at != Some(offer_at))
+        {
+            return;
+        }
+        if state.needs_carrier() {
+            state.offer_startup_replacement()
+        } else {
+            if let Some(replacement) = &mut state.startup_replacement {
+                replacement.offer_at = None;
+            }
+            false
+        }
+    };
+    if offered {
+        start_paths_now(owner, state);
+    }
+}
+
 /// Take the node's next pool transition and shut down any pending mesh-down pool first.
 async fn pool_turn(state: &Mutex<State>) -> tokio::sync::OwnedMutexGuard<()> {
     let lifecycle = lock(state).pool_lifecycle.clone();
