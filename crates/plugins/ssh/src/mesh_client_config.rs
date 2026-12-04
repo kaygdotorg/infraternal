@@ -148,6 +148,14 @@ pub fn client_config_with_hosts(
     writeln!(file, "    IdentityAgent {socket}").ok()?;
     writeln!(file, "    UserKnownHostsFile {known_hosts}").ok()?;
     writeln!(file, "    StrictHostKeyChecking yes").ok()?;
+    // An exclusion pattern is valid even on clients that do not know the
+    // hybrid name. A mesh match then has no usable exchange on those clients.
+    writeln!(
+        file,
+        "    KexAlgorithms -*,!{}",
+        russh::kex::MLKEM768X25519_SHA256.as_ref()
+    )
+    .ok()?;
     writeln!(file, "    PasswordAuthentication no").ok()?;
     writeln!(file, "    KbdInteractiveAuthentication no").ok()?;
     Some(file)

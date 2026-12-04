@@ -57,6 +57,17 @@ const MAX_TERM_MODES: usize = 64;
 /// Longest accepted `exec` command, in bytes.
 const MAX_COMMAND: usize = 16 * 1024;
 
+/// Key exchange for the built-in mesh listener (D434). Extension names
+/// signal SSH protocol support. They cannot be negotiated as key exchanges.
+/// Clients of outside servers keep the vendored engine's default offer.
+const MESH_KEX: &[russh::kex::Name] = &[
+    russh::kex::MLKEM768X25519_SHA256,
+    russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
+    russh::kex::EXTENSION_SUPPORT_AS_SERVER,
+    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+];
+
 /// Engine settings for consumption-aware transport. The host key comes from
 /// the component lifecycle; this function never creates or persists one.
 ///
@@ -68,6 +79,10 @@ const MAX_COMMAND: usize = 16 * 1024;
 pub fn config(key: PrivateKey) -> server::Config {
     server::Config {
         keys: vec![key],
+        preferred: russh::Preferred {
+            kex: std::borrow::Cow::Borrowed(MESH_KEX),
+            ..russh::Preferred::DEFAULT
+        },
         // Unsigned method discovery reads no identity/authority, so it needs no
         // rejection delay. Actual failed authentication keeps the engine delay.
         auth_rejection_time_initial: Some(Duration::ZERO),
