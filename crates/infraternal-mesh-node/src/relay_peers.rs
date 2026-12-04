@@ -23,6 +23,8 @@ pub enum Reason {
     NoHandshake,
     /// A tunnel check went unanswered on a previously two-way path.
     NoDirectAnswer,
+    /// The relay became ready first during restart or network recovery.
+    RecoveryRace,
 }
 
 impl Reason {
@@ -32,6 +34,7 @@ impl Reason {
         match self {
             Self::NoHandshake => "no direct handshake within 5 seconds",
             Self::NoDirectAnswer => "no answer on the direct path",
+            Self::RecoveryRace => "relay ready first during path recovery",
         }
     }
 }

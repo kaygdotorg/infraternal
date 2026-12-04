@@ -226,6 +226,7 @@ async fn stale_relay_callback_must_not_overwrite_direct_path_budget() {
         relay_ready: AtomicBool::new(true),
         handing_off: AtomicBool::new(false),
         handoff_probe: None,
+        race_direct: Mutex::new(None),
         refreshing_route_mtu: AtomicBool::new(false),
         next_round_ms: AtomicU64::new(0),
         received_us: Box::new([AtomicU64::new(0)]),

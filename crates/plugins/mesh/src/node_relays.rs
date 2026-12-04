@@ -36,8 +36,8 @@ use crate::{
     policy::model::NodeId,
     relay_list::{RelayEntry, RelayList},
     relay_path::{
-        self, DirectMove, EndpointUpdater, Event, PublishedPath, RelayPaths, RouteMtuUpdater,
-        TcpFallback, resolve_relays as resolve,
+        self, DirectMove, DirectRace, EndpointUpdater, Event, PublishedPath, RelayPaths,
+        RouteMtuUpdater, TcpFallback, resolve_relays as resolve,
     },
 };
 #[cfg(test)]
@@ -155,6 +155,8 @@ struct Recovery {
     delay: Duration,
     endpoint: Option<SocketAddr>,
     path: PublishedPath,
+    /// A restart, wake or network event that is racing a fresh direct handshake.
+    race_started: Option<SystemTime>,
 }
 
 impl Recovery {
@@ -168,6 +170,7 @@ impl Recovery {
             delay: Duration::from_millis(250),
             endpoint: None,
             path: PublishedPath::Pending,
+            race_started: None,
         }
     }
 
@@ -303,6 +306,8 @@ pub(super) struct RelayManager {
     /// Serializes `redirect` updates so rapid snapshots never install an older candidate list
     /// over a newer one (#580, P2-5).
     redirect_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Waits for power and network events without a timer.
+    network_watcher: Mutex<Option<tokio::task::AbortHandle>>,
     #[cfg(target_os = "linux")]
     monitor: Mutex<Option<direct_monitor::Monitor>>,
 }
@@ -337,9 +342,14 @@ fn direct_move(node: &crate::node::Node, peer: &Peer) -> io::Result<Option<Direc
 
 /// Hands the relay paths the node's engine callbacks, taking the owner lock only for the
 /// moment each callback is built.
-struct OwnerUpdater(Arc<Mutex<Owner>>);
+struct OwnerUpdater(Arc<Mutex<Owner>>, Option<SystemTime>);
 
 impl OwnerUpdater {
+    /// Build callbacks for an ordinary path change.
+    fn new(owner: Arc<Mutex<Owner>>) -> Self {
+        Self(owner, None)
+    }
+
     /// Run `run` on the restored node under the owner lock, briefly.
     fn with_node<T>(&self, run: impl FnOnce(&crate::node::Node) -> io::Result<T>) -> io::Result<T> {
         let mut owner = lock(&self.0);
@@ -351,6 +361,27 @@ impl OwnerUpdater {
 }
 
 impl EndpointUpdater for OwnerUpdater {
+    /// A current direct handshake can win the race before the shim moves the endpoint.
+    fn direct_race(&self, peer: &Peer) -> Option<DirectRace> {
+        let started = self.1?;
+        let owner = self.0.clone();
+        let key = active_key(peer);
+        Some(Arc::new(move || {
+            OwnerUpdater::new(owner.clone())
+                .with_node(|node| {
+                    let counters = node.counters()?;
+                    let current = counters.get(&key);
+                    Ok(current
+                        .filter(|_| !relay_path::direct_failed(current, started))
+                        .and_then(|counter| counter.endpoint)
+                        .map(infraternal_mesh_node::direct_probe::canonical)
+                        .filter(|endpoint| !endpoint.ip().is_loopback()))
+                })
+                .ok()
+                .flatten()
+        }))
+    }
+
     fn starts_from_both_ends(&self) -> bool {
         self.with_node(|node| Ok(node.relay_starts_from_both_ends()))
             .unwrap_or(false)
@@ -387,7 +418,7 @@ impl EndpointUpdater for OwnerUpdater {
         let owner = self.0.clone();
         let key = active_key(peer);
         Ok(Arc::new(move || {
-            OwnerUpdater(owner.clone()).with_node(|node| node.restore_relay_endpoint(key))
+            OwnerUpdater::new(owner.clone()).with_node(|node| node.restore_relay_endpoint(key))
         }))
     }
 }
@@ -434,6 +465,7 @@ impl RelayManager {
             state: Arc::new(Mutex::new(state)),
             runtime: OnceLock::new(),
             redirect_lock: Arc::new(tokio::sync::Mutex::new(())),
+            network_watcher: Mutex::new(None),
             #[cfg(target_os = "linux")]
             monitor: Mutex::default(),
         }
@@ -453,7 +485,7 @@ impl RelayManager {
     #[cfg(target_os = "linux")]
     pub(super) fn refresh_direct(&self) {
         if let Ok(config) =
-            OwnerUpdater(self.owner.clone()).with_node(|node| Ok(node.config().cloned()))
+            OwnerUpdater::new(self.owner.clone()).with_node(|node| Ok(node.config().cloned()))
         {
             self.watch_direct(config.as_ref());
         }
@@ -475,7 +507,7 @@ impl RelayManager {
             return;
         };
         let Ok(Some(port)) =
-            OwnerUpdater(self.owner.clone()).with_node(|node| Ok(node.listen_port()))
+            OwnerUpdater::new(self.owner.clone()).with_node(|node| Ok(node.listen_port()))
         else {
             monitor.take();
             return;
@@ -507,7 +539,7 @@ impl RelayManager {
     /// token locally before touching the engine, and never emit a wake in response.
     pub(super) fn receive_wake(&self, wake: infraternal_protocol::RelayWake) {
         let relays = lock(&self.state).relays.clone();
-        let peer = OwnerUpdater(self.owner.clone()).with_node(|node| {
+        let peer = OwnerUpdater::new(self.owner.clone()).with_node(|node| {
             let config = node.config().ok_or(io::ErrorKind::NotConnected)?;
             let (peer, policy) = infraternal_mesh_node::relay_wake::allowed_peer(config, wake.pair)
                 .ok_or(io::ErrorKind::PermissionDenied)?;
@@ -711,6 +743,7 @@ impl RelayManager {
             persist_list(&mut state);
         }
         drop(state);
+        self.watch_network();
         self.start_paths();
         for (node, generation, wait) in pending {
             self.deadline(node, generation, wait);
@@ -938,13 +971,15 @@ impl RelayManager {
             }
         }
         let started = SystemTime::now();
-        if let Ok(Some((config, counters))) = OwnerUpdater(self.owner.clone()).with_node(|node| {
-            Ok(node
-                .config()
-                .filter(|_| node.active())
-                .cloned()
-                .map(|config| (config, node.counters().ok())))
-        }) {
+        if let Ok(Some((config, counters))) =
+            OwnerUpdater::new(self.owner.clone()).with_node(|node| {
+                Ok(node
+                    .config()
+                    .filter(|_| node.active())
+                    .cloned()
+                    .map(|config| (config, node.counters().ok())))
+            })
+        {
             self.configure_schedule(Some(&config), started, counters.as_ref(), true);
         }
     }
@@ -1007,7 +1042,7 @@ impl RelayManager {
                     else {
                         return;
                     };
-                    let mut updater = OwnerUpdater(owner);
+                    let mut updater = OwnerUpdater::new(owner);
                     if let Err(error) = paths.redirect(&mut updater, label(node), &peer).await {
                         tracing::warn!(peer = node.0, %error, "relay: could not take new addresses");
                     }
@@ -1017,15 +1052,69 @@ impl RelayManager {
         if !relays_listed {
             return;
         }
+        if restored {
+            {
+                let mut state = lock(&self.state);
+                for (node, generation) in &changes.due {
+                    if let Some(pair) = state.schedule.pairs.get_mut(node)
+                        && pair.generation == *generation
+                    {
+                        pair.install_grace_elapsed = true;
+                    }
+                }
+            }
+            let (owner, state) = (self.owner.clone(), self.state.clone());
+            self.spawn(async move { race_paths(&owner, &state, started).await });
+            return;
+        }
         for (node, generation) in changes.due {
             self.deadline(node, generation, GRACE);
         }
     }
 
-    /// Give started relay paths the host bus for both recovery paths. Store the bus
-    /// without starting the relay runtime while there are no relays to use (D81, #580).
+    /// Give relay paths the host bus and park until a wake or network change.
     pub(super) fn set_network_changes(&self, changes: NetworkChanges) {
         lock(&self.state).network_changes = Some(changes);
+        if let Some(previous) = lock(&self.network_watcher).take() {
+            previous.abort();
+        }
+        self.watch_network();
+    }
+
+    /// Listen once the node has a usable relay list.
+    fn watch_network(&self) {
+        let changes = {
+            let state = lock(&self.state);
+            if state.relays.is_empty() {
+                return;
+            }
+            state.network_changes.clone()
+        };
+        let Some(changes) = changes else {
+            return;
+        };
+        let mut watcher = lock(&self.network_watcher);
+        if watcher.is_some() {
+            return;
+        }
+        let mut events = changes.subscribe();
+        if let Some(handle) = self.handle() {
+            let (owner, state) = (self.owner.clone(), self.state.clone());
+            *watcher = Some(
+                handle
+                    .spawn(async move {
+                        while let Some(event) = events.recv().await {
+                            if event.kind.is_recovery_trigger() {
+                                let (owner, state) = (owner.clone(), state.clone());
+                                spawn(
+                                    async move { race_paths(&owner, &state, event.wall_at).await },
+                                );
+                            }
+                        }
+                    })
+                    .abort_handle(),
+            );
+        }
     }
 
     /// The relay and carrier selected for this pair. A connected standby alone does not
@@ -1155,6 +1244,91 @@ async fn pool_turn(state: &Mutex<State>) -> tokio::sync::OwnedMutexGuard<()> {
         paths.shutdown(false).await;
     }
     serial
+}
+
+/// Give restored or waking pairs one bounded relay attempt during direct recovery.
+/// On expiry, release race shims still waiting for a link and park the pool if no pair needs it.
+async fn race_paths(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>, started: SystemTime) {
+    let pairs: Vec<_> = {
+        let mut state = lock(state);
+        if state.relays.is_empty() {
+            return;
+        }
+        let pairs: Vec<_> = state
+            .schedule
+            .pairs
+            .iter()
+            .filter(|(node, pair)| {
+                pair.relayed.is_none()
+                    && state.recovery.get(node).is_none_or(|request| {
+                        request.generation != pair.generation
+                            || request.path == PublishedPath::Direct
+                    })
+            })
+            .map(|(node, pair)| (*node, pair.generation))
+            .collect();
+        for (node, generation) in &pairs {
+            let mut request = Recovery::new(*generation, Reason::RecoveryRace, true);
+            request.race_started = Some(started);
+            state.recovery.insert(*node, request);
+        }
+        pairs
+    };
+    start_paths_now(owner.clone(), state.clone());
+    if pairs.is_empty() {
+        return;
+    }
+    for (node, generation) in &pairs {
+        let (owner, state, node, generation) = (owner.clone(), state.clone(), *node, *generation);
+        spawn(async move { attach_relay(&owner, &state, node, generation).await });
+    }
+    // sleep: one recovery race expires without traffic or a path winner.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (running, retired, release) = {
+        let mut state = lock(state);
+        let running = state.paths.as_ref().map(|paths| paths.running.clone());
+        let mut release = Vec::new();
+        for (node, generation) in pairs {
+            if state.recovery.get(&node).is_some_and(|request| {
+                request.race_started == Some(started)
+                    && request.generation == generation
+                    && !matches!(request.path, PublishedPath::Relay(_))
+                    && running
+                        .as_ref()
+                        .is_none_or(|paths| paths.active_carrier(label(node)).is_none())
+            }) {
+                if let Some(endpoint) = state
+                    .recovery
+                    .remove(&node)
+                    .and_then(|request| request.endpoint)
+                {
+                    release.push((node, endpoint));
+                }
+            } else if let Some(request) = state.recovery.get_mut(&node)
+                && request.race_started == Some(started)
+            {
+                request.race_started = None;
+            }
+        }
+        let retired = !state
+            .recovery
+            .values()
+            .any(|request| request.path != PublishedPath::Direct);
+        if retired {
+            state.retire_start();
+            if let Some(paths) = state.paths.take() {
+                state.retiring_paths = Some(paths.running);
+            }
+        }
+        (running, retired, release)
+    };
+    if retired {
+        let _serial = pool_turn(state).await;
+    } else if let Some(paths) = running {
+        for (node, endpoint) in release {
+            paths.release_if(label(node), endpoint).await;
+        }
+    }
 }
 
 /// Reconcile a live pool in place. An identity rebuild or withdrawal shuts it down before
@@ -1470,7 +1644,7 @@ fn notify_peer(owner: &Arc<Mutex<Owner>>, state: &Mutex<State>, node: NodeId, ge
         };
         (sender.clone(), relay.name.clone())
     };
-    let wake = OwnerUpdater(owner.clone()).with_node(|owner| {
+    let wake = OwnerUpdater::new(owner.clone()).with_node(|owner| {
         let config = owner.config().ok_or(io::ErrorKind::NotConnected)?;
         let local_key = config.local_key.ok_or(io::ErrorKind::NotConnected)?;
         let policy = config
@@ -1534,7 +1708,7 @@ async fn attach_relay(
     node: NodeId,
     generation: u64,
 ) {
-    let (peer, paths) = {
+    let (peer, paths, race_started) = {
         let state = lock(state);
         let Some(pair) = state
             .schedule
@@ -1544,15 +1718,16 @@ async fn attach_relay(
         else {
             return;
         };
-        if pair.relayed.is_some()
-            || !state.recovery.get(&node).is_some_and(|request| {
-                request.generation == pair.generation && request.path == PublishedPath::Pending
-            })
-        {
+        let Some(request) = state.recovery.get(&node).filter(|request| {
+            request.generation == pair.generation && request.path == PublishedPath::Pending
+        }) else {
+            return;
+        };
+        if pair.relayed.is_some() {
             return;
         }
         let paths = state.paths.as_ref().map(|paths| paths.running.clone());
-        (pair.peer.clone(), paths)
+        (pair.peer.clone(), paths, request.race_started)
     };
     let Some(paths) = paths else {
         start_paths_now(owner.clone(), state.clone());
@@ -1576,7 +1751,7 @@ async fn attach_relay(
             generation,
         }
     };
-    let mut updater = OwnerUpdater(owner.clone());
+    let mut updater = OwnerUpdater(owner.clone(), race_started);
     match paths
         .relay_with_endpoint(&mut updater, label(node), &peer)
         .await

@@ -598,6 +598,8 @@ struct Peer {
     handing_off: AtomicBool,
     /// Creates an authenticated tunnel check where the node and its policy allow one.
     handoff_probe: Option<HandoffProbe>,
+    /// One check for a fresh direct handshake before a recovery race publishes its first relay.
+    race_direct: Mutex<Option<DirectRace>>,
     /// Limits concurrent route refreshes after an oversized relay packet.
     refreshing_route_mtu: std::sync::atomic::AtomicBool,
     /// Milliseconds since [`Shared::epoch`] before which no probe round starts. Read on every
@@ -1561,6 +1563,9 @@ pub type HandoffProbe = Arc<
         + Sync,
 >;
 
+/// Returns the endpoint of an authenticated direct handshake that won a recovery race.
+pub type DirectRace = Arc<dyn Fn() -> Option<SocketAddr> + Send + Sync>;
+
 /// Every direct address of a peer paired with the callback that moves the engine there.
 type DirectMoves = Vec<(SocketAddr, UseDirect)>;
 
@@ -1630,6 +1635,11 @@ pub trait EndpointUpdater {
     /// Return the authenticated path check only if the data plane can bind the reply to
     /// the candidate registration. A data plane without that evidence keeps the old carrier.
     fn handoff_probe(&self, _peer: &dataplane::Peer) -> Option<HandoffProbe> {
+        None
+    }
+
+    /// Check for direct proof before publishing a startup or network recovery relay.
+    fn direct_race(&self, _peer: &dataplane::Peer) -> Option<DirectRace> {
         None
     }
 
@@ -2048,6 +2058,7 @@ impl RelayPaths {
             relay_ready: AtomicBool::new(false),
             handing_off: AtomicBool::new(false),
             handoff_probe: endpoint_updater.handoff_probe(&relayed_peer),
+            race_direct: Mutex::new(endpoint_updater.direct_race(kernel)),
             refreshing_route_mtu: std::sync::atomic::AtomicBool::new(false),
             next_round_ms: AtomicU64::new(0),
             received_us: (0..relays).map(|_| AtomicU64::new(0)).collect(),
@@ -3294,6 +3305,36 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
         )
     };
     let installed = active.and_then(|(index, id)| live(shared, index).map(|live| (live, id)));
+    let race_direct = installed
+        .is_some()
+        .then(|| lock(&peer.race_direct).take())
+        .flatten();
+    if let Some(proved) = race_direct
+        && let Some(endpoint) = peer.engine_write(move || proved()).await.flatten()
+    {
+        {
+            let mut state = lock(&peer.state);
+            if state.retired || state.active != active {
+                return;
+            }
+            let mut direct = PairDirectState::new(endpoint, true);
+            if let Some(previous) = state.direct.as_ref() {
+                direct.set_candidates(previous.all_addresses());
+            }
+            state.direct = Some(direct);
+            state.active = None;
+            state.selector.install(Some(Path::Direct), shared.now());
+            advance_generation(peer);
+        }
+        emit(
+            shared,
+            Event::Active {
+                peer: peer.host,
+                relay: None,
+            },
+        );
+        return;
+    }
     let linked = installed.is_some();
     let unchanged = match (read(&peer.active).as_ref(), installed.as_ref()) {
         (Some((current, current_id)), Some((next, next_id))) => {

@@ -340,7 +340,7 @@ fn sample_path(
         }
         pair.generation
     };
-    OwnerUpdater(owner.clone())
+    OwnerUpdater::new(owner.clone())
         .with_node(|node_owner| -> io::Result<Option<Sample>> {
             let Some(config) = node_owner.config() else {
                 return Ok(None);
@@ -381,7 +381,7 @@ fn sample_path(
 /// Kernel `WireGuard` cannot answer probes itself. `GotaTun`'s existing response path stays
 /// the sole responder there. Answer only to an endpoint of an installed, accessible peer.
 fn respond(owner: &Arc<Mutex<Owner>>, seam: &DirectSeam, source: SocketAddr, challenge: u64) {
-    let permitted = OwnerUpdater(owner.clone()).with_node(|node| {
+    let permitted = OwnerUpdater::new(owner.clone()).with_node(|node| {
         if node.engine_kind != crate::node::EngineKind::Kernel {
             return Ok(false);
         }
@@ -422,7 +422,7 @@ fn no_progress(
             return false;
         }
     }
-    OwnerUpdater(owner.clone())
+    OwnerUpdater::new(owner.clone())
         .with_node(|owner| {
             let Some((current, policy)) = owner
                 .config()
