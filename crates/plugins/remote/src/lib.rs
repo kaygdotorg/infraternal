@@ -68,19 +68,21 @@ pub use infraternal_link::wire_datagrams;
 #[path = "wire_datagrams_tests.rs"]
 mod wire_datagrams_tests;
 
-/// Remove one enrolled host: inside the browser's admin window (D339), or with a
-/// `hosts:write` API key inside its scope and no further tap (D333). Always dry-run first.
+/// Remove one enrolled host after an exact passkey approval (D427).
+/// A scoped key needs a dry run to request that approval.
 pub const REMOVE: ActionDef = ActionDef {
     id: "remote.host.remove",
     summary: "Remove a host and uninstall its infraternal agent.",
     instructions: &[
         "Select the host using its ID from the server inventory.",
         "Run it with dry_run first to see what will be removed, then again to remove it.",
-        "A key with hosts:write removes the host without a further passkey tap; every call is audited.",
+        "Approve this exact removal with a passkey after the dry run.",
         "By default the infraternal agent, its service, and its data are removed from the host.",
         "If the host cannot be reached, its server access is still revoked and remaining cleanup is reported.",
     ],
-    input: SchemaRef("remote.host.remove"),
+    input: SchemaRef(
+        r#"{"type":"object","properties":{"host_id":{"type":"string","format":"uuid"},"dry_run":{"type":"boolean"},"review_token":{"type":"string"}},"required":["host_id","dry_run"],"additionalProperties":false}"#,
+    ),
     output: SchemaRef("remote.host.removed"),
     target: Target::Node,
     effect: Effect::Destructive,
@@ -88,10 +90,10 @@ pub const REMOVE: ActionDef = ActionDef {
     dry_run: DryRun::Required,
     opens: None,
     api_scope: Some("hosts:write"),
-    fresh_passkey: false,
+    fresh_passkey: true,
 };
 /// Forget an owner's revoked host with pending cleanup, keeping its audit record (D369, #591).
-/// Like removal, hosts:write calls require a dry run and no additional passkey tap.
+/// A scoped `hosts:write` key needs a dry run. Forgetting does not need an exact tap.
 pub const FORGET: ActionDef = ActionDef {
     id: "remote.host.forget",
     summary: "Forget a revoked host whose cleanup is still pending.",
@@ -102,6 +104,7 @@ pub const FORGET: ActionDef = ActionDef {
     ],
     input: SchemaRef("remote.host.forget"),
     output: SchemaRef("remote.host.forgotten"),
+    fresh_passkey: false,
     ..REMOVE
 };
 /// Internal node handoff; only an authenticated server can request its exact installation.

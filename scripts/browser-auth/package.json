@@ -5,7 +5,7 @@
   "license": "AGPL-3.0-only",
   "type": "module",
   "devDependencies": {
-    "playwright": "1.65.1",
+    "playwright": "1.65.2",
     "@scure/bip39": "2.4.0"
   }
 }

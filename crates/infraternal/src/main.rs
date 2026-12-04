@@ -445,6 +445,16 @@ fn dispatch_action(
         CliHandler::MeshService => run_mesh_service(action, matches, json_output),
         CliHandler::Unavailable => run_unavailable(action, json_output),
         CliHandler::Status => run_status(registry, matches, json_output),
+        CliHandler::CredentialProxyLocal => {
+            #[cfg(all(feature = "plugin-secrets", target_os = "linux"))]
+            {
+                cli::proxy_local::run(&action.command.join(" "), matches, json_output)
+            }
+            #[cfg(not(all(feature = "plugin-secrets", target_os = "linux")))]
+            {
+                run_unavailable(action, json_output)
+            }
+        }
         CliHandler::HostedAction => {
             #[cfg(feature = "remote")]
             {
@@ -823,6 +833,7 @@ fn system_service_requested(matches: &ArgMatches) -> bool {
         .unwrap_or(false)
 }
 
+/// Starts device sign-in with the requested scopes and reports the result in the chosen format.
 fn run_sign_in(_action: &ActionDefinition, matches: &ArgMatches, json_output: bool) -> ExitCode {
     #[cfg(feature = "remote")]
     {
@@ -837,8 +848,7 @@ fn run_sign_in(_action: &ActionDefinition, matches: &ArgMatches, json_output: bo
         };
         let scopes = matches
             .get_many::<String>("scope")
-            .map(|values| values.map(String::as_str).collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or_default(|values| values.map(String::as_str).collect::<Vec<_>>());
         sign_in::run(server, &scopes, json_output)
     }
     #[cfg(not(feature = "remote"))]
@@ -2306,8 +2316,11 @@ fn setup_token_sudo_command(explicit_data: Option<&str>) -> String {
     command
 }
 
-/// Quote a path as one POSIX shell argument when the permission diagnostic is copied.
-#[cfg(feature = "plugin-server")]
+/// Quote a value as one POSIX shell argument when a diagnostic is copied.
+#[cfg(any(
+    feature = "plugin-server",
+    all(feature = "plugin-agent", target_os = "linux")
+))]
 fn shell_quote(argument: &str) -> String {
     if !argument.is_empty()
         && argument
@@ -2393,6 +2406,12 @@ fn run_server_foreground(
             );
         }
     };
+    #[cfg(feature = "remote")]
+    infraternal_plugin_api::name_lookup::set_bypass_hosts([config.public_origin.as_str()]);
+    #[cfg(all(feature = "plugin-mesh", any(target_os = "linux", target_os = "macos")))]
+    infraternal_plugin_mesh::node_actions::set_protected_dns_server_hosts([config
+        .public_origin
+        .as_str()]);
     let output = json!({
         "listen": config.listen.to_string(),
         "public_origin": config.public_origin,
@@ -2801,6 +2820,7 @@ fn empty_action_data(action: &ActionDefinition) -> serde_json::Value {
 /// Build neutral values recursively, omitting optional fields from objects.
 fn empty_schema_value(schema: &JsonSchema) -> serde_json::Value {
     match schema.schema_type {
+        JsonSchemaType::Any => serde_json::Value::Null,
         JsonSchemaType::String => json!(""),
         JsonSchemaType::Integer | JsonSchemaType::Number => json!(0),
         JsonSchemaType::Boolean => json!(false),

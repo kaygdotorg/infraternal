@@ -385,6 +385,107 @@ fn real_shell_reconnect_resize_and_delivered_exit() {
     until(&mut peer, &mut seq, b"RESUME_OK\r\n");
     session.finish(peer, seq);
 }
+
+/// Force the old size back between a viewer resize and the program's next output.
+#[test]
+fn viewer_resize_is_reapplied_once_after_a_program_overwrite() {
+    exercise_viewer_resize_overwrite(0);
+}
+
+/// A batch at the requested size can reach the viewer before the stale write.
+#[test]
+fn viewer_resize_survives_output_before_the_program_overwrite() {
+    exercise_viewer_resize_overwrite(1);
+}
+
+/// Two matching batches precede the stale write in the J1777 reproducer.
+#[test]
+fn viewer_resize_survives_two_matching_output_batches() {
+    exercise_viewer_resize_overwrite(2);
+}
+
+/// A long stream at the selected geometry can still be followed by a stale write.
+#[test]
+fn viewer_resize_survives_many_matching_output_batches() {
+    exercise_viewer_resize_overwrite(32);
+}
+
+/// Order the shell's writes and the viewer's reads with markers in the PTY stream.
+fn exercise_viewer_resize_overwrite(matching_batches: usize) {
+    let mut session = Session::new(8 * 1024 * 1024, false);
+    let mut peer = session.attach(0);
+    let mut seq = 0;
+    // Keep the program silent and disable input echo so only its marker can
+    // trigger the check. The reads let the viewer release each step in order.
+    send(
+        &mut peer,
+        Frame::Input(
+            br#"/bin/sh -c '
+stty -echo
+old=$(stty size)
+set -- $old
+printf "resize-%s\n" ready
+read -r remaining
+selected=$(stty size)
+while [ "$remaining" -gt 0 ]; do
+    printf "early-size=%s\n" "$selected"
+    read -r _
+    remaining=$((remaining - 1))
+done
+stty rows "$1" cols "$2"
+printf "selected=%s overwritten=%s\n" "$selected" "$(stty size)"
+read -r _
+printf "recovered=%s\n" "$(stty size)"
+stty rows "$1" cols "$2"
+printf "second-%s\n" overwrite
+read -r _
+printf "later=%s\n" "$(stty size)"
+stty echo
+'
+"#
+            .to_vec(),
+        ),
+    );
+    until(&mut peer, &mut seq, b"resize-ready\r\n");
+    send(
+        &mut peer,
+        Frame::Resize {
+            cols: 91,
+            rows: 31,
+            px_w: 910,
+            px_h: 620,
+        },
+    );
+    // The input is processed after Resize on this same connection.
+    send(
+        &mut peer,
+        Frame::Input(format!("{matching_batches}\n").into_bytes()),
+    );
+    // Seeing each marker before releasing the next write forces separate PTY batches.
+    for _ in 0..matching_batches {
+        until(&mut peer, &mut seq, b"early-size=31 91\r\n");
+        send(&mut peer, Frame::Input(b"\n".to_vec()));
+    }
+    let overwrite = until(&mut peer, &mut seq, b"overwritten=60 200\r\n");
+    assert!(
+        overwrite
+            .windows(b"selected=31 91".len())
+            .any(|bytes| bytes == b"selected=31 91")
+    );
+
+    send(&mut peer, Frame::Input(b"\n".to_vec()));
+    let recovered = until(&mut peer, &mut seq, b"second-overwrite\r\n");
+    let recovered = String::from_utf8_lossy(&recovered);
+    assert!(
+        recovered.contains("recovered=31 91\r\n"),
+        "the next output must restore the viewer size: {recovered:?}"
+    );
+
+    send(&mut peer, Frame::Input(b"\n".to_vec()));
+    until(&mut peer, &mut seq, b"later=60 200\r\n");
+    session.finish(peer, seq);
+}
+
 fn vim_path() -> PathBuf {
     // Resolve in the test runner: login shells deliberately scrub the inherited toolchain PATH.
     let vim = std::env::split_paths(&std::env::var_os("PATH").unwrap())

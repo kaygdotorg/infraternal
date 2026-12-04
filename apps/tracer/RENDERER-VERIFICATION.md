@@ -8,7 +8,7 @@ The tracer uses the ESM build from `ghostty-web` source commit
 fix `bec9e162b137478fb032d7edf60a2f29a6e5f04b` from #180. The Ghostty core is the signed
 libghostty-vt 1.0.2 release (2026-11-24), the same one the native shim builds from; the
 page talks to it through our own `web-engine.zig` (`vendor/ghostty-web/README.md` says
-why). Build tools are Bun 1.4.4 and Zig 0.17.1, as the development shell provides them.
+why). Build tools are Bun 1.4.5 and Zig 0.17.1, as the development shell provides them.
 `vendor/ghostty-web/build.sh` checks these exact versions, builds from the pinned,
 signature-checked sources, and compares the output to `vendor/ghostty-web/SHA256SUMS`.
 

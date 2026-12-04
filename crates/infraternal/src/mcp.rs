@@ -7,12 +7,11 @@
 //! other is a client that opens with `initialize`. Each tool is one registry entry, so its name, input
 //! schema and instructions are the ones every other surface uses, and calling it sends that action
 //! to a signed-in server with this machine's saved API key (D27, D371). Authority is the server's:
-//! the same check, the same audit entry (surface `mcp`), no passkey tap inside the key's approved
-//! scopes (D333). This process holds no authority of its own.
+//! the same check and audit (surface `mcp`). Ordinary scoped actions run with the key (D333).
+//! Exact-tap actions return the shared approval challenge (D427).
 //!
 //! The tools are the governed actions: the server's update actions and the publish node
-//! assignment. The `sessions` tools of D314 join this server later. None of these actions is on
-//! D333's tap-each-time list, so none needs an approval link here. A roll back is marked
+//! assignment, plus People and host approval requests and result reads. A roll back is marked
 //! destructive for the AI tool, because it discards what was written since the database copy.
 //!
 //! Messages are handled one at a time, in order, and a line is bounded to [`MAX_MESSAGE`]. The key
@@ -20,7 +19,7 @@
 //! the AI tool. Standard output carries protocol messages only.
 
 use crate::cli::api_actions::{Remote, RemoteFailure};
-use infraternal_plugin_api::{ActionDef, Effect, authority::Surface};
+use infraternal_plugin_api::{ActionDef, Effect, JsonSchema, authority::Surface};
 use serde_json::{Value, json};
 use std::{future::Future, process::ExitCode};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -39,11 +38,53 @@ const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
 /// The longest message line read. Inputs are an action's few fields.
 const MAX_MESSAGE: usize = 64 * 1024;
 
+/// Describe the JSON-RPC response lines this command writes to standard output.
+pub(crate) fn output_schema() -> JsonSchema {
+    let mut result = JsonSchema::empty_object().with_description("Method-specific response.");
+    result.additional_properties = Some(true);
+    let error = JsonSchema::object(
+        [
+            (
+                "code".to_owned(),
+                JsonSchema::integer("JSON-RPC error code."),
+            ),
+            ("message".to_owned(), JsonSchema::string("What went wrong.")),
+            (
+                "data".to_owned(),
+                JsonSchema::any("Optional error details."),
+            ),
+        ],
+        ["code".to_owned(), "message".to_owned()],
+    );
+    JsonSchema::object(
+        [
+            (
+                "jsonrpc".to_owned(),
+                JsonSchema::string("JSON-RPC version 2.0."),
+            ),
+            (
+                "id".to_owned(),
+                JsonSchema::any("Echoed request ID, or null for an invalid request."),
+            ),
+            ("result".to_owned(), result),
+            ("error".to_owned(), error),
+        ],
+        ["jsonrpc".to_owned(), "id".to_owned()],
+    )
+    .with_description(
+        "One JSON-RPC object per output line. Each reply carries a result or an error.",
+    )
+}
+
 /// The actions offered as tools: the same entries every other surface is built from.
 fn actions() -> Vec<ActionDef> {
     let mut actions = infraternal_plugin_release::descriptor::UPDATE_ACTIONS.to_vec();
     #[cfg(feature = "plugin-mesh")]
     actions.extend(infraternal_plugin_mesh::descriptor::PUBLISH_ACTIONS);
+    actions.extend(infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS.map(|(_, action)| action));
+    actions.push(infraternal_plugin_api::PEOPLE_APPROVAL_RESULT);
+    actions.push(infraternal_plugin_remote::REMOVE);
+    actions.push(infraternal_plugin_api::HOST_APPROVAL_RESULT);
     actions
 }
 

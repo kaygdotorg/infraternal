@@ -39,7 +39,7 @@ class ComponentManifestTests(unittest.TestCase):
                 ("LICENSE.md", b"MIT License\n", "file"),
             ]
         )
-        filename = "traefik_v3.7.17_linux_amd64.tar.gz"
+        filename = "traefik_v3.8.0_linux_amd64.tar.gz"
         digest = hashlib.sha256(payload).hexdigest()
         checksum_text = f"{digest}  {filename}\n"
         with tempfile.TemporaryDirectory() as temporary:
@@ -56,7 +56,7 @@ class ComponentManifestTests(unittest.TestCase):
             self.assertEqual(manifest["license"], "MIT")
             self.assertEqual(
                 manifest["mirror_path"],
-                "components/0.1.0/proxy/linux/amd64/traefik_v3.7.17_linux_amd64.tar.gz",
+                "components/0.1.0/proxy/linux/amd64/traefik_v3.8.0_linux_amd64.tar.gz",
             )
             self.assertEqual(
                 (Path(temporary) / manifest["mirror_path"]).read_bytes(), payload
@@ -64,7 +64,7 @@ class ComponentManifestTests(unittest.TestCase):
 
     def test_checksums_select_the_exact_upstream_asset_and_reject_tampering(self) -> None:
         payload = archive([("traefik", b"executable", "file")])
-        filename = "traefik_v3.7.17_linux_amd64.tar.gz"
+        filename = "traefik_v3.8.0_linux_amd64.tar.gz"
         digest = hashlib.sha256(payload).hexdigest()
         sums = traefik_component.parse_checksums(f"{digest}  {filename}\n")
 

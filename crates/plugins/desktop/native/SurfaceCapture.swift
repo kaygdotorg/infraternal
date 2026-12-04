@@ -47,6 +47,8 @@ final class SurfaceCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var retained: (CVPixelBuffer, UInt64, UInt64, CaptureFrameDamage)?
     /// True while a `drain` is scheduled or running, so only one runs at a time.
     private var active = false
+    /// Whether the current capture has a viewer to encode for.
+    private var viewing = true
     /// True once `stop()` has run. Never goes back to false.
     private var stopped = false
     /// A keyframe has been requested by the viewer.
@@ -222,7 +224,7 @@ final class SurfaceCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             let mergedKind: CaptureFrameDamage = damageKind == .content || latest?.3 == .content ? .content : .caret
             latest = (pixel, ticks, callback, mergedKind)
         }
-        let schedule = damageKind != .unchanged && !active
+        let schedule = viewing && damageKind != .unchanged && !active
         if schedule { active = true }
         mailbox.unlock()
         if measure {
@@ -245,20 +247,21 @@ final class SurfaceCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private func drain() {
         var retryDroppedFrame = false
         do {
-            try encoder.configure(width: Int(size.width), height: Int(size.height), hevc: hevc, fps: fps)
+            if mailbox.withLock({ viewing && !stopped }) {
+                try encoder.configure(width: Int(size.width), height: Int(size.height), hevc: hevc, fps: fps)
+            }
             while true {
                 // A tile update cut from this pass's fresh picture, when its change is small.
                 var tile: Data?
                 mailbox.lock()
+                guard viewing && !stopped else { mailbox.unlock(); break }
                 let frame = latest; latest = nil
                 let repair = repairing; repairing = false
                 let pressure = congested; congested = false
                 let measured = linkRate; linkRate = nil
-                let retired = stopped
                 if let frame { retained = frame }
                 let current = retained
                 mailbox.unlock()
-                if retired { break }
                 if pressure { _ = bitrate.feedback(at:ProcessInfo.processInfo.systemUptime, congested:true, linkRate:measured) }
                 let dequeued = measure ? nanos(mach_absolute_time()) : 0
                 let deferHistoryUntilAfterPaint = !pixels.hasDeliveredHistory
@@ -350,7 +353,7 @@ final class SurfaceCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             // dropped last motion frame shows one tick late rather than 250 ms late.
             // Reuse the existing one-shot timer at source cadence, never a hot loop.
             let deadline = retryDroppedFrame ? ProcessInfo.processInfo.systemUptime + 1 / Double(fps) : damageState.refreshDeadline
-            if let deadline {
+            if mailbox.withLock({ viewing && !stopped }), let deadline {
                 if refresh == nil {
                     let timer = DispatchSource.makeTimerSource(queue: encodingQueue)
                     timer.setEventHandler { [weak self] in
@@ -368,9 +371,10 @@ final class SurfaceCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             // same failed frame forever and saturate the control pipe.
             if stop() { try? output(69, Data("{\"error\":\"Desktop encoding is unavailable.\"}".utf8)) }
         }
-        mailbox.lock(); active = false; let queued = latest != nil || repairing; let retired = stopped
-        if queued && !retired { active = true }; mailbox.unlock()
-        if queued && !retired { encodingQueue.async { [weak self] in self?.drain() } }
+        mailbox.lock(); active = false
+        let queued = viewing && !stopped && (latest != nil || repairing)
+        if queued { active = true }; mailbox.unlock()
+        if queued { encodingQueue.async { [weak self] in self?.drain() } }
     }
 
     /// Records that the viewer connection is congested; the next encoding pass lowers the bit rate.
@@ -384,9 +388,34 @@ final class SurfaceCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Requests a keyframe, for when the viewer lost or cannot decode earlier video.
     func repair() {
-        mailbox.lock(); repairing = true; let schedule = !active && !stopped
+        mailbox.lock(); repairing = true; let schedule = viewing && !active && !stopped
         if schedule { active = true }; mailbox.unlock()
         if schedule { encodingQueue.async { [weak self] in self?.drain() } }
+    }
+
+    /// Keeps the capture and its latest buffer while the viewer is away.
+    /// Resuming requests a keyframe even if the source did not change.
+    func setViewerActive(_ present: Bool) {
+        mailbox.lock()
+        guard !stopped, viewing != present else { mailbox.unlock(); return }
+        viewing = present
+        let schedule = present && !active
+        if present { repairing = true }
+        if schedule { active = true }
+        mailbox.unlock()
+        if schedule { encodingQueue.async { [weak self] in self?.drain() } }
+        if !present {
+            encodingQueue.async { [weak self] in
+                guard let self, !self.mailbox.withLock({ self.viewing }) else { return }
+                self.refresh?.schedule(deadline: .distantFuture)
+            }
+        }
+    }
+
+    /// Waits for any in-flight picture from before parking. The IPC reader
+    /// fences output before either lifecycle reply and leaves the main loop free.
+    func fenceParkedPictures() {
+        if mailbox.withLock({ !viewing && !stopped }) { encodingQueue.sync {} }
     }
 
     /// Stops the capture and encoder. Returns `true` only for the call that actually retired it, so

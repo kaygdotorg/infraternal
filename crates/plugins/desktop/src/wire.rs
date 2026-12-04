@@ -9,9 +9,9 @@ pub static WIRE: WireStreamDef = WireStreamDef {
     opening_tag: 0x40,
     opening_identity: Some(opening_identity),
     requests: &[0x40, 0x42, 0x43, 0x44],
-    replies: &[0x41],
+    replies: &[0x41, 0x47],
     max_streams: 128,
-    datagram_tag: Some(0x45),
+    datagram_tag: Some(0x48),
     datagram_identity: Some(datagram_identity),
 };
 /// Session id carried by a lane's opening `Attach` packet, or `None` for anything else.
@@ -31,8 +31,15 @@ fn wire_identity(packet: &[u8], opening: bool) -> Option<[u8; 16]> {
         return None;
     }
     match (decoded.frame, opening) {
-        (Frame::Desktop(Message::Attach { session_id, .. }), true)
-        | (Frame::Desktop(Message::Fragment { session_id, .. }), false) => Some(*session_id),
+        (Frame::Desktop(Message::NativeAttach { session_id, .. }), true)
+        | (
+            Frame::Desktop(Message::Fragment {
+                session_id,
+                attachment_id: Some(_),
+                ..
+            }),
+            false,
+        ) => Some(*session_id),
         _ => None,
     }
 }

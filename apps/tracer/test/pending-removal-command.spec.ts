@@ -1,5 +1,5 @@
 /** Pending removal keeps its ownership-checked uninstall command available to people. */
-import { generateKeyPairSync } from "node:crypto";
+import { addHostApprovalPasskey, routeHostApproval } from "./host-approval-fixture";
 import { expect, test, type Page } from "playwright/test";
 import { decodeMuxedFrame, encodeMuxedFrame } from "../../../packages/protocol/src/codec";
 import { tracerEvidencePath } from "./evidence-path";
@@ -11,7 +11,7 @@ import { tracerEvidencePath } from "./evidence-path";
 async function removeOffline(
   page: Page,
   hostCleanup: "unreachable" | "pending" | "refused",
-  expired: boolean | "finish" = false,
+  holdApproval = false,
   repeat = false,
   upInstall = false,
 ): Promise<string> {
@@ -21,24 +21,22 @@ async function removeOffline(
   const manual = `/usr/local/bin/infraternal --bootstrap-uninstall ${id.replaceAll("-", "")}`;
   let pending = false;
   let finishes = 0;
-  let renewed = !expired;
+  await addHostApprovalPasskey(page);
   let push: (() => void) | undefined;
   await page.route("**/remote/hosts/actions", route => route.fulfill({ json: { id: "remote.host.remove", label: "Remove host" } }));
-  await page.route("**/remote/hosts/remove/start", route => (renewed || expired === "finish") ? route.fulfill({ json: { review: "fixture-review", action: { host_id: id, host: name, uninstall: true } } }) : route.fulfill({ status: 428 }));
-  await page.route("**/remote/hosts/reauth/start", route => route.fulfill({ json: { ceremony: "fixture-ceremony", options: { publicKey: { challenge: "AQID", rpId: "localhost", allowCredentials: [] } } } }));
-  await page.route("**/remote/hosts/reauth/finish", route => { renewed = true; return route.fulfill({ json: { ok: true } }); });
-  await page.route("**/remote/hosts/remove/finish", route => {
-    if (!renewed) return route.fulfill({ status: 428 });
+  await page.route("**/remote/hosts/remove/start", route => route.fulfill({
+    json: { review: "fixture-review", action: { host_id: id, host: name, uninstall: true } },
+  }));
+  await routeHostApproval(page, () => name, () => {
     finishes += 1;
-    // Only the repeat scenario keeps the first browser stale (its list shows no pending row) so it can repeat its reviewed
-    // request; every other scenario sees the host turn pending as soon as the first removal is answered (#443, #483).
+    // Keep the first browser stale only when the case needs to repeat it.
     if (!repeat || finishes > 1) {
       pending = true;
       push?.();
     }
-    return route.fulfill({ json: { state: "pending", host_id: id, host_cleanup: hostCleanup, up_install: upInstall,
+    return { state: "pending", host_id: id, host_cleanup: hostCleanup, up_install: upInstall,
       message: hostCleanup === "refused" ? `Access revoked for ${name}. The host replied but could not uninstall infraternal. Run the uninstall command on ${name}.` : upInstall ? "Access revoked for mbp. Already uninstalled infraternal? Choose Forget. If it's still installed, run infraternal uninstall on mbp." : "offline-worker: revoked, cleanup pending.",
-      manual: upInstall ? null : manual } });
+      manual: upInstall ? null : manual };
   });
   await page.routeWebSocket(/\/v1\/ws(?:\?|$)/, socket => {
     const server = socket.connectToServer();
@@ -66,6 +64,7 @@ async function removeOffline(
   await page.locator("#palette-input").fill(`Remove host: ${name}`);
   await page.getByRole("option").filter({ hasText: `Remove host: ${name}` }).click();
   await page.getByRole("button", { name: "Remove", exact: true }).click();
+  if (!holdApproval) await page.getByRole("button", { name: "Confirm with passkey", exact: true }).click();
   if (repeat) {
     const pendingToast = page.locator(".ui-toast").filter({ hasText: "uninstalls infraternal as soon as it connects" });
     await expect(pendingToast.first()).toBeVisible();
@@ -75,8 +74,9 @@ async function removeOffline(
     await expect(page.locator("#palette-input")).toBeVisible();
     await page.locator("#palette-input").fill(`Remove host: ${name}`);
     await page.getByRole("option").filter({ hasText: `Remove host: ${name}` }).click();
-    const repeatedResponse = page.waitForResponse(response => response.url().endsWith("/remote/hosts/remove/finish"));
+    const repeatedResponse = page.waitForResponse(response => response.url().endsWith("/auth/action-approve-finish"));
     await page.getByRole("button", { name: "Remove", exact: true }).click();
+    await page.getByRole("button", { name: "Confirm with passkey", exact: true }).click();
     const response = await repeatedResponse;
     expect(response.status()).toBe(200);
     expect(finishes).toBe(2);
@@ -90,15 +90,34 @@ async function removeOffline(
   return manual;
 }
 
+/** Pasting an approval fragment into an open product tab reaches the same review. */
+test("approval link opens the review in an existing tab", async ({ page }) => {
+  await page.request.post("/__mock/reset");
+  await page.route("**/auth/action-approval-review", route => route.fulfill({ json: {
+    request: "fixture-binding", user_id: "fixture-owner", requester: "Fixture owner", device: "Fixture CLI",
+    reported_surface: "cli", observed_source: null, user_code: "FIXTURE1", expires: 2_000_000_000,
+    action: { kind: "remote.host.remove", host: "fixture-worker", effect: "The host loses access." },
+  } }));
+  await page.route("**/auth/action-approve-start", route => route.fulfill({ json: {
+    ceremony: "fixture-ceremony", options: { publicKey: { challenge: "AQID", rpId: "localhost" } },
+  } }));
+  await page.goto("/?mock=1&proto=product&fresh=1&bg=none");
+  await expect(page.locator(".cl-viewport")).toBeVisible();
+  await page.evaluate(() => { location.hash = `action-approval=${"A".repeat(43)}`; });
+  await expect(page.getByRole("heading", { name: "Remove fixture-worker?" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Confirm with passkey" })).toBeVisible();
+  expect(await page.evaluate(() => location.hash)).toBe("");
+});
+
 for (const width of [1440, 393]) {
   test.describe(`pending command at ${width}`, () => {
     test.use({ viewport: { width, height: width < 500 ? 852 : 900 }, deviceScaleFactor: width < 500 ? 3 : 2, hasTouch: width < 500, isMobile: width < 500, permissions: ["clipboard-read", "clipboard-write"] });
-    /** Expired admin authority requests a fresh user gesture before invoking WebAuthn, including on phones (#498). */
-    test("expired window offers a passkey tap without asking to sign in", async ({ page }) => {
+    /** D427 requires the named exact action even inside the admin window. */
+    test("reviewed removal offers a passkey tap without asking to sign in", async ({ page }) => {
       await removeOffline(page, "pending", true);
       await expect(page.getByRole("button", { name: "Confirm with passkey", exact: true })).toBeVisible();
       const prompt = page.locator('.ui-confirm-tip[data-open="true"]');
-      await expect(prompt).toContainText("15 minutes");
+      await expect(prompt).toContainText("Its infraternal agent, service and data are removed.");
       const edges = await prompt.evaluate(element => {
         const title = element.querySelector(".ui-confirm-tip-message")!.getBoundingClientRect();
         const effect = element.querySelector(".ui-confirm-tip-detail")!.getBoundingClientRect();
@@ -111,20 +130,8 @@ for (const width of [1440, 393]) {
       await expect(page.locator(".ui-toast").filter({ hasText: "Sign in again" })).toHaveCount(0);
       await page.screenshot({ animations: "disabled", path: tracerEvidencePath("removal-passkey", `${width}-prompt.png`) });
     });
-    /** Closing the admin window after review still asks for a tap before any removal (#498). */
-    test("window expiring between review and removal requests a passkey", async ({ page }) => {
-      await removeOffline(page, "pending", "finish");
-      await expect(page.getByRole("button", { name: "Confirm with passkey", exact: true })).toBeVisible();
-      await page.getByRole("button", { name: "Keep host", exact: true }).click();
-      await expect(page.locator(".ui-toast").filter({ hasText: "The host was not removed" })).toBeVisible();
-    });
     /** A platform credential request made from the confirmation click continues the same removal (#498). */
     test("passkey tap continues removal with a fresh user gesture", async ({ page }) => {
-      const cdp = await page.context().newCDPSession(page);
-      await cdp.send("WebAuthn.enable");
-      const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
-      const { privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-      await cdp.send("WebAuthn.addCredential", { authenticatorId, credential: { credentialId: Buffer.from("j507-platform-credential").toString("base64"), isResidentCredential: true, rpId: "localhost", privateKey: privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"), userHandle: "AQID", signCount: 0 } });
       await page.addInitScript(() => {
         const get = navigator.credentials.get.bind(navigator.credentials);
         navigator.credentials.get = options => {
@@ -136,13 +143,12 @@ for (const width of [1440, 393]) {
       await page.getByRole("button", { name: "Confirm with passkey", exact: true }).click();
       await expect(page.locator(".ui-toast").filter({ hasText: "uninstalls infraternal as soon as it connects" })).toBeVisible();
       expect(await page.evaluate(() => (window as unknown as { passkeyActivation: boolean }).passkeyActivation)).toBe(true);
-      await cdp.detach();
     });
     /** Dismissing the tap leaves the host alone and explains the cancellation (#498). */
-    test("cancelled renewal keeps the host", async ({ page }) => {
+    test("refusing the exact approval keeps the host", async ({ page }) => {
       await removeOffline(page, "pending", true);
       await page.getByRole("button", { name: "Keep host", exact: true }).click();
-      await expect(page.locator(".ui-toast").filter({ hasText: "Passkey confirmation was cancelled. The host was not removed." })).toBeVisible();
+      await expect(page.locator(".ui-toast").filter({ hasText: "Host removal was refused." })).toBeVisible();
     });
     /** A cancelled platform prompt sends no proof and never retries the removal (#498). */
     test("cancelled platform prompt leaves removal untouched", async ({ page }) => {
@@ -150,7 +156,7 @@ for (const width of [1440, 393]) {
       let removals = 0;
       page.on("request", request => {
         const path = new URL(request.url()).pathname;
-        if (path === "/remote/hosts/reauth/finish") renewals += 1;
+        if (path === "/auth/action-approve-finish") renewals += 1;
         if (path === "/remote/hosts/remove/finish") removals += 1;
       });
       await page.addInitScript(() => {
@@ -160,7 +166,7 @@ for (const width of [1440, 393]) {
       await page.getByRole("button", { name: "Confirm with passkey", exact: true }).click();
       await expect(page.locator(".ui-toast").filter({ hasText: "Passkey confirmation was cancelled or timed out." })).toBeVisible();
       expect(renewals).toBe(0);
-      expect(removals).toBe(0);
+      expect(removals).toBe(1);
     });
     /** A Mac already uninstalled through an older CLI gets its name and the next action. */
     test("offline up install offers Forget in plain words", async ({ page }) => {

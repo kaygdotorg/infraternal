@@ -795,6 +795,7 @@ impl infraternal_plugin_api::SocketHost for OwnerHost {
     > {
         Box::pin(async move {
             crate::action_authority::Gate {
+                admin_window: infraternal_plugin_api::AdminWindow::default(),
                 pool: self.0.clone(),
                 surface: infraternal_plugin_api::authority::Surface::Web,
                 caller: crate::action_authority::Caller::Session {
@@ -830,6 +831,8 @@ impl infraternal_plugin_release::applier::UpdateApplier for Recorder {
     fn apply(
         &self,
         release: infraternal_plugin_release::update::Confirmed,
+        admission: Arc<dyn infraternal_plugin_api::authority::Admission>,
+        _audit: Option<infraternal_plugin_api::authority::RestartAudit>,
     ) -> infraternal_plugin_api::Operation<
         '_,
         Result<infraternal_plugin_release::applier::Started, &'static str>,
@@ -837,6 +840,7 @@ impl infraternal_plugin_release::applier::UpdateApplier for Recorder {
         self.0.lock().unwrap().push(release.version().to_owned());
         let to = release.version().to_owned();
         Box::pin(async move {
+            admission.finish(Ok(())).await;
             Ok(infraternal_plugin_release::applier::Started {
                 to,
                 lost_since: None,
@@ -897,9 +901,12 @@ async fn owner_controls_need_a_fresh_owner_and_reach_the_applier() {
         &trust,
     )));
     let recorder = Arc::new(Recorder(std::sync::Mutex::default()));
-    let service =
-        infraternal_plugin_release::service::ReleaseService::new(pool.clone(), Arc::new(lookup))
-            .with_applier(recorder.clone());
+    let service = infraternal_plugin_release::service::ReleaseService::new(
+        pool.clone(),
+        crate::release_store::storage(pool.clone(), None),
+        Arc::new(lookup),
+    )
+    .with_applier(recorder.clone());
     let owner = OwnerHost(pool.clone());
     let host: &dyn infraternal_plugin_api::SocketHost = &owner;
     let call = |action: &'static str, input: &'static [u8]| {
@@ -916,7 +923,9 @@ async fn owner_controls_need_a_fresh_owner_and_reach_the_applier() {
         Err("not permitted")
     );
     // An owner whose last tap is older than the admin window reads, and changes nothing.
-    sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES('session-hash','owner','browser',unixepoch()+600,unixepoch()-901,1)")
+    let cutoff = host.admin_window().seconds();
+    sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES('session-hash','owner','browser',unixepoch()+600,unixepoch()-?,1)")
+        .bind(cutoff + 1)
         .execute(&pool)
         .await
         .unwrap();
@@ -1204,9 +1213,12 @@ async fn the_local_control_socket_updates_without_a_passkey_and_refuses_other_ac
         &trust,
     )));
     let recorder = Arc::new(Recorder(std::sync::Mutex::default()));
-    let service =
-        infraternal_plugin_release::service::ReleaseService::new(pool.clone(), Arc::new(lookup))
-            .with_applier(recorder.clone());
+    let service = infraternal_plugin_release::service::ReleaseService::new(
+        pool.clone(),
+        crate::release_store::storage(pool.clone(), None),
+        Arc::new(lookup),
+    )
+    .with_applier(recorder.clone());
     let me = nix::unistd::geteuid().as_raw();
     let local = crate::release_control::LocalRelease::new(pool.clone(), service.clone());
     let server = serve_control(&release.root, me, local.clone());

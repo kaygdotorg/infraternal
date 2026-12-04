@@ -1,5 +1,5 @@
 # Build a disposable real NetBird SSH counterpart with its upstream module graph; no product dependency (#169).
-FROM golang:1.26.7 AS builder
+FROM golang:1.26.11 AS builder
 WORKDIR /build
 COPY docs/verification/addhost-breakit2/netbird-fixture.go /build/fixture.go
 COPY LICENSE /build/FIXTURE_LICENSE

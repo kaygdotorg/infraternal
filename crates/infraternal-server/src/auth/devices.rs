@@ -475,7 +475,11 @@ impl Auth {
         .bind(approval.lifetime)
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
+        let device_waiting = approval.kind == "join_machine"
+            && join_mode(approval.request).as_deref() == Some("device");
+        self.waiting_devices_events
+            .commit(tx, device_waiting)
+            .await?;
         for (network, _) in SOURCE_CAPS.networks(source) {
             sources.0.entry(network).or_default().push(expires);
         }
@@ -528,6 +532,78 @@ impl Auth {
         {
             return Err(Error::Denied);
         }
+        self.start_bound_approval(
+            session_token,
+            &session.user_id,
+            kind,
+            target.code_hash(),
+            target.via(),
+            now,
+        )
+        .await
+    }
+
+    /// Create a one-use ceremony for the specific host promotion attempt shown to the owner.
+    #[cfg(all(feature = "ssh", feature = "remote"))]
+    pub(crate) async fn start_promotion_approval(
+        &self,
+        token: &str,
+        attempt: Uuid,
+        now: i64,
+    ) -> Result<Value> {
+        let session = self.session(token, now).await?;
+        if !session.owner {
+            return Err(Error::Denied);
+        }
+        self.start_bound_approval(
+            token,
+            &session.user_id,
+            "privilege.promote".to_owned(),
+            attempt.to_string(),
+            "link",
+            now,
+        )
+        .await
+    }
+
+    /// Consume only the shared ceremony made for this attempt and session.
+    #[cfg(all(feature = "ssh", feature = "remote"))]
+    pub(crate) async fn verify_promotion_approval(
+        &self,
+        token: &str,
+        attempt: Uuid,
+        ceremony: &str,
+        proof: Value,
+        now: i64,
+    ) -> Result<super::PromotionApproval> {
+        let (_, verified) = self
+            .finish_bound_approval(
+                token,
+                &attempt.to_string(),
+                Some("privilege.promote"),
+                ceremony,
+                proof,
+                now,
+            )
+            .await?;
+        Ok(super::PromotionApproval {
+            attempt,
+            passkey: verified,
+        })
+    }
+
+    /// Start the shared passkey ceremony after the caller has checked who may
+    /// approve this request. The binding names immutable facts, not a parameter
+    /// the approving browser can replace.
+    pub(super) async fn start_bound_approval(
+        &self,
+        session_token: &str,
+        person: &str,
+        kind: String,
+        binding: String,
+        via: &'static str,
+        now: i64,
+    ) -> Result<Value> {
         let mut ceremonies = self.approval_ceremonies.lock().await;
         ceremonies.0.retain(|_, ceremony| ceremony.expires > now);
         // One person holds at most a few; their own oldest makes room, and
@@ -535,7 +611,7 @@ impl Auth {
         let mut mine: Vec<_> = ceremonies
             .0
             .iter()
-            .filter(|(_, ceremony)| ceremony.user_id == session.user_id)
+            .filter(|(_, ceremony)| ceremony.user_id == person)
             .map(|(id, ceremony)| (ceremony.order, id.clone()))
             .collect();
         if mine.len() >= super::webauthn::PER_PERSON_CEREMONIES {
@@ -550,7 +626,7 @@ impl Auth {
         if ceremonies.0.len() >= MAX_APPROVAL_CEREMONIES {
             return Err(Error::Throttled);
         }
-        let start = self.login_start(&session.user_id, now).await?;
+        let start = self.login_start(person, now).await?;
         let id = start["ceremony"].as_str().ok_or(Error::Denied)?.to_owned();
         ceremonies.1 += 1;
         let order = ceremonies.1;
@@ -559,9 +635,9 @@ impl Auth {
             ApprovalCeremony {
                 kind,
                 session_hash: hash(session_token),
-                user_id: session.user_id,
-                code_hash: target.code_hash(),
-                via: target.via(),
+                user_id: person.to_owned(),
+                code_hash: binding,
+                via,
                 expires: now + super::CEREMONY,
                 order,
             },
@@ -580,23 +656,16 @@ impl Auth {
         now: i64,
     ) -> Result<()> {
         let target = target.into();
-        let entry = {
-            let mut ceremonies = self.approval_ceremonies.lock().await;
-            let bound = ceremonies.0.get(ceremony).ok_or(Error::Denied)?;
-            // Another session or another request cannot spend this ceremony,
-            // and a mismatch leaves it for the page that started it.
-            if bound.session_hash != hash(session_token) || bound.code_hash != target.code_hash() {
-                return Err(Error::Denied);
-            }
-            ceremonies.0.remove(ceremony).ok_or(Error::Denied)?
-        };
-        if entry.expires <= now {
-            return Err(Error::Denied);
-        }
-        let verified = self.verify_passkey(ceremony, proof, now).await?;
-        if verified.user() != entry.user_id {
-            return Err(Error::Denied);
-        }
+        let (entry, verified) = self
+            .finish_bound_approval(
+                session_token,
+                &target.code_hash(),
+                None,
+                ceremony,
+                proof,
+                now,
+            )
+            .await?;
         self.approve_code(
             session_token,
             ApprovalGrant {
@@ -609,6 +678,44 @@ impl Auth {
             now,
         )
         .await
+    }
+
+    /// Verify and consume one request-bound ceremony. A device redemption
+    /// supplies no action kind and cannot claim an action approval ceremony.
+    pub(super) async fn finish_bound_approval(
+        &self,
+        session_token: &str,
+        binding: &str,
+        action_kind: Option<&str>,
+        ceremony: &str,
+        proof: Value,
+        now: i64,
+    ) -> Result<(ApprovalCeremony, super::VerifiedPasskey)> {
+        let entry = {
+            let mut ceremonies = self.approval_ceremonies.lock().await;
+            let bound = ceremonies.0.get(ceremony).ok_or(Error::Denied)?;
+            // Another session or another request cannot spend this ceremony,
+            // and a mismatch leaves it for the page that started it.
+            let kind_matches = action_kind.map_or_else(
+                || matches!(bound.kind.as_str(), "sign_in" | "join_machine"),
+                |action| bound.kind == action,
+            );
+            if bound.session_hash != hash(session_token)
+                || bound.code_hash != binding
+                || !kind_matches
+            {
+                return Err(Error::Denied);
+            }
+            ceremonies.0.remove(ceremony).ok_or(Error::Denied)?
+        };
+        if entry.expires <= now {
+            return Err(Error::Denied);
+        }
+        let verified = self.verify_passkey(ceremony, proof, now).await?;
+        if verified.user() != entry.user_id {
+            return Err(Error::Denied);
+        }
+        Ok((entry, verified))
     }
 
     /// Approve with no passkey, for tests of what happens after approval
@@ -718,7 +825,12 @@ impl Auth {
             now,
         )
         .await?;
-        tx.commit().await?;
+        self.waiting_devices_events
+            .commit(
+                tx,
+                kind == "join_machine" && mode.as_deref() == Some("device"),
+            )
+            .await?;
         if kind == "join_machine" {
             self.join_approval_changes.publish(&poll_hash, None);
         }
@@ -743,7 +855,7 @@ impl Auth {
         let code_hash = target.code_hash();
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT device,scopes,kind,request_json,lifetime FROM approvals \
+            "SELECT device,scopes,kind,request_json,lifetime,inspect_attempts FROM approvals \
              WHERE code_hash=? AND expires>? \
              AND (kind='sign_in' OR (kind='join_machine' AND user_id IS NULL \
              AND inspect_attempts<?))",
@@ -803,7 +915,12 @@ impl Auth {
             }
             _ => return Err(Error::Invalid),
         };
-        tx.commit().await?;
+        let removed_from_waiting = kind == "join_machine"
+            && join_mode(request_json.as_deref()).as_deref() == Some("device")
+            && row.get::<i64, _>("inspect_attempts") == JOIN_INSPECTIONS - 1;
+        self.waiting_devices_events
+            .commit(tx, removed_from_waiting)
+            .await?;
         Ok(value)
     }
 

@@ -45,6 +45,8 @@ mod embedded;
 mod embedded_image;
 /// Moves embedded server mesh state between durable storage and rollback runtime paths [J501, #489].
 pub mod embedded_mesh_state;
+/// Commit-ordered hints for Inbox lists.
+mod inbox_events;
 mod node_bridge;
 /// The bounded run-and-wait queue of one socket's plugin calls (#556).
 mod plugin_calls;
@@ -58,6 +60,9 @@ pub mod release_control;
 mod release_http;
 #[cfg(feature = "release")]
 mod release_latest;
+/// Binds release storage to the server database during the D379 port.
+#[cfg(feature = "release")]
+mod release_store;
 mod terminal_queries;
 pub(crate) mod terminal_startup;
 /// When someone last typed or attached, for the update quiet window (#211 S4).
@@ -68,6 +73,9 @@ pub mod update_apply;
 /// Preserves the wire writer-ID clock across D295 database restores (#211).
 #[cfg(feature = "release")]
 mod update_writer_clock;
+/// Encrypted account workspace storage on the coordinator.
+#[cfg(feature = "secrets")]
+mod workspace_store;
 #[cfg(feature = "parser-checks")]
 #[doc(hidden)]
 pub use infraternal_plugin_api::terminal_queries::verify_terminal_query_sample;

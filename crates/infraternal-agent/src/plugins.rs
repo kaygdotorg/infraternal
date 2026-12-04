@@ -359,6 +359,10 @@ fn darwin_mesh_plugin(
         infraternal_plugin_mesh::node_actions::set_macos_network_changes(changes.clone());
     }
     eprintln!("Infraternal Mesh daemon restoring local node");
+    // Load saved relay host names before `Node::restore` configures host split DNS (#580).
+    if let Some(state) = state {
+        infraternal_plugin_mesh::node_actions::load_protected_dns_relay_hosts(state);
+    }
     infraternal_plugin_api::startup::mark(infraternal_plugin_api::startup::Step::MeshRestore);
     let node = state
         .map_or_else(
@@ -456,8 +460,7 @@ pub fn remember_stop_hook(hook: infraternal_plugin_api::stop_hook::StopHook) {
 pub async fn stop_components(bound: std::time::Duration) {
     let hooks: Vec<_> = STOP_HOOKS
         .lock()
-        .map(|mut hooks| std::mem::take(&mut *hooks))
-        .unwrap_or_default()
+        .map_or_default(|mut hooks| std::mem::take(&mut *hooks))
         .iter()
         .filter_map(std::sync::Weak::upgrade)
         .collect();

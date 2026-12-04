@@ -29,6 +29,8 @@ struct Assembly {
 /// Admission binds this object to a server-owned UUID before any untrusted length is used.
 pub struct Reassembler {
     session: SessionId,
+    /// The ID accepted on this relay lane, if it is a native lane.
+    attachment: Option<[u8; 16]>,
     assembly: Option<Assembly>,
     /// Sequence number of the last frame delivered.
     last_sequence: u64,
@@ -45,11 +47,20 @@ impl Reassembler {
     pub const fn new(session: SessionId) -> Self {
         Self {
             session,
+            attachment: None,
             assembly: None,
             last_sequence: 0,
             waiting_keyframe: true,
             repair: false,
             repair_sequence: None,
+        }
+    }
+    /// Begins a fresh assembly after the authenticated native acceptance.
+    #[must_use]
+    pub fn for_attachment(session: SessionId, attachment: [u8; 16]) -> Self {
+        Self {
+            attachment: Some(attachment),
+            ..Self::new(session)
         }
     }
     // One missing access unit can have thousands of fragments. Coalesce only
@@ -90,7 +101,8 @@ impl Reassembler {
             .as_ref()
             .map_or(0, |frame| frame.bytes.capacity() + frame.seen.capacity())
     }
-    /// Validate shape, UUID and arithmetic before reserving one bounded access unit.
+    /// Validate shape, UUID and attachment before reserving one bounded access unit.
+    /// On a native lane, datagrams from an older attachment are dropped.
     /// Duplicate fragments are idempotent; metadata/byte conflicts are protocol errors.
     /// # Errors
     /// Rejects foreign-session, malformed or conflicting fragments without allocating from them.
@@ -98,6 +110,7 @@ impl Reassembler {
         message.validate().map_err(|_| Error::Invalid)?;
         let Message::Fragment {
             session_id,
+            attachment_id,
             sequence,
             capture_ns,
             keyframe,
@@ -108,7 +121,11 @@ impl Reassembler {
         else {
             return Err(Error::Invalid);
         };
-        if *session_id != self.session {
+        if let Some(expected) = &self.attachment {
+            if *session_id != self.session || attachment_id != Some(expected) {
+                return Ok(None);
+            }
+        } else if *session_id != self.session || attachment_id.is_some() {
             return Err(Error::Forbidden);
         }
         let total = total as usize;
@@ -204,6 +221,7 @@ pub fn fragments<'a>(
         let offset = u32::try_from(index * FRAGMENT_BYTES).map_err(|_| Error::Invalid)?;
         send(Message::Fragment {
             session_id: session,
+            attachment_id: None,
             sequence: video.sequence,
             capture_ns: video.capture_ns,
             keyframe: video.keyframe,

@@ -101,7 +101,7 @@ chmod 0600 "$pebble_root/test/certs/localhost/key.pem" \
 python3 "$repo_root/scripts/release/traefik_component.py" \
     --release-version 0.1.0 --os linux --arch amd64 --output "$component_root"
 manifest="$component_root/proxy-traefik-linux-amd64.json"
-archive="$component_root/components/0.1.0/proxy/linux/amd64/traefik_v3.7.17_linux_amd64.tar.gz"
+archive="$component_root/components/0.1.0/proxy/linux/amd64/traefik_v3.8.0_linux_amd64.tar.gz"
 traefik_bin="$component_root/bin/traefik"
 mkdir -p "$(dirname -- "$traefik_bin")"
 traefik_stage="$(mktemp "$(dirname -- "$traefik_bin")/.traefik.XXXXXX")"

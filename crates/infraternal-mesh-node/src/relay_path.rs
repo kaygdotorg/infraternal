@@ -795,8 +795,7 @@ impl PeerState {
     fn probe_targets(&self, now: Duration) -> Vec<SocketAddr> {
         self.direct
             .as_ref()
-            .map(|direct| direct.probe_targets(now))
-            .unwrap_or_default()
+            .map_or_default(|direct| direct.probe_targets(now))
     }
 
     /// Whether a probe answer from canonical address `from` belongs to this pair's direct
@@ -1405,17 +1404,12 @@ pub async fn resolve_relays(relays: &[RelayEntry]) -> Vec<RelaySpec> {
         if specs.len() >= MAX_CONNECTED_RELAYS {
             break;
         }
-        let listed = relay
-            .addresses
-            .iter()
-            .find(|address| address.is_ipv4())
-            .map(|address| SocketAddr::new(*address, relay.port));
-        let address = match listed {
+        let address = match relay.listed_ipv4() {
             Some(address) => Some(address),
-            None => tokio::net::lookup_host((relay.name.as_str(), relay.port))
+            None => infraternal_plugin_api::name_lookup::lookup_protected(&relay.name, relay.port)
                 .await
                 .ok()
-                .and_then(|mut found| found.find(SocketAddr::is_ipv4)),
+                .and_then(|found| found.into_iter().find(SocketAddr::is_ipv4)),
         };
         if address.is_some() || relay.websocket {
             specs.push(RelaySpec {
@@ -1836,8 +1830,7 @@ impl RelayPaths {
                     state
                         .direct
                         .as_ref()
-                        .map(PairDirectState::all_addresses)
-                        .unwrap_or_default(),
+                        .map_or_default(PairDirectState::all_addresses),
                     state.on_direct(),
                 )
             };
@@ -2095,18 +2088,15 @@ impl RelayPaths {
     /// `None` where it has no link or no answered probe yet. For diagnostics and fixtures.
     #[must_use]
     pub fn rtt(&self, peer: HostId) -> Vec<Option<Duration>> {
-        read(&self.shared.peers)
-            .get(&peer)
-            .map(|shim| {
-                let state = lock(&shim.state);
-                state
-                    .links
-                    .iter()
-                    .zip(&state.rtt)
-                    .map(|(link, samples)| link.and(samples.median()))
-                    .collect()
-            })
-            .unwrap_or_default()
+        read(&self.shared.peers).get(&peer).map_or_default(|shim| {
+            let state = lock(&shim.state);
+            state
+                .links
+                .iter()
+                .zip(&state.rtt)
+                .map(|(link, samples)| link.and(samples.median()))
+                .collect()
+        })
     }
 
     /// Ask relay `index` which public address it sees for this node's

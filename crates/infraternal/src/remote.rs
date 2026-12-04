@@ -1379,14 +1379,11 @@ async fn direct_endpoint(
         .to_owned();
     // The direct dial's name lookup is the server link's first step.
     infraternal_plugin_api::startup::mark(infraternal_plugin_api::startup::Step::ServerDial);
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::lookup_host((host.as_str(), endpoint.port())),
-    )
-    .await
-    .ok()?
-    .ok()?
-    .next()
+    infraternal_plugin_api::name_lookup::lookup_protected(&host, endpoint.port())
+        .await
+        .ok()?
+        .into_iter()
+        .next()
 }
 
 /// The enrolled host leaf, its key and the deployment CA from `data`, for relay connections.
@@ -1722,10 +1719,18 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
         infraternal_plugin_remote::runtime_lock::prepare_explicit(state)
             .map_err(|error| Failure::UnsafeRuntime.error(error.kind()))?;
     }
+    infraternal_plugin_api::name_lookup::set_bypass_hosts([
+        public_origin.as_str(),
+        stored.server_name.as_str(),
+    ]);
     // The mesh node presents this host leaf to relays (D402 Q3), read fresh at each start of
     // its relay paths so a renewed leaf is picked up.
     #[cfg(all(feature = "plugin-mesh", any(target_os = "linux", target_os = "macos")))]
     {
+        infraternal_plugin_mesh::node_actions::set_protected_dns_server_hosts([
+            public_origin.as_str(),
+            stored.server_name.as_str(),
+        ]);
         let data = data.to_owned();
         infraternal_plugin_mesh::node_actions::set_relay_credentials(std::sync::Arc::new(
             move || relay_host_leaf(&data),

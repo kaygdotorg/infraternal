@@ -93,6 +93,29 @@ impl Fixture {
     }
 }
 
+/// Storage tests use an explicit fixture proof after normal Mesh role checks.
+struct FixtureDeletion<'a> {
+    actor: &'a str,
+    target: infraternal_plugin_mesh::api::MeshDeletionTarget,
+}
+
+impl infraternal_plugin_mesh::api::MeshDeletionApproval for FixtureDeletion<'_> {
+    /// The fixture writer receives the same immutable input as production.
+    fn target(&self) -> (&str, &infraternal_plugin_mesh::api::MeshDeletionTarget) {
+        (self.actor, &self.target)
+    }
+
+    /// Unit tests below isolate Mesh roles and storage after the ceremony.
+    fn authorize<'a>(
+        &'a self,
+        _tx: &'a mut sqlx::Transaction<'static, sqlx::Sqlite>,
+        _now: i64,
+    ) -> infraternal_plugin_api::Operation<'a, Result<(), MeshApiError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Exercise Mesh storage after admission using the explicit fixture proof for deletion.
 async fn call(
     service: &MeshService,
     actor: &str,
@@ -100,6 +123,16 @@ async fn call(
     input: Value,
     now: i64,
 ) -> Result<Value, MeshApiError> {
+    if action == "mesh.node.delete" {
+        let node = input["node_id"]
+            .as_u64()
+            .ok_or(MeshApiError::InvalidInput)?;
+        let target = service.preview_member_deletion(actor, node).await?;
+        let revision = service
+            .delete_approved_member(&FixtureDeletion { actor, target }, now)
+            .await?;
+        return Ok(json!({"revision": revision}));
+    }
     let input = serde_json::to_vec(&input).unwrap();
     service.execute(actor, action, &input, now).await
 }

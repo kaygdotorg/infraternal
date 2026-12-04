@@ -1,9 +1,8 @@
-//! Migration-history compatibility between today's sqlx startup path and the
+//! Migration-history compatibility between the legacy sqlx startup path and the
 //! D379 rusqlite runner (`infraternal_db::migrate`), on real server databases.
 //!
-//! "Today's sqlx path" means exactly what the server runs at startup:
-//! `open_database` (the production pool and pragmas), then `Auth::new`, which
-//! runs the version-20 retag and `MIGRATIONS.run`. The runner side is
+//! The independent legacy route runs `MIGRATIONS` on the production pool
+//! settings. The replacement side is
 //! `infraternal_db::Database::open` plus `Database::migrate` with the list the
 //! build script generates from the same migration files.
 //!
@@ -57,20 +56,49 @@ impl Drop for DataDir {
 /// applied the rest at startup, then the server filled it with rows.
 async fn sqlx_built(stage_one: usize, seed: bool) -> DataDir {
     let dir = DataDir::new();
-    let pool = open_database(&dir.0).await.expect("production pool");
-    let older = Migrator {
-        migrations: std::borrow::Cow::Borrowed(&MIGRATIONS.migrations[..stage_one]),
-        ..Migrator::DEFAULT
-    };
-    older.run(&pool).await.expect("older release migrations");
-    crate::auth::Auth::new(pool.clone(), "localhost", "https://localhost")
+    let pool = sqlx_history(&dir, stage_one).await;
+    MIGRATIONS
+        .run(&pool)
         .await
-        .expect("today's startup migrations");
+        .expect("legacy startup migrations");
     if seed {
         sqlx::raw_sql(SEED).execute(&pool).await.expect("seed rows");
     }
     pool.close().await;
     dir
+}
+
+/// Build exactly the first migrations with the independent legacy implementation.
+async fn sqlx_history(dir: &DataDir, count: usize) -> sqlx::SqlitePool {
+    let pool = open_database(&dir.0).await.expect("production pool");
+    let older = Migrator {
+        migrations: std::borrow::Cow::Borrowed(&MIGRATIONS.migrations[..count]),
+        ..Migrator::DEFAULT
+    };
+    older.run(&pool).await.expect("older release migrations");
+    pool
+}
+
+/// The measured startup path upgrades a copy of a previously shipped file.
+#[tokio::test]
+async fn auth_upgrades_a_copy_of_an_older_sqlx_database() {
+    let earlier = DataDir::new();
+    sqlx_history(&earlier, 27).await.close().await;
+    let copied = DataDir::new();
+    open_database(&copied.0).await.unwrap().close().await;
+    std::fs::copy(earlier.file(), copied.file()).unwrap();
+    let pool = open_database(&copied.0).await.unwrap();
+    let auth = crate::auth::Auth::new(pool.clone(), "localhost", "https://localhost")
+        .await
+        .unwrap();
+    auth.close_database().await;
+    pool.close().await;
+    let legacy = sqlx_built(27, false).await;
+    assert_eq!(
+        snapshot(&copied.file(), true),
+        snapshot(&legacy.file(), true)
+    );
+    assert_eq!(snapshot(&earlier.file(), false).history.len(), 27);
 }
 
 /// Build a fresh database with the rusqlite runner only (no seeded rows).
@@ -226,9 +254,7 @@ async fn sqlx_built_database_is_accepted_unchanged() {
     assert_eq!(snapshot(&dir.file(), false), before);
 
     let pool = open_database(&dir.0).await.unwrap();
-    crate::auth::Auth::new(pool.clone(), "localhost", "https://localhost")
-        .await
-        .unwrap();
+    MIGRATIONS.run(&pool).await.unwrap();
     pool.close().await;
     assert_eq!(snapshot(&dir.file(), false), before);
 }
@@ -252,9 +278,7 @@ async fn runner_built_database_is_identical_to_sqlx_built() {
 
     let history_before = snapshot(&by_runner.file(), false).history;
     let pool = open_database(&by_runner.0).await.unwrap();
-    crate::auth::Auth::new(pool.clone(), "localhost", "https://localhost")
-        .await
-        .unwrap();
+    MIGRATIONS.run(&pool).await.unwrap();
     pool.close().await;
     assert_eq!(snapshot(&by_runner.file(), false).history, history_before);
 }

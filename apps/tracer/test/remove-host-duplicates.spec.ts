@@ -11,6 +11,7 @@
  */
 import { expect, test, type Page } from "playwright/test";
 import { decodeMuxedFrame, encodeMuxedFrame } from "../../../packages/protocol/src/codec";
+import { routeHostApproval } from "./host-approval-fixture";
 import { tracerEvidencePath } from "./evidence-path";
 
 /** Shared hostname repeated across all five fixture enrollments (#628). */
@@ -43,10 +44,9 @@ async function openWithDuplicates(page: Page, theme: "ink" | "paper"): Promise<{
     if (body.host_id) startedIds.push(body.host_id);
     await route.fulfill({ json: { review: "fixture-review", action: { host_id: body.host_id ?? "", host: HOST_NAME, uninstall: true } } });
   });
-  await page.route("**/remote/hosts/remove/finish", async (route) => {
-    const body = route.request().postDataJSON() as { host_id?: string };
-    await route.fulfill({ json: { state: "removed", host_id: body.host_id ?? "", host_cleanup: "confirmed", message: `${HOST_NAME} was removed.` } });
-  });
+  await routeHostApproval(page, () => HOST_NAME, host => ({
+    state: "removed", host_id: host, host_cleanup: "confirmed", message: `${HOST_NAME} was removed.`,
+  }));
   await page.routeWebSocket(/\/v1\/ws(?:\?|$)/, (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((message) => {

@@ -313,16 +313,17 @@ pub(super) fn user_mode_interface_mtu(peer_mtus: &[u16]) -> u16 {
         )
 }
 
-/// Point the system resolver for the mesh suffixes at this node's DNS.
+/// Point the system resolver for the mesh suffixes at this node's in-tunnel DNS (#146, #580).
 ///
-/// Root mode writes `/etc/resolver` itself, naming its listener on the mesh address. User mode
-/// answers the mesh resolver address from the tunnel instead (#146, J1027 F2): this publishes
-/// that address, derived from `own_ipv6`, and `records` to the utun's receive path, then asks
-/// the helper to point the resolver files at it, attaching the utun so the helper can check the
-/// address is routed into it. Suffixes outside the reserved private-use names are refused there
-/// and logged here.
+/// Both root mode and user mode answer the mesh resolver address (`fd<id>:ffff::53`, port 53)
+/// straight from the utun receive path (J1027 F2, #580): macOS routes packets to a utun's own
+/// mesh IPv4 address back into the utun instead of delivering them to a local socket. This
+/// publishes `(resolver, records)` to `utun.tunnel_dns`. User mode asks the helper to write
+/// `/etc/resolver` files (checked against the helper's reserved-suffix allowlist and protected
+/// server/relay host names); root mode installs the `/128` host route for `resolver` on `utun`
+/// and writes `/etc/resolver` itself.
 /// # Errors
-/// Reports a failed resolver write or helper request.
+/// Reports a failed resolver write, refused suffix set, or helper request.
 #[cfg(feature = "mesh-dns")]
 pub(super) fn configure_host_dns(
     integration: &mut crate::dns_integration::DnsIntegration,
@@ -330,15 +331,45 @@ pub(super) fn configure_host_dns(
     records: &crate::dns::Records,
     own_ipv6: std::net::Ipv6Addr,
 ) -> io::Result<()> {
+    let resolver = infraternal_mesh::address::resolver_address(own_ipv6);
+    let configured = configure_resolver_route(integration, utun, records, resolver);
+    let mut snapshot = utun
+        .tunnel_dns
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A committed node view can revoke names even if host resolver setup failed.
+    // Retire the earlier view so a rolled-back route cannot expose those names.
+    *snapshot = configured
+        .as_ref()
+        .ok()
+        .map(|()| std::sync::Arc::new((resolver, records.clone())));
+    infraternal_mesh_node::upstream_dns::invalidate();
+    configured
+}
+
+/// Updates the host route and files before the receive path publishes the new view.
+#[cfg(feature = "mesh-dns")]
+fn configure_resolver_route(
+    integration: &mut crate::dns_integration::DnsIntegration,
+    utun: &MacUtun,
+    records: &crate::dns::Records,
+    resolver: std::net::Ipv6Addr,
+) -> io::Result<()> {
     if crate::macos_helper::user_mode() {
-        let resolver = infraternal_mesh::address::resolver_address(own_ipv6);
-        *utun
-            .tunnel_dns
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((resolver, records.clone()));
-        let request = crate::macos_user_mode::Request::Resolver {
-            suffixes: records.suffixes().to_vec(),
-        };
+        let protected = crate::dns_integration::protected_server_hosts();
+        let allowed =
+            match crate::dns_integration::resolve_safe_suffixes(records.suffixes(), &protected) {
+                Ok(allowed) => allowed,
+                Err(error) => {
+                    let _ = helper_request_once(
+                        utun,
+                        crate::macos_user_mode::Request::ClearResolver,
+                        |applied| &mut applied.resolver,
+                    );
+                    return Err(error);
+                }
+            };
+        let request = crate::macos_user_mode::Request::Resolver { suffixes: allowed };
         let reply = helper_request_once(utun, request, |applied| &mut applied.resolver)?;
         if !reply.refused_suffixes.is_empty() {
             tracing::warn!(
@@ -346,8 +377,13 @@ pub(super) fn configure_host_dns(
                 "user mode points only internal and home.arpa names at the mesh resolver"
             );
         }
-        return Ok(());
+    } else {
+        integration.configure_macos_tunnel(
+            utun.name(),
+            resolver,
+            records,
+            nix::unistd::Uid::effective().as_raw(),
+        )?;
     }
-    let _ = own_ipv6;
-    integration.configure(utun.name(), records, nix::unistd::Uid::effective().as_raw())
+    Ok(())
 }

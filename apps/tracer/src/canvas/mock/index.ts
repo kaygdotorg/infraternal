@@ -106,7 +106,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
   const accessScene = query.get("accessleft");
   const accessLater = query.get("accesslater") === "1";
   const accessLeft = accessScene ? createAccessReportInbox(core, mockAccessReports(accessScene, world.role === "operator", accessLater)) : undefined;
-  // The "arrives while the page is open" scene asks again soon, rather than waiting a minute.
+  // The mock shows a report arriving after the first read.
   if (accessLater) window.setTimeout(() => { void accessLeft?.refresh(); }, 3500);
   // `?waiting=1` (#580): two devices waiting to be approved, one with the longest name a device may have.
   const waiting = query.get("waiting") === "1" ? createDevicesWaitingInbox(core, mockDevicesWaiting(), () => undefined) : undefined;

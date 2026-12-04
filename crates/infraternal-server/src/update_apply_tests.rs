@@ -61,6 +61,7 @@ fn trial(ca_warm: bool) -> Pending {
         started: 1,
         reason: None,
         undo_attempts: 0,
+        forward_audit: None,
         sessions: Vec::new(),
     }
 }
@@ -84,6 +85,342 @@ async fn health_needs_the_listener_a_write_and_the_ca() {
     // Unlocked later (a passkey after a cold start) counts the same as a handoff.
     unlocked.store(true, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(healthy(&pool, address, &trial(true)).await, Ok(()));
+}
+
+/// Only a terminal marker settles its exact write, and replay cannot change that result.
+#[tokio::test]
+async fn forward_audit_settlement_is_bound_and_idempotent() {
+    let file = std::env::temp_dir().join(format!("audit-{}.sqlite", uuid::Uuid::new_v4()));
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&file)
+                .create_if_missing(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                .synchronous(sqlx::sqlite::SqliteSynchronous::Normal),
+        )
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let action = infraternal_plugin_release::descriptor::UPDATE_APPLY.id;
+    let mut receipt = apply::ForwardReceipt {
+        audit: test_audit(2),
+        version: trial(false).to_version,
+        outcome: apply::ForwardOutcome::Applied,
+    };
+    let actor = test_audit_actor(&receipt.audit);
+    sqlx::query(
+        "INSERT INTO action_audit(id,surface,actor,actor_id,action_id,target_id,state,occurred_at)
+                 VALUES(1,'local','local',?,?,?,'pending',1),
+                       (2,'local','local',?,?,'different','pending',1)",
+    )
+    .bind(&actor)
+    .bind(action)
+    .bind(&receipt.version)
+    .bind(&actor)
+    .bind(action)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        settle_forward_audit(&pool, &receipt).await.unwrap(),
+        ForwardSettlement::Orphaned
+    );
+    receipt.audit.row = 1;
+    receipt.outcome = apply::ForwardOutcome::Undone;
+    assert_eq!(
+        settle_forward_audit(&pool, &receipt).await.unwrap(),
+        ForwardSettlement::Settled
+    );
+    assert_eq!(
+        settle_forward_audit(&pool, &receipt).await.unwrap(),
+        ForwardSettlement::Settled
+    );
+    receipt.outcome = apply::ForwardOutcome::Applied;
+    assert_eq!(
+        settle_forward_audit(&pool, &receipt).await.unwrap(),
+        ForwardSettlement::Conflict
+    );
+    let states: Vec<(String, String)> =
+        sqlx::query_as("SELECT state,result FROM action_audit ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        states,
+        [
+            ("failed".to_owned(), update::UNDONE.to_owned()),
+            ("pending".to_owned(), String::new()),
+        ]
+    );
+    pool.close().await;
+    std::fs::remove_file(file).unwrap();
+}
+
+/// A transient SQLite refusal may outlive generic retention's unfinished label.
+#[tokio::test]
+async fn forward_receipt_replaces_unfinished_after_a_transient_audit_error() {
+    let file = std::env::temp_dir().join(format!("audit-retry-{}.sqlite", uuid::Uuid::new_v4()));
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&file)
+                .create_if_missing(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                .busy_timeout(Duration::ZERO),
+        )
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let receipt = apply::ForwardReceipt {
+        audit: test_audit(41),
+        version: trial(false).to_version,
+        outcome: apply::ForwardOutcome::Applied,
+    };
+    sqlx::query(
+        "INSERT INTO action_audit(id,surface,actor,actor_id,action_id,target_id,state,occurred_at)
+         VALUES(?,'local','local',?,?,?,'pending',1)",
+    )
+    .bind(receipt.audit.row)
+    .bind(test_audit_actor(&receipt.audit))
+    .bind(infraternal_plugin_release::descriptor::UPDATE_APPLY.id)
+    .bind(&receipt.version)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    assert!(settle_forward_audit(&pool, &receipt).await.is_err());
+    lock.rollback().await.unwrap();
+    crate::action_authority::prune(&pool, 3602).await.unwrap();
+    let outcome = "SELECT state,result FROM action_audit WHERE id=41";
+    let before: (String, String) = sqlx::query_as(outcome).fetch_one(&pool).await.unwrap();
+    let settled = settle_forward_audit(&pool, &receipt).await.unwrap();
+    let after: (String, String) = sqlx::query_as(outcome).fetch_one(&pool).await.unwrap();
+    pool.close().await;
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(before, ("failed".into(), "unfinished".into()));
+    assert_eq!(
+        (settled, after),
+        (
+            ForwardSettlement::Settled,
+            ("complete".into(), String::new())
+        )
+    );
+}
+
+/// One immutable admission on an audit row in a test.
+fn test_audit(row: i64) -> RestartAudit {
+    RestartAudit {
+        row,
+        admission: uuid::Uuid::new_v4().simple().to_string(),
+    }
+}
+
+/// The actor identity the test would store for a handoff.
+fn test_audit_actor(audit: &RestartAudit) -> String {
+    format!(
+        "operator{}",
+        crate::action_authority::restart_audit_suffix(audit)
+    )
+}
+
+/// Build one private update folder with a completed switch awaiting audit settlement.
+fn receipt_fixture() -> (
+    infraternal_test_support::SocketTempDir,
+    apply::ForwardReceipt,
+) {
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    let data = infraternal_test_support::SocketTempDir::new("receipt.sock").unwrap();
+    let mut pending = trial(false);
+    pending.forward_audit = Some(test_audit(41));
+    let updates: &Path = data.as_ref();
+    let updates = updates.join("updates");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(updates.join("releases").join(&pending.to_version))
+        .unwrap();
+    let mut marker = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(updates.join(apply::PENDING))
+        .unwrap();
+    marker
+        .write_all(&serde_json::to_vec(&pending).unwrap())
+        .unwrap();
+    apply::commit(data.as_ref(), &pending).unwrap();
+    let receipt = apply::forward_receipts(data.as_ref()).pop().unwrap();
+    (data, receipt)
+}
+
+/// A stale receipt whose row was lost in a restore cannot settle a reused ID.
+#[tokio::test]
+async fn a_receipt_does_not_settle_a_reused_audit_id_after_database_restore() {
+    let (data, receipt) = receipt_fixture();
+    let root: &Path = data.as_ref();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(root.join("restored.sqlite"))
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO action_audit(id,surface,actor,actor_id,action_id,target_id,state,occurred_at)
+         VALUES(?,'local','local',?,?,?,'pending',1)",
+    )
+    .bind(receipt.audit.row)
+    .bind(test_audit_actor(&test_audit(receipt.audit.row)))
+    .bind(infraternal_plugin_release::descriptor::UPDATE_APPLY.id)
+    .bind(&receipt.version)
+    .execute(&pool)
+    .await
+    .unwrap();
+    settle_forward_receipts(&pool, root).await;
+    let state: String = sqlx::query_scalar("SELECT state FROM action_audit WHERE id=41")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "pending");
+    assert_eq!(apply::forward_receipts(root), []);
+}
+
+/// A confirmed orphan no longer needs a receipt after active switch cleanup.
+#[tokio::test]
+async fn settlement_removes_an_orphaned_forward_receipt_after_cleanup() {
+    let (data, receipt) = receipt_fixture();
+    let root: &Path = data.as_ref();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(root.join("restored.sqlite"))
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO action_audit(id,surface,actor,actor_id,action_id,target_id,state,occurred_at)
+         VALUES(?,'local','local',?,?,?,'pending',1)",
+    )
+    .bind(receipt.audit.row)
+    .bind(test_audit_actor(&receipt.audit))
+    .bind(infraternal_plugin_release::descriptor::UPDATE_APPLY.id)
+    .bind(&receipt.version)
+    .execute(&pool)
+    .await
+    .unwrap();
+    crate::action_authority::prune(&pool, crate::action_authority::AUDIT_RETENTION_SECONDS + 2)
+        .await
+        .unwrap();
+    settle_forward_receipts(&pool, root).await;
+    assert_eq!(apply::forward_receipts(root), []);
+}
+
+/// A stop after commit leaves the CLI repairable even while SQLite refuses its audit write.
+#[tokio::test]
+async fn startup_repairs_a_committed_cli_link_independently_of_the_audit() {
+    use std::{
+        io::Write as _,
+        os::unix::fs::OpenOptionsExt as _,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    let (data, receipt) = receipt_fixture();
+    let root: &Path = data.as_ref();
+    let artifact = "fixture-image";
+    let boot_image = root
+        .join("updates/releases")
+        .join(&receipt.version)
+        .join(artifact);
+    let running_image = root.join("running-image");
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o700)
+        .open(&boot_image)
+        .unwrap()
+        .write_all(b"running release")
+        .unwrap();
+    std::fs::copy(boot_image, &running_image).unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(root.join("startup.sqlite"))
+                .create_if_missing(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                .busy_timeout(Duration::ZERO),
+        )
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO action_audit(id,surface,actor,actor_id,action_id,target_id,state,occurred_at)
+         VALUES(?,'local','local',?,?,?,'pending',1)",
+    )
+    .bind(receipt.audit.row)
+    .bind(test_audit_actor(&receipt.audit))
+    .bind(infraternal_plugin_release::descriptor::UPDATE_APPLY.id)
+    .bind(&receipt.version)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let published = Arc::new(AtomicUsize::new(0));
+    let publish = {
+        let (published, root, version) = (
+            Arc::clone(&published),
+            root.to_owned(),
+            receipt.version.clone(),
+        );
+        move |data: &Path, release: &str, name: &str| {
+            assert_eq!(
+                (data, release, name),
+                (root.as_path(), version.as_str(), artifact)
+            );
+            published.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    let lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    recover_served_update(
+        &pool,
+        root,
+        &receipt.version,
+        artifact,
+        &running_image,
+        publish.clone(),
+    )
+    .await;
+    let first = published.load(Ordering::Relaxed);
+    assert_eq!(apply::forward_receipts(root).len(), 1);
+    lock.rollback().await.unwrap();
+    settle_forward_receipts(&pool, root).await;
+    assert_eq!(apply::forward_receipts(root), []);
+    recover_served_update(
+        &pool,
+        root,
+        &receipt.version,
+        artifact,
+        &running_image,
+        publish.clone(),
+    )
+    .await;
+    assert_eq!((first, published.load(Ordering::Relaxed)), (1, 2));
+    std::fs::write(&running_image, b"another release").unwrap();
+    recover_served_update(
+        &pool,
+        root,
+        &receipt.version,
+        artifact,
+        &running_image,
+        publish,
+    )
+    .await;
+    assert_eq!(published.load(Ordering::Relaxed), 2);
 }
 
 /// A database whose write lock is held elsewhere fails the write step.
@@ -266,23 +603,19 @@ fn automatic_apply_off_waits_for_an_explicit_apply() {
         ..update::UpdateState::default()
     };
     assert!(staged.automatic, "on by default");
-    assert!(may_apply(&staged, false), "on: the quiet window applies");
+    assert!(may_apply(&staged), "on: the quiet window applies");
     let manual = update::UpdateState {
         automatic: false,
         ..staged.clone()
     };
-    assert!(!may_apply(&manual, false), "off: nothing applies alone");
-    assert!(may_apply(&manual, true), "off: an explicit apply switches");
+    assert!(!may_apply(&manual), "off: nothing applies alone");
     let paused = update::UpdateState {
         paused: staged.staged.clone(),
         ..manual
     };
+    assert!(!may_apply(&paused), "a paused release is never applied");
     assert!(
-        !may_apply(&paused, true),
-        "a paused release is never applied"
-    );
-    assert!(
-        !may_apply(&update::UpdateState::default(), true),
+        !may_apply(&update::UpdateState::default()),
         "nothing staged"
     );
 }
@@ -346,25 +679,26 @@ async fn advance_and_settle(duration: Duration) {
 #[tokio::test]
 async fn effective_quiet_reads_saved_minutes_falls_back_to_default_and_honors_override() {
     let pool = quiet_settings_pool().await;
+    let storage = crate::release_store::storage(pool.clone(), None);
     // Nothing saved: default 5-minute quiet window applies.
-    assert_eq!(effective_quiet(&pool, None, None).await, QUIET);
+    assert_eq!(effective_quiet(storage.as_ref(), None, None).await, QUIET);
 
     // Saved N minutes is read immediately on the next call.
     save_release_settings(&pool, r#"{"quiet_minutes":12}"#).await;
     assert_eq!(
-        effective_quiet(&pool, None, None).await,
+        effective_quiet(storage.as_ref(), None, None).await,
         Duration::from_mins(12)
     );
 
     // Changing the saved value takes effect on the next call without a restart.
     save_release_settings(&pool, r#"{"quiet_minutes":2}"#).await;
     assert_eq!(
-        effective_quiet(&pool, None, None).await,
+        effective_quiet(storage.as_ref(), None, None).await,
         Duration::from_mins(2)
     );
 
     assert_eq!(
-        effective_quiet(&pool, None, Some(9)).await,
+        effective_quiet(storage.as_ref(), None, Some(9)).await,
         Duration::from_mins(9)
     );
 
@@ -377,7 +711,7 @@ async fn effective_quiet_reads_saved_minutes_falls_back_to_default_and_honors_ov
     ] {
         save_release_settings(&pool, raw).await;
         assert_eq!(
-            effective_quiet(&pool, None, None).await,
+            effective_quiet(storage.as_ref(), None, None).await,
             QUIET,
             "out-of-range {raw} must fall back to default"
         );
@@ -386,7 +720,7 @@ async fn effective_quiet_reads_saved_minutes_falls_back_to_default_and_honors_ov
     // The test/staging timing override still takes precedence over a saved quiet window.
     save_release_settings(&pool, r#"{"quiet_minutes":60}"#).await;
     assert_eq!(
-        effective_quiet(&pool, Some(Duration::from_secs(7)), None).await,
+        effective_quiet(storage.as_ref(), Some(Duration::from_secs(7)), None).await,
         Duration::from_secs(7)
     );
 }

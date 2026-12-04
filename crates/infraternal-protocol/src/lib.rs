@@ -708,7 +708,7 @@ fn read_varint(input: &[u8], offset: usize) -> Result<(u32, usize), DecodeError>
 }
 
 /// Decodes the body of one frame of type `frame_type`: control frames, desktop frames
-/// (`0x40..=0x46`, see [`desktop`]) and the rest. The body has already been split from its header.
+/// (`0x40..=0x48`, see [`desktop`]) and the rest. The body has already been split from its header.
 #[inline]
 fn decode_body(frame_type: u8, body: &[u8]) -> Result<Frame<'_>, DecodeError> {
     match frame_type {
@@ -716,7 +716,7 @@ fn decode_body(frame_type: u8, body: &[u8]) -> Result<Frame<'_>, DecodeError> {
         0x10..=0x17 => decode_terminal_body(frame_type, body),
         0x30..=0x33 => decode_control_body(frame_type, body),
         #[cfg(any(test, feature = "desktop"))]
-        0x40..=0x46 => desktop::decode(frame_type, body).map(Frame::Desktop),
+        0x40..=0x48 => desktop::decode(frame_type, body).map(Frame::Desktop),
         _ => Err(DecodeError::UnknownType(frame_type)),
     }
 }

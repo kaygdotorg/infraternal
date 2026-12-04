@@ -5,6 +5,12 @@ pub mod actions;
 pub mod api_actions;
 pub mod command_tree;
 pub mod output;
+/// Commands that manage the credential proxy vault from its own node.
+#[cfg(all(feature = "plugin-secrets", target_os = "linux"))]
+pub mod proxy_local;
+/// Program identity and HTTP request commands for the credential proxy.
+#[cfg(all(feature = "plugin-secrets", target_os = "linux"))]
+mod proxy_program;
 pub mod skills;
 pub mod usage;
 

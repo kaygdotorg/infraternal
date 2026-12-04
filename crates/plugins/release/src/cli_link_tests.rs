@@ -103,6 +103,8 @@ fn publish_upgrade_keeps_previous_and_idempotent_republish_preserves_it() {
     publish(&img_a, &f.paths, noop_label).unwrap();
     let inode_a = std::fs::symlink_metadata(f.paths.active()).unwrap().ino();
 
+    // A stop can leave the previous image saved while the old CLI is still active.
+    std::fs::hard_link(f.paths.active(), f.paths.previous()).unwrap();
     let outcome = publish(&img_b, &f.paths, noop_label).unwrap();
     assert_eq!(
         outcome,
@@ -124,9 +126,11 @@ fn publish_upgrade_keeps_previous_and_idempotent_republish_preserves_it() {
         "previous copy preserves the original active inode"
     );
 
-    // Re-publishing the same bytes must not overwrite `previous` with v2.
+    // A stop after publishing the active image can leave no PATH link.
+    std::fs::remove_file(&f.paths.path_link).unwrap();
     let repeat = publish(&img_b, &f.paths, noop_label).unwrap();
     assert_eq!(repeat, PublishOutcome::Unchanged);
+    assert_eq!(check_link(&f.paths).unwrap(), LinkStatus::Current);
     assert_eq!(
         std::fs::read(f.paths.previous()).unwrap(),
         b"release-v1-binary"

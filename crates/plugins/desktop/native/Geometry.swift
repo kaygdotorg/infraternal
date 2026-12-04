@@ -107,8 +107,10 @@ final class WindowGeometry {
     private(set) var closed = false
     /// A rebuilt source follows native geometry until a fresh viewer Size grants ownership.
     private var resizeEnabled: Bool
-    /// Whether this source started passive (no resizing until a fresh viewer Size).
-    private let passive: Bool
+    /// Whether late Accessibility may enable resize without a fresh viewer Size.
+    private var passive: Bool
+    /// The observer can still mark closure while viewer geometry work is idle.
+    private var followingViewer = true
     /// Monotonic seconds of the last check for a late Accessibility grant; checks are once a second.
     private var accessibilityCheckedAt = -Double.infinity
     /// Frames where clicks may go: the window and its overlapping popups. Gaps between them are excluded.
@@ -211,6 +213,14 @@ final class WindowGeometry {
         try setOutput(size, activateResize: true)
     }
 
+    /// Parks geometry reads and withdraws the old viewer's resize authority;
+    /// resuming refreshes the window without granting a resize.
+    func setViewerActive(_ active: Bool) {
+        followingViewer = active
+        if active { follow() }
+        else { passive = true; resizeEnabled = false }
+    }
+
     /// Configures encoder dimensions and updates the capture rectangle at the current native frame.
     private func setOutput(_ size: [String: Any], activateResize: Bool = false) throws {
         guard let cw = size["canvas_width"] as? Double, let ch = size["canvas_height"] as? Double,
@@ -270,7 +280,7 @@ final class WindowGeometry {
     /// A resize is requested at most once per new size, never while a tiling manager is present and
     /// not within 60 seconds of local keyboard or mouse use.
     func follow() {
-        if closed { return }
+        if closed || !followingViewer { return }
         let snapshot = windowSnapshot(applicationMetadata: false)
         guard let selected = snapshot.first(where: { ($0["window_id"] as? UInt32) == id && ($0["owner_pid"] as? Int32) == pid }),
               let raw = selected["frame"] as? [String: Any], let cgFrame = try? rect(raw) else {

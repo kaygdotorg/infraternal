@@ -17,11 +17,14 @@ enum Change {
     AddPasskey,
     RotateRecovery,
     SecuritySettings,
+    AdminWindow,
 }
-const CHANGES: [Change; 3] = [
+/// Every change that uses the session-bound tap contract.
+const CHANGES: [Change; 4] = [
     Change::AddPasskey,
     Change::RotateRecovery,
     Change::SecuritySettings,
+    Change::AdminWindow,
 ];
 
 /// One concrete action as the screen shows it: the category and its parameters.
@@ -36,12 +39,16 @@ fn shown(change: Change, days: i64) -> Shown {
 }
 
 impl Shown {
+    /// Create the typed action carried in the actual sign-in ceremony.
     fn action(&self) -> TapAction {
         serde_json::from_value(match self.change {
             Change::AddPasskey => json!({"kind":"passkey.add"}),
             Change::RotateRecovery => json!({"kind":"recovery.rotate"}),
             Change::SecuritySettings => {
                 json!({"kind":"security.settings","api_key_lifetime_days":self.days})
+            }
+            Change::AdminWindow => {
+                json!({"kind":"security.admin-window","admin_window_minutes":self.days})
             }
         })
         .unwrap()
@@ -70,6 +77,15 @@ impl Shown {
                 .update_security_settings(
                     token,
                     serde_json::from_value(json!({"api_key_lifetime_days": self.days})).unwrap(),
+                    now,
+                )
+                .await
+                .map(drop),
+            Change::AdminWindow => f
+                .auth
+                .update_security_settings(
+                    token,
+                    serde_json::from_value(json!({"admin_window_minutes": self.days})).unwrap(),
                     now,
                 )
                 .await
@@ -118,20 +134,21 @@ async fn a_tap_for_one_action_cannot_authorize_another() {
     }
 }
 
+/// Neither security setting accepts a tap for a different value.
 #[tokio::test]
 async fn a_tap_is_bound_to_the_parameters_shown() {
     let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
-    let (seven, thirty) = (
-        shown(Change::SecuritySettings, 7),
-        shown(Change::SecuritySettings, 30),
-    );
-    let token = tap(&mut f, Some(&seven), NOW).await;
-    denied(
-        &thirty.run(&f, &token, NOW).await,
-        "a tap for a 7-day lifetime set 30 days",
-    );
-    seven.run(&f, &token, NOW).await.unwrap();
+    for change in [Change::SecuritySettings, Change::AdminWindow] {
+        let seven = shown(change, 7);
+        let thirty = shown(change, 30);
+        let token = tap(&mut f, Some(&seven), NOW).await;
+        denied(
+            &thirty.run(&f, &token, NOW).await,
+            &format!("a tap for {change:?} with 7 authorized 30"),
+        );
+        seven.run(&f, &token, NOW).await.unwrap();
+    }
 }
 
 #[tokio::test]

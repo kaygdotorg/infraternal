@@ -255,11 +255,15 @@ pub struct RecoveryPending {
     pub ready_at: i64,
 }
 impl Session {
-    /// The session is inside the browser's 15-minute admin window that its tap started (D333).
+    /// The session is inside the browser's admin window that its tap started (D333).
     /// The one check every fresh-session route uses; a closed window is `Error::FreshRequired`
     /// (HTTP 428), never a plain denial, so the page can offer renewal (#563).
-    pub(crate) fn require_admin_window(&self, now: i64) -> Result<()> {
-        if self.fresh > now || now - self.fresh >= infraternal_plugin_api::ADMIN_WINDOW_SECONDS {
+    pub(crate) fn require_admin_window(
+        &self,
+        window: &infraternal_plugin_api::AdminWindow,
+        now: i64,
+    ) -> Result<()> {
+        if self.fresh > now || now.saturating_sub(self.fresh) >= window.seconds() {
             return Err(Error::FreshRequired);
         }
         Ok(())
@@ -525,11 +529,10 @@ impl Auth {
         Ok(())
     }
 
-    /// Authenticate a device inside the admin window its last tap started (D333: 15 minutes of
-    /// admin actions without taps) [28].
+    /// Authenticate a device inside the live window that its last passkey tap started (D423).
     pub async fn fresh_session(&self, token: &str, now: i64) -> Result<Session> {
         let session = self.session(token, now).await?;
-        session.require_admin_window(now)?;
+        session.require_admin_window(&self.admin_window, now)?;
         Ok(session)
     }
 
@@ -770,6 +773,29 @@ impl Auth {
     }
 }
 
+/// Transaction-local authority check shared by the two database drivers.
+const SQL_REQUIRE_LIVE_TX: &str = "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 \
+     AND expires>MAX(?,unixepoch()))";
+
+/// Require a live and unlocked session inside the workspace read or write transaction.
+#[cfg(feature = "secrets")]
+pub(crate) fn require_live_session_rusqlite(
+    tx: &Transaction<'_>,
+    token_hash: &str,
+    user: &str,
+    now: i64,
+) -> Result<()> {
+    let live: bool = tx
+        .prepare_cached(SQL_REQUIRE_LIVE_TX)
+        .map_err(infraternal_db::Error::from)?
+        .query_row(params![token_hash, user, now], |row| row.get(0))
+        .map_err(infraternal_db::Error::from)?;
+    if !live {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}
+
 /// Check, inside the caller's writer transaction, that this session is still live and unlocked
 /// by both the caller's clock and SQLite's.
 ///
@@ -783,15 +809,12 @@ pub(crate) async fn require_live_session_tx(
     user: &str,
     now: i64,
 ) -> Result<()> {
-    let live: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 \
-         AND expires>MAX(?,unixepoch()))",
-    )
-    .bind(token_hash)
-    .bind(user)
-    .bind(now)
-    .fetch_one(&mut **tx)
-    .await?;
+    let live: bool = sqlx::query_scalar(SQL_REQUIRE_LIVE_TX)
+        .bind(token_hash)
+        .bind(user)
+        .bind(now)
+        .fetch_one(&mut **tx)
+        .await?;
     if !live {
         return Err(Error::Denied);
     }

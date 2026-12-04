@@ -658,16 +658,12 @@ impl Coordinator {
             member.retire_after = Some(retire_after);
         }
         self.keys.insert(key, id);
-        let dirty = self
-            .views
-            .get(&id)
-            .map(|view| {
-                view.peers
-                    .keys()
-                    .map(|other| Self::canonical((id, *other)))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let dirty = self.views.get(&id).map_or_default(|view| {
+            view.peers
+                .keys()
+                .map(|other| Self::canonical((id, *other)))
+                .collect()
+        });
         let mut change = self.refresh(dirty);
         if let Some(member) = self.members.get(&id) {
             change.local_keys.insert(id, member.keys.clone());
@@ -707,8 +703,7 @@ impl Coordinator {
         let neighbours = self
             .views
             .get(&id)
-            .map(|view| view.peers.keys().copied().collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or_default(|view| view.peers.keys().copied().collect::<Vec<_>>());
         if now_secs < deadline
             || neighbours
                 .iter()
@@ -752,8 +747,7 @@ impl Coordinator {
         let neighbours = self
             .views
             .get(&id)
-            .map(|view| view.peers.keys().copied().collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or_default(|view| view.peers.keys().copied().collect::<Vec<_>>());
         if now_secs < deadline
             || neighbours
                 .iter()
@@ -800,8 +794,7 @@ impl Coordinator {
         let neighbours = self
             .views
             .get(&id)
-            .map(|view| view.peers.keys().copied().collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or_default(|view| view.peers.keys().copied().collect::<Vec<_>>());
         let member = self.members.get_mut(&id).ok_or(MeshError::UnknownNode)?;
         self.keys.remove(&member.keys.current);
         if let Some(previous) = member.keys.previous.take() {

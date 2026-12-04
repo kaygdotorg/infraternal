@@ -351,12 +351,6 @@ impl InvitationIssuer {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RevocationRequest {
-    host_id: Uuid,
-}
-
 /// Caller credentials accepted when issuing a remote host join invitation.
 #[derive(Clone, Copy)]
 enum IssueAuthority<'a> {
@@ -398,7 +392,6 @@ pub(crate) fn unavailable_router() -> Router {
     Router::new()
         .route("/remote/invitations", post(unavailable))
         .route("/remote/join", post(join_unavailable))
-        .route("/remote/revocations", post(unavailable))
         .route(local_retirement::PATH, post(unavailable))
         .with_state(limiter)
 }
@@ -425,33 +418,10 @@ pub(crate) fn router_with_store(
     Router::new()
         .route("/remote/invitations", post(invite))
         .route("/remote/join", post(join))
-        .route("/remote/revocations", post(revoke))
         .route(local_retirement::PATH, post(retire_local))
         .layer(axum::extract::DefaultBodyLimit::max(8192))
         .layer(from_fn_with_state(api.clone(), admission))
         .with_state(api)
-}
-
-async fn revoke(
-    State(api): State<Api>,
-    headers: HeaderMap,
-    Json(request): Json<RevocationRequest>,
-) -> Result<StatusCode, StatusCode> {
-    if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(api.auth.origin()) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let cookie =
-        crate::auth::session_cookie_from_headers(&headers).map_err(|_| StatusCode::UNAUTHORIZED)?;
-    // A locked CA cannot prevent an authorized owner from cutting public host
-    // authority. Never call the signer or treat this owner permission as unlock.
-    api.store
-        .revoke_for_session(&crate::auth::hash(cookie), request.host_id, now()?)
-        .await
-        .map_err(|error| match error {
-            crate::enrollment::EnrollmentError::Denied => StatusCode::FORBIDDEN,
-            crate::enrollment::EnrollmentError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
-        })?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Accept the exact installed host's signature and say how far its removal is.

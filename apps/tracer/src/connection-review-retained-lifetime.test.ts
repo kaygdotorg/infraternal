@@ -24,7 +24,8 @@ interface Probe {
   resendUnacknowledgedInput(): void;
   handleInput(text: string): void;
   streamHandler(): StreamHandler;
-  releaseReplayResponsesAfterPaint(): void;
+  /** Finish replay once the terminal has applied output through the replay fence. */
+  releaseReplayResponsesAfterApply(): void;
 }
 
 /** Keep transport and renderer out of these state-transition checks; execute production consent methods. */
@@ -250,7 +251,7 @@ for (const refusal of [undefined, "host_upgrading"]) {
     await Promise.resolve();
     expect((f.client as unknown as TerminalClient).sessionUuid).toBe("11111111-1111-1111-1111-111111111111");
     expect(f.sent).toEqual([]);
-    f.client.releaseReplayResponsesAfterPaint();
+    f.client.releaseReplayResponsesAfterApply();
     expect(f.sent).toEqual([]);
     f.notice().action!.onSelect();
     expect(f.sent).toEqual([{ type: "Input", inSeq: 0n, bytes: new TextEncoder().encode("before") }]);

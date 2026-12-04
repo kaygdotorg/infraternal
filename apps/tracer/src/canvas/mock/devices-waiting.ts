@@ -6,8 +6,8 @@ import type { DevicesWaitingService } from "../devices-waiting.on-demand";
 export function mockDevicesWaiting(): DevicesWaitingService {
   return {
     list: () => Promise.resolve([
-      { request: "a".repeat(43), name: "iPhone", match_words: ["unit", "shock", "unhappy"] },
-      { request: "b".repeat(43), name: `ipad-${"studio".repeat(12)}`, match_words: ["umbrella", "mountain", "discover"] },
+      { request: "a".repeat(43), name: "iPhone", expires_in: 600, match_words: ["unit", "shock", "unhappy"] },
+      { request: "b".repeat(43), name: `ipad-${"studio".repeat(12)}`, expires_in: 600, match_words: ["umbrella", "mountain", "discover"] },
     ]),
   };
 }

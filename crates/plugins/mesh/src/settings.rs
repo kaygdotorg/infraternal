@@ -5,6 +5,7 @@ use crate::{
     diagnostics::{storage_error, storage_sql_error},
     store::Store,
 };
+use infraternal_plugin_api::AdminWindow;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{Row, SqlitePool};
@@ -114,7 +115,7 @@ pub async fn execute(
     action: &str,
     input: &[u8],
     now: i64,
-    fresh: Option<&str>,
+    fresh: Option<(&str, &AdminWindow)>,
 ) -> Result<Value, MeshApiError> {
     let request = parse_action(action, input)?;
     let owner: bool = sqlx::query_scalar(
@@ -253,7 +254,7 @@ async fn set_rotation_interval(
     rotation_period_secs: u64,
     expected_revision: i64,
     now: i64,
-    fresh: Option<&str>,
+    fresh: Option<(&str, &AdminWindow)>,
 ) -> Result<Value, MeshApiError> {
     let period = i64::try_from(rotation_period_secs).map_err(|_| MeshApiError::InvalidInput)?;
     if period <= 0 {
@@ -272,16 +273,10 @@ async fn set_rotation_interval(
     if !owner {
         return Err(MeshApiError::Denied);
     }
-    if let Some(hash) = fresh
-        && !infraternal_plugin_api::fresh_session_tx(
-            &mut tx,
-            hash,
-            actor,
-            now,
-            infraternal_plugin_api::FRESH_SECONDS,
-        )
-        .await
-        .map_err(|error| storage_sql_error(error))?
+    if let Some((hash, window)) = fresh
+        && !infraternal_plugin_api::fresh_session_tx(&mut tx, hash, actor, now, window.seconds())
+            .await
+            .map_err(|error| storage_sql_error(error))?
     {
         return Err(MeshApiError::FreshRequired);
     }
@@ -313,16 +308,10 @@ async fn set_rotation_interval(
         .execute(&mut *tx)
         .await
         .map_err(|error| storage_sql_error(error))?;
-    if let Some(hash) = fresh
-        && !infraternal_plugin_api::fresh_session_tx(
-            &mut tx,
-            hash,
-            actor,
-            now,
-            infraternal_plugin_api::FRESH_SECONDS,
-        )
-        .await
-        .map_err(|error| storage_sql_error(error))?
+    if let Some((hash, window)) = fresh
+        && !infraternal_plugin_api::fresh_session_tx(&mut tx, hash, actor, now, window.seconds())
+            .await
+            .map_err(|error| storage_sql_error(error))?
     {
         return Err(MeshApiError::FreshRequired);
     }
@@ -344,7 +333,7 @@ async fn set_default(
     default_policy: DefaultPolicy,
     expected_revision: i64,
     now: i64,
-    fresh: Option<&str>,
+    fresh: Option<(&str, &AdminWindow)>,
 ) -> Result<Value, MeshApiError> {
     let mut tx = infraternal_plugin_api::storage::begin_immediate(pool)
         .await
@@ -360,16 +349,10 @@ async fn set_default(
     if !owner {
         return Err(MeshApiError::Denied);
     }
-    if let Some(hash) = fresh
-        && !infraternal_plugin_api::fresh_session_tx(
-            &mut tx,
-            hash,
-            actor,
-            now,
-            infraternal_plugin_api::ADMIN_WINDOW_SECONDS,
-        )
-        .await
-        .map_err(|error| storage_sql_error(error))?
+    if let Some((hash, window)) = fresh
+        && !infraternal_plugin_api::fresh_session_tx(&mut tx, hash, actor, now, window.seconds())
+            .await
+            .map_err(|error| storage_sql_error(error))?
     {
         return Err(MeshApiError::FreshRequired);
     }
@@ -396,16 +379,10 @@ async fn set_default(
         .await
         .map_err(|error| storage_sql_error(error))?;
     sqlx::query("INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json) VALUES(?,'mesh.default.set','mesh',?,?,?)").bind(actor).bind(next).bind(now).bind(serde_json::to_string(&default_policy).map_err(|_| storage_error("default serialization failed"))?).execute(&mut *tx).await.map_err(|error| storage_sql_error(error))?;
-    if let Some(hash) = fresh
-        && !infraternal_plugin_api::fresh_session_tx(
-            &mut tx,
-            hash,
-            actor,
-            now,
-            infraternal_plugin_api::ADMIN_WINDOW_SECONDS,
-        )
-        .await
-        .map_err(|error| storage_sql_error(error))?
+    if let Some((hash, window)) = fresh
+        && !infraternal_plugin_api::fresh_session_tx(&mut tx, hash, actor, now, window.seconds())
+            .await
+            .map_err(|error| storage_sql_error(error))?
     {
         return Err(MeshApiError::FreshRequired);
     }

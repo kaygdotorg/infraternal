@@ -7,7 +7,7 @@
 //!
 //! - **Calls** on the control stream (stream 0) whose action id starts with
 //!   `mesh.`. Destructive actions, and writes that create or widen access, need
-//!   a passkey tap from the last 15 minutes ([`needs_admin_window`]), not just
+//!   a passkey tap inside the admin window ([`needs_admin_window`]), not just
 //!   an unlocked socket [D333].
 //! - **Watches** (subscriptions) on their own streams. A watch starts with a
 //!   `snapshot` event, then gets `changed` notices, `resync` snapshots after
@@ -21,7 +21,7 @@
 //! infraternal agent (see [`MeshPlugin::node_connected`]).
 use crate::{
     api::{MAX_MESH_FRAME_LEN, MeshApiError, MeshChange, MeshFilter, MeshService},
-    descriptor::{DESCRIPTOR, PUBLISH_ACTIONS, needs_admin_window},
+    descriptor::{DELETE_NODE, DESCRIPTOR, PUBLISH_ACTIONS, needs_admin_window},
 };
 use bytes::Bytes;
 use futures_util::{FutureExt, SinkExt};
@@ -602,6 +602,33 @@ where
             input_json,
         } if stream_id == CONTROL_STREAM && action_id.starts_with("mesh.") => {
             let now = unix_seconds()?;
+            if action_id == DELETE_NODE.id {
+                let result = match serde_json::from_slice::<crate::api::NodeIdInput>(input_json) {
+                    Ok(input) => host
+                        .request_mesh_member_deletion(input.node_id)
+                        .await
+                        .map_err(MeshApiError::from),
+                    Err(_) => Err(MeshApiError::InvalidInput),
+                };
+                if !host.live().await {
+                    return Err(());
+                }
+                let json = match result {
+                    Ok(event) => serde_json::to_vec(&event).map_err(|_| ())?,
+                    Err(error) => error.wire_error().to_vec(),
+                };
+                return send_frame(
+                    sink,
+                    CONTROL_STREAM,
+                    &Frame::Result {
+                        call_id,
+                        ok: false,
+                        json: &json,
+                    },
+                    encode,
+                )
+                .await;
+            }
             // Edits that destroy, or that create or widen access, run only inside the
             // browser's admin window [D28, D333, D375 A4]; an unlocked socket alone is
             // insufficient. The service rechecks it in the write transaction.
@@ -613,7 +640,7 @@ where
             let service = if requires_fresh {
                 state
                     .mesh
-                    .with_fresh_authority(host.token_hash().to_owned())
+                    .with_fresh_authority(host.token_hash().to_owned(), host.admin_window())
             } else {
                 state.mesh.clone()
             };

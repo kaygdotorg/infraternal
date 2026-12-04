@@ -369,6 +369,166 @@ async fn read_hostname(channel: &dyn NodeChannel) -> Option<String> {
     facts["hostname"].as_str().map(str::to_owned)
 }
 
+/// Snapshot progress and readiness receipts owned by one remote worker.
+#[cfg(feature = "credential-proxy")]
+#[derive(Default)]
+struct ProxyDelivery {
+    /// Last snapshot acknowledged by this channel, for duplicate suppression.
+    sent: Option<(infraternal_mesh::model::NodeId, u64, Vec<u8>)>,
+    /// Cleared when the worker loses its binding or its task is cancelled.
+    receipts: infraternal_plugin_secrets::proxy_policy::ProxyReceipts,
+}
+
+/// Deliver the proxy snapshot through the same admitted node channel as Mesh.
+#[cfg(feature = "credential-proxy")]
+async fn push_credential_proxy(
+    store: &Store,
+    channel: &dyn NodeChannel,
+    binding: Option<infraternal_mesh::model::NodeId>,
+    installed: Option<&Snapshot>,
+    refresh: bool,
+    delivery: &mut ProxyDelivery,
+) -> bool {
+    use infraternal_plugin_secrets::proxy_policy::{
+        ASSIGNMENT_ACTION, Assignment, AssignmentChunk, MAX_PROXY_GRANTS,
+    };
+    if channel.is_server() {
+        return true;
+    }
+    let sent = &mut delivery.sent;
+    let (node, version, assignment) = if let Some(node) = binding {
+        let Some(version) = installed.map(Snapshot::proxy_revision) else {
+            return true;
+        };
+        if !refresh
+            && sent
+                .as_ref()
+                .is_some_and(|(id, known, _)| *id == node && *known == version)
+        {
+            return true;
+        }
+        let Some(assignment) = store.credential_proxy_assignment(node).await else {
+            return false;
+        };
+        (node, version, assignment)
+    } else {
+        let Some((node, _, _)) = sent else {
+            return true;
+        };
+        (
+            *node,
+            0,
+            Assignment {
+                node: node.0,
+                generation: 0,
+                assigned: false,
+                grants: Vec::new(),
+            },
+        )
+    };
+    // A zero generation means the coordinator has never assigned this role.
+    // Withdrawals from a previous generation still need the node's acknowledgment.
+    if !assignment.assigned && assignment.generation == 0 && sent.is_none() {
+        return true;
+    }
+    let Ok(input) = serde_json::to_vec(&assignment) else {
+        return false;
+    };
+    if sent.as_ref().is_some_and(|(id, applied, previous)| {
+        *id == node && *applied == version && previous == &input
+    }) {
+        return true;
+    }
+    let Assignment {
+        node: assigned_node,
+        generation,
+        assigned,
+        grants,
+    } = assignment;
+    let total = grants.len();
+    if total > MAX_PROXY_GRANTS {
+        return false;
+    }
+    let ids: std::collections::BTreeSet<_> = grants
+        .iter()
+        .map(|scope| uuid::Uuid::from_bytes(scope.id))
+        .collect();
+    let mut grants = grants.into_iter();
+    for offset in 0..total.max(1) {
+        let chunk = AssignmentChunk {
+            offset,
+            total,
+            assignment: Assignment {
+                node: assigned_node,
+                generation,
+                assigned,
+                grants: grants.next().into_iter().collect(),
+            },
+        };
+        let Ok(bytes) = serde_json::to_vec(&chunk) else {
+            return false;
+        };
+        if bytes.len() > infraternal_plugin_api::MAX_ACTION_BYTES {
+            return false;
+        }
+        let reply = match channel.call(ASSIGNMENT_ACTION, bytes).await {
+            Ok(reply) => reply,
+            // An unbound legacy node has no role to suspend.
+            Err(infraternal_plugin_api::node_channel::CALL_REFUSED)
+                if !assigned && generation == 0 =>
+            {
+                delivery.receipts.retain_node(None);
+                break;
+            }
+            _ => return false,
+        };
+        let Some(result) = parse_coordination_reply::<serde_json::Value>(&reply) else {
+            return false;
+        };
+        let complete = offset + 1 == total.max(1);
+        if result["accepted"] != true || result["complete"] != complete {
+            return false;
+        }
+        if !complete {
+            continue;
+        }
+        if assigned {
+            let Some(pin) = result["proxy_identity"].as_str() else {
+                return false;
+            };
+            if !store.record_proxy_identity(node, generation, pin).await {
+                return false;
+            }
+        }
+        let Ok(active) = serde_json::from_value::<Vec<uuid::Uuid>>(result["active_grants"].clone())
+        else {
+            return false;
+        };
+        let rejected = match result.get("rejected_grants") {
+            None => Vec::new(),
+            Some(value) => {
+                let Ok(ids) = serde_json::from_value::<Vec<uuid::Uuid>>(value.clone()) else {
+                    return false;
+                };
+                ids
+            }
+        };
+        let mut unanswered = ids.clone();
+        if active
+            .iter()
+            .chain(&rejected)
+            .any(|id| !unanswered.remove(id))
+        {
+            return false;
+        }
+        delivery
+            .receipts
+            .applied(node.0, generation, active, rejected);
+    }
+    *sent = Some((node, version, input));
+    true
+}
+
 /// One event-driven worker belongs to the generic plugin lifecycle; disabling
 /// aborts and joins it. A disconnect never deletes durable mesh membership.
 // Keep acknowledged-version recovery and source invalidation in one event loop.
@@ -378,6 +538,15 @@ pub async fn run(
     channel: Arc<dyn NodeChannel>,
     work: Arc<tokio::sync::Semaphore>,
 ) {
+    #[cfg(feature = "credential-proxy")]
+    let mut proxy_updates = Some(infraternal_plugin_secrets::proxy_policy::coordinator_updates());
+    #[cfg(not(feature = "credential-proxy"))]
+    let mut proxy_updates: Option<tokio::sync::watch::Receiver<()>> = None;
+    #[cfg(feature = "credential-proxy")]
+    let mut proxy_delivery = ProxyDelivery::default();
+    #[cfg(feature = "credential-proxy")]
+    let mut proxy_refresh = true;
+    let mut proxy_retry: Option<tokio::time::Instant> = None;
     let mut revisions = service.subscribe();
     let mut notices = channel.changes();
     let mut binding = None;
@@ -764,6 +933,28 @@ pub async fn run(
                 _ => publish_retry = Some(tokio::time::Instant::now() + UNKNOWN_SUPPORT_RETRY),
             }
         }
+        #[cfg(feature = "credential-proxy")]
+        {
+            proxy_delivery
+                .receipts
+                .retain_node(binding.map(|node| node.0));
+            if proxy_retry.is_none() {
+                if push_credential_proxy(
+                    &store,
+                    channel.as_ref(),
+                    binding,
+                    installed.as_ref(),
+                    proxy_refresh,
+                    &mut proxy_delivery,
+                )
+                .await
+                {
+                    proxy_refresh = false;
+                } else {
+                    proxy_retry = Some(tokio::time::Instant::now() + UNKNOWN_SUPPORT_RETRY);
+                }
+            }
+        }
         if binding.is_none() {
             // Local off and membership removal own listener teardown too.
             listener = None;
@@ -833,11 +1024,23 @@ pub async fn run(
             result=rotation_updates.changed()=>if result.is_err() {return;},
             result=relay_updates.changed()=>if result.is_err() {return;},
             () = watch_optional(serve_updates.as_mut()) => {},
+            () = watch_optional(proxy_updates.as_mut()) => {
+                proxy_retry = None;
+                #[cfg(feature = "credential-proxy")]
+                { proxy_refresh = true; }
+            },
+            () = sleep_until_optional(proxy_retry) => { proxy_retry = None; },
             () = watch_optional(agent_restarts.as_mut()) => {
                 relays.reset();
                 publish_sent = None;
                 publish_unsupported = false;
                 publish_retry = None;
+                #[cfg(feature = "credential-proxy")]
+                {
+                    proxy_delivery = ProxyDelivery::default();
+                    proxy_retry = None;
+                    proxy_refresh = true;
+                }
             },
             () = sleep_until_optional(publish_retry) => { publish_retry = None; }
             () = tokio::time::sleep(std::time::Duration::from_secs(5)), if ack_retry.is_some() => {
@@ -891,6 +1094,14 @@ async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
 }
 
 /// Coordinator-side node worker checks against an in-memory node channel.
+#[cfg(test)]
+use crate::api as mesh_approval_fixture_api;
+/// Shared proof for the downstream removal tests.
+#[cfg(test)]
+#[path = "../fixtures/member_approval.rs"]
+mod member_approval;
+
+/// Exercises the coordinator against the production schema and a fixture channel.
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -1286,6 +1497,10 @@ mod tests {
                     // and the worker stops asking until it reads the identity again.
                     return Err(infraternal_plugin_api::node_channel::CALL_REFUSED);
                 }
+                #[cfg(feature = "credential-proxy")]
+                if action == infraternal_plugin_secrets::proxy_policy::ASSIGNMENT_ACTION {
+                    return Ok(br#"{"accepted":true,"complete":true,"active_grants":[]}"#.to_vec());
+                }
                 assert_eq!(action, "mesh.configure");
                 if !self.server && self.supports_server_paths() {
                     assert_eq!(
@@ -1385,6 +1600,36 @@ mod tests {
             .unwrap();
         service
     }
+    /// An acknowledged role withdrawal is live only while its remote worker owns the link.
+    #[cfg(feature = "credential-proxy")]
+    #[tokio::test]
+    async fn remote_proxy_receipt_ends_when_its_worker_is_aborted() {
+        use infraternal_plugin_secrets::proxy_policy::await_applied;
+
+        let service = service().await;
+        let store = service.dataplane();
+        let channel = Channel::new();
+        let (node, _) = store
+            .attach(channel.id(), channel.identity_key, None, false)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO credential_proxy_nodes(node_id,active,generation) VALUES(?,0,1)")
+            .bind(i64::try_from(node.0).unwrap())
+            .execute(&service.pool_for_tests())
+            .await
+            .unwrap();
+        let task = tokio::spawn(run(
+            store,
+            service,
+            channel,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        assert!(await_applied(node.0, 1).await);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!await_applied(node.0, 1).await);
+    }
+
     async fn names(service: &MeshService) -> Vec<String> {
         let now = i64::try_from(
             std::time::SystemTime::now()
@@ -1575,9 +1820,7 @@ mod tests {
             .unwrap();
         next_role().await;
 
-        let remove = serde_json::to_vec(&serde_json::json!({"node_id":node.0})).unwrap();
-        service
-            .execute("owner", "mesh.node.delete", &remove, 1001)
+        member_approval::remove_member(&service, "owner", node.0, 1001)
             .await
             .unwrap();
         next_role().await;
@@ -2185,6 +2428,7 @@ mod tests {
             .unwrap()
             .unwrap();
     }
+    /// A removed binding only receives a new configuration after the owner enrolls it again.
     #[tokio::test]
     async fn removed_binding_can_attach_only_after_authorized_reenrollment() {
         let service = service().await;
@@ -2206,13 +2450,7 @@ mod tests {
             )
             .await
             .unwrap();
-        service
-            .execute(
-                "owner",
-                "mesh.node.delete",
-                &serde_json::to_vec(&serde_json::json!({"node_id":old.0})).unwrap(),
-                1_800_000_000,
-            )
+        member_approval::remove_member(&service, "owner", old.0, 1_800_000_000)
             .await
             .unwrap();
         assert!(

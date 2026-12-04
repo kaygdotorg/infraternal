@@ -139,6 +139,7 @@ impl PeopleRemoval {
             now,
         )
         .await?;
+        super::people::finish_command_receipt(&mut tx, command, &target, now).await?;
         let retirement = auth
             .retire_people_ca(&mut tx, &actor, &target, command.is_some(), now)
             .await?;
@@ -304,9 +305,12 @@ impl Delivery {
         let Some(job) = next else { return Ok(()) };
         let report = self.report(&job).await?;
         if let Some(report) = report {
-            sqlx::query("UPDATE people_login_cleanup SET report=? WHERE person=? AND host=? AND report IS NULL")
+            let written = sqlx::query("UPDATE people_login_cleanup SET report=? WHERE person=? AND host=? AND report IS NULL")
                 .bind(serde_json::to_string(&report)?).bind(job.person).bind(job.host)
                 .execute(&self.store.0).await?;
+            if written.rows_affected() > 0 {
+                self.store.3.publish();
+            }
         }
         Ok(())
     }

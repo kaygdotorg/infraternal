@@ -539,6 +539,15 @@ impl HostNet for MacHostNet {
         resolver.publish(records);
     }
 
+    /// Prevents completions from writing to a tunnel that is being stopped.
+    #[cfg(feature = "mesh-dns")]
+    fn retire_tunnel_dns(utun: &MacUtun) {
+        *utun
+            .tunnel_dns
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     #[cfg(feature = "mesh-dns")]
     fn stop_dns(
         integration: &mut Self::DnsIntegration,
@@ -552,9 +561,8 @@ impl HostNet for MacHostNet {
             )
             .map(|_| ());
         }
-        integration.remove()?;
         *resolver = None;
-        Ok(())
+        integration.remove()
     }
 
     /// Complete the existing synchronous macOS settings update on the worker.

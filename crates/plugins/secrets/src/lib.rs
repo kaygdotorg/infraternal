@@ -20,6 +20,30 @@ pub(crate) mod os_random;
 /// Static plugin descriptor, node-role agent implementation, and CLI action metadata.
 #[cfg(feature = "host")]
 pub mod plugin;
+/// Canonical device approval proof for credential proxy grants.
+#[cfg(feature = "credential-proxy")]
+pub mod proxy_approval;
+/// Reviewed HTTPS delivery and local acknowledgements for the credential proxy.
+#[cfg(feature = "credential-proxy")]
+pub mod proxy_http;
+/// Keeps the credential proxy bound to its assigned Linux mesh node.
+#[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+pub mod proxy_node;
+/// Live grant and short-lived program credential checks for the credential proxy.
+#[cfg(feature = "credential-proxy")]
+pub mod proxy_policy;
+/// Checked upstream reply buffering and credential echo detection.
+#[cfg(feature = "credential-proxy")]
+pub mod proxy_reply;
+/// Runs approved credential proxy requests and records their use.
+#[cfg(feature = "credential-proxy")]
+pub mod proxy_service;
+/// Authenticates the proxy TLS key pinned by the approved grant.
+#[cfg(feature = "credential-proxy")]
+pub mod proxy_tls;
+/// Private, local KDBX vault for keys used by the credential proxy.
+#[cfg(feature = "credential-proxy")]
+pub mod proxy_vault;
 /// Ciphertext-only persistent storage for explicit Secrets nodes, with conditional writes and backup/restore.
 #[cfg(feature = "host")]
 pub mod store;
@@ -31,6 +55,8 @@ pub mod stream;
 pub mod test_support;
 /// Personal vault unlock via passkey PRF, the recovery key and QR unlock.
 pub mod unlock;
+/// Account-encrypted workspace sync shared by clients and the coordinator.
+pub mod workspace;
 
 pub use auth::{TransferAction, TransferAuthError, TransferAuthority, TransferGrant};
 pub use envelope::{

@@ -20,9 +20,10 @@ desktop = ["native-streams", "remote", "dep:infraternal-plugin-desktop", "infrat
 staging-trust = []
 default = ["mesh", "proxy", "cli-plugin", "ssh", "release", "canvas", "secrets"]
 # The relay of QR unlock between signed-in browsers (#609).
-secrets = ["dep:infraternal-plugin-secrets"]
+secrets = ["dep:infraternal-plugin-secrets", "global-work"]
 canvas = ["dep:infraternal-plugin-canvas"]
 cli-plugin = []
+credential-proxy = ["remote", "mesh", "infraternal-plugin-mesh/credential-proxy", "infraternal-plugin-secrets/credential-proxy"]
 mesh = ["dep:infraternal-plugin-mesh", "infraternal-plugin-mesh/mesh-dns"]
 proxy = ["infraternal-agent/proxy"]
 # Opt-in namespace proof compiles the existing node engine in this test process.
@@ -96,6 +97,8 @@ sha2.workspace = true
 
 [dev-dependencies]
 infraternal-test-support.workspace = true
+# The owner-run D379 checker snapshots live WAL data with SQLite's backup API.
+rusqlite = { workspace = true, features = ["backup"] }
 # A real mutual-TLS relay behind the HTTPS proxy fixture.
 infraternal-plugin-relay = { path = "../plugins/relay", version = "0.1.0", features = ["test-support"] }
 # A second P-256 implementation signs test requests, so the server's OpenSSL
@@ -127,7 +130,7 @@ required-features = ["remote"]
 
 [[example]]
 name = "mesh_revocation_fixture"
-required-features = ["remote", "mesh"]
+required-features = ["mesh-transport-proof"]
 
 [[example]]
 name = "mesh_relay_https_fixture"

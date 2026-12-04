@@ -471,13 +471,17 @@ apple_check() {
     fi
 }
 
-# Hardened runtime signatures cover the CLI and both desktop components.
-apple_check "sign macOS executable or app" /usr/bin/codesign --force --options runtime --timestamp --keychain "$keychain" \
-    --sign "$identity" "$release_root/infraternal"
-apple_check "sign macOS executable or app" /usr/bin/codesign --force --options runtime --timestamp --keychain "$keychain" \
-    --sign "$identity" "$release_root/infraternal-desktop-helper"
-apple_check "sign macOS executable or app" /usr/bin/codesign --force --options runtime --timestamp --keychain "$keychain" \
-    --sign "$identity" "$release_root/InfraternalCaptureHelper.app"
+# Sign one code item with the release keychain and no entitlements.
+sign_code() {
+    apple_check "sign ${1##*/}" /usr/bin/codesign --force --options runtime --timestamp \
+        --keychain "$keychain" --sign "$identity" "$1"
+}
+
+source "$root/scripts/release/macos-capture-signing"
+sign_code "$release_root/infraternal"
+sign_code "$release_root/infraternal-desktop-helper"
+sign_capture_app "$release_root/InfraternalCaptureHelper.app" sign_code
+/usr/bin/python3 -I "$root/scripts/release/macos-verify-bundle.py" "$release_root/InfraternalCaptureHelper.app"
 
 # Submit one archive or disk image to Apple's notary service and require acceptance.
 notarize() {
@@ -488,8 +492,11 @@ notarize() {
         exit 1
     }
     notary_status="$(/usr/bin/python3 -I -c '
-import json, sys
-print(json.load(open(sys.argv[1], encoding="utf-8")).get("status", ""))
+import json, sys, uuid
+with open(sys.argv[1], encoding="utf-8") as response:
+    result = json.load(response)
+print("notarytool submission:", uuid.UUID(result["id"]), file=sys.stderr)
+print(result.get("status", ""))
 ' "$scratch/notary-response.json")"
     [[ "$notary_status" = Accepted ]] || {
         printf 'notarization was not accepted\n' >&2
@@ -550,8 +557,8 @@ apple_check "verify macOS signature" /usr/bin/codesign --verify --strict \
 if [[ "$skip_notarize" -eq 0 ]]; then
     # Gatekeeper's spctl assesses app bundles (bare Mach-O CLI binaries are
     # verified by codesign above and checked online by macOS on first launch).
-    printf 'spctl -a -vv: InfraternalCaptureHelper.app\n'
-    apple_check "assess capture app" /usr/sbin/spctl -a -vv "$release_root/InfraternalCaptureHelper.app"
+    printf 'spctl -a -vvv: InfraternalCaptureHelper.app\n'
+    apple_check "assess capture app" /usr/sbin/spctl -a -vvv "$release_root/InfraternalCaptureHelper.app"
     printf 'stapler validate: InfraternalCaptureHelper.app\n'
     apple_check "validate stapled ticket" /usr/bin/xcrun stapler validate "$release_root/InfraternalCaptureHelper.app"
 else
@@ -581,6 +588,7 @@ if [[ "$app_dmg" -eq 1 ]]; then
         --entitlements "$app_entitlements" --sign "$identity" "$app"
     printf 'codesign --verify --deep --strict: Infraternal.app\n'
     apple_check "verify macOS app" /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
+    /usr/bin/python3 -I "$root/scripts/release/macos-verify-bundle.py" "$app"
     [[ "$(team_id_of "$app")" = "$cli_team" ]] || {
         printf 'the app is signed by another team than its command\n' >&2
         exit 1

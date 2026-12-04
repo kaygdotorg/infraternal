@@ -5,13 +5,14 @@
  *
  * Each line names the device and, opened, shows the three match words its screen shows, with Review. Review opens the
  * approval page for that entry; nothing is approved from the Inbox itself. The server keeps the list and answers only a
- * person who may approve, so anyone else gets a refusal, which withdraws the lines and ends the asking. A request ends
- * after ten minutes, so a visible page asks every fifteen seconds, and at once when the tab comes back.
+ * person who may approve. The control connection reports changes and gives a fresh read on reconnect.
+ * A waiting device disappears when its ten-minute request expires.
  */
 import { deviceIcon } from "../../../../packages/ui/src/settings-panels";
 import type { InboxItem } from "../../../../packages/ui/src/inbox";
 import type { CoreScreen } from "../core-screen";
 import { existingInbox, inboxFor } from "./inbox-host";
+import { inboxRefresh, type InboxChanges } from "./inbox-refresh";
 
 /** One waiting phone or tablet, as the server lists it. */
 export interface WaitingDevice {
@@ -21,6 +22,8 @@ export interface WaitingDevice {
   name: string;
   /** The words its screen shows. */
   match_words: string[];
+  /** Seconds remaining at the server, for the one-shot expiry deadline. */
+  expires_in: number;
 }
 
 /** The one call the Inbox needs; the product talks to the server, the test double to a list in memory. */
@@ -40,6 +43,8 @@ function isWaitingDevice(value: unknown): value is WaitingDevice {
   const device = value as Partial<WaitingDevice> | null;
   return typeof device?.request === "string" && /^[A-Za-z0-9_-]{43}$/.test(device.request)
     && typeof device.name === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(device.name)
+    && typeof device.expires_in === "number" && Number.isInteger(device.expires_in)
+    && device.expires_in > 0 && device.expires_in <= 600
     && Array.isArray(device.match_words) && device.match_words.length === 3
     && device.match_words.every((word) => typeof word === "string" && /^[a-z]{3,8}$/.test(word));
 }
@@ -55,11 +60,6 @@ export function serverDevicesWaiting(): DevicesWaitingService {
     },
   };
 }
-
-/** How often a visible page asks again. A person is holding the device, so the line should appear soon after it asks. */
-const POLL_MS = 15_000;
-/** The first ask waits for the first screen to paint. */
-const FIRST_MS = 1500;
 
 /** The Inbox item of one waiting device. */
 export function waitingDeviceItem(device: WaitingDevice, review: (device: WaitingDevice) => void): InboxItem {
@@ -89,36 +89,50 @@ export interface DevicesWaitingInbox {
   dispose(): void;
 }
 
-/** Start the Inbox source: the first ask after the first paint, then on tab returns and a timer. */
-export function createDevicesWaitingInbox(core: CoreScreen, service: DevicesWaitingService, review: (device: WaitingDevice) => void = openApproval): DevicesWaitingInbox {
+/** Read on change hints and drop requests at their next expiry without a recurring read. */
+export function createDevicesWaitingInbox(core: CoreScreen, service: DevicesWaitingService, review: (device: WaitingDevice) => void = openApproval, subscribe?: InboxChanges): DevicesWaitingInbox {
   let stopped = false;
   let disposed = false;
-  let running: Promise<void> | undefined;
+  let expiry: number | undefined;
+  let waiting: Array<{ device: WaitingDevice; at: number }> = [];
   const publish = (devices: readonly WaitingDevice[]): void => {
     const items = devices.map((device) => waitingDeviceItem(device, review));
     const inbox = items.length ? inboxFor(core) : existingInbox(core);
     inbox?.set("devices-waiting", items);
   };
-  const refresh = (): Promise<void> => running ??= (async () => {
+  // The server lists the newest requests first. Any row omitted by the list cap is at least as old
+  // as the rows we received, so expiring a shown row does not expose an older still-live request.
+  const publishLive = (): void => {
+    window.clearTimeout(expiry);
+    const now = performance.now();
+    waiting = waiting.filter(({ at }) => at > now);
+    publish(waiting.map(({ device }) => device));
+    expiry = waiting.length
+      ? window.setTimeout(publishLive, Math.ceil(Math.min(...waiting.map(({ at }) => at)) - now))
+      : undefined;
+  };
+  const reads = inboxRefresh(async () => {
     if (stopped || disposed) return;
     try {
       const devices = await service.list();
-      if (!disposed) publish(devices);
+      if (disposed) return;
+      const now = performance.now();
+      waiting = devices.map((device) => ({ device, at: now + device.expires_in * 1000 }));
+      publishLive();
     } catch (error) {
-      // Not theirs to approve, or no session: asking again cannot change that. Anything else is a network or server
-      // hiccup: keep what is shown and ask again later.
-      if (error instanceof DevicesWaitingError && (error.status === 401 || error.status === 403) && !disposed) { stopped = true; publish([]); }
+      if (disposed) return;
+      // The next hint or retry can restore a failed read. A refusal withdraws the list for this reader.
+      if (!(error instanceof DevicesWaitingError) || (error.status !== 401 && error.status !== 403)) throw error;
+      stopped = true;
+      waiting = []; publishLive();
     }
-  })().finally(() => { running = undefined; });
-  const askIfVisible = (): void => { if (document.visibilityState === "visible") void refresh(); };
-  const first = window.setTimeout(askIfVisible, FIRST_MS);
-  const poll = window.setInterval(askIfVisible, POLL_MS);
-  document.addEventListener("visibilitychange", askIfVisible);
+  }, subscribe);
   return {
-    refresh,
+    refresh: reads.refresh,
     dispose() {
-      disposed = true; window.clearTimeout(first); window.clearInterval(poll);
-      document.removeEventListener("visibilitychange", askIfVisible);
+      disposed = true;
+      reads.dispose();
+      window.clearTimeout(expiry);
       existingInbox(core)?.set("devices-waiting", []);
     },
   };

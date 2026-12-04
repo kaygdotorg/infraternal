@@ -370,6 +370,10 @@ fn recording_worker_with_replace_hook(
                 | WorkerCommand::SetRelayRouteMtu { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
+                #[cfg(feature = "mesh-dns")]
+                WorkerCommand::RefreshDns(reply) => {
+                    let _ = reply.send(Ok(()));
+                }
                 #[cfg(feature = "relay")]
                 WorkerCommand::MoveDirect {
                     moved, answered, ..

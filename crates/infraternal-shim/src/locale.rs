@@ -90,8 +90,7 @@ fn system_locale_files() -> Vec<String> {
         .lines()
         .next()
         .and_then(macos_locale_to_posix)
-        .map(|locale| vec![format!("LANG={locale}")])
-        .unwrap_or_default()
+        .map_or_default(|locale| vec![format!("LANG={locale}")])
 }
 
 /// Other platforms have no locale configuration to read.

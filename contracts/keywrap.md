@@ -107,8 +107,10 @@ Argon2 work at two simultaneous calls; exhausted capacity fails closed.
 | device-approve-finish | `{code,ceremony,proof}` + the same session | `{ok:true}`; one tap approves exactly this request, once (#263) |
 | device-redeem | `{token:poll_token}` | `{api_key}` once |
 | api-list | `{after?}` + live unlocked session | Up to 64 active keys with device, scopes, nonsecret ID and expiry, plus `next_cursor` when there are more |
-| security-settings | `{}` + live owner session | `{api_key_lifetime_days}` |
+| security-settings | `{}` + live owner session | `{api_key_lifetime_days, admin_window_minutes}` |
 | security-settings-update | `{api_key_lifetime_days: integer 1..365}` + owner session tapped for `security.settings` with this value | saved `{api_key_lifetime_days}` |
+| security-settings-update | `{admin_window_minutes: integer 5..1440}` + owner session tapped for `security.admin-window` with this value | saved `{admin_window_minutes}` |
+| admin-window-cli-read | `{}` + live owner key scoped to `security:admin-window` | `{admin_window_minutes}` |
 | api-revoke | `{id,dry_run:true}` + live unlocked session | Name and effect, plus a 120-second receipt for this session and key ID |
 | api-revoke | `{id,dry_run:false,review_token}` + same live session | Named key is permanently inactive. Returns key ID and whether this request revoked it |
 | logout | `{}` + session | revoked session and expired cookie |
@@ -129,12 +131,16 @@ cookie-authenticated HTTP action refreshes the name and expiry from that row.
 The server selects by login sequence, then expiry, never by Cookie-header order.
 Older fixed-name cookies are accepted only during migration and retired on a
 successful authenticated response. The client calls `session` on app resume to
-check validity. A sign-in tap opens the 15-minute admin window (D333). Server
-action adapters call `Auth::fresh_session` to enforce it without duplicating policy.
+check validity. A sign-in or renewal tap opens the admin window (D333, D423).
+It defaults to 60 minutes and each check reads the current server setting.
+Ordinary use can renew the session itself. The admin window still counts from the last
+passkey tap. Shortening it applies immediately to open sessions. The owner confirms
+every change with a passkey and each saved change records the actor and both values.
 
 Per-action taps (D333, D336) are bound to the one action shown on screen. The browser signs in
 again with `login-start {user_id?, action}`, where `action` is one of `{"kind":"passkey.add"}`,
-`{"kind":"recovery.rotate"}` or `{"kind":"security.settings","api_key_lifetime_days":n}`. An
+`{"kind":"recovery.rotate"}` or `{"kind":"security.settings","api_key_lifetime_days":n}` or
+`{"kind":"security.admin-window","admin_window_minutes":n}`. An
 unknown kind, an extra field or an out-of-range value is `400`. The server keeps a
 domain-separated digest of the action and its parameters on the ceremony, and `login-finish`
 writes it on the new session. The matching change spends it once in its own writer
@@ -148,6 +154,15 @@ role changes use their own operation-bound ceremonies (`contracts/remote.md`). C
 never establish a fresh browser session. Initial scopes are `hosts:read`,
 `terminal:connect`, `actions:dry-run`; destructive MCP execution is not granted
 by this lane. Action adapters must require the separate dry-run contract [28].
+
+An owner key with `security:admin-window` can send
+`{"admin_window_minutes":n}` to `/auth/admin-window-cli-update`. Valid requests
+answer HTTP 428 with a typed `approval_needed` event and a link to review
+the exact duration. The request and its result are audited. The policy and
+its change audit are written together only when the owner approves. The same
+key reads the result at `/auth/admin-window-cli-result` with `{token:request_id}`.
+Set `wait:true` to wait for a change. A refused or expired request has a receipt
+and leaves the policy in place.
 
 Ceremonies expire in five minutes and are consumed before validation, including
 failed validation. Retries start a new ceremony. Challenges stay on the server;

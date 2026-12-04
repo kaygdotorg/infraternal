@@ -65,12 +65,53 @@ async fn upgrade(pool: &SqlitePool) {
     );
 }
 
+/// An HTTPS loopback origin can specify the default port explicitly.
 #[tokio::test]
 async fn loopback_https_origin_with_explicit_port_initializes_auth() {
     let pool = database().await;
     Auth::new(pool, "localhost", "https://localhost:443")
         .await
         .unwrap();
+}
+
+/// Startup upgrades a WAL database on the D379 writer and refuses a changed checksum there.
+#[tokio::test]
+async fn wal_startup_migrates_on_the_shared_writer() {
+    let folder = infraternal_test_support::SocketTempDir::new("migration.sqlite").unwrap();
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(folder.join("migration.sqlite"))
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .foreign_keys(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(options)
+        .await
+        .unwrap();
+    history(&pool, true).await;
+    let auth = Auth::new(pool.clone(), "localhost", "https://localhost")
+        .await
+        .unwrap();
+    assert!(auth.database().is_some());
+    let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        usize::try_from(recorded).unwrap(),
+        migration_compat::RUNNER_MIGRATIONS.len()
+    );
+    auth.close_database().await;
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = zeroblob(48) WHERE version = 22")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        Auth::new(pool.clone(), "localhost", "https://localhost").await,
+        Err(Error::DatabaseMigration(infraternal_db::Error::Migrate(
+            infraternal_db::migrate::MigrateError::VersionMismatch(22)
+        )))
+    ));
+    pool.close().await;
 }
 
 #[tokio::test]

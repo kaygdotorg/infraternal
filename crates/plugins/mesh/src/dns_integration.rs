@@ -14,17 +14,40 @@ use std::{
 use std::{
     fmt::Write as _,
     fs::{File, OpenOptions},
-    io::Write as _,
+    io::{Read as _, Write as _},
+    net::Ipv4Addr,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::PathBuf,
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
 };
-use std::{fs, io, net::Ipv4Addr, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    fs, io,
+    os::unix::fs::MetadataExt,
+    path::Path,
+    sync::{OnceLock, RwLock},
+};
 
 /// Identifies resolver files owned by the infraternal agent on macOS.
 #[cfg(any(target_os = "macos", test))]
 const MACOS_MARKER: &str = "# Managed by infraternal agent.";
+
+/// Test-only counter of `Node::refresh_dns` invocations on Linux (#580).
+#[cfg(all(test, feature = "relay", target_os = "linux"))]
+static LINUX_DNS_REFRESH_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Records one `Node::refresh_dns` call in Linux unit tests (#580).
+#[cfg(all(test, feature = "relay", target_os = "linux"))]
+pub(crate) fn note_dns_refresh() {
+    LINUX_DNS_REFRESH_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns the number of `Node::refresh_dns` calls recorded in Linux unit tests (#580).
+#[cfg(all(test, feature = "relay", target_os = "linux"))]
+pub(crate) fn linux_dns_refresh_count() -> usize {
+    LINUX_DNS_REFRESH_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// The only directory used for per-suffix resolver files on macOS.
 #[cfg(target_os = "macos")]
 const MACOS_RESOLVER_DIRECTORY: &str = "/etc/resolver";
@@ -79,6 +102,248 @@ const NETWORKMANAGER_MESH_DNS_MARKER: &str = "# Managed by infraternal agent.";
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 static NEXT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
+/// Host names the agent needs to reach its server or relays (#580).
+///
+/// Split DNS on both macOS (`/etc/resolver/<suffix>`) and Linux (`systemd-resolved` `~<suffix>`,
+/// `NetworkManager` `server=/<suffix>/...`) captures the apex `<suffix>` as well as `*.<suffix>`.
+/// Exact protected names forward using the host DNS policy. Installing a strict parent
+/// of the coordinator is refused because it would capture unrelated names.
+#[derive(Default)]
+struct ProtectedHosts {
+    /// Host names extracted from the server's public origin, TLS server name, and endpoint.
+    server: Vec<String>,
+    /// Host names listed in the node's saved or coordinator-pushed relay list.
+    relays: Vec<String>,
+}
+
+/// Process-wide registry of exact forwarding names and coordinator suffix guards (#580).
+static PROTECTED_HOSTS: OnceLock<RwLock<ProtectedHosts>> = OnceLock::new();
+
+/// Accesses the process-wide protected-hosts lock.
+fn protected_hosts_lock() -> &'static RwLock<ProtectedHosts> {
+    PROTECTED_HOSTS.get_or_init(|| RwLock::new(ProtectedHosts::default()))
+}
+
+/// Normalises a DNS host name for suffix matching: lowercase ASCII/punycode, trimmed, no
+/// trailing dot.
+///
+/// Uses [`url::Host::parse`] so Unicode IDNs (such as `münchen.example`) match their ASCII
+/// punycode suffixes (`xn--mnchen-3ya.example`). Returns `None` for empty strings, IP literals,
+/// or strings that cannot be parsed as a DNS domain.
+pub(crate) fn normalise_host_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty()
+        || trimmed.parse::<std::net::IpAddr>().is_ok()
+        || trimmed
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || matches!(byte, b'/' | b':'))
+    {
+        return None;
+    }
+    match url::Host::parse(trimmed).ok()? {
+        url::Host::Domain(domain) => {
+            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+            (!domain.is_empty()).then_some(domain)
+        }
+        url::Host::Ipv4(_) | url::Host::Ipv6(_) => None,
+    }
+}
+
+/// Extracts a normalised DNS host name from a URL origin, `host:port`, or bare host name.
+///
+/// IP addresses (IPv4 or bracketed IPv6) return `None` because host split DNS only routes DNS
+/// names and never intercepts raw IP literals.
+pub(crate) fn host_name_from_endpoint(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        let parsed = url::Url::parse(trimmed).ok()?;
+        return match parsed.host()? {
+            url::Host::Domain(domain) => normalise_host_name(domain),
+            url::Host::Ipv4(_) | url::Host::Ipv6(_) => None,
+        };
+    }
+    if trimmed.starts_with('[') {
+        return None;
+    }
+    let host = match trimmed.split_once(':') {
+        Some((host, rest)) if !rest.contains(':') => host,
+        _ => trimmed,
+    };
+    normalise_host_name(host)
+}
+
+/// Normalises, deduplicates, and sorts a list of endpoint strings into DNS host names.
+fn collect_protected_hosts<I, S>(endpoints: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut hosts: Vec<String> = endpoints
+        .into_iter()
+        .filter_map(|endpoint| host_name_from_endpoint(endpoint.as_ref()))
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
+/// Records the server host names (from public origin, TLS server name, and direct endpoint)
+/// that host split DNS must keep resolving publicly (#580).
+pub fn set_protected_server_hosts<I, S>(endpoints: I)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let hosts = collect_protected_hosts(endpoints);
+    {
+        let mut guard = protected_hosts_lock()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.server = hosts;
+    }
+    sync_protected_hosts();
+}
+
+/// Records the relay host names from the node's relay list that host split DNS must keep
+/// resolving publicly (#580).
+#[cfg(feature = "relay")]
+pub(crate) fn set_protected_relay_hosts<I, S>(hosts: I)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let hosts = collect_protected_hosts(hosts);
+    {
+        let mut guard = protected_hosts_lock()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.relays = hosts;
+    }
+    sync_protected_hosts();
+}
+
+/// Updates the socket and tunnel forwarding names and their coordinator suffix guard.
+fn sync_protected_hosts() {
+    let hosts = protected_dns_hosts();
+    infraternal_mesh_node::upstream_dns::set_protected_hosts(hosts, protected_server_hosts());
+}
+
+/// Returns only the server host names whose strict parent domains must be refused as split-DNS
+/// suffixes (D165, #580).
+pub(crate) fn protected_server_hosts() -> Vec<String> {
+    protected_hosts_lock()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .server
+        .clone()
+}
+
+/// Returns all server and relay host names that must keep resolving through upstream DNS (#580).
+pub(crate) fn protected_dns_hosts() -> Vec<String> {
+    let guard = protected_hosts_lock()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut hosts = Vec::with_capacity(guard.server.len() + guard.relays.len());
+    hosts.extend(guard.server.iter().cloned());
+    hosts.extend(guard.relays.iter().cloned());
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
+/// Reports whether `suffix` is a strict parent domain of `host` (e.g. `kayg.org` or
+/// `ssh.kayg.org` for `test.ssh.kayg.org`), respecting label boundaries (#580).
+///
+/// Under D165 (owner decision 2026-12-02), a suffix equal to the server's own name
+/// (`test.ssh.kayg.org`) is allowed because our resolver forwards exact protected names and
+/// unknown public names to the host's saved upstream resolvers. A strict parent domain captures
+/// too much of the public namespace and remains refused.
+pub(crate) fn suffix_is_strict_parent_of_host(suffix: &str, host: &str) -> bool {
+    let (Some(suffix), Some(host)) = (normalise_host_name(suffix), normalise_host_name(host))
+    else {
+        return false;
+    };
+    host.strip_suffix(suffix.as_str())
+        .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// Splits `suffixes` into `(allowed, refused)` against `protected_server_hosts`.
+///
+/// Only a suffix that is a strict parent domain of a protected server host is placed in `refused`.
+pub(crate) fn partition_safe_suffixes(
+    suffixes: &[String],
+    protected_server_hosts: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut allowed = Vec::with_capacity(suffixes.len());
+    let mut refused = Vec::new();
+    for suffix in suffixes {
+        if protected_server_hosts
+            .iter()
+            .any(|host| suffix_is_strict_parent_of_host(suffix, host))
+        {
+            refused.push(suffix.clone());
+        } else {
+            allowed.push(suffix.clone());
+        }
+    }
+    (allowed, refused)
+}
+
+/// Refuses `suffixes` if any suffix is a strict parent domain of a server host in
+/// `protected_server_hosts`.
+///
+/// # Errors
+/// Returns `InvalidInput` naming the refused suffixes when any suffix is a strict parent.
+pub(crate) fn refuse_capturing_suffixes(
+    suffixes: &[String],
+    protected_server_hosts: &[String],
+) -> io::Result<()> {
+    let (_, refused) = partition_safe_suffixes(suffixes, protected_server_hosts);
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "refused mesh DNS suffix(es) that are parent domains of the server host name: {}",
+            refused.join(", ")
+        ),
+    ))
+}
+
+/// Selects the suffixes from `suffixes` that are safe to install in the host resolver.
+///
+/// Suffixes that are strict parent domains of a server host in `protected_server_hosts` are
+/// refused and logged. If no safe suffix remains, returns `InvalidInput` so the caller removes
+/// stale resolver state instead of installing an overly broad route.
+/// # Errors
+/// Returns `InvalidInput` when every suffix in `suffixes` is refused.
+pub(crate) fn resolve_safe_suffixes(
+    suffixes: &[String],
+    protected_server_hosts: &[String],
+) -> io::Result<Vec<String>> {
+    let (allowed, refused) = partition_safe_suffixes(suffixes, protected_server_hosts);
+    if !refused.is_empty() {
+        tracing::warn!(
+            refused = ?refused,
+            "refusing mesh DNS suffixes that are parent domains of the server host name"
+        );
+    }
+    if allowed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refused mesh DNS suffix(es) that are parent domains of the server host name: {}",
+                refused.join(", ")
+            ),
+        ));
+    }
+    Ok(allowed)
+}
+
 /// Owns just the mesh suffix routes installed in the host resolver.
 ///
 /// Linux prefers a per-link systemd-resolved route, then `NetworkManager`'s
@@ -96,7 +361,19 @@ pub struct DnsIntegration {
     linux: Option<LinuxInstall>,
     /// Suffixes and address currently represented by the Mac resolver files.
     #[cfg(target_os = "macos")]
-    macos: Option<MacosInstall>,
+    macos: MacosDns,
+}
+
+/// Resolver state kept across failed macOS route and file operations.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct MacosDns {
+    /// The last committed install.
+    installed: Option<MacosInstall>,
+    /// Routes still owned by this process that need to be withdrawn.
+    pending_routes: Vec<(String, std::net::Ipv6Addr)>,
+    /// Files or a route may need repair before a cached install can be reused.
+    dirty: bool,
 }
 
 /// The Linux DNS mechanism currently owning the mesh suffix route.
@@ -153,13 +430,150 @@ struct LinuxInstall {
     hosts_block: String,
 }
 
-/// The input needed to update or remove this node's Mac resolver files.
-#[cfg(target_os = "macos")]
+/// The input needed to update or remove this node's Mac resolver files and tunnel DNS route.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct MacosInstall {
-    /// The local mesh DNS server used by each suffix file.
-    address: Ipv4Addr,
-    /// The default and optional custom suffixes represented by files.
+    /// The utun interface that carries packets to [`Self::address`].
+    interface: String,
+    /// The in-tunnel mesh DNS resolver address (`fd<id>:ffff::53`) written to `/etc/resolver`.
+    address: std::net::Ipv6Addr,
+    /// The safe suffixes represented by managed files in `/etc/resolver`.
     suffixes: Vec<String>,
+}
+
+/// Host route, resolver-file, and cache-refresh hooks used by [`configure_macos_with`].
+#[cfg(any(target_os = "macos", test))]
+struct MacosResolverOps<IR, RR, WF, RF, R> {
+    /// Installs the host route, replacing an exact old route only on its previous interface.
+    install_route: IR,
+    /// Removes a previously installed `/128` IPv6 host route.
+    remove_route: RR,
+    /// Writes the managed `/etc/resolver/<suffix>` files and removes stale managed files.
+    write_files: WF,
+    /// Removes all managed `/etc/resolver` files; `true` forces a resolver refresh even when none existed.
+    remove_files: RF,
+    /// Signals `mDNSResponder` to reload `/etc/resolver`.
+    refresh_resolver: R,
+}
+
+/// Removes obsolete routes by ownership and keeps a failed removal for the next event.
+#[cfg(any(target_os = "macos", test))]
+fn retry_macos_routes(
+    pending: &mut Vec<(String, std::net::Ipv6Addr)>,
+    mut remove: impl FnMut(&str, std::net::Ipv6Addr) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut result = Ok(());
+    pending.retain(|(interface, address)| match remove(interface, *address) {
+        Ok(()) => false,
+        Err(error) => {
+            result = Err(error);
+            true
+        }
+    });
+    result
+}
+
+/// Installs the route and files as one update. The old route is restored before
+/// the old files when a replacement used the same IPv6 address.
+#[cfg(any(target_os = "macos", test))]
+fn configure_macos_with<IR, RR, WF, RF, R>(
+    state: &mut MacosDns,
+    interface: &str,
+    resolver: std::net::Ipv6Addr,
+    suffixes: &[String],
+    mut ops: MacosResolverOps<IR, RR, WF, RF, R>,
+) -> io::Result<()>
+where
+    IR: FnMut(&str, std::net::Ipv6Addr, Option<&str>) -> io::Result<()>,
+    RR: FnMut(&str, std::net::Ipv6Addr) -> io::Result<()>,
+    WF: FnMut(std::net::Ipv6Addr, &[String]) -> io::Result<()>,
+    RF: FnMut(bool) -> io::Result<()>,
+    R: FnMut() -> io::Result<()>,
+{
+    let cleanup = retry_macos_routes(&mut state.pending_routes, &mut ops.remove_route);
+    let previous = state.installed.as_ref();
+    let same_address = previous.is_some_and(|old| old.address == resolver);
+    let same_route = same_address && previous.is_some_and(|old| old.interface == interface);
+    if !state.dirty && same_route && previous.is_some_and(|old| old.suffixes == suffixes) {
+        if let Err(error) = cleanup {
+            tracing::warn!("macOS mesh DNS old route cleanup will be retried: {error}");
+        }
+        return Ok(());
+    }
+    // A failed removal on this address must not later delete its replacement.
+    if state
+        .pending_routes
+        .iter()
+        .any(|(_, address)| *address == resolver)
+    {
+        return cleanup;
+    }
+    let previous_interface = previous
+        .filter(|_| same_address)
+        .map(|old| old.interface.as_str());
+    let applied = (ops.install_route)(interface, resolver, previous_interface)
+        .and_then(|()| (ops.write_files)(resolver, suffixes))
+        .and_then(|()| (ops.refresh_resolver)());
+    if let Err(error) = applied {
+        let restore_route = if let Some(old) = previous.filter(|_| same_address) {
+            let restored = (ops.install_route)(&old.interface, old.address, Some(interface));
+            if restored.is_err() {
+                state.pending_routes.push((interface.to_owned(), resolver));
+            }
+            restored
+        } else {
+            let result = (ops.remove_route)(interface, resolver);
+            if result.is_err() {
+                state.pending_routes.push((interface.to_owned(), resolver));
+            }
+            let previous_route = previous.map_or(Ok(()), |old| {
+                (ops.install_route)(&old.interface, old.address, Some(&old.interface))
+            });
+            result.and(previous_route)
+        };
+        let restore_files = if let Some(old) = previous {
+            (ops.write_files)(old.address, &old.suffixes).and_then(|()| (ops.refresh_resolver)())
+        } else {
+            (ops.remove_files)(false)
+        };
+        state.dirty = restore_route.is_err() || restore_files.is_err();
+        return Err(error);
+    }
+    if let Some(old) = state
+        .installed
+        .replace(MacosInstall {
+            interface: interface.to_owned(),
+            address: resolver,
+            suffixes: suffixes.to_vec(),
+        })
+        .filter(|_| !same_address)
+        && let Err(error) = (ops.remove_route)(&old.interface, old.address)
+    {
+        state.pending_routes.push((old.interface, old.address));
+        // The new install is already active. Retain the old route for
+        // cleanup without making the tunnel keep serving the retired snapshot.
+        tracing::warn!("macOS mesh DNS old route cleanup will be retried: {error}");
+    }
+    state.dirty = false;
+    Ok(())
+}
+
+/// Removes files and all owned routes, keeping failed cleanup work for retry.
+#[cfg(any(target_os = "macos", test))]
+fn remove_macos_with(
+    state: &mut MacosDns,
+    mut remove_files: impl FnMut(bool) -> io::Result<()>,
+    remove_route: impl FnMut(&str, std::net::Ipv6Addr) -> io::Result<()>,
+) -> io::Result<()> {
+    let previous = state.installed.take();
+    let files_result = remove_files(previous.is_some() || state.dirty);
+    state.dirty = files_result.is_err();
+    if let Some(old) = previous {
+        state.pending_routes.push((old.interface, old.address));
+    }
+    let route_result = retry_macos_routes(&mut state.pending_routes, remove_route);
+    files_result.and(route_result)
 }
 
 /// Mesh DNS status shared with the node engine.
@@ -218,8 +632,7 @@ impl DnsIntegration {
                 LinuxMode::Hosts => (
                     "hosts",
                     format!(
-                        "names listed in {HOSTS_PATH} (exact names only; no systemd-resolved or \
-                         NetworkManager dnsmasq to route {})",
+                        "exact names for {} are listed in {HOSTS_PATH}. The host resolver keeps its DNS routing",
                         install.suffixes.join(", ")
                     ),
                 ),
@@ -232,14 +645,14 @@ impl DnsIntegration {
             };
         }
         #[cfg(target_os = "macos")]
-        if let Some(install) = &self.macos {
+        if let Some(install) = &self.macos.installed {
             return DnsState {
                 mode: "resolver-files",
                 detail: format!(
-                    "/etc/resolver files send {} to {}:{}",
+                    "/etc/resolver files send {} to [{}]:{}",
                     install.suffixes.join(", "),
                     install.address,
-                    crate::dns::DNS_PORT
+                    crate::tunnel_dns::PORT
                 ),
                 suffixes: install.suffixes.clone(),
                 search,
@@ -272,50 +685,133 @@ impl DnsIntegration {
     /// mesh peers and leaves system resolver files untouched.
     /// # Errors
     /// Returns resolver discovery or setup failures, malformed DNS data, or failed owned-file updates.
+    #[cfg(target_os = "linux")]
     pub(crate) fn configure(
         &mut self,
         interface: &str,
         records: &Records,
         effective_uid: u32,
+        strict: bool,
     ) -> io::Result<()> {
-        let result = self.configure_inner(interface, records, effective_uid);
+        let protected = protected_server_hosts();
+        let result = self
+            .configure_inner(interface, records, effective_uid, &protected)
+            .and_then(|()| {
+                if strict {
+                    self.verify_hosts_for_lookup(effective_uid)
+                } else {
+                    Ok(())
+                }
+            });
         self.last_error = result.as_ref().err().map(ToString::to_string);
         result
     }
 
+    /// Verifies the real hosts file before native relay lookup, repairing a restored old block.
+    #[cfg(target_os = "linux")]
+    fn verify_hosts_for_lookup(&self, effective_uid: u32) -> io::Result<()> {
+        let path = Path::new(HOSTS_PATH);
+        if effective_uid == 0 {
+            let expected = self
+                .linux
+                .as_ref()
+                .filter(|install| install.mode == LinuxMode::Hosts)
+                .map_or("", |install| install.hosts_block.as_str());
+            return write_hosts_block(path, expected, 0);
+        }
+        let mut file = match open_owned_hosts_file(path, 0) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let mut actual = String::new();
+        file.read_to_string(&mut actual)?;
+        if splice_hosts_block(&actual, "")? == actual {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "an owned mesh hosts block requires root to check or remove",
+            ))
+        }
+    }
+
     /// Does the work of [`Self::configure`]; the wrapper keeps the status error current.
+    #[cfg(target_os = "linux")]
     fn configure_inner(
         &mut self,
         interface: &str,
         records: &Records,
         effective_uid: u32,
+        protected: &[String],
     ) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
         if effective_uid != 0 {
             self.unprivileged = true;
             return Ok(());
         }
-        #[cfg(target_os = "macos")]
+        self.unprivileged = false;
+        let suffixes = match resolve_safe_suffixes(records.suffixes(), protected) {
+            Ok(suffixes) => suffixes,
+            Err(error) => {
+                let _ = self.remove();
+                return Err(error);
+            }
+        };
+        self.configure_linux(interface, records, &suffixes)
+    }
+
+    /// Applies the accepted DNS snapshot for macOS root mode using the in-tunnel resolver (#580).
+    ///
+    /// macOS routes packets to a utun's own mesh address back into the utun rather than delivering
+    /// them to a local socket. Root mode therefore uses the same in-tunnel IPv6 resolver address
+    /// (`fd<id>:ffff::53`, port 53) as user mode, installs a `/128` host route for it on `interface`,
+    /// and writes `/etc/resolver` files only for safe suffixes. Exact protected names
+    /// forward through the tunnel. Strict parents of the coordinator are refused.
+    /// # Errors
+    /// Reports unsafe resolver paths, refused suffix sets, route setup failures, or failed writes.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn configure_macos_tunnel(
+        &mut self,
+        interface: &str,
+        resolver: std::net::Ipv6Addr,
+        records: &Records,
+        effective_uid: u32,
+    ) -> io::Result<()> {
+        let protected = protected_server_hosts();
+        let result = self.configure_macos_tunnel_inner(
+            interface,
+            resolver,
+            records,
+            effective_uid,
+            &protected,
+        );
+        self.last_error = result.as_ref().err().map(ToString::to_string);
+        result
+    }
+
+    /// Does the work of [`Self::configure_macos_tunnel`]; the wrapper keeps the status error current.
+    #[cfg(target_os = "macos")]
+    fn configure_macos_tunnel_inner(
+        &mut self,
+        interface: &str,
+        resolver: std::net::Ipv6Addr,
+        records: &Records,
+        effective_uid: u32,
+        protected: &[String],
+    ) -> io::Result<()> {
         if !macos_resolver_write_allowed(effective_uid) {
             self.unprivileged = true;
             return Ok(());
         }
         self.unprivileged = false;
-        #[cfg(target_os = "macos")]
-        let _ = interface;
-        #[cfg(target_os = "macos")]
-        let address = records.local_address();
-        #[cfg(target_os = "macos")]
-        let suffixes = records.suffixes();
-        #[cfg(target_os = "linux")]
-        {
-            self.configure_linux(interface, records)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = interface;
-            self.configure_macos(address, suffixes)
-        }
+        let suffixes = match resolve_safe_suffixes(records.suffixes(), protected) {
+            Ok(suffixes) => suffixes,
+            Err(error) => {
+                let _ = self.remove();
+                return Err(error);
+            }
+        };
+        self.configure_macos(interface, resolver, &suffixes)
     }
 
     /// Removes the routes and files owned by this integration.
@@ -339,9 +835,11 @@ impl DnsIntegration {
         }
         #[cfg(target_os = "macos")]
         if current_process_is_root() {
-            let had_install = self.macos.is_some();
-            remove_macos_files(had_install)?;
-            self.macos = None;
+            remove_macos_with(
+                &mut self.macos,
+                remove_macos_files,
+                remove_macos_resolver_route,
+            )?;
         }
         Ok(())
     }
@@ -350,20 +848,28 @@ impl DnsIntegration {
     /// `NetworkManager` uses its DNS plugin and never reapplies the mesh interface.
     /// Only a successful install is retained, so the next snapshot retries after a failed attempt.
     #[cfg(target_os = "linux")]
-    fn configure_linux(&mut self, interface: &str, records: &Records) -> io::Result<()> {
+    fn configure_linux(
+        &mut self,
+        interface: &str,
+        records: &Records,
+        suffixes: &[String],
+    ) -> io::Result<()> {
         // Every Linux mechanism below changes host-wide state (resolved's links, NetworkManager's
         // drop-ins, /etc/hosts). A node whose thread runs in another network namespace shares
         // none of that host's links, so it must leave the host resolver alone (#584).
         in_host_network_namespace()?;
+        refuse_capturing_suffixes(suffixes, &protected_server_hosts())?;
         let address = records.local_address();
-        let suffixes = records.suffixes();
         let search = search_domain_requested();
+        let protected = protected_dns_hosts();
+        let exact_names = needs_exact_hosts(suffixes, &protected);
         // Names change with every snapshot, so the hosts block is rewritten whenever it differs.
         if let Some(current) = self.linux.as_mut()
             && current.mode == LinuxMode::Hosts
             && current.valid
+            && needs_exact_hosts(&current.suffixes, &protected) == exact_names
         {
-            let block = render_hosts_block(records);
+            let block = render_hosts_block(records, suffixes);
             if block != current.hosts_block || current.suffixes != suffixes {
                 current.valid = false;
                 write_hosts_block(Path::new(HOSTS_PATH), &block, 0)?;
@@ -374,6 +880,7 @@ impl DnsIntegration {
             return Ok(());
         }
         if let Some(current) = self.linux.as_mut()
+            && !exact_names
             && current.interface == interface
             && current.address == address
             && current.suffixes == suffixes
@@ -429,6 +936,15 @@ impl DnsIntegration {
                 false
             }
         };
+        if exact_names {
+            // The native resolver can combine default links and VPN routing policy. A
+            // public suffix on the mesh listener would intercept that choice.
+            if resolved_available && let Ok(program) = &resolvectl {
+                let ifindex = resolved_link(interface)?;
+                run_commands(program, &[vec!["revert".to_owned(), ifindex.to_string()]])?;
+            }
+            return self.install_exact_hosts(interface, records, suffixes, search);
+        }
         let nmcli = trusted_program("nmcli", NMCLI_PATHS);
         if let Err(error) = &nmcli {
             failures.push(error.to_string());
@@ -462,31 +978,14 @@ impl DnsIntegration {
         let mode = select_linux_mode(resolved_available, nm_support);
 
         if mode.is_none() {
-            // Neither resolver can route one suffix (for example NetBird owns resolv.conf and
-            // systemd-resolved is off). Name the mesh hosts in a marked /etc/hosts block rather
-            // than touching another tool's resolver files.
-            let block = render_hosts_block(records);
-            return match write_hosts_block(Path::new(HOSTS_PATH), &block, 0) {
-                Ok(()) => {
-                    self.linux = Some(LinuxInstall {
-                        valid: true,
-                        interface: interface.to_owned(),
-                        ifindex: None,
-                        mode: LinuxMode::Hosts,
-                        address,
-                        suffixes: suffixes.to_vec(),
-                        search,
-                        hosts_block: block,
-                    });
-                    Ok(())
-                }
-                Err(error) => {
+            return self
+                .install_exact_hosts(interface, records, suffixes, search)
+                .map_err(|error| {
                     failures.push(format!(
                         "could not list mesh names in {HOSTS_PATH}: {error}"
                     ));
-                    Err(resolver_setup_error(&failures))
-                }
-            };
+                    resolver_setup_error(&failures)
+                });
         }
         // A previous process may have left a hosts block; the chosen resolver supersedes it.
         clear_stale_hosts_block()?;
@@ -570,24 +1069,54 @@ impl DnsIntegration {
         Err(resolver_setup_error(&failures))
     }
 
-    /// Writes each suffix resolver file and removes stale files with our marker.
-    #[cfg(target_os = "macos")]
-    fn configure_macos(&mut self, address: Ipv4Addr, suffixes: &[String]) -> io::Result<()> {
-        let desired = suffixes.to_vec();
-        if self
-            .macos
-            .as_ref()
-            .is_some_and(|current| current.address == address && current.suffixes == desired)
-        {
-            return Ok(());
-        }
-        write_macos_files(address, &desired)?;
-        refresh_macos_resolver()?;
-        self.macos = Some(MacosInstall {
-            address,
-            suffixes: desired,
+    /// Adds exact mesh names while leaving the native resolver's routing policy in place.
+    #[cfg(target_os = "linux")]
+    fn install_exact_hosts(
+        &mut self,
+        interface: &str,
+        records: &Records,
+        suffixes: &[String],
+        search: bool,
+    ) -> io::Result<()> {
+        let block = render_hosts_block(records, suffixes);
+        write_hosts_block(Path::new(HOSTS_PATH), &block, 0)?;
+        self.linux = Some(LinuxInstall {
+            valid: true,
+            interface: interface.to_owned(),
+            ifindex: None,
+            mode: LinuxMode::Hosts,
+            address: records.local_address(),
+            suffixes: suffixes.to_vec(),
+            search,
+            hosts_block: block,
         });
         Ok(())
+    }
+
+    /// Routes the in-tunnel resolver address to `interface`, writes each suffix resolver file,
+    /// and removes stale files with our marker (#580).
+    #[cfg(target_os = "macos")]
+    fn configure_macos(
+        &mut self,
+        interface: &str,
+        resolver: std::net::Ipv6Addr,
+        suffixes: &[String],
+    ) -> io::Result<()> {
+        configure_macos_with(
+            &mut self.macos,
+            interface,
+            resolver,
+            suffixes,
+            MacosResolverOps {
+                install_route: install_macos_resolver_route,
+                remove_route: remove_macos_resolver_route,
+                write_files: |address: std::net::Ipv6Addr, desired: &[String]| {
+                    write_macos_resolver_files(address.into(), crate::tunnel_dns::PORT, desired)
+                },
+                remove_files: remove_macos_files,
+                refresh_resolver: refresh_macos_resolver,
+            },
+        )
     }
 }
 
@@ -823,12 +1352,14 @@ fn render_macos_resolver(
     suffix: &str,
     search: bool,
 ) -> String {
-    let search_line = if search {
-        format!("search {suffix}\n")
-    } else {
-        String::new()
-    };
-    format!("{MACOS_MARKER}\nnameserver {nameserver}\nport {port}\n{search_line}")
+    use std::fmt::Write as _;
+    // The OS sends every name in the suffix here, including private mesh names.
+    // Only the infraternal agent can determine which specific questions may leave the tunnel.
+    let mut rendered = format!("{MACOS_MARKER}\nnameserver {nameserver}\nport {port}\n");
+    if search {
+        let _ = writeln!(rendered, "search {suffix}");
+    }
+    rendered
 }
 
 /// Reports whether a process may write system resolver files on macOS.
@@ -859,18 +1390,22 @@ const RESTORECON_PATHS: &[&str] = &[
 ///
 /// Empty when there are no names, in which case the block is removed instead of written.
 #[cfg(target_os = "linux")]
-fn render_hosts_block(records: &Records) -> String {
+fn render_hosts_block(records: &Records, suffixes: &[String]) -> String {
+    let protected = protected_dns_hosts();
     let mut lines = String::new();
     for (label, ipv4, ipv6) in records.host_entries() {
-        let names = records
-            .suffixes()
+        let names: Vec<String> = suffixes
             .iter()
             .map(|suffix| format!("{label}.{suffix}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let _ = writeln!(lines, "{ipv4}\t{names}");
+            .filter(|fqdn| !protected.iter().any(|host| host.eq_ignore_ascii_case(fqdn)))
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        let joined = names.join(" ");
+        let _ = writeln!(lines, "{ipv4}\t{joined}");
         if let Some(ipv6) = ipv6 {
-            let _ = writeln!(lines, "{ipv6}\t{names}");
+            let _ = writeln!(lines, "{ipv6}\t{joined}");
         }
     }
     if lines.is_empty() {
@@ -927,13 +1462,37 @@ fn splice_hosts_block(existing: &str, block: &str) -> io::Result<String> {
 /// Unsafe file, damaged markers, or a failed write (for example a bind-mounted hosts file).
 #[cfg(target_os = "linux")]
 fn write_hosts_block(path: &Path, block: &str, owner_uid: u32) -> io::Result<()> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
+    let mut file = match open_owned_hosts_file(path, owner_uid) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound && block.is_empty() => {
             return Ok(());
         }
         Err(error) => return Err(error),
     };
+    let mode = file.metadata()?.mode() & 0o777;
+    let mut existing = String::new();
+    file.read_to_string(&mut existing)?;
+    let updated = splice_hosts_block(&existing, block)?;
+    if updated == existing {
+        return Ok(());
+    }
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    atomic_write(path, updated.as_bytes(), mode, parent)?;
+    // A new inode starts with the directory's default SELinux type; put the file's own back.
+    if let Ok(restorecon) = trusted_program("restorecon", RESTORECON_PATHS) {
+        let _ = run_commands(&restorecon, &[vec![path.display().to_string()]]);
+    }
+    Ok(())
+}
+
+/// Opens a regular hosts file without following links and checks the inode that will be read.
+#[cfg(target_os = "linux")]
+fn open_owned_hosts_file(path: &Path, owner_uid: u32) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
     if !metadata.file_type().is_file()
         || metadata.uid() != owner_uid
         || metadata.mode() & 0o022 != 0
@@ -943,18 +1502,7 @@ fn write_hosts_block(path: &Path, block: &str, owner_uid: u32) -> io::Result<()>
             "the hosts file is not a safe, owned regular file",
         ));
     }
-    let existing = fs::read_to_string(path)?;
-    let updated = splice_hosts_block(&existing, block)?;
-    if updated == existing {
-        return Ok(());
-    }
-    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    atomic_write(path, updated.as_bytes(), metadata.mode() & 0o777, parent)?;
-    // A new inode starts with the directory's default SELinux type; put the file's own back.
-    if let Ok(restorecon) = trusted_program("restorecon", RESTORECON_PATHS) {
-        let _ = run_commands(&restorecon, &[vec![path.display().to_string()]]);
-    }
-    Ok(())
+    Ok(file)
 }
 
 /// Removes a managed hosts block left by an earlier process or a different resolver mode.
@@ -1104,6 +1652,18 @@ fn resolved_link(interface: &str) -> io::Result<u32> {
     in_host_network_namespace()?;
     resolved_shares_network_namespace()?;
     owned_mesh_link(interface)
+}
+
+/// Public zones need exact entries on Linux so the native resolver keeps its policy.
+/// A private zone also needs exact entries if it would capture a protected link name.
+#[cfg(target_os = "linux")]
+fn needs_exact_hosts(suffixes: &[String], protected: &[String]) -> bool {
+    suffixes.iter().any(|suffix| {
+        !infraternal_mesh_node::upstream_dns::is_private_suffix(suffix)
+            || protected.iter().any(|host| {
+                host.eq_ignore_ascii_case(suffix) || suffix_is_strict_parent_of_host(suffix, host)
+            })
+    })
 }
 
 /// Chooses a split-DNS mechanism without ever replacing the host's default resolver.
@@ -1437,11 +1997,119 @@ pub(crate) fn macos_installed_state() -> DnsState {
     }
 }
 
-/// Writes one resolver file per suffix, naming the mesh address and [`crate::dns::DNS_PORT`],
-/// and removes stale files carrying our marker.
+/// Builds the `/sbin/route` arguments that route the in-tunnel IPv6 DNS resolver address
+/// into the owned macOS utun interface (or delete that host route on cleanup) (#580).
+#[cfg(any(target_os = "macos", test))]
+fn macos_resolver_route_args(
+    operation: &str,
+    interface: &str,
+    resolver: std::net::Ipv6Addr,
+) -> Vec<String> {
+    let mut args = vec![
+        "-n".to_owned(),
+        operation.to_owned(),
+        "-inet6".to_owned(),
+        "-host".to_owned(),
+        resolver.to_string(),
+        "-interface".to_owned(),
+        interface.to_owned(),
+    ];
+    if operation != "delete" {
+        args.push("-mtu".to_owned());
+        args.push("1280".to_owned());
+    }
+    args
+}
+
+/// Reads the interface of an exact host route from macOS. A covering route is not ours.
+#[cfg(any(target_os = "macos", test))]
+fn macos_host_route_interface(output: &str, resolver: std::net::Ipv6Addr) -> Option<&str> {
+    let field = |name| {
+        output.lines().find_map(|line| {
+            let (key, value) = line.trim().split_once(':')?;
+            (key == name).then_some(value.trim())
+        })
+    };
+    let destination = field("destination")?.parse::<std::net::Ipv6Addr>().ok()?;
+    let flags = field("flags")?.trim_matches(['<', '>']);
+    (destination == resolver && flags.split(',').any(|flag| flag == "HOST"))
+        .then(|| field("interface"))
+        .flatten()
+}
+
+/// Queries the exact resolver route before allowing a change or deletion.
 #[cfg(target_os = "macos")]
-fn write_macos_files(address: Ipv4Addr, suffixes: &[String]) -> io::Result<()> {
-    write_macos_resolver_files(address.into(), crate::dns::DNS_PORT, suffixes)
+fn macos_resolver_route_interface(resolver: std::net::Ipv6Addr) -> io::Result<Option<String>> {
+    let output = Command::new("/sbin/route")
+        .args(["-n", "get", "-inet6", "-host", &resolver.to_string()])
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()?;
+    if output.status.success() {
+        let route = std::str::from_utf8(&output.stdout).map_err(io::Error::other)?;
+        return Ok(macos_host_route_interface(route, resolver).map(str::to_owned));
+    }
+    if missing_macos_route(&output.stderr) {
+        return Ok(None);
+    }
+    Err(io::Error::other(
+        "could not read macOS mesh DNS resolver route",
+    ))
+}
+
+/// The kernel can remove the route when the associated tunnel closes.
+#[cfg(target_os = "macos")]
+fn missing_macos_route(stderr: &[u8]) -> bool {
+    let message = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    message.contains("not in table") || message.contains("not been found")
+}
+
+/// Installs the resolver route or replaces a route this integration owns.
+#[cfg(target_os = "macos")]
+fn install_macos_resolver_route(
+    interface: &str,
+    resolver: std::net::Ipv6Addr,
+    previous: Option<&str>,
+) -> io::Result<()> {
+    let current = macos_resolver_route_interface(resolver)?;
+    let operation = match current.as_deref() {
+        None => "add",
+        Some(current) if current == interface || Some(current) == previous => "change",
+        Some(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+    };
+    let output = Command::new("/sbin/route")
+        .args(macos_resolver_route_args(operation, interface, resolver))
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()?;
+    if output.status.success()
+        && macos_resolver_route_interface(resolver)?.as_deref() == Some(interface)
+    {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "macOS mesh DNS resolver route for {resolver} on {interface} could not be installed"
+    )))
+}
+
+/// Removes the route only while it is still an exact host route on our interface.
+#[cfg(target_os = "macos")]
+fn remove_macos_resolver_route(interface: &str, resolver: std::net::Ipv6Addr) -> io::Result<()> {
+    if macos_resolver_route_interface(resolver)?.as_deref() != Some(interface) {
+        return Ok(());
+    }
+    let output = Command::new("/sbin/route")
+        .args(macos_resolver_route_args("delete", interface, resolver))
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()?;
+    if output.status.success() || missing_macos_route(&output.stderr) {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "macOS mesh DNS resolver route for {resolver} on {interface} could not be removed"
+        )))
+    }
 }
 
 /// Writes one resolver file per suffix for `address`:`port` and removes stale files carrying
@@ -1453,11 +2121,12 @@ fn write_macos_resolver_files(
     suffixes: &[String],
 ) -> io::Result<()> {
     ensure_macos_resolver_directory()?;
+    refuse_capturing_suffixes(suffixes, &protected_server_hosts())?;
     let desired = suffixes.iter().cloned().collect::<BTreeSet<_>>();
     for suffix in &desired {
         validate_suffix(suffix)?;
         let path = Path::new(MACOS_RESOLVER_DIRECTORY).join(suffix);
-        validate_managed_file_target(&path)?;
+        validate_managed_file_target(&path, 0)?;
     }
     for suffix in &desired {
         let path = Path::new(MACOS_RESOLVER_DIRECTORY).join(suffix);
@@ -1495,10 +2164,15 @@ fn ensure_macos_resolver_directory() -> io::Result<()> {
 }
 
 /// Refuses to replace an unowned file at the suffix's resolver path.
-#[cfg(target_os = "macos")]
-fn validate_managed_file_target(path: &Path) -> io::Result<()> {
+#[cfg(any(target_os = "macos", test))]
+fn validate_managed_file_target(path: &Path, owner: u32) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_file() && metadata.uid() == 0 => {
+        Ok(metadata)
+            if metadata.file_type().is_file()
+                && metadata.uid() == owner
+                && metadata.mode() & 0o022 == 0 =>
+        {
             let contents = fs::read_to_string(path)?;
             if contents.lines().next() == Some(MACOS_MARKER) {
                 Ok(())
@@ -1511,7 +2185,7 @@ fn validate_managed_file_target(path: &Path) -> io::Result<()> {
         }
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "macOS resolver target is not a root-owned regular file",
+            "macOS resolver target must be a regular file with a trusted owner and mode",
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -1521,7 +2195,7 @@ fn validate_managed_file_target(path: &Path) -> io::Result<()> {
 /// Atomically writes one file after proving it is absent or already ours.
 #[cfg(target_os = "macos")]
 fn write_managed_file(path: &Path, contents: &[u8]) -> io::Result<()> {
-    validate_managed_file_target(path)?;
+    validate_managed_file_target(path, 0)?;
     let mode = fs::symlink_metadata(path).map_or(0o644, |metadata| metadata.mode() & 0o777);
     let staging_directory = macos_staging_directory(path)?;
     atomic_write(path, contents, mode, staging_directory)
@@ -1730,11 +2404,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     use super::{MACOS_RESOLVER_DIRECTORY, macos_resolver_write_allowed, macos_staging_directory};
     use std::net::Ipv4Addr;
-    #[cfg(target_os = "linux")]
     use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
-    /// Creates a private test directory for `NetworkManager`-owned file operations.
-    #[cfg(target_os = "linux")]
+    /// Creates a private test directory for resolver-file operations.
     fn temporary_dns_config_directory() -> PathBuf {
         let directory = std::env::temp_dir().join(format!(
             "infraternal-dns-config-{}-{}",
@@ -1956,7 +2628,7 @@ mod tests {
                 std::net::IpAddr::from(Ipv4Addr::new(10, 254, 0, 2)),
                 1053,
                 "internal",
-                false
+                false,
             ),
             "# Managed by infraternal agent.\nnameserver 10.254.0.2\nport 1053\n"
         );
@@ -1965,7 +2637,7 @@ mod tests {
                 std::net::IpAddr::from(Ipv4Addr::new(10, 254, 0, 2)),
                 1053,
                 "internal",
-                true
+                true,
             ),
             "# Managed by infraternal agent.\nnameserver 10.254.0.2\nport 1053\nsearch internal\n"
         );
@@ -1975,7 +2647,17 @@ mod tests {
                 "fd12:3456:789a:ffff::53".parse().expect("address"),
                 53,
                 "internal",
-                false
+                false,
+            ),
+            "# Managed by infraternal agent.\nnameserver fd12:3456:789a:ffff::53\nport 53\n"
+        );
+        // Missing public names are handled per question by the tunnel resolver.
+        assert_eq!(
+            render_macos_resolver(
+                "fd12:3456:789a:ffff::53".parse().expect("address"),
+                53,
+                "test.ssh.kayg.org",
+                false,
             ),
             "# Managed by infraternal agent.\nnameserver fd12:3456:789a:ffff::53\nport 53\n"
         );
@@ -2056,6 +2738,21 @@ mod tests {
         assert_eq!(commands[2], ["domain", "7", "~internal", "internal"]);
     }
 
+    /// A protected relay inside a private mesh zone still needs native DNS.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_suffix_with_a_protected_relay_uses_exact_names() {
+        let suffixes = ["internal".to_owned()];
+        assert!(super::needs_exact_hosts(
+            &suffixes,
+            &["relay.internal".to_owned()]
+        ));
+        assert!(!super::needs_exact_hosts(
+            &suffixes,
+            &["relay.example.org".to_owned()]
+        ));
+    }
+
     /// The hosts block lists every suffix per name, writes IPv6 only when the node has one, and
     /// is empty (so removed) when there are no names.
     #[cfg(target_os = "linux")]
@@ -2068,7 +2765,7 @@ mod tests {
         }))
         .expect("public test configuration");
         let records = crate::dns::Records::from_config(&config).expect("records");
-        let block = super::render_hosts_block(&records);
+        let block = super::render_hosts_block(&records, records.suffixes());
         assert!(block.starts_with(super::HOSTS_BEGIN), "{block}");
         assert!(
             block.ends_with(&format!("{}\n", super::HOSTS_END)),
@@ -2155,6 +2852,507 @@ mod tests {
         let state = integration.state();
         assert_eq!(state.mode, "unavailable");
         assert_eq!(state.detail, "no resolver");
+    }
+
+    /// Strict parent domains of the server's own host name are refused, while the D165 default
+    /// suffix equal to the server's host name and unrelated suffixes are allowed (#580).
+    #[test]
+    fn resolver_set_refuses_only_strict_parent_of_server_name() {
+        let protected_server = vec!["test.ssh.kayg.org".to_owned()];
+
+        // D165 default: exact server name is ALLOWED (forwarded to upstream by our resolver).
+        super::refuse_capturing_suffixes(
+            &["internal".to_owned(), "test.ssh.kayg.org".to_owned()],
+            &protected_server,
+        )
+        .expect("D165 suffix equal to server host name must be allowed");
+
+        // Strict parent domains of the server name capture too much and must be refused.
+        let parent =
+            super::refuse_capturing_suffixes(&["ssh.kayg.org".to_owned()], &protected_server)
+                .expect_err("strict parent domain of server name must be refused");
+        assert_eq!(parent.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(parent.to_string().contains("ssh.kayg.org"), "{parent}");
+        assert!(
+            super::refuse_capturing_suffixes(&["kayg.org".to_owned()], &protected_server).is_err()
+        );
+        assert!(
+            super::refuse_capturing_suffixes(&["SSH.KAYG.ORG.".to_owned()], &protected_server)
+                .is_err()
+        );
+
+        // Unrelated suffixes and label-boundary siblings are allowed.
+        super::refuse_capturing_suffixes(
+            &[
+                "internal".to_owned(),
+                "mesh.kayg.org".to_owned(),
+                "notssh.kayg.org".to_owned(),
+            ],
+            &protected_server,
+        )
+        .expect("unrelated suffixes are allowed");
+    }
+
+    /// Safe suffix resolution keeps D165 `test.ssh.kayg.org` alongside `.internal`, drops strict
+    /// parent domains (`kayg.org`), and refuses outright when no safe suffix remains (#580).
+    #[test]
+    fn safe_suffix_resolution_allows_server_suffix_and_drops_strict_parent() {
+        let protected_server = vec!["test.ssh.kayg.org".to_owned()];
+
+        let allowed = super::resolve_safe_suffixes(
+            &["test.ssh.kayg.org".to_owned(), "internal".to_owned()],
+            &protected_server,
+        )
+        .expect("D165 suffix and internal are both safe");
+        assert_eq!(
+            allowed,
+            vec!["test.ssh.kayg.org".to_owned(), "internal".to_owned()]
+        );
+
+        let filtered = super::resolve_safe_suffixes(
+            &["kayg.org".to_owned(), "internal".to_owned()],
+            &protected_server,
+        )
+        .expect("internal remains safe when strict parent is dropped");
+        assert_eq!(filtered, vec!["internal".to_owned()]);
+
+        let error = super::resolve_safe_suffixes(&["kayg.org".to_owned()], &protected_server)
+            .expect_err("a set with only a strict parent of the server name must be refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    /// Endpoint extraction pulls DNS host names from URLs and host:port strings and ignores IPs.
+    #[test]
+    fn endpoint_host_extraction_normalises_names_and_ignores_ip_literals() {
+        assert_eq!(
+            super::host_name_from_endpoint("https://TEST.SSH.KAYG.ORG:443/path"),
+            Some("test.ssh.kayg.org".to_owned())
+        );
+        assert_eq!(
+            super::host_name_from_endpoint("relay.kayg.org.:4433"),
+            Some("relay.kayg.org".to_owned())
+        );
+        assert_eq!(
+            super::host_name_from_endpoint("test.ssh.kayg.org"),
+            Some("test.ssh.kayg.org".to_owned())
+        );
+        assert_eq!(
+            super::host_name_from_endpoint("https://10.69.69.89:443"),
+            None
+        );
+        assert_eq!(super::host_name_from_endpoint("10.69.69.89:4433"), None);
+        assert_eq!(super::host_name_from_endpoint("[fd01::1]:4433"), None);
+        assert_eq!(super::host_name_from_endpoint(""), None);
+    }
+
+    /// Bare Unicode IDN host names convert to punycode so strict parent ASCII suffixes match (#580).
+    #[test]
+    fn idn_bare_host_names_match_punycode_suffixes() {
+        assert_eq!(
+            super::host_name_from_endpoint("münchen.example"),
+            Some("xn--mnchen-3ya.example".to_owned())
+        );
+        assert_eq!(
+            super::host_name_from_endpoint("münchen.example:4433"),
+            Some("xn--mnchen-3ya.example".to_owned())
+        );
+        assert!(
+            super::refuse_capturing_suffixes(
+                &["xn--mnchen-3ya.example".to_owned()],
+                &["app.münchen.example".to_owned()],
+            )
+            .is_err()
+        );
+    }
+
+    /// Linux split-DNS commands and dnsmasq configs drop strict parent suffixes of the server
+    /// while keeping the D165 default suffix (`test.ssh.kayg.org`) and `.internal` (#580).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_split_dns_keeps_d165_suffix_and_drops_strict_parent() {
+        let protected = vec!["test.ssh.kayg.org".to_owned()];
+        let suffixes = super::resolve_safe_suffixes(
+            &[
+                "kayg.org".to_owned(),
+                "test.ssh.kayg.org".to_owned(),
+                "internal".to_owned(),
+            ],
+            &protected,
+        )
+        .expect("D165 suffix and internal survive filtering");
+        let commands = resolved_route_commands(7, Ipv4Addr::new(10, 254, 0, 2), &suffixes, false);
+        assert_eq!(
+            commands[2],
+            ["domain", "7", "~test.ssh.kayg.org", "~internal"]
+        );
+
+        let dnsmasq = render_networkmanager_dnsmasq_config(Ipv4Addr::new(10, 254, 0, 2), &suffixes)
+            .expect("valid dnsmasq config");
+        assert!(dnsmasq.contains("server=/test.ssh.kayg.org/10.254.0.2#1053\n"));
+        assert!(dnsmasq.contains("server=/internal/10.254.0.2#1053\n"));
+        assert!(!dnsmasq.contains("server=/kayg.org/"));
+    }
+
+    /// `DnsIntegration` refuses a snapshot whose every suffix captures the server name, before
+    /// touching any host resolver (#580).
+    #[test]
+    fn configure_refuses_snapshot_when_every_suffix_captures_server_name() {
+        let config: crate::dataplane::Config = serde_json::from_value(serde_json::json!({
+            "node": 1, "version": 1, "name": "laptop", "dns_suffix": "internal",
+            "addresses": {"ipv4": "10.254.0.1", "ipv6": "fd01::1"},
+            "default_policy": "Deny", "peers": {}
+        }))
+        .expect("public test configuration");
+        let records = crate::dns::Records::from_config(&config).expect("records");
+        let mut integration = super::DnsIntegration::default();
+        #[cfg(target_os = "linux")]
+        let error = integration
+            .configure_inner("infraternal0", &records, 0, &["server.internal".to_owned()])
+            .expect_err("a snapshot whose only suffix captures the server must be refused");
+        #[cfg(target_os = "macos")]
+        let error = integration
+            .configure_macos_tunnel_inner(
+                "utun7",
+                "fd01:0:0:ffff::53".parse().expect("resolver IPv6"),
+                &records,
+                0,
+                &["server.internal".to_owned()],
+            )
+            .expect_err("a snapshot whose only suffix captures the server must be refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("internal"), "{error}");
+    }
+
+    /// Root-mode macOS routes the in-tunnel IPv6 resolver address into the utun at IPv6's
+    /// minimum 1280-byte MTU and removes the host route cleanly on teardown (#580).
+    #[test]
+    fn macos_resolver_route_targets_in_tunnel_ipv6_address() {
+        let resolver: std::net::Ipv6Addr = "fd12:3456:789a:ffff::53".parse().expect("address");
+        assert_eq!(
+            super::macos_resolver_route_args("add", "utun7", resolver),
+            vec![
+                "-n",
+                "add",
+                "-inet6",
+                "-host",
+                "fd12:3456:789a:ffff::53",
+                "-interface",
+                "utun7",
+                "-mtu",
+                "1280",
+            ]
+        );
+        assert_eq!(
+            super::macos_resolver_route_args("delete", "utun7", resolver),
+            vec![
+                "-n",
+                "delete",
+                "-inet6",
+                "-host",
+                "fd12:3456:789a:ffff::53",
+                "-interface",
+                "utun7",
+            ]
+        );
+    }
+
+    /// A failed fresh macOS tunnel-DNS install must roll back both the newly added `/128` route
+    /// and any `/etc/resolver` files it just wrote (#580).
+    #[test]
+    fn macos_configure_fresh_failure_rolls_back_route_and_written_files() {
+        let mut state = super::MacosDns::default();
+        let resolver: std::net::Ipv6Addr = "fd12:3456:789a:ffff::53".parse().expect("address");
+        let mut removed_routes = Vec::new();
+        let mut removed_files = Vec::new();
+        let mut written = Vec::new();
+
+        let error = super::configure_macos_with(
+            &mut state,
+            "utun4",
+            resolver,
+            &["internal".to_owned()],
+            super::MacosResolverOps {
+                install_route: |_: &str, _: std::net::Ipv6Addr, _: Option<&str>| Ok(()),
+                remove_route: |iface: &str, addr: std::net::Ipv6Addr| {
+                    removed_routes.push((iface.to_owned(), addr));
+                    Ok(())
+                },
+                write_files: |addr: std::net::Ipv6Addr, suffixes: &[String]| {
+                    written.push((addr, suffixes.to_vec()));
+                    Ok(())
+                },
+                remove_files: |force_refresh: bool| {
+                    removed_files.push(force_refresh);
+                    Ok(())
+                },
+                refresh_resolver: || Err(std::io::Error::other("mDNSResponder HUP failed")),
+            },
+        )
+        .expect_err("refresh failure must propagate");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert_eq!(state.installed, None);
+        assert_eq!(written, vec![(resolver, vec!["internal".to_owned()])]);
+        assert_eq!(removed_routes, vec![("utun4".to_owned(), resolver)]);
+        assert_eq!(removed_files, vec![false]);
+    }
+
+    /// A failed macOS reconfigure onto a new route (`!same_route`) must remove only the new route
+    /// and restore the previous `/etc/resolver` files so the prior install stays intact (#580).
+    #[test]
+    fn macos_configure_reconfigure_failure_rolls_back_new_route_and_restores_previous_files() {
+        let prev_addr: std::net::Ipv6Addr = "fd11:1111:1111:ffff::53".parse().expect("prev addr");
+        let next_addr: std::net::Ipv6Addr = "fd22:2222:2222:ffff::53".parse().expect("next addr");
+        let initial = super::MacosInstall {
+            interface: "utun4".to_owned(),
+            address: prev_addr,
+            suffixes: vec!["internal".to_owned()],
+        };
+        let mut state = super::MacosDns {
+            installed: Some(initial.clone()),
+            ..super::MacosDns::default()
+        };
+        let mut removed_routes = Vec::new();
+        let mut written = Vec::new();
+        let mut removed_files = Vec::new();
+        let mut refresh_calls = 0usize;
+
+        let error = super::configure_macos_with(
+            &mut state,
+            "utun5",
+            next_addr,
+            &["corp.internal".to_owned()],
+            super::MacosResolverOps {
+                install_route: |_: &str, _: std::net::Ipv6Addr, _: Option<&str>| Ok(()),
+                remove_route: |iface: &str, addr: std::net::Ipv6Addr| {
+                    removed_routes.push((iface.to_owned(), addr));
+                    Ok(())
+                },
+                write_files: |addr: std::net::Ipv6Addr, suffixes: &[String]| {
+                    written.push((addr, suffixes.to_vec()));
+                    Ok(())
+                },
+                remove_files: |force_refresh: bool| {
+                    removed_files.push(force_refresh);
+                    Ok(())
+                },
+                refresh_resolver: || {
+                    refresh_calls += 1;
+                    if refresh_calls == 1 {
+                        Err(std::io::Error::other("mDNSResponder HUP failed"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            },
+        )
+        .expect_err("refresh failure must propagate");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert_eq!(state.installed, Some(initial));
+        assert_eq!(removed_routes, vec![("utun5".to_owned(), next_addr)]);
+        assert_eq!(removed_files, Vec::<bool>::new());
+        assert_eq!(
+            written,
+            vec![
+                (next_addr, vec!["corp.internal".to_owned()]),
+                (prev_addr, vec!["internal".to_owned()]),
+            ]
+        );
+        assert_eq!(refresh_calls, 2);
+    }
+
+    /// Only an exact host route identifies an interface the installer can replace.
+    #[test]
+    fn macos_route_ownership_requires_an_exact_host_route() {
+        let resolver = "fd12:3456:789a:ffff::53".parse().expect("address");
+        let exact =
+            " destination: fd12:3456:789a:ffff::53\n  interface: utun5\n flags: <UP,HOST,DONE>\n";
+        assert_eq!(
+            super::macos_host_route_interface(exact, resolver),
+            Some("utun5")
+        );
+        let prefix = " destination: fd12:3456:789a::\n  interface: utun4\n flags: <UP,DONE>\n";
+        assert_eq!(super::macos_host_route_interface(prefix, resolver), None);
+    }
+
+    /// A failed update on the current utun still has to verify the old route.
+    #[test]
+    fn macos_same_route_rollback_rechecks_the_route() {
+        let address = "fd12:3456:789a:ffff::53".parse().expect("address");
+        let mut state = super::MacosDns {
+            installed: Some(super::MacosInstall {
+                interface: "utun4".to_owned(),
+                address,
+                suffixes: vec!["internal".to_owned()],
+            }),
+            ..super::MacosDns::default()
+        };
+        let mut installs = 0;
+        let result = super::configure_macos_with(
+            &mut state,
+            "utun4",
+            address,
+            &["test.example".to_owned()],
+            super::MacosResolverOps {
+                install_route: |_: &str, _, _: Option<&str>| {
+                    installs += 1;
+                    if installs == 1 {
+                        Ok(())
+                    } else {
+                        Err(std::io::ErrorKind::NotFound.into())
+                    }
+                },
+                remove_route: |_: &str, _| Ok(()),
+                write_files: |_, suffixes: &[String]| {
+                    if suffixes == ["internal"] {
+                        Ok(())
+                    } else {
+                        Err(std::io::ErrorKind::PermissionDenied.into())
+                    }
+                },
+                remove_files: |_| Ok(()),
+                refresh_resolver: || Ok(()),
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(installs, 2);
+        assert!(state.dirty);
+    }
+
+    /// If a replacement reused a resolver address, rollback must restore the old interface.
+    #[test]
+    fn macos_same_address_rollback_restores_old_route() {
+        let address = "fd12:3456:789a:ffff::53".parse().expect("address");
+        let mut state = super::MacosDns {
+            installed: Some(super::MacosInstall {
+                interface: "utun4".to_owned(),
+                address,
+                suffixes: vec!["internal".to_owned()],
+            }),
+            ..super::MacosDns::default()
+        };
+        let mut installs = Vec::new();
+        let mut files = 0;
+        let result = super::configure_macos_with(
+            &mut state,
+            "utun5",
+            address,
+            &["test.example".to_owned()],
+            super::MacosResolverOps {
+                install_route: |interface: &str, _, _: Option<&str>| {
+                    installs.push(interface.to_owned());
+                    Ok(())
+                },
+                remove_route: |_: &str, _| panic!("the previous route must be restored in place"),
+                write_files: |_, _: &[String]| {
+                    files += 1;
+                    if files == 1 {
+                        Err(std::io::ErrorKind::PermissionDenied.into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                remove_files: |_| Ok(()),
+                refresh_resolver: || Ok(()),
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(installs, ["utun5", "utun4"]);
+        assert!(!state.dirty);
+    }
+
+    /// Failed route removal remains owned and is retried on the next stop.
+    #[test]
+    fn macos_failed_route_cleanup_is_retried() {
+        let address = "fd12:3456:789a:ffff::53".parse().expect("address");
+        let mut state = super::MacosDns {
+            installed: Some(super::MacosInstall {
+                interface: "utun4".to_owned(),
+                address,
+                suffixes: vec!["internal".to_owned()],
+            }),
+            ..super::MacosDns::default()
+        };
+        assert!(
+            super::remove_macos_with(
+                &mut state,
+                |_| Ok(()),
+                |_, _| { Err(std::io::ErrorKind::PermissionDenied.into()) }
+            )
+            .is_err()
+        );
+        assert_eq!(state.pending_routes.len(), 1);
+        super::remove_macos_with(
+            &mut state,
+            |_| Ok(()),
+            |interface, observed| {
+                assert_eq!(interface, "utun4");
+                assert_eq!(observed, address);
+                Ok(())
+            },
+        )
+        .expect("retry succeeds");
+        assert_eq!(state.pending_routes, []);
+    }
+
+    /// A matching marker and owner cannot make a writable resolver target safe.
+    #[test]
+    fn macos_refuses_a_group_writable_resolver_file() {
+        use std::os::unix::fs::MetadataExt as _;
+        let directory = temporary_dns_config_directory();
+        let path = directory.join("test.example");
+        std::fs::write(&path, super::MACOS_MARKER).expect("fixture file");
+        let owner = std::fs::metadata(&path).expect("owner").uid();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664))
+            .expect("unsafe mode");
+        assert_eq!(
+            super::validate_managed_file_target(&path, owner)
+                .expect_err("writable mode")
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("safe mode");
+        assert!(super::validate_managed_file_target(&path, owner).is_ok());
+        std::fs::remove_dir_all(directory).expect("remove the fixture directory");
+    }
+
+    /// `remove()` must still delete the installed macOS `/128` route even when removing
+    /// `/etc/resolver` files returns an error (#580).
+    #[test]
+    fn macos_remove_always_removes_route_even_when_file_removal_fails() {
+        let resolver: std::net::Ipv6Addr = "fd12:3456:789a:ffff::53".parse().expect("address");
+        let mut state = super::MacosDns {
+            installed: Some(super::MacosInstall {
+                interface: "utun4".to_owned(),
+                address: resolver,
+                suffixes: vec!["internal".to_owned()],
+            }),
+            ..super::MacosDns::default()
+        };
+        let mut removed_routes = Vec::new();
+        let mut saw_force_refresh = None;
+
+        let error = super::remove_macos_with(
+            &mut state,
+            |force_refresh| {
+                saw_force_refresh = Some(force_refresh);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "cannot remove resolver file",
+                ))
+            },
+            |iface, addr| {
+                removed_routes.push((iface.to_owned(), addr));
+                Ok(())
+            },
+        )
+        .expect_err("file removal error must propagate");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(state.installed, None);
+        assert_eq!(saw_force_refresh, Some(true));
+        assert_eq!(removed_routes, vec![("utun4".to_owned(), resolver)]);
     }
 }
 

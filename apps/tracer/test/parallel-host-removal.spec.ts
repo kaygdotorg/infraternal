@@ -1,9 +1,9 @@
 /**
  * Production-build proof that removals of different hosts run in parallel in the browser (#519). The server admits eight
  * at once; the page used to refuse a second one while any was running. Each case drives the real palette against a
- * routed server whose `remove/finish` answers are held until the test lets them go, so "in flight" is observable.
+ * routed server whose approved writer answers are held until the test lets them go, so "in flight" is observable.
  */
-import { generateKeyPairSync } from "node:crypto";
+import { addHostApprovalPasskey, routeHostApproval } from "./host-approval-fixture";
 import { expect, test, type Page } from "playwright/test";
 import { decodeMuxedFrame, encodeMuxedFrame } from "../../../packages/protocol/src/codec";
 import { tracerEvidencePath } from "./evidence-path";
@@ -18,49 +18,34 @@ const HOSTS = [
 interface Fixture {
   /** Paths seen, in order, as `path:host_id` for the removal steps. */
   calls: string[];
-  /** Lets every held `remove/finish` answer go. */
+  /** Lets every held approved writer answer go. */
   release(): void;
-  /** Makes the next `remove/start` answers 428 until a renewal finishes. */
-  expire(): void;
 }
 
 /** Routes the removal endpoints and a two-host list, then opens the product. */
 async function open(page: Page, options: { held?: boolean; theme: string }): Promise<Fixture> {
   await page.request.post("/__mock/reset");
   const calls: string[] = [];
-  let open = true;
-  let renewed = false;
+  await addHostApprovalPasskey(page);
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const gone = new Set<string>();
   let push: (() => void) | undefined;
   await page.route("**/remote/hosts/actions", (route) => route.fulfill({ json: { id: "remote.host.remove", label: "Remove host" } }));
-  let starts = 0;
-  let bothStarted!: () => void;
-  const both = new Promise<void>((resolve) => { bothStarted = resolve; });
-  await page.route("**/remote/hosts/remove/start", async (route) => {
+  await page.route("**/remote/hosts/remove/start", (route) => {
     const id = (route.request().postDataJSON() as { host_id: string }).host_id;
     calls.push(`start:${id}`);
-    if (!open && !renewed) {
-      // Answer both refusals together, as two removals racing one closed window would see them.
-      if (++starts === 2) bothStarted();
-      await both;
-      return route.fulfill({ status: 428 });
-    }
     const host = HOSTS.find((h) => h.id === id)!;
     return route.fulfill({ json: { review: `review-${id}`, action: { host_id: id, host: host.name, uninstall: true } } });
   });
-  await page.route("**/remote/hosts/reauth/start", (route) => { calls.push("reauth:start"); return route.fulfill({ json: { ceremony: "fixture-ceremony", options: { publicKey: { challenge: "AQID", rpId: "localhost", allowCredentials: [] } } } }); });
-  await page.route("**/remote/hosts/reauth/finish", (route) => { calls.push("reauth:finish"); renewed = true; return route.fulfill({ json: { ok: true } }); });
-  await page.route("**/remote/hosts/remove/finish", async (route) => {
-    const id = (route.request().postDataJSON() as { host_id: string }).host_id;
-    calls.push(`finish:${id}`);
-    if (!open && !renewed) return route.fulfill({ status: 428 });
+  const name = (id: string): string => HOSTS.find((host) => host.id === id)!.name;
+  await routeHostApproval(page, name, async (id) => {
+    calls.push(`approved:${id}`);
     if (options.held) await gate;
     gone.add(id);
     push?.();
-    return route.fulfill({ json: { state: "removed", host_id: id, host_cleanup: "done", message: `${HOSTS.find((h) => h.id === id)!.name} was removed.` } });
-  });
+    return { state: "removed", host_id: id, host_cleanup: "done", message: `${name(id)} was removed.` };
+  }, (id) => calls.push(`finish:${id}`), (id) => calls.push(`refused:${id}`));
   await page.routeWebSocket(/\/v1\/ws(?:\?|$)/, (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((message) => {
@@ -84,7 +69,7 @@ async function open(page: Page, options: { held?: boolean; theme: string }): Pro
   await page.goto(`/?mock=1&proto=product&fresh=1&bg=none&theme=${options.theme}`);
   await (await metadata).finished();
   await expect.poll(() => Boolean(push)).toBe(true);
-  return { calls, release, expire: () => { open = false; } };
+  return { calls, release };
 }
 
 /** Picks "Remove host: <name>" in the palette. */
@@ -113,9 +98,11 @@ for (const [width, theme] of [[1440, "ink"], [1440, "paper"], [393, "ink"], [393
     test("two hosts are removed at the same time and each says so once", async ({ page }) => {
       const fixture = await open(page, { held: true, theme });
       await remove(page, HOSTS[0].name);
-      await expect.poll(() => fixture.calls).toContain(`finish:${HOSTS[0].id}`);
+      await page.getByRole("button", { name: "Confirm with passkey", exact: true }).click();
+      await expect.poll(() => fixture.calls).toContain(`approved:${HOSTS[0].id}`);
       await remove(page, HOSTS[1].name);
-      await expect.poll(() => fixture.calls).toContain(`finish:${HOSTS[1].id}`);
+      await page.getByRole("button", { name: "Confirm with passkey", exact: true }).click();
+      await expect.poll(() => fixture.calls).toContain(`approved:${HOSTS[1].id}`);
       await expect(page.locator(".ui-toast").filter({ hasText: "still running" })).toHaveCount(0);
       fixture.release();
       for (const host of HOSTS) await expect(page.locator(".ui-toast").filter({ hasText: `${host.name} was removed.` })).toHaveCount(1);
@@ -126,7 +113,8 @@ for (const [width, theme] of [[1440, "ink"], [1440, "paper"], [393, "ink"], [393
     test("the same host cannot be removed twice at once", async ({ page }) => {
       const fixture = await open(page, { held: true, theme });
       await remove(page, HOSTS[0].name);
-      await expect.poll(() => fixture.calls).toContain(`finish:${HOSTS[0].id}`);
+      await page.getByRole("button", { name: "Confirm with passkey", exact: true }).click();
+      await expect.poll(() => fixture.calls).toContain(`approved:${HOSTS[0].id}`);
       // The refusal comes before any card: the person is told at once, and nothing is sent.
       await pick(page, HOSTS[0].name);
       await expect(page.locator(".ui-toast").filter({ hasText: `${HOSTS[0].name} is already being removed.` })).toBeVisible();
@@ -144,43 +132,88 @@ for (const [width, theme] of [[1440, "ink"], [1440, "paper"], [393, "ink"], [393
       await page.screenshot({ animations: "disabled", path: tracerEvidencePath("parallel-removal", `${width}-${theme}-server-full.png`) });
     });
 
-    /** Cancelling the one shared prompt fails both removals, but the person reads one error, not one per host. */
-    test("cancelling the shared passkey prompt shows one error", async ({ page }) => {
+    /** Refusing one request does not grant a different host its approval. */
+    test("two reviewed removals need separate taps", async ({ page }) => {
       const fixture = await open(page, { theme });
-      fixture.expire();
       await remove(page, HOSTS[0].name);
-      await remove(page, HOSTS[1].name);
       await page.getByRole("button", { name: "Keep host", exact: true }).click();
-      const cancelled = page.locator(".ui-toast").filter({ hasText: "Passkey confirmation was cancelled." });
-      await expect(cancelled).toHaveCount(1);
-      // Both removals have failed by now; a second toast for the other host would have appeared with the first.
-      await expect.poll(() => fixture.calls.filter((call) => call.startsWith("start:")).length).toBe(2);
-      await expect(cancelled).toHaveCount(1);
-    });
-
-    /** One closed admin window, two removals, one passkey prompt; both finish after it. */
-    test("two removals that find the window closed share one passkey prompt", async ({ page }) => {
-      const cdp = await page.context().newCDPSession(page);
-      await cdp.send("WebAuthn.enable");
-      const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
-      const { privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-      await cdp.send("WebAuthn.addCredential", { authenticatorId, credential: { credentialId: Buffer.from("j746-platform-credential").toString("base64"), isResidentCredential: true, rpId: "localhost", privateKey: privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"), userHandle: "AQID", signCount: 0 } });
-      const fixture = await open(page, { theme });
-      fixture.expire();
-      await remove(page, HOSTS[0].name);
+      await expect(page.locator(".ui-toast").filter({ hasText: "Host removal was refused." })).toBeVisible();
       await remove(page, HOSTS[1].name);
-      await expect.poll(() => fixture.calls.filter((call) => call.startsWith("start:"))).toHaveLength(2);
-      await expect(page.getByRole("button", { name: "Confirm with passkey", exact: true })).toBeVisible();
-      // Give a wrongly separate second prompt time to appear before counting.
-      await expect.poll(() => fixture.calls.filter((call) => call === "reauth:start").length).toBeGreaterThan(0);
-      // The one card unblocks both hosts, so it is titled for both (#519).
-      await expect(page.locator('[role="dialog"][data-open="true"]')).toContainText(`Confirm removal of ${HOSTS[0].name} and ${HOSTS[1].name}`);
-      await page.screenshot({ animations: "disabled", path: tracerEvidencePath("parallel-removal", `${width}-${theme}-one-prompt.png`) });
-      await expect(page.getByRole("button", { name: "Confirm with passkey", exact: true })).toHaveCount(1);
       await page.getByRole("button", { name: "Confirm with passkey", exact: true }).click();
-      for (const host of HOSTS) await expect(page.locator(".ui-toast").filter({ hasText: `${host.name} was removed.` })).toHaveCount(1);
-      expect(fixture.calls.filter((call) => call === "reauth:start")).toHaveLength(1);
-      await cdp.detach();
+      await expect(page.locator(".ui-toast").filter({ hasText: `${HOSTS[1].name} was removed.` })).toHaveCount(1);
+      expect(fixture.calls.filter((call) => call.startsWith("approved:"))).toEqual([`approved:${HOSTS[1].id}`]);
     });
   });
 }
+
+test("a cancelled system passkey prompt releases the exact removal", async ({ page }) => {
+  const fixture = await open(page, { theme: "ink" });
+  // The platform rejects a cancelled request with NotAllowedError.
+  await page.evaluate(() => {
+    const get = navigator.credentials.get.bind(navigator.credentials);
+    navigator.credentials.get = () => {
+      navigator.credentials.get = get;
+      return Promise.reject(new DOMException("Cancelled by the test", "NotAllowedError"));
+    };
+  });
+  const host = HOSTS[0];
+  await remove(page, host.name);
+  await page.getByRole("button", { name: "Confirm with passkey", exact: true }).click();
+  await expect.poll(() => fixture.calls).toContain(`refused:${host.id}`);
+  await remove(page, host.name);
+  await page.getByRole("button", { name: "Confirm with passkey", exact: true }).click();
+  await expect.poll(() => fixture.calls).toContain(`approved:${host.id}`);
+});
+
+test("overlapping preparations settle both host confirmations", async ({ page }) => {
+  const fixture = await open(page, { theme: "ink" });
+  const waiting: (() => void)[] = [];
+  await page.route("**/auth/action-approve-start", async (route) => {
+    await new Promise<void>((resolve) => waiting.push(resolve));
+    await route.fallback();
+  });
+  await remove(page, HOSTS[0].name);
+  await expect.poll(() => waiting.length).toBe(1);
+  await remove(page, HOSTS[1].name);
+  await expect.poll(() => waiting.length).toBe(2);
+  waiting[0]!();
+  await expect(page.getByText(`Remove ${HOSTS[0].name}?`, { exact: true })).toBeVisible();
+  waiting[1]!();
+  const prompt = page.getByRole("dialog", { name: `Remove ${HOSTS[1].name}?`, exact: true });
+  await prompt.getByRole("button", { name: "Keep host", exact: true }).click();
+  for (const host of HOSTS) await expect.poll(() => fixture.calls).toContain(`refused:${host.id}`);
+});
+
+test("a lost Finish waits for the same committed removal receipt", async ({ page }) => {
+  const fixture = await open(page, { held: true, theme: "ink" });
+  const host = HOSTS[0];
+  let releaseReceipt!: () => void;
+  const committed = new Promise<void>((resolve) => { releaseReceipt = resolve; });
+  let removedRequest: string | undefined;
+  await page.route("**/auth/action-approve-finish", async (route) => {
+    removedRequest = (route.request().postDataJSON() as { token: string }).token;
+    await route.abort("connectionclosed");
+  });
+  let waitCount = 0;
+  await page.route("**/auth/action-approval-result", async (route) => {
+    const request = route.request().postDataJSON() as { token: string; wait?: boolean };
+    expect(request.token).toEqual(removedRequest);
+    fixture.calls.push(request.wait ? "wait-for-receipt" : "read-receipt");
+    if (!request.wait) return route.fulfill({ json: { state: "pending" } });
+    waitCount += 1;
+    // First 15 s server wait returns pending; browser re-requests while visible and stops on done.
+    if (waitCount === 1) return route.fulfill({ json: { state: "pending" } });
+    await committed;
+    return route.fulfill({ json: {
+      state: "done", action: "remote.host.remove", target: host.id, outcome: "success", audit_id: 123,
+    } });
+  });
+  await remove(page, host.name);
+  await page.getByRole("button", { name: "Confirm with passkey", exact: true }).click();
+  await expect.poll(() => waitCount).toBe(2);
+  const message = page.locator(".ui-toast").filter({ hasText: "Access revoked. Refresh the host list to check cleanup." });
+  await expect(message).toHaveCount(0);
+  releaseReceipt();
+  await expect(message).toHaveCount(1);
+  expect(waitCount).toBe(2);
+});

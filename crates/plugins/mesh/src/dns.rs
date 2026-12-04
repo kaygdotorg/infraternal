@@ -14,13 +14,16 @@ use crate::dataplane::Config;
 pub(crate) use infraternal_mesh_node::dns::Records;
 /// Name records and direct packet replies from the node DNS engine.
 pub use infraternal_mesh_node::dns::response;
-use infraternal_mesh_node::dns::{DropReason, MAX_PACKET, is_protocol_error, response_for_source};
+use infraternal_mesh_node::{
+    dns::{DropReason, MAX_PACKET, QueryAction, is_protocol_error, plan_query, servfail_response},
+    upstream_dns::{Exchange, Generation, Snapshot, limit_udp},
+};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use std::{
     io::{self, Read as _, Write as _},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::{fd::AsFd, unix::net::UnixStream},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -105,6 +108,12 @@ struct TcpClient {
     last_activity: Instant,
     frame_deadline: Option<Instant>,
     malformed_frames: usize,
+    /// Work awaiting an upstream reply.
+    pending: Option<TcpForward>,
+    /// The snapshot retained only until the queued reply has been written.
+    reply_snapshot: Option<Arc<Records>>,
+    /// DNS policy generation for a queued forwarded reply.
+    reply_generation: Option<Generation>,
 }
 
 impl TcpClient {
@@ -121,6 +130,9 @@ impl TcpClient {
             last_activity: now,
             frame_deadline: Some(now + TCP_MESSAGE_TIMEOUT),
             malformed_frames: 0,
+            pending: None,
+            reply_snapshot: None,
+            reply_generation: None,
         }
     }
 
@@ -191,15 +203,118 @@ fn accept_tcp_connections(
     Ok(())
 }
 
+/// A published record set gains a new identity on each replacement.
+type Published = RwLock<Option<Arc<Records>>>;
+
+/// Gets the plan and its snapshot without holding a lock during upstream work.
+fn query_plan(
+    packet: &[u8],
+    records: &Published,
+    source: IpAddr,
+) -> Result<(Arc<Records>, QueryAction), DropReason> {
+    let snapshot = records
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .ok_or(DropReason::Unencodable)?;
+    let protected = crate::dns_integration::protected_dns_hosts();
+    let action = plan_query(packet, &snapshot, source, &protected)?;
+    Ok((snapshot, action))
+}
+
+/// Executes one admitted question outside both listener workers.
+fn forward(
+    mut exchange: Exchange,
+    packet: &[u8],
+    snapshot: &Arc<Records>,
+    records: &std::sync::Weak<Published>,
+) -> Option<Vec<u8>> {
+    let records = records.upgrade()?;
+    let view = Snapshot::new(&records, snapshot);
+    exchange
+        .forward(packet, &[IpAddr::V4(snapshot.local_address())], &view)
+        .or_else(|| servfail_response(packet))
+}
+
+/// One upstream request in a TCP connection. A completion byte wakes the poll loop.
+struct TcpForward {
+    wake: UnixStream,
+    response: mpsc::Receiver<Option<Vec<u8>>>,
+    generation: Generation,
+}
+
+/// Starts one capped upstream exchange and returns its completion descriptor.
+fn forward_tcp(
+    packet: Vec<u8>,
+    snapshot: Arc<Records>,
+    records: &Arc<Published>,
+) -> Option<TcpForward> {
+    let exchange = Exchange::admit()?;
+    let generation = exchange.generation();
+    let records = Arc::downgrade(records);
+    let (wake, mut signal) = UnixStream::pair().ok()?;
+    let (deliver, response) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("mesh-dns-forward".into())
+        .spawn(move || {
+            let _ = deliver.send(forward(exchange, &packet, &snapshot, &records));
+            let _ = signal.write(&[0]);
+        })
+        .ok()?;
+    Some(TcpForward {
+        wake,
+        response,
+        generation,
+    })
+}
+
+/// Queues one checked DNS response on a client stream.
+fn queue_tcp_response(
+    client: &mut TcpClient,
+    response: Result<Vec<u8>, DropReason>,
+    drops: &DropLog,
+) -> bool {
+    match response {
+        Ok(response) if response.len() <= MAX_PACKET => {
+            if is_protocol_error(&response) {
+                client.malformed_frames += 1;
+                if client.malformed_frames >= TCP_MALFORMED_FRAME_LIMIT {
+                    return false;
+                }
+            }
+            let Ok(response_length) = u16::try_from(response.len()) else {
+                return false;
+            };
+            client.output.clear();
+            client
+                .output
+                .extend_from_slice(&response_length.to_be_bytes());
+            client.output.extend_from_slice(&response);
+            client.output_offset = 0;
+            client.frame_deadline = None;
+            true
+        }
+        Ok(_) => {
+            drops.record(DropReason::AnswerTooLarge);
+            false
+        }
+        Err(reason) => {
+            drops.record(reason);
+            client.malformed_frames += 1;
+            if client.malformed_frames >= TCP_MALFORMED_FRAME_LIMIT {
+                return false;
+            }
+            client.frame_deadline = Some(Instant::now() + TCP_MESSAGE_TIMEOUT);
+            true
+        }
+    }
+}
+
 /// Reads at most one capped, length-prefixed query fragment and queues its UDP-equivalent answer.
 ///
 /// Returns `false` when the connection should close. A frame that gets no answer is counted in
 /// `drops`; too many of them on one connection close it.
-fn read_tcp_request(
-    client: &mut TcpClient,
-    records: &Arc<RwLock<Records>>,
-    drops: &DropLog,
-) -> bool {
+fn read_tcp_request(client: &mut TcpClient, records: &Arc<Published>, drops: &DropLog) -> bool {
     let mut buffer = [0_u8; MAX_PACKET + 2];
     let target_length = client
         .expected_message_length
@@ -228,47 +343,25 @@ fn read_tcp_request(
                 return true;
             }
 
-            let response = {
-                let snapshot = records
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                response_for_source(&client.input[2..], &snapshot, client.source.ip())
-            };
+            let request = client.input.split_off(2);
             client.clear_request();
-            match response {
-                Ok(response) if response.len() <= MAX_PACKET => {
-                    // FORMERR and NOTIMP are answered, but still spend the malformed-frame
-                    // budget, so a stream of junk headers is cut off as before.
-                    if is_protocol_error(&response) {
-                        client.malformed_frames += 1;
-                        if client.malformed_frames >= TCP_MALFORMED_FRAME_LIMIT {
-                            return false;
-                        }
+            let (snapshot, action) = match query_plan(&request, records, client.source.ip()) {
+                Ok(plan) => plan,
+                Err(reason) => return queue_tcp_response(client, Err(reason), drops),
+            };
+            client.reply_snapshot = Some(Arc::clone(&snapshot));
+            match action {
+                QueryAction::Local(reply) => queue_tcp_response(client, Ok(reply), drops),
+                QueryAction::Forward => {
+                    if let Some(pending) = forward_tcp(request.clone(), snapshot, records) {
+                        client.reply_generation = Some(pending.generation);
+                        client.pending = Some(pending);
+                        client.frame_deadline = None;
+                        true
+                    } else {
+                        let reply = servfail_response(&request).ok_or(DropReason::Unencodable);
+                        queue_tcp_response(client, reply, drops)
                     }
-                    let Ok(response_length) = u16::try_from(response.len()) else {
-                        return false;
-                    };
-                    client.output.clear();
-                    client
-                        .output
-                        .extend_from_slice(&response_length.to_be_bytes());
-                    client.output.extend_from_slice(&response);
-                    client.output_offset = 0;
-                    client.frame_deadline = None;
-                    true
-                }
-                Ok(_) => {
-                    drops.record(DropReason::AnswerTooLarge);
-                    false
-                }
-                Err(reason) => {
-                    drops.record(reason);
-                    client.malformed_frames += 1;
-                    if client.malformed_frames >= TCP_MALFORMED_FRAME_LIMIT {
-                        return false;
-                    }
-                    client.frame_deadline = Some(Instant::now() + TCP_MESSAGE_TIMEOUT);
-                    true
                 }
             }
         }
@@ -294,6 +387,8 @@ fn write_tcp_response(client: &mut TcpClient) -> bool {
     }
     client.output.clear();
     client.output_offset = 0;
+    client.reply_snapshot = None;
+    client.reply_generation = None;
     client.frame_deadline = Some(Instant::now() + TCP_MESSAGE_TIMEOUT);
     true
 }
@@ -302,29 +397,79 @@ fn write_tcp_response(client: &mut TcpClient) -> bool {
 fn service_tcp_client(
     client: &mut TcpClient,
     ready: PollFlags,
-    records: &Arc<RwLock<Records>>,
+    records: &Arc<Published>,
     drops: &DropLog,
 ) -> bool {
     if ready.intersects(PollFlags::POLLERR | PollFlags::POLLNVAL) {
         return false;
     }
+    if client.pending.is_some() {
+        if !ready.intersects(PollFlags::POLLIN | PollFlags::POLLHUP) {
+            return true;
+        }
+        let Some(reply) = client
+            .pending
+            .take()
+            .and_then(|pending| pending.response.try_recv().ok())
+            .flatten()
+        else {
+            return false;
+        };
+        return queue_tcp_response(client, Ok(reply), drops);
+    }
     if client.output.is_empty() {
         if ready.contains(PollFlags::POLLIN) && !read_tcp_request(client, records, drops) {
             return false;
         }
-    } else if ready.contains(PollFlags::POLLOUT) && !write_tcp_response(client) {
-        return false;
+    } else if ready.contains(PollFlags::POLLOUT) {
+        let active = records
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if client
+            .reply_snapshot
+            .as_ref()
+            .is_some_and(|old| active.as_ref().is_none_or(|now| !Arc::ptr_eq(old, now)))
+        {
+            return false;
+        }
+        let written = match client.reply_generation {
+            Some(generation) => generation
+                .deliver(|| write_tcp_response(client))
+                .unwrap_or(false),
+            None => write_tcp_response(client),
+        };
+        if !written {
+            return false;
+        }
     }
-    !(ready.contains(PollFlags::POLLHUP) && client.output.is_empty())
+    !(ready.contains(PollFlags::POLLHUP) && client.output.is_empty() && client.pending.is_none())
+}
+
+/// Holds a snapshot lease only while sending the nonblocking datagram.
+fn send_udp_if_active(
+    records: &Published,
+    snapshot: &Arc<Records>,
+    socket: &UdpSocket,
+    source: SocketAddr,
+    reply: &[u8],
+    generation: Option<Generation>,
+) {
+    Snapshot::new(records, snapshot).with_current(|| {
+        if let Some(generation) = generation {
+            let _ = generation.deliver(|| socket.send_to(reply, source));
+        } else {
+            let _ = socket.send_to(reply, source);
+        }
+    });
 }
 
 /// Serves UDP on its own worker so TCP framing and clients cannot delay datagrams.
 ///
 /// Every datagram that gets no reply is counted in `drops`.
 fn run_udp_worker(
-    sockets: &[UdpSocket],
+    sockets: &[Arc<UdpSocket>],
     shutdown_reader: &UnixStream,
-    records: &Arc<RwLock<Records>>,
+    records: &Arc<Published>,
     drops: &DropLog,
 ) {
     let mut query = [0_u8; MAX_PACKET + 1];
@@ -372,15 +517,38 @@ fn run_udp_worker(
                 drops.record(DropReason::Oversized);
                 continue;
             }
-            let response = {
-                let snapshot = records
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                response_for_source(&query[..length], &snapshot, source.ip())
-            };
-            match response {
-                Ok(reply) => {
-                    let _ = socket.send_to(&reply, source);
+            let packet = &query[..length];
+            match query_plan(packet, records, source.ip()) {
+                Ok((snapshot, QueryAction::Local(reply))) => {
+                    send_udp_if_active(records, &snapshot, socket, source, &reply, None);
+                }
+                Ok((snapshot, QueryAction::Forward)) => {
+                    if let Some(exchange) = Exchange::admit() {
+                        let generation = exchange.generation();
+                        let socket = Arc::downgrade(socket);
+                        let records = Arc::downgrade(records);
+                        let packet = packet.to_vec();
+                        let _ = thread::Builder::new()
+                            .name("mesh-dns-forward".into())
+                            .spawn(move || {
+                                let reply = forward(exchange, &packet, &snapshot, &records)
+                                    .and_then(|reply| limit_udp(&packet, reply, MAX_PACKET));
+                                if let (Some(reply), Some(socket), Some(records)) =
+                                    (reply, socket.upgrade(), records.upgrade())
+                                {
+                                    send_udp_if_active(
+                                        &records,
+                                        &snapshot,
+                                        &socket,
+                                        source,
+                                        &reply,
+                                        Some(generation),
+                                    );
+                                }
+                            });
+                    } else if let Some(reply) = servfail_response(packet) {
+                        send_udp_if_active(records, &snapshot, socket, source, &reply, None);
+                    }
                 }
                 Err(reason) => drops.record(reason),
             }
@@ -392,7 +560,7 @@ fn run_udp_worker(
 fn run_tcp_worker(
     listeners: &[TcpListener],
     shutdown_reader: &UnixStream,
-    records: &Arc<RwLock<Records>>,
+    records: &Arc<Published>,
     drops: &DropLog,
 ) {
     let mut clients = Vec::<TcpClient>::new();
@@ -409,6 +577,9 @@ fn run_tcp_worker(
                 .map(|listener| PollFd::new(listener.as_fd(), PollFlags::POLLIN)),
         );
         descriptors.extend(clients.iter().map(|client| {
+            if let Some(pending) = client.pending.as_ref() {
+                return PollFd::new(pending.wake.as_fd(), PollFlags::POLLIN);
+            }
             let flags = if client.output.is_empty() {
                 PollFlags::POLLIN
             } else {
@@ -464,7 +635,7 @@ fn run_tcp_worker(
 /// snapshot, never a half-updated one. Dropping the resolver stops both workers and waits for them.
 pub struct Resolver {
     address: Ipv4Addr,
-    records: Arc<RwLock<Records>>,
+    records: Arc<Published>,
     udp_shutdown: UnixStream,
     tcp_shutdown: UnixStream,
     udp_worker: Option<JoinHandle<()>>,
@@ -584,15 +755,17 @@ impl Resolver {
     ) -> io::Result<Self> {
         let address = initial.local_address();
         listener.set_nonblocking(true)?;
-        let mut worker_sockets = vec![socket];
+        socket.set_nonblocking(true)?;
+        let mut worker_sockets = vec![Arc::new(socket)];
         let mut worker_listeners = vec![listener];
         if let Some((system_socket, system_listener)) = system_pair {
-            worker_sockets.push(system_socket);
+            system_socket.set_nonblocking(true)?;
+            worker_sockets.push(Arc::new(system_socket));
             worker_listeners.push(system_listener);
         }
         let (mut udp_shutdown, udp_shutdown_reader) = UnixStream::pair()?;
         let (tcp_shutdown, tcp_shutdown_reader) = UnixStream::pair()?;
-        let records = Arc::new(RwLock::new(initial));
+        let records = Arc::new(RwLock::new(Some(Arc::new(initial))));
         // One drop log for both workers, so its rate limit covers the whole resolver.
         let drops = Arc::new(DropLog::default());
         let udp_records = Arc::clone(&records);
@@ -650,10 +823,7 @@ impl Resolver {
             ));
         }
         let next = Records::from_config(config)?;
-        *self
-            .records
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+        self.publish(next);
         Ok(())
     }
 
@@ -662,7 +832,7 @@ impl Resolver {
         *self
             .records
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = records;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(records));
     }
 }
 
@@ -674,6 +844,11 @@ fn system_port_for_node() -> bool {
 
 impl Drop for Resolver {
     fn drop(&mut self) {
+        // Retire the whole snapshot before waking the listener workers.
+        *self
+            .records
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // The independent pipes wake both poll loops without touching DNS sockets.
         let _ = self.udp_shutdown.write(&[0]);
         let _ = self.tcp_shutdown.write(&[0]);
@@ -690,6 +865,38 @@ impl Drop for Resolver {
 #[cfg(test)]
 mod source_tests {
     use super::*;
+
+    /// An upstream completion from a retired snapshot must not write a reply.
+    #[test]
+    fn retired_snapshot_cannot_write_a_dns_reply() -> io::Result<()> {
+        let tx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let rx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let retired = Arc::new(Records::empty(Ipv4Addr::LOCALHOST));
+        let active = Arc::new(Records::empty(Ipv4Addr::LOCALHOST));
+        let published = Published::new(Some(Arc::clone(&active)));
+
+        rx.set_nonblocking(true)?;
+        send_udp_if_active(
+            &published,
+            &retired,
+            &tx,
+            rx.local_addr()?,
+            b"retired",
+            None,
+        );
+        let mut received = [0; 16];
+        assert!(
+            rx.recv(&mut received)
+                .is_err_and(|err| err.kind() == io::ErrorKind::WouldBlock)
+        );
+
+        rx.set_nonblocking(false)?;
+        rx.set_read_timeout(Some(Duration::from_secs(1)))?;
+        send_udp_if_active(&published, &active, &tx, rx.local_addr()?, b"active", None);
+        let len = rx.recv(&mut received)?;
+        assert_eq!(&received[..len], b"active");
+        Ok(())
+    }
 
     /// The first drop is logged at once; drops inside the interval are counted and reported by
     /// the first line after it, so a flood writes one line a minute.

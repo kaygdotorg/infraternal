@@ -1,4 +1,4 @@
-//! Every change that creates or widens access needs the browser's 15-minute admin window
+//! Every change that creates or widens access needs the browser's admin window
 //! [D209, D333, D375 A4] (#733). These tests send the real calls over a signed-in socket whose
 //! tap is old, then again after a new tap.
 use super::*;
@@ -112,11 +112,7 @@ async fn widening_the_mesh_needs_the_admin_window() {
     let _guard = SERIAL.lock().await;
     let (f, address, server) = socket_fixture().await;
     mesh_inventory(&f.auth.pool).await;
-    tapped(
-        &f.auth.pool,
-        infraternal_plugin_api::ADMIN_WINDOW_SECONDS + 1,
-    )
-    .await;
+    tapped(&f.auth.pool, f.auth.admin_window.seconds() + 1).await;
     let mut socket = browser(&f, address).await;
     let changes = [
         (
@@ -160,11 +156,7 @@ async fn widening_the_mesh_needs_the_admin_window() {
 async fn widening_login_access_needs_the_admin_window() {
     let _guard = SERIAL.lock().await;
     let (f, address, server) = socket_fixture().await;
-    tapped(
-        &f.auth.pool,
-        infraternal_plugin_api::ADMIN_WINDOW_SECONDS + 1,
-    )
-    .await;
+    tapped(&f.auth.pool, f.auth.admin_window.seconds() + 1).await;
     let mut socket = browser(&f, address).await;
     let widen = [
         (
@@ -196,11 +188,7 @@ async fn widening_login_access_needs_the_admin_window() {
             rule = result["id"].clone();
         }
     }
-    tapped(
-        &f.auth.pool,
-        infraternal_plugin_api::ADMIN_WINDOW_SECONDS + 1,
-    )
-    .await;
+    tapped(&f.auth.pool, f.auth.admin_window.seconds() + 1).await;
     for (action, input) in [
         ("mesh-ssh.login-rule-remove", json!({"id":rule})),
         (
@@ -230,5 +218,41 @@ async fn widening_login_access_needs_the_admin_window() {
         ]
         .map(|action| (f.user.clone(), action.to_owned()))
     );
+    server.abort();
+}
+
+/// The same socket keeps the sign-in tap but sees a policy edit before the next write.
+#[tokio::test]
+async fn mesh_rotation_reads_the_live_window_on_the_same_socket() {
+    let _guard = SERIAL.lock().await;
+    let (f, address, server) = socket_fixture().await;
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM mesh_state WHERE singleton=1")
+        .fetch_one(&f.auth.pool)
+        .await
+        .unwrap();
+    tapped(&f.auth.pool, 600).await;
+    let mut socket = browser(&f, address).await;
+    let (ok, result) = call(
+        &mut socket,
+        "mesh.rotation.interval.set",
+        &json!({"rotation_period_secs": 900, "expected_revision": revision}),
+    )
+    .await;
+    assert!(ok, "a ten-minute tap still allows rotation: {result}");
+    f.auth.admin_window.publish_minutes(5);
+    let (ok, result) = call(
+        &mut socket,
+        "mesh.rotation.interval.set",
+        &json!({"rotation_period_secs": 1800, "expected_revision": revision + 1}),
+    )
+    .await;
+    assert!(!ok);
+    assert_eq!(result["error"], "confirm with your passkey again");
+    let saved: i64 =
+        sqlx::query_scalar("SELECT rotation_period_secs FROM mesh_dataplane WHERE singleton=1")
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert_eq!(saved, 900);
     server.abort();
 }

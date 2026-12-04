@@ -112,7 +112,7 @@ let
     lockFile = ../Cargo.lock;
     # Fixed source hashes for commits pinned in Cargo.lock; required in the sandbox.
     outputHashes."gotatun-0.10.3" = "sha256-OvdNIAgCifkzf/USyyVrkkIeF/jwgnoA5ThrAUh7TEA=";
-    outputHashes."keepass-0.0.0-placeholder-version" = "sha256-8GMf0XfBU473VSwfEeYCBC4jgR/3dlkGwVHC+lJEc/I=";
+    outputHashes."keepass-0.0.0-placeholder-version" = "sha256-VPLVCyQ3TIozZMC875m1rDA8FqDOSoTWFMgU4sKvOhU=";
   };
   bunDeps = stdenv.mkDerivation {
     # The name carries the lock's hash, so a changed lock is always fetched again
@@ -139,7 +139,7 @@ let
     outputHashAlgo = "sha256";
     # Refresh this hash when either Bun input changes: a cached fixed output
     # can otherwise retain an older dependency tree without rebuilding it.
-    outputHash = "sha256-P6gdqajvR34Ax5Z7uI3Y7LB5kfFvRD0BKgtCSYJJrnk=";
+    outputHash = "sha256-VmsqcXV40ZHATvT4wg83KnTU+KFObmJoe/Lgna4IW5U=";
     dontFixup = true;
   };
   rustupShim = writeShellScriptBin "rustup" ''
@@ -165,6 +165,9 @@ let
     buildPhase = ''
       export CARGO_HOME="$TMPDIR/cargo" CARGO_TARGET_DIR="$TMPDIR/target"
       export CARGO_BUILD_JOBS="$NIX_BUILD_CORES" CARGO_NET_OFFLINE=true
+      # Match the pinned Cargo sparse registry's path after the archive build
+      # remaps CARGO_HOME to /cargo. Panic diagnostics embed these paths.
+      export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--remap-path-prefix=${cargoDeps}=/cargo/registry/src/index.crates.io-1949cf8c6b5b557f"
       mkdir -p "$CARGO_HOME"
       sed 's|directory = "cargo-vendor-dir"|directory = "${cargoDeps}"|' \
         ${cargoDeps}/.cargo/config.toml > "$CARGO_HOME/config.toml"
@@ -248,7 +251,10 @@ in stdenv.mkDerivation {
     rm "$TMPDIR/bundle/SHA256SUMS"
     export INFRATERNAL_BUILD_COMMIT=${lib.escapeShellArg revision}
     export INFRATERNAL_BUILD_DATE="$(date -u -d @${toString epoch} +%Y-%m-%dT%H:%M:%S.000Z)"
-    export TRACER_DIST=dist TRACER_SEARCH_ASSETS=${searchWeb}
+    # The web build copies the search directory with its modes, then writes
+    # compression sidecars into that copy. Stage writable modes before the copy.
+    export TRACER_DIST=dist TRACER_SEARCH_ASSETS="$TMPDIR/search-web"
+    bash ${./stage-search-assets.sh} ${searchWeb} "$TRACER_SEARCH_ASSETS"
     cp -R ${bunDeps}/node_modules apps/tracer/node_modules
     chmod -R u+w apps/tracer/node_modules
     (cd apps/tracer && bun run build)

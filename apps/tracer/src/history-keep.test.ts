@@ -11,6 +11,7 @@ import {
   concatBytes,
   hasKeepableContent,
   keepHistoryVt,
+  keepHistoryVtSlices,
   SKIPPED_OUTPUT_MARKER,
   withoutLeadingReset,
 } from "./history-keep";
@@ -191,4 +192,25 @@ describe("a repaint keeps the device's history", () => {
     expect(Array.from(withoutLeadingReset(Uint8Array.of(0x41, 0x1b, 0x63)))).toEqual([0x41, 0x1b, 0x63]);
     expect(Array.from(withoutLeadingReset(Uint8Array.of(0x1b)))).toEqual([0x1b]);
   });
+});
+
+test("sliced history saves the same bytes and copied screen as the single repaint", () => {
+  const source = ghostty.createTerminal(80, 24, LARGE);
+  try {
+    source.write(Array.from({ length: 132 }, (_, row) => `\x1b[32mline ${row} 好\x1b[0m\r\n`).join(""));
+    const options = { skipped: true };
+    const expected = keepHistoryVt(source, options)!;
+    const slices = keepHistoryVtSlices(source, options);
+    const chunks: Uint8Array[] = [];
+    let slice = slices.next();
+    while (!slice.done) {
+      if (slice.value.byteLength) chunks.push(slice.value);
+      slice = slices.next();
+    }
+    expect(chunks.length).toBeGreaterThan(4);
+    expect(Buffer.concat(chunks)).toEqual(Buffer.from(expected.bytes));
+    expect(slice.value?.screen).toBe(expected.screen);
+  } finally {
+    source.free();
+  }
 });

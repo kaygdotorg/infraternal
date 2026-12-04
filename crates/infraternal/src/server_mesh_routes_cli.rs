@@ -83,12 +83,10 @@ pub(crate) fn run(
             "mesh.route.approve" => {
                 let node = matches
                     .get_one::<String>("node")
-                    .map(String::as_str)
-                    .unwrap_or_default();
+                    .map_or_default(String::as_str);
                 let network = matches
                     .get_one::<String>("network")
-                    .map(String::as_str)
-                    .unwrap_or_default();
+                    .map_or_default(String::as_str);
                 approve(
                     &data,
                     node,

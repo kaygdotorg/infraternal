@@ -704,7 +704,7 @@ impl Bootstrap {
     /// Start the same host-setup handler under a scope-checked API-key identity.
     /// The bearer value never enters the SSH plugin; only its one-way id is retained.
     /// # Errors
-    /// Refuses malformed key ids and the ordinary bounded batch admission errors.
+    /// Refuses root work, malformed key ids and bounded batch admission errors.
     pub fn start_api_key(
         &self,
         owner: String,
@@ -713,6 +713,12 @@ impl Bootstrap {
     ) -> Result<Batch, Failure> {
         let authority = Authority::for_api_key(owner, key_hash)
             .ok_or_else(|| Failure::unsupported("The access key is unavailable."))?;
+        if targets
+            .iter()
+            .any(|target| target.mode == crate::model::InstallMode::Root)
+        {
+            return Err(Failure::unsupported("Root setup needs its exact approval."));
+        }
         self.start_authority(authority, targets, None, Vec::new())
     }
 

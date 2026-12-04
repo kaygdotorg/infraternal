@@ -449,10 +449,7 @@ async fn hostname_migration_upgrades_release6_copy_without_changing_canvas_or_ch
     println!(
         "RELEASE7_MIGRATION before=28 applied={} last_version={} preserved_checksums=28 canvas_revision=7 receipt_count=0 placeholder=host-000000 integrity=ok",
         after.len(),
-        after
-            .last()
-            .map(|(version, _)| *version)
-            .unwrap_or_default()
+        after.last().map_or_default(|(version, _)| *version)
     );
 }
 
@@ -1149,6 +1146,10 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
     ] {
         expected.push(("index".into(), index.into()));
     }
+    // The credential proxy adds these objects after the host-mode migration.
+    expected.push(("table".into(), "credential_proxy_grants".into()));
+    expected.push(("table".into(), "credential_proxy_nodes".into()));
+    expected.push(("index".into(), "credential_proxy_grants_program".into()));
     expected.sort();
     assert_eq!(
         schema_objects(&pool).await,

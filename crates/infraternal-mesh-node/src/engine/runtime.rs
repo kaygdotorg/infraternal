@@ -141,6 +141,10 @@ pub trait HostNet: Send + Sync + Sized + 'static {
     #[cfg(feature = "mesh-dns")]
     fn publish_dns(resolver: &Self::Resolver, records: crate::dns::Records);
 
+    /// Retires any DNS snapshot owned directly by the tunnel before stop.
+    #[cfg(feature = "mesh-dns")]
+    fn retire_tunnel_dns(_utun: &Self::Tunnel) {}
+
     /// Release host DNS and the runtime's bound resolver before closing the tunnel.
     /// # Errors
     /// Reports a failed host resolver removal.
@@ -504,6 +508,9 @@ pub enum WorkerCommand {
         /// Result of applying the host route/interface MTU update.
         reply: sync::SyncSender<io::Result<()>>,
     },
+    /// Re-evaluate host DNS integration against the active snapshot (#580).
+    #[cfg(feature = "mesh-dns")]
+    RefreshDns(sync::SyncSender<io::Result<()>>),
     /// Request teardown and wait for host cleanup.
     Stop(sync::SyncSender<io::Result<()>>),
     /// Hand a real-Mac test the worker's admission guard, so it can check what the guard
@@ -856,6 +863,18 @@ impl Worker {
         let (reply, result) = sync::sync_channel(1);
         self.commands
             .send(WorkerCommand::SetPrivateKey { private_key, reply })
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        result.recv().map_err(|_| io::ErrorKind::BrokenPipe)?
+    }
+
+    /// Re-evaluate host DNS integration against the active snapshot (#580).
+    /// # Errors
+    /// Reports a stopped worker or a host-resolver update failure.
+    #[cfg(feature = "mesh-dns")]
+    pub fn refresh_dns(&self) -> io::Result<()> {
+        let (reply, result) = sync::sync_channel(1);
+        self.commands
+            .send(WorkerCommand::RefreshDns(reply))
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         result.recv().map_err(|_| io::ErrorKind::BrokenPipe)?
     }
@@ -1355,8 +1374,7 @@ impl<H: HostNet> RuntimeState<H> {
         let previous_admitted = old_config
             .as_ref()
             .and_then(|old| peers_for_config(old, H::side_socket()).ok())
-            .map(|old_peers| installed_keys(&old_peers))
-            .unwrap_or_default();
+            .map_or_default(|old_peers| installed_keys(&old_peers));
         let mut pre_admitted = false;
         if !admitted.is_subset(&previous_admitted) {
             let mut admission = self.admission.write().await;
@@ -1519,12 +1537,35 @@ impl<H: HostNet> RuntimeState<H> {
         })
     }
 
+    /// Re-applies host DNS integration for the active configuration snapshot (#580).
+    ///
+    /// Called when protected relay host names change so newly-conflicting suffixes are removed
+    /// and previously-refused suffixes are restored without waiting for a new mesh snapshot.
+    #[cfg(feature = "mesh-dns")]
+    fn refresh_dns(&mut self) -> io::Result<()> {
+        let (Some(config), Some(utun)) = (self.config.as_ref(), self.utun.as_ref()) else {
+            return Ok(());
+        };
+        let records = crate::dns::Records::from_config(config)?;
+        H::configure_dns(
+            &mut self.dns_integration,
+            utun,
+            &records,
+            config.addresses.ipv6,
+        )
+    }
+
     /// Removes managed DNS files, peer routes and the owned device before stopping the utun.
     /// # Errors
     /// Returns a DNS or route cleanup error after the device and utun descriptor have been stopped.
     pub async fn stop(&mut self) -> io::Result<()> {
         #[cfg(feature = "mesh-dns")]
-        let dns_result = H::stop_dns(&mut self.dns_integration, &mut self.dns_resolver);
+        let dns_result = {
+            if let Some(utun) = self.utun.as_ref() {
+                H::retire_tunnel_dns(utun);
+            }
+            H::stop_dns(&mut self.dns_integration, &mut self.dns_resolver)
+        };
         #[cfg(not(feature = "mesh-dns"))]
         let dns_result: io::Result<()> = Ok(());
         let route_result = self.utun.as_ref().map_or(Ok(()), |utun| {
@@ -1544,6 +1585,11 @@ impl<H: HostNet> RuntimeState<H> {
             None => Ok(()),
         };
         self.utun.take();
+        // Closing a tunnel can release a route that failed to delete while it
+        // was attached. Retry the retained DNS cleanup before the worker exits.
+        #[cfg(feature = "mesh-dns")]
+        let dns_result =
+            dns_result.or_else(|_| H::stop_dns(&mut self.dns_integration, &mut self.dns_resolver));
         self.routes.clear();
         self.route_mtus.clear();
         #[cfg(feature = "relay")]
@@ -2080,6 +2126,16 @@ pub async fn run_worker<H: HostNet>(
                         let result = state.set_relay_route_mtu(key, mtu).await;
                         let _ = reply.send(result);
                     }
+                    #[cfg(feature = "mesh-dns")]
+                    WorkerCommand::RefreshDns(reply) => {
+                        let result = state.refresh_dns();
+                        if let Err(error) = &result {
+                            tracing::warn!(
+                                "mesh DNS host resolver integration could not be refreshed: {error}"
+                            );
+                        }
+                        let _ = reply.send(result);
+                    }
                     WorkerCommand::Stop(reply) => {
                         let result = state.stop().await;
                         let _ = reply.send(result);
@@ -2106,6 +2162,8 @@ pub async fn run_worker<H: HostNet>(
                 confirmed_scan.finish(Instant::now());
             }
             () = announcement_due::<H>(announcer.as_mut()) => {
+                #[cfg(feature = "mesh-dns")]
+                crate::upstream_dns::invalidate();
                 if let Some(device) = &state.device
                     && let Some(sessions) = announce_underlay_on_route_event(
                         announcer.as_mut(),
@@ -2255,7 +2313,7 @@ mod relay_tests {
         #[cfg(feature = "mesh-dns")]
         type Resolver = ();
         #[cfg(feature = "mesh-dns")]
-        type DnsIntegration = ();
+        type DnsIntegration = usize;
 
         fn register((): Self::OpenTunnel, filter: Arc<PacketFilter>) -> io::Result<Self::Tunnel> {
             let (a, b) = UnixDatagram::pair()?;
@@ -2418,11 +2476,12 @@ mod relay_tests {
 
         #[cfg(feature = "mesh-dns")]
         fn configure_dns(
-            _integration: &mut Self::DnsIntegration,
+            integration: &mut Self::DnsIntegration,
             _utun: &Self::Tunnel,
             _records: &crate::dns::Records,
             _address: Ipv6Addr,
         ) -> io::Result<()> {
+            *integration += 1;
             Ok(())
         }
 
@@ -2536,7 +2595,7 @@ mod relay_tests {
             #[cfg(feature = "mesh-dns")]
             dns_resolver: Some(()),
             #[cfg(feature = "mesh-dns")]
-            dns_integration: (),
+            dns_integration: 0,
         }
     }
 
@@ -2892,6 +2951,35 @@ mod relay_tests {
         let filter = TestHost::filter(state.utun.as_ref().unwrap());
         assert_eq!(filter.oversized_relay_packet(&outgoing), Some(1104));
         assert_eq!(state.interface_mtu, 1280);
+        let _ = state.stop().await;
+    }
+
+    /// Refreshing host DNS re-invokes `H::configure_dns` for the active snapshot so relay list
+    /// changes update macOS `/etc/resolver` without waiting for a new mesh config (#580).
+    #[cfg(feature = "mesh-dns")]
+    #[tokio::test]
+    async fn refresh_dns_reapplies_host_dns_for_active_snapshot() {
+        let peer_key = [11_u8; 32];
+        let peer = Peer {
+            key: peer_key,
+            previous_key: None,
+            previous_active: false,
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 8),
+                ipv6: "fd01::8".parse().unwrap(),
+            },
+            endpoint: None,
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: false,
+        };
+        let mut state = start_runtime(test_config(peer, 1, None)).await;
+        assert_eq!(state.dns_integration, 0);
+        state.refresh_dns().expect("refresh host DNS");
+        assert_eq!(state.dns_integration, 1);
+        state.config = None;
+        state.refresh_dns().expect("no-op without config");
+        assert_eq!(state.dns_integration, 1);
         let _ = state.stop().await;
     }
 

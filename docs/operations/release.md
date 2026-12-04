@@ -158,12 +158,17 @@ print(json.dumps({
 `scripts/release/macos-signed` invokes `scripts/macos-release` with
 `--delete-keychain` and `--asc-dir`, builds the `release_macos_host_cargo_args`
 CLI and `release_macos_helper_cargo_args` desktop helper, assembles
-`InfraternalCaptureHelper.app` with `scripts/desktop-helper-bundle`, signs all
-three with the hardened runtime and a secure timestamp, submits to Apple's
-notary service, staples `InfraternalCaptureHelper.app`, verifies `codesign
---verify --strict`, verifies all three share one Team ID and satisfy the agent's
-helper `PeerRequirement`, runs `spctl -a -vv` and `xcrun stapler validate` on
-the app bundle, and deletes the temporary keychain before exiting.
+`InfraternalCaptureHelper.app` with `scripts/desktop-helper-bundle`, and signs
+the CLI, desktop helper, and capture app with the hardened runtime and a secure
+timestamp. Both signing paths sign the capture app's power events executable
+before sealing the app. Before each app submission, the signer checks every
+Mach-O with `codesign --verify --strict` and confirms the hardened runtime and
+secure timestamp on every architecture, including files the outer signature
+seals as resources. The release script submits to Apple, staples
+`InfraternalCaptureHelper.app`, verifies the three components share one Team ID
+and satisfy the helper `PeerRequirement`, runs `spctl -a -vvv` and
+`xcrun stapler validate` on the capture app, and deletes the temporary keychain
+before exiting.
 
 The handoff contains `VERSION`, `MACOS-BUILD`, `SHA256SUMS`,
 `infraternal-aarch64-darwin` and `infraternal-macos-arm64.zip`. The ZIP holds

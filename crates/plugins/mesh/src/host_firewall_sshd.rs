@@ -798,8 +798,7 @@ fn expand_word(word: &str, environment: &HashMap<String, String>) -> Vec<String>
     {
         return environment
             .get(name)
-            .map(|value| value.split_ascii_whitespace().map(str::to_owned).collect())
-            .unwrap_or_default();
+            .map_or_default(|value| value.split_ascii_whitespace().map(str::to_owned).collect());
     }
     let mut expanded = String::new();
     let mut rest = word;

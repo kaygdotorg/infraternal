@@ -10,7 +10,10 @@
 //! sentence and reports nothing to roll back. The owner controls therefore ship without being
 //! able to change anything, which is the safe default.
 use crate::update::Confirmed;
-use infraternal_plugin_api::{Operation, authority::Admission};
+use infraternal_plugin_api::{
+    Operation,
+    authority::{Admission, RestartAudit},
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -56,10 +59,16 @@ pub struct Started {
 pub trait UpdateApplier: Send + Sync {
     /// Switch to `release`, the release [`crate::update::Updater::confirm_staged`] just
     /// re-verified. The implementation holds `release` (and so the folder lock) until the switch
-    /// is done, and records `applied` or `failed` in the history.
+    /// is done. Returning acceptance transfers responsibility for the audit to the worker.
+    /// The worker settles a refusal itself. A successful restart settles the pending row.
     /// # Errors
     /// A fixed public sentence saying why nothing was started.
-    fn apply(&self, release: Confirmed) -> Operation<'_, Result<Started, &'static str>>;
+    fn apply(
+        &self,
+        release: Confirmed,
+        admission: Arc<dyn Admission>,
+        audit: Option<RestartAudit>,
+    ) -> Operation<'_, Result<Started, &'static str>>;
 
     /// Go back to the previous version with the pre-update database copy (D295).
     /// Recheck `admission` and any named version after preparation, before changing rollback state.
@@ -79,7 +88,12 @@ pub trait UpdateApplier: Send + Sync {
 pub struct Unavailable;
 
 impl UpdateApplier for Unavailable {
-    fn apply(&self, _release: Confirmed) -> Operation<'_, Result<Started, &'static str>> {
+    fn apply(
+        &self,
+        _release: Confirmed,
+        _admission: Arc<dyn Admission>,
+        _audit: Option<RestartAudit>,
+    ) -> Operation<'_, Result<Started, &'static str>> {
         Box::pin(async { Err(NOT_BUILT) })
     }
     fn rollback(

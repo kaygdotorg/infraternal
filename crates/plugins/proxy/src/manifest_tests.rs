@@ -5,6 +5,7 @@ use super::manifest::{
 };
 use sha2::{Digest, Sha256};
 
+/// Supplies a valid component manifest that each test can vary independently.
 fn manifest() -> ComponentManifest {
     ComponentManifest {
         component: "traefik".to_owned(),
@@ -12,12 +13,12 @@ fn manifest() -> ComponentManifest {
         release_version: "0.1.0".to_owned(),
         os: "linux".to_owned(),
         arch: "amd64".to_owned(),
-        archive_filename: "traefik_v3.7.17_linux_amd64.tar.gz".to_owned(),
+        archive_filename: "traefik_v3.8.0_linux_amd64.tar.gz".to_owned(),
         archive_url:
-            "https://github.com/traefik/traefik/releases/download/v3.7.17/traefik_v3.7.17_linux_amd64.tar.gz"
+            "https://github.com/traefik/traefik/releases/download/v3.8.0/traefik_v3.8.0_linux_amd64.tar.gz"
                 .to_owned(),
         mirror_path:
-            "components/0.1.0/proxy/linux/amd64/traefik_v3.7.17_linux_amd64.tar.gz".to_owned(),
+            "components/0.1.0/proxy/linux/amd64/traefik_v3.8.0_linux_amd64.tar.gz".to_owned(),
         archive_sha256: "a".repeat(64),
         archive_size: 1024,
         executable: "traefik".to_owned(),
@@ -53,12 +54,13 @@ fn release_manifest_rejects_a_different_architecture() {
     assert!(manifest().validate_for("linux", "arm64").is_err());
 }
 
+/// Accepts published edge versions and refuses malformed or unsafe release paths.
 #[test]
 fn release_version_validation_matches_the_publisher_formats() {
     let mut edge = manifest();
     edge.release_version = "edge-20261101T123456Z".to_owned();
     edge.mirror_path =
-        "components/edge-20261101T123456Z/proxy/linux/amd64/traefik_v3.7.17_linux_amd64.tar.gz"
+        "components/edge-20261101T123456Z/proxy/linux/amd64/traefik_v3.8.0_linux_amd64.tar.gz"
             .to_owned();
     assert!(edge.validate_for("linux", "amd64").is_ok());
 
@@ -70,7 +72,7 @@ fn release_version_validation_matches_the_publisher_formats() {
         let mut manifest = manifest();
         manifest.release_version = invalid.to_owned();
         manifest.mirror_path =
-            format!("components/{invalid}/proxy/linux/amd64/traefik_v3.7.17_linux_amd64.tar.gz");
+            format!("components/{invalid}/proxy/linux/amd64/traefik_v3.8.0_linux_amd64.tar.gz");
         assert!(
             manifest.validate_for("linux", "amd64").is_err(),
             "accepted invalid release version: {invalid}"

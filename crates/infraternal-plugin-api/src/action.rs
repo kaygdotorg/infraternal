@@ -8,6 +8,8 @@ use serde::Serialize;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JsonSchemaType {
+    /// A JSON value without a type restriction.
+    Any,
     /// A JSON string.
     String,
     /// A JSON integer.
@@ -22,11 +24,19 @@ pub enum JsonSchemaType {
     Array,
 }
 
+impl JsonSchemaType {
+    /// Omit the JSON Schema type keyword when any JSON value is allowed.
+    #[allow(clippy::trivially_copy_pass_by_ref)] // Serde passes field predicates a reference.
+    fn is_any(&self) -> bool {
+        *self == Self::Any
+    }
+}
+
 /// A small JSON Schema document with stable, ordered object properties.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct JsonSchema {
     /// The JSON Schema type.
-    #[serde(rename = "type")]
+    #[serde(rename = "type", skip_serializing_if = "JsonSchemaType::is_any")]
     pub schema_type: JsonSchemaType,
     /// Human-readable explanation of the value.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -46,6 +56,12 @@ pub struct JsonSchema {
 }
 
 impl JsonSchema {
+    /// Describe a value without restricting its JSON type.
+    #[must_use]
+    pub fn any(description: impl Into<String>) -> Self {
+        Self::scalar(JsonSchemaType::Any, description.into())
+    }
+
     /// Create a string schema with a description.
     #[must_use]
     pub fn string(description: impl Into<String>) -> Self {
@@ -212,6 +228,7 @@ impl JsonSchema {
         }
     }
 
+    /// Reject fields that do not match this schema type and check every nested schema.
     fn validate(&self) -> Result<(), RegistryError> {
         match self.schema_type {
             JsonSchemaType::Object => {
@@ -246,7 +263,8 @@ impl JsonSchema {
                     })?
                     .validate()?;
             }
-            JsonSchemaType::String
+            JsonSchemaType::Any
+            | JsonSchemaType::String
             | JsonSchemaType::Integer
             | JsonSchemaType::Number
             | JsonSchemaType::Boolean => {
@@ -383,6 +401,8 @@ pub enum CliHandler {
     SignIn,
     /// Adapt one shared hosted action to the API-key HTTP or bootstrap WebSocket transport.
     HostedAction,
+    /// Manage the local assigned credential proxy without sending key bytes to the server.
+    CredentialProxyLocal,
     /// Enroll this Linux machine and install its system service.
     Up,
     /// Run the elevated half of `up` without placing credentials in process arguments.

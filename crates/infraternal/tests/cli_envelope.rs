@@ -27,6 +27,7 @@ const STATES: [&str; 9] = [
     "unknown",
 ];
 
+/// Run the shipped CLI with controlled input and capture its output.
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_infraternal"))
         .args(args)
@@ -34,6 +35,39 @@ fn run(args: &[&str]) -> Output {
         .stdin(std::process::Stdio::null())
         .output()
         .expect("run the real CLI")
+}
+
+/// The real CLI creates an owner-only proof without opening the proxy node state.
+#[cfg(all(feature = "plugin-secrets", target_os = "linux"))]
+#[test]
+fn credential_proxy_user_identity_uses_the_real_command() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = infraternal_test_support::SocketTempDir::new("account-proof").unwrap();
+    let proof = fixture.join("account-proof");
+    let command = [
+        "--json",
+        "secrets",
+        "identity",
+        "init",
+        proof.to_str().unwrap(),
+    ];
+    let created = run(&command);
+    assert!(created.status.success());
+    // Parse without dumping stdout so a future regression cannot print key bytes.
+    let receipt: Value = serde_json::from_slice(&created.stdout).unwrap();
+    assert_eq!(
+        receipt["data"]["uid"].as_u64(),
+        Some(u64::from(nix::unistd::Uid::effective().as_raw()))
+    );
+    assert_eq!(
+        receipt["data"]["renewal_verifier"].as_array().map(Vec::len),
+        Some(32)
+    );
+    let metadata = proof.metadata().unwrap();
+    assert_eq!(metadata.len(), 36);
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    assert!(!run(&command).status.success());
 }
 
 /// Every non-empty line of standard output must be exactly one envelope.
@@ -180,6 +214,7 @@ fn an_unknown_command_is_a_usage_envelope_that_does_not_echo_odd_input() {
     envelopes("unknown command", &output);
 }
 
+/// Mesh commands report an unavailable agent and offer an explicit state path when useful.
 #[cfg(all(feature = "plugin-mesh", feature = "plugin-agent", target_os = "linux"))]
 #[test]
 fn component_commands_fail_in_the_envelope_when_the_agent_is_not_there() {
@@ -207,6 +242,13 @@ fn component_commands_fail_in_the_envelope_when_the_agent_is_not_there() {
             "{label}"
         );
         assert!(output.stderr.is_empty(), "{label}");
+    }
+    if !nix::unistd::Uid::effective().is_root() {
+        let output = status_in(&missing, &["mesh", "status", "--json"]);
+        assert_eq!(output.status.code(), Some(5));
+        let found = envelopes("mesh status with no runtime directory", &output);
+        let hint = found[0]["next_step"].as_str().expect("runtime advice");
+        assert!(hint.contains("--state"), "{hint}");
     }
 }
 
@@ -262,6 +304,53 @@ fn status_in(home: &std::path::Path, args: &[&str]) -> Output {
         .stdin(std::process::Stdio::null())
         .output()
         .expect("run the real CLI")
+}
+
+/// Publish and Unpublish must report an absent infraternal agent through the shared envelope.
+#[cfg(all(
+    feature = "plugin-proxy",
+    feature = "plugin-agent",
+    target_os = "linux"
+))]
+#[test]
+fn publish_commands_report_the_missing_agent_in_json() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // A root invocation could use the real system socket instead of XDG_RUNTIME_DIR.
+    if nix::unistd::Uid::effective().is_root() {
+        return;
+    }
+    let home = std::env::temp_dir().join(format!("cli-publish-missing-{}", std::process::id()));
+    assert!(!home.exists());
+    for command in ["publish", "unpublish"] {
+        let output = status_in(&home, &[command, "18741", "--json"]);
+        assert_eq!(
+            output.status.code(),
+            Some(5),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let reply = &envelopes(command, &output)[0];
+        assert_eq!(reply["command"], command);
+        assert_eq!(reply["error"]["code"], "unreachable");
+        let hint = reply["next_step"].as_str().expect("runtime advice");
+        assert!(hint.contains("login session"), "{hint}");
+        assert!(!hint.contains("--state"), "{hint}");
+        assert_eq!(output.stderr.len(), 0, "{command}");
+    }
+    std::fs::create_dir_all(home.join("run")).expect("private runtime fixture");
+    std::fs::set_permissions(home.join("run"), std::fs::Permissions::from_mode(0o700))
+        .expect("private runtime permissions");
+    let results = ["publish", "unpublish"].map(|command| {
+        let output = status_in(&home, &[command, "18741", "--json"]);
+        (command, output)
+    });
+    std::fs::remove_dir_all(home).expect("remove private runtime fixture");
+    for (command, output) in results {
+        assert_eq!(output.status.code(), Some(5), "{command}");
+        let reply = &envelopes(command, &output)[0];
+        assert_eq!(reply["next_step"], "infraternal status");
+    }
 }
 
 #[test]
