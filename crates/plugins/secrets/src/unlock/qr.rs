@@ -375,7 +375,9 @@ fn agree_once<T>(
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        agreement::agree(&private, &peer, rejected, derive)
+        let result = agreement::agree(&private, peer, rejected, derive);
+        drop(private);
+        result
     }
 }
 

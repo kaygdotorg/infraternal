@@ -142,7 +142,7 @@ impl SealKey {
         let (peer, _, _) = split(sealed)?;
         let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, peer);
         let seal_public = self.public;
-        agreement::agree_ephemeral(self.private, &peer, OpenError::Refused, |dh| {
+        agreement::agree_ephemeral(self.private, peer, OpenError::Refused, |dh| {
             let mut shared = Zeroizing::new([0; 32]);
             shared.copy_from_slice(dh);
             open_with_shared(&shared, &seal_public, binding, sealed)
@@ -254,7 +254,7 @@ mod tests {
         sealed.extend_from_slice(e_pub.as_ref());
         let nonce = [7; 12];
         sealed.extend_from_slice(&nonce);
-        agreement::agree_ephemeral(e, &peer, OpenError::Refused, |dh| {
+        agreement::agree_ephemeral(e, peer, OpenError::Refused, |dh| {
             let mut shared = [0; 32];
             shared.copy_from_slice(dh);
             let key = derive(&shared, &sealed[1..33], seal_public, binding).unwrap();

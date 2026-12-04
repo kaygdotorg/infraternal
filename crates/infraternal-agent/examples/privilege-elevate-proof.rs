@@ -51,7 +51,7 @@ fn seal(
     sealed.extend_from_slice(&nonce);
     let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, public);
     let mut body = secret.to_vec();
-    agreement::agree_ephemeral(e, &peer, aws_lc_rs::error::Unspecified, |dh| {
+    agreement::agree_ephemeral(e, peer, aws_lc_rs::error::Unspecified, |dh| {
         let mut salt = e_pub.as_ref().to_vec();
         salt.extend_from_slice(public);
         let info: [&[u8]; 4] = [
