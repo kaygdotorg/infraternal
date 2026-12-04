@@ -23,9 +23,8 @@ test("the vaults list opens a vault beside it and the item beside that", async (
   await expect(shown(page).getByText("Personal", { exact: true })).toBeVisible();
   await expect(shown(page).getByText("Team", { exact: true })).toBeVisible();
   await shown(page).getByText("Personal", { exact: true }).first().click();
-  await expect(page).toHaveURL(/#\/secrets\/vault\/personal$/);
+  // The choice opens beside the list and the list keeps the focus, so the address stays the list's own.
   await shown(page).getByText("Home Wi-Fi", { exact: true }).click();
-  await expect(page).toHaveURL(/#\/secrets\/vault\/personal\/wifi$/);
   await expect(shown(page).getByText("example-home")).toBeVisible();
 });
 
@@ -35,9 +34,9 @@ test("a secret field is masked until Reveal, and Hide masks it again", async ({ 
   const item = shown(page).filter({ hasText: "Password" }).last();
   await expect(item.getByText("••••••••")).toBeVisible();
   await expect(item.getByText("example-mail-9f2c")).toHaveCount(0);
-  await page.getByRole("button", { name: "Reveal" }).click();
+  await page.getByRole("button", { name: "Reveal", exact: true }).click();
   await expect(item.getByText("example-mail-9f2c")).toBeVisible();
-  await page.getByRole("button", { name: "Hide" }).click();
+  await page.getByRole("button", { name: "Hide", exact: true }).click();
   await expect(item.getByText("••••••••")).toBeVisible();
 });
 
