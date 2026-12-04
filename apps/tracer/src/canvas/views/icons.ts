@@ -47,7 +47,7 @@ export const SESSION_ICON = {
 export const lineIcon = (path: string): string => `<svg viewBox="0 0 24 24" class="is-line" aria-hidden="true">${path}</svg>`;
 /** A book: the Docs view, its windows and its palette rows. */
 const DOCS_ICON = '<path d="M6 4h12v13H8a2 2 0 0 0-2 2z"/><path d="M6 19a2 2 0 0 0 2 2h10v-4"/>';
-export const VIEW_ICON: Record<string, string> = { docs: DOCS_ICON, console: ICON.console, containers: ICON.containers, mesh: ICON.node, settings: '<circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8"/>' };
+export const VIEW_ICON: Record<string, string> = { docs: DOCS_ICON, secrets: ICONS.secrets, console: ICON.console, containers: ICON.containers, mesh: ICON.node, settings: '<circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8"/>' };
 /** A shared or custom view has the generic layout icon. */
 export const viewIcon = (id: string): string => VIEW_ICON[id] ?? ICON.views;
 export const SECTION_ICON: Record<string, string> = {
