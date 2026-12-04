@@ -1,13 +1,12 @@
 //! Verify the data path with an ordinary echo inside the authenticated tunnel.
 
+use crate::direct_activity::ECHO_MAGIC;
 use socket2::{Domain, Protocol, SockFilter, SockRef, Socket, Type};
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
 };
 
-/// Identify echoes owned by the path check before waking the monitor.
-const MAGIC: [u8; 4] = *b"Ifdp";
 /// ICMP header, marker and nonce.
 const LENGTH: usize = 20;
 
@@ -24,7 +23,7 @@ impl Echo {
             SockFilter::new(0x48, 0, 0, 0), // ICMP type and code.
             SockFilter::new(0x15, 0, 3, 0), // Echo reply with no code.
             SockFilter::new(0x40, 0, 0, 8), // Echo payload begins after its header.
-            SockFilter::new(0x15, 0, 1, u32::from_be_bytes(MAGIC)),
+            SockFilter::new(0x15, 0, 1, u32::from_be_bytes(ECHO_MAGIC)),
             SockFilter::new(0x06, 0, 0, 80),
             SockFilter::new(0x06, 0, 0, 0),
         ])?;
@@ -57,8 +56,8 @@ impl Echo {
 fn request(nonce: u64) -> [u8; LENGTH] {
     let mut packet = [0; LENGTH];
     packet[0] = 8;
-    packet[4..6].copy_from_slice(&MAGIC[..2]);
-    packet[8..12].copy_from_slice(&MAGIC);
+    packet[4..6].copy_from_slice(&ECHO_MAGIC[..2]);
+    packet[8..12].copy_from_slice(&ECHO_MAGIC);
     packet[12..].copy_from_slice(&nonce.to_be_bytes());
     let checksum = checksum(&packet);
     packet[2..4].copy_from_slice(&checksum.to_be_bytes());
@@ -73,7 +72,7 @@ fn reply(packet: &[u8]) -> Option<u64> {
     if first >> 4 != 4
         || header < 20
         || message[..2] != [0, 0]
-        || message[8..12] != MAGIC
+        || message[8..12] != ECHO_MAGIC
         || checksum(message) != 0
     {
         return None;

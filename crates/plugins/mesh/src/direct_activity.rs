@@ -35,6 +35,8 @@ const CONFIG_BIND: u8 = 1;
 const COPY_METADATA: u8 = 1;
 /// Packet attribute that carries the label set by the sampling rule.
 const ATTR_PREFIX: u16 = 10;
+/// Identify the monitor's echo requests and replies so sampling does not feed itself.
+pub(crate) const ECHO_MAGIC: [u8; 4] = *b"Ifdp";
 
 /// Bounded kernel notifications and the nftables transaction that enables them.
 pub(crate) struct Activity {
@@ -113,8 +115,9 @@ fn rules(config: &Config, group: u16) -> String {
     let _ = writeln!(
         result,
         "add chain inet {TABLE} peers\n\
-         add rule inet {TABLE} sample oifname \"{INTERFACE}\" icmp type {{ echo-request, echo-reply }} @th,64,32 0x49666470 return\n\
-         add rule inet {TABLE} sample oifname \"{INTERFACE}\" jump peers"
+         add rule inet {TABLE} sample oifname \"{INTERFACE}\" icmp type {{ echo-request, echo-reply }} @th,64,32 {:#010x} return\n\
+         add rule inet {TABLE} sample oifname \"{INTERFACE}\" jump peers",
+        u32::from_be_bytes(ECHO_MAGIC)
     );
     for (node, policy) in &config.peers {
         if !policy.has_network_access() {
