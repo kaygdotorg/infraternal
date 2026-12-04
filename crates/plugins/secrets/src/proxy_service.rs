@@ -306,14 +306,22 @@ impl Audit {
 
     /// Discard an interrupted append while holding the cross-process writer lock.
     fn repair_tail(file: &mut File) -> io::Result<u64> {
+        use std::os::unix::fs::FileExt as _;
+
         let length = file.metadata()?.len();
+        if length == 0 {
+            return Ok(0);
+        }
+        // A newline commits the row. Scan the bounded tail only after a torn write.
+        let mut last = [0];
+        file.read_exact_at(&mut last, length - 1)?;
+        if last == [b'\n'] {
+            return Ok(length);
+        }
         let start = length.saturating_sub(4096);
         file.seek(SeekFrom::Start(start))?;
         let mut tail = Vec::new();
         file.read_to_end(&mut tail)?;
-        if tail.is_empty() || tail.ends_with(b"\n") {
-            return Ok(length);
-        }
         let complete = match tail.iter().rposition(|byte| *byte == b'\n') {
             Some(index) => start + index as u64 + 1,
             None if start == 0 => 0,
