@@ -390,6 +390,31 @@ async fn an_unsigned_permission_leaves_no_record() {
     assert_eq!(fixture.hosts.grant_keys().ends().counts().await, (0, 0));
 }
 
+/// A new direct shell with no named account runs as the node's execution account,
+/// whose name the coordinator does not know; a person limited to named accounts
+/// is sent to the server route (which records the node's account) instead of
+/// getting a record that would later read as an unknown account.
+#[tokio::test]
+async fn a_direct_open_without_a_known_account_needs_any_account() {
+    let fixture = Fixture::new().await;
+    fixture.unlock();
+    sqlx::query("DELETE FROM login_rules WHERE subject=?")
+        .bind(fixture.person.to_string())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO login_rules (subject, account_kind, account, host_id, created_at) VALUES (?, 'named', 'other', NULL, unixepoch())")
+        .bind(fixture.person.to_string())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(
+        fixture.ask(fixture.host, None).await.is_err(),
+        "named-only rules and no preferred account: not opened directly"
+    );
+    assert_eq!(fixture.rows().await, 0, "nothing was recorded for it");
+}
+
 /// An attach runs as the account the shell already runs as: when the person's
 /// rules no longer allow that account, no permission is issued even though some
 /// other login access remains.
