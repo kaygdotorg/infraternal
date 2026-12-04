@@ -235,7 +235,9 @@ export class WebSocketFrameDecoder {
     }
   }
 
+  /** Checks held fragments without making an incomplete-header error after a complete message. */
   private hasCompleteBufferedFrame(): boolean {
+    if (this.bufferedCount === 0) return false;
     const length = muxedWireLength(this.buffer.subarray(0, this.bufferedCount));
     return length !== undefined && this.bufferedCount >= length;
   }
