@@ -6,7 +6,7 @@
  */
 import { expect, test, type Page } from "playwright/test";
 
-/** Opens the Secrets list, its vault and one item, so the row has three columns. */
+/** Opens the Secrets list, its vault and one item, so the row has at least three columns (the console's own column may stay beside them). */
 async function threeColumns(page: Page): Promise<void> {
   await page.setViewportSize({ width: 1500, height: 900 });
   await page.goto("about:blank");
@@ -15,7 +15,7 @@ async function threeColumns(page: Page): Promise<void> {
   await expect(page.locator(".sh-root").first()).toBeVisible({ timeout: 20_000 });
   await page.locator(".sh-root .ui-window:visible").getByText("Personal", { exact: true }).first().click();
   await page.locator(".sh-root .ui-window:visible").getByText("Mail", { exact: true }).first().click();
-  await expect(page.locator(".sh-column")).toHaveCount(3);
+  expect(await page.locator(".sh-column").count(), "Secrets, the vault and the item each have a column").toBeGreaterThanOrEqual(3);
 }
 
 /** For the windows wholly in view: every mask in use and every row whose words fall outside their card. */

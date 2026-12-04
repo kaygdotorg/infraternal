@@ -263,16 +263,18 @@ test("a maximised window covers the app and Escape brings it back", async ({ pag
   await expect(page.locator(".ui-window[data-maximised]")).toHaveCount(0);
 });
 
-test("the phone's sidebar pushes the page aside and lists the section", async ({ browser }) => {
+test("the phone's sidebar is a panel over the page, leaves a strip of it, and lists the section", async ({ browser }) => {
   const context = await browser.newContext({ hasTouch: true });
   const page = await context.newPage();
   await open(page, 390, "#/mesh");
   await page.getByRole("button", { name: "Show sidebar" }).click();
   await expect(page.locator(".sh-sidebar-title")).toHaveText("Mesh");
-  await expect.poll(() => page.locator(".sh-main").evaluate((el) => el.getBoundingClientRect().left)).toBe(390);
+  // Owner, 2026-12-04: a slide-over, not a separate page. The page stays where it is and a 56 px strip of it shows beside the panel.
+  await expect.poll(() => page.locator(".sh-sidebar").evaluate((el) => Math.round(el.getBoundingClientRect().right))).toBe(390 - 56);
+  expect(await page.locator(".sh-main").evaluate((el) => el.getBoundingClientRect().left), "the page is not pushed aside").toBe(0);
   await page.locator(".sh-sidebar .bm-leaf", { hasText: "nix-cache" }).click();
   await expect(page.locator(".sh-h1:visible").first()).toHaveText("nix-cache");
-  await expect.poll(() => page.locator(".sh-main").evaluate((el) => el.getBoundingClientRect().left)).toBe(0);
+  await expect.poll(() => page.locator(".sh-sidebar").evaluate((el) => el.getBoundingClientRect().right)).toBeLessThanOrEqual(0);
   await context.close();
 });
 
@@ -290,7 +292,7 @@ for (const width of [390, 1440]) {
     // A phone's page edge is not drawn (shell.css, as in the mockup): the sticky row's own band is the blur, one short run as tall as the row (18 px + 44 px).
     const edge = width < PHONE ? page.locator(".sh-compact-title[data-on] .sh-compact-band").first() : page.locator('.sh-body > .ui-edge[data-side="top"][data-on]').first();
     await expect(edge).toBeVisible();
-    expect((await edge.boundingBox())!.height).toBeLessThanOrEqual(width < PHONE ? 64 : 32);
+    expect((await edge.boundingBox())!.height).toBeLessThanOrEqual(width < PHONE ? 64 : 48); // owner, 2026-12-04: the desktop edge fades over 48 (was 32); the phone band is unchanged
     if (width < PHONE) {
       // A phone has no pill: the dock names the page, and scrolling does not change its words.
       await expect(page.locator(".sh-dock-name").first()).toContainText("Themes");
