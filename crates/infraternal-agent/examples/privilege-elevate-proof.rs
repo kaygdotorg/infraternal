@@ -27,7 +27,7 @@ use std::{error::Error, io::Read as _, process::ExitCode};
 /// Any failure of the driver; it only ever reports one and exits.
 type Failed = Box<dyn Error>;
 
-/// `ring` is built without `std`, so its error is mapped by hand.
+/// Turn a crypto failure into the proof driver's error message.
 fn crypto(_: aws_lc_rs::error::Unspecified) -> Failed {
     "the seal could not be made".into()
 }
@@ -73,7 +73,6 @@ fn seal(
             &mut body,
         )
     })
-    .map_err(crypto)?
     .map_err(crypto)?;
     sealed.extend_from_slice(&body);
     Ok(sealed)
