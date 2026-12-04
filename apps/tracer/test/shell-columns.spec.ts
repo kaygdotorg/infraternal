@@ -15,14 +15,14 @@ async function threeColumns(page: Page): Promise<void> {
   await expect(page.locator(".sh-root").first()).toBeVisible({ timeout: 20_000 });
   await page.locator(".sh-root .ui-window:visible").getByText("Personal", { exact: true }).first().click();
   await page.locator(".sh-root .ui-window:visible").getByText("Mail", { exact: true }).first().click();
-  expect(await page.locator(".sh-track .sh-column:visible").count(), "Secrets, the vault and the item each have a column").toBeGreaterThanOrEqual(3);
+  expect(await page.locator(".sh-window-track .sh-column:visible").count(), "Secrets, the vault and the item each have a column").toBeGreaterThanOrEqual(3);
 }
 
 /** For the windows wholly in view: every mask in use and every row whose words fall outside their card. */
 function measure(): { masked: string[]; outside: string[] } {
-  const strip = document.querySelector<HTMLElement>(".sh-strip")!.getBoundingClientRect();
+  const strip = document.querySelector<HTMLElement>(".sh-window-strip")!.getBoundingClientRect();
   const masked: string[] = [], outside: string[] = [];
-  for (const win of document.querySelectorAll<HTMLElement>(".sh-track .ui-window")) {
+  for (const win of document.querySelectorAll<HTMLElement>(".sh-window-track .ui-window")) {
     const r = win.getBoundingClientRect();
     if (!r.width || r.left < strip.left - 1 || r.right > strip.right + 1) continue;
     const scroller = win.querySelector<HTMLElement>(".sh-body > :is(.sh-content, .sh-live-body)");
@@ -43,7 +43,7 @@ for (const from of ["first", "last"] as const) {
   test(`closing the ${from} column each time leaves no stale mask and no clipped words`, async ({ page }) => {
     await threeColumns(page);
     for (let step = 0; step < 2; step++) {
-      const columns = page.locator(".sh-track .sh-column:visible");
+      const columns = page.locator(".sh-window-track .sh-column:visible");
       const count = await columns.count();
       await (from === "first" ? columns.first() : columns.nth(count - 1)).getByRole("button", { name: "Close", exact: true }).first().click();
       await expect(columns).toHaveCount(count - 1);
