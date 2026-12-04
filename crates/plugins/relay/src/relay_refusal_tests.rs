@@ -129,10 +129,11 @@ async fn refusal_totals_reach_stderr() {
     let written = Mutex::new(Some(written));
     let reporter = Arc::new(
         Refusals::start(Duration::from_secs(60), move |counts| {
-            write_summary(counts);
+            let delivered = write_summary(counts);
             if let Some(written) = written.lock().unwrap().take() {
                 let _ = written.send(());
             }
+            delivered
         })
         .unwrap(),
     );
@@ -163,12 +164,14 @@ fn full_stderr_pipe_leaves_room_for_exit_diagnostic() {
     const DIAGNOSTIC: &str = "infraternal agent failed: test exit";
     if std::env::var_os(CHILD).is_some() {
         let (finished, done) = std::sync::mpsc::channel();
-        let reporter = Refusals::start(Duration::ZERO, move |counts| {
-            write_summary(counts);
+        let reporter = Refusals::start(Duration::from_secs(60), move |counts| {
+            let delivered = write_summary(counts);
             finished.send(()).unwrap();
+            delivered
         })
         .unwrap();
         reporter.record(crate::refusals::Reason::Alpn);
+        reporter.flush();
 
         // Try the exit diagnostic even if the reporter gets stuck. This is
         // the same stderr lock that the embedded CLI takes on error.
@@ -199,7 +202,7 @@ fn check_exit_diagnostic(child_flag: &str, diagnostic: &str, room: usize) {
     let (_, module) = module_path!().split_once("::").unwrap();
     // Move the only write end to the child so that reading to EOF after exit
     // needs no drain or close from a second writer.
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             &format!("{module}::full_stderr_pipe_leaves_room_for_exit_diagnostic"),
@@ -209,6 +212,99 @@ fn check_exit_diagnostic(child_flag: &str, diagnostic: &str, room: usize) {
         .stderr(Stdio::from(writer))
         .spawn()
         .unwrap();
+    wait_for_refusal_child(child);
+    let mut output = Vec::new();
+    reader.read_to_end(&mut output).unwrap();
+    assert_eq!(&output[filled..], format!("{diagnostic}\n").as_bytes());
+}
+
+/// A skipped write retries even on a quiet relay. A refusal recorded while
+/// the attempt is in flight joins the batch on its next try.
+#[cfg(target_os = "linux")]
+#[test]
+fn congested_stderr_keeps_refusals_for_next_report() {
+    use crate::refusals::Reason;
+    use std::{
+        io::{BufRead, Read, Write},
+        process::Stdio,
+        sync::atomic::{AtomicBool, Ordering},
+        time::Instant,
+    };
+
+    const CHILD: &str = "INFRATERNAL_RELAY_REFUSAL_RETRY_CHILD";
+    let Some(mode) = std::env::var_os(CHILD) else {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        for mode in ["quiet", "new refusal"] {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            let capacity = rustix::pipe::fcntl_getpipe_size(&writer).unwrap();
+            writer.write_all(&vec![b'x'; capacity]).unwrap();
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("{module}::congested_stderr_keeps_refusals_for_next_report"),
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .stdin(Stdio::from(reader))
+                .stderr(Stdio::from(writer))
+                .spawn()
+                .unwrap();
+            wait_for_refusal_child(child);
+        }
+        return;
+    };
+
+    let interval = Duration::from_millis(100);
+    let wait = Duration::from_secs(2);
+    let (finished, attempts) = std::sync::mpsc::channel();
+    let (release, drained) = std::sync::mpsc::channel::<()>();
+    let first_attempt = AtomicBool::new(true);
+    let reporter = Refusals::start(interval, move |counts| {
+        let delivered = write_summary(counts);
+        finished.send(Instant::now()).unwrap();
+        if first_attempt.swap(false, Ordering::Relaxed) {
+            // Keep the first attempt in flight until the pipe is drained and
+            // the optional new refusal is recorded.
+            drained.recv_timeout(wait).unwrap();
+        }
+        delivered
+    })
+    .unwrap();
+    reporter.record(Reason::Certificate);
+    reporter.flush();
+    attempts.recv_timeout(wait).unwrap();
+
+    let stdin = std::io::stdin();
+    let mut filled = vec![0; rustix::pipe::fcntl_getpipe_size(&stdin).unwrap()];
+    stdin.lock().read_exact(&mut filled).unwrap();
+    assert!(filled.iter().all(|&byte| byte == b'x'));
+    let new_refusal = mode == "new refusal";
+    if new_refusal {
+        reporter.record(Reason::Hello);
+        reporter.flush();
+    }
+    let released = Instant::now();
+    release.send(()).unwrap();
+    assert!(
+        attempts
+            .recv_timeout(wait)
+            .unwrap()
+            .duration_since(released)
+            >= interval
+    );
+
+    let mut line = String::new();
+    stdin.lock().read_line(&mut line).unwrap();
+    let expected = format!(
+        "relay connection refusals alpn_mismatch=0 certificate_rejected=1 malformed_hello={}\n",
+        u8::from(new_refusal)
+    );
+    assert_eq!(line, expected);
+}
+
+/// Use a deadline so a stuck pipe writer cannot hang the test process.
+#[cfg(target_os = "linux")]
+fn wait_for_refusal_child(mut child: std::process::Child) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -223,9 +319,6 @@ fn check_exit_diagnostic(child_flag: &str, diagnostic: &str, room: usize) {
         std::thread::sleep(Duration::from_millis(10));
     };
     assert!(status.success(), "{status}");
-    let mut output = Vec::new();
-    reader.read_to_end(&mut output).unwrap();
-    assert_eq!(&output[filled..], format!("{diagnostic}\n").as_bytes());
 }
 
 /// Start a disposable role using the same reporter as its replacement.
@@ -251,6 +344,7 @@ async fn blocked_refusal_writer_survives_relay_replacement() {
         Refusals::start(Duration::ZERO, move |counts| {
             let _ = began.send(counts);
             let _ = blocked.recv();
+            true
         })
         .unwrap(),
     );

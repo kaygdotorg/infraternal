@@ -1,5 +1,5 @@
 //! Aggregate refusal totals across carriers and relay replacements. One process
-//! worker sends best-effort summaries. Admission and shutdown only update its batch.
+//! worker retries undelivered summaries. Admission and shutdown only update its batch.
 
 use std::{
     io,
@@ -51,10 +51,11 @@ pub(crate) struct Refusals {
 }
 
 impl Refusals {
-    /// Start one worker independent of the relay runtime.
+    /// Start one worker independent of the relay runtime. The writer returns
+    /// true only after it delivers the full summary.
     pub(crate) fn start(
         interval: Duration,
-        write: impl Fn(Totals) + Send + 'static,
+        write: impl Fn(Totals) -> bool + Send + 'static,
     ) -> io::Result<Self> {
         let mailbox: Arc<Mailbox> = Arc::default();
         let worker = Arc::clone(&mailbox);
@@ -96,8 +97,9 @@ impl Drop for Refusals {
     }
 }
 
-/// Write one batch at a time. Never hold the mailbox lock during I/O.
-fn report(mailbox: &Mailbox, interval: Duration, write: impl Fn(Totals)) {
+/// Write one batch at a time. Release the mailbox during I/O so new refusals
+/// can accumulate while a write is in flight.
+fn report(mailbox: &Mailbox, interval: Duration, write: impl Fn(Totals) -> bool) {
     let (pending, changed) = mailbox;
     let mut next_write: Option<Instant> = None;
     let mut batch = pending.lock().unwrap_or_else(PoisonError::into_inner);
@@ -115,9 +117,18 @@ fn report(mailbox: &Mailbox, interval: Duration, write: impl Fn(Totals)) {
             let totals = std::mem::take(&mut batch.counts);
             batch.due = None;
             drop(batch);
-            write(totals);
-            next_write = Some(Instant::now() + interval);
+            let delivered = write(totals);
+            let retry_at = Instant::now() + interval;
+            next_write = Some(retry_at);
             batch = pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if !delivered && !batch.stopped {
+                // Preserve refusals recorded during I/O. Retry even if no
+                // other refusal arrives. Failed attempts obey the same cap.
+                for (pending, count) in batch.counts.iter_mut().zip(totals) {
+                    *pending = pending.saturating_add(count);
+                }
+                batch.due.get_or_insert(retry_at);
+            }
         } else if batch.stopped {
             return;
         } else {
@@ -127,19 +138,25 @@ fn report(mailbox: &Mailbox, interval: Duration, write: impl Fn(Totals)) {
 }
 
 /// Use the inherited service stderr without taking Rust's stderr lock.
-/// The embedded process needs that lock to print its own exit error.
-pub(crate) fn write_summary(totals: Totals) {
+/// The embedded process needs that lock to print its own exit error. Return
+/// false if the line could not be delivered and the batch needs another try.
+pub(crate) fn write_summary(totals: Totals) -> bool {
     #[cfg(unix)]
-    try_write_summary(totals);
+    {
+        try_write_summary(totals)
+    }
     #[cfg(not(unix))]
-    let _ = totals;
+    {
+        let _ = totals;
+        false
+    }
 }
 
 /// Leave a congested stderr alone. In particular, Linux reports a pipe as
 /// writable only when it has a free buffer, so a nearly full pipe can still
 /// carry a short exit diagnostic without the summary taking its last bytes.
 #[cfg(unix)]
-fn try_write_summary([alpn, certificate, hello]: Totals) {
+fn try_write_summary([alpn, certificate, hello]: Totals) -> bool {
     use rustix::{
         event::{PollFd, PollFlags, Timespec, poll},
         io::Errno,
@@ -151,7 +168,7 @@ fn try_write_summary([alpn, certificate, hello]: Totals) {
     if poll(&mut fds, Some(&Timespec::default())) != Ok(1)
         || !fds[0].revents().contains(PollFlags::OUT)
     {
-        return;
+        return false;
     }
     let line = format!(
         "relay connection refusals alpn_mismatch={alpn} certificate_rejected={certificate} malformed_hello={hello}\n"
@@ -163,8 +180,10 @@ fn try_write_summary([alpn, certificate, hello]: Totals) {
     let send_flags = SendFlags::DONTWAIT | SendFlags::NOSIGNAL;
     #[cfg(not(target_os = "linux"))]
     let send_flags = SendFlags::DONTWAIT;
-    if send(&stderr, line, send_flags) != Err(Errno::NOTSOCK) {
-        return;
+    match send(&stderr, line, send_flags) {
+        Ok(written) => return written == line.len(),
+        Err(Errno::NOTSOCK) => {}
+        Err(_) => return false,
     }
 
     #[cfg(target_os = "linux")]
@@ -175,13 +194,14 @@ fn try_write_summary([alpn, certificate, hello]: Totals) {
         // with stderr and would change how the embedded CLI prints errors.
         let flags =
             OFlags::WRONLY | OFlags::NONBLOCK | OFlags::APPEND | OFlags::CLOEXEC | OFlags::NOCTTY;
-        if let Ok(fd) = open("/proc/self/fd/2", flags, Mode::empty()) {
-            // One write keeps a short pipe line atomic. Do not retry on EAGAIN.
-            let _ = rustix::io::write(fd, line);
-        }
+        // One write keeps a short pipe line atomic. Defer any retry to the
+        // reporter so the same rate limit applies to pipes and sockets.
+        open("/proc/self/fd/2", flags, Mode::empty())
+            .and_then(|fd| rustix::io::write(fd, line))
+            .is_ok_and(|written| written == line.len())
     }
     // There is no equivalent to reopening a Linux proc fd on macOS. The
     // process worker is detached and this write takes no Rust stderr lock.
     #[cfg(not(target_os = "linux"))]
-    let _ = rustix::io::write(stderr, line);
+    rustix::io::write(stderr, line).is_ok_and(|written| written == line.len())
 }
