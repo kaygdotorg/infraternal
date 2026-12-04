@@ -252,6 +252,6 @@ mod tests {
             decode(&wire, 0xa001).unwrap(),
             vec![Sample::Sent(NodeId(42)), Sample::Received(NodeId(43))]
         );
-        assert!(decode(&wire, 0xa002).unwrap().is_empty());
+        assert_eq!(decode(&wire, 0xa002).unwrap(), Vec::<Sample>::new());
     }
 }

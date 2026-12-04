@@ -1983,7 +1983,10 @@ mod tests {
         state.recovery.insert(node, request);
         let credentials: CredentialSource = Arc::new(|| Err(io::ErrorKind::NotConnected.into()));
         assert!(state.begin_paths(credentials.clone()).is_none());
-        assert!(take_rejudges(&mut state).is_empty());
+        assert_eq!(
+            take_rejudges(&mut state),
+            Vec::<(NodeId, u64, Reason)>::new()
+        );
         assert!(
             state
                 .recovery
