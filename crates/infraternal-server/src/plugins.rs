@@ -1472,7 +1472,9 @@ fn control_plane(
 pub(crate) async fn compiled_with_hosts(
     pool: &sqlx::SqlitePool,
     public_origin: Option<&str>,
-    #[cfg(any(feature = "release", feature = "secrets"))] database: Option<&infraternal_db::Database>,
+    #[cfg(any(feature = "release", feature = "secrets"))] database: Option<
+        &infraternal_db::Database,
+    >,
     #[cfg(feature = "remote")] hosts: crate::remote_runtime::RemoteHosts,
 ) -> Result<PluginRuntime, PluginError> {
     #[cfg(feature = "mesh")]
