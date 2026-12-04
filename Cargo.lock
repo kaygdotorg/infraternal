@@ -2547,6 +2547,7 @@ dependencies = [
  "openssl",
  "quinn",
  "ring",
+ "rustix",
  "rustls",
  "rustls-webpki",
  "tokio",
