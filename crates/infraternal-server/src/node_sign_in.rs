@@ -13,8 +13,8 @@
 //! * `node_shells`: the account each shell runs as, so a later attach by
 //!   another sign-in is checked against the shell's own account.
 //! * `node_ends`: ends a node has not acknowledged, retried after 5 s, 30 s,
-//!   5 min and then every 30 min, for 24 h (the node forgets an end after the
-//!   same time).
+//!   5 min and then every 30 min, for 8 days (the node keeps an end for the
+//!   same time; the 24 hour figure is the in-memory resume cache, not revocation).
 //!
 //! # What ends a connection
 //!

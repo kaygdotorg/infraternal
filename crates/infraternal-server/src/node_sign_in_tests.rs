@@ -446,9 +446,9 @@ async fn pending_ends_survive_a_restart_and_an_acknowledged_end_is_forgotten() {
 }
 
 /// A claimed end is hidden from other passes, a failed one waits 5 s, 30 s,
-/// 5 min and then 30 min, and one still undelivered after 24 h is dropped.
+/// 5 min and then 30 min, and one still undelivered after eight days is dropped.
 #[tokio::test]
-async fn failed_ends_back_off_and_are_dropped_after_a_day() {
+async fn failed_ends_back_off_and_are_dropped_after_eight_days() {
     let world = World::new().await;
     world.sign_in("h", 1_500).await;
     let (session, host) = (Uuid::new_v4(), Uuid::new_v4());
@@ -484,7 +484,7 @@ async fn failed_ends_back_off_and_are_dropped_after_a_day() {
             .await
             .unwrap()
             .is_empty(),
-        "dropped after a day"
+        "dropped after eight days"
     );
     assert_eq!(world.ends.counts().await, (0, 0));
 }
