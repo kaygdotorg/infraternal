@@ -1047,25 +1047,11 @@ fn render_with_aliases(
         script,
         " set proxy_ingress_ports {{ type inet_service;{proxy_ingress_ports} }}"
     );
-    #[cfg(feature = "relay")]
-    if !fence {
-        let peers = config
-            .peers
-            .values()
-            .filter(|peer| peer.has_network_access())
-            .map(|peer| peer.peer.addresses.ipv4.to_string())
-            .collect::<Vec<_>>();
-        let elements = if peers.is_empty() {
-            String::new()
-        } else {
-            format!(" elements = {{ {} }};", peers.join(", "))
-        };
-        let _ = writeln!(
-            script,
-            " set link_check_peers {{ type ipv4_addr;{elements} }}"
-        );
-    }
     for (direction, inbound) in [("incoming", true), ("outgoing", false)] {
+        #[cfg(feature = "relay")]
+        if !fence {
+            render_link_check_peers(&mut script, config, direction, inbound);
+        }
         for (family, ipv6) in [("ipv4_addr", false), ("ipv6_addr", true)] {
             let suffix = if ipv6 { "6" } else { "4" };
             for protocol in [None, Some(Protocol::Tcp), Some(Protocol::Udp)] {
@@ -1237,6 +1223,35 @@ fn render_with_aliases(
     script
 }
 
+/// Scope the exception to the authorised peer and echo types ordinary policy would refuse.
+#[cfg(feature = "relay")]
+fn render_link_check_peers(script: &mut String, config: &Config, direction: &str, inbound: bool) {
+    use infraternal_mesh_node::link_check::{Kind, needs_exception};
+
+    let peers = config
+        .peers
+        .values()
+        .filter(|peer| peer.has_network_access())
+        .flat_map(|peer| {
+            [(Kind::Request, "echo-request"), (Kind::Reply, "echo-reply")]
+                .into_iter()
+                .filter(move |(kind, _)| {
+                    needs_exception(inbound, *kind, &peer.inbound, &peer.outbound)
+                })
+                .map(move |(_, name)| format!("{} . {name}", peer.peer.addresses.ipv4))
+        })
+        .collect::<Vec<_>>();
+    let elements = if peers.is_empty() {
+        String::new()
+    } else {
+        format!(" elements = {{ {} }};", peers.join(", "))
+    };
+    let _ = writeln!(
+        script,
+        " set link_check_{direction}_peers {{ type ipv4_addr . icmp_type;{elements} }}"
+    );
+}
+
 /// Permit only the bounded host-to-host D235 echo, ahead of application conntrack checks.
 /// The meter has no expiry timer. Only installed peer addresses and two types can add keys.
 #[cfg(feature = "relay")]
@@ -1254,7 +1269,7 @@ fn render_link_check(
         ("daddr", "saddr")
     };
     let shape = format!(
-        "ip {local_field} {local} ip {peer} @link_check_peers ip hdrlength 5 ip length {PACKET_LEN} \
+        "ip {local_field} {local} ip {peer} . icmp type @link_check_{direction}_peers ip hdrlength 5 ip length {PACKET_LEN} \
          ip frag-off & 0x3fff == 0 icmp type {{ echo-request, echo-reply }} icmp code 0 \
          icmp id {IDENTIFIER} icmp sequence 0 @th,64,32 {:#010x}",
         u32::from_be_bytes(MAGIC),

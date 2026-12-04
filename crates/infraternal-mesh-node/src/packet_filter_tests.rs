@@ -136,6 +136,14 @@ fn port_grant_allows_only_a_bounded_link_echo() {
     )
     .expect("denied peer");
     assert!(!denied.check(&mut check, Direction::MeshToHost));
+
+    let ordinary = PacketFilter::new(
+        &config(TrafficPolicy::All, TrafficPolicy::None),
+        MeshProxyIngress::default(),
+    )
+    .expect("ordinary ICMP grant");
+    assert!(ordinary.check_at(&mut check, Direction::MeshToHost, now));
+    assert!(ordinary.check_at(&mut check, Direction::MeshToHost, now));
 }
 
 /// Find peer ids that collided in the old shared-shard layout, so the test keeps covering that regression.

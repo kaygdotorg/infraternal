@@ -602,7 +602,14 @@ impl PacketFilter {
         };
         let peer = &policy.peers[peer_index];
         #[cfg(feature = "relay")]
-        if let Some(kind) = crate::link_check::kind(packet) {
+        if let Some(kind) = crate::link_check::kind(packet)
+            && crate::link_check::needs_exception(
+                direction == Direction::MeshToHost,
+                kind,
+                &peer.inbound,
+                &peer.outbound,
+            )
+        {
             return peer.check_link_echo(&policy, parsed.key, direction, kind, now);
         }
         let peer_id = peer.node;

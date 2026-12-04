@@ -3,6 +3,8 @@
 //! An exact header and payload shape reserves this exchange for mesh addresses.
 //! The nonce matches a reply to an outstanding check. It confers no application access.
 
+use crate::policy::rules::TrafficPolicy;
+
 /// Bytes that distinguish a tunnel check from an application echo.
 pub const MAGIC: [u8; 4] = *b"Ifdp";
 /// The reserved ICMP echo identifier.
@@ -21,6 +23,22 @@ pub enum Kind {
     Request,
     /// The peer echoes the nonce.
     Reply,
+}
+
+/// Whether the opening direction lacks an ordinary ICMP grant. Replies follow the
+/// request's direction, so an already permitted exchange keeps its ordinary flow.
+#[must_use]
+pub fn needs_exception(
+    incoming: bool,
+    kind: Kind,
+    inbound: &TrafficPolicy,
+    outbound: &TrafficPolicy,
+) -> bool {
+    let request_from_peer = incoming == (kind == Kind::Request);
+    !matches!(
+        if request_from_peer { inbound } else { outbound },
+        TrafficPolicy::All
+    )
 }
 
 /// Build the fixed-size request. The kernel supplies the IPv4 header.
