@@ -143,6 +143,8 @@ impl JournalStorage for DiskJournal {
 
 /// Use a real workspace client and socket, with actual file and directory syncs.
 async fn measure_full_save() {
+    const SAMPLES: usize = 128;
+
     let (f, path) = workspace_fixture().await;
     let (f, address, server) =
         socket_fixture_with_tcp(f, Some(Duration::from_secs(10)), true).await;
@@ -157,7 +159,6 @@ async fn measure_full_save() {
         layout.clone_from(edit);
         Ok(())
     };
-    const SAMPLES: usize = 128;
     let mut orders: [[Vec<u128>; 7]; 2] =
         std::array::from_fn(|_| std::array::from_fn(|_| Vec::with_capacity(SAMPLES)));
     for sample in 0..2 * SAMPLES {
