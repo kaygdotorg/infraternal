@@ -1,8 +1,8 @@
-//! Report real outbound traffic from either Linux engine without a polling timer.
+//! Report real traffic from either Linux engine without a polling timer.
 //!
 //! A small nftables observer runs after policy filters on the shared mesh interface.
 //! The kernel's token bucket admits the first packet, then at most two samples a
-//! second per peer. NFLOG carries only the local selector. No packet bytes are copied.
+//! second per peer and direction. NFLOG carries only the local selector and direction.
 
 use crate::{
     dataplane::Config,
@@ -47,6 +47,15 @@ pub(crate) struct Activity {
 pub(crate) struct Listener {
     socket: AsyncFd<OwnedFd>,
     group: u16,
+}
+
+/// Real traffic that passed local policy. Echo traffic never enters this stream.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Sample {
+    /// A local program or routed device sent a packet to the peer.
+    Sent(NodeId),
+    /// The authenticated peer delivered a packet from its assigned address.
+    Received(NodeId),
 }
 
 impl Activity {
@@ -102,32 +111,34 @@ impl Drop for Activity {
     }
 }
 
-/// Match routed destinations only after the packet has survived the access filter.
+/// Observe routed traffic only after it has survived the access filter.
 fn rules(config: &Config, group: u16) -> String {
     let mut result =
         format!("add table inet {TABLE}\ndelete table inet {TABLE}\nadd table inet {TABLE}\n");
-    let _ = writeln!(
-        result,
-        "add chain inet {TABLE} sample {{ type filter hook postrouting priority 300; policy accept; }}"
-    );
-    let _ = writeln!(
-        result,
-        "add chain inet {TABLE} peers\n\
-         add rule inet {TABLE} sample oifname \"{INTERFACE}\" icmp type {{ echo-request, echo-reply }} @th,64,32 {:#010x} return\n\
-         add rule inet {TABLE} sample oifname \"{INTERFACE}\" jump peers",
-        u32::from_be_bytes(ECHO_MAGIC)
-    );
+    for (hook, interface, chain) in [
+        ("postrouting", "oifname", "to_peers"),
+        ("input", "iifname", "from_peers"),
+        ("forward", "iifname", "from_peers"),
+    ] {
+        let _ = writeln!(
+            result,
+            "add chain inet {TABLE} {hook} {{ type filter hook {hook} priority 300; policy accept; }}\n\
+             add rule inet {TABLE} {hook} {interface} \"{INTERFACE}\" icmp type {{ echo-request, echo-reply }} @th,64,32 {:#010x} return",
+            u32::from_be_bytes(ECHO_MAGIC)
+        );
+        if hook != "forward" {
+            let _ = writeln!(result, "add chain inet {TABLE} {chain}");
+        }
+        let _ = writeln!(
+            result,
+            "add rule inet {TABLE} {hook} {interface} \"{INTERFACE}\" jump {chain}"
+        );
+    }
     for (node, policy) in &config.peers {
         if !policy.has_network_access() {
             continue;
         }
-        let chain = format!("p{}", node.0);
-        let _ = writeln!(
-            result,
-            "add chain inet {TABLE} {chain}\nadd rule inet {TABLE} {chain} limit rate 2/second burst 1 packets log prefix \"ifr:{}\" group {group} queue-threshold 1",
-            node.0
-        );
-        let routes = policy
+        let routes: Vec<_> = policy
             .peer
             .routed_addresses()
             .map(|ip| (ip.is_ipv4(), ip.to_string()))
@@ -137,20 +148,31 @@ fn rules(config: &Config, group: u16) -> String {
                     .through
                     .iter()
                     .map(|route| (route.network.is_ipv4(), route.network.to_string())),
-            );
-        for (v4, route) in routes {
-            let family = if v4 { "ip" } else { "ip6" };
+            )
+            .collect();
+        for (direction, list, field) in
+            [("out", "to_peers", "daddr"), ("in", "from_peers", "saddr")]
+        {
+            let chain = format!("{direction}{}", node.0);
             let _ = writeln!(
                 result,
-                "add rule inet {TABLE} peers {family} daddr {route} goto {chain}",
+                "add chain inet {TABLE} {chain}\nadd rule inet {TABLE} {chain} limit rate 2/second burst 1 packets log prefix \"ifr:{direction}:{}\" group {group} queue-threshold 1",
+                node.0
             );
+            for (v4, route) in &routes {
+                let family = if *v4 { "ip" } else { "ip6" };
+                let _ = writeln!(
+                    result,
+                    "add rule inet {TABLE} {list} {family} {field} {route} goto {chain}",
+                );
+            }
         }
     }
     result
 }
 
 /// Wait for kernel metadata. Control records from userspace are never accepted.
-pub(crate) async fn next(listener: &Listener, buffer: &mut [u8]) -> io::Result<Vec<NodeId>> {
+pub(crate) async fn next(listener: &Listener, buffer: &mut [u8]) -> io::Result<Vec<Sample>> {
     loop {
         let mut ready = listener.socket.readable().await?;
         let received = ready.try_io(|fd| {
@@ -174,7 +196,7 @@ pub(crate) async fn next(listener: &Listener, buffer: &mut [u8]) -> io::Result<V
 }
 
 /// Decode prefix metadata only. A malformed notification starts no probe.
-fn decode(bytes: &[u8], group: u16) -> io::Result<Vec<NodeId>> {
+fn decode(bytes: &[u8], group: u16) -> io::Result<Vec<Sample>> {
     let group = group.to_be_bytes();
     let mut peers = Vec::new();
     for message in netlink::messages(bytes)? {
@@ -185,13 +207,25 @@ fn decode(bytes: &[u8], group: u16) -> io::Result<Vec<NodeId>> {
             continue;
         }
         for field in netlink::attributes(attributes)? {
-            if field.kind == ATTR_PREFIX
-                && let Some(peer) = field.payload.strip_prefix(b"ifr:")
+            if field.kind != ATTR_PREFIX {
+                continue;
+            }
+            let sample = field
+                .payload
+                .strip_prefix(b"ifr:out:")
+                .map(|peer| (Sample::Sent as fn(NodeId) -> Sample, peer))
+                .or_else(|| {
+                    field
+                        .payload
+                        .strip_prefix(b"ifr:in:")
+                        .map(|peer| (Sample::Received as fn(NodeId) -> Sample, peer))
+                });
+            if let Some((direction, peer)) = sample
                 && let Some(peer) = peer.strip_suffix(&[0])
                 && let Ok(peer) = std::str::from_utf8(peer)
                 && let Ok(peer) = peer.parse()
             {
-                peers.push(NodeId(peer));
+                peers.push(direction(NodeId(peer)));
             }
         }
     }
@@ -209,11 +243,15 @@ mod tests {
     #[test]
     fn stale_activity_never_arms_a_probe() {
         let mut payload = vec![2, 0, 0xa0, 0x01];
-        netlink::attribute(&mut payload, ATTR_PREFIX, b"ifr:42\0").unwrap();
-        netlink::attribute(&mut payload, ATTR_PREFIX, b"ifr:43").unwrap();
+        netlink::attribute(&mut payload, ATTR_PREFIX, b"ifr:out:42\0").unwrap();
+        netlink::attribute(&mut payload, ATTR_PREFIX, b"ifr:in:43\0").unwrap();
+        netlink::attribute(&mut payload, ATTR_PREFIX, b"ifr:out:44").unwrap();
         let mut wire = Vec::new();
         netlink::append_request(&mut wire, NFLOG_PACKET, 0, 0, &payload).unwrap();
-        assert_eq!(decode(&wire, 0xa001).unwrap(), vec![NodeId(42)]);
-        assert_eq!(decode(&wire, 0xa002).unwrap(), Vec::<NodeId>::new());
+        assert_eq!(
+            decode(&wire, 0xa001).unwrap(),
+            vec![Sample::Sent(NodeId(42)), Sample::Received(NodeId(43))]
+        );
+        assert!(decode(&wire, 0xa002).unwrap().is_empty());
     }
 }

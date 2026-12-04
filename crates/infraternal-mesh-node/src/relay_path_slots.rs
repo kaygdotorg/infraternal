@@ -60,7 +60,8 @@ fn targets(relays: &[RelaySpec], fallback: bool) -> Vec<Target> {
     targets
 }
 
-/// Read whether an occupied slot is still allowed by the desired list.
+/// Whether the list still names this slot's transport. A live QUIC connection
+/// must also match the exact address before it can prove the new list.
 pub(super) fn allowed(target: &Target, desired: &[RelaySpec]) -> bool {
     desired.iter().any(|relay| {
         relay.name == target.spec.name
@@ -72,7 +73,8 @@ pub(super) fn allowed(target: &Target, desired: &[RelaySpec]) -> bool {
     })
 }
 
-/// Reuse the registration for the same relay identity and carrier kind.
+/// One slot owns each kind of registration at a relay. A different QUIC address
+/// can still reach the same relay and replace its working registration.
 fn matches(current: &Target, next: &Target) -> bool {
     current.spec.name == next.spec.name
         && current.spec.address.is_some() == next.spec.address.is_some()
@@ -120,7 +122,12 @@ pub(super) fn reconcile(
         if let Some(index) = index {
             let slot = &mut current[index];
             match slot {
-                Some(old) => old.standby_for = standby_for,
+                Some(old) => {
+                    old.standby_for = standby_for;
+                    if !protected[index] {
+                        old.spec.address = target.spec.address;
+                    }
+                }
                 None => {
                     *slot = Some(Target {
                         standby_for,
@@ -150,9 +157,10 @@ mod tests {
         }
     }
 
-    /// A replacement with the same identity reuses its existing slot and address.
+    /// A second registration cannot evict a live carrier, even with room for it.
+    /// Once the slot is free, its own driver can advance to the new address.
     #[test]
-    fn same_relay_reuses_the_live_carrier() {
+    fn same_relay_waits_for_its_live_carrier_before_rotating_address() {
         let old = relay("old", 1);
         let new = relay("old", 2);
         let current: Vec<_> = initial(&[old], true)
@@ -160,9 +168,17 @@ mod tests {
             .map(|slot| slot.borrow().clone())
             .collect();
         assert_eq!(
-            reconcile(&current, &[new], &[true, false, false, false], true),
+            reconcile(
+                &current,
+                std::slice::from_ref(&new),
+                &[true, false, false, false],
+                true
+            ),
             current
         );
+        let free = reconcile(&current, std::slice::from_ref(&new), &[false; 4], true);
+        assert_eq!(free[0].as_ref().map(|target| &target.spec), Some(&new));
+        assert!(free[1..].iter().all(Option::is_none));
     }
 
     /// Shrinking a full pool keeps the existing inline HTTPS registration as the only owner.

@@ -21,7 +21,7 @@ pub const GRACE: Duration = Duration::from_millis(5_500);
 pub enum Reason {
     /// No `WireGuard` handshake within [`GRACE`] of installing the peer.
     NoHandshake,
-    /// A proven tunnel echo went unanswered and the engine received no authenticated traffic.
+    /// A tunnel check went unanswered on a previously two-way path.
     NoDirectAnswer,
 }
 

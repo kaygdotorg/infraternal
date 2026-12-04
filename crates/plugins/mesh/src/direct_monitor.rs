@@ -29,6 +29,8 @@ use tokio::{task::JoinHandle, time::Instant};
 
 /// Give the engine time to receive data before considering a relay.
 const CHECK_TIME: Duration = Duration::from_millis(800);
+/// Recent real input can establish a two-way path before its first successful check.
+const RECENT_INPUT: Duration = Duration::from_secs(3);
 /// Maximum number of peer checks the monitor keeps in flight.
 const OUTSTANDING: usize = 64;
 /// Maximum number of challenges the monitor answers per second.
@@ -145,6 +147,7 @@ async fn watch(
 ) {
     let mut pending = BTreeMap::<NodeId, Pending>::new();
     let mut seen = BTreeMap::<NodeId, Seen>::new();
+    let mut inbound = BTreeMap::<NodeId, Instant>::new();
     let mut revision = config_revision.load(Ordering::Acquire);
     let mut scratch = [0; 8192];
     let mut answer_window = Instant::now();
@@ -169,10 +172,21 @@ async fn watch(
                 let current = config_revision.load(Ordering::Acquire);
                 if revision != current {
                     seen.clear();
+                    inbound.clear();
                     pending.clear();
                     revision = current;
                 }
-                for node in samples {
+                for sample in samples {
+                    let node = match sample {
+                        direct_activity::Sample::Sent(node) => node,
+                        direct_activity::Sample::Received(node) => {
+                            if lock(&state).schedule.pairs.get(&node)
+                                .is_some_and(|pair| pair.relayed.is_none()) {
+                                inbound.insert(node, Instant::now());
+                            }
+                            continue;
+                        }
+                    };
                     if retry_on_traffic(&owner, &state, node) {
                         continue;
                     }
@@ -245,7 +259,8 @@ async fn watch(
                         return true;
                     }
                     if revision == config_revision.load(Ordering::Acquire)
-                        && seen.get(node).is_some_and(|seen| seen.proved && seen.path == check.sample.path)
+                        && (seen.get(node).is_some_and(|seen| seen.proved && seen.path == check.sample.path)
+                            || inbound.get(node).is_some_and(|at| now.duration_since(*at) <= RECENT_INPUT))
                         && no_progress(&owner, &state, *node, &check.sample)
                     {
                         publish(&owner, &state, *node, check.sample.path.generation);

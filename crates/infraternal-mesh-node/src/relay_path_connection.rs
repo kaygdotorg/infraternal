@@ -214,7 +214,7 @@ pub(super) async fn drive(shared: Arc<Shared>, index: usize) {
                     _ = target.wait_for(|next| next.as_ref().is_none_or(|next| next.spec != selected.spec)) => {}
                 }
             };
-            if serve(
+            let stale_connection = serve(
                 &shared,
                 index,
                 client,
@@ -223,8 +223,8 @@ pub(super) async fn drive(shared: Arc<Shared>, index: usize) {
                 &mut underlay,
                 replaced,
             )
-            .await
-            {
+            .await;
+            if stale_connection {
                 udp_unreachable_until = None;
                 stale_replaces = if last_stale.is_some_and(|at| at.elapsed() < STALE_WINDOW) {
                     stale_replaces.saturating_add(1)
@@ -246,9 +246,13 @@ pub(super) async fn drive(shared: Arc<Shared>, index: usize) {
                 stale_replaces = 0;
                 last_stale = None;
             }
-            last_healthy = Some(Instant::now());
-            failures = 0;
-            continue;
+            // A staged registration can close before it ever carries a pair. Park
+            // it on the same events as a failed dial instead of retrying while idle.
+            if stale_connection || !target.borrow().as_ref().is_some_and(|slot| slot.staged) {
+                last_healthy = Some(Instant::now());
+                failures = 0;
+                continue;
+            }
         }
         failures = failures.saturating_add(1);
         let backoff = if underlay.is_some() {
@@ -533,5 +537,71 @@ mod tests {
         }
         traffic.wake_at(|| ready);
         wait.await;
+    }
+
+    /// Closing the control stream after registration must park the candidate.
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn staged_connection_that_closes_waits_for_traffic() -> std::io::Result<()> {
+        use crate::relay_path::{PairSecret, RelayPaths, quinn};
+        use infraternal_plugin_relay::{
+            testing::{Authority, Purpose},
+            tls,
+            wire::HostId,
+        };
+        use std::{io, net::Ipv4Addr};
+
+        let mut authority = Authority::new();
+        let name = "candidate.example.org";
+        let server = quinn::Endpoint::server(
+            tls::server_config(authority.issue(Purpose::Relay(name)))?,
+            (Ipv4Addr::LOCALHOST, 0).into(),
+        )?;
+        let (events, mut notices) = tokio::sync::mpsc::channel(16);
+        let paths = RelayPaths::start(
+            PairSecret::from_private(&[17; 32])?,
+            51820,
+            Vec::new(),
+            authority.issue(Purpose::Host(HostId([1; 16]))),
+            events,
+        )?;
+        paths.shared.relays[0].send_replace(Some(slots::Target {
+            spec: RelaySpec {
+                name: name.to_owned(),
+                address: Some(server.local_addr()?),
+                websocket: false,
+            },
+            standby_for: None,
+            staged: true,
+        }));
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let connection = server.accept().await.ok_or(io::ErrorKind::NotConnected)?;
+            let connection = connection.await.map_err(io::Error::other)?;
+            let (mut send, mut recv) = connection.accept_bi().await.map_err(io::Error::other)?;
+            let mut hello = [0; tls::HELLO.len()];
+            recv.read_exact(&mut hello)
+                .await
+                .map_err(io::Error::other)?;
+            assert_eq!(hello, tls::HELLO);
+            assert!(matches!(
+                notices.recv().await,
+                Some(Event::RelayUp { relay: 0, .. })
+            ));
+            send.finish().map_err(io::Error::other)?;
+            assert!(matches!(
+                notices.recv().await,
+                Some(Event::RelayDown { relay: 0 })
+            ));
+            Ok::<(), io::Error>(())
+        })
+        .await??;
+        assert!(
+            tokio::time::timeout(BACKOFF * 2, server.accept())
+                .await
+                .is_err(),
+            "a closed candidate redialed without an event"
+        );
+        paths.shutdown(false).await;
+        Ok(())
     }
 }
