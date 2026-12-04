@@ -278,7 +278,9 @@ fn every_admin_window_caller_reads_the_shared_policy() {
         ("../plugins/mesh/src/settings.rs", "set_default", "window.seconds()", 2),
         ("../plugins/mesh/src/settings.rs", "set_rotation_interval", "window.seconds()", 2),
         ("../plugins/mesh/src/route_api.rs", "authorize", "window.seconds()", 1),
-        ("../plugins/release/src/service.rs", "call_legacy", "host.admin_window().seconds()", 1),
+        ("../plugins/release/src/service.rs", "authority", "admin_window: host.admin_window()", 1),
+        ("../plugins/release/src/storage.rs", "is_fresh", "auth.admin_window.seconds()", 1),
+        ("src/release_store.rs", "check_write_authority", "authority.admin_window.seconds()", 1),
     ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     for (path, name, binding, count) in checks {
