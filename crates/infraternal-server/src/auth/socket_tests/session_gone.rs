@@ -554,6 +554,21 @@ async fn remote_session_reported_gone_closes_row_once_and_prunes() {
     };
     assert_eq!(opened["session_id"], remote_session.to_string());
 
+    // A shell opened through the server records the account it runs as; an attach
+    // is checked against that account, and a shell with none recorded is refused
+    // (4403). The fixture's stand-in host does not record one, so record the
+    // person's own username here, as a real open does.
+    sqlx::query(
+        "INSERT OR IGNORE INTO node_shells (session,host,person,account,created_at) \
+         SELECT ?, ?, id, username, 1 FROM users WHERE id = ?",
+    )
+    .bind(remote_session.as_bytes().as_slice())
+    .bind(host.as_bytes().as_slice())
+    .bind(&user)
+    .execute(&pool)
+    .await
+    .unwrap();
+
     let (stored_host, before_close): (Option<Vec<u8>>, Option<i64>) =
         sqlx::query_as("SELECT remote_host_id, closed_at FROM terminal_sessions WHERE id=?")
             .bind(remote_session.as_bytes().as_slice())
