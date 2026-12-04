@@ -112,6 +112,8 @@ pub fn coordinator_updates() -> watch::Receiver<()> {
 
 /// Most recent acknowledged role version and the grant IDs actually activated.
 struct Acknowledgment {
+    /// Remote worker that owns the authenticated channel for this receipt.
+    worker: u64,
     /// Role generation accepted by the authenticated node.
     generation: i64,
     /// IDs verified and ready at that node.
@@ -124,28 +126,81 @@ struct Acknowledgment {
 static ACKS: std::sync::LazyLock<watch::Sender<std::collections::BTreeMap<u64, Acknowledgment>>> =
     std::sync::LazyLock::new(|| watch::channel(std::collections::BTreeMap::new()).0);
 
-/// Record a positive acknowledgment from a node's authenticated control channel.
-pub fn applied(node: u64, generation: i64, grants: Vec<uuid::Uuid>, rejected: Vec<uuid::Uuid>) {
-    if generation > 0 {
-        ACKS.send_modify(|acks| {
-            if acks
-                .get(&node)
-                .is_none_or(|ack| ack.generation <= generation)
-            {
-                acks.insert(
-                    node,
-                    Acknowledgment {
-                        generation,
-                        grants,
-                        rejected,
-                    },
-                );
+/// Receipts belong to a live remote worker. Cancelling its future drops this owner.
+pub struct ProxyReceipts {
+    /// Monotonic worker identity used to fence replacement and cleanup.
+    worker: u64,
+    /// The one node whose receipts this worker can retire.
+    node: Option<u64>,
+}
+
+impl Default for ProxyReceipts {
+    /// Create an empty owner for one remote coordination worker.
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_WORKER: AtomicU64 = AtomicU64::new(0);
+        Self {
+            worker: LAST_WORKER.fetch_add(1, Ordering::Relaxed),
+            node: None,
+        }
+    }
+}
+
+impl ProxyReceipts {
+    /// Publish only receipts this worker received over its authenticated control channel.
+    pub fn applied(
+        &mut self,
+        node: u64,
+        generation: i64,
+        grants: Vec<uuid::Uuid>,
+        rejected: Vec<uuid::Uuid>,
+    ) {
+        self.retain_node((generation > 0).then_some(node));
+        if generation <= 0 {
+            return;
+        }
+        self.node = Some(node);
+        ACKS.send_if_modified(|acks| {
+            if acks.get(&node).is_some_and(|ack| {
+                ack.worker > self.worker
+                    || (ack.worker == self.worker && ack.generation > generation)
+            }) {
+                return false;
+            }
+            acks.insert(
+                node,
+                Acknowledgment {
+                    worker: self.worker,
+                    generation,
+                    grants,
+                    rejected,
+                },
+            );
+            true
+        });
+    }
+
+    /// Discard receipts when the worker loses or changes its authenticated binding.
+    pub fn retain_node(&mut self, binding: Option<u64>) {
+        let Some(node) = self.node.filter(|node| Some(*node) != binding) else {
+            return;
+        };
+        self.node = None;
+        ACKS.send_if_modified(|acks| {
+            if acks.get(&node).is_some_and(|ack| ack.worker == self.worker) {
+                acks.remove(&node);
+                true
+            } else {
+                false
             }
         });
-    } else {
-        ACKS.send_modify(|acks| {
-            acks.remove(&node);
-        });
+    }
+}
+
+impl Drop for ProxyReceipts {
+    /// Remove the receipt before a cancelled worker can leave stale readiness.
+    fn drop(&mut self) {
+        self.retain_node(None);
     }
 }
 
