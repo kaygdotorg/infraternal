@@ -7,7 +7,8 @@
 use super::{Auth, Error, Result, TapAction, crypto, hash, random, require_tap_tx};
 use infraternal_plugin_secrets::proxy_approval::DeviceApproval;
 use infraternal_plugin_secrets::proxy_policy::{
-    Grant, GrantScope, HostApproval, HostDecisionStamp, MAX_PROXY_GRANTS,
+    Grant, GrantActivation, GrantScope, HostApproval, HostDecisionStamp, MAX_PROXY_GRANTS,
+    grant_activation,
 };
 use serde_json::{Value, json};
 use sqlx::{Row as _, Sqlite, Transaction};
@@ -279,7 +280,6 @@ impl Auth {
         } else if row.get::<Option<i64>, _>("approved_at").is_some() {
             let id_str: &str = row.get("id");
             let id = Uuid::parse_str(id_str).map_err(|_| Error::Invalid)?;
-            use infraternal_plugin_secrets::proxy_policy::{GrantActivation, grant_activation};
             receipt["state"] = json!(match grant_activation(scope.proxy_node, id) {
                 GrantActivation::Pending => "pending_activation",
                 GrantActivation::Active => "done",
