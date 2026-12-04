@@ -483,6 +483,8 @@ impl WebSocketState {
             .copied()
     }
 
+    /// Use `hosts` as this socket state's remote hosts (the rule engine, signer and
+    /// actors the server path and the permit endpoint reach).
     #[cfg(feature = "remote")]
     pub(crate) fn with_remote_hosts(mut self, hosts: crate::remote_runtime::RemoteHosts) -> Self {
         self.remote_hosts = hosts;

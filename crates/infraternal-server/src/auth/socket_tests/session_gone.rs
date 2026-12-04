@@ -136,6 +136,9 @@ where
     seen
 }
 
+/// An attach to a shell the server recorded as ended, or to an id this account never
+/// had, gets the final stream close at once and the socket stays up; nothing reaches
+/// the infraternal agent.
 #[tokio::test]
 async fn an_ended_or_unknown_session_gets_the_final_close_without_losing_the_socket() {
     let _guard = SERIAL.lock().await;

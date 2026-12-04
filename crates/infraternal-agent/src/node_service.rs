@@ -374,16 +374,13 @@ impl NodeService {
         let mut listeners: HashMap<(IpAddr, String), Owned> = HashMap::new();
         let mut retry = Duration::from_millis(100);
         loop {
-            let wanted: Vec<(IpAddr, String)> = mesh
-                .borrow_and_update()
-                .as_ref()
-                .map(|view| {
+            let wanted: Vec<(IpAddr, String)> =
+                mesh.borrow_and_update().as_ref().map_or_default(|view| {
                     view.addresses
                         .iter()
                         .map(|address| (*address, view.interface.clone()))
                         .collect()
-                })
-                .unwrap_or_default();
+                });
             listeners.retain(|key, task| wanted.contains(key) && !task.0.is_finished());
             let mut refused = false;
             for (address, interface) in wanted {

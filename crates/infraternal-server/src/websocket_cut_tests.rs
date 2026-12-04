@@ -30,6 +30,8 @@ struct Cut {
 }
 
 impl Cut {
+    /// The fixture: a person with no rule, a shell that runs as account `a`, and one
+    /// attached stream.
     async fn new() -> Self {
         let (pool, user, session) = database().await;
         let auth = Auth::new(

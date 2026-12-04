@@ -295,6 +295,8 @@ async fn advance_through_authority_wait<T>(
 mod cap_review_r3 {
     use super::*;
 
+    /// A socket state over an in-memory database with one signed-in person, and that
+    /// person's id; the rule engine is stopped (see `without_rule_engine`).
     async fn fixture() -> (WebSocketState, String) {
         let (pool, user, _) = database().await;
         let auth = Auth::new(
