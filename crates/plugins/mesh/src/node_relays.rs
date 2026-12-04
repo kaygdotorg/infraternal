@@ -146,6 +146,9 @@ struct State {
     /// The complete list to retry when host DNS was unavailable.
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
     pending_relays: Option<Vec<RelayEntry>>,
+    /// A numeric fallback may still owe the host a refresh to retire older DNS rules.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    dns_refresh_deferred: bool,
     role: Option<Role>,
     paths: Option<Paths>,
     /// The relay each relayed pair uses now, by pair label, from the paths' events.
@@ -453,13 +456,26 @@ impl RelayManager {
         let names_changed = state.relays != relays || state.pending_relays.is_some();
         #[cfg(not(all(target_os = "linux", feature = "mesh-dns")))]
         let names_changed = state.relays != relays;
+        // Only an edit involving named paths needs to update the host resolver.
+        // Refresh on removal too, so prior named paths give up their DNS rules.
+        #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+        let refresh = relays.is_empty()
+            || state.dns_refresh_deferred
+            || requires_host_dns(relays)
+            || requires_host_dns(&state.relays)
+            || state
+                .pending_relays
+                .as_deref()
+                .is_some_and(requires_host_dns);
+        #[cfg(not(all(target_os = "linux", feature = "mesh-dns")))]
+        let refresh = true;
         drop(state);
         let dns = if names_changed {
             #[cfg(feature = "mesh-dns")]
             crate::dns_integration::set_protected_relay_hosts(
                 relays.iter().map(|relay| relay.name.as_str()),
             );
-            let dns = refresh_dns();
+            let dns = if refresh { refresh_dns() } else { Ok(true) };
             #[cfg(feature = "mesh-dns")]
             if dns.is_err() {
                 crate::dns_integration::set_protected_relay_hosts(
@@ -496,6 +512,7 @@ impl RelayManager {
         let mut state = lock(&self.state);
         #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
         {
+            state.dns_refresh_deferred = deferred.is_some();
             state.pending_relays = deferred;
         }
         // Pairs installed while no relay was listed had no deadline; they get one now.
@@ -907,6 +924,14 @@ fn start_paths_now(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>) {
     }
 }
 
+/// Named UDP paths and HTTPS paths need the host's protected DNS route.
+#[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+fn requires_host_dns(relays: &[RelayEntry]) -> bool {
+    relays
+        .iter()
+        .any(|relay| relay.websocket || relay.listed_ipv4().is_none())
+}
+
 /// Keep only listed UDP paths while DNS is unavailable. The original name stays
 /// on each entry for relay certificate and pair-token verification.
 #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
@@ -937,10 +962,7 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
     let mut relays = relays;
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
-    if relays
-        .iter()
-        .any(|relay| relay.websocket || relay.listed_ipv4().is_none())
-    {
+    if requires_host_dns(&relays) {
         // Recheck before native lookup even if the engine restarted under this manager.
         let mut node_owner = lock(&owner);
         {
@@ -1382,6 +1404,30 @@ mod tests {
         assert!(
             pushed
                 .set_list(&RelayList::default(), None, || Ok(true))
+                .accepted
+        );
+
+        let listed = RelayList {
+            relays: numeric_udp_relays(&list.relays),
+            serve: None,
+        };
+        assert!(
+            manager
+                .set_list(&listed, None, || Err(io::ErrorKind::NotConnected.into()))
+                .accepted
+        );
+        let refreshed = std::cell::Cell::new(false);
+        assert!(manager.activate_pending(|| {
+            refreshed.set(true);
+            Ok(true)
+        }));
+        assert!(
+            refreshed.get(),
+            "retiring named paths still needs a refresh"
+        );
+        assert!(
+            pushed
+                .set_list(&listed, None, || panic!("listed UDP must skip DNS refresh"))
                 .accepted
         );
     }
