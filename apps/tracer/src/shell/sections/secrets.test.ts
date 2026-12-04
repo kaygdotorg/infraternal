@@ -3,9 +3,12 @@
 import { expect, test } from "bun:test";
 import { createWindowRegistry } from "../registry";
 import { formatAddress, parseAddress } from "../route";
-import { registerSecrets, secretsNavigation } from "./secrets.on-demand";
 import { createPreviewVaultSource } from "./secrets-preview";
 import { itemByRef, vaultById } from "./secrets-source";
+
+// The section's modules read `matchMedia` when they load (the shared pointer check); this test has no page, so it answers "no match".
+(globalThis as { matchMedia?: unknown }).matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+const { registerSecrets, secretsNavigation } = await import("./secrets.on-demand");
 
 /** A registry with the section registered over the preview vaults. The toast is never reached by these tests. */
 function setup() {
