@@ -114,7 +114,7 @@ infraternal-server = { version = "0.1.0", path = "crates/infraternal-server" }
 infraternal-test-support = { version = "0.1.0", path = "crates/infraternal-test-support" }
 clap = { version = "4.5", features = ["derive", "string"] }
 criterion = "0.8"
-uniffi = "=0.32.2"
+uniffi = "=0.33.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
