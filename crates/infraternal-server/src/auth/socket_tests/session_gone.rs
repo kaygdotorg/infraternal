@@ -393,6 +393,7 @@ async fn remote_session_reported_gone_closes_row_once_and_prunes() {
     let (server_identity, host_identity, root, _) = crate::remote_runtime::tests::identities();
     let (store, host) = enroll_remote_host(&pool, &user, &host_identity, &root, now).await;
     let hosts = RemoteHosts::default();
+    let hosts_for_dbg = hosts.clone();
     let listeners = RemoteListeners::start(
         "127.0.0.1:0".parse().unwrap(),
         &server_identity,
@@ -588,6 +589,11 @@ async fn remote_session_reported_gone_closes_row_once_and_prunes() {
     assert_eq!(stored_host.as_deref(), Some(host.as_bytes().as_slice()));
     assert_eq!(before_close, None, "newly opened remote row must be open");
 
+    let verdict_dbg = hosts_for_dbg
+        .grant_keys()
+        .ends()
+        .account_verdict(&user, host, *remote_session.as_bytes())
+        .await;
     // 2. Attach two browser streams while the row is still open so both 4404s
     //    arrive through `websocket.rs`'s `TerminalOutput::Closed` arm.
     for stream in [1_u32, 3_u32] {
@@ -604,7 +610,11 @@ async fn remote_session_reported_gone_closes_row_once_and_prunes() {
     }
 
     let (code_1, reason_1) = read_stream_close(&mut browser, 1).await;
-    assert_eq!(code_1, CLOSE_SESSION_GONE);
+    assert_eq!(
+        code_1,
+        CLOSE_SESSION_GONE,
+        "reason {reason_1:?}; verdict {verdict_dbg:?}"
+    );
     assert_eq!(reason_1, SESSION_GONE_REASON);
 
     let first_closed_at: Option<i64> =
