@@ -603,6 +603,8 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
 
     /// Prepare the next save and record its possible commit revision. Persist
     /// the updated journal before transmission. An ACK alone consumes no edits.
+    /// If the snapshot is too large, keep the pending edits and pause saves.
+    /// Use `recover` to archive the journal and requeue only the selected edits.
     ///
     /// # Errors
     /// Refuses invalid data, an oversized result, or a writer awaiting recovery.
@@ -632,7 +634,13 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
             self.state.writer,
             Receipt { through, revision },
         );
-        let plaintext = bounded_json(&document, MAX_WORKSPACE_BYTES)?;
+        let plaintext = match bounded_json(&document, MAX_WORKSPACE_BYTES) {
+            Err(Error::TooLarge) => {
+                self.state.blocked = true;
+                return Err(Error::TooLarge);
+            }
+            result => result?,
+        };
         let envelope = key.seal(self.checkpoint, &plaintext)?;
         let previous = self.state.attempt.replace(revision);
         if let Err(error) = check_size(&self.state) {
@@ -642,7 +650,7 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         Ok(Some(envelope))
     }
 
-    /// Recover explicitly after a restore or receipt eviction. Persist the
+    /// Recover explicitly after a restore, receipt eviction, or size refusal. Persist the
     /// encrypted archive before replacing the writer's journal. Review its
     /// edits before requeueing them, since the restored view may contain some.
     ///
@@ -1120,6 +1128,45 @@ mod tests {
                 .len(),
             100 * 1024
         );
+    }
+
+    /// An oversize outgoing layout stays recoverable without sending a stale write.
+    #[test]
+    fn oversized_snapshot_can_archive_and_replace_its_pending_edit() {
+        let dek = AccountDek::generate().unwrap();
+        let key = WorkspaceKey::new("alice", &dek).unwrap();
+        let apply = |view: &mut String, edit: &String| {
+            view.push_str(edit);
+            Ok(())
+        };
+        let mut writer = Sync::new().unwrap();
+        writer.queue("initial".to_owned()).unwrap();
+        let head = writer.prepare(&key, apply).unwrap().unwrap();
+        writer.accept::<String>(&key, Some(head.clone())).unwrap();
+        writer.queue("x".repeat(MAX_WORKSPACE_BYTES)).unwrap();
+        assert!(matches!(writer.prepare(&key, apply), Err(Error::TooLarge)));
+        let saved = writer.journal(&key).unwrap();
+        let mut restored = Sync::restore(&key, &saved, writer.checkpoint()).unwrap();
+        assert!(matches!(
+            restored.prepare(&key, apply),
+            Err(Error::RecoveryRequired)
+        ));
+        let mut recovery = restored
+            .recover(&key, Some(head), DEFAULT_RESTORE_VIEW, apply)
+            .unwrap();
+        assert_eq!(recovery.initial_view, "initial");
+        let archive = Sync::<String>::restore(
+            &key,
+            &recovery.archived_journal,
+            recovery.archived_checkpoint,
+        )
+        .unwrap();
+        assert_eq!(
+            archive.pending_edits().next().unwrap().len(),
+            MAX_WORKSPACE_BYTES
+        );
+        recovery.current.queue(" revised".to_owned()).unwrap();
+        assert!(recovery.current.prepare(&key, apply).unwrap().is_some());
     }
 
     /// Verify account scope, authenticated revisions, randomized encryption, and input limits.

@@ -1053,9 +1053,11 @@ confirms a contiguous sequence from one stable writer. An encrypted retirement
 revision prevents a delayed sender from replaying an edit whose receipt may
 have expired. A client accepts the same head or a newer head whose authenticated
 ancestry contains its exact checkpoint. An unproved gap, an ambiguous receipt,
-or a valid head that cannot fit beside pending edits pauses saves. Explicit
-recovery archives the previous encrypted journal and starts a new writer at
-the authenticated coordinator head. D432 opens the restored coordinator
+or a valid head that cannot fit beside pending edits pauses saves. An outgoing
+snapshot above the plaintext limit also pauses saves and keeps all pending edits.
+Explicit recovery archives the encrypted journal and starts a new writer at the
+authenticated coordinator head. The adapter can revise or omit edits when it
+requeues the selection. D432 opens the restored coordinator
 view and offers this device's newer edits for recovery. The encrypted
 local history includes recently confirmed edits after the newest exact
 checkpoint shared by both histories and edits still pending. If the bounded
