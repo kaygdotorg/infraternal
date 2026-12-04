@@ -245,6 +245,11 @@ fn command_input(
         | "people.role.request"
         | "people.cancel.request"
         | "people.remove.request" => people_input(action.id, matches),
+        #[cfg(feature = "plugin-secrets")]
+        "secrets.proxy.grant.request"
+        | "secrets.proxy.grant.revoke"
+        | "secrets.proxy.mark"
+        | "secrets.proxy.unmark" => proxy_input(action.id, matches),
         "remote.host.list" => Ok(json!({
             "after": matches.get_one::<String>("after").cloned(),
         })),
@@ -324,6 +329,45 @@ fn people_input(action: &str, matches: &ArgMatches) -> Result<Value, ActionFailu
     Ok(value)
 }
 
+/// Load public grant scope metadata, or select the one grant or node to change.
+#[cfg(feature = "plugin-secrets")]
+fn proxy_input(action: &str, matches: &ArgMatches) -> Result<Value, ActionFailure> {
+    use std::io::Read as _;
+    let invalid = || {
+        ActionFailure::new(
+            Exit::Usage,
+            "Provide a valid proxy scope, grant, or mesh node ID.",
+        )
+    };
+    if action == "secrets.proxy.grant.request" {
+        let path = matches
+            .get_one::<String>("scope_file")
+            .ok_or_else(invalid)?;
+        let mut scope_json = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| file.take(16 * 1024 + 1).read_to_end(&mut scope_json))
+            .map_err(|_| invalid())?;
+        if scope_json.len() > 16 * 1024 {
+            return Err(invalid());
+        }
+        let mut scope: infraternal_plugin_secrets::proxy_policy::GrantScope =
+            serde_json::from_slice(&scope_json).map_err(|_| invalid())?;
+        scope.account.node_name.clear();
+        return serde_json::to_value(scope).map_err(|_| invalid());
+    }
+    if action == "secrets.proxy.grant.revoke" {
+        let id = matches.get_one::<String>("grant").ok_or_else(invalid)?;
+        let id = uuid::Uuid::parse_str(id).map_err(|_| invalid())?;
+        return Ok(json!({"id": id}));
+    }
+    let node = matches
+        .get_one::<String>("node")
+        .and_then(|node| node.parse::<u64>().ok())
+        .filter(|node| *node > 0 && i64::try_from(*node).is_ok())
+        .ok_or_else(invalid)?;
+    Ok(json!({"node": node, "assigned": action == "secrets.proxy.mark"}))
+}
+
 /// Send hosted actions through their existing review or progress adapter.
 async fn dispatch(
     action: infraternal_plugin_api::ActionDef,
@@ -343,21 +387,86 @@ async fn dispatch(
         | "people.role.request"
         | "people.cancel.request"
         | "people.remove.request" => approve_people_command(server, api_key, input).await,
+        #[cfg(feature = "plugin-secrets")]
+        "secrets.proxy.grant.request" => {
+            poll_app_approval(server, api_key, &input, &PROXY_APPROVAL).await
+        }
+        #[cfg(feature = "plugin-secrets")]
+        "secrets.proxy.grant.revoke" => {
+            let receipt = post_json(server, api_key, "/auth/proxy-grant-revoke", &input).await?;
+            if receipt["revoked"] == true && receipt["applied"] != true {
+                return Err(ActionFailure::new(
+                    Exit::Unreachable,
+                    "Revocation is saved. The proxy has not acknowledged it.",
+                ));
+            }
+            Ok(receipt)
+        }
+        #[cfg(feature = "plugin-secrets")]
+        "secrets.proxy.mark" | "secrets.proxy.unmark" => {
+            let receipt = post_json(server, api_key, "/auth/proxy-set-role", &input).await?;
+            if action.id == "secrets.proxy.unmark" && receipt["applied"] != true {
+                return Err(ActionFailure::new(
+                    Exit::Unreachable,
+                    "Role removal is saved. The proxy has not acknowledged it.",
+                ));
+            }
+            Ok(receipt)
+        }
         _ => post_action(server, api_key, action.id, &input).await,
     }
 }
 
-/// Show the exact server's approval link and redeem the receipt with the same key.
+/// Paths and fragment type for a CLI request that the app approves.
+struct AppApproval {
+    /// Starts the draft at the signed-in origin.
+    start: &'static str,
+    /// Polls the receipt at that same origin.
+    result: &'static str,
+    /// App review route carried only in the local fragment.
+    fragment: &'static str,
+}
+
+/// People commands use their existing passkey approval route.
+const PEOPLE_APPROVAL: AppApproval = AppApproval {
+    start: "/auth/people-command-start",
+    result: "/auth/people-command-result",
+    fragment: "people-request",
+};
+
+/// URL fragment for opening the credential proxy approval in the app.
+const PROXY_GRANT_FRAGMENT: &str = "proxy-grant";
+
+/// Credential proxy grants use the same browser handoff as People changes.
+#[cfg(feature = "plugin-secrets")]
+const PROXY_APPROVAL: AppApproval = AppApproval {
+    start: "/auth/proxy-grant-start",
+    result: "/auth/proxy-grant-result",
+    fragment: PROXY_GRANT_FRAGMENT,
+};
+
+/// Convert the shared passkey receipt to the People command's output format.
 async fn approve_people_command(
     server: &Url,
     api_key: &str,
     input: Value,
 ) -> Result<Value, ActionFailure> {
-    let start = post_json(server, api_key, "/auth/people-command-start", &input).await?;
+    let receipt = poll_app_approval(server, api_key, &input, &PEOPLE_APPROVAL).await?;
+    people_receipt(server, &input, receipt["value"].clone())
+}
+
+/// Show the exact server's approval link and poll with the same scoped key.
+async fn poll_app_approval(
+    server: &Url,
+    api_key: &str,
+    input: &Value,
+    flow: &AppApproval,
+) -> Result<Value, ActionFailure> {
+    let start = post_json(server, api_key, flow.start, input).await?;
     let invalid = || {
         ActionFailure::new(
             Exit::Failed,
-            "The server returned an invalid People request.",
+            "The server returned an invalid approval request.",
         )
     };
     let request = start["request"]
@@ -371,23 +480,25 @@ async fn approve_people_command(
         .ok_or_else(invalid)?;
     let request = Zeroizing::new(request.to_owned());
     let mut link = server.clone();
-    link.set_fragment(Some(&format!("people-request={}", request.as_str())));
+    link.set_fragment(Some(&format!("{}={}", flow.fragment, request.as_str())));
     eprintln!("Open this link and confirm with your passkey:\n{link}");
     let end = tokio::time::Instant::now() + Duration::from_secs(300);
     loop {
         let reply = post_json(
             server,
             api_key,
-            "/auth/people-command-result",
+            flow.result,
             &json!({"token":request.as_str()}),
         )
         .await?;
-        match reply["state"].as_str() {
+        let state = reply["state"].as_str();
+        match state {
             Some("pending") => {}
-            Some("done") => return people_receipt(server, &input, reply["value"].clone()),
+            Some("pending_activation") if flow.fragment == PROXY_GRANT_FRAGMENT => {}
+            Some("done") => return Ok(reply),
             Some("refused") => {
                 let message = reply["message"].as_str().map_or_else(
-                    || "The server refused the People change.".to_owned(),
+                    || "The server refused the change.".to_owned(),
                     terminal_safe,
                 );
                 return Err(ActionFailure::new(Exit::NotAllowed, message));
@@ -397,7 +508,11 @@ async fn approve_people_command(
         if tokio::time::Instant::now() >= end {
             return Err(ActionFailure::new(
                 Exit::Failed,
-                "Passkey approval timed out. Run the command again.",
+                if state == Some("pending_activation") {
+                    "The app saved the grant. The proxy has not activated it."
+                } else {
+                    "Passkey approval timed out. Run the command again."
+                },
             ));
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -1100,6 +1215,10 @@ fn success_message(action_id: &str) -> &'static str {
         "remote.host.remove" => "The host was removed.",
         "remote.host.forget" => "The host was forgotten here.",
         "ssh.start" => "Host setup completed.",
+        "secrets.proxy.grant.request" => "Credential proxy grant approved.",
+        "secrets.proxy.grant.revoke" => "Credential proxy revocation checked.",
+        "secrets.proxy.mark" => "Credential proxy role assigned.",
+        "secrets.proxy.unmark" => "Credential proxy role removed.",
         _ => "The hosted action completed.",
     }
 }

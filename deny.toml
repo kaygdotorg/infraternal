@@ -20,11 +20,12 @@ ignore = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
-# ring is the binary's one crypto library (D289 rejected AWS-LC as a second one). A dependency
-# that defaults to AWS-LC must be built with its ring backend.
+# D289 keeps ring as the default provider. The owner approved AWS-LC for
+# credential proxy TLS on 2026-12-03 (#609, #762). Only the TLS dependency
+# chain may pull in AWS-LC.
 deny = [
-    { crate = "aws-lc-rs", reason = "D289: ring is the only crypto library" },
-    { crate = "aws-lc-sys", reason = "D289: ring is the only crypto library" },
+    { crate = "aws-lc-rs", wrappers = ["rustls", "rustls-webpki"], reason = "AWS-LC is approved for credential proxy TLS" },
+    { crate = "aws-lc-sys", wrappers = ["aws-lc-rs"], reason = "AWS-LC is approved for credential proxy TLS" },
 ]
 
 [licenses]

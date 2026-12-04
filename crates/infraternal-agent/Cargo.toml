@@ -20,6 +20,7 @@ plugin-host-facts = ["dep:infraternal-plugin-host-facts"]
 
 mesh = ["dep:infraternal-plugin-mesh", "infraternal-plugin-mesh/mesh-dns"]
 proxy = ["dep:infraternal-plugin-proxy", "dep:tracing"]
+credential-proxy = ["infraternal-plugin-mesh?/credential-proxy"]
 
 [dependencies]
 base16ct.workspace = true

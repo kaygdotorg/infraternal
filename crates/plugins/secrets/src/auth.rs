@@ -226,7 +226,7 @@ fn validate_grant_fields(
 }
 
 /// Checks that a node or actor identifier is bounded ASCII without delimiters or control bytes.
-fn is_safe_identifier(value: &str) -> bool {
+pub(crate) fn is_safe_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value

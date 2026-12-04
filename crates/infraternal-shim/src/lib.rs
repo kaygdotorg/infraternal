@@ -409,7 +409,7 @@ pub use session::{Config, run, run_with_retention};
 #[cfg(all(feature = "host-login", target_os = "linux"))]
 pub use session::{run_with_login_group, run_with_prestarted_login};
 
-#[cfg(all(feature = "ca-handoff", target_os = "linux"))]
+#[cfg(all(feature = "locked-bytes", target_os = "linux"))]
 pub mod locked_bytes;
 #[cfg(all(feature = "ca-handoff", not(target_os = "linux")))]
 #[path = "locked_bytes_refused.rs"]

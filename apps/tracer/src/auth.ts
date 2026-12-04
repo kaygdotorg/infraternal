@@ -150,6 +150,7 @@ export const DEVICE_APPROVAL_SCOPES = new Set([
   "settings:write",
   "mesh:read",
   "mesh:write",
+  "secrets:proxy",
 ]);
 
 /**

@@ -4247,6 +4247,10 @@ mod action_tap_tests;
 mod admin_window_tests;
 #[path = "api_expiry_tests.rs"]
 mod api_expiry;
+/// Credential proxy grant requests use the real auth database and session fixture.
+#[cfg(feature = "credential-proxy")]
+#[path = "credential_proxy_tests.rs"]
+mod credential_proxy_tests;
 /// The waiting list, match words and approval records (#580).
 #[path = "device_approval_tests.rs"]
 mod device_approval_tests;

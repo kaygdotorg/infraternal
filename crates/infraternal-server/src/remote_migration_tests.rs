@@ -1129,6 +1129,10 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
     ] {
         expected.push(("index".into(), index.into()));
     }
+    // The credential proxy adds these objects after the host-mode migration.
+    expected.push(("table".into(), "credential_proxy_grants".into()));
+    expected.push(("table".into(), "credential_proxy_nodes".into()));
+    expected.push(("index".into(), "credential_proxy_grants_program".into()));
     expected.sort();
     assert_eq!(
         schema_objects(&pool).await,

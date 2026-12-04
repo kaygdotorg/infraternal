@@ -48,7 +48,9 @@ compact-history = ["process-per-user"]
 # Private host-login workers and descriptor transfers compile out with host work.
 host-login = ["nix/uio"]
 # Audited transient process-transfer buffers are removed with the remote plugin.
-ca-handoff = ["dep:openssl"]
+ca-handoff = ["dep:openssl", "locked-bytes"]
+# Private page-backed buffers for process-local keys.
+locked-bytes = []
 # The root agent's per-user desktop helper entry and its peer code-signing
 # check (D203 C2, #146); compiled only with app windows.
 desktop-user = ["dep:infraternal-code-identity"]
