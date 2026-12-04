@@ -1039,14 +1039,17 @@ The client parses both in the wiped plaintext buffer. The checkpoint
 checks coordinator progress. A separate journal stamp contains a stable local
 identity, a generation that advances on every seal, and a random seal ID.
 Where the platform has protected storage such as an OS keychain, keep that
-stamp there for each account and journal. Serialize these writes. Atomically
-write the ciphertext first, then pin its stamp before sending a save. On restore, the client
-rejects another identity, an older generation, or a different seal of the
-pinned generation. Treat a missing file with a protected stamp as a replacement
-too. Keep the stamp after a refusal. The client accepts a newer authenticated
-generation of the same journal after an interrupted write. Pin it before sending new
-edits. Keep the archived journal and its stamp before switching to a new local
-identity. A bootstrap without an existing stamp cannot prove local freshness.
+stamp there for each account and journal. Serialize these writes. Sync the new
+ciphertext in a separate staged file and sync its directory. Atomically pin
+its stamp, then promote the staged file and sync the directory again. Pinning
+commits the edit. Acknowledge it or send the save only after that point.
+After interruption, authenticate the exact pinned seal in the active or staged
+file before staging again. If only the staged file matches, finish promoting
+it. If neither matches, keep the pin and report that the committed journal is
+missing or replaced. Keep the archived journal and its stamp before switching
+to a new local identity. Initial coordinator trust on a device with no trusted
+checkpoint remains an owner decision. An adapter can supply a trusted
+checkpoint when one is available.
 On a platform without protected storage, a valid older journal with the same
 coordinator checkpoint can still replace the current journal. Adapter
 types must wipe decoded layouts and edits when dropped. Clear those values,
@@ -1067,8 +1070,11 @@ have expired. A client accepts the same head or a newer head whose authenticated
 ancestry contains its exact checkpoint. An unproved gap, an ambiguous receipt,
 or a valid head that cannot fit beside pending edits pauses saves. An outgoing
 snapshot above the plaintext limit also pauses saves and keeps all pending edits.
-Explicit recovery archives the encrypted journal and starts a new writer at the
-authenticated coordinator head. The adapter can revise or omit edits when it
+Size and receipt recovery require the coordinator to prove descent from the
+last authenticated checkpoint. Adopting a restored coordinator requires
+separate explicit approval after a history refusal. Recovery archives the
+encrypted journal and starts a new writer at the authenticated coordinator
+head. The adapter can revise or omit edits when it
 requeues the selection. D432 opens the restored coordinator
 view and offers this device's newer edits for recovery. The encrypted
 local history includes recently confirmed edits after the newest exact
