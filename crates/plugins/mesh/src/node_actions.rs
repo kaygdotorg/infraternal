@@ -217,16 +217,11 @@ fn plugin_action_message(error: PluginError, fallback: &'static str) -> &'static
     }
 }
 
-/// Starts saved Linux relay intent only after refreshing DNS for the active node.
+/// Make the saved list available before the restore schedule starts its path race.
 #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
 fn activate_restored_relays(manager: &relays::RelayManager, node: &mut Node) {
-    if node.active() && manager.activate_pending(|| node.refresh_dns()) {
-        let counters = node.counters().ok();
-        manager.configured(
-            node.config(),
-            std::time::SystemTime::now(),
-            counters.as_ref(),
-        );
+    if node.active() {
+        manager.activate_pending(|| node.refresh_dns());
     }
 }
 
@@ -311,14 +306,6 @@ impl MeshNodePlugin {
                 node.refresh_dns();
             }
         }
-        #[cfg(all(
-            feature = "relay",
-            any(target_os = "linux", target_os = "macos"),
-            not(all(target_os = "linux", feature = "mesh-dns"))
-        ))]
-        let restored = node
-            .active()
-            .then(|| (node.config().cloned(), node.counters().ok()));
         let owner = Arc::new(Mutex::new(Owner {
             node: Some(node),
             path: Some(path.to_owned()),
@@ -336,16 +323,7 @@ impl MeshNodePlugin {
             {
                 activate_restored_relays(&manager, node);
             }
-            #[cfg(not(all(target_os = "linux", feature = "mesh-dns")))]
-            if let Some((config, counters)) = restored
-                && manager.has_relays()
-            {
-                manager.configured(
-                    config.as_ref(),
-                    std::time::SystemTime::now(),
-                    counters.as_ref(),
-                );
-            }
+            manager.restore_schedule();
             Some(manager)
         };
         Self {
@@ -687,28 +665,31 @@ impl AgentPlugin for MeshNodePlugin {
     }
 
     fn preferred_server(&self) -> Option<std::net::IpAddr> {
+        let preferred = (|| {
+            let mut owner = self.owner.lock().ok()?;
+            let node = owner.node().ok()?;
+            if !node.enabled() || !node.active() {
+                return None;
+            }
+            #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
+            if let Some(manager) = &self.relays {
+                activate_restored_relays(manager, node);
+            }
+            let config = node.config()?;
+            let server = config.server?;
+            if server == config.node {
+                return None;
+            }
+            config
+                .peers
+                .get(&server)
+                .map(|peer| peer.peer.addresses.ipv4.into())
+        })();
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         if let Some(relays) = &self.relays {
             relays.restore_schedule();
         }
-        let mut owner = self.owner.lock().ok()?;
-        let node = owner.node().ok()?;
-        if !node.enabled() || !node.active() {
-            return None;
-        }
-        #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
-        if let Some(manager) = &self.relays {
-            activate_restored_relays(manager, node);
-        }
-        let config = node.config()?;
-        let server = config.server?;
-        if server == config.node {
-            return None;
-        }
-        config
-            .peers
-            .get(&server)
-            .map(|peer| peer.peer.addresses.ipv4.into())
+        preferred
     }
     fn set_server_link(&mut self, link: &infraternal_plugin_api::server_path::ServerLink) {
         self.server_link = link.clone();
@@ -1788,6 +1769,17 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
+            let mut numeric = list.clone();
+            numeric.relays[0]
+                .addresses
+                .push(std::net::Ipv4Addr::LOCALHOST.into());
+            let outcome = manager.set_list(&numeric, Some(&directory.0), || {
+                panic!("a relay dial to its listed address needs no DNS refresh")
+            });
+            assert!(outcome.accepted);
+            assert!(manager.has_relays());
+            manager.set_list(&RelayList::default(), Some(&directory.0), || Ok(true));
+
             crate::relay_list::save(&directory.0, &list).expect("persist the refused relay list");
             let restarted = MeshNodePlugin::new(&directory.0);
             let restored = restarted.relays.as_ref().expect("restored relay manager");

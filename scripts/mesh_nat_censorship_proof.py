@@ -1206,7 +1206,7 @@ def cut_direct(
     if case == "restart-linked-handoff" and result["first_reply_ms"] is not None:
         assert replacement is not None and restart is not None and candidate_stats is not None
         result["replacement"] = restart_linked_handoff(
-            members, pingers[-1], listed, replacement, restart, candidate_stats,
+            topology, members, pingers[-1], listed, replacement, restart, candidate_stats,
         )
     if case == "handoff-return-on-old" and result["first_reply_ms"] is not None:
         assert replacement is not None
@@ -1331,7 +1331,7 @@ def unproved_handoff(members, pinger, listed, replacement, candidate_stats) -> d
             "kept_previous_carrier": active, "delivered": delivered}
 
 
-def restart_linked_handoff(members, pinger, listed, replacement, restart, candidate_stats) -> dict:
+def restart_linked_handoff(topology, members, pinger, listed, replacement, restart, candidate_stats) -> dict:
     """Replay a failed candidate during startup and stop the sender a second time."""
     member = members[0]
     members[1].call("mesh.relays", {"relays": listed["relays"] + replacement["relays"]})
@@ -1346,10 +1346,21 @@ def restart_linked_handoff(members, pinger, listed, replacement, restart, candid
         saved = saved_relays(member)
         # sleep: leave the linked candidate time to receive any trial traffic.
         time.sleep(0.02)
-    members[0] = restart(member)
-    replayed = members[0].call("mesh.relays", replacement)
-    assert replayed.get("accepted"), replayed
-    after_replay = saved_relays(members[0])
+    namespace = topology.nodes["A"]
+    previous = listed["relays"][0]
+    apply_nft(namespace, f"""table ip restart_replay {{
+        chain output {{
+            type filter hook output priority filter; policy accept;
+            ip daddr {previous["addresses"][0]} udp dport {previous["port"]} drop
+        }}
+    }}""")
+    try:
+        members[0] = restart(member)
+        replayed = members[0].call("mesh.relays", replacement)
+        assert replayed.get("accepted"), replayed
+        after_replay = saved_relays(members[0])
+    finally:
+        ns(namespace, "nft", "delete", "table", "ip", "restart_replay")
     started = time.monotonic()
     members[0] = restart(members[0])
     replies, _ = wait_for_relay(members, [pinger], started, "restart-handoff")

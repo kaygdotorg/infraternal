@@ -657,6 +657,10 @@ impl RelayManager {
         relays: &[RelayEntry],
         refresh_dns: impl FnOnce() -> io::Result<bool>,
     ) -> io::Result<bool> {
+        #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+        let numeric_only = !relays.is_empty() && !requires_host_dns(relays);
+        #[cfg(not(all(target_os = "linux", feature = "mesh-dns")))]
+        let numeric_only = false;
         let state = lock(&self.state);
         let relays_changed = state.relays != relays;
         #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
@@ -671,14 +675,25 @@ impl RelayManager {
         #[cfg(not(all(target_os = "linux", feature = "mesh-dns")))]
         let names_changed = relays_changed;
         #[cfg(feature = "mesh-dns")]
-        let saved = state.saved_relays.clone();
+        let saved = if relays.is_empty() {
+            Vec::new()
+        } else {
+            state.saved_relays.clone()
+        };
         drop(state);
         if names_changed {
             #[cfg(feature = "mesh-dns")]
             crate::dns_integration::set_protected_relay_hosts(
                 relays.iter().chain(&saved).map(|relay| relay.name.as_str()),
             );
-            match refresh_dns() {
+            // DNS can fail closed in a private namespace. A listed QUIC address still
+            // works there because the dial does not consult the host resolver.
+            let ready = if numeric_only {
+                Ok(true)
+            } else {
+                refresh_dns()
+            };
+            match ready {
                 Ok(false) if !relays.is_empty() => return Ok(false),
                 Ok(_) => {}
                 Err(error) => {
@@ -698,9 +713,16 @@ impl RelayManager {
         {
             state.pending_relays = None;
         }
+        let running_saved = state.paths.as_ref().is_some_and(|paths| {
+            state
+                .schedule
+                .pairs
+                .keys()
+                .any(|node| paths.running.active_carrier(label(*node)).is_some())
+        });
         let relays = if !relays.is_empty()
             && !state.saved_relays.is_empty()
-            && (state.paths.is_none() || state.startup_replacement.is_some())
+            && (!running_saved || state.startup_replacement.is_some())
             && state.saved_relays != relays
         {
             state.startup_replacement = Some(relays.to_vec());
@@ -1213,6 +1235,14 @@ fn persist_list(state: &mut State) {
     }
 }
 
+/// A relay named only for TLS can use its configured QUIC address without a lookup.
+#[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+fn requires_host_dns(relays: &[RelayEntry]) -> bool {
+    relays
+        .iter()
+        .any(|relay| relay.listed_ipv4().is_none() || relay.websocket)
+}
+
 /// Whether the relay paths should start now, and with what.
 ///
 /// The pool starts when a pair first requests a relay. Ordinary list changes reuse it.
@@ -1345,7 +1375,7 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
         generation,
     };
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
-    if relays.iter().any(|relay| relay.listed_ipv4().is_none()) {
+    if requires_host_dns(&relays) {
         // Recheck before native lookup even if the engine restarted under this manager.
         let mut node_owner = lock(&owner);
         {
