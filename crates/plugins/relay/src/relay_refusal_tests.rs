@@ -219,6 +219,7 @@ fn check_exit_diagnostic(child_flag: &str, diagnostic: &str, room: usize) {
             child.wait().unwrap();
             panic!("exit diagnostic stalled while stderr had room for it");
         }
+        // sleep: Poll the child up to the deadline without draining its pipe.
         std::thread::sleep(Duration::from_millis(10));
     };
     assert!(status.success(), "{status}");
