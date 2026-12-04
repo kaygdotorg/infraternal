@@ -59,6 +59,11 @@ pub(super) async fn permit(
     token: &str,
     input: &[u8],
 ) -> Result<Vec<u8>, AgentError> {
+    // Off until the permit's signature and the node listener's TLS meet D434
+    // (post-quantum by default); see `infraternal_plugin_api::direct_lane_enabled`.
+    if !infraternal_plugin_api::direct_lane_enabled() {
+        return Err(unavailable());
+    }
     let invalid = || AgentError::OpenRefused(OpenRefusal::Invalid);
     let request: Request = serde_json::from_slice(input).map_err(|_| invalid())?;
     let key = client_key(&request.client_key).ok_or_else(invalid)?;

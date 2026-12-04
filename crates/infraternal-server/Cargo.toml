@@ -111,6 +111,8 @@ infraternal-link = { workspace = true, features = ["quic", "join", "test-support
 infraternal-protocol = { workspace = true, features = ["desktop"] }
 # Native-lane regressions opt in explicitly; shipping remote terminals do not.
 infraternal-agent = { path = "../infraternal-agent", version = "0.1.0", default-features = false, features = ["native-streams"] }
+# The direct session lane is gated off outside tests (D434).
+infraternal-plugin-api = { workspace = true, features = ["socket-host", "direct-lane"] }
 hyper.workspace = true
 hyper-util.workspace = true
 tokio-openssl.workspace = true

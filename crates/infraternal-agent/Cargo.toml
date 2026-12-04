@@ -79,7 +79,7 @@ workspace = true
 [dev-dependencies]
 infraternal-test-support.workspace = true
 # Names the link tests make up, so they can say which address family answers late.
-infraternal-plugin-api = { workspace = true, features = ["test-resolver"] }
+infraternal-plugin-api = { workspace = true, features = ["test-resolver", "direct-lane"] }
 # Frozen extension vectors remain covered without adding them to shipping terminals.
 infraternal-protocol = { workspace = true, features = ["desktop"] }
 # Safe monotonic timestamps align opt-in test diagnostics with external profiles.

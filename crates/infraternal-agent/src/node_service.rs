@@ -238,6 +238,14 @@ pub(crate) fn start(
     executable: PathBuf,
     plugins: crate::plugin_control::Registry,
 ) -> Running {
+    // The listener is off until its TLS and the permit signature meet D434
+    // (post-quantum by default); see `infraternal_plugin_api::direct_lane_enabled`.
+    if !infraternal_plugin_api::direct_lane_enabled() {
+        return Running {
+            plugins,
+            _task: Owned(tokio::spawn(std::future::ready(()))),
+        };
+    }
     // The stored denials are loaded before the first admission. A list that cannot
     // be read fails closed: the node listens for nobody rather than forget a denial.
     if let Err(error) = crate::node_sign_ins::attach(&node.state) {

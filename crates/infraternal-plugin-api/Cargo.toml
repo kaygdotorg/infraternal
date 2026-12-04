@@ -7,6 +7,10 @@ license.workspace = true
 
 [features]
 default = []
+# The direct session lane (signed session permissions, the permit endpoint and the
+# node's mesh listener) is switched on only by tests until it meets D434: see
+# `direct_lane_enabled`. No shipping build enables this.
+direct-lane = []
 # Public-root TLS clients opt in to the OpenSSL store helper they actually use.
 tls-roots = ["dep:openssl"]
 # Owned plugin operations and providers are opt-in above the terminal channel API.

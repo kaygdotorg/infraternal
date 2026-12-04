@@ -2558,7 +2558,10 @@ async fn console_revocation_wakes_the_engine_that_cuts_direct_terminals() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    assert!(!revoked.is_empty(), "the second login was linked to the device");
+    assert!(
+        !revoked.is_empty(),
+        "the second login was linked to the device"
+    );
     let _ = second;
     f.auth.publish_console_revocations(revoked);
     assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 2);

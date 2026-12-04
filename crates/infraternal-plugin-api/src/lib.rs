@@ -1493,3 +1493,18 @@ impl PluginDescriptor {
         )
     }
 }
+
+/// Whether the direct session lane may run: the coordinator's signed session
+/// permissions and renewals, the permit endpoint, and the node's mesh listener.
+///
+/// It is off in every shipping build. D434 makes post-quantum cryptography the
+/// default everywhere the product uses crypto, with no switch to weaken it. The
+/// permit and renewal signatures are Ed25519 only and the listener's TLS lane
+/// uses OpenSSL without the hybrid key-exchange group, so this lane must not run
+/// until the shared hybrid signer (`infraternal-sig`) and the AWS-LC TLS path are
+/// on `dev` and replace them. The code and its tests stay: tests enable the
+/// `direct-lane` feature, and removing this gate is part of that conversion.
+#[must_use]
+pub const fn direct_lane_enabled() -> bool {
+    cfg!(feature = "direct-lane")
+}

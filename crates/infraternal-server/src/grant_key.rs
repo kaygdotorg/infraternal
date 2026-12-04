@@ -87,6 +87,10 @@ impl GrantKeys {
 
     /// The signing shared by permissions and renewals.
     fn sign_as(&self, mut permission: Permission, renewal: bool) -> Option<Signed> {
+        // Off until the signature and the listener's TLS meet D434.
+        if !infraternal_plugin_api::direct_lane_enabled() {
+            return None;
+        }
         let current = self.0.read().unwrap_or_else(PoisonError::into_inner);
         let current = current.as_ref()?;
         node_permission::verify_grant_key(
