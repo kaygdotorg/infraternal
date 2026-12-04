@@ -17,7 +17,8 @@ def main() -> int:
     """Compile and run the AES-GCM known-vector check using the shipping archive."""
     target_root = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
     build_root = target_root / TARGET / "release/build"
-    archives = list(build_root.glob("openssl-sys-*/out/openssl-build/install/lib/libcrypto.a"))
+    # The pinned Cargo groups build output by package, then by fingerprint.
+    archives = list(build_root.glob("openssl-sys/*/out/openssl-build/install/lib/libcrypto.a"))
     if not archives:
         raise SystemExit(f"static OpenSSL archive is missing under {build_root}")
     archive = max(archives, key=lambda path: path.stat().st_mtime_ns)
