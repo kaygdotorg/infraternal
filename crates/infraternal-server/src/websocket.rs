@@ -2755,14 +2755,22 @@ where
             let host_id = owned_host.flatten();
             // An attach runs as the account the shell already runs as: when the
             // rules no longer allow that account, the stream ends like a gone shell.
+            // The rules are read once: a refusal that the rules establish (the
+            // account is not allowed, or is not recorded and only any-account
+            // reaches it) is final, but a read that failed is only a busy server.
+            // It still refuses (fail closed) and is told as unavailable, so the
+            // browser tries again and never sees a final "access ended" for what
+            // was a passing storage error.
             #[cfg(feature = "remote")]
-            let account_refused = match host_id {
-                Some(host) => !shell_account_allowed(state, user_id, host, session).await,
-                None => false,
+            let verdict = match host_id {
+                Some(host) => shell_account_verdict(state, user_id, host, session).await,
+                None => Some(true),
             };
             #[cfg(not(feature = "remote"))]
-            let account_refused = false;
-            let claimed = if account_refused {
+            let verdict = Some(true);
+            let account_refused = RuleRead::of(verdict).attach_refusal() == Some(true);
+            let account_unreadable = RuleRead::of(verdict).attach_refusal() == Some(false);
+            let claimed = if account_refused || account_unreadable {
                 Err(())
             } else {
                 claim_writer(
@@ -2825,7 +2833,11 @@ where
                     return send_frame(sink, stream_id, &gone, encode).await;
                 }
                 // A read that missed its bound is a busy server, not a refused attach.
-                let refusal = attach_refusal(authority);
+                let refusal = if account_unreadable {
+                    AUTHORITY_UNAVAILABLE
+                } else {
+                    attach_refusal(authority)
+                };
                 let mut close = CloseRecord::new(
                     CloseOwner::of(user_id),
                     CloseWho::Server,
@@ -3813,20 +3825,8 @@ async fn open_terminal(
 }
 
 /// Whether the person's rules, read now, still allow the account the shell
-/// `session` on `host` runs as. An account that is not known fails closed.
-#[cfg(feature = "remote")]
-async fn shell_account_allowed(
-    state: &WebSocketState,
-    user_id: &str,
-    host: uuid::Uuid,
-    session: [u8; 16],
-) -> bool {
-    shell_account_verdict(state, user_id, host, session)
-        .await
-        .unwrap_or(false)
-}
-
-/// The same check, but `None` when it could not be made (a record or a grant
+/// `session` on `host` runs as (an account that is not known is allowed only by
+/// the any-account rule), or `None` when it could not be made (a record or a grant
 /// that could not be read). An attach treats `None` as a refusal; a cut of an
 /// existing stream treats it as no change, as every rule cut does.
 #[cfg(feature = "remote")]
@@ -3879,6 +3879,18 @@ enum RuleRead {
 }
 
 impl RuleRead {
+    /// What an attach does with this read: `None` to go on, `Some(true)` to refuse
+    /// for good (the rules establish it: say access ended), `Some(false)` to refuse
+    /// for now (the read failed: fail closed but tell the browser to try again, as
+    /// for a busy server, so a passing storage error is never a final close).
+    const fn attach_refusal(&self) -> Option<bool> {
+        match self {
+            Self::Allowed => None,
+            Self::Withdrawn => Some(true),
+            Self::Owed => Some(false),
+        }
+    }
+
     /// Classify a verdict (`None` when it could not be read).
     const fn of(verdict: Option<bool>) -> Self {
         match verdict {
@@ -3896,6 +3908,16 @@ fn an_unreadable_verdict_is_owed_again_and_never_consumed() {
     assert_eq!(RuleRead::of(None), RuleRead::Owed);
     assert_eq!(RuleRead::of(Some(false)), RuleRead::Withdrawn);
     assert_eq!(RuleRead::of(Some(true)), RuleRead::Allowed);
+}
+
+/// An attach whose account read failed is refused for now and never told "access
+/// ended"; only a verdict the rules establish is final (J1785 P2).
+#[cfg(test)]
+#[test]
+fn an_attach_is_final_only_when_the_rules_establish_the_refusal() {
+    assert_eq!(RuleRead::of(Some(true)).attach_refusal(), None);
+    assert_eq!(RuleRead::of(Some(false)).attach_refusal(), Some(true));
+    assert_eq!(RuleRead::of(None).attach_refusal(), Some(false));
 }
 
 /// The first wait before a stream whose rule verdict could not be read is looked at again.
