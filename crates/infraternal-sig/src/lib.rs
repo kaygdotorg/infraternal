@@ -6,12 +6,15 @@
 //! Use a fixed context at the verifier and keep these keys exclusive to this
 //! composite algorithm, as required by §9.3.
 
-use ed25519_dalek::{Signature as EdSignature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{
+    Signature as EdSignature, VerifyingKey,
+    hazmat::{ExpandedSecretKey, raw_sign},
+};
 use libcrux_ml_dsa::ml_dsa_65::{
     self, MLDSA65Signature, MLDSA65SigningKey, MLDSA65VerificationKey,
 };
 use sha2::{Digest, Sha512};
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Encoded ML-DSA public key length.
 const VERIFICATION_KEY_SIZE: usize = MLDSA65VerificationKey::len();
@@ -95,6 +98,9 @@ impl PublicKey {
 
     /// Verify both signature components against the expected application context and message.
     ///
+    /// Each product verifier must supply the fixed context for its use case.
+    /// Keep that context outside peer-controlled input.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidContext`] for an empty or oversized context and
@@ -128,8 +134,8 @@ pub struct SecretKey {
     seeds: Zeroizing<[u8; SECRET_KEY_BYTES]>,
     /// Expand once so signing can reuse the ML-DSA key.
     ml_dsa: Zeroizing<[u8; SIGNING_KEY_SIZE]>,
-    /// The Ed25519 signing key, wiped by the dependency's zeroize support.
-    ed25519: SigningKey,
+    /// The expanded Ed25519 signing key, wiped on drop.
+    ed25519: ExpandedSecretKey,
     /// The public half derived from the same seeds.
     public: PublicKey,
 }
@@ -160,10 +166,13 @@ impl SecretKey {
             &mut ml_dsa,
             ml_dsa_public.as_ref_mut(),
         );
-        let ed25519 = SigningKey::from_bytes(&components[1]);
+        // Expand once so the SHA-512 digest can be wiped as soon as it has been used.
+        let mut ed25519_digest = Sha512::digest(components[1].as_slice());
+        let ed25519 = ExpandedSecretKey::from_bytes(ed25519_digest.as_ref());
+        ed25519_digest.as_mut_slice().zeroize();
         let public = PublicKey {
             ml_dsa: ml_dsa_public,
-            ed25519: ed25519.verifying_key(),
+            ed25519: VerifyingKey::from(&ed25519),
         };
         Self {
             seeds,
@@ -187,6 +196,9 @@ impl SecretKey {
 
     /// Sign the message with both algorithms, binding it to a fixed application context.
     ///
+    /// Supply the fixed context bound by the product verifier for this use case.
+    /// Keep that context outside peer-controlled input.
+    ///
     /// # Errors
     ///
     /// Returns an error if context validation, randomness or signing fails.
@@ -203,7 +215,10 @@ impl SecretKey {
             ml_dsa_65::portable::sign_mut(&self.ml_dsa, representative, LABEL, *randomness, ml_dsa)
                 .map_err(|_| Error::Signing)?;
         }
-        ed25519.copy_from_slice(&self.ed25519.sign(representative).to_bytes());
+        // The verifying key is derived from this expanded key and kept in the same
+        // object. The signing API cannot be given a different verifying key.
+        let signature = raw_sign::<Sha512>(&self.ed25519, representative, &self.public.ed25519);
+        ed25519.copy_from_slice(&signature.to_bytes());
         Ok(Signature(bytes))
     }
 }
