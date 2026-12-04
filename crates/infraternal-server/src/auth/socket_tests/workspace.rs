@@ -205,7 +205,13 @@ async fn measure_full_save() {
             serde_json::from_value::<SaveResult>(reply).unwrap(),
             SaveResult::Saved { checkpoint }
         );
-        sync.accept::<String>(&key, event.envelope).unwrap();
+        if sample == 0 {
+            // This fixture creates the account and holds its locally sealed root.
+            sync.accept_initial_from::<String>(&key, event.envelope, checkpoint)
+                .unwrap();
+        } else {
+            sync.accept::<String>(&key, event.envelope).unwrap();
+        }
         assert_eq!(sync.checkpoint(), Some(checkpoint));
         // The task completes promotion before the next iteration can stage.
         for (samples, duration) in orders[usize::from(pin_before_promote)].iter_mut().zip([

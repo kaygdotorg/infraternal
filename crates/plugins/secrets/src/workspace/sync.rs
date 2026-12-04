@@ -595,6 +595,8 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
     }
 
     /// Last local version sealed or authenticated by this client.
+    /// A newly sealed version may still be uncommitted. Read the protected
+    /// slot to resolve an uncertain commit.
     #[must_use]
     pub fn journal_stamp(&self) -> Option<JournalStamp> {
         (self.stamp.generation > 0).then_some(self.stamp)
@@ -650,9 +652,11 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
 
     /// Accept a verified head and consume only its confirmed edits. A missing
     /// or contradictory parent stops further saves until explicit recovery.
+    /// A device opening its first snapshot must use `accept_initial_from`.
     ///
     /// # Errors
-    /// Refuses unauthenticated or contradictory heads and unwritable journals.
+    /// Refuses a first snapshot without a checkpoint and any unauthenticated,
+    /// contradictory, or unwritable head.
     /// Replacing a retired writer also requires fresh random bytes.
     pub fn accept<T: DeserializeOwned>(
         &mut self,
@@ -662,7 +666,10 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         if self.state.pause != Pause::None {
             return Err(Error::RecoveryRequired);
         }
-        let result = self.accept_inner::<T>(key, envelope);
+        if self.checkpoint.is_none() && envelope.is_some() {
+            return Err(Error::TrustedCheckpointRequired);
+        }
+        let result = self.accept_inner::<T>(key, envelope, self.checkpoint);
         if result == Err(Error::Rollback) {
             self.state.pause = Pause::CoordinatorRestore;
         } else if result == Err(Error::ReceiptRetired) {
@@ -671,10 +678,14 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         result
     }
 
-    /// Check the first coordinator head against a checkpoint supplied by the adapter.
+    /// Open the first coordinator snapshot using a checkpoint obtained through
+    /// an authenticated handoff from a trusted device. The adapter must supply
+    /// it through QR unlock or the recovery-key path, independent of the
+    /// snapshot. Initial account creation can supply its locally sealed root.
     ///
     /// # Errors
-    /// Refuses an already established writer, an invalid head, or an unproven history.
+    /// Refuses an established or paused writer, a missing or invalid snapshot,
+    /// or one that cannot prove its connection to the trusted checkpoint.
     pub fn accept_initial_from<T: DeserializeOwned>(
         &mut self,
         key: &WorkspaceKey<'_>,
@@ -684,12 +695,10 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         if self.checkpoint.is_some() {
             return Err(Error::Invalid);
         }
-        let head = envelope
-            .as_ref()
-            .map(|head| open_document::<IgnoredAny>(key, head))
-            .transpose()?;
-        verify_progress(Some(minimum), head.as_ref())?;
-        self.accept::<T>(key, envelope)
+        if self.state.pause != Pause::None {
+            return Err(Error::RecoveryRequired);
+        }
+        self.accept_inner::<T>(key, envelope, Some(minimum))
     }
 
     /// Verify the proposed head before replacing any local checkpoint or edit.
@@ -697,12 +706,13 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         &mut self,
         key: &WorkspaceKey<'_>,
         envelope: Option<Envelope>,
+        minimum: Option<Checkpoint>,
     ) -> Result<(), Error> {
         let Some(envelope) = envelope else {
-            return verify_progress::<T>(self.checkpoint, None);
+            return verify_progress::<T>(minimum, None);
         };
         let head = open_document::<T>(key, &envelope)?;
-        verify_progress(self.checkpoint, Some(&head))?;
+        verify_progress(minimum, Some(&head))?;
         let (checkpoint, document) = head;
         let writer = self.state.writer;
         let receipt = document.receipts.get(&writer);
@@ -881,6 +891,9 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         minimum: Option<Checkpoint>,
         apply: impl FnMut(&mut T, &I) -> Result<(), Error>,
     ) -> Result<Recovery<I, T>, Error> {
+        if self.checkpoint.is_none() && coordinator.is_some() {
+            return Err(Error::TrustedCheckpointRequired);
+        }
         let local = self
             .state
             .head
@@ -894,7 +907,9 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         verify_progress(minimum, remote.as_ref())?;
         let common = RecoveryPoint(common_checkpoint(local.as_ref(), remote.as_ref()));
         let mut current = Self::new()?;
-        current.accept::<T>(key, coordinator)?;
+        // The existing device authenticated this snapshot, then proved descent
+        // or explicitly approved the coordinator restore.
+        current.accept_inner::<T>(key, coordinator, None)?;
         let initial_view = match view {
             RestoreView::Coordinator => current.offline(key, apply)?,
             RestoreView::Local => self.offline(key, apply)?,
@@ -1065,6 +1080,30 @@ mod tests {
         Ok(())
     };
 
+    /// Supply the locally held checkpoint for a fixture's first snapshot.
+    fn open_trusted<T: DeserializeOwned, I: Serialize + DeserializeOwned>(
+        writer: &mut Sync<I>,
+        key: &WorkspaceKey<'_>,
+        envelope: Envelope,
+    ) {
+        let checkpoint = envelope.checkpoint().unwrap();
+        writer
+            .accept_initial_from::<T>(key, Some(envelope), checkpoint)
+            .unwrap();
+    }
+
+    /// Make the known root for a test account before any device starts editing.
+    fn empty_root(key: &WorkspaceKey<'_>) -> Envelope {
+        let doc = Document {
+            layout: Vec::<u32>::new(),
+            receipts: BTreeMap::new(),
+            retired_through: 0,
+            ancestry: Bounded(VecDeque::new()),
+        };
+        key.seal(None, &serde_cbor_2::to_vec(&doc).unwrap())
+            .unwrap()
+    }
+
     /// Recover a lost save reply through another writer's newer receipt.
     #[test]
     fn offline_restart_and_conflict_merge_keep_each_intent_once() {
@@ -1072,6 +1111,9 @@ mod tests {
         let key = WorkspaceKey::new("alice", &dek).unwrap();
         let mut a = Sync::new().unwrap();
         let mut b = Sync::new().unwrap();
+        let root = empty_root(&key);
+        open_trusted::<Vec<u32>, _>(&mut a, &key, root.clone());
+        open_trusted::<Vec<u32>, _>(&mut b, &key, root);
         a.queue(1).unwrap();
         let a1 = a.prepare(&key, APPEND).unwrap().unwrap();
         let journal = a.journal(&key).unwrap();
@@ -1100,6 +1142,45 @@ mod tests {
         );
     }
 
+    /// Require an independently trusted checkpoint on a fresh device, even after a pause.
+    #[test]
+    fn first_snapshot_requires_an_independently_trusted_checkpoint() {
+        let dek = AccountDek::generate().unwrap();
+        let key = WorkspaceKey::new("alice", &dek).unwrap();
+        let root = empty_root(&key);
+        let trusted = root.checkpoint().unwrap();
+        let mut enrolled = Sync::new().unwrap();
+        open_trusted::<Vec<u32>, _>(&mut enrolled, &key, root.clone());
+        enrolled.queue(1).unwrap();
+        let next = enrolled.prepare(&key, APPEND).unwrap().unwrap();
+        let mut fresh = Sync::new().unwrap();
+        fresh.queue(2).unwrap();
+        assert_eq!(
+            fresh.accept::<Vec<u32>>(&key, Some(root.clone())),
+            Err(Error::TrustedCheckpointRequired)
+        );
+        assert_eq!(fresh.checkpoint(), None);
+        assert_eq!(
+            fresh.accept_initial_from::<Vec<u32>>(&key, Some(root), next.checkpoint().unwrap()),
+            Err(Error::Rollback)
+        );
+        fresh.state.pause = Pause::PreserveHistory;
+        assert!(matches!(
+            fresh.recover(&key, Some(next.clone()), DEFAULT_RESTORE_VIEW, APPEND),
+            Err(Error::TrustedCheckpointRequired)
+        ));
+        assert!(matches!(
+            fresh.recover_restored(&key, Some(next.clone()), DEFAULT_RESTORE_VIEW, APPEND),
+            Err(Error::TrustedCheckpointRequired)
+        ));
+        fresh.state.pause = Pause::None;
+        fresh
+            .accept_initial_from::<Vec<u32>>(&key, Some(next.clone()), trusted)
+            .unwrap();
+        assert_eq!(fresh.checkpoint(), Some(next.checkpoint().unwrap()));
+        assert_eq!(fresh.offline(&key, APPEND).unwrap(), [1, 2]);
+    }
+
     /// Reject stale or forked authenticated heads, including a missing head.
     #[test]
     fn local_checkpoint_rejects_a_replayed_or_forked_snapshot() {
@@ -1120,7 +1201,7 @@ mod tests {
         bootstrap
             .accept_initial_from::<Vec<u32>>(&key, Some(a1.clone()), trusted)
             .unwrap();
-        a.accept::<Vec<u32>>(&key, Some(a1.clone())).unwrap();
+        open_trusted::<Vec<u32>, _>(&mut a, &key, a1.clone());
         let old_journal = a.journal(&key).unwrap();
         let mut missing: Sync<u32> = Sync::restore(
             &key,
@@ -1142,7 +1223,7 @@ mod tests {
             Err(Error::Rollback)
         );
 
-        b.accept::<Vec<u32>>(&key, Some(b1)).unwrap();
+        open_trusted::<Vec<u32>, _>(&mut b, &key, b1);
         b.queue(3).unwrap();
         let b2 = b.prepare(&key, APPEND).unwrap().unwrap();
         let mut forked: Sync<u32> = Sync::restore(
@@ -1177,9 +1258,19 @@ mod tests {
         let dek = AccountDek::generate().unwrap();
         let key = WorkspaceKey::new("alice", &dek).unwrap();
         let mut delayed = Sync::new().unwrap();
+        open_trusted::<Vec<u32>, _>(&mut delayed, &key, empty_root(&key));
         delayed.queue(1).unwrap();
         let mut head = delayed.prepare(&key, APPEND).unwrap().unwrap();
         let journal = delayed.journal(&key).unwrap();
+        // Model a retired receipt while the last trusted checkpoint is still
+        // in range. The long run below separately checks actual eviction.
+        let (first, mut retired) = open_document::<Vec<u32>>(&key, &head).unwrap();
+        retired.receipts.remove(&delayed.state.writer);
+        retired.retired_through = first.revision;
+        retired.ancestry.push_back(first);
+        let retired = key
+            .seal(Some(first), &serde_cbor_2::to_vec(&retired).unwrap())
+            .unwrap();
         let mut returning: Sync<u32> =
             Sync::restore(&key, &journal.sealed, None, Some(journal.stamp)).unwrap();
         returning
@@ -1187,7 +1278,7 @@ mod tests {
             .unwrap();
         for intent in 2..=140 {
             let mut writer = Sync::new().unwrap();
-            writer.accept::<Vec<u32>>(&key, Some(head)).unwrap();
+            open_trusted::<Vec<u32>, _>(&mut writer, &key, head);
             writer.queue(intent).unwrap();
             head = writer.prepare(&key, APPEND).unwrap().unwrap();
             if intent % 32 == 0 {
@@ -1199,8 +1290,11 @@ mod tests {
 
         let mut delayed: Sync<u32> =
             Sync::restore(&key, &journal.sealed, None, Some(journal.stamp)).unwrap();
+        let (_, final_doc) = open_document::<IgnoredAny>(&key, &head).unwrap();
+        assert!(!final_doc.receipts.contains_key(&delayed.state.writer));
+        assert!(final_doc.retired_through >= first.revision);
         assert_eq!(
-            delayed.accept::<Vec<u32>>(&key, Some(head.clone())),
+            delayed.accept::<Vec<u32>>(&key, Some(retired.clone())),
             Err(Error::ReceiptRetired)
         );
         assert!(matches!(
@@ -1209,9 +1303,9 @@ mod tests {
         ));
         assert_eq!(delayed.offline(&key, APPEND).unwrap(), [1]);
         let recovered = delayed
-            .recover(&key, Some(head.clone()), DEFAULT_RESTORE_VIEW, APPEND)
+            .recover(&key, Some(retired), DEFAULT_RESTORE_VIEW, APPEND)
             .unwrap();
-        assert_eq!(recovered.initial_view, (1..=140).collect::<Vec<_>>());
+        assert_eq!(recovered.initial_view, [1]);
         let approved = delayed
             .recover_restored(&key, None, DEFAULT_RESTORE_VIEW, APPEND)
             .unwrap();
@@ -1243,9 +1337,7 @@ mod tests {
         let mut writer = Sync::new().unwrap();
         writer.queue(1).unwrap();
         let backup = writer.prepare(&key, APPEND).unwrap().unwrap();
-        writer
-            .accept::<Vec<u32>>(&key, Some(backup.clone()))
-            .unwrap();
+        open_trusted::<Vec<u32>, _>(&mut writer, &key, backup.clone());
         writer.queue(2).unwrap();
         let second = writer.prepare(&key, APPEND).unwrap().unwrap();
         writer.accept::<Vec<u32>>(&key, Some(second)).unwrap();
@@ -1303,16 +1395,14 @@ mod tests {
         let mut local = Sync::new().unwrap();
         local.queue(1).unwrap();
         let backup = local.prepare(&key, APPEND).unwrap().unwrap();
-        local
-            .accept::<Vec<u32>>(&key, Some(backup.clone()))
-            .unwrap();
+        open_trusted::<Vec<u32>, _>(&mut local, &key, backup.clone());
         local.queue(2).unwrap();
         let local_head = local.prepare(&key, APPEND).unwrap().unwrap();
         local.accept::<Vec<u32>>(&key, Some(local_head)).unwrap();
         local.queue(3).unwrap();
 
         let mut other = Sync::new().unwrap();
-        other.accept::<Vec<u32>>(&key, Some(backup)).unwrap();
+        open_trusted::<Vec<u32>, _>(&mut other, &key, backup);
         let mut latest = None;
         for intent in 4..=6 {
             other.queue(intent).unwrap();
@@ -1353,7 +1443,7 @@ mod tests {
             .seal(None, &serde_cbor_2::to_vec(&initial).unwrap())
             .unwrap();
         let stale = initial.checkpoint().unwrap();
-        writer.accept::<String>(&key, Some(initial)).unwrap();
+        open_trusted::<String, _>(&mut writer, &key, initial);
         writer.queue("q".repeat(100 * 1024)).unwrap();
         let last = writer.journal(&key).unwrap();
         assert_eq!(
@@ -1420,7 +1510,7 @@ mod tests {
         let mut writer = Sync::new().unwrap();
         writer.queue("initial".to_owned()).unwrap();
         let older = writer.prepare(&key, apply).unwrap().unwrap();
-        writer.accept::<String>(&key, Some(older.clone())).unwrap();
+        open_trusted::<String, _>(&mut writer, &key, older.clone());
         writer.queue(String::new()).unwrap();
         let head = writer.prepare(&key, apply).unwrap().unwrap();
         writer.accept::<String>(&key, Some(head.clone())).unwrap();
@@ -1480,10 +1570,14 @@ mod tests {
         let apply = |_: &mut u32, _: &String| Ok(());
         let mut writer = Sync::new().unwrap();
         let mut head = None;
-        for _ in 0..24 {
+        for revision in 1..=24 {
             writer.queue(String::new()).unwrap();
             head = writer.prepare(&key, apply).unwrap();
-            writer.accept::<u32>(&key, head.clone()).unwrap();
+            if revision == 1 {
+                open_trusted::<u32, _>(&mut writer, &key, head.clone().unwrap());
+            } else {
+                writer.accept::<u32>(&key, head.clone()).unwrap();
+            }
         }
         // A string of this size has a five-byte CBOR header. Revision 25 needs
         // two bytes, one more than the absent attempt in the original journal.
@@ -1527,7 +1621,7 @@ mod tests {
         let mut writer = Sync::new().unwrap();
         writer.queue(1).unwrap();
         let head = writer.prepare(&key, APPEND).unwrap().unwrap();
-        writer.accept::<Vec<u32>>(&key, Some(head)).unwrap();
+        open_trusted::<Vec<u32>, _>(&mut writer, &key, head);
         writer.queue(2).unwrap();
         let older = writer.journal(&key).unwrap();
         writer.queue(3).unwrap();

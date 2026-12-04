@@ -105,6 +105,9 @@ pub enum Error {
     /// The operating system could not supply random bytes.
     #[error("workspace randomness is unavailable")]
     RandomUnavailable,
+    /// First use requires a checkpoint from a trusted source outside the coordinator.
+    #[error("a trusted workspace checkpoint is required")]
+    TrustedCheckpointRequired,
     /// An authenticated snapshot contradicts a previously observed head.
     #[error("workspace history moved backwards or changed at a known revision")]
     Rollback,

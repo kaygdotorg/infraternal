@@ -1050,9 +1050,12 @@ already be committed. If neither file matches, keep the pin and report that
 the committed journal is missing or replaced. If a protected slot has no pin,
 start a fresh journal only when both files are absent. Preserve any existing
 files for recovery and report the missing pin. Keep the archived journal and
-its stamp before switching to a new local identity. Initial coordinator trust
-on a device with no trusted checkpoint remains an owner decision. An adapter
-can supply a trusted checkpoint when one is available.
+its stamp before switching to a new local identity. Before a new device opens
+a coordinator snapshot, it must obtain a trusted workspace checkpoint from an
+already-trusted device through QR unlock or the recovery-key path. The first
+snapshot must match that checkpoint or prove descent from it. Initial account
+creation can use the checkpoint of its locally sealed root. A device can still
+open its authenticated local journal offline.
 On a platform without protected storage, a valid older journal with the same
 coordinator checkpoint can still replace the current journal. Adapter
 types must wipe decoded layouts and edits when dropped. Clear those values,
