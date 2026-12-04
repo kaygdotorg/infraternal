@@ -896,7 +896,7 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
                 return;
             }
         }
-        let ready = node_owner.node().ok().is_some_and(|node| {
+        let ready = node_owner.node().is_ok_and(|node| {
             node.refresh_dns()
                 .inspect_err(|error| tracing::warn!(%error, "relay: host DNS is not ready"))
                 .unwrap_or(false)
