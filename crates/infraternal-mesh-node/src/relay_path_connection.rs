@@ -103,13 +103,12 @@ impl HttpsRegistrations {
         let owner = {
             let mut registrations = lock(&self.0);
             registrations.retain(|_, owner| owner.strong_count() > 0);
-            match registrations.get(relay).and_then(Weak::upgrade) {
-                Some(owner) => owner,
-                None => {
-                    let owner = Arc::new(AsyncMutex::new(()));
-                    registrations.insert(relay.to_owned(), Arc::downgrade(&owner));
-                    owner
-                }
+            if let Some(owner) = registrations.get(relay).and_then(Weak::upgrade) {
+                owner
+            } else {
+                let owner = Arc::new(AsyncMutex::new(()));
+                registrations.insert(relay.to_owned(), Arc::downgrade(&owner));
+                owner
             }
         };
         owner.lock_owned().await
