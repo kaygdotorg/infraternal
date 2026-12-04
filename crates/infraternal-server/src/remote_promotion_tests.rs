@@ -257,20 +257,19 @@ async fn the_handover_refuses_a_lost_binding_or_an_abandoned_row() {
     assert!(store.admit(&[1; 32], 225).await.is_ok());
 }
 
-/// R7: only the host admin's unlocked session inside its admin window may
+/// R7: only the host admin's unlocked session may
 /// begin, bound to a live certificate of the host's own uid; one live
 /// promotion per host.
 #[tokio::test]
 async fn begin_checks_authority_binding_and_one_live_row_in_its_write() {
     let (store, pool, host) = enrolled().await;
     session(&pool, "s", 150).await;
-    // Admin window long closed.
-    session(
-        &pool,
-        "stale",
-        150 - infraternal_plugin_api::ADMIN_WINDOW_SECONDS - 1,
-    )
-    .await;
+    // This second session already expired.
+    session(&pool, "stale", 150).await;
+    sqlx::query("UPDATE sessions SET expires=149 WHERE token_hash='stale'")
+        .execute(&pool)
+        .await
+        .unwrap();
     let begin = |hash: &'static str, attempt: u128, bound: Bound| {
         let store = store.clone();
         async move {
@@ -666,9 +665,9 @@ async fn a_digest_mismatch_counts_as_reaching_root() {
     );
 }
 
-/// J465 P3-3: the try is reserved only inside the admin window, as begin is.
+/// J465 P3-3: the try is reserved only while the original session stays live.
 #[tokio::test]
-async fn a_try_needs_the_admin_window_still_open() {
+async fn a_try_needs_the_original_session_to_stay_live() {
     let (store, pool, host) = enrolled().await;
     session(&pool, "s", 150).await;
     let attempt = Uuid::from_u128(4);
@@ -676,7 +675,11 @@ async fn a_try_needs_the_admin_window_still_open() {
         .begin_promotion("s", host, attempt, Method::Sudo, bound(), 200)
         .await
         .unwrap();
-    let late = 150 + infraternal_plugin_api::ADMIN_WINDOW_SECONDS;
+    sqlx::query("UPDATE sessions SET expires=220 WHERE token_hash='s'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let late = 220;
     assert!(matches!(
         store.reserve_try("s", attempt, true, late).await,
         Err(PromotionError::Denied)
@@ -817,4 +820,55 @@ async fn an_unauthorised_begin_is_denied_not_told_the_wait() {
         matches!(refused, Err(PromotionError::Denied)),
         "a locked session was told {refused:?}"
     );
+}
+
+/// When a writer wait crosses expiry, the HTTP timestamp cannot admit an old owner session.
+#[cfg(feature = "ssh")]
+#[tokio::test]
+async fn promotion_begin_uses_a_live_clock_after_waiting_for_the_writer() {
+    let (store, pool, host) = enrolled().await;
+    session(&pool, "waiting", 150).await;
+    let mut writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("UPDATE sessions SET expires=201 WHERE token_hash='waiting'")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let attempt = Uuid::new_v4();
+    let begin = store.begin_live_promotion("waiting", host, attempt, Method::Sudo, bound(), 200);
+    tokio::pin!(begin);
+    tokio::select! {
+        biased;
+        result = &mut begin => panic!("begin completed while the writer was held: {result:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    writer.commit().await.unwrap();
+    assert!(matches!(begin.await, Err(PromotionError::Denied)));
+}
+
+/// Cancel releases the unused attempt at once and does not count as a password try.
+#[cfg(feature = "ssh")]
+#[tokio::test]
+async fn cancelling_an_open_promotion_releases_the_host_for_retry() {
+    let (store, _, host, now) = promotion_on_real_clock().await;
+    let first = Uuid::new_v4();
+    store
+        .begin_live_promotion("s", host, first, Method::Sudo, bound(), now)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.cancel_open_promotion("other", first, now).await,
+        Err(PromotionError::Denied)
+    ));
+    assert_eq!(
+        store.cancel_open_promotion("s", first, now).await.unwrap(),
+        host
+    );
+    assert!(matches!(
+        store.reserve_try("s", first, true, now).await,
+        Err(PromotionError::Denied)
+    ));
+    store
+        .begin_live_promotion("s", host, Uuid::new_v4(), Method::Sudo, bound(), now)
+        .await
+        .unwrap();
 }

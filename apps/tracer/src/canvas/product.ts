@@ -469,7 +469,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     .then((area) => { if (disposed) area?.dispose(); else versionArea = area; })
     .catch(() => { /* the pill is news, not a dependency */ });
   // The owner's Updates controls (#211 S5): the live source over the same connection, once the page is idle. The passkey ask is the
-  // one App Windows uses (a sign-in older than 15 minutes is refused by the server), so both share it.
+  // one App Windows uses (a passkey tap outside the admin window is refused by the server), so both share it.
   let stopUpdates: (() => void) | undefined;
   whenIdle(() => {
     void onDemand(() => import("./updates/mount.on-demand")).then((m) => {

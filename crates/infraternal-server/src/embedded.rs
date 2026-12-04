@@ -1393,6 +1393,10 @@ pub(crate) struct CheckedPublication {
     pub(crate) admission: Arc<dyn Admission>,
     /// Account revocation subscription captured before durable admission.
     pub(crate) revoked: crate::auth::AccountSubscription,
+    /// Last passkey tap from the admitted session, in Unix seconds.
+    pub(crate) fresh_at: i64,
+    /// Live duration so shortening the window can stop a queued write.
+    pub(crate) admin_window: infraternal_plugin_api::AdminWindow,
     /// Admin-window deadline in Unix seconds from the durable check.
     pub(crate) window_deadline: i64,
     /// Monotonic deadline matching the remaining admin window at admission.
@@ -1423,7 +1427,12 @@ impl ActionReply {
             )));
         }
         let now = crate::runtime::unix_seconds().map_err(|_| AgentError::Unavailable)?;
-        if now >= checked.window_deadline {
+        if now >= checked.window_deadline
+            || now
+                >= checked
+                    .fresh_at
+                    .saturating_add(checked.admin_window.seconds())
+        {
             return Err(AgentError::Governed(Refusal::Challenge(
                 Challenge::RENEW_ADMIN_WINDOW,
             )));

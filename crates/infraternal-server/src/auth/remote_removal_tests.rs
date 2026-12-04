@@ -1,5 +1,5 @@
 //! SQLite regression for host removal binding and offline revocation (#87). In the browser a
-//! removal is a dry run, then the removal itself, inside the 15-minute admin window (D339).
+//! removal is a dry run, then the removal itself, inside the admin window (D339).
 use super::*;
 
 /// A host owned by the fixture's owner, installed by setup at `root@host.example`.
@@ -148,21 +148,42 @@ async fn reviewed_removal_revokes_offline_host_and_cannot_replay() {
     assert_eq!(recorded, (f.user.clone(), 1));
 }
 
-/// A managed removal review is short-lived and tied to the requesting browser session.
+/// A live session may review managed removal on either side of the browser admin cutoff.
+/// Finishing a review only asks for the host's own tap (D425, D427).
 #[tokio::test]
-async fn browser_removal_rejects_expired_and_cross_session_reviews() {
+async fn browser_removal_review_requires_an_exact_tap_at_any_window_age() {
     use infraternal_plugin_api::authority::Surface;
-
     let f = fixture().await;
+    let window = f.auth.admin_window.seconds();
     let host = owned_host(&f).await;
     let service = removal(&f);
-    let dry_run = service.start(&f.session, host, true, NOW).await.unwrap();
+    for time in [NOW + window - 1, NOW + window] {
+        let start = service.start(&f.session, host, true, time).await.unwrap();
+        let event = service
+            .request_browser_removal(
+                &f.session,
+                host,
+                Some(str_field(&start, "review")),
+                Surface::Web,
+                None,
+                time,
+            )
+            .await
+            .unwrap();
+        let event = serde_json::to_value(event).unwrap();
+        assert_eq!(event["code"], "approval_needed");
+        assert_eq!(event["action_id"], "remote.host.remove");
+        assert!(live(&f, host).await);
+    }
+
+    // A review expires 120 seconds after its dry run.
+    let start = service.start(&f.session, host, true, NOW).await.unwrap();
     assert!(
         service
             .request_browser_removal(
                 &f.session,
                 host,
-                Some(str_field(&dry_run, "review")),
+                Some(str_field(&start, "review")),
                 Surface::Web,
                 None,
                 NOW + 120,
@@ -171,14 +192,15 @@ async fn browser_removal_rejects_expired_and_cross_session_reviews() {
             .is_err()
     );
 
-    let dry_run = service.start(&f.session, host, true, NOW).await.unwrap();
+    // Another session cannot finish this session's review.
+    let start = service.start(&f.session, host, true, NOW).await.unwrap();
     let other = tapped_session(&f.auth, &f.user, json!({"kind":"passkey.add"}), NOW).await;
     assert!(
         service
             .request_browser_removal(
                 &other,
                 host,
-                Some(str_field(&dry_run, "review")),
+                Some(str_field(&start, "review")),
                 Surface::Web,
                 None,
                 NOW,
@@ -733,9 +755,17 @@ async fn a_host_removal_keeps_no_access_report() {
 async fn the_inbox_is_for_the_owner_and_needs_no_admin_window() {
     let f = fixture().await;
     let service = removal(&f);
-    assert!(service.access_reports(&f.session, NOW + 899).await.is_ok());
     assert!(
-        service.access_reports(&f.session, NOW + 900).await.is_ok(),
+        service
+            .access_reports(&f.session, NOW + f.auth.admin_window.seconds() - 1)
+            .await
+            .is_ok()
+    );
+    assert!(
+        service
+            .access_reports(&f.session, NOW + f.auth.admin_window.seconds())
+            .await
+            .is_ok(),
         "an expired admin window refused the Inbox"
     );
     sqlx::query("UPDATE users SET owner=0 WHERE id=?")
@@ -920,12 +950,12 @@ async fn local_uninstall_retires_an_up_install_without_a_browser_remove() {
     );
 }
 
-/// A removed host with its original removal record and a 14-minute-old admin approval.
+/// A removed host with its original removal record and an admin approval about to age out.
 async fn forget_fixture(f: &Fixture, valid: bool) -> Uuid {
     let host = owned_host(f).await;
     let now = crate::runtime::unix_seconds().unwrap();
     sqlx::query("UPDATE sessions SET fresh=?,expires=? WHERE token_hash=?")
-        .bind(now - infraternal_plugin_api::ADMIN_WINDOW_SECONDS + 60)
+        .bind(now - f.auth.admin_window.seconds() + 60)
         .bind(now + 3600)
         .bind(hash(&f.session))
         .execute(&f.auth.pool)
@@ -1081,7 +1111,7 @@ async fn forget_passkey_renews_admin_window_for_pending_host() {
     let host = forget_fixture(&f, true).await;
     let now = crate::runtime::unix_seconds().unwrap();
     sqlx::query("UPDATE sessions SET fresh=? WHERE token_hash=?")
-        .bind(now - 901)
+        .bind(now - f.auth.admin_window.seconds() - 1)
         .bind(hash(&f.session))
         .execute(&f.auth.pool)
         .await
@@ -1341,7 +1371,8 @@ async fn removal_passkey_renews_same_session_and_cannot_replay() {
     let mut f = fixture().await;
     let host = owned_host(&f).await;
     let service = removal(&f);
-    let now = NOW + 901;
+    f.auth.admin_window.publish_minutes(5);
+    let now = NOW + f.auth.admin_window.seconds() + 1;
     bind_tap(&f.auth, &f.session, json!({"kind":"passkey.add"}), NOW).await;
     let before = f
         .auth
@@ -1430,7 +1461,7 @@ async fn removal_passkey_rechecks_authority_and_rejects_unrelated_ceremonies() {
         let mut f = fixture().await;
         let host = owned_host(&f).await;
         let service = removal(&f);
-        let now = NOW + 901;
+        let now = NOW + f.auth.admin_window.seconds() + 1;
         let start = if rule == "unrelated" {
             f.auth.login_start(&f.user, now).await.unwrap()
         } else {
@@ -1842,7 +1873,13 @@ async fn completed_host_removals_leave_room_for_new_approvals() {
             let fresh = f
                 .auth
                 .action_approvals
-                .result_scoped(&f.auth, &bearer, request, true, now)
+                .result_scoped(
+                    &f.auth,
+                    &bearer,
+                    request,
+                    crate::auth::people_command::ReceiptScope::Hosts,
+                    now,
+                )
                 .await
                 .unwrap();
             first = Some((request.to_owned(), host_id, fresh));
@@ -1853,7 +1890,13 @@ async fn completed_host_removals_leave_room_for_new_approvals() {
     let first_receipt = f
         .auth
         .action_approvals
-        .result_scoped(&f.auth, &bearer, &request, true, NOW + 13)
+        .result_scoped(
+            &f.auth,
+            &bearer,
+            &request,
+            crate::auth::people_command::ReceiptScope::Hosts,
+            NOW + 13,
+        )
         .await
         .unwrap();
     assert_eq!(first_receipt["state"], "done");
@@ -1864,7 +1907,13 @@ async fn completed_host_removals_leave_room_for_new_approvals() {
     let retry = f
         .auth
         .action_approvals
-        .result_scoped(&f.auth, &bearer, &request, true, NOW + 14)
+        .result_scoped(
+            &f.auth,
+            &bearer,
+            &request,
+            crate::auth::people_command::ReceiptScope::Hosts,
+            NOW + 14,
+        )
         .await
         .unwrap();
     assert_eq!(retry, first_receipt);
@@ -1876,7 +1925,13 @@ async fn completed_host_removals_leave_room_for_new_approvals() {
     restarted.action_approvals = crate::auth::people_command::PeopleCommands::default();
     let recovered = restarted
         .action_approvals
-        .result_scoped(&restarted, &bearer, &request, true, NOW + 15)
+        .result_scoped(
+            &restarted,
+            &bearer,
+            &request,
+            crate::auth::people_command::ReceiptScope::Hosts,
+            NOW + 15,
+        )
         .await
         .unwrap();
     assert_eq!(fresh, recovered);

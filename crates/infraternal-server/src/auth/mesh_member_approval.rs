@@ -82,6 +82,7 @@ impl Auth {
             .map_err(|_| Refusal::NotPermitted)?;
         let key = hash(token);
         let gate = Gate {
+            admin_window: self.admin_window.clone(),
             pool: self.pool.clone(),
             surface: Surface::Web,
             caller: Caller::Session {

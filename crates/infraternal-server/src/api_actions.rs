@@ -735,6 +735,7 @@ async fn governed_action(
     let host: Arc<dyn SocketHost> = Arc::new(GovernedKeyHost {
         state: api.sessions.clone(),
         gate: Gate {
+            admin_window: api.guard.auth.admin_window.clone(),
             pool: api.pool.clone(),
             surface,
             caller: Caller::Key {
@@ -935,17 +936,23 @@ async fn action(
     let Ok(now) = crate::runtime::unix_seconds() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let surface = match headers
-        .get(keys::KEY_SURFACE_HEADER)
-        .and_then(|value| value.to_str().ok())
-    {
-        Some("cli") => "cli",
-        Some("mcp") => "mcp",
-        _ => "api",
-    };
+    let surface = Surface::reported(
+        headers
+            .get(keys::KEY_SURFACE_HEADER)
+            .and_then(|value| value.to_str().ok()),
+    );
     if action.effect == Effect::Read {
         // Reads are counted per key and minute, not written one row per call (J154 P2-1).
-        let result = run_action(&api, action, identity.clone(), input, now, 0, surface).await;
+        let result = run_action(
+            &api,
+            action,
+            identity.clone(),
+            input,
+            now,
+            0,
+            surface.label(),
+        )
+        .await;
         let ok = matches!(result, Ok((_, true)));
         if let Err(status) = api.guard.record_read(&identity, action.id, ok, now).await {
             return answer_status(status);
@@ -987,7 +994,7 @@ async fn action(
                         &identity,
                         removal.host_id,
                         audit_id,
-                        Surface::reported(Some(surface)),
+                        surface,
                         source.map(|axum::Extension(source)| source.0),
                         now,
                     )
@@ -1011,7 +1018,7 @@ async fn action(
         input,
         now,
         audit_id,
-        surface,
+        surface.label(),
     )
     .await;
     match result {

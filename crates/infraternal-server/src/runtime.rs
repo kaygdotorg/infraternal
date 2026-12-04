@@ -2824,7 +2824,7 @@ mod tests {
     /// another host, a replay and a token on a dry run are refused, and refusals are audited.
     #[cfg(feature = "remote")]
     #[tokio::test]
-    // One real-router sequence: each refusal, then the removal, then the audit.
+    // One real-router sequence through the review, approval request and audit.
     async fn a_removal_needs_its_own_dry_run_token_once() {
         use axum::http::StatusCode;
         use serde_json::json;

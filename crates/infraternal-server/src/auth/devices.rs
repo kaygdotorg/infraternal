@@ -543,6 +543,55 @@ impl Auth {
         .await
     }
 
+    /// Create a one-use ceremony for the specific host promotion attempt shown to the owner.
+    #[cfg(all(feature = "ssh", feature = "remote"))]
+    pub(crate) async fn start_promotion_approval(
+        &self,
+        token: &str,
+        attempt: Uuid,
+        now: i64,
+    ) -> Result<Value> {
+        let session = self.session(token, now).await?;
+        if !session.owner {
+            return Err(Error::Denied);
+        }
+        self.start_bound_approval(
+            token,
+            &session.user_id,
+            "privilege.promote".to_owned(),
+            attempt.to_string(),
+            "link",
+            now,
+        )
+        .await
+    }
+
+    /// Consume only the shared ceremony made for this attempt and session.
+    #[cfg(all(feature = "ssh", feature = "remote"))]
+    pub(crate) async fn verify_promotion_approval(
+        &self,
+        token: &str,
+        attempt: Uuid,
+        ceremony: &str,
+        proof: Value,
+        now: i64,
+    ) -> Result<super::PromotionApproval> {
+        let (_, verified) = self
+            .finish_bound_approval(
+                token,
+                &attempt.to_string(),
+                Some("privilege.promote"),
+                ceremony,
+                proof,
+                now,
+            )
+            .await?;
+        Ok(super::PromotionApproval {
+            attempt,
+            passkey: verified,
+        })
+    }
+
     /// Start the shared passkey ceremony after the caller has checked who may
     /// approve this request. The binding names immutable facts, not a parameter
     /// the approving browser can replace.

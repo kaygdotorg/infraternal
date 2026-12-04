@@ -790,7 +790,7 @@ async fn mesh_calls_and_subscriptions_deliver_scoped_live_inventory() {
 #[path = "socket_tests/fresh_delete.rs"]
 mod fresh_delete;
 
-/// Creating or widening access needs the browser's 15-minute admin window [D333, D375 A4] (#733).
+/// Creating or widening access needs the browser's admin window [D333, D375 A4] (#733).
 #[cfg(feature = "mesh")]
 #[path = "socket_tests/access_window.rs"]
 mod access_window;

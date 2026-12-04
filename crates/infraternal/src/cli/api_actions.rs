@@ -224,7 +224,19 @@ fn command_input(
     matches: &ArgMatches,
 ) -> Result<Value, ActionFailure> {
     match action.id {
-        "server.status" | "sessions.list" | "people.list" => Ok(json!({})),
+        "server.status" | "sessions.list" | "people.list" | "security.admin-window.read" => {
+            Ok(json!({}))
+        }
+        "security.admin-window.update" => {
+            let minutes = matches
+                .get_one::<i64>("minutes")
+                .copied()
+                .filter(|&minutes| infraternal_plugin_api::valid_admin_window_minutes(minutes))
+                .ok_or_else(|| {
+                    ActionFailure::new(Exit::Usage, "Use a whole number of minutes from 5 to 1440.")
+                })?;
+            Ok(json!({"admin_window_minutes":minutes}))
+        }
         "keys.list" => Ok(matches
             .get_one::<i64>("after")
             .map_or_else(|| json!({}), |after| json!({"after": after}))),
@@ -412,6 +424,28 @@ async fn dispatch(
                 ));
             }
             Ok(receipt)
+        }
+        "security.admin-window.read" => {
+            post_json(server, api_key, "/auth/admin-window-cli-read", &input).await
+        }
+        "security.admin-window.update" => {
+            let event = post_json(server, api_key, "/auth/admin-window-cli-update", &input).await?;
+            if event["action_id"] != infraternal_plugin_api::ADMIN_WINDOW_UPDATE.id
+                || print_action_approval(server, "action-approval", &event).is_none()
+            {
+                return Err(ActionFailure::new(
+                    Exit::Failed,
+                    "The server returned an invalid approval link.",
+                ));
+            }
+            wait_for_action_receipt(
+                server,
+                api_key,
+                &event,
+                "/auth/admin-window-cli-result",
+                "Admin window approval ended.",
+            )
+            .await
         }
         _ => post_action(server, api_key, action.id, &input).await,
     }
@@ -701,7 +735,25 @@ async fn review_change(
             "The server returned an invalid approval link.",
         )
     })?;
-    let request = result["request_id"].as_str().ok_or_else(|| {
+    wait_for_action_receipt(
+        server,
+        api_key,
+        &result,
+        "/auth/action-approval-result",
+        "Host removal approval ended.",
+    )
+    .await
+}
+
+/// Wait on the server's change notices using the same key that asked for approval.
+async fn wait_for_action_receipt(
+    server: &Url,
+    api_key: &str,
+    event: &Value,
+    path: &str,
+    ended: &'static str,
+) -> Result<Value, ActionFailure> {
+    let request = event["request_id"].as_str().ok_or_else(|| {
         ActionFailure::new(
             Exit::Failed,
             "The server returned an invalid approval request.",
@@ -709,21 +761,13 @@ async fn review_change(
     })?;
     let end = tokio::time::Instant::now() + Duration::from_secs(300);
     loop {
-        let receipt = post_json(
-            server,
-            api_key,
-            "/auth/action-approval-result",
-            &json!({"token":request,"wait":true}),
-        )
-        .await?;
+        let receipt =
+            post_json(server, api_key, path, &json!({"token":request,"wait":true})).await?;
         match receipt["state"].as_str() {
             Some("done") => return Ok(receipt.get("value").cloned().unwrap_or(receipt)),
             Some("pending") if tokio::time::Instant::now() < end => {}
             _ => {
-                return Err(ActionFailure::new(
-                    Exit::NotAllowed,
-                    "Host removal approval ended.",
-                ));
+                return Err(ActionFailure::new(Exit::NotAllowed, ended));
             }
         }
     }
@@ -1326,6 +1370,8 @@ fn success_message(action_id: &str) -> &'static str {
         "remote.host.list" => "The server host list was read.",
         "sessions.list" => "The server session list was read.",
         "people.list" => "People and open invites.",
+        "security.admin-window.read" => "Browser admin window.",
+        "security.admin-window.update" => "Browser admin window changed.",
         "keys.list" => "API keys.",
         "people.invite.request" => "Invite ready.",
         "people.role.request" => "Role changed.",

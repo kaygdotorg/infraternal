@@ -28,15 +28,20 @@
 //! restores the database copy taken before it (D295) and with it the audit as it was then. The
 //! log therefore names the account and the target too, and a change is logged when it is
 //! admitted, before it can restore anything.
+//! A forward switch appends its immutable admission ID to the stored actor identity, keeping
+//! the same actor prefix. A restored database can reuse a row number but not that admission ID.
 
 use crate::auth::Auth;
 use infraternal_plugin_api::{
-    ADMIN_WINDOW_SECONDS, ActionDef, Operation,
-    authority::{ActionCall, Admission, Challenge, Grant, Proof, Refusal, Surface},
+    ActionDef, AdminWindow, Operation,
+    authority::{ActionCall, Admission, Challenge, Grant, Proof, Refusal, RestartAudit, Surface},
     fresh_session_tx,
     storage::begin_immediate,
 };
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::{
+    Connection, Sqlite, SqlitePool, Transaction,
+    sqlite::{SqliteConnection, SqliteSynchronous},
+};
 use std::{
     sync::{
         Arc, Mutex, OnceLock,
@@ -156,6 +161,8 @@ impl Caller {
 pub(crate) struct Gate {
     /// The server database.
     pub(crate) pool: SqlitePool,
+    /// Live server policy shared by admission and commit checks.
+    pub(crate) admin_window: AdminWindow,
     /// Where the caller came from, for the audit.
     pub(crate) surface: Surface,
     /// The authenticated caller.
@@ -283,12 +290,6 @@ impl Gate {
         Ok(())
     }
 
-    /// Window shared by browser admission and every commit recheck. J1576 supplies the
-    /// running Auth's configured duration here when it lands.
-    const fn admin_window_seconds() -> i64 {
-        ADMIN_WINDOW_SECONDS
-    }
-
     /// Record a Publish removal denial for a native Console session, which cannot renew
     /// the web passkey window. Return true once the denial is on record.
     ///
@@ -320,13 +321,13 @@ impl Gate {
         Ok(true)
     }
 
-    /// Return the session's remaining admin-window deadline in Unix seconds for memory-only
-    /// rechecks after durable admission.
+    /// Return the session's last passkey tap and admission deadline in Unix seconds.
+    /// The embedded actor can recheck a shorter window without reading SQLite.
     ///
     /// # Errors
     /// Returns [`Refusal::NotPermitted`] when the session is gone or not a browser session, or
     /// [`Refusal::Unavailable`] on a database error.
-    pub(crate) async fn session_window_deadline(&self) -> Result<i64, Refusal> {
+    pub(crate) async fn session_window_times(&self) -> Result<(i64, i64), Refusal> {
         let Caller::Session { person, token_hash } = &self.caller else {
             return Err(Refusal::NotPermitted);
         };
@@ -341,9 +342,10 @@ impl Gate {
         let Some((fresh, expires)) = row else {
             return Err(Refusal::NotPermitted);
         };
-        Ok(fresh
-            .saturating_add(Self::admin_window_seconds())
-            .min(expires))
+        let deadline = fresh
+            .saturating_add(self.admin_window.seconds())
+            .min(expires);
+        Ok((fresh, deadline))
     }
 
     /// The check itself, inside the caller's writer transaction. Returns the account the call
@@ -390,7 +392,7 @@ impl Gate {
                             token_hash,
                             person,
                             now,
-                            Self::admin_window_seconds(),
+                            self.admin_window.seconds(),
                         )
                         .await
                         .map_err(unavailable)?;
@@ -693,11 +695,68 @@ impl Admission for Admitted {
         })
     }
 
+    fn persist_restart_target(
+        &self,
+        target: String,
+    ) -> Operation<'_, Result<Option<RestartAudit>, &'static str>> {
+        self.name_target(target.clone());
+        Box::pin(async move {
+            let Some(row) = self.pending else {
+                return Ok(None);
+            };
+            let audit = RestartAudit {
+                row,
+                admission: uuid::Uuid::new_v4().simple().to_string(),
+            };
+            let (_, actor) = self.gate.caller.actor();
+            let actor_with_admission = format!("{actor}{}", restart_audit_suffix(&audit));
+            let unavailable = |_| "the verified update audit target could not be saved";
+            let mut writer = durable_audit_writer(&self.gate.pool)
+                .await
+                .map_err(unavailable)?;
+            let saved = sqlx::query(
+                "UPDATE action_audit SET target_id=?, actor_id=?
+                 WHERE id=? AND action_id=? AND actor_id=? AND state='pending' AND minute IS NULL",
+            )
+            .bind(target)
+            .bind(actor_with_admission)
+            .bind(row)
+            .bind(self.action.id)
+            .bind(actor)
+            .execute(&mut writer)
+            .await
+            .map_err(unavailable)?;
+            if saved.rows_affected() != 1 {
+                return Err("the pending update audit could not be found");
+            }
+            Ok(Some(audit))
+        })
+    }
+
     fn finish(&self, outcome: Result<(), &'static str>) -> Operation<'_, ()> {
         Box::pin(async move {
             let _ = self.complete_outcome(outcome).await;
         })
     }
+}
+
+/// The suffix binds one cross-process write while retaining the actor's original ID.
+pub(crate) fn restart_audit_suffix(audit: &RestartAudit) -> String {
+    // Actor IDs are unpadded base64url digests or decimal local UIDs, so '/' separates them.
+    format!("/{}", audit.admission)
+}
+
+/// Open a fully synced audit writer for a switch that crosses a process or power loss.
+pub(crate) async fn durable_audit_writer(
+    pool: &SqlitePool,
+) -> Result<SqliteConnection, sqlx::Error> {
+    // The ordinary WAL pool uses NORMAL. The private switch receipt is synced separately.
+    let options = pool
+        .connect_options()
+        .as_ref()
+        .clone()
+        .synchronous(SqliteSynchronous::Full);
+    SqliteConnection::connect_with(&options).await
 }
 
 impl Admitted {

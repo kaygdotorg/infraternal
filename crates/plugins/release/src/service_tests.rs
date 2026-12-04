@@ -285,7 +285,10 @@ async fn latest_mac_lookup_does_not_accept_the_ordinary_latest_answer() {
     );
     assert_eq!(lookup.0.load(Ordering::Relaxed), 0);
 }
-struct Host;
+/// A fixture browser with the same live policy handle as a production socket.
+#[derive(Default)]
+struct Host(infraternal_plugin_api::AdminWindow);
+
 impl SocketHost for Host {
     fn user_id(&self) -> &'static str {
         "owner"
@@ -302,6 +305,10 @@ impl SocketHost for Host {
     fn fresh(&self, _now: i64) -> Operation<'_, bool> {
         Box::pin(async { true })
     }
+    /// Let the channel writer read the current policy inside its transaction.
+    fn admin_window(&self) -> infraternal_plugin_api::AdminWindow {
+        self.0.clone()
+    }
     fn live(&self) -> Operation<'_, bool> {
         Box::pin(async { true })
     }
@@ -313,32 +320,37 @@ impl SocketHost for Host {
 /// Require administrator authority and a current passkey window.
 async fn api_setting_requires_owner_and_current_fresh_session() {
     let (service, _lookup, _folder, pool) = fixture().await;
+    let host = Host::default();
     let input = br#"{"channel":"edge","confirmed":true}"#;
     assert_eq!(
-        service.call(CHANNEL_SET.id, input, Some(&Host)).await,
+        service.call(CHANNEL_SET.id, input, Some(&host)).await,
         Err("not permitted")
     );
     write_sql(&pool, "INSERT INTO users(id,owner) VALUES('owner',1)").await;
     assert_eq!(
-        service.call(CHANNEL_SET.id, input, Some(&Host)).await,
+        service.call(CHANNEL_SET.id, input, Some(&host)).await,
         Err("not permitted")
     );
     write_sql(
         &pool,
-        "INSERT INTO sessions VALUES('fixture-session-hash','owner',1,unixepoch()+600,unixepoch())",
+        "INSERT INTO sessions VALUES('fixture-session-hash','owner',1,unixepoch()+600,unixepoch()-600)",
     )
     .await;
     assert!(
         service
-            .call(CHANNEL_SET.id, input, Some(&Host))
+            .call(CHANNEL_SET.id, input, Some(&host))
             .await
             .is_ok()
     );
+    host.0.publish_minutes(5);
+    let stable = br#"{"channel":"stable"}"#;
+    assert_eq!(
+        service.call(CHANNEL_SET.id, stable, Some(&host)).await,
+        Err(infraternal_plugin_api::CONFIRM_AGAIN)
+    );
     write_sql(&pool, "UPDATE users SET owner=0").await;
     assert_eq!(
-        service
-            .call(CHANNEL_SET.id, br#"{"channel":"stable"}"#, Some(&Host))
-            .await,
+        service.call(CHANNEL_SET.id, stable, Some(&host)).await,
         Err("not permitted")
     );
     assert_eq!(
@@ -414,8 +426,9 @@ async fn update_actions_run_only_for_an_admitted_caller() {
         .execute(&service.pool)
         .await
         .unwrap();
+    let host = Host::default();
     for definition in UPDATE_ACTIONS {
-        for host in [None, Some(&Host as &dyn SocketHost)] {
+        for host in [None, Some(&host as &dyn SocketHost)] {
             assert_eq!(
                 service.call(definition.id, b"{}", host).await,
                 Err("not permitted"),
@@ -436,7 +449,7 @@ async fn authority_is_rechecked_after_the_setting_write_before_commit() {
             .call(
                 CHANNEL_SET.id,
                 br#"{"channel":"edge","confirmed":true}"#,
-                Some(&Host)
+                Some(&Host::default())
             )
             .await,
         Err(infraternal_plugin_api::CONFIRM_AGAIN)

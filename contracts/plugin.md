@@ -69,7 +69,7 @@ Rules:
 - `Effect::Destructive` requires `DryRun::Required` (DECISIONS 28).
   - MCP: the generated tool takes `dry_run: true` first. The real call must
     include the `plan_id` from a dry run made in the last 5 minutes.
-  - UI: inside the 15-minute admin window that one passkey tap opens (D333).
+  - UI: inside the admin window that one passkey tap opens (D333, D423).
   - CLI and API keys: inside the key's scope, no further tap; the dry run
     comes first (D333).
   - Per-action-tap actions (`fresh_passkey`: key creation or widening, admin
@@ -77,7 +77,7 @@ Rules:
     deletion, turning these rules off) need their own tap for every run and
     are never key-callable. Each tap is bound to the one action and parameters
     on screen, is single use and expires after 120 s (D336,
-    `contracts/keywrap.md`). The 15-minute window never covers them.
+    `contracts/keywrap.md`). The admin window never covers them.
 - Each call is audited: who (user, device, adapter), the action, the
   target, the input digest, dry-run or not, and the result. The audit write
   happens before the side effect, and its outcome is updated after it.
@@ -299,7 +299,7 @@ private database itself and asks for no Mac check.
 **Declaration.** The `ActionDef` names the id, input schema, target, effect,
 permission and `api_scope` (`settings:read`/`settings:write`,
 `mesh:read`/`mesh:write`, D371). The proof follows from it: a read needs a
-live caller; a change needs the browser's 15-minute admin window, or an
+live caller; a change needs the browser's admin window, or an
 in-scope key with no further tap; `fresh_passkey` actions are never admitted
 through this check.
 
@@ -314,7 +314,18 @@ or a People administrator (D410, #643): the `ServerAdmin` grant. The publish
 node actions also admit a Mesh role, as other node edits do
 ([mesh-api.md](mesh-api.md)). A removed account holds neither.
 
-**Dispatch.** The handler calls `authority::dispatch`. The caller's
+**Dispatch.** Ordinary handlers call `authority::dispatch`. Update Now hands
+the open audit row to the switch worker when the request is accepted. The
+verified release is saved as the audit target before the handoff. A live
+refusal settles the row in the worker. The switch marker and audit row carry a
+unique admission ID. The terminal receipt stays on disk until SQLite records
+the result or confirms that restore or retention removed that admission.
+The receipt does not hold the switch open. Later switch attempts and restarts
+retry any receipts still due. An exact receipt replaces the generic unfinished
+result for its audit row. A successful switch
+requires a healthy trial and a saved boot pointer. Until then the previous
+rollback copy is kept for recovery. Startup can repair the CLI from the saved
+boot pointer and matching running image even when the audit needs a retry. The caller's
 `SocketHost::admit` asks the server's check; the default refuses. The handler
 holds the `Admission`, asks again after slow work and inside the committing
 transaction, and names the resolved target. The check asks, in order: is the

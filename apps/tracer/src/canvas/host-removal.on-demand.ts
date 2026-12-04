@@ -78,7 +78,7 @@ async function renewWindow(id: string): Promise<void> {
     retitle = draw;
     mountConfirmTip(null, {
       titleNode: title,
-      effect: "Confirm with your passkey to continue. This opens 15 minutes of admin actions.",
+      effect: "This renews your browser admin window.",
       named: true, confirmLabel: "Confirm with passkey", cancelLabel: "Keep host",
       onCancel: () => reject(new Error("Passkey confirmation was cancelled. The host was not removed.")),
       onConfirm: () => {

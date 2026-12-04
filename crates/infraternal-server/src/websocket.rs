@@ -2355,8 +2355,8 @@ pub(crate) async fn call_embedded_node(
         })
         .await
         .map_err(refused)?;
-    let window_deadline = match gate.session_window_deadline().await {
-        Ok(deadline) => deadline,
+    let (fresh_at, window_deadline) = match gate.session_window_times().await {
+        Ok(times) => times,
         Err(reason) => {
             admission.note_refusal(reason);
             admission.finish(Err("publish removal refused")).await;
@@ -2373,6 +2373,8 @@ pub(crate) async fn call_embedded_node(
     let checked = CheckedPublication {
         admission,
         revoked,
+        fresh_at,
+        admin_window: gate.admin_window.clone(),
         window_deadline,
         monotonic_deadline,
     };
@@ -2557,6 +2559,7 @@ where
             {
                 let gate = (action.id == "proxy.unpublish").then(|| Gate {
                     pool: state.pool.clone(),
+                    admin_window: state.auth.admin_window.clone(),
                     surface: Surface::Web,
                     caller: Caller::Session {
                         person: user_id.to_owned(),
@@ -4274,6 +4277,10 @@ impl SocketHost for PluginHost {
             ))
         }
     }
+    /// Give hosted writes the same policy as the browser admission check.
+    fn admin_window(&self) -> infraternal_plugin_api::AdminWindow {
+        self.state.auth.admin_window.clone()
+    }
     fn fresh(&self, now: i64) -> Operation<'_, bool> {
         Box::pin(async move {
             self.state
@@ -4325,6 +4332,7 @@ impl SocketHost for PluginHost {
         Box::pin(async move {
             // The check reads this socket's own session again, never the person's other logins.
             crate::action_authority::Gate {
+                admin_window: self.state.auth.admin_window.clone(),
                 pool: self.state.pool.clone(),
                 surface: infraternal_plugin_api::authority::Surface::Web,
                 caller: crate::action_authority::Caller::Session {
@@ -4355,7 +4363,7 @@ impl SocketHost for PluginHost {
                     &self.hash,
                     &self.user,
                     unix_seconds().unwrap_or(i64::MAX),
-                    infraternal_plugin_api::ADMIN_WINDOW_SECONDS,
+                    self.state.auth.admin_window.seconds(),
                 )
                 .await
                 .unwrap_or(false)

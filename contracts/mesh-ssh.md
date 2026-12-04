@@ -218,7 +218,7 @@ Decisions in slice 1:
   open mesh SSH connections; a renewed host certificate does not.
 - **Changing who may log in (D333, D375 A4, #733).** `mesh-ssh.login-rule-add`,
   and `mesh-ssh.set` or `mesh-ssh.names-match` with `enabled: true`, need a
-  passkey tap within the browser's 15-minute admin window. The server checks it
+  passkey tap within the browser's admin window (D423). The server checks it
   in the write transaction and answers `confirm with your passkey again`.
   Removing a rule and turning either switch off need an administrator session
   only. Every change writes a `mesh_audit` row in the same transaction. These

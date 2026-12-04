@@ -420,6 +420,7 @@ impl Removal {
         let descriptor = infraternal_plugin_remote::REMOVE;
         let action = descriptor.with_api_access(descriptor.api_scope, true);
         let gate = crate::action_authority::Gate {
+            admin_window: self.auth.admin_window.clone(),
             pool: self.pool.clone(),
             surface,
             caller,
@@ -720,7 +721,7 @@ impl Removal {
                     &entry.hash,
                     &entry.user,
                     now,
-                    infraternal_plugin_api::ADMIN_WINDOW_SECONDS,
+                    self.auth.admin_window.seconds(),
                 )
                 .await?
                 {
@@ -890,7 +891,7 @@ impl Removal {
                     &entry.hash,
                     &entry.user,
                     now,
-                    infraternal_plugin_api::ADMIN_WINDOW_SECONDS,
+                    self.auth.admin_window.seconds(),
                 )
                 .await?
                 {

@@ -47,6 +47,12 @@ async fn publication_queued_at_the_node_cannot_outlive_the_window() {
     exercise_publication_removal(QueueCase::ExpireInQueue).await;
 }
 
+/// Shortening the window after admission stops an already queued publication removal.
+#[tokio::test]
+async fn publication_queued_at_the_node_rechecks_the_current_window() {
+    exercise_publication_removal(QueueCase::ShortenInQueue).await;
+}
+
 /// Revocation landing between caller admission and actor dispatch must stop the node write.
 #[tokio::test]
 async fn publication_revocation_between_check_and_write_stops_dispatch() {
@@ -83,6 +89,7 @@ async fn publication_revocation_between_check_and_write_stops_dispatch() {
         .expect("proxy.unpublish descriptor");
     let gate = crate::action_authority::Gate {
         pool: f.auth.pool.clone(),
+        admin_window: f.auth.admin_window.clone(),
         surface: Surface::Web,
         caller: crate::action_authority::Caller::Session {
             person: f.user.clone(),
@@ -281,6 +288,7 @@ async fn publication_writer_contention_does_not_stall_terminal_echo() {
 enum QueueCase {
     Normal,
     ExpireInQueue,
+    ShortenInQueue,
     DisconnectInQueue,
 }
 
@@ -354,11 +362,11 @@ async fn exercise_publication_removal(case: QueueCase) {
     assert_eq!(reply["action_id"], "proxy.unpublish");
     assert_eq!(reply["code"], "proof_required");
 
-    let renewed_fresh_offset = if case == QueueCase::ExpireInQueue {
+    let renewed_fresh_offset = match case {
         // Leave 2 seconds on the admin window so waiting in-queue expires it without tripping WebSocket liveness.
-        898_i64
-    } else {
-        0_i64
+        QueueCase::ExpireInQueue => f.auth.admin_window.seconds() - 2,
+        QueueCase::ShortenInQueue => 600,
+        _ => 0,
     };
     sqlx::query("UPDATE sessions SET fresh=unixepoch()-? WHERE user_id=?")
         .bind(renewed_fresh_offset)
@@ -382,6 +390,7 @@ async fn exercise_publication_removal(case: QueueCase) {
                 // sleep: let the 2-second remaining admin window expire while queued in the actor
                 tokio::time::sleep(Duration::from_millis(2200)).await;
             }
+            QueueCase::ShortenInQueue => f.auth.admin_window.publish_minutes(5),
             QueueCase::DisconnectInQueue => {
                 use futures_util::StreamExt as _;
                 let _ = browser.close(None).await;

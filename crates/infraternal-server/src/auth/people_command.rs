@@ -27,6 +27,46 @@ const MAX: usize = 12;
 /// Use a scope separate from the roster read permission.
 pub(super) const SCOPE: &str = "people:write";
 
+/// Match receipts to the narrow key scope that can issue the request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReceiptScope {
+    /// Account and invite actions.
+    People,
+    /// Managed host removal.
+    Hosts,
+    /// Browser admin window duration.
+    AdminWindow,
+}
+
+impl ReceiptScope {
+    /// The scope the original key must still hold.
+    const fn key_scope(self) -> &'static str {
+        match self {
+            Self::People => SCOPE,
+            Self::Hosts => "hosts:write",
+            Self::AdminWindow => infraternal_sign_in::ADMIN_WINDOW_SCOPE,
+        }
+    }
+
+    /// Durable rows carry the action ID, so classification also works after restart.
+    fn for_action(action: &str) -> Option<Self> {
+        match action {
+            managed_host::HOST_REMOVE_ACTION => Some(Self::Hosts),
+            action if action == infraternal_plugin_api::ADMIN_WINDOW_UPDATE.id => {
+                Some(Self::AdminWindow)
+            }
+            action
+                if infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS
+                    .iter()
+                    .any(|(_, definition)| definition.id == action) =>
+            {
+                Some(Self::People)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Only these immutable commands can go from the CLI to the browser.
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
@@ -132,12 +172,17 @@ enum Command {
         #[serde(skip)]
         mesh: Arc<crate::plugins::MeshApprovalRuntime>,
     },
+    /// Exact duration for the approved server-wide policy change.
+    AdminWindow {
+        minutes: i64,
+    },
 }
 
 impl Command {
     /// Identify the exact registered request behind the approval.
     fn action(&self) -> &'static str {
         match self {
+            Self::AdminWindow { .. } => infraternal_plugin_api::ADMIN_WINDOW_UPDATE.id,
             Self::Invite { .. } => infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS[0].1.id,
             Self::Role { .. } => infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS[1].1.id,
             Self::Cancel { .. } => infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS[2].1.id,
@@ -151,6 +196,7 @@ impl Command {
     /// The target used in the request audit. Invitations start with a username.
     fn target(&self) -> String {
         match self {
+            Self::AdminWindow { .. } => "server".to_owned(),
             Self::Invite { username, .. } => username.clone(),
             Self::Role { id, .. } | Self::Cancel { id, .. } | Self::Remove { id, .. } => id.clone(),
             Self::HostRemove { intent } => intent.host.to_string(),
@@ -162,6 +208,9 @@ impl Command {
     /// Return the trusted preview for the browser that will tap.
     fn review(&self) -> Value {
         match self {
+            Self::AdminWindow { minutes } => {
+                json!({"kind":infraternal_plugin_api::ADMIN_WINDOW_UPDATE.id,"admin_window_minutes":minutes})
+            }
             Self::Invite { username, role } => {
                 json!({"kind":"invite","username":username,"role":role})
             }
@@ -208,6 +257,10 @@ impl Command {
         grant: &CommandGrant,
     ) -> Result<Value> {
         match self {
+            Self::AdminWindow { minutes } => {
+                auth.apply_admin_window_approval(token, minutes, grant, now)
+                    .await
+            }
             Self::Invite { username, role } => Ok(serde_json::to_value(
                 auth.create_people_invite_with_proof(token, &username, role, now, Some(grant))
                     .await?,
@@ -420,6 +473,7 @@ impl PeopleCommands {
             .find(|action| action.id == command.action())
             .ok_or(Error::Invalid)?;
         let gate = Gate {
+            admin_window: auth.admin_window.clone(),
             pool: auth.pool.clone(),
             surface: source.surface,
             caller: Caller::Key {
@@ -443,6 +497,43 @@ impl PeopleCommands {
                     .await?;
                 Ok(serde_json::to_value(
                     delivery.challenge(descriptor.id, challenge),
+                )?)
+            }
+            _ => Err(Error::Denied),
+        }
+    }
+
+    /// Admit and audit a scoped duration request before publishing its exact-value approval link.
+    pub(super) async fn start_admin_window(
+        &self,
+        auth: &Auth,
+        bearer: &str,
+        minutes: i64,
+        source: ApprovalSource,
+        now: i64,
+    ) -> Result<Value> {
+        use infraternal_plugin_api::authority::{ActionCall, Challenge, Refusal};
+        if !infraternal_plugin_api::valid_admin_window_minutes(minutes) {
+            return Err(Error::Invalid);
+        }
+        let (gate, key, person, device) = auth.admin_window_key(bearer, source.surface).await?;
+        let command = Command::AdminWindow { minutes };
+        let action = infraternal_plugin_api::ADMIN_WINDOW_UPDATE
+            .with_api_access(Some(infraternal_sign_in::ADMIN_WINDOW_SCOPE), true);
+        match gate
+            .admit(&ActionCall {
+                action,
+                target: Some(command.target()),
+                grant: &super::security_settings::AdminWindowOwner,
+            })
+            .await
+        {
+            Err(Refusal::Challenge(challenge @ Challenge::APPROVE_ACTION)) => {
+                let delivery = self
+                    .issue(auth, key, person, device, command, source, now)
+                    .await?;
+                Ok(serde_json::to_value(
+                    delivery.challenge(action.id, challenge),
                 )?)
             }
             _ => Err(Error::Denied),
@@ -720,7 +811,9 @@ impl PeopleCommands {
                 .get_mut(&request)
                 .filter(|entry| entry.pending_for(&session, now))
                 .ok_or(Error::Denied)?;
-            if !entry.command.requires_people_role() {
+            if !entry.command.requires_people_role()
+                || (matches!(entry.command, Command::AdminWindow { .. }) && verified.is_none())
+            {
                 return Err(Error::Denied);
             }
             entry.state.advance(State::Running)?;
@@ -834,12 +927,12 @@ impl PeopleCommands {
         auth: &Auth,
         bearer: &str,
         request: &str,
-        host_scope: bool,
+        scope: ReceiptScope,
         now: i64,
     ) -> Result<Value> {
         let mut changes = auth.join_approval_changes.subscribe(&hash(request));
         let result = self
-            .result_scoped(auth, bearer, request, host_scope, now)
+            .result_scoped(auth, bearer, request, scope, now)
             .await?;
         if result["state"] != "pending" {
             return Ok(result);
@@ -853,7 +946,7 @@ impl PeopleCommands {
             auth,
             bearer,
             request,
-            host_scope,
+            scope,
             super::http::current_time(auth)?,
         )
         .await
@@ -880,7 +973,8 @@ impl PeopleCommands {
         request: &str,
         now: i64,
     ) -> Result<Value> {
-        self.result_scoped(auth, bearer, request, false, now).await
+        self.result_scoped(auth, bearer, request, ReceiptScope::People, now)
+            .await
     }
 
     /// Recover a managed-host receipt using the exact session that asked for it.
@@ -906,8 +1000,15 @@ impl PeopleCommands {
             tx.commit().await?;
             return Ok(json!({"state":"pending","expires":entry.receipt_deadline()}));
         }
-        let receipt =
-            Self::safe_receipt(&mut tx, &session.user_id, &requester, &request, true, now).await?;
+        let receipt = Self::safe_receipt(
+            &mut tx,
+            &session.user_id,
+            &requester,
+            &request,
+            ReceiptScope::Hosts,
+            now,
+        )
+        .await?;
         if receipt["action"] != managed_host::HOST_REMOVE_ACTION {
             return Err(Error::Denied);
         }
@@ -961,30 +1062,39 @@ impl PeopleCommands {
         auth: &Auth,
         bearer: &str,
         request: &str,
-        host_scope: bool,
+        scope: ReceiptScope,
         now: i64,
     ) -> Result<Value> {
         let key = hash(bearer);
-        let scope = if host_scope { "hosts:write" } else { SCOPE };
         let request = hash(request);
         let mut pending = self.0.lock().await;
         let mut tx = auth.pool.begin_with("BEGIN IMMEDIATE").await?;
         let Some(person) = auth
-            .api_authorize_key_hash_tx(&mut tx, &key, scope, None)
+            .api_authorize_key_hash_tx(&mut tx, &key, scope.key_scope(), None)
             .await?
         else {
             tx.commit().await?;
             return Err(Error::Denied);
         };
-        if !host_scope {
-            Self::check_people_role(&mut tx, &person).await?;
+        match scope {
+            ReceiptScope::People => Self::check_people_role(&mut tx, &person).await?,
+            ReceiptScope::AdminWindow => {
+                use infraternal_plugin_api::authority::Grant as _;
+                if !super::security_settings::AdminWindowOwner
+                    .held(&mut tx, &person)
+                    .await
+                    .map_err(|_| Error::Denied)?
+                {
+                    return Err(Error::Denied);
+                }
+            }
+            ReceiptScope::Hosts => {}
         }
         let Some(entry) = pending
             .get(&request)
             .filter(|entry| entry.receipt_deadline() > now)
         else {
-            let receipt =
-                Self::safe_receipt(&mut tx, &person, &key, &request, host_scope, now).await;
+            let receipt = Self::safe_receipt(&mut tx, &person, &key, &request, scope, now).await;
             tx.commit().await?;
             if pending
                 .get(&request)
@@ -996,7 +1106,7 @@ impl PeopleCommands {
         };
         if entry.grant.key != key
             || entry.grant.person != person
-            || (entry.grant.action == managed_host::HOST_REMOVE_ACTION) != host_scope
+            || ReceiptScope::for_action(entry.grant.action) != Some(scope)
         {
             return Err(Error::Denied);
         }
@@ -1048,7 +1158,7 @@ impl PeopleCommands {
         person: &str,
         key: &str,
         request: &str,
-        host_scope: bool,
+        scope: ReceiptScope,
         now: i64,
     ) -> Result<Value> {
         Self::mark_expired(database, person, request, now).await?;
@@ -1058,20 +1168,20 @@ impl PeopleCommands {
              FROM mesh_audit WHERE user_id=? AND resource=?
              AND action IN ('approval.run','approval.refused','approval.asked','approval.expired')
              AND json_extract(detail_json,'$.key')=?
-             AND (json_extract(detail_json,'$.action')=?)=?
              AND json_extract(detail_json,'$.expires')+?>MAX(?,unixepoch())
              ORDER BY id DESC LIMIT 1",
         )
         .bind(person)
         .bind(request)
         .bind(key)
-        .bind(managed_host::HOST_REMOVE_ACTION)
-        .bind(host_scope)
         .bind(super::people::APPROVAL_RETRY_SECONDS)
         .bind(now)
         .fetch_optional(&mut *database)
         .await?;
         let (audit_id, action, target, phase, _) = row.ok_or(Error::Denied)?;
+        if ReceiptScope::for_action(&action) != Some(scope) {
+            return Err(Error::Denied);
+        }
         let (state, outcome) = match phase.as_str() {
             "approval.run" => ("done", "success"),
             "approval.refused" => ("refused", "refused"),

@@ -1,5 +1,5 @@
 /**
- * A change the server refuses because the passkey tap is older than the 15-minute admin window (D333, #733) says to
+ * A change the server refuses because the passkey tap is older than the admin window (D333, #733) says to
  * sign in again. The server's own words for that are "confirm with your passkey again", not "forbidden".
  */
 import { expect, test } from "bun:test";

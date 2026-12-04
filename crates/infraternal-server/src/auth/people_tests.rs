@@ -1821,7 +1821,13 @@ async fn people_refusal_wakes_waiter_and_receipt_rechecks_admin_role() {
     let request = str_field(&started, "request_id");
     let reply = async {
         store
-            .wait_for_result(&f.auth, &key, request, false, NOW)
+            .wait_for_result(
+                &f.auth,
+                &key,
+                request,
+                super::people_command::ReceiptScope::People,
+                NOW,
+            )
             .await
             .unwrap()
     };
