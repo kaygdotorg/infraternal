@@ -30,6 +30,7 @@ export interface ContainerSource extends RecordSource<ContainerRecord> {
 
 /** The badge of each state; the row also says it in words. */
 const TONE = { running: "ok", restarting: "warn", exited: "off" } as const;
+/** A state's name with a capital, for the page's State row. */
 const word = (state: string): string => state[0]!.toUpperCase() + state.slice(1);
 
 /** What Containers hands the shared record section. */
