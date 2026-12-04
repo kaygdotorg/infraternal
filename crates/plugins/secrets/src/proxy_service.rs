@@ -315,7 +315,7 @@ impl Audit {
         // A newline commits the row. Scan the bounded tail only after a torn write.
         let mut last = [0];
         file.read_exact_at(&mut last, length - 1)?;
-        if last == [b'\n'] {
+        if last[0] == b'\n' {
             return Ok(length);
         }
         let start = length.saturating_sub(4096);
