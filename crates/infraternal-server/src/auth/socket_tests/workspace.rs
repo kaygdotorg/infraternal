@@ -96,6 +96,71 @@ async fn workspace_real_socket_save_restore_and_push() {
     }
 }
 
+/// Expiry removes both workspace save authority and the live subscription.
+#[tokio::test]
+async fn workspace_socket_expiry_refuses_save_and_closes_subscription() {
+    let _serial = SERIAL.lock().await;
+    let (f, path) = workspace_fixture().await;
+    let (f, address, server) = socket_fixture_with_tcp(f, None, true).await;
+    let (mut socket, incarnation) = connect(address, &f.session).await;
+    let dek = AccountDek::from_bytes(f.dek);
+    let key = WorkspaceKey::new(&f.user, &dek).unwrap();
+    let first = key.seal(None, b"before expiry").unwrap();
+    let checkpoint = first.checkpoint().unwrap();
+    let input = serde_json::to_vec(&SaveRequest {
+        session_incarnation: incarnation.clone(),
+        envelope: first,
+    })
+    .unwrap();
+    assert!(
+        plugin_lifecycle::exchange(&mut socket, 1, SAVE_ACTION, &input)
+            .await
+            .0
+    );
+    let (event, _) = subscribe(&mut socket, 9).await;
+    assert_eq!(event.envelope.unwrap().checkpoint().unwrap(), checkpoint);
+
+    sqlx::query("UPDATE sessions SET expires=1 WHERE user_id=?")
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let input = serde_json::to_vec(&SaveRequest {
+        session_incarnation: incarnation,
+        envelope: key.seal(Some(checkpoint), b"after expiry").unwrap(),
+    })
+    .unwrap();
+    client_ws_send(
+        &mut socket,
+        0,
+        &Frame::Call {
+            call_id: 2,
+            action_id: SAVE_ACTION,
+            input_json: &input,
+        },
+    )
+    .await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        review_mobile_visibility::closes_without_application_data(&mut socket),
+    )
+    .await
+    .expect("expired workspace socket stayed open");
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM workspace_heads WHERE user_id=?")
+        .bind(&f.user)
+        .fetch_one(&f.auth.pool)
+        .await
+        .unwrap();
+    assert_eq!(revision, 1, "expired workspace socket changed the head");
+
+    drop(socket);
+    server.abort();
+    let _ = server.await;
+    f.auth.close_database().await;
+    f.auth.pool.close().await;
+    std::fs::remove_file(path).unwrap();
+}
+
 /// Time durable acknowledgment and viewer delivery with interleaved storage orders.
 #[tokio::test]
 async fn workspace_full_save_includes_local_durability() {
