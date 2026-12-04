@@ -342,6 +342,32 @@ impl NodeEnds {
         self.wake.notify_one();
     }
 
+    /// A node just became reachable: its undelivered ends are tried now and not
+    /// after the rest of their wait (up to half an hour after a long outage).
+    /// Ends currently claimed by a pass (hidden for [`CLAIM`] seconds) are left
+    /// alone, so a delivery already in flight is not doubled.
+    ///
+    /// # Errors
+    /// Reports a database error; the ends then keep their own schedule.
+    pub(crate) async fn host_reachable(&self, host: Uuid, now: u64) -> Result<(), ()> {
+        let pool = self.pool().map_err(|_| ())?;
+        let at = i64::try_from(now).map_err(|_| ())?;
+        let claimed = i64::try_from(now.saturating_add(CLAIM)).map_err(|_| ())?;
+        let moved = sqlx::query(
+            "UPDATE node_ends SET due_at=?1, attempts=0 WHERE host=?2 AND due_at>?1 AND due_at>?3",
+        )
+        .bind(at)
+        .bind(host.as_bytes().as_slice())
+        .bind(claimed)
+        .execute(pool)
+        .await
+        .map_err(|_| ())?;
+        if moved.rows_affected() > 0 {
+            self.wake.notify_one();
+        }
+        Ok(())
+    }
+
     /// The login rules or a person changed outside a transaction that could carry
     /// the revision (a machine's owner or removal changed, say): raise the
     /// committed revision, then wake the engine. A change made in a transaction

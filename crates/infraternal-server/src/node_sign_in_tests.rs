@@ -489,6 +489,56 @@ async fn failed_ends_back_off_and_are_dropped_after_eight_days() {
     assert_eq!(world.ends.counts().await, (0, 0));
 }
 
+/// A node that comes back after a long outage gets its undelivered ends at once,
+/// not after the half-hour wait they had reached; an end another pass has claimed
+/// and a different host's ends are left alone (J1785 P2).
+#[tokio::test]
+async fn a_node_that_becomes_reachable_gets_its_waiting_ends_now() {
+    let world = World::new().await;
+    world.sign_in("h", 1_500).await;
+    let (session, other, host, away) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    world.terminal(session).await;
+    world.terminal(other).await;
+    world
+        .permit("h", session, host, None, &accounts(&["x"]))
+        .await;
+    world
+        .permit("h", other, away, None, &accounts(&["x"]))
+        .await;
+    world.ends.reconcile(2_000, &reading(None)).await.unwrap();
+    let mut now = 2_000;
+    // Walk both ends to their longest wait.
+    for _ in 0..5 {
+        for end in world.ends.claim_due(now, 64).await.unwrap() {
+            world.ends.finish(&end, false, now).await.unwrap();
+        }
+        now += 1_800;
+    }
+    let waiting = now;
+    for end in world.ends.claim_due(waiting, 64).await.unwrap() {
+        world.ends.finish(&end, false, waiting).await.unwrap();
+    }
+    assert!(
+        world
+            .ends
+            .claim_due(waiting + 1, 64)
+            .await
+            .unwrap()
+            .is_empty(),
+        "both wait half an hour"
+    );
+    world.ends.host_reachable(host, waiting + 1).await.unwrap();
+    let due = world.ends.claim_due(waiting + 1, 64).await.unwrap();
+    assert_eq!(due.len(), 1, "only the host that came back");
+    assert_eq!(due[0].host, host);
+    assert_eq!(due[0].attempts, 0, "its backoff starts over");
+}
+
 /// The engine has one timer: the earliest of the next retry, the earliest expiry of
 /// a tracked sign-in and the grace of an abandoned permission; with nothing
 /// tracked it has none.
