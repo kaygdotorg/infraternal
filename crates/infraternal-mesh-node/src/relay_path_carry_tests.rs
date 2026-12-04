@@ -650,6 +650,7 @@ async fn many_peers_fixture(
             active: RwLock::new(None),
             relay_ready: AtomicBool::new(false),
             handing_off: AtomicBool::new(false),
+            handoff_probe: None,
             refreshing_route_mtu: AtomicBool::new(false),
             next_round_ms: AtomicU64::new(0),
             received_us: Box::new([AtomicU64::new(0)]),

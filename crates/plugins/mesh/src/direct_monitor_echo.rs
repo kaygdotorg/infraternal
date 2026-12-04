@@ -1,7 +1,9 @@
 //! Verify the data path with an ordinary echo inside the authenticated tunnel.
 
-use crate::direct_activity::ECHO_MAGIC;
-use socket2::{Domain, Protocol, SockFilter, SockRef, Socket, Type};
+use crate::{dataplane::PeerPolicy, policy::rules::TrafficPolicy};
+#[cfg(target_os = "linux")]
+use socket2::SockFilter;
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
@@ -9,15 +11,57 @@ use std::{
 
 /// ICMP header, marker and nonce.
 const LENGTH: usize = 20;
+/// Identifies monitor traffic so the activity sampler skips it.
+pub(crate) const ECHO_MAGIC: [u8; 4] = *b"Ifdp";
+
+/// D235 allows an unsolicited echo only with an outgoing grant that allows ICMP.
+pub(crate) fn allowed(policy: &PeerPolicy) -> bool {
+    matches!(policy.outbound, TrafficPolicy::All)
+}
 
 /// An interface-bound socket that only receives this monitor's echo replies.
-pub(super) struct Echo(tokio::net::UdpSocket);
+pub(crate) struct Echo(tokio::net::UdpSocket);
 
 impl Echo {
     /// Keep checks in the mesh and let the normal traffic rules handle them.
-    pub(super) fn open() -> io::Result<Self> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open() -> io::Result<Self> {
+        Self::open_at(None)
+    }
+
+    /// Bind a trial to the local mesh address and reuse the normal tunnel policy.
+    pub(crate) async fn check(source: Ipv4Addr, target: Ipv4Addr, nonce: u64) -> io::Result<()> {
+        let echo = Self::open_at(Some(source))?;
+        echo.send(target, nonce)?;
+        let answer = echo.matching_reply(target, nonce);
+        tokio::pin!(answer);
+        tokio::select! {
+            result = &mut answer => return result,
+            // The two peers can select the same candidate at slightly different times.
+            () = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+        }
+        echo.send(target, nonce)?;
+        answer.await
+    }
+
+    /// A fresh nonce and the expected source bind a reply to this request.
+    async fn matching_reply(&self, target: Ipv4Addr, nonce: u64) -> io::Result<()> {
+        loop {
+            if self.receive().await? == (target, nonce) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// On Linux, filter unrelated packets before they can wake any echo reader.
+    fn open_at(source: Option<Ipv4Addr>) -> io::Result<Self> {
         let socket = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4))?;
+        #[cfg(target_os = "linux")]
         socket.bind_device(Some(crate::wireguard::INTERFACE.as_bytes()))?;
+        if let Some(source) = source {
+            socket.bind(&SocketAddr::from((source, 0)).into())?;
+        }
+        #[cfg(target_os = "linux")]
         socket.attach_filter(&[
             SockFilter::new(0xb1, 0, 0, 0), // X = IPv4 header length.
             SockFilter::new(0x48, 0, 0, 0), // ICMP type and code.
@@ -32,14 +76,14 @@ impl Echo {
     }
 
     /// Send one echo request without waiting for a socket writer.
-    pub(super) fn send(&self, ip: Ipv4Addr, nonce: u64) -> io::Result<()> {
+    pub(crate) fn send(&self, ip: Ipv4Addr, nonce: u64) -> io::Result<()> {
         SockRef::from(&self.0)
             .send_to(&request(nonce), &SocketAddr::from((ip, 0)).into())
             .map(|_| ())
     }
 
     /// Read a nonce from an echo reply addressed to this tunnel interface.
-    pub(super) async fn receive(&self) -> io::Result<(Ipv4Addr, u64)> {
+    pub(crate) async fn receive(&self) -> io::Result<(Ipv4Addr, u64)> {
         let mut packet = [0; 80];
         loop {
             let (length, source) = self.0.recv_from(&mut packet).await?;

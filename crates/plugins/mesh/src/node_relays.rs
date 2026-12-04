@@ -33,11 +33,12 @@ mod direct_monitor;
 mod stream_bridge;
 use crate::{
     dataplane::{Config, Peer},
+    direct_monitor_echo::{self, Echo},
     policy::model::NodeId,
     relay_list::{RelayEntry, RelayList},
     relay_path::{
-        self, DirectMove, EndpointUpdater, Event, PublishedPath, RelayPaths, RouteMtuUpdater,
-        TcpFallback, resolve_relays as resolve,
+        self, DirectMove, EndpointUpdater, Event, HandoffProbe, PublishedPath, RelayPaths,
+        RouteMtuUpdater, TcpFallback, resolve_relays as resolve,
     },
 };
 #[cfg(test)]
@@ -349,6 +350,45 @@ impl OwnerUpdater {
 }
 
 impl EndpointUpdater for OwnerUpdater {
+    /// Use the installed policy when each trial starts. Scope echoes to the two mesh addresses.
+    fn handoff_probe(&self, peer: &Peer) -> Option<HandoffProbe> {
+        let owner = self.0.clone();
+        let key = active_key(peer);
+        let endpoint = infraternal_mesh_node::direct_probe::canonical(peer.endpoint?);
+        Some(Arc::new(move || {
+            let addresses = OwnerUpdater(owner.clone())
+                .with_node(|node| {
+                    Ok(node.config().and_then(|config| {
+                        let peer = config.peers.values().find(|policy| {
+                            active_key(&policy.peer) == key && direct_monitor_echo::allowed(policy)
+                        })?;
+                        Some((config.addresses.ipv4, peer.peer.addresses.ipv4))
+                    }))
+                })
+                .ok()??;
+            let nonce = infraternal_mesh_node::direct_probe::challenge()?;
+            let owner = owner.clone();
+            Some(Box::pin(async move {
+                Echo::check(addresses.0, addresses.1, nonce).await?;
+                // The engine roams to the source of authenticated packets. A direct
+                // reply that bypassed the trial shim does not prove the relay.
+                let on_shim = OwnerUpdater(owner).with_node(|node| {
+                    Ok(node
+                        .counters()?
+                        .get(&key)
+                        .and_then(|counter| counter.endpoint)
+                        .map(infraternal_mesh_node::direct_probe::canonical)
+                        == Some(endpoint))
+                })?;
+                if on_shim {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::NotConnected.into())
+                }
+            }))
+        }))
+    }
+
     fn starts_from_both_ends(&self) -> bool {
         self.with_node(|node| Ok(node.relay_starts_from_both_ends()))
             .unwrap_or(false)

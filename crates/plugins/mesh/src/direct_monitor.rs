@@ -1,13 +1,12 @@
 //! Check the authenticated tunnel when outbound application traffic uses it.
-
-/// Echoes carried by the data plane rather than the outer latency tap.
-#[path = "direct_monitor_echo.rs"]
-mod echo;
+//! D235 currently leaves port-only grants unable to send this check. Such a flow can keep
+//! working while the direct path is healthy, but the monitor cannot detect its silent cut.
 
 use super::{Owner, OwnerUpdater, Reason, State, lock, request_relay, retry_on_traffic};
 use crate::{
     dataplane::Config,
     direct_activity::{self, Activity},
+    direct_monitor_echo as echo,
     policy::model::NodeId,
     seam::DirectSeam,
 };
@@ -337,7 +336,7 @@ fn sample_path(
             let Some(policy) = config
                 .peers
                 .get(&node)
-                .filter(|policy| policy.has_network_access())
+                .filter(|policy| echo::allowed(policy))
             else {
                 return Ok(None);
             };

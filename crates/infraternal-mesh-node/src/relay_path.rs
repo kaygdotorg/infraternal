@@ -487,6 +487,10 @@ use connection::retry_after;
 #[path = "relay_path_slots.rs"]
 mod slots;
 
+/// Require peer delivery before completing a carrier handoff.
+#[path = "relay_path_handoff.rs"]
+mod handoff;
+
 /// Holds a connected relay session and the peer links that use it.
 struct Live {
     /// Relay slot that owns this connection.
@@ -521,6 +525,17 @@ impl Live {
             next_mtu_check_ms: AtomicU64::new(0),
             mtu_check: tokio::sync::Notify::new(),
         }
+    }
+
+    /// The list still permits the address and transport this carrier uses.
+    fn listed(&self, desired: &[RelaySpec]) -> bool {
+        desired.iter().any(|spec| {
+            spec.name == self.target.spec.name
+                && match self.client {
+                    Session::Quic(_) => spec.address == self.target.spec.address,
+                    Session::Tcp(_) => spec.websocket,
+                }
+        })
     }
 
     /// Traffic used this connection at `now`: check its size limit if none was checked within
@@ -579,8 +594,10 @@ struct Peer {
     active: RwLock<Option<(Arc<Live>, LinkId)>>,
     /// The selected relay has been installed in the engine.
     relay_ready: AtomicBool,
-    /// The data path has a handoff to confirm. Avoid the state lock on ordinary packets.
+    /// While a delivery check runs, only the published carrier feeds this peer's shim.
     handing_off: AtomicBool,
+    /// Creates an authenticated tunnel check where the node and its policy allow one.
+    handoff_probe: Option<HandoffProbe>,
     /// Limits concurrent route refreshes after an oversized relay packet.
     refreshing_route_mtu: std::sync::atomic::AtomicBool,
     /// Milliseconds since [`Shared::epoch`] before which no probe round starts. Read on every
@@ -733,8 +750,12 @@ struct PeerState {
     failed_quic: Option<usize>,
     /// The relay index and link id the data path uses.
     active: Option<(usize, LinkId)>,
-    /// Keep the prior slot until the selected replacement forwards a data packet.
+    /// Keep the prior slot until the peer confirms delivery on the replacement.
     handoff_from: Option<usize>,
+    /// Identity of the candidate proof currently allowed to commit.
+    handoff_trial: Option<u64>,
+    /// A failed check can retry on traffic once this time passes.
+    handoff_retry_after: Duration,
     /// Per relay index: this pair's end-to-end round trips through the link there. Cleared
     /// whenever that link changes, so samples always describe the current link.
     rtt: Vec<Samples>,
@@ -772,6 +793,8 @@ impl PeerState {
             failed_quic: None,
             active: None,
             handoff_from: None,
+            handoff_trial: None,
+            handoff_retry_after: Duration::ZERO,
             rtt: vec![Samples::default(); relays],
             probing: vec![None; relays],
             spared: vec![0; relays],
@@ -783,11 +806,6 @@ impl PeerState {
             want_relay: false,
             retired: false,
         }
-    }
-
-    /// Release the former slot only on traffic carried by the selected replacement.
-    fn confirm_handoff(&mut self, slot: usize) -> bool {
-        self.active.is_some_and(|(active, _)| active == slot) && self.handoff_from.take().is_some()
     }
 
     /// Forget every link, request, probe and path of a removed registration and make its proof
@@ -1443,8 +1461,13 @@ impl Shared {
 
     /// A carrier removed from the desired list remains usable until its pair has moved.
     fn retiring(&self, index: usize, desired: &[RelaySpec]) -> bool {
-        self.target(index)
-            .is_some_and(|target| !slots::allowed(&target, desired))
+        live(self, index).map_or_else(
+            || {
+                self.target(index)
+                    .is_some_and(|target| !slots::allowed(&target, desired))
+            },
+            |carrier| !carrier.listed(desired),
+        )
     }
 
     /// Monotonic time since this node's relay paths started.
@@ -1528,6 +1551,13 @@ pub struct RelayPaths {
 /// the proof of the move where the data plane can give one.
 type UseDirect = Arc<dyn Fn() -> io::Result<Option<DirectProof>> + Send + Sync>;
 
+/// Builds a fresh tunnel delivery check, or declines when policy disallows it.
+pub type HandoffProbe = Arc<
+    dyn Fn() -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send>>>
+        + Send
+        + Sync,
+>;
+
 /// Every direct address of a peer paired with the callback that moves the engine there.
 type DirectMoves = Vec<(SocketAddr, UseDirect)>;
 
@@ -1594,6 +1624,11 @@ fn direct_moves(
 
 /// The selected data plane's relay callbacks for one configured peer (see `settle`).
 pub trait EndpointUpdater {
+    /// Return the authenticated path check for this peer when the data plane supports one.
+    fn handoff_probe(&self, _peer: &dataplane::Peer) -> Option<HandoffProbe> {
+        None
+    }
+
     /// Return a callback that moves an established session to the peer's shim endpoint,
     /// or resets an unestablished peer to an endpoint-less responder.
     /// # Errors
@@ -1859,15 +1894,7 @@ impl RelayPaths {
             let state = lock(&peer.state);
             state.handoff_from.is_some()
                 || state.active.is_some_and(|(index, _)| {
-                    live(&self.shared, index).is_none_or(|live| {
-                        !desired.iter().any(|spec| {
-                            spec.name == live.target.spec.name
-                                && match live.client {
-                                    Session::Quic(_) => spec.address == live.target.spec.address,
-                                    Session::Tcp(_) => spec.websocket,
-                                }
-                        })
-                    })
+                    live(&self.shared, index).is_none_or(|live| !live.listed(&desired))
                 })
         })
     }
@@ -2005,6 +2032,7 @@ impl RelayPaths {
             active: RwLock::new(None),
             relay_ready: AtomicBool::new(false),
             handing_off: AtomicBool::new(false),
+            handoff_probe: endpoint_updater.handoff_probe(&relayed_peer),
             refreshing_route_mtu: std::sync::atomic::AtomicBool::new(false),
             next_round_ms: AtomicU64::new(0),
             received_us: (0..relays).map(|_| AtomicU64::new(0)).collect(),
@@ -2510,18 +2538,6 @@ fn reconcile_slots(shared: &Shared) -> bool {
     changed
 }
 
-/// Keep the old link until the selected replacement forwards data.
-fn carried(shared: &Shared, peer: &Peer, slot: usize) {
-    if !peer.handing_off.load(Ordering::Acquire) {
-        return;
-    }
-    let mut state = lock(&peer.state);
-    if state.confirm_handoff(slot) {
-        peer.handing_off.store(false, Ordering::Release);
-        shared.slot_changed.notify_one();
-    }
-}
-
 /// Advance the generation when relay state and the published data path select `expected`.
 fn route_generation_for_live(shared: &Shared, peer: &Peer, expected: &Arc<Live>) -> Option<u64> {
     let state = lock(&peer.state);
@@ -2580,7 +2596,6 @@ async fn outbound(shared: Arc<Shared>, peer: Arc<Peer>) {
                 // Only the pair's data starts a round: an idle pair's engine keepalives, which
                 // also pass here, must not wake the probes (D81).
                 if carries_data {
-                    carried(&shared, &peer, live.index);
                     live.note_traffic(shared.now());
                     probe_round(&shared, &peer);
                 }
@@ -2691,12 +2706,12 @@ async fn inbound(shared: Arc<Shared>, live: Arc<Live>) {
             }
             continue;
         }
+        if !handoff::accept(&peer, &live, id) {
+            continue;
+        }
         // A full loopback buffer drops the packet, as a congested path would.
         if peer.socket.try_send(payload).is_ok() {
             shared.counters.received.fetch_add(1, Ordering::Relaxed);
-            if direct_probe::is_traffic(payload) {
-                carried(&shared, &peer, live.index);
-            }
         } else {
             #[cfg(feature = "test-support")]
             shared
@@ -2891,6 +2906,9 @@ enum StandbySwitch {
 fn promote_tcp(shared: &Arc<Shared>, peer: &Arc<Peer>, primary: usize, reason: StandbySwitch) {
     let standby = {
         let mut state = lock(&peer.state);
+        if state.handoff_trial.is_some() {
+            return;
+        }
         let Some(standby) = state.tcp_link(primary) else {
             return;
         };
@@ -2930,7 +2948,7 @@ fn promote_tcp(shared: &Arc<Shared>, peer: &Arc<Peer>, primary: usize, reason: S
 /// round trip if it matches the outstanding probe there, then apply the path rule.
 fn answered(shared: &Arc<Shared>, peer: &Arc<Peer>, index: usize, id: LinkId, token: u64) {
     let now = shared.now();
-    let moved = {
+    let (moved, trial) = {
         let desired = read(&shared.desired);
         let mut state = lock(&peer.state);
         let Some((expected, sent)) = state.probing[index] else {
@@ -2949,34 +2967,23 @@ fn answered(shared: &Arc<Shared>, peer: &Arc<Peer>, index: usize, id: LinkId, to
             .counters
             .probe_answers
             .fetch_add(1, Ordering::Relaxed);
-        let retiring = state
-            .active
-            .filter(|(slot, _)| shared.retiring(*slot, &desired));
-        let candidate = shared
-            .target(index)
-            .is_some_and(|target| slots::allowed(&target, &desired));
-        let moved = if state.handoff_from.is_some() {
-            false
-        } else if let Some((previous, _)) = retiring {
-            if candidate && previous != index {
-                state.handoff_from = Some(previous);
-                peer.handing_off.store(true, Ordering::Release);
-                state.active = Some((index, id));
-                state.selector.install(Some(Path::Relay(index)), now);
-                true
-            } else {
-                false
-            }
-        } else {
-            state.first_measured(now) || state.choose(now)
-        };
+        let retiring = state.handoff_from.or_else(|| {
+            let (slot, _) = state.active?;
+            shared.retiring(slot, &desired).then_some(slot)
+        });
+        let candidate = live(shared, index).is_some_and(|carrier| carrier.listed(&desired));
+        let trial = retiring.filter(|previous| candidate && *previous != index);
+        let moved = retiring.is_none() && (state.first_measured(now) || state.choose(now));
         if moved {
             advance_generation(peer);
         }
-        moved
+        (moved, trial)
     };
     if moved {
         switched(shared, peer);
+    }
+    if let Some(previous) = trial {
+        handoff::start(shared, peer, previous, index, id);
     }
 }
 
@@ -3210,15 +3217,8 @@ async fn settle(shared: &Arc<Shared>, peer: &Arc<Peer>) {
             })
             .or_else(|| state.best_link())
         };
-        if state
-            .handoff_from
-            .is_some_and(|previous| active.is_none_or(|(slot, _)| slot == previous))
-        {
-            state.handoff_from = None;
-            peer.handing_off.store(false, Ordering::Release);
-            shared.slot_changed.notify_one();
-        }
         let changed = state.active != active;
+        handoff::link_changed(shared, peer, &mut state, &desired, active);
         if changed {
             // Route writers hold this lock through the install, so a path change either waits
             // for an older write or advances first and makes that queued result stale.
@@ -3584,18 +3584,6 @@ mod tests {
     use crate::peer_stats::Counters;
     use infraternal_mesh::path_choice::Path;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    /// A packet on the old link cannot release the old carrier during a handoff.
-    #[test]
-    fn only_replacement_data_releases_the_previous_slot() {
-        let mut pair = PeerState::new(2);
-        pair.active = Some((1, LinkId(2)));
-        pair.handoff_from = Some(0);
-        assert!(!pair.confirm_handoff(0));
-        assert_eq!(pair.handoff_from, Some(0));
-        assert!(pair.confirm_handoff(1));
-        assert_eq!(pair.handoff_from, None);
-    }
 
     /// The shim accepts only its engine's datagrams, preserves the relay prefix, and injects
     /// a reply into the same engine socket.

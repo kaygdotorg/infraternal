@@ -6,6 +6,7 @@
 
 use crate::{
     dataplane::Config,
+    direct_monitor_echo::ECHO_MAGIC,
     netlink::{self, Socket},
     policy::model::NodeId,
     wireguard::INTERFACE,
@@ -35,9 +36,6 @@ const CONFIG_BIND: u8 = 1;
 const COPY_METADATA: u8 = 1;
 /// Packet attribute that carries the label set by the sampling rule.
 const ATTR_PREFIX: u16 = 10;
-/// Identify the monitor's echo requests and replies so sampling does not feed itself.
-pub(crate) const ECHO_MAGIC: [u8; 4] = *b"Ifdp";
-
 /// Bounded kernel notifications and the nftables transaction that enables them.
 pub(crate) struct Activity {
     pub(crate) receiver: Arc<Listener>,
