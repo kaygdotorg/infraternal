@@ -77,7 +77,8 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
   const retry = el("button", "ui-btn ui-btn-quiet", "Try again");
   retry.type = "button";
   retry.addEventListener("click", () => { status.textContent = "Loading your secrets…"; retry.hidden = true; source.retry(); }, { signal });
-  const child = (id: string): WindowTarget => ({ section: "secrets", kind: kind === "vaults" ? "items" : "item", ref: id });
+  /** The page a row opens. An item's reference is its vault and its own id, so a row of the items list adds the vault. */
+  const child = (id: string): WindowTarget => kind === "vaults" ? { section: "secrets", kind: "items", ref: id } : { section: "secrets", kind: "item", ref: `${ref}/${id}` };
   const open = (id: string): void => context.open(child(id), "follow");
   const list = createGroupedList({
     label: kind === "vaults" ? "Vaults" : "Secrets in this vault", stage: context.stage,
@@ -85,7 +86,7 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
     onOpen: open, onExit: (direction) => { if (direction === "right" && list.selected) open(list.selected); },
     actions: (id) => {
       const found = kind === "items" ? itemByRef(source, `${ref}/${id}`) : undefined;
-      return [{ id: "open", label: kind === "vaults" ? "Open vault" : "Show details", icon: ICONS.next, run: () => open(kind === "items" ? `${ref}/${id}` : id) },
+      return [{ id: "open", label: kind === "vaults" ? "Open vault" : "Show details", icon: ICONS.next, run: () => open(id) },
         ...(found ? copyActions(found.item, toast) : [])];
     },
   });
