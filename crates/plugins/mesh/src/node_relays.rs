@@ -2021,6 +2021,7 @@ mod tests {
     #[test]
     fn replacing_the_first_relay_start_queues_the_latest_list() {
         let state = Arc::new(Mutex::new(State::default()));
+        let node = NodeId(1);
         let credentials: CredentialSource = Arc::new(|| Err(io::ErrorKind::NotConnected.into()));
         let old = {
             let mut state = lock(&state);
@@ -2030,10 +2031,10 @@ mod tests {
                 addresses: Vec::new(),
                 websocket: false,
             });
+            state.schedule.pairs.insert(node, pair(1, None));
             state
-                .schedule
-                .pairs
-                .insert(NodeId(1), pair(1, Some(Reason::NoHandshake)));
+                .recovery
+                .insert(node, Recovery::new(1, Reason::NoHandshake, false));
             state.begin_paths(credentials.clone()).expect("first start")
         };
         let retiring = Starting {
@@ -2045,6 +2046,7 @@ mod tests {
             state.relays[0].name = "new-relay.internal".to_owned();
             state.request_replacement();
             state.schedule.pairs.clear();
+            state.recovery.clear();
             assert!(!state.matches_start(old.generation, &old.relays));
             state.begin_paths(credentials).expect("replacement start")
         };

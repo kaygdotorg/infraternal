@@ -2048,16 +2048,20 @@ mod tests {
             );
         }
     }
+    /// App grants change set elements and the D235 checks add a fixed rule pair per direction.
     #[test]
     fn rule_count_is_independent_of_membership_and_policy_data_is_in_sets() {
         let mut config = config();
         let rules = render(&config, false);
+        let link_check_directions = if cfg!(feature = "relay") { 2 } else { 0 };
+        let accept_rules = 46 + link_check_directions;
+        let drop_rules = 14 + link_check_directions;
         assert_eq!(
             rules.matches(" accept").count(),
-            46,
-            "the fixed rule set includes proxy listener accepts for IPv4 and IPv6"
+            accept_rules,
+            "the fixed accepts cover both proxy families and both link-check directions"
         );
-        assert_eq!(rules.matches(" drop").count(), 14);
+        assert_eq!(rules.matches(" drop").count(), drop_rules);
         assert_eq!(
             rules
                 .matches("ct state new tcp flags & (fin | syn | rst | ack) != syn drop")
@@ -2072,6 +2076,8 @@ mod tests {
             },
         ]));
         let rules = render(&config, true);
+        assert_eq!(rules.matches(" accept").count(), accept_rules);
+        assert_eq!(rules.matches(" drop").count(), drop_rules);
         assert!(rules.contains("10.254.0.2 . 5432"));
         assert!(rules.starts_with("delete table inet infraternal_mesh\n"));
     }
