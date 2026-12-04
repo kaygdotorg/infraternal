@@ -38,7 +38,7 @@ const LIMIT_MS = 300;
  * Motion that may break the rules, and why. A loop is not an enter or exit: it runs while a state lasts.
  * Matching is `file` plus a text fragment that must appear in the offending declaration or call.
  */
-const ALLOWED: Array<{ file: string; has: string; why: string }> = [
+const ALLOWED: Array<{ file: string; has: string; why: string; within?: string }> = [
   { file: "packages/ui/styles.css", has: "ui-spinner-turn", why: "spinner: a constant-speed turn, linear by nature" },
   { file: "packages/ui/styles.css", has: "ui-mark-spin", why: "busy mark spinner: constant-speed turn" },
   { file: "packages/ui/styles.css", has: "ui-conn-turn", why: "reconnecting spinner: constant-speed turn" },
@@ -59,14 +59,17 @@ const ALLOWED: Array<{ file: string; has: string; why: string }> = [
   // `flip.play` visualDuration is scanned by the spring rule.
   // A phone page's sticky-row hand-off is driven by the scroll position (`animation-timeline: --sh-scroll`), not by time: it has no duration, so no curve
   // can make it start slowly, and `linear` is the only easing that keeps the heading exactly under the finger. Any other would make it lag the scroll.
-  { file: "apps/tracer/shell.css", has: "animation-timing-function: linear", why: "scroll-linked, not timed: the finger's position is the clock, and linear keeps the heading under it" },
+  { file: "apps/tracer/shell.css", has: "animation-timing-function: linear", within: "animation-timeline: --sh-scroll", why: "scroll-linked, not timed: the finger's position is the clock, and linear keeps the heading under it" },
   { file: "apps/tracer/src/canvas/layout/flip.ts", has: "{ duration, easing: css }", why: "duration from flipEasing, checked by its own test and the spring scan" },
   // The windows prototype mock staggers its sections and windows (`delay = index * 45`, `enter(entry, delay)`); each item's
   // own motion is 160-280 ms on EASE_OUT. A stagger offsets items against each other; it is not a slower motion.
   { file: "apps/tracer/src/canvas/mock/windows-proto/canvas.ts", has: "delay, easing: EASE_OUT", why: "stagger offsets in a prototype mock; each item's motion is <= 280 ms" },
 ];
-/** Whether the declaration or call `text` in file `rel` is on the allow-list. */
-const allowed = (rel: string, text: string): boolean => ALLOWED.some((a) => a.file === rel && text.includes(a.has));
+/**
+ * Whether the declaration or call `text` in file `rel` is on the allow-list. An entry with `within` also needs that text on
+ * the same source line (`line`), so a later `linear` longhand elsewhere in the file is still refused.
+ */
+const allowed = (rel: string, text: string, line = ""): boolean => ALLOWED.some((a) => a.file === rel && text.includes(a.has) && (a.within === undefined || line.includes(a.within)));
 
 /** The repository root. */
 const repo = join(import.meta.dir, "../../..");
@@ -319,13 +322,13 @@ function slowEasing(easing: string): boolean {
 }
 
 /** CSS longhands (`transition-duration`, `-delay`, `-timing-function` and the `animation-` ones) in `list`, item by item. */
-function cssLonghands(list: Src[]): Array<{ at: string; rel: string; text: string; kind: string; item: string }> {
-  const out: Array<{ at: string; rel: string; text: string; kind: string; item: string }> = [];
+function cssLonghands(list: Src[]): Array<{ at: string; rel: string; text: string; line: string; kind: string; item: string }> {
+  const out: Array<{ at: string; rel: string; text: string; line: string; kind: string; item: string }> = [];
   for (const f of list) {
     if (!f.rel.endsWith(".css")) continue;
     for (const m of f.text.matchAll(/(?<![-\w])(transition|animation)-(duration|delay|timing-function)\s*:\s*([^;}]+)/g)) {
       const value = m[3]!.replace(/!important/, "").trim();
-      for (const item of splitTop(value)) out.push({ at: `${f.rel}:${lineOf(f.text, m.index!)}`, rel: f.rel, text: `${m[1]}-${m[2]}: ${value}`, kind: m[2]!, item });
+      for (const item of splitTop(value)) out.push({ at: `${f.rel}:${lineOf(f.text, m.index!)}`, rel: f.rel, text: `${m[1]}-${m[2]}: ${value}`, line: f.text.split("\n")[lineOf(f.text, m.index!) - 1]!, kind: m[2]!, item });
     }
   }
   return out;
@@ -361,7 +364,7 @@ function springOffences(list: Src[]): string[] {
 /** CSS transitions and animations of `list` that last too long, delay included (loops are judged separately), longhands too. */
 function cssDurationOffences(list: Src[]): string[] {
   const shorthand = cssMotions(list).filter((m) => !m.loop && m.duration + m.delay > LIMIT_MS && !allowed(m.rel, m.text)).map((m) => `${m.at} ${m.text}`);
-  const longhand = cssLonghands(list).filter((l) => (l.kind === "duration" || l.kind === "delay") && (ms(l.item) ?? 0) > LIMIT_MS && !allowed(l.rel, l.text)).map((l) => `${l.at} ${l.text}`);
+  const longhand = cssLonghands(list).filter((l) => (l.kind === "duration" || l.kind === "delay") && (ms(l.item) ?? 0) > LIMIT_MS && !allowed(l.rel, l.text, l.line)).map((l) => `${l.at} ${l.text}`);
   return [...shorthand, ...new Set(longhand)];
 }
 
@@ -374,7 +377,7 @@ function cssSlowOffences(list: Src[]): string[] {
     /^ease-in/.test(m.easing) || (/cubic-bezier/.test(m.easing) && slowStart(m.easing))
     || (MOVING.test(m.property) || m.property === "animation") && (m.easing === "ease" || m.easing === "linear")
   )).map((m) => `${m.at} ${m.text}`);
-  const longhand = cssLonghands(list).filter((l) => l.kind === "timing-function" && slowEasing(l.item) && !allowed(l.rel, l.text)).map((l) => `${l.at} ${l.text}`);
+  const longhand = cssLonghands(list).filter((l) => l.kind === "timing-function" && slowEasing(l.item) && !allowed(l.rel, l.text, l.line)).map((l) => `${l.at} ${l.text}`);
   return [...shorthand, ...new Set(longhand)];
 }
 

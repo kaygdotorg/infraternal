@@ -18,8 +18,8 @@ async function open(page: Page, width: number, hash: string): Promise<void> {
   await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
   await page.goto(`/?mock=1&proto=product&fresh=1&theme=ink${hash}`);
   await expect(page.locator(".sh-root[data-phone] .sh-column > .ui-window:visible").first()).toBeVisible({ timeout: 15_000 });
-  // The page's body loads in its own chunk: until its loading line is gone there is little to scroll, so a scroll-linked check would read a short page.
-  await page.waitForFunction(() => ![...document.querySelectorAll(".sh-root[data-phone] .sh-content")].some((el) => el.getClientRects().length && /Loading/.test(el.textContent ?? "")));
+  // The page's body loads in its own chunk: until its loading line (a status line that says "Loading …") is gone there is little to scroll, so a scroll-linked check would read a short page.
+  await page.waitForFunction(() => ![...document.querySelectorAll(".sh-root[data-phone] .sh-content [role='status']")].some((el) => el.getClientRects().length && /^Loading [^.]*…$/.test(el.textContent ?? "")));
   await page.evaluate(() => document.fonts.ready.then(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))));
 }
 
