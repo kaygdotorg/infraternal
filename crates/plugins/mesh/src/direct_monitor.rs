@@ -200,7 +200,7 @@ async fn watch(
                             }
                         }
                     }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(error) => {
                         echo = None;
                         pending.clear();

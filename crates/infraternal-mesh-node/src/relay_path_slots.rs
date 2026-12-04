@@ -56,60 +56,6 @@ fn targets(relays: &[RelaySpec], fallback: bool) -> Vec<Target> {
     targets
 }
 
-#[cfg(test)]
-mod tests {
-    //! Slot changes keep live carriers and wait for capacity.
-
-    use super::*;
-
-    /// A test relay has a loopback address and one QUIC carrier.
-    fn relay(name: &str, port: u16) -> RelaySpec {
-        RelaySpec {
-            address: Some((std::net::Ipv4Addr::LOCALHOST, port).into()),
-            websocket: false,
-            name: name.into(),
-        }
-    }
-
-    /// A replacement with the same identity reuses its existing slot and address.
-    #[test]
-    fn same_relay_reuses_the_live_carrier() {
-        let old = relay("old", 1);
-        let new = relay("old", 2);
-        let current: Vec<_> = initial(&[old], true)
-            .iter()
-            .map(|slot| slot.borrow().clone())
-            .collect();
-        assert_eq!(
-            reconcile(&current, &[new], &[true, false, false, false], true),
-            current
-        );
-    }
-
-    /// Even a completely different list waits when all four carriers still carry pairs.
-    #[test]
-    fn a_candidate_waits_until_a_carrier_is_unprotected() {
-        let old = [relay("a", 1), relay("b", 2), relay("c", 3), relay("d", 4)];
-        let new = relay("e", 5);
-        let current: Vec<_> = initial(&old, true)
-            .iter()
-            .map(|slot| slot.borrow().clone())
-            .collect();
-        assert_eq!(
-            reconcile(&current, std::slice::from_ref(&new), &[true; 4], true),
-            current
-        );
-        let next = reconcile(&current, &[new], &[true, false, true, true], true);
-        assert_eq!(next.len(), MAX_CONNECTED_RELAYS);
-        assert_eq!(next[0], current[0]);
-        assert_eq!(
-            next[1].as_ref().map(|target| target.spec.name.as_str()),
-            Some("e")
-        );
-        assert_eq!(&next[2..], &current[2..]);
-    }
-}
-
 /// Read whether an occupied slot is still allowed by the desired list.
 pub(super) fn allowed(target: &Target, desired: &[RelaySpec]) -> bool {
     desired.iter().any(|relay| {
@@ -169,4 +115,58 @@ pub(super) fn reconcile(
         mapped.push(index);
     }
     current
+}
+
+#[cfg(test)]
+mod tests {
+    //! Slot changes keep live carriers and wait for capacity.
+
+    use super::*;
+
+    /// A test relay has a loopback address and one QUIC carrier.
+    fn relay(name: &str, port: u16) -> RelaySpec {
+        RelaySpec {
+            address: Some((std::net::Ipv4Addr::LOCALHOST, port).into()),
+            websocket: false,
+            name: name.into(),
+        }
+    }
+
+    /// A replacement with the same identity reuses its existing slot and address.
+    #[test]
+    fn same_relay_reuses_the_live_carrier() {
+        let old = relay("old", 1);
+        let new = relay("old", 2);
+        let current: Vec<_> = initial(&[old], true)
+            .iter()
+            .map(|slot| slot.borrow().clone())
+            .collect();
+        assert_eq!(
+            reconcile(&current, &[new], &[true, false, false, false], true),
+            current
+        );
+    }
+
+    /// Even a completely different list waits when all four carriers still carry pairs.
+    #[test]
+    fn a_candidate_waits_until_a_carrier_is_unprotected() {
+        let old = [relay("a", 1), relay("b", 2), relay("c", 3), relay("d", 4)];
+        let new = relay("e", 5);
+        let current: Vec<_> = initial(&old, true)
+            .iter()
+            .map(|slot| slot.borrow().clone())
+            .collect();
+        assert_eq!(
+            reconcile(&current, std::slice::from_ref(&new), &[true; 4], true),
+            current
+        );
+        let next = reconcile(&current, &[new], &[true, false, true, true], true);
+        assert_eq!(next.len(), MAX_CONNECTED_RELAYS);
+        assert_eq!(next[0], current[0]);
+        assert_eq!(
+            next[1].as_ref().map(|target| target.spec.name.as_str()),
+            Some("e")
+        );
+        assert_eq!(&next[2..], &current[2..]);
+    }
 }
