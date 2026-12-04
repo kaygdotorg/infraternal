@@ -389,17 +389,29 @@ fn real_shell_reconnect_resize_and_delivered_exit() {
 /// Force the old size back between a viewer resize and the program's next output.
 #[test]
 fn viewer_resize_is_reapplied_once_after_a_program_overwrite() {
-    exercise_viewer_resize_overwrite(false);
+    exercise_viewer_resize_overwrite(0);
 }
 
 /// A batch at the requested size can reach the viewer before the stale write.
 #[test]
 fn viewer_resize_survives_output_before_the_program_overwrite() {
-    exercise_viewer_resize_overwrite(true);
+    exercise_viewer_resize_overwrite(1);
+}
+
+/// Two matching batches precede the stale write in the J1777 reproducer.
+#[test]
+fn viewer_resize_survives_two_matching_output_batches() {
+    exercise_viewer_resize_overwrite(2);
+}
+
+/// A long stream at the selected geometry can still be followed by a stale write.
+#[test]
+fn viewer_resize_survives_many_matching_output_batches() {
+    exercise_viewer_resize_overwrite(32);
 }
 
 /// Order the shell's writes and the viewer's reads with markers in the PTY stream.
-fn exercise_viewer_resize_overwrite(early_output: bool) {
+fn exercise_viewer_resize_overwrite(matching_batches: usize) {
     let mut session = Session::new(8 * 1024 * 1024, false);
     let mut peer = session.attach(0);
     let mut seq = 0;
@@ -413,12 +425,13 @@ stty -echo
 old=$(stty size)
 set -- $old
 printf "resize-%s\n" ready
-read -r ordering
+read -r remaining
 selected=$(stty size)
-if [ "$ordering" = early ]; then
+while [ "$remaining" -gt 0 ]; do
     printf "early-size=%s\n" "$selected"
     read -r _
-fi
+    remaining=$((remaining - 1))
+done
 stty rows "$1" cols "$2"
 printf "selected=%s overwritten=%s\n" "$selected" "$(stty size)"
 read -r _
@@ -444,13 +457,12 @@ stty echo
         },
     );
     // The input is processed after Resize on this same connection.
-    let release = if early_output {
-        b"early\n".as_slice()
-    } else {
-        b"\n"
-    };
-    send(&mut peer, Frame::Input(release.to_vec()));
-    if early_output {
+    send(
+        &mut peer,
+        Frame::Input(format!("{matching_batches}\n").into_bytes()),
+    );
+    // Seeing each marker before releasing the next write forces separate PTY batches.
+    for _ in 0..matching_batches {
         until(&mut peer, &mut seq, b"early-size=31 91\r\n");
         send(&mut peer, Frame::Input(b"\n".to_vec()));
     }
@@ -463,8 +475,9 @@ stty echo
 
     send(&mut peer, Frame::Input(b"\n".to_vec()));
     let recovered = until(&mut peer, &mut seq, b"second-overwrite\r\n");
+    let recovered = String::from_utf8_lossy(&recovered);
     assert!(
-        String::from_utf8_lossy(&recovered).contains("recovered=31 91\r\n"),
+        recovered.contains("recovered=31 91\r\n"),
         "the next output must restore the viewer size: {recovered:?}"
     );
 

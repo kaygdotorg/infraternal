@@ -173,15 +173,6 @@ pub(super) fn protect_login_process_at(path: &std::path::Path) -> io::Result<()>
     Ok(())
 }
 
-/// The applied size and whether one matching output batch may pass before the last check.
-#[derive(Clone, Copy)]
-pub(crate) struct ResizeCheck {
-    /// The requested terminal size, including pixels.
-    size: Winsize,
-    /// An earlier batch may contain queued bytes or echo from before the stale write.
-    check_again_on_match: bool,
-}
-
 /// Own the terminal master and its supervised child for one interactive session.
 pub struct Pty {
     pub master: File,
@@ -192,8 +183,8 @@ pub struct Pty {
     pub(crate) session_label: crate::process_label::LabelSampler,
     /// At most one fixed capability reply, tied to the foreground group.
     pub(crate) capability_reply: Option<nix::unistd::Pid>,
-    /// The latest applied size to verify when the next PTY output arrives.
-    pub(crate) resize_check: Option<ResizeCheck>,
+    /// The latest applied size whose single corrective write has yet to be used.
+    pub(crate) resize_check: Option<Winsize>,
 }
 
 /// Publish a staged directory without replacing even an empty destination.
@@ -832,7 +823,7 @@ impl Pty {
             resize_check: None,
         })
     }
-    /// Set the kernel size and arm a readback on output, with one extra check after a match.
+    /// Set the kernel size and give this resize one corrective write on future output.
     pub fn resize(&mut self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> io::Result<()> {
         let size = Winsize {
             ws_col: cols,
@@ -841,48 +832,38 @@ impl Pty {
             ws_ypixel: px_h,
         };
         self.set_window_size(size)?;
-        self.resize_check = Some(ResizeCheck {
-            size,
-            check_again_on_match: true,
-        });
+        self.resize_check = Some(size);
         Ok(())
     }
 
-    /// Restore a size the program overwrote while it was preparing its next output.
-    /// A matching first batch may precede the stale write. Read the size at
-    /// most twice and stop after any corrective write or failed read.
+    /// Check the latest resize when a nonempty PTY output batch arrives.
+    /// Matching output can precede the stale write. The kernel size read
+    /// tells us the current size but gives no acknowledgment from the program.
     #[inline]
     pub(crate) fn check_resize_after_output(&mut self) {
-        if let Some(check) = self.resize_check {
-            self.resize_check = None;
-            self.reapply_overwritten_size(check);
+        if let Some(expected) = self.resize_check {
+            self.reapply_overwritten_size(expected);
         }
     }
 
-    /// Restore a mismatch once, or keep one check armed after an early match.
+    /// Keep the repair armed until a mismatch uses it or a new resize replaces it.
     #[cold]
-    fn reapply_overwritten_size(&mut self, check: ResizeCheck) {
-        let Ok(actual) = window_size(self.master.as_fd()) else {
-            return;
-        };
-        let expected = check.size;
-        if (
-            actual.ws_col,
-            actual.ws_row,
-            actual.ws_xpixel,
-            actual.ws_ypixel,
-        ) != (
-            expected.ws_col,
-            expected.ws_row,
-            expected.ws_xpixel,
-            expected.ws_ypixel,
-        ) {
+    fn reapply_overwritten_size(&mut self, expected: Winsize) {
+        if let Ok(actual) = window_size(self.master.as_fd())
+            && (
+                actual.ws_col,
+                actual.ws_row,
+                actual.ws_xpixel,
+                actual.ws_ypixel,
+            ) != (
+                expected.ws_col,
+                expected.ws_row,
+                expected.ws_xpixel,
+                expected.ws_ypixel,
+            )
+        {
+            self.resize_check = None;
             let _ = self.set_window_size(expected);
-        } else if check.check_again_on_match {
-            self.resize_check = Some(ResizeCheck {
-                check_again_on_match: false,
-                ..check
-            });
         }
     }
 
