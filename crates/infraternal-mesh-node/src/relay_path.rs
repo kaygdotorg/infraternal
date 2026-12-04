@@ -2415,42 +2415,8 @@ async fn watch_slots(shared: Arc<Shared>) {
     let mut reported = 0;
     loop {
         shared.slot_changed.notified().await;
-        let desired = read(&shared.desired);
-        let peers = read(&shared.peers);
-        let mut states: Vec<_> = peers.values().map(|peer| lock(&peer.state)).collect();
-        let mut protected = [false; MAX_CONNECTED_RELAYS];
-        for state in &states {
-            if let Some((slot, _)) = state.active {
-                protected[slot] = true;
-            }
-            if let Some(slot) = state.handoff_from {
-                protected[slot] = true;
-            }
-        }
-        let current: Vec<_> = shared
-            .relays
-            .iter()
-            .map(|slot| slot.borrow().clone())
-            .collect();
-        let next = slots::reconcile(&current, &desired, &protected, shared.fallback.is_some());
-        let standbys: Arc<[Option<usize>]> = next
-            .iter()
-            .map(|target| target.as_ref().and_then(|target| target.standby_for))
-            .collect();
-        for state in &mut states {
-            state.standby_for = standbys.clone();
-        }
-        let mut changed = false;
-        for ((slot, previous), target) in shared.relays.iter().zip(current).zip(next) {
-            if previous != target {
-                slot.send_replace(target);
-                changed = true;
-            }
-        }
+        let changed = reconcile_slots(&shared);
         let revision = shared.list_revision.load(Ordering::Acquire);
-        drop(states);
-        drop(peers);
-        drop(desired);
         if changed || revision != reported {
             reported = revision;
             if shared.events.send(Event::CarriersChanged).await.is_err() {
@@ -2458,6 +2424,43 @@ async fn watch_slots(shared: Arc<Shared>) {
             }
         }
     }
+}
+
+/// Update slot targets while the pair states that protect their carriers are locked.
+fn reconcile_slots(shared: &Shared) -> bool {
+    let desired = read(&shared.desired);
+    let peers = read(&shared.peers);
+    let mut states: Vec<_> = peers.values().map(|peer| lock(&peer.state)).collect();
+    let mut protected = [false; MAX_CONNECTED_RELAYS];
+    for state in &states {
+        if let Some((slot, _)) = state.active {
+            protected[slot] = true;
+        }
+        if let Some(slot) = state.handoff_from {
+            protected[slot] = true;
+        }
+    }
+    let current: Vec<_> = shared
+        .relays
+        .iter()
+        .map(|slot| slot.borrow().clone())
+        .collect();
+    let next = slots::reconcile(&current, &desired, &protected, shared.fallback.is_some());
+    let standbys: Arc<[Option<usize>]> = next
+        .iter()
+        .map(|target| target.as_ref().and_then(|target| target.standby_for))
+        .collect();
+    for state in &mut states {
+        state.standby_for = standbys.clone();
+    }
+    let mut changed = false;
+    for ((slot, previous), target) in shared.relays.iter().zip(current).zip(next) {
+        if previous != target {
+            slot.send_replace(target);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Keep the old link until the selected replacement forwards data.
