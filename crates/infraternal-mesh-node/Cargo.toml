@@ -39,6 +39,7 @@ nix = { version = "0.32", default-features = false, features = ["fs", "user"], o
 ipnetwork = { version = "0.21.1", optional = true }
 
 [dev-dependencies]
+infraternal-plugin-api = { workspace = true, features = ["test-resolver"] }
 nix = { version = "0.32", default-features = false, features = ["time"] }
 tokio = { version = "1", default-features = false, features = ["macros", "net", "rt-multi-thread", "test-util"] }
 

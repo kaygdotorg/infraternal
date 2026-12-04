@@ -162,23 +162,31 @@ static LATE: LazyLock<LateAnswers> = LazyLock::new(LateAnswers::default);
 /// The name has no address, or [`LOOKUP_TIMEOUT`] passed. Must run inside a Tokio
 /// runtime.
 pub async fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
-    lookup_name(host, port, bypass::is_bypassed(host)).await
+    lookup_name(host, port, bypass::is_bypassed(host), false).await
 }
 
 /// Resolves a configured relay or server endpoint using the host's protected lookup path.
 /// # Errors
 /// The name has no address, has no safe upstream scope, or exceeds its lookup budget.
 pub async fn lookup_protected(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
-    lookup_name(host, port, true).await
+    lookup_name(host, port, true, false).await
+}
+
+/// Resolve through the protected path without joining an older in-flight native answer.
+/// When the bounded native workers are all busy, the caller can retry its dial.
+/// # Errors
+/// Reports an unavailable address, unsafe scope, exhausted budget, or lookup timeout.
+pub async fn lookup_protected_fresh(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    lookup_name(host, port, true, true).await
 }
 
 /// Uses the same address-family race for the native and protected lookup paths.
-async fn lookup_name(host: &str, port: u16, protected: bool) -> Answer {
+async fn lookup_name(host: &str, port: u16, protected: bool, fresh: bool) -> Answer {
     if let Some(literal) = literal(host, port) {
         return Ok(vec![literal]);
     }
     let name = host.to_owned();
-    let ask = move |which| blocking(name.clone(), port, which, protected);
+    let ask = move |which| blocking(name.clone(), port, which, protected, fresh);
     let timeout = if protected && cfg!(any(target_os = "linux", target_os = "macos")) {
         Duration::from_millis(1500)
     } else {
@@ -236,8 +244,14 @@ pub async fn connect(
                 // Unheard once the dial has ended, which is fine.
                 let _ = answered
                     .send(
-                        blocking(name.clone(), port, Some(family), bypass::is_bypassed(&name))
-                            .await,
+                        blocking(
+                            name.clone(),
+                            port,
+                            Some(family),
+                            bypass::is_bypassed(&name),
+                            false,
+                        )
+                        .await,
                     )
                     .await;
             });
@@ -317,7 +331,7 @@ fn literal(host: &str, port: u16) -> Option<SocketAddr> {
 
 /// Ask the system resolver one question, on Tokio's blocking threads. A recent one
 /// under way is joined, not asked again.
-async fn blocking(host: String, port: u16, which: Which, protected: bool) -> Answer {
+async fn blocking(host: String, port: u16, which: Which, protected: bool, fresh: bool) -> Answer {
     if protected && cfg!(target_os = "macos") {
         if which.is_none() {
             return Ok(Vec::new());
@@ -335,7 +349,9 @@ async fn blocking(host: String, port: u16, which: Which, protected: bool) -> Ans
         .map_err(io::Error::other)?;
     }
     let key = (host.clone(), port, which);
-    ASKING.join(key, move || system(&host, port, which)).await
+    ASKING
+        .join(key, fresh, move || system(&host, port, which))
+        .await
 }
 
 /// What a joined question gets: the answer, or the failure's kind and message.
@@ -411,13 +427,22 @@ impl SingleFlight {
     /// The answer of the question `key`: of the newest thread asking it, if that one is
     /// recent or no further thread is allowed, or else of `work`, run on a new blocking
     /// thread.
-    async fn join(&self, key: Question, work: impl FnOnce() -> Answer + Send + 'static) -> Answer {
+    async fn join(
+        &self,
+        key: Question,
+        fresh: bool,
+        work: impl FnOnce() -> Answer + Send + 'static,
+    ) -> Answer {
         let mut answer = {
             let mut questions = self.lock();
             let under_way = questions.entry(key.clone()).or_default();
             let full = under_way.len() >= THREADS_PER_QUESTION;
+            if fresh && full {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             let joined = under_way
                 .last()
+                .filter(|_| !fresh)
                 .filter(|newest| full || newest.began.elapsed() < self.join_for)
                 .map(|newest| newest.answer.clone());
             if let Some(joined) = joined {
