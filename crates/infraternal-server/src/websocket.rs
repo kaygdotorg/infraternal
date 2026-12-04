@@ -3920,8 +3920,16 @@ where
             RuleRead::Withdrawn => {
                 // A shell that is already gone is told as gone by its own Closed
                 // path (4404): access it can no longer reach is not "access ended".
-                if session_gone(&state.pool, user_id, &session).await? {
-                    continue;
+                // A row that cannot be read decides nothing: the stream stays and
+                // the whole decision (verdict and row) is made again, never the
+                // socket ended for a database that was briefly busy.
+                match session_gone(&state.pool, user_id, &session).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(()) => {
+                        pending = true;
+                        continue;
+                    }
                 }
             }
             // A verdict that could not be read cuts nothing and stays owed.

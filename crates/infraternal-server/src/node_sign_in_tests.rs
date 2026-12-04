@@ -526,6 +526,114 @@ async fn the_engine_has_one_timer_and_none_when_idle() {
     );
 }
 
+/// A renewal's wake is the date it can be claimed, never earlier: a stored renewal
+/// date at the issue time (a short signed certificate or a short sign-in) must not
+/// make the engine wake again and again for work the claim will not yet give it.
+#[tokio::test]
+async fn an_early_renewal_date_wakes_the_engine_only_when_a_claim_can_succeed() {
+    let world = World::new().await;
+    world.sign_in("early", 9_000_000_000).await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world
+        .permit("early", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    let created: i64 = sqlx::query_scalar("SELECT created_at FROM node_authorizations")
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+    // The renewal date is the issue time itself: due the moment it was issued.
+    sqlx::query("UPDATE node_authorizations SET renew_at=created_at")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let eligible = created
+        + i64::try_from(node_permission::MAX_LIFETIME + node_permission::CLOCK_SKEW).unwrap();
+    let wake = world.ends.next_wake().await.unwrap().unwrap();
+    assert!(
+        i64::try_from(wake).unwrap() >= eligible.min(9_000_000_000),
+        "woke at {wake}, before a claim can succeed at {eligible}"
+    );
+}
+
+/// The signer's last look: a renewal claimed under a revision is dropped when a
+/// newer revision commits, when its sign-in ends, or when a newer generation takes
+/// its place, before anything is signed.
+#[tokio::test]
+async fn a_claimed_renewal_is_dropped_when_authority_changed_before_signing() {
+    let world = World::new().await;
+    let now = 2_000_000;
+    let day = 86_400;
+    world
+        .sign_in("s", i64::try_from(now + 30 * day).unwrap())
+        .await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world
+        .permit("s", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    sqlx::query("UPDATE node_authorizations SET stream_until=?, renew_at=?")
+        .bind(i64::try_from(now + day / 2).unwrap())
+        .bind(i64::try_from(now).unwrap())
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let revision = world.ends.revision().await.unwrap();
+    let due = world
+        .ends
+        .claim_renewals(now, 64, now + 100 * day, revision)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    let renewal = &due[0];
+    assert_eq!(renewal.revision, revision);
+    assert!(
+        world.ends.still_current(renewal, now).await,
+        "nothing changed"
+    );
+    // A newer generation replaces the one the claim named.
+    world
+        .permit("s", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    assert!(
+        !world.ends.still_current(renewal, now).await,
+        "a newer generation"
+    );
+    // A committed rule revision the claim has not seen.
+    let again = world
+        .ends
+        .claim_renewals(
+            now + 4_000,
+            64,
+            now + 100 * day,
+            world.ends.revision().await.unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.len(), 1);
+    let mut connection = world.pool.acquire().await.unwrap();
+    bump_rules(&mut connection).await.unwrap();
+    drop(connection);
+    assert!(
+        !world.ends.still_current(&again[0], now + 4_000).await,
+        "a newer revision"
+    );
+    // The sign-in ends.
+    let renewed = Renewal {
+        revision: world.ends.revision().await.unwrap(),
+        ..again[0].clone()
+    };
+    assert!(world.ends.still_current(&renewed, now + 4_000).await);
+    sqlx::query("DELETE FROM sessions WHERE token_hash='s'")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    assert!(
+        !world.ends.still_current(&renewed, now + 4_000).await,
+        "signed out"
+    );
+}
+
 /// A node that never answers delays no other: the second node is told while the
 /// first is still being tried, and the first end stays pending.
 #[tokio::test]

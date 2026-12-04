@@ -148,6 +148,9 @@ pub(crate) struct Renewal {
     /// The person's login access as the permission recorded it; the signed renewal
     /// names it so the node binds the renewal to the same terminal and account.
     pub(crate) grant: LoginGrant,
+    /// The rule revision the claim was made under; the signer checks that it is
+    /// still the committed one just before it signs ([`NodeEnds::still_current`]).
+    pub(crate) revision: i64,
 }
 /// Sends a renewal; the end the node accepted, or `None` when it did not (a cut
 /// refuses it, an unreachable node fails it).
@@ -842,11 +845,18 @@ impl NodeEnds {
                SELECT MIN(due_at) AS at FROM node_ends \
                UNION ALL SELECT MIN(s.expires) FROM sessions s \
                  WHERE s.token_hash IN (SELECT session_hash FROM node_authorizations) \
-               UNION ALL SELECT MIN(renew_at) FROM node_authorizations \
+               UNION ALL SELECT MIN(MAX(renew_at, created_at+?2)) FROM node_authorizations \
                UNION ALL SELECT MIN(a.created_at)+?1 FROM node_authorizations a \
                  WHERE NOT EXISTS(SELECT 1 FROM terminal_sessions t WHERE t.id=a.session))",
         )
         .bind(i64::try_from(ORPHAN_GRACE).map_err(|_| ())?)
+        // A renewal is claimable only once its permission can no longer be
+        // presented, so the engine sleeps until then, never to a date it cannot
+        // act on (that would wake it again and again with no work).
+        .bind(
+            i64::try_from(node_permission::MAX_LIFETIME + node_permission::CLOCK_SKEW)
+                .map_err(|_| ())?,
+        )
         .fetch_one(pool)
         .await
         .map_err(|_| ())?;
@@ -945,11 +955,41 @@ impl NodeEnds {
                     generation: row.get("generation"),
                     until,
                     grant,
+                    revision,
                 });
             }
         }
         tx.commit().await.map_err(|_| ())?;
         Ok(due)
+    }
+
+    /// Whether `renewal` still rests on current authority: the revision it was
+    /// claimed under is still the committed one, its sign-in's session still lives
+    /// unlocked, and the generation it names is still the one held. Asked by the
+    /// signer immediately before it signs, so a renewal that waited for a send slot
+    /// or a host connection while a rule or a sign-out changed is dropped, not sent.
+    /// An unreadable record answers no: nothing is extended on a guess.
+    pub(crate) async fn still_current(&self, renewal: &Renewal, now: u64) -> bool {
+        let Ok(pool) = self.pool() else { return false };
+        let Ok(at) = i64::try_from(now) else {
+            return false;
+        };
+        sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM node_authorizations a \
+               JOIN sessions s ON s.token_hash=a.session_hash AND s.user_id=a.person \
+                 AND s.unlocked=1 AND s.expires>?1 \
+               JOIN node_rule_state r ON r.singleton=1 AND r.revision=?2 \
+             WHERE a.sign_in=?3 AND a.session=?4 AND a.host=?5 AND a.generation=?6",
+        )
+        .bind(at)
+        .bind(renewal.revision)
+        .bind(renewal.sign_in.as_bytes().as_slice())
+        .bind(renewal.session.as_bytes().as_slice())
+        .bind(renewal.host.as_bytes().as_slice())
+        .bind(renewal.generation)
+        .fetch_optional(pool)
+        .await
+        .is_ok_and(|row| row.is_some())
     }
 
     /// Record the outcome of a renewal: the end the node accepted is stored and the
@@ -1153,6 +1193,18 @@ pub(crate) fn renewer(hosts: crate::remote_runtime::RemoteHosts) -> Renewer {
         let hosts = hosts.clone();
         Box::pin(async move {
             let actor = hosts.actor(renewal.host).await?;
+            // The last look before signing: the claim was made earlier, and a send
+            // slot and the host connection may have been waited for since. A rule
+            // revision, sign-out or newer generation in between drops this renewal;
+            // it is claimed again later if it still stands.
+            if !hosts
+                .grant_keys()
+                .ends()
+                .still_current(&renewal, unix_now())
+                .await
+            {
+                return None;
+            }
             // The coordinator signs the renewal with the grant key: the node moves
             // nothing on the control channel's word alone (D432).
             let issued_at = unix_now();

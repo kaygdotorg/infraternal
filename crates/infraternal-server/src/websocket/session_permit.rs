@@ -161,6 +161,17 @@ pub(super) async fn permit(
         .map_err(|_| unavailable())?;
         #[cfg(not(feature = "ssh"))]
         let account = None;
+        // A new shell with no named account runs as the node's execution account,
+        // whose name only the node knows. The coordinator's record must hold the
+        // account the shell really runs as, or a later rule that still allows that
+        // account could cut it (an unknown account needs any-account). Until a
+        // trusted report from the node binds the resolved account to the
+        // generation, a direct open without a known account is therefore asked of
+        // the server route, which records the node's reported account; only an
+        // any-account grant, which allows every account, opens it directly.
+        if account.is_none() && !login.any_account {
+            return Err(unavailable());
+        }
         shell_account.clone_from(&account);
         Grant::TerminalOpen {
             session: Uuid::new_v4(),
