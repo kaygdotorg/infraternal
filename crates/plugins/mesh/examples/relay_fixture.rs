@@ -125,6 +125,7 @@ fn certs() {
     say(json!({"ca": ca.pem(), "hosts": hosts, "relays": relays}));
 }
 
+/// Serve a fixture relay and report its link and forwarding counters on request.
 async fn relay() {
     #[derive(Deserialize)]
     struct Config {
