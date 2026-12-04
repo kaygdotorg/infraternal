@@ -123,7 +123,7 @@ struct SyncState {
     dirty_since: Option<Instant>,
     /// Stop accepting requests after a disk error. Reopening checks the file again.
     failed: bool,
-    /// Flush pending writes before stopping after a graceful close.
+    /// Ask the detached worker to flush pending writes and stop on close.
     closed: bool,
 }
 
@@ -172,28 +172,31 @@ impl AuditSync {
         Ok(Self { state })
     }
 
-    /// Refuse to append after the sync worker reports a disk error.
-    fn healthy(&self) -> io::Result<MutexGuard<'_, SyncState>> {
-        let state = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.failed {
-            return Err(io::Error::other("proxy audit disk sync failed"));
-        }
-        Ok(state)
+    /// Return the worker state for checking admission or scheduling a sync.
+    fn state(&self) -> MutexGuard<'_, SyncState> {
+        self.state.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Schedule the newly appended bytes for the next group.
-    fn written(&self) -> io::Result<()> {
-        let mut state = self.healthy()?;
-        if state.dirty_since.is_none() {
+    /// Refuse new work after the sync worker reports a disk error.
+    fn check_admission(&self) -> io::Result<()> {
+        if self.state().failed {
+            return Err(io::Error::other("proxy audit disk sync failed"));
+        }
+        Ok(())
+    }
+
+    /// Schedule the newly appended bytes while the worker can still sync them.
+    fn written(&self) {
+        let mut state = self.state();
+        if !state.failed && state.dirty_since.is_none() {
             state.dirty_since = Some(Instant::now());
             self.state.1.notify_one();
         }
-        Ok(())
     }
 }
 
 impl Drop for AuditSync {
-    /// Let the worker finish without blocking the async runtime on a disk barrier.
+    /// Request a best-effort flush. The worker is detached and process exit can cut it short.
     fn drop(&mut self) {
         self.state
             .0
@@ -207,15 +210,37 @@ impl Drop for AuditSync {
 impl Audit {
     /// Open a new or previous log in the operator's private state directory.
     fn open(path: PathBuf) -> io::Result<Self> {
+        let mut file = Self::open_file(&path, true)?;
+        let directory = path
+            .parent()
+            .ok_or_else(|| io::Error::other("missing audit directory"))?;
+        File::open(directory)?.sync_all()?;
+        let disk = file.try_clone()?;
+        {
+            let _guard = Self::lock_disk(&file, FlockArg::LockExclusive)?;
+            // A process may have died before it could finish its last row.
+            // Keep the complete prefix. Recovery never retries an upstream action.
+            Self::repair_tail(&mut file)?;
+        }
+        file.sync_data()?;
+        Ok(Self {
+            path,
+            file: Mutex::new(file),
+            sync: AuditSync::start(move || disk.sync_data())?,
+        })
+    }
+
+    /// Check the opened file before using it. A read never creates or repairs the log.
+    fn open_file(path: &std::path::Path, writer: bool) -> io::Result<File> {
         #[cfg(unix)]
         use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
         let mut options = OpenOptions::new();
-        options.read(true).append(true).create(true);
+        options.read(true).append(writer).create(writer);
         #[cfg(unix)]
         options
             .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
-        let mut file = options.open(&path)?;
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK);
+        let file = options.open(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(io::Error::other("proxy audit path is not a file"));
@@ -227,36 +252,27 @@ impl Audit {
         {
             return Err(io::Error::other("proxy audit file is not private"));
         }
-        let directory = path
-            .parent()
-            .ok_or_else(|| io::Error::other("missing audit directory"))?;
-        File::open(directory)?.sync_all()?;
-        let disk = file.try_clone()?;
-        {
-            let _guard = Self::lock_disk(&file, FlockArg::LockExclusive)?;
-            // A process may have died before it could finish its last row.
-            // Keep the complete prefix. Recovery never retries an upstream action.
-            Self::repair_tail(&mut file)?;
-            file.sync_data()?;
-        }
-        Ok(Self {
-            path,
-            file: Mutex::new(file),
-            sync: AuditSync::start(move || disk.sync_data())?,
-        })
+        Ok(file)
     }
 
-    /// Hand a complete row to the kernel before admitting a request or returning a reply.
+    /// Hand a complete row to the kernel, checking sync health for new requests.
     fn record(&self, row: &AuditRow) -> io::Result<()> {
-        drop(self.sync.healthy()?);
-        self.append(row)?;
-        self.sync.written()
+        self.append(row, true)?;
+        self.sync.written();
+        Ok(())
+    }
+
+    /// Preserve the outcome of an admitted request even if disk sync failed.
+    fn record_admitted(&self, row: &AuditRow) -> io::Result<()> {
+        self.append(row, false)?;
+        self.sync.written();
+        Ok(())
     }
 
     /// Keep the stronger disk barrier for an operator's local vault policy change.
     #[cfg(target_os = "linux")]
     fn record_durable(&self, row: &AuditRow) -> io::Result<()> {
-        self.append(row)?;
+        self.append(row, false)?;
         self.file
             .lock()
             .map_err(|_| io::Error::other("proxy audit unavailable"))?
@@ -264,7 +280,7 @@ impl Audit {
     }
 
     /// Append one row. Roll back a partial write before a later row can follow it.
-    fn append(&self, row: &AuditRow) -> io::Result<()> {
+    fn append(&self, row: &AuditRow, check_admission: bool) -> io::Result<()> {
         let mut data = serde_json::to_vec(row)?;
         data.push(b'\n');
         let mut file = self
@@ -272,6 +288,9 @@ impl Audit {
             .lock()
             .map_err(|_| io::Error::other("proxy audit unavailable"))?;
         let _disk_guard = Self::lock_disk(&file, FlockArg::LockExclusive)?;
+        if check_admission {
+            self.sync.check_admission()?;
+        }
         let old_length = Self::repair_tail(&mut file)?;
         if let Err(error) = file.write_all(&data) {
             file.set_len(old_length)?;
@@ -306,9 +325,14 @@ impl Audit {
 
     /// Read a bounded page of recent audit records.
     fn recent(&self) -> io::Result<Vec<AuditRow>> {
+        Self::read_recent(&self.path)
+    }
+
+    /// Take a shared lock only while reading complete records from the tail.
+    fn read_recent(path: &std::path::Path) -> io::Result<Vec<AuditRow>> {
         let mut tail = Vec::new();
         let start = {
-            let mut file = File::open(&self.path)?;
+            let mut file = Self::open_file(path, false)?;
             let _disk_guard = Self::lock_disk(&file, FlockArg::LockShared)?;
             let length = file.metadata()?.len();
             let start = length.saturating_sub(MAX_RECENT_AUDIT_BYTES);
@@ -359,6 +383,15 @@ impl PendingUse {
         .map_err(io::Error::other)?
     }
 
+    /// Record a host decision for this admitted use before contacting the origin.
+    async fn record(&self, row: &AuditRow) -> io::Result<()> {
+        let audit = Arc::clone(&self.audit);
+        let row = row.clone();
+        tokio::task::spawn_blocking(move || audit.record_admitted(&row))
+            .await
+            .map_err(io::Error::other)?
+    }
+
     /// Transfer responsibility to a write that survives cancellation of its waiter.
     async fn finish(mut self, result: UseResult) -> io::Result<()> {
         let mut row = self
@@ -368,7 +401,7 @@ impl PendingUse {
         row.result = result;
         row.time = now().unwrap_or(row.time);
         let audit = Arc::clone(&self.audit);
-        tokio::task::spawn_blocking(move || audit.record(&row))
+        tokio::task::spawn_blocking(move || audit.record_admitted(&row))
             .await
             .map_err(io::Error::other)?
     }
@@ -392,7 +425,7 @@ impl Drop for PendingUse {
             row.result = UseResult::Failed;
             row.time = now().unwrap_or(row.time);
             runtime.spawn_blocking(move || {
-                let _ = audit.record(&row);
+                let _ = audit.record_admitted(&row);
             });
         }
     }
@@ -590,7 +623,7 @@ impl CredentialProxy {
                 HostChoice::Once => UseResult::HostAllowedOnce,
                 HostChoice::Deny => UseResult::HostDenied,
             };
-            if self.append(&audit).await.is_err() {
+            if pending.record(&audit).await.is_err() {
                 return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
             }
         }
@@ -691,10 +724,9 @@ pub(crate) fn audit_mode_change(
 /// List the private audit log for the local proxy operator.
 #[cfg(target_os = "linux")]
 pub(crate) fn read_audit(path: PathBuf) -> io::Result<Vec<AuditRow>> {
-    match path.try_exists() {
-        Ok(false) => Ok(Vec::new()),
-        Ok(true) => Audit::open(path)?.recent(),
-        Err(error) => Err(error),
+    match Audit::read_recent(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        result => result,
     }
 }
 

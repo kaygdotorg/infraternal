@@ -368,21 +368,69 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
 
 /// Trust a throwaway certificate for this fixture only.
 fn tls_fixture() -> (tokio_rustls::TlsAcceptor, Client) {
+    let (server, certificate) = tls_origin();
+    (server, origin_client(certificate))
+}
+
+/// Issue a loopback certificate that a separate proxy process can trust.
+fn tls_origin() -> (
+    tokio_rustls::TlsAcceptor,
+    rustls::pki_types::CertificateDer<'static>,
+) {
     let key = crate::proxy_tls::new_key().unwrap();
     let cert = crate::proxy_tls::certificate(&key, "localhost").unwrap();
     let server = crate::proxy_tls::server(&key, &cert).unwrap();
+    (server, cert.to_der().unwrap().into())
+}
+
+/// Trust only the certificate of the disposable loopback origin.
+fn origin_client(certificate: rustls::pki_types::CertificateDer<'static>) -> Client {
     let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(rustls::pki_types::CertificateDer::from(
-            cert.to_der().unwrap(),
-        ))
-        .unwrap();
-    (
-        server,
-        Client {
-            tls: crate::proxy_tls::upstream(roots).unwrap(),
-        },
-    )
+    roots.add(certificate).unwrap();
+    Client {
+        tls: crate::proxy_tls::upstream(roots).unwrap(),
+    }
+}
+
+/// Serve TLS within the test runtime and optionally count completed origin requests.
+fn serve_origin(
+    listener: tokio::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    requests: Option<Arc<std::sync::atomic::AtomicUsize>>,
+) -> tokio::task::JoinHandle<()> {
+    use hyper_util::rt::TokioIo;
+    use std::sync::atomic::Ordering;
+
+    tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (socket, _) = accepted.unwrap();
+                    let acceptor = acceptor.clone();
+                    let requests = requests.clone();
+                    connections.spawn(async move {
+                        let stream = acceptor.accept(socket).await.unwrap();
+                        let service = hyper::service::service_fn(move |_| {
+                            if let Some(requests) = &requests {
+                                requests.fetch_add(1, Ordering::Relaxed);
+                            }
+                            async {
+                                Ok::<_, std::convert::Infallible>(fixed_reply(StatusCode::NO_CONTENT))
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .keep_alive(false)
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+                finished = connections.join_next(), if !connections.is_empty() => {
+                    finished.unwrap().unwrap();
+                }
+            }
+        }
+    })
 }
 
 /// The loopback origin and real proxy used for crash and latency tests.
@@ -391,8 +439,6 @@ struct RequestFixture {
     address: std::net::SocketAddr,
     /// Request destination allowed by the fixture policy.
     destination: Destination,
-    /// Disposable origin, with no connection to a live upstream.
-    server: tokio::task::JoinHandle<()>,
     /// Synthetic key also used for direct requests.
     value: zeroize::Zeroizing<String>,
     /// Vault directory for the cold-read measurement.
@@ -414,68 +460,32 @@ struct RequestFixture {
 }
 
 impl RequestFixture {
-    /// Open a loopback TLS origin and a proxy with a synthetic key and grant.
-    async fn open(directory: &std::path::Path, effect_path: Option<PathBuf>) -> Self {
-        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        use hyper_util::rt::TokioIo;
-        use tokio::net::TcpListener;
-        use zeroize::Zeroizing;
-
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let address = listener.local_addr().unwrap();
+    /// Configure a proxy against a loopback origin that can outlive this process.
+    fn open(
+        directory: &std::path::Path,
+        address: std::net::SocketAddr,
+        client: Client,
+        initialize: bool,
+    ) -> Self {
         let destination = Destination {
             method: "POST".into(),
             url: format!("https://localhost:{}/request", address.port()),
         };
-        let (acceptor, client) = tls_fixture();
-        let server = tokio::spawn(async move {
-            let mut connections = tokio::task::JoinSet::new();
-            loop {
-                tokio::select! {
-                    accepted = listener.accept() => {
-                        let (socket, _) = accepted.unwrap();
-                        let acceptor = acceptor.clone();
-                        let effect_path = effect_path.clone();
-                        connections.spawn(async move {
-                            let stream = acceptor.accept(socket).await.unwrap();
-                            let service = hyper::service::service_fn(move |_request| {
-                                let effect_path = effect_path.clone();
-                                async move {
-                                    if let Some(path) = effect_path {
-                                        OpenOptions::new().create(true).append(true).open(path)?
-                                            .write_all(b"request\n")?;
-                                    }
-                                    let mut response = Response::new(Full::new(Bytes::new()));
-                                    *response.status_mut() = StatusCode::NO_CONTENT;
-                                    Ok::<_, io::Error>(response)
-                                }
-                            });
-                            let _ = hyper::server::conn::http1::Builder::new()
-                                .keep_alive(false)
-                                .serve_connection(TokioIo::new(stream), service)
-                                .await;
-                        });
-                    }
-                    finished = connections.join_next(), if !connections.is_empty() => {
-                        finished.unwrap().unwrap();
-                    }
-                }
-            }
-        });
-        let key = VaultKey::generate().unwrap();
-        let value = Zeroizing::new(URL_SAFE_NO_PAD.encode(key.as_bytes()));
+        let value = zeroize::Zeroizing::new("synthetic-fixture-value".to_owned());
         let root = directory.join("vaults");
-        let vault_id = VaultId::generate().unwrap();
-        let vault_key = VaultKey::generate().unwrap();
+        let vault_id = VaultId::parse("vault_00000000000000000000000000000001").unwrap();
+        let vault_key = VaultKey::from_bytes([12; 32]);
         let vault = ProxyVault::new(root.clone(), vault_id.clone(), vault_key.clone()).unwrap();
-        vault
-            .add(
-                "latency",
-                &key_policy(&format!("https://localhost:{}", address.port())),
-                &value,
-                now().unwrap(),
-            )
-            .unwrap();
+        if initialize {
+            vault
+                .add(
+                    "latency",
+                    &key_policy(&format!("https://localhost:{}", address.port())),
+                    &value,
+                    now().unwrap(),
+                )
+                .unwrap();
+        }
         let enrollment = RenewalKey::generate().unwrap();
         let grant = Grant::from_approval(GrantScope {
             id: [3; 16],
@@ -505,7 +515,6 @@ impl RequestFixture {
         Self {
             address,
             destination,
-            server,
             value,
             root,
             vault_id,
@@ -527,10 +536,15 @@ async fn request_latency_fixture() {
     use std::time::Instant;
 
     let scratch = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let (acceptor, client) = tls_fixture();
+    let server = serve_origin(listener, acceptor, None);
     let RequestFixture {
         address,
         destination,
-        server,
         value,
         root,
         vault_id,
@@ -540,7 +554,7 @@ async fn request_latency_fixture() {
         enrollment,
         peer,
         credential,
-    } = RequestFixture::open(scratch.path(), None).await;
+    } = RequestFixture::open(scratch.path(), address, client, true);
     let endpoint = HttpsEndpoint::new(destination.clone()).unwrap();
     let mut direct = Vec::new();
     let mut proxied = Vec::new();
@@ -885,10 +899,14 @@ async fn audit_crash_child() {
         return;
     };
     let directory = PathBuf::from(directory);
-    let phase = CRASH_PHASES[std::env::var("INFRATERNAL_AUDIT_CRASH_PHASE")
+    let phase = std::env::var("INFRATERNAL_AUDIT_CRASH_PHASE")
+        .ok()
+        .map(|index| CRASH_PHASES[index.parse::<usize>().unwrap()]);
+    let address = std::env::var("INFRATERNAL_AUDIT_ORIGIN")
         .unwrap()
-        .parse::<usize>()
-        .unwrap()];
+        .parse()
+        .unwrap();
+    let certificate = std::fs::read(directory.join("origin.der")).unwrap();
     let RequestFixture {
         mut proxy,
         grant,
@@ -896,7 +914,21 @@ async fn audit_crash_child() {
         credential,
         destination,
         ..
-    } = RequestFixture::open(&directory, Some(directory.join("effect"))).await;
+    } = RequestFixture::open(
+        &directory,
+        address,
+        origin_client(certificate.into()),
+        phase.is_some(),
+    );
+    let Some(phase) = phase else {
+        assert!(
+            std::fs::read(directory.join("audit"))
+                .unwrap()
+                .ends_with(b"\n")
+        );
+        assert!(!proxy.recent_uses().unwrap().is_empty());
+        return;
+    };
     let (sync_started, sync_wait) = std::sync::mpsc::sync_channel(1);
     let (_hold_sync, sync_release) = std::sync::mpsc::sync_channel::<()>(0);
     Arc::get_mut(&mut proxy.audit).unwrap().sync = AuditSync::start(move || {
@@ -958,11 +990,22 @@ async fn audit_crash_child() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn audit_recovers_after_proxy_death_at_each_phase() {
-    use std::os::unix::process::ExitStatusExt as _;
+    use std::{
+        os::unix::process::ExitStatusExt as _,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     for (index, phase) in CRASH_PHASES.into_iter().enumerate() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("audit");
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (acceptor, certificate) = tls_origin();
+        std::fs::write(directory.path().join("origin.der"), certificate.as_ref()).unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let origin = serve_origin(listener, acceptor, Some(Arc::clone(&requests)));
         {
             let audit = Audit::open(path.clone()).unwrap();
             audit.record(&crash_row(1, UseResult::Started)).unwrap();
@@ -970,11 +1013,14 @@ async fn audit_recovers_after_proxy_death_at_each_phase() {
                 .record(&crash_row(1, UseResult::Acknowledged))
                 .unwrap();
         }
-        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        let mut proxy_process = tokio::process::Command::new(std::env::current_exe().unwrap());
+        proxy_process
             .args(["--exact", "proxy_service::tests::audit_crash_child"])
             .env("INFRATERNAL_AUDIT_CRASH_DIRECTORY", directory.path())
+            .env("INFRATERNAL_AUDIT_ORIGIN", address)
+            .kill_on_drop(true);
+        let mut child = proxy_process
             .env("INFRATERNAL_AUDIT_CRASH_PHASE", index.to_string())
-            .kill_on_drop(true)
             .spawn()
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -992,13 +1038,38 @@ async fn audit_recovers_after_proxy_death_at_each_phase() {
         child.kill().await.unwrap();
         let status = child.wait().await.unwrap();
         assert_eq!(status.signal(), Some(nix::libc::SIGKILL));
-        let audit = Audit::open(path.clone()).unwrap();
-        assert!(
-            std::fs::read(&path).unwrap().ends_with(b"\n"),
-            "torn row remains after reopen at phase {phase:?}"
+        let count = requests.load(Ordering::Relaxed);
+        assert_eq!(
+            count,
+            if phase >= CrashPhase::UpstreamReply {
+                2
+            } else {
+                1
+            }
         );
-        audit.record(&crash_row(3, UseResult::Started)).unwrap();
-        let recovered = audit.recent().unwrap();
+        let restart = tokio::time::timeout(
+            Duration::from_secs(5),
+            proxy_process
+                .env_remove("INFRATERNAL_AUDIT_CRASH_PHASE")
+                .status(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            restart.success(),
+            "proxy failed to restart at phase {phase:?}"
+        );
+        assert!(
+            !origin.is_finished(),
+            "origin stopped before the restart check at phase {phase:?}"
+        );
+        assert_eq!(
+            requests.load(Ordering::Relaxed),
+            count,
+            "replayed at phase {phase:?}"
+        );
+        let recovered = read_audit(path).unwrap();
         let mut results = vec![
             UseResult::Started,
             UseResult::Acknowledged,
@@ -1011,7 +1082,6 @@ async fn audit_recovers_after_proxy_death_at_each_phase() {
                 results.push(UseResult::Acknowledged);
             }
         }
-        results.push(UseResult::Started);
         assert_eq!(
             recovered.iter().map(|row| row.result).collect::<Vec<_>>(),
             results,
@@ -1026,20 +1096,12 @@ async fn audit_recovers_after_proxy_death_at_each_phase() {
         if phase >= CrashPhase::FinalRow {
             assert_eq!(recovered[4].request, recovered[5].request);
         }
-        assert_eq!(recovered.last().unwrap().request, [3; 16]);
-        let effect = if phase >= CrashPhase::UpstreamReply {
-            b"request\nrequest\n".as_slice()
-        } else {
-            b"request\n".as_slice()
-        };
-        assert_eq!(
-            std::fs::read(directory.path().join("effect")).unwrap(),
-            effect
-        );
         assert_eq!(
             directory.path().join("reply").exists(),
             phase == CrashPhase::Replied
         );
+        origin.abort();
+        assert!(origin.await.unwrap_err().is_cancelled());
     }
 }
 
@@ -1093,10 +1155,10 @@ async fn audit_cancelled_final_waiter_keeps_both_results() {
     .unwrap();
 }
 
-/// After a disk error, keep already written rows and refuse subsequent requests.
+/// A sync fault between admission and completion leaves both admitted outcomes in the log.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn audit_sync_failure_stops_new_writes_without_discarding_rows() {
+async fn audit_sync_failure_finishes_admitted_uses_and_refuses_new_ones() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("audit");
     let mut audit = Audit::open(path.clone()).unwrap();
@@ -1106,32 +1168,90 @@ async fn audit_sync_failure_stops_new_writes_without_discarding_rows() {
         Err(io::Error::other("fixture disk error"))
     })
     .unwrap();
-    audit.record(&crash_row(1, UseResult::Started)).unwrap();
-    audit
-        .record(&crash_row(1, UseResult::Acknowledged))
+    let audit = Arc::new(audit);
+    let first = PendingUse::begin(Arc::clone(&audit), crash_row(1, UseResult::Started))
+        .await
+        .unwrap();
+    let second = PendingUse::begin(Arc::clone(&audit), crash_row(2, UseResult::Started))
+        .await
         .unwrap();
     release.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
-        while audit.sync.healthy().is_ok() {
+        while audit.sync.check_admission().is_ok() {
             // sleep: wait for the background worker to publish the disk error.
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
     .unwrap();
-    assert!(audit.record(&crash_row(2, UseResult::Started)).is_err());
-    let reopened = Audit::open(path).unwrap();
-    let recovered: Vec<_> = reopened
-        .recent()
-        .unwrap()
-        .into_iter()
-        .map(|row| (row.request, row.result))
-        .collect();
-    assert_eq!(
-        recovered,
-        [
-            ([1; 16], UseResult::Started),
-            ([1; 16], UseResult::Acknowledged)
-        ]
+    assert!(
+        PendingUse::begin(audit, crash_row(3, UseResult::Started))
+            .await
+            .is_err()
     );
+    first.finish(UseResult::Acknowledged).await.unwrap();
+    drop(second);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let rows = read_audit(path.clone()).unwrap();
+            if rows.len() >= 4 {
+                assert_eq!(
+                    rows.into_iter()
+                        .map(|row| (row.request, row.result))
+                        .collect::<Vec<_>>(),
+                    [
+                        ([1; 16], UseResult::Started),
+                        ([2; 16], UseResult::Started),
+                        ([1; 16], UseResult::Acknowledged),
+                        ([2; 16], UseResult::Failed),
+                    ]
+                );
+                break;
+            }
+            // sleep: let the cancelled request's detached append finish.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// Listing shares an existing reader lock and leaves a partial row for writer recovery.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn audit_list_shares_the_lock_without_repairing_the_tail() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit");
+    assert!(read_audit(path.clone()).unwrap().is_empty());
+    assert!(!path.exists());
+    let audit = Audit::open(path.clone()).unwrap();
+    audit.record(&crash_row(1, UseResult::Started)).unwrap();
+    OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"partial row")
+        .unwrap();
+    let lock = Audit::lock_disk(&File::open(&path).unwrap(), FlockArg::LockShared).unwrap();
+    let listed = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || read_audit(path)),
+    )
+    .await;
+    drop(lock);
+    let rows = listed.unwrap().unwrap().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].result, UseResult::Started);
+    assert!(
+        std::fs::read(&audit.path)
+            .unwrap()
+            .ends_with(b"partial row")
+    );
+
+    let link = directory.path().join("symlink");
+    std::os::unix::fs::symlink(&audit.path, &link).unwrap();
+    assert!(read_audit(link).is_err());
+    let alias = directory.path().join("hard-link");
+    std::fs::hard_link(&audit.path, alias).unwrap();
+    assert!(read_audit(audit.path.clone()).is_err());
 }
