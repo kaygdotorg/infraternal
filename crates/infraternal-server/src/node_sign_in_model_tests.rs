@@ -874,9 +874,25 @@ enum Scope {
     Fence,
 }
 
-/// Explore every reachable state of `fault`'s variant; the number of states, or
-/// the first violated invariant.
-fn explore(fault: Fault, scope: Scope) -> Result<usize, String> {
+/// How many states the regular workspace row explores per run. The search is
+/// breadth first, so this covers every order of the shortest sequences; the
+/// exhaustive runs (millions of states, over a gigabyte) are `#[ignore]`d and run
+/// in `scripts/verify nightly`, which prints their state counts as a receipt.
+const ROW_BUDGET: usize = 1_000_000;
+
+/// What an exploration found: the states seen, and whether the whole reachable
+/// space was covered (`false`: stopped at the budget, every state seen was fine).
+struct Explored {
+    /// States visited.
+    states: usize,
+    /// Whether the search ran to the end.
+    complete: bool,
+}
+
+/// Explore the reachable states of `fault`'s variant, up to `budget` states when
+/// one is given (`None`: all of them); what was covered, or the first violated
+/// invariant.
+fn explore(fault: Fault, scope: Scope, budget: Option<usize>) -> Result<Explored, String> {
     let run = || {
         let mut seen = HashSet::new();
         let mut queue = VecDeque::new();
@@ -886,7 +902,12 @@ fn explore(fault: Fault, scope: Scope) -> Result<usize, String> {
             seen.insert(start.clone());
             queue.push_back(start);
         }
+        let mut complete = true;
         while let Some(state) = queue.pop_front() {
+            if budget.is_some_and(|limit| seen.len() >= limit) {
+                complete = false;
+                break;
+            }
             state.check();
             state.quiesce();
             if seen.len() >= next_report {
@@ -903,7 +924,10 @@ fn explore(fault: Fault, scope: Scope) -> Result<usize, String> {
                 }
             }
         }
-        seen.len()
+        Explored {
+            states: seen.len(),
+            complete,
+        }
     };
     std::panic::catch_unwind(run).map_err(|panic| {
         panic
@@ -914,43 +938,60 @@ fn explore(fault: Fault, scope: Scope) -> Result<usize, String> {
     })
 }
 
-/// Every reachable state of the design satisfies the invariants and comes to rest
-/// correctly, in the authority scope and in the time scope.
-#[test]
-fn every_order_of_issue_cut_end_crash_and_restore_keeps_the_invariants() {
-    match explore(Fault::None, Scope::Authority) {
-        Ok(states) => {
-            eprintln!("MODEL authority scope: {states} states, every invariant holds");
+/// Explore `scope` with the design as written and require every invariant to hold.
+fn check_green(scope: Scope, budget: Option<usize>) {
+    match explore(Fault::None, scope, budget) {
+        Ok(Explored { states, complete }) => {
+            eprintln!(
+                "MODEL {scope:?} scope: {states} states ({}), every invariant holds",
+                if complete { "exhaustive" } else { "bounded" }
+            );
             assert!(states > 10_000, "the exploration was too small: {states}");
         }
         Err(violation) => panic!("the design violates an invariant: {violation}"),
     }
+}
+
+/// Every reachable state of the design satisfies the invariants and comes to rest
+/// correctly, in the authority scope and in the time scope.
+#[test]
+fn every_order_of_issue_cut_end_crash_and_restore_keeps_the_invariants() {
+    check_green(Scope::Authority, Some(ROW_BUDGET));
+}
+
+/// The same, over every reachable state (nightly; see [`ROW_BUDGET`]).
+#[test]
+#[ignore = "exhaustive model run: scripts/verify nightly"]
+fn exhaustive_every_order_of_issue_cut_end_crash_and_restore_keeps_the_invariants() {
+    check_green(Scope::Authority, None);
 }
 
 /// The time scope: ends on the boot clock, renewals, retention, give-up, a down
 /// link and a wall-clock jump.
 #[test]
 fn every_order_of_time_renewal_retention_and_give_up_keeps_the_invariants() {
-    match explore(Fault::None, Scope::Time) {
-        Ok(states) => {
-            eprintln!("MODEL time scope: {states} states, every invariant holds");
-            assert!(states > 10_000, "the exploration was too small: {states}");
-        }
-        Err(violation) => panic!("the design violates an invariant: {violation}"),
-    }
+    check_green(Scope::Time, Some(ROW_BUDGET));
+}
+
+/// The same, over every reachable state (nightly; see [`ROW_BUDGET`]).
+#[test]
+#[ignore = "exhaustive model run: scripts/verify nightly"]
+fn exhaustive_every_order_of_time_renewal_retention_and_give_up_keeps_the_invariants() {
+    check_green(Scope::Time, None);
 }
 
 /// The fence scope: the signed deadline kept as signed against a rotating
 /// certificate, no renewal while the rule pass is incomplete, and no service after a cut.
 #[test]
 fn every_order_of_deadline_fence_and_grace_keeps_the_invariants() {
-    match explore(Fault::None, Scope::Fence) {
-        Ok(states) => {
-            eprintln!("MODEL fence scope: {states} states, every invariant holds");
-            assert!(states > 10_000, "the exploration was too small: {states}");
-        }
-        Err(violation) => panic!("the design violates an invariant: {violation}"),
-    }
+    check_green(Scope::Fence, Some(ROW_BUDGET));
+}
+
+/// The same, over every reachable state (nightly; see [`ROW_BUDGET`]).
+#[test]
+#[ignore = "exhaustive model run: scripts/verify nightly"]
+fn exhaustive_every_order_of_deadline_fence_and_grace_keeps_the_invariants() {
+    check_green(Scope::Fence, None);
 }
 
 /// Each deliberately broken variant violates an invariant, in the scope where its
@@ -958,6 +999,18 @@ fn every_order_of_deadline_fence_and_grace_keeps_the_invariants() {
 /// messages are printed for the record.
 #[test]
 fn every_broken_variant_turns_the_model_red() {
+    broken_variants(Some(ROW_BUDGET));
+}
+
+/// The same, with no bound on the search (nightly; see [`ROW_BUDGET`]).
+#[test]
+#[ignore = "exhaustive model run: scripts/verify nightly"]
+fn exhaustive_every_broken_variant_turns_the_model_red() {
+    broken_variants(None);
+}
+
+/// Run each broken variant and require its violation.
+fn broken_variants(budget: Option<usize>) {
     let faults = [
         (Fault::GrantBeforeRows, Scope::Authority, "R:"),
         (Fault::NoRevisionBump, Scope::Authority, "Q1:"),
@@ -977,8 +1030,10 @@ fn every_broken_variant_turns_the_model_red() {
         (Fault::GraceServes, Scope::Fence, "Q1:"),
     ];
     for (fault, scope, expected) in faults {
-        match explore(fault, scope) {
-            Ok(states) => panic!("{fault:?} stayed green over {states} states"),
+        match explore(fault, scope, budget) {
+            Ok(Explored { states, .. }) => {
+                panic!("{fault:?} stayed green over {states} states")
+            }
             Err(violation) => {
                 let head: String = violation.chars().take(200).collect();
                 eprintln!("RED {fault:?}: {head}");

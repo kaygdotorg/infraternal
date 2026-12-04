@@ -303,6 +303,14 @@ case "$1" in
                 -- --ignored --nocapture --test-threads=1 2>&1 | tr -c '[:print:]\n' '.'
         }
         CARGO_TARGET_DIR="$target_dir" rust_run_gate "VT nightly corpus" vt_nightly_corpus
+        # The exhaustive node authorization model (#580): millions of states, so it
+        # runs here and not in the workspace row, which runs a bounded search of the
+        # same model. The printed state counts are the receipt.
+        node_model_exhaustive() {
+            cargo test --release --locked -p infraternal-server --features remote --lib node_sign_in::model \
+                -- --ignored --nocapture --test-threads=1 2>&1 | tr -c '[:print:]\n' '.'
+        }
+        CARGO_TARGET_DIR="$target_dir" rust_run_gate "node authorization model (exhaustive)" node_model_exhaustive
         rust_print_summary
         exit "$RUST_GATE_FAILED"
         ;;
