@@ -2969,6 +2969,10 @@ fn promote_tcp(shared: &Arc<Shared>, peer: &Arc<Peer>, primary: usize, reason: S
         }
         (standby, trial)
     };
+    if let Some(previous) = trial {
+        handoff::start(shared, peer, previous, standby.0, standby.1);
+        return;
+    }
     if let StandbySwitch::Missed(_, token) = reason
         && let Some(live) = live(shared, standby.0)
     {
@@ -2976,11 +2980,7 @@ fn promote_tcp(shared: &Arc<Shared>, peer: &Arc<Peer>, primary: usize, reason: S
             .client
             .send_datagram(probe_frame(standby.1, SWITCH_TO_STANDBY, token));
     }
-    if let Some(previous) = trial {
-        handoff::start(shared, peer, previous, standby.0, standby.1);
-    } else {
-        switched(shared, peer);
-    }
+    switched(shared, peer);
 }
 
 /// An answer to one of this node's probes arrived on relay `index`'s link `id`: record the
