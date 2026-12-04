@@ -6462,3 +6462,25 @@ access (#341 B19).
      - **Rejected:** a renewal-only signer on the coordinator plus setup
        keys (more parts, and a key on the coordinator); keeping D168 (the
        CA stays locked after a cold start until a passkey tap).
+
+450. **Terminal permits in an outage, permit audit, and wiping proxy
+     plaintext (owner, 2026-12-04, #580, #609; answers D426 and extends
+     D439):**
+     - **Offline pass.** A machine applies its last rules to a new terminal
+       only during a coordinator outage that it saw itself, and only while
+       its clock is trustworthy: "Only when the machine itself saw the
+       coordinator go quiet, and its clock is trustworthy". After a reboot
+       without reliable time, it refuses new terminals until the
+       coordinator answers.
+     - **Permit audit.** "Log when a session is let in and when it is
+       cut". The audit records admission and every cut, not each 15-minute
+       renewal.
+     - **Credential proxy plaintext.** "Small wipe hooks in the HTTP and
+       TLS libraries". Opt-in wipe hooks in the HTTP and TLS crates are
+       carried as small pinned patches and offered upstream. The proxy wipes
+       every received plaintext buffer after use. Grants stay off until the
+       patches are reviewed and the proxy is measured end to end.
+     - **Rejected:** offline passes after any missed renewal (a machine
+       with a wrong clock could extend old rules); auditing every renewal
+       (noise without new information); copying buffers out and wiping only
+       our copies (the libraries' own buffers would keep plaintext).
