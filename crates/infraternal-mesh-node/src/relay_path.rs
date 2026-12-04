@@ -1818,10 +1818,17 @@ impl RelayPaths {
 
     /// Read the live carriers for a relay without relying on its position in the new list.
     pub fn transport_named(&self, name: &str) -> Option<&'static str> {
-        (0..self.shared.relays.len())
-            .filter_map(|index| live(&self.shared, index))
-            .find(|live| live.target.spec.name == name)
-            .map(|live| live.client.transport())
+        let active = read(&self.shared.peers).values().find_map(|peer| {
+            let active = read(&peer.active);
+            let (live, _) = active.as_ref()?;
+            (live.target.spec.name == name).then(|| live.client.transport())
+        });
+        active.or_else(|| {
+            (0..self.shared.relays.len())
+                .filter_map(|index| live(&self.shared, index))
+                .find(|live| live.target.spec.name == name)
+                .map(|live| live.client.transport())
+        })
     }
 
     /// Whether any live pair still depends on a carrier outside the desired list.
