@@ -1,4 +1,8 @@
-//! Check direct receive progress when an outbound packet calls for a reply.
+//! Check the authenticated tunnel when outbound application traffic uses it.
+
+/// Echoes carried by the data plane rather than the outer latency tap.
+#[path = "direct_monitor_echo.rs"]
+mod echo;
 
 use super::{Owner, OwnerUpdater, Reason, State, lock, request_relay, retry_on_traffic};
 use crate::{
@@ -9,16 +13,16 @@ use crate::{
 };
 use infraternal_mesh_node::{
     candidate_walks::active_peer_key,
-    direct_probe::{PING, PONG, canonical, frame, parse},
+    direct_probe::{PING, PONG, canonical, challenge, frame, parse},
     relay_wake::{allowed_peer, pair_selector},
 };
 use std::{
     collections::BTreeMap,
     io,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -36,6 +40,8 @@ pub(super) struct Monitor {
     activity: Activity,
     task: JoinHandle<()>,
     refresh_required: Arc<AtomicBool>,
+    config_revision: Arc<AtomicU64>,
+    config: Config,
     port: u16,
 }
 
@@ -50,20 +56,26 @@ impl Monitor {
     ) -> io::Result<Self> {
         let _runtime = handle.enter();
         let seam = DirectSeam::open(port).ok();
+        let echo = echo::Echo::open().ok();
         let mut activity = Activity::open()?;
         activity.replace(config)?;
-        let refresh_required = Arc::new(AtomicBool::new(false));
+        let refresh_required = Arc::new(AtomicBool::new(echo.is_none()));
+        let config_revision = Arc::new(AtomicU64::new(0));
         let task = handle.spawn(watch(
             owner,
             state,
             seam,
+            echo,
             activity.receiver.clone(),
             refresh_required.clone(),
+            config_revision.clone(),
         ));
         Ok(Self {
             activity,
             task,
             refresh_required,
+            config_revision,
+            config: config.clone(),
             port,
         })
     }
@@ -77,7 +89,12 @@ impl Monitor {
 
     /// Keep the observer in step with the installed routes.
     pub(super) fn update(&mut self, config: &Config) -> io::Result<()> {
-        self.activity.replace(config)
+        self.activity.replace(config)?;
+        if self.config != *config {
+            self.config.clone_from(config);
+            self.config_revision.fetch_add(1, Ordering::Release);
+        }
+        Ok(())
     }
 }
 
@@ -87,25 +104,50 @@ impl Drop for Monitor {
     }
 }
 
-/// A check is tied to the installed identity and actual underlay endpoint.
-struct Pending {
+/// Scope echo evidence to the installed identity, tunnel address and current underlay endpoint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Path {
     selector: [u8; 16],
     endpoint: SocketAddr,
     generation: u64,
+    address: Ipv4Addr,
+}
+
+/// One engine observation at the beginning of a check.
+struct Sample {
+    path: Path,
     /// Authenticated traffic the engine received when the check began.
     received_bytes: u64,
+}
+
+/// One outstanding, bounded echo.
+struct Pending {
+    sample: Sample,
+    nonce: u64,
     until: Instant,
 }
 
-/// Wait on outbound activity or a peer's latency probe. Park the deadline when idle.
+/// Recent progress and echo capability for a sampled path.
+struct Seen {
+    path: Path,
+    received_bytes: u64,
+    proved: bool,
+    next_check: Instant,
+}
+
+/// Wait on traffic, a tunnel echo, or a peer's latency probe. Park the deadline when idle.
 async fn watch(
     owner: Arc<Mutex<Owner>>,
     state: Arc<Mutex<State>>,
     mut seam: Option<DirectSeam>,
+    mut echo: Option<echo::Echo>,
     activity: Arc<direct_activity::Listener>,
     refresh_required: Arc<AtomicBool>,
+    config_revision: Arc<AtomicU64>,
 ) {
     let mut pending = BTreeMap::<NodeId, Pending>::new();
+    let mut seen = BTreeMap::<NodeId, Seen>::new();
+    let mut revision = config_revision.load(Ordering::Acquire);
     let mut scratch = [0; 8192];
     let mut answer_window = Instant::now();
     let mut answers = 0;
@@ -126,15 +168,45 @@ async fn watch(
                         continue;
                     }
                 };
-                for direct_activity::Sample { node, expects_reply } in samples {
+                let current = config_revision.load(Ordering::Acquire);
+                if revision != current {
+                    seen.clear();
+                    pending.clear();
+                    revision = current;
+                }
+                for node in samples {
                     if retry_on_traffic(&owner, &state, node) {
                         continue;
                     }
-                    if expects_reply && pending.len() < OUTSTANDING
+                    if pending.len() < OUTSTANDING
                         && !pending.contains_key(&node)
-                        && let Some(check) = begin(&owner, &state, node)
+                        && let Some(echo) = echo.as_ref()
+                        && let Some(sample) = sample_path(&owner, &state, node)
+                        && let Some(check) = send_check(echo, &mut seen, node, sample)
                     {
                         pending.insert(node, check);
+                    }
+                }
+            }
+            reply = receive_echo(echo.as_ref()), if !pending.is_empty() => {
+                match reply {
+                    Ok((address, nonce)) => {
+                        let node = pending.iter().find_map(|(node, check)| {
+                            (check.nonce == nonce && check.sample.path.address == address).then_some(*node)
+                        });
+                        if let Some(node) = node {
+                            pending.remove(&node);
+                            if let Some(seen) = seen.get_mut(&node) {
+                                seen.proved = true;
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        echo = None;
+                        pending.clear();
+                        refresh_required.store(true, Ordering::Release);
+                        tracing::warn!(kind = ?error.kind(), "relay: tunnel echo socket stopped");
                     }
                 }
             }
@@ -174,13 +246,62 @@ async fn watch(
                     if check.until > now {
                         return true;
                     }
-                    if unanswered(&owner, &state, *node, check) {
-                        publish(&owner, &state, *node, check.generation);
+                    if revision == config_revision.load(Ordering::Acquire)
+                        && seen.get(node).is_some_and(|seen| seen.proved && seen.path == check.sample.path)
+                        && no_progress(&owner, &state, *node, &check.sample)
+                    {
+                        publish(&owner, &state, *node, check.sample.path.generation);
                     }
                     false
                 });
             }
         }
+    }
+}
+
+/// A positive echo learns support for this path. When traffic already gets replies, there is
+/// no need to send echoes again. The timestamp caps active checks without an idle timer.
+fn send_check(
+    echo: &echo::Echo,
+    seen: &mut BTreeMap<NodeId, Seen>,
+    node: NodeId,
+    sample: Sample,
+) -> Option<Pending> {
+    let now = Instant::now();
+    let entry = seen.entry(node).or_insert_with(|| Seen {
+        path: sample.path,
+        received_bytes: sample.received_bytes,
+        proved: false,
+        next_check: now,
+    });
+    if entry.path != sample.path {
+        *entry = Seen {
+            path: sample.path,
+            received_bytes: sample.received_bytes,
+            proved: false,
+            next_check: now,
+        };
+    }
+    let progress = entry.received_bytes != sample.received_bytes;
+    entry.received_bytes = sample.received_bytes;
+    if now < entry.next_check || (progress && entry.proved) {
+        return None;
+    }
+    entry.next_check = now + CHECK_TIME;
+    let nonce = challenge()?;
+    echo.send(sample.path.address, nonce).ok()?;
+    Some(Pending {
+        sample,
+        nonce,
+        until: entry.next_check,
+    })
+}
+
+/// Read tunnel echoes only while there is a matching check in flight.
+async fn receive_echo(echo: Option<&echo::Echo>) -> io::Result<(Ipv4Addr, u64)> {
+    match echo {
+        Some(echo) => echo.receive().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -193,7 +314,11 @@ async fn receive_probe(seam: Option<&DirectSeam>) -> io::Result<crate::seam::Dir
 }
 
 /// After the install deadline, check the current endpoint, including endpoints learned by roaming.
-fn begin(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>, node: NodeId) -> Option<Pending> {
+fn sample_path(
+    owner: &Arc<Mutex<Owner>>,
+    state: &Arc<Mutex<State>>,
+    node: NodeId,
+) -> Option<Sample> {
     let generation = {
         let state = lock(state);
         let pair = state.schedule.pairs.get(&node)?;
@@ -207,7 +332,7 @@ fn begin(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>, node: NodeId) -> 
         pair.generation
     };
     OwnerUpdater(owner.clone())
-        .with_node(|node_owner| -> io::Result<Option<Pending>> {
+        .with_node(|node_owner| -> io::Result<Option<Sample>> {
             let Some(config) = node_owner.config() else {
                 return Ok(None);
             };
@@ -231,12 +356,14 @@ fn begin(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>, node: NodeId) -> 
             if endpoint.ip().is_loopback() || counter.handshake_secs == 0 {
                 return Ok(None);
             }
-            Ok(Some(Pending {
-                selector: pair_selector(local_key, policy.peer.active_key()),
-                endpoint,
-                generation,
+            Ok(Some(Sample {
+                path: Path {
+                    selector: pair_selector(local_key, policy.peer.active_key()),
+                    endpoint,
+                    generation,
+                    address: policy.peer.addresses.ipv4,
+                },
                 received_bytes: counter.received_bytes,
-                until: Instant::now() + CHECK_TIME,
             }))
         })
         .ok()?
@@ -269,11 +396,11 @@ fn respond(owner: &Arc<Mutex<Owner>>, seam: &DirectSeam, source: SocketAddr, cha
 
 /// Look for progress at the engine, after host input filtering. The packet tap may
 /// answer a peer's latency probe, but cannot establish delivery for this check.
-fn unanswered(
+fn no_progress(
     owner: &Arc<Mutex<Owner>>,
     state: &Arc<Mutex<State>>,
     node: NodeId,
-    check: &Pending,
+    check: &Sample,
 ) -> bool {
     {
         let state = lock(state);
@@ -281,7 +408,7 @@ fn unanswered(
             .schedule
             .pairs
             .get(&node)
-            .is_some_and(|pair| pair.generation == check.generation && pair.relayed.is_none())
+            .is_some_and(|pair| pair.generation == check.path.generation && pair.relayed.is_none())
         {
             return false;
         }
@@ -290,7 +417,7 @@ fn unanswered(
         .with_node(|owner| {
             let Some((current, policy)) = owner
                 .config()
-                .and_then(|config| allowed_peer(config, check.selector))
+                .and_then(|config| allowed_peer(config, check.path.selector))
             else {
                 return Ok(false);
             };
@@ -299,7 +426,7 @@ fn unanswered(
                 return Ok(false);
             };
             Ok(current == node
-                && counter.endpoint.map(canonical) == Some(check.endpoint)
+                && counter.endpoint.map(canonical) == Some(check.path.endpoint)
                 && counter.received_bytes == check.received_bytes)
         })
         .unwrap_or(false)
