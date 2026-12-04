@@ -1323,6 +1323,18 @@ def direct_cut_round(topology: Topology, members: list, pingers: list[Pinger],
     first = max(replies) if all(reply is not None for reply in replies) else None
     via = [next((pair.get("via") for pair in relay_status(node).get("relayed", [])
                  if pair.get("via")), None) for node in members]
+    return {
+        "blocked_direct_packets": blocked_direct_packets(topology, sides),
+        "first_reply_ms": round((installed - started + first) * 1000, 3)
+        if first is not None else None,
+        "per_direction_ms": [round(reply * 1000, 3) if reply is not None else None for reply in replies],
+        "control_wakes": notices,
+        "via": via,
+    }
+
+
+def blocked_direct_packets(topology: Topology, sides: tuple) -> list[int]:
+    """Confirm the cut intercepted underlay packets on each selected side."""
     blocked = []
     for side in sides:
         rules = json.loads(ns(topology.nodes[side], "nft", "-j", "list", "table", "ip", "direct_cut"))
@@ -1330,14 +1342,7 @@ def direct_cut_round(topology: Topology, members: list, pingers: list[Pinger],
                            for expr in item.get("rule", {}).get("expr", []) if "counter" in expr))
     if not all(blocked):
         raise RuntimeError("the fixture did not intercept direct UDP on every cut side")
-    return {
-        "blocked_direct_packets": blocked,
-        "first_reply_ms": round((installed - started + first) * 1000, 3)
-        if first is not None else None,
-        "per_direction_ms": [round(reply * 1000, 3) if reply is not None else None for reply in replies],
-        "control_wakes": notices,
-        "via": via,
-    }
+    return blocked
 
 
 def flow_cut(topology: Topology, members: list, pingers: list[Pinger], target: str, case: str) -> dict:
@@ -1348,11 +1353,14 @@ def flow_cut(topology: Topology, members: list, pingers: list[Pinger], target: s
     assert flow.first_after(time.monotonic(), 3) is not None, "flow did not establish before cut"
     started = time.monotonic()
     installed = block_direct(topology, ("A",), case)
-    replies, notices = wait_for_relay(members, [flow], installed, case)
+    wake_at = [None, None]
+    replies, notices = wait_for_relay(members, [flow], installed, case, wake_at)
     first = replies[0]
     via = [next((pair.get("via") for pair in relay_status(member).get("relayed", [])), None)
            for member in members]
     return {"case": case, "via": via, "control_wakes": notices,
+            "blocked_direct_packets": blocked_direct_packets(topology, ("A",)),
+            "first_wake_ms": round((wake_at[0] - started) * 1000, 3) if wake_at[0] is not None else None,
             "first_reply_ms": round((installed - started + first) * 1000, 3) if first is not None else None}
 
 
@@ -1402,7 +1410,7 @@ def wait_for_direct_again(topology: Topology, members: list, sides: tuple, pinge
 
 
 def wait_for_relay(
-    members: list, pingers: list[Pinger], installed: float, case: str,
+    members: list, pingers: list[Pinger], installed: float, case: str, wake_at: list | None = None,
 ) -> tuple[list[float | None], list[int]]:
     """Carry notices over the trusted fixture links while pings measure both directions."""
     notices = [0, 0]
@@ -1417,6 +1425,8 @@ def wait_for_relay(
                     continue
                 stream, kind, body = node.read()
                 if (stream, kind) == (0, 0x34) and len(body) == 32:
+                    if wake_at is not None and wake_at[index] is None:
+                        wake_at[index] = time.monotonic()
                     notices[index] += 1
                     if not case.endswith("-offline") and (case != "coordinator-resumes" or sum(notices) > 1):
                         members[1 - index].send(kind, body)

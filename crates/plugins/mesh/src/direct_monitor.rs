@@ -132,7 +132,6 @@ struct Seen {
     path: Path,
     received_bytes: u64,
     proved: bool,
-    next_check: Instant,
 }
 
 /// Wait on traffic, a tunnel echo, or a peer's latency probe. Park the deadline when idle.
@@ -259,41 +258,37 @@ async fn watch(
     }
 }
 
-/// A positive echo learns support for this path. When traffic already gets replies, there is
-/// no need to send echoes again. The timestamp caps active checks without an idle timer.
+/// A positive echo learns support for this path. Progress suppresses extra echoes.
+/// The traffic sampler and one outstanding check per peer bound the send rate.
 fn send_check(
     echo: &echo::Echo,
     seen: &mut BTreeMap<NodeId, Seen>,
     node: NodeId,
     sample: Sample,
 ) -> Option<Pending> {
-    let now = Instant::now();
     let entry = seen.entry(node).or_insert_with(|| Seen {
         path: sample.path,
         received_bytes: sample.received_bytes,
         proved: false,
-        next_check: now,
     });
     if entry.path != sample.path {
         *entry = Seen {
             path: sample.path,
             received_bytes: sample.received_bytes,
             proved: false,
-            next_check: now,
         };
     }
     let progress = entry.received_bytes != sample.received_bytes;
     entry.received_bytes = sample.received_bytes;
-    if now < entry.next_check || (progress && entry.proved) {
+    if progress && entry.proved {
         return None;
     }
-    entry.next_check = now + CHECK_TIME;
     let nonce = challenge()?;
     echo.send(sample.path.address, nonce).ok()?;
     Some(Pending {
         sample,
         nonce,
-        until: entry.next_check,
+        until: Instant::now() + CHECK_TIME,
     })
 }
 
