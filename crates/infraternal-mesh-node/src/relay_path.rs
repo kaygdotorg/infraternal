@@ -1116,7 +1116,10 @@ impl PeerState {
     /// A restarted peer may rejoin this same carrier with a different link ID.
     /// Keep the first preference while a backup is carrying or waiting to unlink.
     fn note_peer_unlinked(&mut self, index: usize) {
-        if self.resume_slot.is_none() && self.active.is_some_and(|(active, _)| active == index) {
+        if self.resume_slot.is_none()
+            && self.handoff_from.is_none()
+            && self.active.is_some_and(|(active, _)| active == index)
+        {
             self.resume_slot = Some(index);
         }
     }
