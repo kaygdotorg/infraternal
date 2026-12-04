@@ -31,7 +31,7 @@ use tokio::{task::JoinHandle, time::Instant};
 const CHECK_TIME: Duration = Duration::from_millis(800);
 /// Recent real input can establish a two-way path before its first successful check.
 const RECENT_INPUT: Duration = Duration::from_secs(3);
-/// A WireGuard session can prove a quiet path before its first application echo.
+/// A `WireGuard` session can prove a quiet path before its first application echo.
 const SESSION_WARM_SECS: u64 = 120;
 /// Maximum number of peer checks the monitor keeps in flight.
 const OUTSTANDING: usize = 64;

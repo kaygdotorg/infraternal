@@ -1336,10 +1336,10 @@ fn arm_startup_trial(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>) {
         tokio::time::sleep_until(offer_at).await;
         let offered = {
             let mut state = lock(&state);
-            if !state
+            if state
                 .startup_replacement
                 .as_ref()
-                .is_some_and(|replacement| replacement.offer_at == Some(offer_at))
+                .is_none_or(|replacement| replacement.offer_at != Some(offer_at))
             {
                 return;
             }
