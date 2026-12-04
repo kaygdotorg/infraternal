@@ -389,6 +389,17 @@ fn real_shell_reconnect_resize_and_delivered_exit() {
 /// Force the old size back between a viewer resize and the program's next output.
 #[test]
 fn viewer_resize_is_reapplied_once_after_a_program_overwrite() {
+    exercise_viewer_resize_overwrite(false);
+}
+
+/// A batch at the requested size can reach the viewer before the stale write.
+#[test]
+fn viewer_resize_survives_output_before_the_program_overwrite() {
+    exercise_viewer_resize_overwrite(true);
+}
+
+/// Order the shell's writes and the viewer's reads with markers in the PTY stream.
+fn exercise_viewer_resize_overwrite(early_output: bool) {
     let mut session = Session::new(8 * 1024 * 1024, false);
     let mut peer = session.attach(0);
     let mut seq = 0;
@@ -402,8 +413,12 @@ stty -echo
 old=$(stty size)
 set -- $old
 printf "resize-%s\n" ready
-read -r _
+read -r ordering
 selected=$(stty size)
+if [ "$ordering" = early ]; then
+    printf "early-size=%s\n" "$selected"
+    read -r _
+fi
 stty rows "$1" cols "$2"
 printf "selected=%s overwritten=%s\n" "$selected" "$(stty size)"
 read -r _
@@ -429,7 +444,16 @@ stty echo
         },
     );
     // The input is processed after Resize on this same connection.
-    send(&mut peer, Frame::Input(b"\n".to_vec()));
+    let release = if early_output {
+        b"early\n".as_slice()
+    } else {
+        b"\n"
+    };
+    send(&mut peer, Frame::Input(release.to_vec()));
+    if early_output {
+        until(&mut peer, &mut seq, b"early-size=31 91\r\n");
+        send(&mut peer, Frame::Input(b"\n".to_vec()));
+    }
     let overwrite = until(&mut peer, &mut seq, b"overwritten=60 200\r\n");
     assert!(
         overwrite
