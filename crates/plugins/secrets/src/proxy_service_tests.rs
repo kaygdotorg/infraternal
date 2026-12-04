@@ -1069,7 +1069,7 @@ async fn audit_recovers_after_proxy_death_at_each_phase() {
             count,
             "replayed at phase {phase:?}"
         );
-        let recovered = read_audit(path).unwrap();
+        let recovered = read_audit(&path).unwrap();
         let mut results = vec![
             UseResult::Started,
             UseResult::Acknowledged,
@@ -1193,7 +1193,7 @@ async fn audit_sync_failure_finishes_admitted_uses_and_refuses_new_ones() {
     drop(second);
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            let rows = read_audit(path.clone()).unwrap();
+            let rows = read_audit(&path).unwrap();
             if rows.len() >= 4 {
                 assert_eq!(
                     rows.into_iter()
@@ -1222,7 +1222,7 @@ async fn audit_sync_failure_finishes_admitted_uses_and_refuses_new_ones() {
 async fn audit_list_shares_the_lock_without_repairing_the_tail() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("audit");
-    assert!(read_audit(path.clone()).unwrap().is_empty());
+    assert!(read_audit(&path).unwrap().is_empty());
     assert!(!path.exists());
     let audit = Audit::open(path.clone()).unwrap();
     audit.record(&crash_row(1, UseResult::Started)).unwrap();
@@ -1235,7 +1235,7 @@ async fn audit_list_shares_the_lock_without_repairing_the_tail() {
     let lock = Audit::lock_disk(&File::open(&path).unwrap(), FlockArg::LockShared).unwrap();
     let listed = tokio::time::timeout(
         Duration::from_secs(2),
-        tokio::task::spawn_blocking(move || read_audit(path)),
+        tokio::task::spawn_blocking(move || read_audit(&path)),
     )
     .await;
     drop(lock);
@@ -1250,8 +1250,8 @@ async fn audit_list_shares_the_lock_without_repairing_the_tail() {
 
     let link = directory.path().join("symlink");
     std::os::unix::fs::symlink(&audit.path, &link).unwrap();
-    assert!(read_audit(link).is_err());
+    assert!(read_audit(&link).is_err());
     let alias = directory.path().join("hard-link");
     std::fs::hard_link(&audit.path, alias).unwrap();
-    assert!(read_audit(audit.path.clone()).is_err());
+    assert!(read_audit(&audit.path).is_err());
 }

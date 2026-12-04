@@ -723,8 +723,8 @@ pub(crate) fn audit_mode_change(
 
 /// List the private audit log for the local proxy operator.
 #[cfg(target_os = "linux")]
-pub(crate) fn read_audit(path: PathBuf) -> io::Result<Vec<AuditRow>> {
-    match Audit::read_recent(&path) {
+pub(crate) fn read_audit(path: &std::path::Path) -> io::Result<Vec<AuditRow>> {
+    match Audit::read_recent(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         result => result,
     }
