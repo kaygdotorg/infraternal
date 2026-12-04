@@ -142,6 +142,11 @@ async fn app_tap_is_required_and_a_standing_caller_cannot_become_a_proxy() {
     let approved = f.auth.proxy_grant_result(&key, code, NOW).await.unwrap();
     assert_eq!(approved["grant"], approval["grant"]);
     assert_eq!(approved["state"], "pending_activation");
+    let id = Uuid::parse_str(str_field(&approval, "grant")).unwrap();
+    infraternal_plugin_secrets::proxy_policy::applied(102, 1, Vec::new(), vec![id]);
+    let rejected = f.auth.proxy_grant_result(&key, code, NOW).await.unwrap();
+    infraternal_plugin_secrets::proxy_policy::applied(102, 0, Vec::new(), Vec::new());
+    assert_eq!(rejected["state"], "refused");
     assert!(matches!(
         f.auth.proxy_set_role(&key, 101, true, NOW).await,
         Err(Error::Denied)

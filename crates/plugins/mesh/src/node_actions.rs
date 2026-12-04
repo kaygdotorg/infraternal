@@ -367,6 +367,7 @@ impl MeshNodePlugin {
             "complete": true,
             "proxy_identity": active.map(NodeProxy::identity),
             "active_grants": active.map_or_else(Vec::new, NodeProxy::active_grants),
+            "rejected_grants": active.map_or_else(Vec::new, NodeProxy::rejected_grants),
         }))
         .map_err(|_| PluginError::Rejected)
     }

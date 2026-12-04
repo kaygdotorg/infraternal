@@ -279,9 +279,16 @@ impl Auth {
         } else if row.get::<Option<i64>, _>("approved_at").is_some() {
             let id_str: &str = row.get("id");
             let id = Uuid::parse_str(id_str).map_err(|_| Error::Invalid)?;
-            let active =
-                infraternal_plugin_secrets::proxy_policy::grant_is_active(scope.proxy_node, id);
-            receipt["state"] = json!(if active { "done" } else { "pending_activation" });
+            use infraternal_plugin_secrets::proxy_policy::{GrantActivation, grant_activation};
+            receipt["state"] = json!(match grant_activation(scope.proxy_node, id) {
+                GrantActivation::Pending => "pending_activation",
+                GrantActivation::Active => "done",
+                GrantActivation::Rejected => {
+                    receipt["message"] =
+                        json!("The proxy refused this approval. Ask for a new approval.");
+                    "refused"
+                }
+            });
             receipt["grant"] = json!(id_str);
             receipt["proxy_identity"] = json!(scope.proxy_identity);
             receipt["proxy_node"] = json!(scope.proxy_node);

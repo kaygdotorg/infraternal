@@ -95,8 +95,9 @@ struct GrantSet {
 }
 
 impl GrantSet {
-    /// Accept only monotonic snapshots and reject restoration of a withdrawn ID.
-    fn apply(&mut self, assignment: &Assignment) -> io::Result<()> {
+    /// Accept only monotonic snapshots. Return whether to retire the key before
+    /// clearing its replay history.
+    fn apply(&mut self, assignment: &Assignment, pin: Option<&str>) -> io::Result<bool> {
         let invalid = || io::Error::from(io::ErrorKind::InvalidData);
         if assignment.generation <= 0
             || assignment.generation < self.generation
@@ -114,6 +115,10 @@ impl GrantSet {
                     .is_some_and(|stamp| stamp.generation > assignment.generation)
             {
                 return Err(invalid());
+            }
+            // A scope signed for a retired key cannot occupy the new ledger.
+            if pin.is_some_and(|pin| scope.proxy_identity.as_deref() != Some(pin)) {
+                continue;
             }
             let id = Uuid::from_bytes(scope.id);
             let encoded = serde_json::to_vec(scope).map_err(io::Error::other)?;
@@ -133,18 +138,21 @@ impl GrantSet {
         if self.withdrawn.len() + removed.clone().count() + next.len() > MAX_KNOWN_GRANTS {
             return Err(invalid());
         }
+        let rotate =
+            !assignment.assigned && self.generation > 0 && assignment.generation > self.generation;
         self.withdrawn.extend(removed.copied());
         self.node = assignment.node;
         self.generation = assignment.generation;
         self.assigned = assignment.assigned;
         self.grants = next;
-        Ok(())
+        Ok(rotate)
     }
 }
 
 impl State {
-    /// Commit the replay boundary under the same lock as other role state.
-    fn record_snapshot(&self, assignment: &Assignment) -> io::Result<()> {
+    /// Commit the replay boundary. A versioned role removal retires the TLS key
+    /// before dropping its tombstones, so old standing proofs stay unusable.
+    fn record_snapshot(&self, assignment: &Assignment, pin: Option<&str>) -> io::Result<()> {
         let _guard = self.guard()?;
         let mut last = match private_options()
             .read(true)
@@ -160,7 +168,10 @@ impl State {
             Err(error) if error.kind() == io::ErrorKind::NotFound => GrantSet::default(),
             Err(error) => return Err(error),
         };
-        last.apply(assignment)?;
+        if last.apply(assignment, pin)? {
+            self.rotate_tls()?;
+            last.withdrawn.clear();
+        }
         let encoded = serde_json::to_vec(&last).map_err(io::Error::other)?;
         if u64::try_from(encoded.len()).map_or(true, |size| size > MAX_SNAPSHOT_BYTES) {
             return Err(io::ErrorKind::InvalidData.into());
@@ -266,15 +277,18 @@ impl State {
                 }
                 openssl::pkey::PKey::private_key_from_der(&bytes).map_err(tls_error)?
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let key = proxy_tls::new_key().map_err(tls_error)?;
-                let der = Zeroizing::new(key.private_key_to_der().map_err(tls_error)?);
-                self.publish_private(TLS_IDENTITY, &der)?;
-                key
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.rotate_tls()?,
             Err(error) => return Err(error),
         };
         proxy_tls::acceptor(&key)
+    }
+
+    /// Publish a fresh key while exclusively holding the role state lock.
+    fn rotate_tls(&self) -> io::Result<openssl::pkey::PKey<openssl::pkey::Private>> {
+        let key = proxy_tls::new_key().map_err(io::Error::other)?;
+        let der = Zeroizing::new(key.private_key_to_der().map_err(io::Error::other)?);
+        self.publish_private(TLS_IDENTITY, &der)?;
+        Ok(key)
     }
 
     /// Load or initialize the one private vault. The caller holds the state lock.
@@ -445,7 +459,7 @@ impl NodeProxy {
                 // A broken coordinator link is a local suspension. Only a
                 // positive revision commits a withdrawal.
                 if assignment.generation > 0 {
-                    state.record_snapshot(&assignment)?;
+                    state.record_snapshot(&assignment, None)?;
                 }
             }
             return Ok(());
@@ -460,22 +474,33 @@ impl NodeProxy {
             .map(|address| SocketAddr::new(*address, PORT))
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
         let state = State::open(node_state)?;
-        if let Err(error) = state.record_snapshot(&assignment) {
-            *current = None;
-            return Err(error);
-        }
-        let mut active = match Active::from_mesh(mesh, assignment.grants, verifier) {
+        let reusable = current
+            .as_ref()
+            .filter(|proxy| proxy.address == address && !proxy.worker.is_finished());
+        let mut new_listener = None;
+        let pin = if let Some(existing) = reusable {
+            &existing.pin
+        } else {
+            let guard = state.guard()?;
+            let (tls, pin) = state.tls()?;
+            drop(guard);
+            &new_listener.insert((tls, pin)).1
+        };
+        let active = match state
+            .record_snapshot(&assignment, Some(pin))
+            .and_then(|()| {
+                let mut active = Active::from_mesh(mesh, assignment.grants, verifier)?;
+                active.keep_pinned(pin);
+                Ok(active)
+            }) {
             Ok(active) => active,
             Err(error) => {
                 *current = None;
                 return Err(error);
             }
         };
-        if let Some(existing) = current
-            .as_mut()
-            .filter(|proxy| proxy.address == address && !proxy.worker.is_finished())
-        {
-            active.keep_pinned(&existing.pin);
+        let Some((tls, pin)) = new_listener else {
+            let existing = current.as_mut().ok_or(io::ErrorKind::NotConnected)?;
             let applied = apply_host_policies(&existing.proxy, &active).and_then(|()| {
                 existing
                     .active
@@ -487,12 +512,10 @@ impl NodeProxy {
                 *current = None;
             }
             return applied;
-        }
+        };
         *current = None;
         let guard = state.guard()?;
         let vault = state.vault()?;
-        let (tls, pin) = state.tls()?;
-        active.keep_pinned(&pin);
         let proxy = Arc::new(CredentialProxy::new(
             mesh.node,
             vault,
@@ -537,6 +560,15 @@ impl NodeProxy {
             |active| active.grants.keys().copied().collect(),
         )
     }
+
+    /// Return the grants refused by the local verifier or the listener pin check.
+    #[must_use]
+    pub fn rejected_grants(&self) -> Vec<Uuid> {
+        self.active.read().map_or_else(
+            |_| Vec::new(),
+            |active| active.rejected.iter().copied().collect(),
+        )
+    }
 }
 
 /// Install lasting decisions before admitting calls under the new snapshot.
@@ -569,6 +601,8 @@ impl Drop for NodeProxy {
 struct Active {
     /// Grants materialized only from the coordinator snapshot.
     grants: HashMap<Uuid, Arc<Grant>>,
+    /// Scopes checked and rejected by the proxy. Unchecked scopes stay pending.
+    rejected: BTreeSet<Uuid>,
     /// Source addresses from the currently applied mesh configuration.
     peers: BTreeMap<IpAddr, u64>,
 }
@@ -581,18 +615,23 @@ impl Active {
         verifier: Option<&dyn DeviceVerifier>,
     ) -> io::Result<Self> {
         let mut grants = HashMap::new();
+        let mut rejected = BTreeSet::new();
         for scope in scopes {
             if scope.proxy_node != mesh.node {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             let id = Uuid::from_bytes(scope.id);
             // A snapshot only carries scopes. It cannot supply the verification authority.
-            let Some(grant) =
-                verifier.and_then(|verify| Grant::from_device_approval(scope, verify).ok())
-            else {
+            let Some(verifier) = verifier else {
                 continue;
             };
-            if grants.insert(id, Arc::new(grant)).is_some() {
+            let Ok(grant) = Grant::from_device_approval(scope, verifier) else {
+                if grants.contains_key(&id) || !rejected.insert(id) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                continue;
+            };
+            if rejected.contains(&id) || grants.insert(id, Arc::new(grant)).is_some() {
                 return Err(io::ErrorKind::InvalidData.into());
             }
         }
@@ -601,12 +640,23 @@ impl Active {
             .iter()
             .flat_map(|(node, peer)| peer.addresses.iter().map(move |address| (*address, *node)))
             .collect();
-        Ok(Self { grants, peers })
+        Ok(Self {
+            grants,
+            rejected,
+            peers,
+        })
     }
 
     /// Old grants and grants pinned to a different listener cannot deliver credentials.
     fn keep_pinned(&mut self, pin: &str) {
-        self.grants.retain(|_, grant| grant.pins_listener(pin));
+        self.grants.retain(|id, grant| {
+            if grant.pins_listener(pin) {
+                true
+            } else {
+                self.rejected.insert(*id);
+                false
+            }
+        });
     }
 
     /// Preserve live credentials only for unchanged, still-approved grant IDs.
@@ -1014,15 +1064,31 @@ mod tests {
         };
         let mut replay = GrantSet::default();
         let initial = snapshot(1, true, true);
-        replay.apply(&initial).unwrap();
-        replay.apply(&initial).unwrap();
-        replay.apply(&snapshot(2, false, false)).unwrap();
+        assert!(!replay.apply(&initial, None).unwrap());
+        assert!(!replay.apply(&initial, None).unwrap());
+        assert!(replay.apply(&snapshot(2, false, false), None).unwrap());
         let mut reopened: GrantSet =
             serde_json::from_slice(&serde_json::to_vec(&replay).unwrap()).unwrap();
-        assert!(reopened.apply(&initial).is_err());
-        assert!(reopened.apply(&snapshot(2, true, false)).is_err());
-        assert!(reopened.apply(&snapshot(3, true, true)).is_err());
-        reopened.apply(&snapshot(3, true, false)).unwrap();
+        assert!(reopened.apply(&initial, None).is_err());
+        assert!(reopened.apply(&snapshot(2, true, false), None).is_err());
+        assert!(reopened.apply(&snapshot(3, true, true), None).is_err());
+        reopened.apply(&snapshot(3, true, false), None).unwrap();
+
+        // At the cap, a fresh removal can retire the key. Until rotation
+        // succeeds, the old in-memory map still contains every tombstone.
+        reopened
+            .withdrawn
+            .extend((0..MAX_KNOWN_GRANTS).map(|n| Uuid::from_u128(n as u128)));
+        let _ = reopened.withdrawn.pop_last();
+        let mut old_scope = snapshot(5, true, true);
+        old_scope.grants[0].proxy_identity = Some("retired-pin".into());
+        assert!(reopened.apply(&old_scope, Some("retired-pin")).is_err());
+        let withdrawal = snapshot(4, false, false);
+        assert!(reopened.apply(&withdrawal, None).unwrap());
+        assert!(!reopened.apply(&withdrawal, None).unwrap());
+        reopened.withdrawn.clear();
+        assert!(!reopened.apply(&old_scope, Some("replacement-pin")).unwrap());
+        assert!(reopened.grants.is_empty());
     }
 
     /// A ready reply cannot write after its bearer expires or its selected grant closes.
@@ -1109,6 +1175,7 @@ mod tests {
             pin: String::new(),
             active: Arc::new(RwLock::new(Active {
                 grants: HashMap::new(),
+                rejected: BTreeSet::new(),
                 peers: BTreeMap::new(),
             })),
             proxy: Arc::new(CredentialProxy::new(2, vault, scratch.path().join(AUDIT)).unwrap()),

@@ -466,7 +466,12 @@ async fn push_credential_proxy(
             Err(infraternal_plugin_api::node_channel::CALL_REFUSED)
                 if !assigned && generation == 0 =>
             {
-                infraternal_plugin_secrets::proxy_policy::applied(node.0, 0, Vec::new());
+                infraternal_plugin_secrets::proxy_policy::applied(
+                    node.0,
+                    0,
+                    Vec::new(),
+                    Vec::new(),
+                );
                 break;
             }
             _ => return false,
@@ -493,10 +498,24 @@ async fn push_credential_proxy(
         else {
             return false;
         };
-        if active.len() > total || active.iter().any(|id| !ids.contains(id)) {
+        let rejected = match result.get("rejected_grants") {
+            None => Vec::new(),
+            Some(value) => {
+                let Ok(ids) = serde_json::from_value::<Vec<uuid::Uuid>>(value.clone()) else {
+                    return false;
+                };
+                ids
+            }
+        };
+        let mut unanswered = ids.clone();
+        if active
+            .iter()
+            .chain(&rejected)
+            .any(|id| !unanswered.remove(id))
+        {
             return false;
         }
-        infraternal_plugin_secrets::proxy_policy::applied(node.0, generation, active);
+        infraternal_plugin_secrets::proxy_policy::applied(node.0, generation, active, rejected);
     }
     *sent = Some((node, version, input));
     true
@@ -1006,7 +1025,7 @@ pub async fn run(
                 #[cfg(feature = "credential-proxy")]
                 {
                     if let Some((node, _, _)) = &proxy_sent {
-                        infraternal_plugin_secrets::proxy_policy::applied(node.0, 0, Vec::new());
+                        infraternal_plugin_secrets::proxy_policy::applied(node.0, 0, Vec::new(), Vec::new());
                     }
                     proxy_sent = None;
                     proxy_retry = None;

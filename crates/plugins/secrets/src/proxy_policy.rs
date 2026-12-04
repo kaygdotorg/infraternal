@@ -116,6 +116,8 @@ struct Acknowledgment {
     generation: i64,
     /// IDs verified and ready at that node.
     grants: Vec<uuid::Uuid>,
+    /// IDs the proxy checked and refused during activation.
+    rejected: Vec<uuid::Uuid>,
 }
 
 /// Latest acknowledgment per node on this coordinator process.
@@ -123,14 +125,21 @@ static ACKS: std::sync::LazyLock<watch::Sender<std::collections::BTreeMap<u64, A
     std::sync::LazyLock::new(|| watch::channel(std::collections::BTreeMap::new()).0);
 
 /// Record a positive acknowledgment from a node's authenticated control channel.
-pub fn applied(node: u64, generation: i64, grants: Vec<uuid::Uuid>) {
+pub fn applied(node: u64, generation: i64, grants: Vec<uuid::Uuid>, rejected: Vec<uuid::Uuid>) {
     if generation > 0 {
         ACKS.send_modify(|acks| {
             if acks
                 .get(&node)
                 .is_none_or(|ack| ack.generation <= generation)
             {
-                acks.insert(node, Acknowledgment { generation, grants });
+                acks.insert(
+                    node,
+                    Acknowledgment {
+                        generation,
+                        grants,
+                        rejected,
+                    },
+                );
             }
         });
     } else {
@@ -140,12 +149,31 @@ pub fn applied(node: u64, generation: i64, grants: Vec<uuid::Uuid>) {
     }
 }
 
-/// Report an active grant only after the authenticated proxy included its ID.
+/// State reported by the proxy for an approved grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantActivation {
+    /// The listener has yet to report a check for this grant.
+    Pending,
+    /// The listener verified and activated the grant.
+    Active,
+    /// The listener checked the grant and refused it.
+    Rejected,
+}
+
+/// Read the latest authenticated listener receipt for this grant.
 #[must_use]
-pub fn grant_is_active(node: u64, grant: uuid::Uuid) -> bool {
+pub fn grant_activation(node: u64, grant: uuid::Uuid) -> GrantActivation {
     ACKS.borrow()
         .get(&node)
-        .is_some_and(|ack| ack.grants.contains(&grant))
+        .map_or(GrantActivation::Pending, |ack| {
+            if ack.rejected.contains(&grant) {
+                GrantActivation::Rejected
+            } else if ack.grants.contains(&grant) {
+                GrantActivation::Active
+            } else {
+                GrantActivation::Pending
+            }
+        })
 }
 
 /// Wait a short time for a durable revocation to reach the proxy listener.
@@ -378,7 +406,7 @@ pub struct GrantScope {
 
 /// Immutable scope and current revocation state of an app-approved grant.
 pub struct Grant {
-    /// Only the verified app approval path can supply this scope.
+    /// Production activation checks the app signature before admitting this scope.
     scope: GrantScope,
     /// Revoked grants refuse both access and renewal.
     revoked: watch::Sender<bool>,
