@@ -10,8 +10,8 @@ is a report: the certificate stays at 7 days. Part 2 is built provisionally
 ### What the window is today
 
 A grant key certificate is valid 7 days from `notBefore`, which is set up to one
-day early (clock differences), and it is renewed at half life (3.5 days of a 7 day certificate; in practice about 3 days after the
-normal 6 day issue) while the CA is unlocked. `notAfter` is normally 6 days after issue and never more
+day early (clock differences), and it is renewed at half life (3.5 days of a 7 day certificate; in practice about 3 days after issue, because the
+ordinary backdate leaves a 6 day validity, so about 3 days remain) while the CA is unlocked. `notAfter` is normally 6 days after issue and never more
 than 7: the backdate is cut short when the issuing certificate or the previous
 grant key starts later than a day ago. A node checks the certificate that comes
 inside each permission against the CA it pins, so there is no list to keep
@@ -26,7 +26,7 @@ is the part a locked CA (D168) does not protect.
 | What | 7 days (today) | 24 hours, renewal at 12 h |
 |---|---|---|
 | Window after a theft | normally 6 days, 7 at most | up to 24 h, minus the backdate it keeps |
-| New direct sessions while the CA stays locked | up to 3.5 days after the last renewal | up to 12 h |
+| New direct sessions while the CA stays locked | about 3 days after the last renewal under the ordinary backdate (3.5 at most) | up to 12 h |
 | Admitted connections when the coordinator is away | unchanged: expiry limits admission only | unchanged |
 | Node code and wire format | none | none: the node already checks the embedded certificate at admission time |
 | Renewal work | one Ed25519 signature every 3.5 days | one every 12 h; negligible |
@@ -63,7 +63,7 @@ list that is only sometimes current is not a control.
 | Event | Server path | Direct path today |
 |---|---|---|
 | Sign-out, connection already open | closed at once | open until the shell ends or either side drops |
-| Sign-out, new connection with a permission already issued | refused at once | accepted for up to 960 s by the node's clock (900 s + 60 s skew), 1,020 s of real time when its clock is 60 s slow |
+| Sign-out, new connection with a permission already issued | refused at once | accepted for up to 960 s by the node's clock (900 s + 60 s skew); with a node clock 60 s slow the same check passes until about 1,020 s of real time. Setup is also fenced by the signed stream deadline, which can be sooner; an expired permit used to resume an owned shell is a separate path |
 
 ### Smallest change
 

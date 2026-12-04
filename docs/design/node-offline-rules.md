@@ -29,7 +29,7 @@ A node admits a new terminal on an offline pass only when **all** hold:
    control link (it observes this itself; an online node demands a fresh
    15 minute permission, so a pass is not a way round a refusal that the
    coordinator could still make);
-3. the `sign_in` is not on the node's ended list (24 hours, already built) and
+3. the `sign_in` is not on the node's ended list (kept 8 days, already built; the 24 hour figure belongs only to the in-memory resume cache) and
    the person has no `terminal.login.revoke` standing;
 4. the pass's login grant allows the account asked for (the node checks the
    account against the grant as today).
@@ -52,7 +52,7 @@ Nothing newer can arrive while it is unreachable, which is the owner's wording.
   rule) closes connections and refuses the pass, because the pass names the
   same `sign_in`.
 - Unreachable node: the retry list delivers within 30 minutes of the link
-  healing and the end marker must outlive any pass: with 7 day passes the marker and the retry list must last 8 days, not 24 h (change when built), so a pass
+  healing and the end marker must outlive any pass: with 7 day passes the marker and the retry list last 8 days (built: the node's denial retention and the coordinator's give-up are both 8 days; the 24 hour figure belongs to the in-memory resume cache and is never the revocation retention), so a pass
   cannot be used after an end has arrived.
 - Not covered, and said plainly: an end the coordinator could not deliver
   because the node is cut off is not seen until the link returns. The
@@ -98,17 +98,23 @@ days after the last renewal. Where this note says 7 days it means that cap.
 ## Clock
 
 All times are Unix seconds on the node, with 60 seconds of difference allowed
-at both ends. A node whose clock is set back would extend passes; the node
-keeps a high-water mark of the latest `issued_at` it has seen (in its state
-directory) and refuses any pass whose `expires_at` is below that mark. A fast
-clock only refuses sooner. A node whose clock was rolled back is held by the mark, and a node with no trustworthy time (just booted, no
-mark) refuses passes until it has a permission or a control message from the
-coordinator, which also moves the mark.
+at both ends. A wall clock that is set back would extend passes, and a
+high-water mark of the latest `issued_at` seen cannot bound the time that has
+really passed: it records only the most recent issue time, so it cannot tell how
+long the node was offline, least of all across a restart or a rollback. The
+elapsed time a pass is judged by must therefore come from a source the node can
+trust: the boot clock (which a wall-clock change cannot move) for a pass seen
+since this boot, and **no offline use** for a node that has no such measure: one
+that just restarted, or whose wall clock moved against the boot clock, refuses
+passes until it has heard from the coordinator again. A fast clock only refuses
+sooner. Shorter protection for new root, Secrets and Publish work is required
+before any of those services accepts a pass; until then a pass reaches terminals
+only.
 
 ## What it costs
 
 One more signature per renewal, one more field (`offline`) in the payload,
-a link-down timer and a time mark on the node, and a test for each row above.
+a link-down timer on the node's boot clock, and a test for each row above.
 The wire format changes only by that field (the node already refuses unknown
 fields, so a node must be updated before passes are issued).
 

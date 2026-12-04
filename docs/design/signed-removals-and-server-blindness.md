@@ -34,7 +34,8 @@ only source, and pushes to every node it reaches.
 **Bounds.**
 - Held per node: at most 4,096 records, each at most 512 bytes plus the shared
   certificate; the newest `seq` per `(kind, subject)` wins; expired records drop.
-  A full store drops the oldest expiring record, never refuses a newer one.
+  A full store never evicts an unexpired record: the new one is refused and the
+  sender keeps it (see *Retention at capacity*).
 - Each peer pair syncs at most once a minute and at most 64 KiB a time; the
   digest is a count plus sorted ids, so the cost is small and bounded.
 - Only a verified record is stored or relayed, so a flood of garbage costs one
@@ -49,7 +50,7 @@ high-water mark from `node-offline-rules.md`.
 
 **Tests the build needs:** a removal relayed through a second node reaches a
 third that never met the coordinator; a forged or expired record is refused; a
-full store keeps the newest; a restart keeps records; withholding by one peer
+a full store keeps every unexpired record and refuses the new one visibly; a restart keeps records; withholding by one peer
 does not stop another.
 
 **Rules a node follows when it receives a removal (from the server or a peer).**
@@ -58,8 +59,11 @@ does not stop another.
   verify is dropped without being stored or passed on.
 - *Retention at capacity.* The list never evicts: at its bound a new removal is
   refused (the sender keeps it and tries again) and the node says so, rather than
-  forgetting an older one. Entries are kept for as long as the permission they
-  could affect can still be admitted.
+  forgetting an older one, so an active denial is never lost to make room. Expiry
+  and retention are bound to the scope of the removal: an entry is kept as long as
+  the permission it could affect can still be admitted or resumed, and a relayed
+  record is judged by the certificate's validity at the time it was issued, so a
+  record that reaches a node after its signer's certificate expired still counts.
 - *Enforced before admission.* A stored removal is applied before any admission
   decision and before a resume, in order: a connection whose sign-in or terminal
   was removed is closed, and a later permission that names it is refused.
