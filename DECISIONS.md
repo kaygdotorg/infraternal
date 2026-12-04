@@ -6430,3 +6430,35 @@ access (#341 B19).
      waits for the owner's answer.
      - **Rejected:** Fable, other Claude reasoning levels and a third
        concurrent Claude job.
+
+449. **Machine identity: a passkey-signed roster is the authority; no CA key
+     on the coordinator (owner, 2026-12-04, #763; replaces D133 and D168
+     when its design and measurements land; extends D416 and D434):**
+     The owner asked for a design both simpler and more secure than a
+     renewal-only signer on the coordinator, and approved this one: "I love
+     it!"
+     - **Admission.** An administrator's passkey unlocks a signing key on
+       their own device. That key adds the machine's key to the roster once,
+       with the D434 composite signature. For unattended installs, a setup
+       key that an administrator signed earlier (limited uses, expiry, tags)
+       admits a machine without a person present.
+     - **Trust.** A machine is trusted while its key is in the latest
+       roster. There are no expiring machine certificates and no renewal,
+       so a cold start locks nothing that existing machines need.
+     - **Removal.** An administrator signs a new roster generation with a
+       passkey tap. Every peer keeps the highest generation it has seen,
+       passes it on, and refuses older ones. A peer fetches the roster on
+       every reconnect.
+     - **Why.** The coordinator holds no signing key, so whoever controls
+       it can neither add nor renew a member. Renewal code and the
+       coordinator CA go away.
+     - **Accepted cost.** There is no automatic expiry as a safety net. A
+       stolen key of a removed machine works only with a peer that still
+       has an old roster.
+     - **Before code.** A job writes the design (roster format, generation
+       pinning and gossip, setup key limits, mTLS changes, migration from
+       D168) and measures roster checks, which run once per generation, not
+       per connection.
+     - **Rejected:** a renewal-only signer on the coordinator plus setup
+       keys (more parts, and a key on the coordinator); keeping D168 (the
+       CA stays locked after a cold start until a passkey tap).
