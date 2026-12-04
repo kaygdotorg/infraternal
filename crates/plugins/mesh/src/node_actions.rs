@@ -171,20 +171,20 @@ impl SharedOwner {
 
     /// Advances DNS after the packet-policy observer has received the accepted view.
     #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-    fn dns_pending(&self, version: u64) -> bool {
+    fn dns_pending(&self, version: u64) -> (bool, bool) {
         let Ok(mut lease) = self.lease() else {
-            return true;
+            return (true, true);
         };
         let Some(node) = lease.node.as_mut() else {
-            return true;
+            return (true, true);
         };
         if node.config().is_none_or(|config| config.version != version) {
-            return true;
+            return (true, true);
         }
         if let Err(error) = node.poll_dns_handoff(false) {
             tracing::warn!(%error, version, "mesh host DNS remains pending");
         }
-        node.dns_ack_pending()
+        (node.dns_ack_pending(), node.reuse_pending())
     }
 }
 
@@ -592,7 +592,9 @@ impl MeshNodePlugin {
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
         if applied {
             let version = reply["version"].as_u64().ok_or(PluginError::Rejected)?;
-            reply["dns_pending"] = json!(self.owner.dns_pending(version));
+            let (pending, reuse) = self.owner.dns_pending(version);
+            reply["dns_pending"] = json!(pending);
+            reply["reuse_pending"] = json!(reuse);
         }
         #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
         if applied

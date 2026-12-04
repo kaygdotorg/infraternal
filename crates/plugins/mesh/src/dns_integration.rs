@@ -436,33 +436,37 @@ impl LinuxForwarder {
 
     /// Writes the latest policy to an exact hosts scope and remembers who owns the block.
     fn set_hosts(&self, suffixes: Option<&[String]>) -> io::Result<String> {
-        let mut state = self
+        let records = self
             .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .records
+            .clone();
         let block = suffixes
             .and_then(|suffixes| {
-                state
-                    .records
+                records
                     .as_ref()
                     .map(|records| render_hosts_block(records, suffixes))
             })
             .unwrap_or_default();
         write_hosts_block(Path::new(HOSTS_PATH), &block, 0)?;
-        state.hosts = suffixes.map(<[String]>::to_vec);
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hosts = suffixes.map(<[String]>::to_vec);
         Ok(block)
     }
 
-    /// Checks the active hosts block under the same lock that publishes policy changes.
-    pub(crate) fn refresh_hosts(&self, strict: bool) -> io::Result<()> {
-        let state = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.hosts.is_none() && !strict {
-            return Ok(());
-        }
-        let block = match (state.hosts.as_deref(), state.records.as_ref()) {
+    /// Verifies the hosts file without holding the packet-policy publisher's lock during I/O.
+    fn refresh_hosts(&self) -> io::Result<()> {
+        let (hosts, records) = {
+            let state = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (state.hosts.clone(), state.records.clone())
+        };
+        let block = match (hosts.as_deref(), records.as_ref()) {
             (Some(suffixes), Some(records)) => render_hosts_block(records, suffixes),
             _ => String::new(),
         };
@@ -826,7 +830,7 @@ impl DnsIntegration {
     fn verify_hosts_for_lookup(&self, effective_uid: u32) -> io::Result<()> {
         let path = Path::new(HOSTS_PATH);
         if effective_uid == 0 {
-            return self.forwarder.refresh_hosts(true);
+            return self.forwarder.refresh_hosts();
         }
         let mut file = match open_owned_hosts_file(path, 0) {
             Ok(file) => file,
@@ -866,20 +870,104 @@ impl DnsIntegration {
         self.forwarder.clone()
     }
 
-    /// Switches host forwarding while both DNS addresses are live.
+    /// Configures the host stub to use the stable loopback forwarder.
     ///
     /// A node outside the host network namespace has no host route to switch.
     #[cfg(target_os = "linux")]
-    pub(crate) fn handoff(&mut self, records: &Records) -> io::Result<()> {
+    pub(crate) fn handoff(
+        &mut self,
+        records: &Records,
+        withdrawals: &[crate::node_dns_reuse::Withdrawal],
+        refresh_cache: bool,
+    ) -> io::Result<()> {
         if self.linux.is_none() && in_host_network_namespace().is_err() {
             return Ok(());
         }
-        self.configure(
-            crate::wireguard::INTERFACE,
-            records,
-            nix::unistd::Uid::effective().as_raw(),
-            true,
-        )
+        let uid = nix::unistd::Uid::effective().as_raw();
+        if uid == 0
+            && self.recovering_mode == Some(LinuxMode::NetworkManager)
+            && (!withdrawals.is_empty() || refresh_cache)
+        {
+            // The loaded route already targets loopback. Replace its stale cache once
+            // the restored listener can answer, even if a suffix reload later fails.
+            self.forwarder.ensure()?;
+            if let Err(error) = Self::clear_resolver_cache(LinuxMode::NetworkManager) {
+                tracing::debug!(%error, "mesh DNS: the old NetworkManager stub could not clear its cache");
+            }
+        }
+        self.configure(crate::wireguard::INTERFACE, records, uid, true)?;
+        self.confirm_withdrawal(withdrawals, refresh_cache)
+    }
+
+    /// Clears the native stub cache synchronously through its trusted control tool.
+    #[cfg(target_os = "linux")]
+    fn clear_resolver_cache(mode: LinuxMode) -> io::Result<()> {
+        match mode {
+            LinuxMode::NetworkManager => {
+                let busctl = trusted_program(
+                    "busctl",
+                    &[
+                        "/nix/var/nix/profiles/default/bin/busctl",
+                        "/run/current-system/sw/bin/busctl",
+                        "/usr/bin/busctl",
+                        "/bin/busctl",
+                    ],
+                )?;
+                run_commands(
+                    &busctl,
+                    &[[
+                        "--system",
+                        "--timeout=2s",
+                        "call",
+                        "org.freedesktop.NetworkManager.dnsmasq",
+                        "/uk/org/thekelleys/dnsmasq",
+                        "org.freedesktop.NetworkManager.dnsmasq",
+                        "ClearCache",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()],
+                )
+            }
+            LinuxMode::Resolved => {
+                let resolvectl = trusted_program("resolvectl", RESOLVECTL_PATHS)?;
+                run_commands(&resolvectl, &[vec!["flush-caches".to_owned()]])
+            }
+            LinuxMode::Hosts => Ok(()),
+        }
+    }
+
+    /// Clears and checks the live host cache before it can permit another owner of an address.
+    #[cfg(target_os = "linux")]
+    fn confirm_withdrawal(
+        &self,
+        withdrawals: &[crate::node_dns_reuse::Withdrawal],
+        refresh_cache: bool,
+    ) -> io::Result<()> {
+        if (withdrawals.is_empty() && !refresh_cache) || self.unprivileged {
+            return Ok(());
+        }
+        let running = self.linux.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+        Self::clear_resolver_cache(running.mode)?;
+        let stub = match running.mode {
+            LinuxMode::NetworkManager => Ipv4Addr::LOCALHOST,
+            LinuxMode::Resolved => Ipv4Addr::new(127, 0, 0, 53),
+            LinuxMode::Hosts => return hosts_withdrawn(withdrawals),
+        };
+        for old in withdrawals {
+            let fqdn = old.name.trim_end_matches('.');
+            let recursion = running
+                .suffixes
+                .iter()
+                .any(|suffix| suffix_is_strict_parent_of_host(suffix, fqdn));
+            if !stub_withdrawn(stub, old, recursion)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "host resolver still has an old mesh address",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Does the work of [`Self::configure`]; the wrapper keeps the status error current.
@@ -1411,7 +1499,7 @@ fn install_networkmanager_dns(nmcli: &Path, suffixes: &[String]) -> io::Result<(
     let path = directory.join(NETWORKMANAGER_MESH_DNS_FILE);
     let matches =
         networkmanager_dns_file_is_managed(&path, 0)? && fs::read(&path)? == contents.as_bytes();
-    if matches && networkmanager_dns_is_loaded(suffixes)? {
+    if matches && networkmanager_dns_is_loaded(suffixes) {
         return Ok(());
     }
     if !matches {
@@ -1424,7 +1512,7 @@ fn install_networkmanager_dns(nmcli: &Path, suffixes: &[String]) -> io::Result<(
     // only during activation, with a bound independent of coordinator replay.
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
     while std::time::Instant::now() < deadline {
-        if networkmanager_dns_is_loaded(suffixes)? {
+        if networkmanager_dns_is_loaded(suffixes) {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1437,49 +1525,126 @@ fn install_networkmanager_dns(nmcli: &Path, suffixes: &[String]) -> io::Result<(
 
 /// Reads the loaded suffix list from dnsmasq itself. The question has recursion disabled.
 #[cfg(target_os = "linux")]
-fn networkmanager_dns_is_loaded(suffixes: &[String]) -> io::Result<bool> {
-    use hickory_proto::{
-        op::{Message, Query},
-        rr::{Name, RData, RecordType},
+fn networkmanager_dns_is_loaded(suffixes: &[String]) -> bool {
+    use hickory_proto::rr::{Name, RData, RecordType};
+
+    let Ok(name) = Name::from_ascii(format!("{NETWORKMANAGER_ROUTE_PROOF}.")) else {
+        return false;
     };
+    let Ok(reply) = query_dns_stub(Ipv4Addr::LOCALHOST, &name, RecordType::TXT, false) else {
+        return false;
+    };
+    reply.answers.iter().any(|answer| {
+        answer.name == name
+            && matches!(&answer.data, RData::TXT(txt)
+            if txt.txt_data.iter().map(AsRef::as_ref).eq(suffixes.iter().map(String::as_bytes)))
+    })
+}
+
+/// Asks a local DNS stub to show its current view. Never follows referrals or redirects.
+#[cfg(target_os = "linux")]
+fn query_dns_stub(
+    stub: Ipv4Addr,
+    name: &hickory_proto::rr::Name,
+    kind: hickory_proto::rr::RecordType,
+    recursion: bool,
+) -> io::Result<hickory_proto::op::Message> {
+    use hickory_proto::op::{Message, MessageType, Query};
     use std::{
         io::{Read, Write},
         net::TcpStream,
         time::Duration,
     };
-    let name =
-        Name::from_ascii(format!("{NETWORKMANAGER_ROUTE_PROOF}.")).map_err(io::Error::other)?;
     let mut query = Message::query();
-    query.add_query(Query::query(name.clone(), RecordType::TXT));
+    query.metadata.recursion_desired = recursion;
+    query.add_query(Query::query(name.clone(), kind));
     let body = query.to_vec().map_err(io::Error::other)?;
     let size = u16::try_from(body.len())
         .map_err(io::Error::other)?
         .to_be_bytes();
-    let timeout = Duration::from_millis(40);
-    let exchange = || -> io::Result<Vec<u8>> {
-        let mut socket = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, 53).into(), timeout)?;
-        socket.set_read_timeout(Some(timeout))?;
-        socket.set_write_timeout(Some(timeout))?;
-        socket.write_all(&size)?;
-        socket.write_all(&body)?;
-        let mut size = [0; 2];
-        socket.read_exact(&mut size)?;
-        let mut reply = vec![0; usize::from(u16::from_be_bytes(size))];
-        socket.read_exact(&mut reply)?;
-        Ok(reply)
+    let timeout = Duration::from_millis(80);
+    let mut socket = TcpStream::connect_timeout(&(stub, 53).into(), timeout)?;
+    socket.set_read_timeout(Some(timeout))?;
+    socket.set_write_timeout(Some(timeout))?;
+    socket.write_all(&size)?;
+    socket.write_all(&body)?;
+    let mut size = [0; 2];
+    socket.read_exact(&mut size)?;
+    let mut bytes = vec![0; usize::from(u16::from_be_bytes(size))];
+    socket.read_exact(&mut bytes)?;
+    let reply = Message::from_vec(&bytes).map_err(io::Error::other)?;
+    if reply.id != query.id
+        || reply.metadata.message_type != MessageType::Response
+        || reply.queries != query.queries
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(reply)
+}
+
+/// Confirms both address families through the live stub, without forwarding retired suffixes.
+#[cfg(target_os = "linux")]
+fn stub_withdrawn(
+    stub: Ipv4Addr,
+    old: &crate::node_dns_reuse::Withdrawal,
+    recursion: bool,
+) -> io::Result<bool> {
+    use hickory_proto::{
+        op::ResponseCode,
+        rr::{Name, RData, RecordType},
     };
-    let Ok(reply) = exchange() else {
-        return Ok(false);
-    };
-    let Ok(reply) = Message::from_vec(&reply) else {
-        return Ok(false);
-    };
-    Ok(reply.id == query.id
-        && reply.answers.iter().any(|answer| {
-            answer.name == name
-                && matches!(&answer.data, RData::TXT(txt)
-            if txt.txt_data.iter().map(AsRef::as_ref).eq(suffixes.iter().map(String::as_bytes)))
-        }))
+    let name = Name::from_ascii(&old.name).map_err(io::Error::other)?;
+    for kind in [RecordType::A, RecordType::AAAA] {
+        let reply = query_dns_stub(stub, &name, kind, recursion)?;
+        if !(matches!(
+            reply.metadata.response_code,
+            ResponseCode::NXDomain | ResponseCode::NoError
+        ) || !recursion && reply.metadata.response_code == ResponseCode::Refused)
+            || reply.answers.iter().any(|answer| {
+                let ip = match &answer.data {
+                    RData::A(a) => a.0.into(),
+                    RData::AAAA(a) => a.0.into(),
+                    _ => return false,
+                };
+                old.addresses.contains(&ip)
+            })
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Checks the native hosts data after the backend worker publishes it.
+#[cfg(target_os = "linux")]
+fn hosts_withdrawn(withdrawals: &[crate::node_dns_reuse::Withdrawal]) -> io::Result<()> {
+    let mut data = String::new();
+    open_owned_hosts_file(Path::new(HOSTS_PATH), 0)?.read_to_string(&mut data)?;
+    for line in data.lines() {
+        let mut fields = line
+            .split('#')
+            .next()
+            .unwrap_or_default()
+            .split_ascii_whitespace();
+        let Some(address) = fields.next().and_then(|ip| ip.parse().ok()) else {
+            continue;
+        };
+        for host in fields {
+            if withdrawals.iter().any(|entry| {
+                entry.addresses.contains(&address)
+                    && entry
+                        .name
+                        .trim_end_matches('.')
+                        .eq_ignore_ascii_case(host.trim_end_matches('.'))
+            }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "hosts still lists an old mesh address",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Creates the dnsmasq drop-in directory only beneath an already safe parent.

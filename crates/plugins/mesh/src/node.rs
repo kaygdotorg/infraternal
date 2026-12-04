@@ -906,7 +906,7 @@ impl Node {
         } else {
             EngineSource::Default
         };
-        Self::restore_requesting(path, requested, source)
+        Self::restore_requesting(path, requested, source, false)
     }
 
     /// Check the persistent machine ID before starting the remote connection supervisor.
@@ -1002,7 +1002,7 @@ impl Node {
     /// # Errors
     /// The same as [`Node::restore`].
     pub fn restore_with_engine(path: &std::path::Path, engine: EngineKind) -> io::Result<Self> {
-        Self::restore_requesting(path, Some(engine), EngineSource::Code)
+        Self::restore_requesting(path, Some(engine), EngineSource::Code, true)
     }
 
     /// Only the machine's explicit choice selects the engine (D346). The recorded engine says
@@ -1012,6 +1012,7 @@ impl Node {
         path: &std::path::Path,
         requested_engine: Option<EngineKind>,
         engine_source: EngineSource,
+        #[cfg_attr(not(feature = "mesh-dns"), allow(unused_variables))] wait_for_dns: bool,
     ) -> io::Result<Self> {
         let (store, mut state) = crate::node_state::Store::open(path)?;
         if let Some(config) = state.config.as_mut() {
@@ -1087,7 +1088,7 @@ impl Node {
         if let Some(pending) = dns {
             node.restoring_dns = pending.old;
             node.pending_dns_handoff = Some(dns::PendingDnsHandoff);
-            node.dns_host.recover(pending.resolver);
+            node.dns_host.recover(pending.resolver, pending.reuse);
         }
         // Both links outlive their process (D332). A live one is this installation's only under
         // its engine's ownership proof; otherwise it is another node's, and so is the shared
@@ -1155,7 +1156,7 @@ impl Node {
         }
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
         if node.active()
-            && let Err(error) = node.poll_dns_handoff(true)
+            && let Err(error) = node.poll_dns_handoff(wait_for_dns)
         {
             tracing::warn!("mesh DNS handoff remains pending after restart: {error}");
         }
@@ -2853,6 +2854,10 @@ impl Node {
         let previous = self.config.clone().ok_or(io::ErrorKind::InvalidData)?;
         let runtime_matches = crate::dataplane::same_runtime_content(&previous, &config)
             && self.runtime_peer_inventory_matches(&config);
+        #[cfg(feature = "mesh-dns")]
+        if !runtime_matches {
+            self.retire_authority_dns(&previous, &config)?;
+        }
         let denied = self.prepare_authority_replacement(&config)?;
         // The fast path keeps peers, but endpoint-derived MTUs can still move with the underlay
         // path (#381). A failed refresh falls back to the full replacement below.
@@ -2931,7 +2936,10 @@ impl Node {
         denied.default_policy = crate::dataplane::DefaultPolicy::Deny;
         denied.peers.clear();
         #[cfg(feature = "mesh-dns")]
-        denied.peer_names.clear();
+        {
+            denied.peer_names.clear();
+            self.fence_authority_local_address(&mut denied);
+        }
         self.pending = None;
         // A new process can still own the same database operation. Its authenticated full
         // snapshot must name the exact UUID and sequence; key binding was checked by stage.
@@ -2950,9 +2958,7 @@ impl Node {
         if let Some(identity) = &self.identity {
             denied.local_key = Some(identity.public_key);
         }
-        self.config = Some(denied.clone());
-        self.authority_reset = AuthorityResetState::AwaitingFullSnapshot;
-        let persistence_error = self.persist_retired_snapshot(&denied).err();
+        let persistence_error = self.save_authority_fence(&denied).err();
         let journal_error =
             if persistence_error.is_none() && rotation_error.is_none() && !continues_rotation {
                 self.store
@@ -3415,6 +3421,11 @@ impl Node {
                     && (completes_authority_reset || config.version < old.version)
             })
             .cloned();
+        #[cfg(feature = "mesh-dns")]
+        if full_snapshot && self.is_deferred_dns_replay(&config) {
+            self.promote_confirmed_dns()?;
+            return Ok(true);
+        }
         if self.config.as_ref() == Some(&config) {
             if completes_authority_reset {
                 self.save_with_snapshot_base(Some(&config), true, snapshot_base.as_ref())?;
@@ -3445,28 +3456,14 @@ impl Node {
             }
             return self.upgrade_legacy_binding(config);
         }
+        #[cfg(feature = "mesh-dns")]
+        self.apply_dns_projection(config, snapshot_base.as_ref(), false)?;
+        #[cfg(not(feature = "mesh-dns"))]
         if let Some(base) = snapshot_base.as_ref() {
             self.apply_with_snapshot_base(config, base)?;
         } else {
             self.apply(config)?;
         }
-        Ok(true)
-    }
-    fn upgrade_legacy_binding(&mut self, config: Config) -> io::Result<bool> {
-        // The staging fence has already matched a present binding to the enabled
-        // kernel key. Only this previously absent metadata may change at an
-        // accepted revision; compare every prior field after the final chunk.
-        let old = self.config.as_ref().ok_or(io::ErrorKind::InvalidData)?;
-        if old.local_key.is_some() || config.local_key.is_none() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let mut bound = old.clone();
-        bound.local_key = config.local_key;
-        if bound != config {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        self.save(Some(&config), true)?;
-        self.config = Some(config);
         Ok(true)
     }
     /// Fences the proposed and previous mesh addresses before changing the live link.
@@ -3509,6 +3506,7 @@ impl Node {
         self.apply_transaction(config, None, false)
     }
     /// Apply a full snapshot whose exact prior config authorizes a revision replacement.
+    #[cfg(not(feature = "mesh-dns"))]
     fn apply_with_snapshot_base(
         &mut self,
         config: Config,
@@ -3516,12 +3514,15 @@ impl Node {
     ) -> io::Result<()> {
         self.apply_transaction(config, Some(snapshot_base), false)
     }
-    /// Apply a changed authority snapshot while reconciling every live peer against its full set.
+    /// Reconciles every live peer with the new authority.
     fn apply_authority_snapshot(
         &mut self,
         config: Config,
         snapshot_base: &Config,
     ) -> io::Result<()> {
+        #[cfg(feature = "mesh-dns")]
+        return self.apply_dns_projection(config, Some(snapshot_base), true);
+        #[cfg(not(feature = "mesh-dns"))]
         self.apply_transaction(config, Some(snapshot_base), true)
     }
     /// Check complete peer identities and address ownership before any destructive reset.
@@ -3976,7 +3977,7 @@ impl Node {
         let old_alias = self.retiring_dns_address();
         let result = (|| {
             #[cfg(feature = "mesh-dns")]
-            let retired_dns = self.fence_dns_ownership(&config)?;
+            let retired_dns = self.fence_dns_ownership(&config);
             #[cfg(feature = "mesh-dns")]
             self.release_reassigned_dns_alias(mesh_link.ifindex, dns_alias)?;
             if self

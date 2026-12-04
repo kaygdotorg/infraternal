@@ -858,7 +858,9 @@ pub async fn run(
                     drop(ack);
                     if !reply.as_ref().is_some_and(|reply| {
                         !chunk.last
-                            || reply["applied"] == true && reply["version"] == config.version
+                            || reply["applied"] == true
+                                && reply["reuse_pending"] != true
+                                && reply["version"] == config.version
                     }) {
                         failed = true;
                         break;

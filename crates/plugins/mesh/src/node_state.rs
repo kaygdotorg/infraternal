@@ -131,6 +131,8 @@ pub(crate) struct DnsHandoff {
     authority_epoch: Option<String>,
     /// Resolver that owned the suffix route when the address changed.
     pub(crate) resolver: Option<crate::dns_integration::LinuxMode>,
+    /// The names to withdraw and any full snapshot waiting to reuse their addresses.
+    pub(crate) reuse: crate::node_dns_reuse::Reuse,
 }
 
 #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
@@ -160,6 +162,11 @@ impl Store {
             .flatten()
             .find(|entry| entry.matches(config))
             .map(|mut entry| {
+                if entry.reuse.deferred.as_deref() == Some(config) {
+                    // Promotion saved the full policy after proof. Restart still has
+                    // to publish its new answers and confirm the host route.
+                    entry.reuse = crate::node_dns_reuse::Reuse::promoted();
+                }
                 entry.old = entry.old.filter(|alias| {
                     alias.ipv4 != config.addresses.ipv4
                         && !config
@@ -178,6 +185,7 @@ impl Store {
         config: &Config,
         old: Option<crate::policy::model::Addresses>,
         resolver: Option<crate::dns_integration::LinuxMode>,
+        reuse: &crate::node_dns_reuse::Reuse,
     ) -> io::Result<()> {
         let path = self.dns_handoff_path();
         let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
@@ -189,6 +197,7 @@ impl Store {
             version: config.version,
             authority_epoch: config.authority_epoch.clone(),
             resolver,
+            reuse: reuse.clone(),
         };
         // Keep the accepted obligation until the candidate binding commits.
         let mut entries = vec![pending];
@@ -1107,7 +1116,7 @@ impl Store {
     /// temporary file is overwritten. Identical replay, legacy binding upgrades and journal-proven
     /// `GotaTun` binding advances retain their established semantics.
     pub fn save(&self, state: &State) -> io::Result<()> {
-        self.save_checked(state, None)
+        self.save_checked(state, None, false)
     }
     /// Clear the separate Publish marker from this installation's validated mesh directory.
     /// # Errors
@@ -1127,8 +1136,14 @@ impl Store {
     /// Refuses a stale base, a changed authority, or an equal-revision conflict outside a reset.
     #[cfg(target_os = "linux")]
     pub(crate) fn save_full_snapshot(&self, state: &State, expected: &Config) -> io::Result<()> {
-        self.save_checked(state, Some(expected))
+        self.save_checked(state, Some(expected), false)
     }
+    /// Commits the exact deferred policy after the node verifies live DNS withdrawal.
+    #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+    pub(crate) fn save_dns_reuse(&self, state: &State, expected: &Config) -> io::Result<()> {
+        self.save_checked(state, Some(expected), true)
+    }
+
     /// Commit an ordinary stable revision, writing only changed peer policies and names where a
     /// durable base exists. Whole snapshots still own version rewinds and authority transitions.
     #[cfg(target_os = "linux")]
@@ -1226,7 +1241,12 @@ impl Store {
     /// Validate revision ownership under the directory lock before replacing the public file.
     /// # Errors
     /// Reports a stale revision, a mismatched base, or a durable write failure.
-    fn save_checked(&self, state: &State, full_snapshot_base: Option<&Config>) -> io::Result<()> {
+    fn save_checked(
+        &self,
+        state: &State,
+        full_snapshot_base: Option<&Config>,
+        completing_dns: bool,
+    ) -> io::Result<()> {
         if state.authority_reset_pending
             && state.config.as_ref().is_none_or(|config| {
                 !config.peers.is_empty()
@@ -1254,6 +1274,10 @@ impl Store {
             let previous = read_legacy_state(&self.path, &self.authority_path)?;
             previous
         };
+        #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+        let mut dns_completion = false;
+        #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
+        let dns_completion = false;
         if let Some(expected) = full_snapshot_base {
             let previous = previous.as_ref().ok_or(io::ErrorKind::InvalidData)?;
             let old = previous.config.as_ref().ok_or(io::ErrorKind::InvalidData)?;
@@ -1261,9 +1285,20 @@ impl Store {
             let completes_reset = previous.authority_reset_pending
                 && !state.authority_reset_pending
                 && next.authority_epoch == old.authority_epoch;
+            if completing_dns {
+                #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+                {
+                    dns_completion = self
+                        .pending_dns_handoff(Some(old))?
+                        .is_some_and(|pending| pending.reuse.deferred.as_deref() == Some(next));
+                }
+                if !dns_completion {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
             if old != expected
                 || next.authority_epoch != old.authority_epoch
-                || !(next.version < old.version || completes_reset)
+                || !(next.version < old.version || completes_reset || dns_completion)
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }
@@ -1303,6 +1338,7 @@ impl Store {
                 && same_authority
                 && !crate::dataplane::same_runtime_content(next, old)
                 && !authorized_reset_completion
+                && !dns_completion
                 && !narrowed
             {
                 // Equal-revision changes only normalize an enrollment binding or a journal-proven
@@ -1843,10 +1879,22 @@ pub(crate) mod tests {
             ipv6: "fd01::2".parse().expect("IPv6 alias"),
         };
         store
-            .record_dns_handoff(None, &accepted, Some(alias), None)
+            .record_dns_handoff(
+                None,
+                &accepted,
+                Some(alias),
+                None,
+                &crate::node_dns_reuse::Reuse::default(),
+            )
             .expect("record accepted");
         store
-            .record_dns_handoff(Some(&accepted), &candidate, None, None)
+            .record_dns_handoff(
+                Some(&accepted),
+                &candidate,
+                None,
+                None,
+                &crate::node_dns_reuse::Reuse::default(),
+            )
             .expect("stage candidate");
         assert_eq!(
             store

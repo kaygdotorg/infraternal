@@ -113,6 +113,16 @@ if [ "$*" = 'general reload dns-full' ] && [ -f /run/j1743-refuse-dns ]; then
 fi
 exec /run/j1743-nmcli "$@"
 CTL
+    cp /usr/bin/busctl /run/j1802-busctl
+    cat > /nix/var/nix/profiles/default/bin/busctl <<'CTL'
+#!/bin/sh
+if [ "$7" = ClearCache ] && [ -f /run/j1802-hold-cache ]; then
+    : > /run/j1802-clear-refused
+    exit 78
+fi
+exec /run/j1802-busctl "$@"
+CTL
+    chmod 0755 /nix/var/nix/profiles/default/bin/busctl
     chmod 0755 /nix/var/nix/profiles/default/bin/{NetworkManager,nmcli}
     export PATH="$J1743_DNSMASQ/bin:$J1743_DNSMASQ/sbin:$PATH"
     mkdir -p /etc/NetworkManager/conf.d /run/NetworkManager /var/lib/NetworkManager
@@ -126,7 +136,7 @@ enabled=false
 NM
     # A mapped UID cannot change supplementary groups. Run the real plugin
     # in debug foreground mode, which leaves only this fixture's group in use.
-    printf 'cache-size=0\nno-daemon\nuser=root\ngroup=root\nlog-facility=-\n' > /etc/NetworkManager/dnsmasq.d/fixture.conf
+    printf 'no-daemon\nuser=root\ngroup=root\nlog-facility=-\n' > /etc/NetworkManager/dnsmasq.d/fixture.conf
     /nix/var/nix/profiles/default/bin/NetworkManager --debug --log-level=DEBUG --log-domains=DNS,CORE \
         > /run/resolver.log 2>&1 &
     control=(/nix/var/nix/profiles/default/bin/nmcli general status)
@@ -154,6 +164,7 @@ cp "$J1743_DNSMASQ/bin/dnsmasq" /run/j1743-default
 /run/j1743-default --conf-file=/dev/null \
     --no-daemon --user=root --group=root --no-resolv --cache-size=0 \
     --bind-interfaces --listen-address="$default_server" --address=/outside.test/127.0.0.3 \
+    --local=/in-addr.arpa/ --local=/ip6.arpa/ \
     > /run/default-resolver.log 2>&1 &
 export J1743_DNS_RESOLVER="$backend" TMPDIR=/tmp
 # The only usable routes are local to this fixture.

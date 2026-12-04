@@ -6,6 +6,7 @@ use crate::{
     dataplane::Config,
     dns::Records,
     dns_integration::{DnsIntegration, LinuxForwarder, LinuxMode},
+    node_dns_reuse::Reuse,
 };
 use std::{
     io,
@@ -25,6 +26,12 @@ pub(super) struct HostDns {
     confirmed: Option<HostRoute>,
     mode: Option<LinuxMode>,
     generation: u64,
+    /// Proof debt remains durable while a staged snapshot withholds address owners.
+    reuse: Reuse,
+    /// Cached proof for the current deferred policy generation.
+    reuse_ready: bool,
+    /// The exact persisted candidate is being installed after live withdrawal.
+    pub(super) promoting: bool,
 }
 
 /// Identifies the published binding and protected names a backend job saw.
@@ -44,6 +51,9 @@ impl Default for HostDns {
             confirmed: None,
             mode: None,
             generation: 0,
+            reuse: Reuse::default(),
+            reuse_ready: false,
+            promoting: false,
         }
     }
 }
@@ -57,7 +67,8 @@ impl HostDns {
     }
 
     /// Restores the backend that owned the previous host route.
-    pub(super) fn recover(&mut self, mode: Option<LinuxMode>) {
+    pub(super) fn recover(&mut self, mode: Option<LinuxMode>, reuse: Reuse) {
+        self.reuse = reuse;
         self.mode = mode;
         self.backend
             .lock()
@@ -69,6 +80,7 @@ impl HostDns {
     fn publish(&mut self, records: &Records, pending: bool) {
         self.forwarder.publish(records);
         if pending {
+            self.reuse_ready = false;
             self.generation = self.generation.wrapping_add(1);
         }
     }
@@ -99,21 +111,25 @@ impl HostDns {
         }
         let backend = self.backend.clone();
         let snapshot = records.clone();
+        let withdrawals = self.reuse.withdrawals.clone();
+        let refresh_cache = self.reuse.refresh_cache;
         let task = std::thread::Builder::new()
             .name("mesh-host-dns".to_owned())
             .spawn(move || {
                 #[cfg(feature = "test-support")]
-                if let Some(update) = BEFORE_HOST_DNS_UPDATE
-                    .lock()
-                    .ok()
-                    .and_then(|mut hook| hook.take())
                 {
-                    return update();
+                    let update = BEFORE_HOST_DNS_UPDATE
+                        .lock()
+                        .ok()
+                        .and_then(|mut hook| hook.take());
+                    if let Some(update) = update {
+                        return update();
+                    }
                 }
                 backend
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .handoff(&snapshot)
+                    .handoff(&snapshot, &withdrawals, refresh_cache)
             })?;
         self.running = Some((expected, task));
         if wait {
@@ -135,6 +151,7 @@ impl HostDns {
         }
         self.confirmed = None;
         self.mode = None;
+        self.reuse = Reuse::default();
         self.backend
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -228,9 +245,9 @@ impl Node {
     pub(super) fn fence_dns_ownership(
         &self,
         next: &Config,
-    ) -> io::Result<std::collections::BTreeSet<std::net::IpAddr>> {
+    ) -> std::collections::BTreeSet<std::net::IpAddr> {
         let Some(old) = &self.config else {
-            return Ok(std::collections::BTreeSet::new());
+            return std::collections::BTreeSet::new();
         };
         let mut retired: std::collections::BTreeSet<_> = old
             .peers
@@ -262,13 +279,13 @@ impl Node {
         if !retired.is_empty()
             && let Ok(current) = Records::from_config(old)
         {
-            self.publish_fenced_records(&current.without_addresses(&retired))?;
+            self.publish_fenced_records(&current.without_addresses(&retired));
         }
-        Ok(retired)
+        retired
     }
 
     /// Replaces snapshots on every path, invalidating already queued replies by generation.
-    fn publish_fenced_records(&self, records: &Records) -> io::Result<()> {
+    fn publish_fenced_records(&self, records: &Records) {
         if let Some(active) = &self.dns_resolver {
             active.publish(records.clone());
         }
@@ -276,7 +293,6 @@ impl Node {
             old.publish(records.clone().for_local_listener(alias.ipv4));
         }
         self.dns_host.forwarder.publish(records);
-        self.dns_host.forwarder.refresh_hosts(false)
     }
 
     /// Restores names and a free predecessor alias after the old packet owners are back.
@@ -298,12 +314,86 @@ impl Node {
             )?;
             self.retiring_dns = Some((listener, alias));
         }
-        self.publish_fenced_records(&records)
+        self.publish_fenced_records(&records);
+        Ok(())
+    }
+
+    /// Reports a partial policy while the DNS worker fences only its conflicting addresses.
+    pub(crate) fn reuse_pending(&self) -> bool {
+        self.dns_host.reuse.deferred.is_some()
+    }
+
+    /// Persists the safe policy while DNS publication and cache confirmation run in the background.
+    pub(super) fn apply_dns_projection(
+        &mut self,
+        next: Config,
+        base: Option<&Config>,
+        force: bool,
+    ) -> io::Result<()> {
+        let Some(old) = &self.config else {
+            return self.apply_transaction(next, base, force);
+        };
+        let mut next = next;
+        let mut reuse = self.dns_host.reuse.clone();
+        reuse.retire(old, &next)?;
+        reuse.restrict(old, &mut next);
+        if let Some(deferred) = &reuse.deferred {
+            self.validate_snapshot(deferred)?;
+            Records::from_config(deferred)?;
+        }
+        let previous = std::mem::replace(&mut self.dns_host.reuse, reuse);
+        let result = self.apply_transaction(next, base, force);
+        if result.is_err() && !self.connection_cleanup_pending {
+            self.dns_host.reuse = previous;
+        }
+        result
+    }
+
+    /// Saves evidence of the old authority's names before installing its peer-free fence.
+    pub(super) fn retire_authority_dns(&mut self, old: &Config, next: &Config) -> io::Result<()> {
+        self.dns_host.reuse.retire(old, next)
+    }
+
+    /// Keeps the local address during an authority reset if its replacement is quarantined.
+    pub(super) fn fence_authority_local_address(&self, denied: &mut Config) {
+        if let Some(old) = &self.config {
+            self.dns_host.reuse.restrict_local(old, denied);
+        }
+    }
+
+    /// Recognizes the exact coordinator replay of a quarantined snapshot.
+    pub(super) fn is_deferred_dns_replay(&self, config: &Config) -> bool {
+        self.dns_host.reuse.deferred.as_deref() == Some(config)
+    }
+
+    /// Promotes a deferred policy on replay only after the background proof completes.
+    pub(super) fn promote_confirmed_dns(&mut self) -> io::Result<()> {
+        if self.dns_host.reuse_ready {
+            self.promote_dns_reuse()?;
+        }
+        Ok(())
+    }
+
+    /// Applies the exact full snapshot whose withheld addresses are now safe to use.
+    fn promote_dns_reuse(&mut self) -> io::Result<()> {
+        if let Some(next) = self.dns_host.reuse.deferred.as_deref().cloned() {
+            let previous = self.config.clone().ok_or(io::ErrorKind::NotConnected)?;
+            self.dns_host.promoting = true;
+            let promoted = self.apply_transaction(next, Some(&previous), false);
+            self.dns_host.promoting = false;
+            promoted?;
+            // The old answers have been withdrawn. The new names still need a
+            // host update, especially when the backend publishes a hosts file.
+            self.dns_host.reuse = Reuse::promoted();
+            self.dns_host.reuse_ready = false;
+        }
+        Ok(())
     }
 
     /// Determines when a new config changes host DNS even without an address move.
     pub(super) fn needs_dns_handoff(&self, config: &Config) -> bool {
         self.dns_ack_pending()
+            || !self.dns_host.reuse.withdrawals.is_empty()
             || self.config.as_ref().is_some_and(|old| {
                 old.addresses != config.addresses
                     || old.dns_suffix != config.dns_suffix
@@ -320,9 +410,19 @@ impl Node {
         config: &Config,
         alias: Option<crate::policy::model::Addresses>,
     ) -> io::Result<bool> {
+        if self.dns_host.promoting {
+            // The matching journal proves withdrawal and survives the promotion save.
+            return Ok(true);
+        }
         let pending = self.needs_dns_handoff(config);
         if pending && let Some(store) = &self.store {
-            store.record_dns_handoff(self.config.as_ref(), config, alias, self.dns_host.mode())?;
+            store.record_dns_handoff(
+                self.config.as_ref(),
+                config,
+                alias,
+                self.dns_host.mode(),
+                &self.dns_host.reuse,
+            )?;
         }
         Ok(pending)
     }
@@ -353,6 +453,11 @@ impl Node {
         records: crate::dns::Records,
         next: Option<crate::dns::Resolver>,
     ) -> io::Result<()> {
+        let records = if self.reuse_pending() && !self.dns_host.promoting {
+            records.without_addresses(&self.dns_host.reuse.addresses())
+        } else {
+            records
+        };
         let retired = next.and_then(|next| self.dns_resolver.replace(next));
         let resolver = self
             .dns_resolver
@@ -361,8 +466,10 @@ impl Node {
         if let Some((old, alias)) = &self.retiring_dns {
             old.publish(records.clone().for_local_listener(alias.ipv4));
         }
-        self.dns_host
-            .publish(&records, self.dns_ack_pending() || retired.is_some());
+        self.dns_host.publish(
+            &records,
+            self.dns_ack_pending() || retired.is_some() || self.dns_host.promoting,
+        );
         if self
             .dns_host
             .mode()
@@ -410,6 +517,20 @@ impl Node {
             }
             Err(error) => return Err(error),
         }
+        if self.reuse_pending() {
+            if wait {
+                self.promote_dns_reuse()?;
+                return self.poll_dns_handoff(true);
+            }
+            self.dns_host.reuse_ready = true;
+            return Ok(false);
+        }
+        self.settle_dns()?;
+        Ok(true)
+    }
+
+    /// Retires only our still-free alias and the journal after a successful confirmation.
+    fn settle_dns(&mut self) -> io::Result<()> {
         if self.retiring_dns.is_some() {
             let link = match self.engine_kind {
                 EngineKind::Kernel => self.owned_kernel_link()?,
@@ -424,7 +545,9 @@ impl Node {
         // the next policy install. Rewriting both firewall families here would
         // repeat the policy transaction after every successful DNS switch.
         self.pending_dns_handoff = None;
-        Ok(true)
+        self.dns_host.reuse = Reuse::default();
+        self.dns_host.reuse_ready = false;
+        Ok(())
     }
 }
 

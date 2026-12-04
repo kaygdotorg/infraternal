@@ -1,6 +1,6 @@
 //! Checks authorized re-enrollment against the migrated coordinator and a live kernel node [164,166], #173.
 #![cfg(all(feature = "agent", feature = "server", target_os = "linux"))]
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::expect_used, clippy::unwrap_used)]
 
 #[cfg(all(feature = "mesh-dns", feature = "test-support"))]
 use infraternal_plugin_api::AgentPlugin as _;
@@ -226,7 +226,11 @@ fn check_dns_handoff(
             .unwrap();
         let apply_us = started.elapsed().as_micros();
         let observed_policy = notified.load(std::sync::atomic::Ordering::Acquire);
-        proxy_update(Default::default(), true).unwrap();
+        proxy_update(
+            infraternal_mesh::proxy_ports::MeshProxyIngress::default(),
+            true,
+        )
+        .unwrap();
         let proxy_kept_guard = dns_delivery_guard(old.addresses.ipv4, fallback);
         eprintln!(
             "dns pending policy_notified={observed_policy} proxy_kept_guard={proxy_kept_guard}"
@@ -502,7 +506,7 @@ fn restart_snapshot(id: u8, local_key: PublicKey) -> infraternal_plugin_mesh::da
 #[cfg(all(feature = "mesh-dns", feature = "test-support"))]
 fn fixture_restart_snapshot(id: u8, key: PublicKey) -> infraternal_plugin_mesh::dataplane::Chunk {
     let mut snapshot = restart_snapshot(id, key);
-    snapshot.dns_suffix = "mesh.home.arpa".to_owned();
+    "mesh.home.arpa".clone_into(&mut snapshot.dns_suffix);
     snapshot
 }
 
@@ -510,10 +514,10 @@ fn fixture_restart_snapshot(id: u8, key: PublicKey) -> infraternal_plugin_mesh::
 #[cfg(all(feature = "mesh-dns", feature = "test-support"))]
 #[test]
 fn dns_handoff_restart_child() {
+    use infraternal_plugin_mesh::node::{BEFORE_HOST_DNS_UPDATE, EngineKind};
     let Ok(state) = std::env::var("J1743_DNS_RESTART_STATE") else {
         return;
     };
-    use infraternal_plugin_mesh::node::{BEFORE_HOST_DNS_UPDATE, EngineKind};
     let mut node =
         Node::restore_with_engine(std::path::Path::new(&state), EngineKind::GotaTun).unwrap();
     let identity = node.up().unwrap();
@@ -534,7 +538,17 @@ fn dns_handoff_restart_child() {
         &BEFORE_HOST_DNS_UPDATE
     };
     *seam.lock().unwrap() = Some(Box::new(|| std::process::exit(53)));
-    let _ = node.chunk(fixture_restart_snapshot(3, identity.public_key));
+    let mut snapshot = fixture_restart_snapshot(3, identity.public_key);
+    if std::env::var_os("J1802_LAZY_PEER").is_some() {
+        let peer = infraternal_plugin_mesh::policy::model::NodeId(9);
+        snapshot.upserted.insert(peer, serde_json::from_value(json!({
+            "peer": {"key": PublicKey([9; 32]), "addresses": {"ipv4": "10.254.0.9", "ipv6": "fd01::9"},
+                "endpoint": null},
+            "inbound": "All", "outbound": "All"
+        })).unwrap());
+        snapshot.peer_names.insert(peer, "withdrawn".to_owned());
+    }
+    let _ = node.chunk(snapshot);
     panic!("candidate never reached the host DNS update");
 }
 
@@ -638,21 +652,85 @@ fn pending_dns_does_not_delay_newer_revocations() {
     let applied = node.config().unwrap();
     assert_eq!(applied.version, 4);
     assert!(!applied.peers.contains_key(&revoked));
-    assert!(applied.peers.contains_key(&reassigned));
-    assert_eq!(
-        UdpSocket::bind((std::net::Ipv4Addr::new(10, 254, 0, 2), 0))
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::AddrNotAvailable
-    );
+    assert!(!applied.peers.contains_key(&reassigned));
+    let alias = std::net::Ipv4Addr::new(10, 254, 0, 2);
+    assert!(UdpSocket::bind((alias, 0)).is_ok());
     *BEFORE_HOST_DNS_UPDATE.lock().unwrap() = Some(fail());
     assert!(
         node.chunk(next.clone()).is_err(),
         "replay lost the DNS obligation"
     );
-    *BEFORE_HOST_DNS_UPDATE.lock().unwrap() = Some(Box::new(|| Ok(())));
+    *BEFORE_HOST_DNS_UPDATE.lock().unwrap() = Some(Box::new(|| {
+        // The contained fixture has no native resolver. Cover both the
+        // withdrawal proof and the new name publication.
+        *BEFORE_HOST_DNS_UPDATE.lock().unwrap() = Some(Box::new(|| Ok(())));
+        Ok(())
+    }));
     assert!(node.chunk(next).unwrap());
+    assert!(node.config().unwrap().peers.contains_key(&reassigned));
+    assert_eq!(
+        UdpSocket::bind((alias, 0)).unwrap_err().kind(),
+        io::ErrorKind::AddrNotAvailable
+    );
     node.down().unwrap();
+}
+
+/// A lazy plugin restore makes revoked policy available while its first DNS call is held.
+#[cfg(all(feature = "mesh-dns", feature = "test-support"))]
+#[test]
+#[ignore = "Run in a disposable user/network namespace, #761."]
+fn lazy_restore_does_not_join_dns_before_policy() {
+    use infraternal_plugin_mesh::{node::BEFORE_HOST_DNS_UPDATE, node_actions::MeshNodePlugin};
+    use std::{
+        os::unix::fs::DirBuilderExt, path::Path, process::Command, sync::mpsc, time::Duration,
+    };
+    let state = Path::new("/run/j1743-lazy-restart");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(state)
+        .unwrap();
+    let stopped = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "dns_handoff_restart_child", "--nocapture"])
+        .env("J1743_DNS_RESTART_STATE", state)
+        .env("J1802_LAZY_PEER", "1")
+        .status()
+        .unwrap();
+    assert_eq!(stopped.code(), Some(53));
+    let (entered, running) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    *BEFORE_HOST_DNS_UPDATE.lock().unwrap() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        let _ = held.recv_timeout(Duration::from_secs(10));
+        Err(std::io::Error::other("fixture host resolver failed"))
+    }));
+    let (report, reports) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let mut plugin = MeshNodePlugin::new(state);
+        let reply = plugin.call("mesh.status", b"{}").unwrap();
+        let status: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        let key = serde_json::from_value(status["public_key"].clone()).unwrap();
+        let mut revoke = fixture_restart_snapshot(3, key);
+        revoke.version = 4;
+        let reply = plugin
+            .call("mesh.configure", &serde_json::to_vec(&revoke).unwrap())
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(dns_query("withdrawn", [10, 254, 0, 3].into()), None);
+        let _ = report.send(result);
+        plugin.call("mesh.down", b"{}").unwrap();
+    });
+    running.recv_timeout(Duration::from_secs(3)).unwrap();
+    let start = std::time::Instant::now();
+    let result = reports.recv_timeout(Duration::from_secs(1));
+    eprintln!(
+        "lazy_restore_replied_while_dns_held_us={}",
+        start.elapsed().as_micros()
+    );
+    let _ = release.send(());
+    worker.join().unwrap();
+    let reply = result.expect("lazy restore waited for DNS");
+    assert_eq!(reply["version"], 4);
+    assert_eq!(reply["applied"], true);
 }
 
 /// Drives the actual local stub while a private resolver process uses the mesh listeners.
@@ -741,7 +819,7 @@ fn suffix_only_dns_failure_remains_pending_on_replay() {
     assert!(node.chunk(restart_snapshot(2, key)).unwrap());
     let mut change = restart_snapshot(2, key);
     change.version = 3;
-    change.dns_suffix = "mesh.home.arpa".to_owned();
+    "mesh.home.arpa".clone_into(&mut change.dns_suffix);
     for _ in 0..2 {
         *BEFORE_HOST_DNS_UPDATE.lock().unwrap() = Some(Box::new(|| {
             Err(io::Error::other("fixture DNS update failed"))
