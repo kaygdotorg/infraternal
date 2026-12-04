@@ -23,7 +23,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{task::JoinHandle, time::Instant};
 
@@ -31,6 +31,8 @@ use tokio::{task::JoinHandle, time::Instant};
 const CHECK_TIME: Duration = Duration::from_millis(800);
 /// Recent real input can establish a two-way path before its first successful check.
 const RECENT_INPUT: Duration = Duration::from_secs(3);
+/// A WireGuard session can prove a quiet path before its first application echo.
+const SESSION_WARM_SECS: u64 = 120;
 /// Maximum number of peer checks the monitor keeps in flight.
 const OUTSTANDING: usize = 64;
 /// Maximum number of challenges the monitor answers per second.
@@ -119,6 +121,21 @@ struct Sample {
     path: Path,
     /// Authenticated traffic the engine received when the check began.
     received_bytes: u64,
+    /// The engine's authenticated handshake timestamp at the start of the check.
+    handshake_secs: u64,
+}
+
+impl Sample {
+    /// A recent session supplies prior path evidence even when its application was idle.
+    fn warm_session(&self) -> bool {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .is_ok_and(|now| {
+                now.as_secs()
+                    .checked_sub(self.handshake_secs)
+                    .is_some_and(|age| age < SESSION_WARM_SECS)
+            })
+    }
 }
 
 /// One outstanding, bounded echo.
@@ -154,6 +171,13 @@ async fn watch(
     let mut answers = 0;
     let mut sampling = true;
     loop {
+        let current = config_revision.load(Ordering::Acquire);
+        if revision != current {
+            seen.clear();
+            inbound.clear();
+            pending.clear();
+            revision = current;
+        }
         let deadline = pending.values().map(|entry| entry.until).min();
         tokio::select! {
             sample = direct_activity::next(&activity, &mut scratch), if sampling => {
@@ -169,13 +193,6 @@ async fn watch(
                         continue;
                     }
                 };
-                let current = config_revision.load(Ordering::Acquire);
-                if revision != current {
-                    seen.clear();
-                    inbound.clear();
-                    pending.clear();
-                    revision = current;
-                }
                 for sample in samples {
                     let node = match sample {
                         direct_activity::Sample::Sent(node) => node,
@@ -203,15 +220,8 @@ async fn watch(
             reply = receive_echo(echo.as_ref()), if !pending.is_empty() => {
                 match reply {
                     Ok((address, nonce)) => {
-                        let node = pending.iter().find_map(|(node, check)| {
-                            (check.nonce == nonce && check.sample.path.address == address).then_some(*node)
-                        });
-                        if let Some(node) = node {
-                            pending.remove(&node);
-                            if let Some(seen) = seen.get_mut(&node) {
-                                seen.proved = true;
-                            }
-                        }
+                        answer_check(&mut pending, &mut seen, address, nonce,
+                            revision, config_revision.load(Ordering::Acquire));
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(error) => {
@@ -260,7 +270,8 @@ async fn watch(
                     }
                     if revision == config_revision.load(Ordering::Acquire)
                         && (seen.get(node).is_some_and(|seen| seen.proved && seen.path == check.sample.path)
-                            || inbound.get(node).is_some_and(|at| now.duration_since(*at) <= RECENT_INPUT))
+                            || inbound.get(node).is_some_and(|at| now.duration_since(*at) <= RECENT_INPUT)
+                            || check.sample.warm_session())
                         && no_progress(&owner, &state, *node, &check.sample)
                     {
                         publish(&owner, &state, *node, check.sample.path.generation);
@@ -268,6 +279,29 @@ async fn watch(
                     false
                 });
             }
+        }
+    }
+}
+
+/// A reply can mark only an outstanding check from the installed snapshot.
+fn answer_check(
+    pending: &mut BTreeMap<NodeId, Pending>,
+    seen: &mut BTreeMap<NodeId, Seen>,
+    address: Ipv4Addr,
+    nonce: u64,
+    issued_revision: u64,
+    installed_revision: u64,
+) {
+    if issued_revision != installed_revision {
+        return;
+    }
+    let node = pending.iter().find_map(|(node, check)| {
+        (check.nonce == nonce && check.sample.path.address == address).then_some(*node)
+    });
+    if let Some(node) = node {
+        pending.remove(&node);
+        if let Some(seen) = seen.get_mut(&node) {
+            seen.proved = true;
         }
     }
 }
@@ -373,6 +407,7 @@ fn sample_path(
                     address: policy.peer.addresses.ipv4,
                 },
                 received_bytes: counter.received_bytes,
+                handshake_secs: counter.handshake_secs,
             }))
         })
         .ok()?
@@ -436,6 +471,7 @@ fn no_progress(
             };
             Ok(current == node
                 && counter.endpoint.map(canonical) == Some(check.path.endpoint)
+                && counter.handshake_secs == check.handshake_secs
                 && counter.received_bytes == check.received_bytes)
         })
         .unwrap_or(false)
@@ -456,4 +492,47 @@ fn publish(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>, node: NodeId, g
         )
         .await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    //! Echo evidence belongs to the snapshot that sent the check.
+    use super::*;
+
+    /// A late reply between a config update and its first traffic cannot prove the new path.
+    #[test]
+    fn echo_from_the_previous_snapshot_cannot_prove_the_current_one() {
+        let node = NodeId(1);
+        let address = Ipv4Addr::LOCALHOST;
+        let path = Path {
+            selector: [0; 16],
+            endpoint: SocketAddr::from((address, 1)),
+            generation: 1,
+            address,
+        };
+        let mut pending = BTreeMap::from([(
+            node,
+            Pending {
+                sample: Sample {
+                    path,
+                    received_bytes: 0,
+                    handshake_secs: 1,
+                },
+                nonce: 8,
+                until: Instant::now() + CHECK_TIME,
+            },
+        )]);
+        let mut seen = BTreeMap::from([(
+            node,
+            Seen {
+                path,
+                received_bytes: 0,
+                proved: false,
+            },
+        )]);
+        answer_check(&mut pending, &mut seen, address, 8, 1, 2);
+        assert!(!seen[&node].proved);
+        answer_check(&mut pending, &mut seen, address, 8, 2, 2);
+        assert!(seen[&node].proved);
+    }
 }

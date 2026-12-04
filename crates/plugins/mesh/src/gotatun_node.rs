@@ -4268,11 +4268,12 @@ mod tests {
                 .expect("proof channel stays open")
         );
 
-        // Variant 4: `apply` re-addressing a peer drops its running proof after the device write.
+        // Re-addressing a peer cancels the proof. Its late reply must leave the new address set.
         let (answered, proof) = tokio::sync::oneshot::channel();
         state
             .prove_direct(peer_key, direct_addr, None, answered)
             .await;
+        let (stale_reply, initiator) = held_handshake_response(&direct, &mut peer).await;
         let mut next = config.clone();
         next.version = 2;
         next.peers
@@ -4291,6 +4292,21 @@ mod tests {
                 .is_err()
         );
         assert!(state.proofs.is_empty());
+        direct
+            .send_to(&stale_reply, initiator)
+            .await
+            .expect("deliver the obsolete proof reply");
+        // The apply starts a new initiation. This round trip lets the receive worker consume
+        // the stale packet and confirms the new endpoint still carries the handshake.
+        let (current_reply, initiator) = held_handshake_response(&newer, &mut peer).await;
+        newer
+            .send_to(&current_reply, initiator)
+            .await
+            .expect("reply through the new endpoint");
+        assert_eq!(
+            state.counters().await.expect("live counters")[&peer_key].endpoint,
+            Some(newer_addr)
+        );
 
         // Variant 6: `engine_stopped` and `stop` clear running proofs.
         let (answered, proof) = tokio::sync::oneshot::channel();
