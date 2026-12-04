@@ -91,6 +91,8 @@ async fn refused(relay: &Relay, config: rustls::ClientConfig, quic: bool, malfor
 #[cfg(unix)]
 #[tokio::test]
 async fn refusal_totals_reach_stderr() {
+    use std::{io::Read, os::fd::OwnedFd, os::unix::net::UnixStream, process::Stdio};
+
     const CHILD: &str = "INFRATERNAL_RELAY_REFUSAL_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let test = module_path!()
@@ -108,7 +110,6 @@ async fn refusal_totals_reach_stderr() {
         assert_eq!(child.stderr, expected.as_bytes());
 
         // Services can inherit a journal socket instead of a pipe.
-        use std::{io::Read, os::fd::OwnedFd, os::unix::net::UnixStream, process::Stdio};
         let (mut reader, writer) = UnixStream::pair().unwrap();
         let child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &test, "--nocapture"])
