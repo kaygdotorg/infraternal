@@ -229,6 +229,8 @@ impl Probe {
 mod tests {
     //! Cryptographic controls use two distinct keys, stale sequences and both direction tags.
     use super::*;
+
+    /// Make a deterministic key from a repeated byte for the proof tests.
     fn fixture_key(byte: u8) -> PathKey {
         PathKey(Arc::new(aws_lc_rs::hmac::Key::new(
             aws_lc_rs::hmac::HMAC_SHA256,
