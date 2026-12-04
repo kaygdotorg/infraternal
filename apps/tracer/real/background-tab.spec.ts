@@ -25,7 +25,8 @@ const strict = process.env.TRACER_MEASURE_ONLY !== "1";
 const linkOnly = process.env.TRACER_BACKGROUND_LINK_ONLY === "1";
 const hiddenDurations = (process.env.TRACER_BACKGROUND_HIDDEN_MS ?? "5000,30000").split(",").map(Number);
 const SAMPLE_MS = 10_000;
-const HIDDEN_SETTLE_MS = 35_000; // Let the final layout, cursor and visibility work settle before the idle check.
+/** Exclude work caused by the visibility transition and the last cursor blink from the idle sample. */
+const HIDDEN_SETTLE_MS = 35_000;
 const TICK_MS = 10; // USER_HZ is 100 on the Linux VMs.
 
 /** App work counters, separate from the browser engine's own rendering and timers. */
@@ -259,6 +260,7 @@ test("a background tab stays quiet and answers its first key promptly on return"
     // B. Drive the hidden app state without freezing the page or throttling its APIs. This catches recurring
     // app work even when a browser would otherwise defer it during a real tab switch.
     await setVisibility(page, true);
+    // sleep: Measure quiet after a fixed settle window so one-off visibility work cannot count as recurring work.
     await page.waitForTimeout(HIDDEN_SETTLE_MS);
     const beforeWork = await hiddenWork();
     const hidden = await sample("hidden");
