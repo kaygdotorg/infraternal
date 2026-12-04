@@ -752,6 +752,8 @@ struct PeerState {
     failed_quic: Option<usize>,
     /// The relay index and link id the data path uses.
     active: Option<(usize, LinkId)>,
+    /// The active carrier that lost its peer link while its own registration stayed live.
+    resume_slot: Option<usize>,
     /// Keep the prior slot until the peer confirms delivery on the replacement.
     handoff_from: Option<usize>,
     /// Identity of the candidate proof currently allowed to commit.
@@ -794,6 +796,7 @@ impl PeerState {
             standby_for: Arc::from([]),
             failed_quic: None,
             active: None,
+            resume_slot: None,
             handoff_from: None,
             handoff_trial: None,
             handoff_retry_after: Duration::ZERO,
@@ -1108,6 +1111,22 @@ impl PeerState {
         }
         self.rtt[index].clear();
         self.probing[index] = None;
+    }
+
+    /// A restarted peer may rejoin this same carrier with a different link ID.
+    /// Keep the first preference while a backup is carrying or waiting to unlink.
+    fn note_peer_unlinked(&mut self, index: usize) {
+        if self.resume_slot.is_none() && self.active.is_some_and(|(active, _)| active == index) {
+            self.resume_slot = Some(index);
+        }
+    }
+
+    /// Restore the preferred peer link on the same live registration once it returns.
+    fn resumed_link(&mut self) -> Option<(usize, LinkId)> {
+        let slot = self.resume_slot?;
+        let id = self.links[slot].filter(|_| self.eligible(slot))?;
+        self.resume_slot = None;
+        Some((slot, id))
     }
 
     /// Cancel the pending failure timer as soon as this QUIC link answers or is replaced.
@@ -3248,13 +3267,17 @@ async fn settle(shared: &Arc<Shared>, peer: &Arc<Peer>) {
             .filter(|(index, _)| state.measured() || shared.retiring(*index, &desired));
         // On the direct path the relay links are standby: they carry nothing.
         let active = if state.on_direct() {
+            state.resume_slot = None;
             None
         } else {
-            kept.or_else(|| {
-                let previous = state.handoff_from?;
-                state.links[previous].map(|id| (previous, id))
-            })
-            .or_else(|| state.best_link())
+            state
+                .resumed_link()
+                .or(kept)
+                .or_else(|| {
+                    let previous = state.handoff_from?;
+                    state.links[previous].map(|id| (previous, id))
+                })
+                .or_else(|| state.best_link())
         };
         let changed = state.active != active;
         handoff::link_changed(shared, peer, &mut state, &desired, active);
@@ -4401,6 +4424,24 @@ mod review_j375_tests;
 mod relay_identity_refresh_tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
     use super::*;
+
+    /// A backup's later unlink must leave preference with the original peer link.
+    #[test]
+    fn peer_restart_prefers_the_previous_carrier_when_its_link_returns() {
+        let mut state = PeerState::new(2);
+        state.active = Some((0, LinkId(1)));
+        state.links[0] = Some(LinkId(1));
+        state.note_peer_unlinked(0);
+        state.links[0] = None;
+        state.active = Some((1, LinkId(2)));
+        state.links[1] = Some(LinkId(2));
+        assert_eq!(state.resumed_link(), None);
+
+        state.note_peer_unlinked(1);
+        state.links[0] = Some(LinkId(3));
+        assert_eq!(state.resumed_link(), Some((0, LinkId(3))));
+        assert_eq!(state.resumed_link(), None);
+    }
     use infraternal_plugin_relay::{
         relay::{Admission, Limits, Relay},
         testing::{Authority, Purpose},

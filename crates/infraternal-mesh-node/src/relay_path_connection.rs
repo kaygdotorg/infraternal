@@ -19,6 +19,9 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, watch};
 
+/// An unused candidate gets one attempt to link and prove delivery.
+const STAGED_WINDOW: Duration = Duration::from_secs(2);
+
 /// Delays for failed candidates are timestamps. Only actual traffic wakes the slots.
 pub(super) struct StageTraffic {
     waiting: AtomicU8,
@@ -424,6 +427,7 @@ async fn receive_notices(shared: &Arc<Shared>, live: &Live, mut notices: Session
                 continue;
             }
             if link.is_none() {
+                state.note_peer_unlinked(index);
                 // A link we still held ended from the peer's side, so our
                 // request stays pending at the relay. A link we already
                 // dropped is the echo of our own withdrawal: nothing pending.
@@ -440,6 +444,26 @@ async fn receive_notices(shared: &Arc<Shared>, live: &Live, mut notices: Session
         }
         settle(shared, &peer).await;
     }
+}
+
+/// Drop a candidate that never carried a pair. The driver then parks on traffic.
+async fn unused_stage(shared: &Shared, live: &Live) {
+    if live.target.staged {
+        // sleep: allow link setup and its single delivery proof before parking the carrier.
+        tokio::time::sleep(STAGED_WINDOW).await;
+        let staged = shared
+            .target(live.index)
+            .is_some_and(|target| target.staged);
+        let serves_pair = read(&shared.peers).values().any(|peer| {
+            lock(&peer.state)
+                .active
+                .is_some_and(|(slot, _)| slot == live.index)
+        });
+        if staged && !serves_pair {
+            return;
+        }
+    }
+    pending::<()>().await;
 }
 
 /// Serve one relay connection until its control stream closes, watching path MTU changes too.
@@ -466,6 +490,7 @@ async fn serve(
         () = underlay_changed(underlay) => true,
         () = replaced => true,
         () = receive_notices(shared, &live, notices) => false,
+        () = unused_stage(shared, &live) => false,
         // Never ends by itself. As part of this future it stops with the connection, also
         // when the driver itself is aborted.
         () = watch_relay_mtu(shared, &live) => false,
@@ -485,6 +510,9 @@ async fn serve(
             let mut state = lock(&peer.state);
             state.links[index] = None;
             state.requested[index] = false;
+            if state.resume_slot == Some(index) {
+                state.resume_slot = None;
+            }
             state.link_changed(index);
         }
         // Settling also asks the remaining live relays for any link still missing.
@@ -600,6 +628,19 @@ mod tests {
                 .await
                 .is_err(),
             "a closed candidate redialed without an event"
+        );
+        paths.shared.stage_traffic.wake(paths.shared.epoch);
+        let next = tokio::time::timeout(Duration::from_secs(1), server.accept())
+            .await
+            .map_err(io::Error::other)?
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let connection = next.await.map_err(io::Error::other)?;
+        connection.close(0_u32.into(), b"fixture complete");
+        assert!(
+            tokio::time::timeout(BACKOFF * 2, server.accept())
+                .await
+                .is_err(),
+            "one traffic wake must produce one attempt"
         );
         paths.shutdown(false).await;
         Ok(())

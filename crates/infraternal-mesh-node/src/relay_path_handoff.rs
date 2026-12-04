@@ -138,6 +138,7 @@ async fn finish(shared: &Arc<Shared>, peer: &Arc<Peer>, trial: &Trial, delivered
             && trial.carrier.listed(&desired);
         if confirmed {
             state.handoff_from = None;
+            state.resume_slot = None;
             *lock(&shared.proved_revision) = Some(trial.revision);
             emit(shared, Event::CarriersChanged);
             shared.slot_changed.notify_one();
