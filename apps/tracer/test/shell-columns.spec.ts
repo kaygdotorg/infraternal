@@ -15,7 +15,7 @@ async function threeColumns(page: Page): Promise<void> {
   await expect(page.locator(".sh-root").first()).toBeVisible({ timeout: 20_000 });
   await page.locator(".sh-root .ui-window:visible").getByText("Personal", { exact: true }).first().click();
   await page.locator(".sh-root .ui-window:visible").getByText("Mail", { exact: true }).first().click();
-  expect(await page.locator(".sh-column").count(), "Secrets, the vault and the item each have a column").toBeGreaterThanOrEqual(3);
+  expect(await page.locator(".sh-track .sh-column:visible").count(), "Secrets, the vault and the item each have a column").toBeGreaterThanOrEqual(3);
 }
 
 /** For the windows wholly in view: every mask in use and every row whose words fall outside their card. */
@@ -43,9 +43,9 @@ for (const from of ["first", "last"] as const) {
   test(`closing the ${from} column each time leaves no stale mask and no clipped words`, async ({ page }) => {
     await threeColumns(page);
     for (let step = 0; step < 2; step++) {
-      const columns = page.locator(".sh-track .sh-column");
+      const columns = page.locator(".sh-track .sh-column:visible");
       const count = await columns.count();
-      await (from === "first" ? columns.first() : columns.nth(count - 1)).locator('[data-action="close"]').first().click();
+      await (from === "first" ? columns.first() : columns.nth(count - 1)).getByRole("button", { name: "Close", exact: true }).first().click();
       await expect(columns).toHaveCount(count - 1);
       // The mask is written after the layout's reflow ends; poll until it reads clean instead of waiting a fixed time.
       await expect.poll(() => page.evaluate(measure), { timeout: 5000 }).toEqual({ masked: [], outside: [] });
