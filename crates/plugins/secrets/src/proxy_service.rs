@@ -1,4 +1,7 @@
 //! Runs one request after checking the account grant and the key's host policy (D415).
+//!
+//! The audit worker syncs complete log rows in groups. On shutdown it tries to
+//! flush pending rows, but process exit can cut short this best-effort flush.
 
 use crate::{
     proxy_http::{Client, HttpsEndpoint, Outcome},
