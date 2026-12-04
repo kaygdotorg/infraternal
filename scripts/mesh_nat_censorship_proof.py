@@ -1146,6 +1146,7 @@ def cut_quic(topology: Topology, members: list, pinger: Pinger, port: int, phase
 def cut_direct(
     topology: Topology, members: list, pingers: list[Pinger], targets: list[str],
     phase_ms: int, case: str, measure_idle: bool, listed: dict, replacement: dict | None = None,
+    restart=None,
 ) -> dict:
     """Cut direct UDP after the installed pair has settled, leaving its relay reachable."""
     from mesh_agent_fixture import switch_growth, thread_switches
@@ -1188,9 +1189,10 @@ def cut_direct(
         result["returned_to_direct"] = wait_for_direct_again(topology, members, sides, pingers[-1])
         if result["returned_to_direct"]:
             result["second_cut"] = direct_cut_round(topology, members, pingers, targets, sides, case)
-    if case in {"failed-replacement", "unreachable-replacement"} and result["first_reply_ms"] is not None:
+    if case in {"failed-replacement", "unreachable-replacement", "restart-handoff"} and result["first_reply_ms"] is not None:
         result["replacement"] = replace_relay_list(
-            members, pingers[-1], listed, resolves=case == "unreachable-replacement",
+            members, pingers[-1], listed, resolves=case != "failed-replacement",
+            restart=restart if case == "restart-handoff" else None,
         )
     if case == "successful-handoff" and result["first_reply_ms"] is not None:
         assert replacement is not None
@@ -1236,7 +1238,12 @@ for sequence in range(80):
             "relayed": [bool(relay_status(node).get("relayed")) for node in members]}
 
 
-def replace_relay_list(members: list, pinger: Pinger, listed: dict, resolves: bool) -> dict:
+def saved_relays(member) -> list:
+    """Read the node's private restart list, which contains public relay entries."""
+    return json.loads((member.state / "mesh" / "mesh-relays.json").read_text())["relays"]
+
+
+def replace_relay_list(members: list, pinger: Pinger, listed: dict, resolves: bool, restart=None) -> dict:
     """Keep the live relay during a failed start, then apply the working list again."""
     member = members[0]
     # A numeric address passes resolution but the adjacent port has no relay listener.
@@ -1253,7 +1260,17 @@ def replace_relay_list(members: list, pinger: Pinger, listed: dict, resolves: bo
     time.sleep(1)
     kept = pinger.first_after(time.monotonic(), 2, sent_after=True) is not None
     active = bool(relay_status(member).get("relayed"))
-    saved = json.loads((member.state / "mesh" / "mesh-relays.json").read_text())["relays"]
+    saved = saved_relays(member)
+    if restart is not None:
+        started = time.monotonic()
+        members[0] = restart(member)
+        delivered, _ = wait_for_relay(members, [pinger], started, "restart-handoff")
+        active_after_restart = any(
+            pair.get("via") == RELAY_NAME for pair in relay_status(members[0]).get("relayed", [])
+        )
+        return {"kept_working": kept, "kept_relay": active, "kept_startup_list": saved == listed["relays"],
+                "restarted_on_previous_relay": active_after_restart,
+                "restart_reply_ms": round(delivered[0] * 1000, 3) if delivered[0] is not None else None}
     member.call("mesh.relays", listed)
     replied, _ = wait_for_relay(members, [pinger], time.monotonic(), "coordinator-resumes")
     return {"kept_working": kept, "kept_relay": active, "kept_startup_list": saved == listed["relays"],
@@ -1271,8 +1288,7 @@ def handoff(members: list, pinger: Pinger, replacement: dict) -> dict:
     while time.monotonic() - start < 15:
         if all(any(pair.get("via") == replacement_relay_name for pair in relay_status(member).get("relayed", []))
                for member in members):
-            last = all(json.loads((member.state / "mesh" / "mesh-relays.json").read_text())["relays"] == replacement["relays"]
-                       for member in members)
+            last = all(saved_relays(member) == replacement["relays"] for member in members)
             if last:
                 break
         # sleep: space status reads while the existing carrier probes the candidate.
@@ -1391,7 +1407,7 @@ def wait_for_relay(
     """Carry notices over the trusted fixture links while pings measure both directions."""
     notices = [0, 0]
     with ThreadPoolExecutor(max_workers=len(pingers)) as executor:
-        timeout = 4 if case == "coordinator-resumes" else 2
+        timeout = 10 if case == "restart-handoff" else 4 if case == "coordinator-resumes" else 2
         replies = [executor.submit(pinger.first_after, installed, timeout, sent_after=True)
                    for pinger in pingers]
         while not all(reply.done() for reply in replies):
@@ -1581,9 +1597,22 @@ def run_relay_profile(
             row["direct_cut"] = startup_without_flap(topology.nodes["A"], members, pinger, applied)
             return row
         if direct_cut_phase_ms is not None:
+            def restart(member):
+                """Kill the fixture process and bring up a new one with its own saved mesh state."""
+                member.crash()
+                os.environ["INFRATERNAL_TEST_RELAY_HOST_LEAF"] = str(Path(scratch) / "host-A.pem")
+                os.environ["INFRATERNAL_TEST_RELAY_CA"] = str(ca)
+                try:
+                    restored = BinaryNode(binary, scratch, topology.node_pid["A"], member.state)
+                finally:
+                    os.environ.pop("INFRATERNAL_TEST_RELAY_HOST_LEAF", None)
+                    os.environ.pop("INFRATERNAL_TEST_RELAY_CA", None)
+                nodes.append(restored)
+                return restored
+
             row["direct_cut"] = cut_direct(
                 topology, members, pingers, [target, snapshot["addresses"][0]["ipv4"]],
-                direct_cut_phase_ms, direct_case, measure_idle, listed, replacement,
+                direct_cut_phase_ms, direct_case, measure_idle, listed, replacement, restart,
             )
             return row
         pinger.take()
@@ -1912,6 +1941,13 @@ def outer(args: argparse.Namespace) -> int:
                             for cut in cuts if (replacement := cut.get("replacement")))
             print(json.dumps({"trials": len(cuts), "replacement_recovered": recovered}))
             return int(recovered != len(cuts))
+        if args.direct_case == "restart-handoff":
+            recovered = sum(replacement.get("kept_startup_list")
+                            and replacement.get("restarted_on_previous_relay")
+                            and replacement.get("restart_reply_ms") is not None
+                            for cut in cuts if (replacement := cut.get("replacement")))
+            print(json.dumps({"trials": len(cuts), "previous_relay_restored": recovered}))
+            return int(recovered != len(cuts))
         if args.direct_case == "successful-handoff":
             completed = sum(all(cut.get("handoff", {}).get(key)
                                 for key in ("kept_until_linked", "committed", "delivered"))
@@ -1995,7 +2031,8 @@ def main() -> None:
         "one-sided", "two-sided", "one-sided-offline", "two-sided-offline", "loss-jitter",
         "startup-probe-loss", "ingress", "check-only-loss", "coordinator-resumes", "second-cut",
         "one-way", "failed-replacement",
-        "active-udp-cut", "established-tcp-cut", "unanswered-syn", "unreachable-replacement", "successful-handoff",
+        "active-udp-cut", "established-tcp-cut", "unanswered-syn", "unreachable-replacement",
+        "successful-handoff", "restart-handoff",
     ), help="select the traffic direction and coordinator availability for the direct-path proof")
     parser.add_argument("--skip-direct-idle", action="store_true", help="skip the 30 second idle baseline")
     parser.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)

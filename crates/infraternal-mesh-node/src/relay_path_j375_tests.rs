@@ -181,7 +181,18 @@ async fn stale_relay_callback_must_not_overwrite_direct_path_budget() {
     )
     .await
     .unwrap();
-    let live = Arc::new(Live::new(0, Session::Quic(Box::new(client))));
+    let live = Arc::new(Live::new(
+        0,
+        Session::Quic(Box::new(client)),
+        slots::Target {
+            spec: RelaySpec {
+                address: Some(relay.local_addr().unwrap()),
+                websocket: false,
+                name: "relay.mesh.test".into(),
+            },
+            standby_for: None,
+        },
+    ));
     let maximum = live.client.max_datagram_size();
     assert_eq!(maximum, Some(1434));
     let budget = Arc::new(AtomicU16::new(1392));
@@ -198,7 +209,6 @@ async fn stale_relay_callback_must_not_overwrite_direct_path_budget() {
         probe_registration: 0,
         key: PairSecret::from_private(&[2; 32]).unwrap().public(),
         both_start: false,
-        tokens: vec![],
         prepare_handshake: Arc::new(|| Ok(())),
         handshake_starter: Arc::new(|| {}),
         rehandshake: Arc::new(|| {}),
@@ -213,6 +223,7 @@ async fn stale_relay_callback_must_not_overwrite_direct_path_budget() {
         }),
         active: RwLock::new(Some((live.clone(), LinkId(1)))),
         relay_ready: AtomicBool::new(true),
+        handing_off: AtomicBool::new(false),
         refreshing_route_mtu: AtomicBool::new(false),
         next_round_ms: AtomicU64::new(0),
         received_us: Box::new([AtomicU64::new(0)]),
@@ -224,7 +235,6 @@ async fn stale_relay_callback_must_not_overwrite_direct_path_budget() {
     let shared = Arc::new(Shared {
         local: secret.public(),
         secret,
-        by_token: RwLock::default(),
         wg_port: 0,
         quic: Some(QuicDial {
             endpoint,
@@ -234,8 +244,10 @@ async fn stale_relay_callback_must_not_overwrite_direct_path_budget() {
         network: watch::channel(NetworkChange::default()).0,
         carry: carry::Budget::new(0),
         fallback: None,
-        standby_for: Arc::from([]),
         relays: vec![],
+        desired: RwLock::default(),
+        list_revision: AtomicU64::new(0),
+        slot_changed: tokio::sync::Notify::new(),
         live: vec![],
         peers: RwLock::new(HashMap::from([(host, peer.clone())])),
         events,

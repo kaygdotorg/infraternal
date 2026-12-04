@@ -1272,7 +1272,15 @@ impl Dialed {
     /// A WebSocket-only relay with no resolved address and no QUIC sibling falls back to
     /// [`default_source`], so non-wake source-address changes still replace it (J1551 P3).
     fn now(shared: &Shared, index: usize) -> Self {
-        let address = shared.target(index).and_then(|target| {
+        let target = live(shared, index)
+            .map(|live| live.target.clone())
+            .or_else(|| shared.target(index));
+        Self::for_target(shared, target.as_ref())
+    }
+
+    /// Snapshot the current host route for the target about to be dialed.
+    fn for_target(shared: &Shared, target: Option<&slots::Target>) -> Self {
+        let address = target.and_then(|target| {
             target.spec.address.or_else(|| {
                 // The extra TCP slot reaches the same relay as its QUIC sibling.
                 shared.target(target.standby_for?)?.spec.address
@@ -1415,6 +1423,12 @@ impl Shared {
         (0..self.relays.len())
             .map(|index| self.primary(index))
             .collect()
+    }
+
+    /// A carrier removed from the desired list remains usable until its pair has moved.
+    fn retiring(&self, index: usize, desired: &[RelaySpec]) -> bool {
+        self.target(index)
+            .is_some_and(|target| !slots::allowed(&target, desired))
     }
 
     /// Monotonic time since this node's relay paths started.
@@ -1876,6 +1890,12 @@ impl RelayPaths {
         // Tokens from the key the peer's sessions use now: during a key overlap that is the
         // previous key until the switch (`previous_active`), the same choice as its routes.
         let key = kernel.active_key();
+        if let Some(target) =
+            (0..self.shared.relays.len()).find_map(|index| self.shared.target(index))
+            && self.shared.secret.token(&key, &target.spec.name).is_none()
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let existing = { read(&self.shared.peers).get(&peer).cloned() };
         let mut expected_addresses = Vec::new();
         for address in kernel
@@ -2428,9 +2448,14 @@ async fn watch_slots(shared: Arc<Shared>) {
             }
         }
         let revision = shared.list_revision.load(Ordering::Acquire);
+        drop(states);
+        drop(peers);
+        drop(desired);
         if changed || revision != reported {
             reported = revision;
-            emit(&shared, Event::CarriersChanged);
+            if shared.events.send(Event::CarriersChanged).await.is_err() {
+                return;
+            }
         }
     }
 }
@@ -2686,6 +2711,7 @@ fn probe_round(shared: &Arc<Shared>, peer: &Arc<Peer>) {
         Ordering::Relaxed,
     );
     let (probes, direct_ping, moved) = {
+        let desired = read(&shared.desired);
         let mut state = lock(&peer.state);
         // A pair with a direct path has a choice from its first link; with no link at all it
         // still probes the direct path, to learn whether a relay could beat it.
@@ -2720,7 +2746,11 @@ fn probe_round(shared: &Arc<Shared>, peer: &Arc<Peer>) {
             state.probing[index] = Some((token, now));
             probes.push((index, id, token, fast == Some(index)));
         }
-        let moved = state.first_measured(now) || state.choose(now);
+        let moving = state.handoff_from.is_some()
+            || state
+                .active
+                .is_some_and(|(slot, _)| shared.retiring(slot, &desired));
+        let moved = !moving && (state.first_measured(now) || state.choose(now));
         if moved {
             advance_generation(peer);
         }
@@ -2867,15 +2897,15 @@ fn answered(shared: &Arc<Shared>, peer: &Arc<Peer>, index: usize, id: LinkId, to
             .counters
             .probe_answers
             .fetch_add(1, Ordering::Relaxed);
-        let retiring = state.active.filter(|(slot, _)| {
-            shared
-                .target(*slot)
-                .is_some_and(|target| !slots::allowed(&target, &desired))
-        });
+        let retiring = state
+            .active
+            .filter(|(slot, _)| shared.retiring(*slot, &desired));
         let candidate = shared
             .target(index)
             .is_some_and(|target| slots::allowed(&target, &desired));
-        let moved = if let Some((previous, _)) = retiring {
+        let moved = if state.handoff_from.is_some() {
+            false
+        } else if let Some((previous, _)) = retiring {
             if candidate && previous != index {
                 state.handoff_from = Some(previous);
                 peer.handing_off.store(true, Ordering::Release);
@@ -2886,7 +2916,7 @@ fn answered(shared: &Arc<Shared>, peer: &Arc<Peer>, index: usize, id: LinkId, to
                 false
             }
         } else {
-            state.handoff_from.is_none() && (state.first_measured(now) || state.choose(now))
+            state.first_measured(now) || state.choose(now)
         };
         if moved {
             advance_generation(peer);
@@ -2974,6 +3004,7 @@ fn apply_direct(shared: &Arc<Shared>, answer: &Answer) {
     };
     let now = shared.now();
     let moved = {
+        let desired = read(&shared.desired);
         let mut state = lock(&peer.state);
         if !state.heard_from(now, answer.endpoint, answer.lost) {
             return;
@@ -2990,7 +3021,11 @@ fn apply_direct(shared: &Arc<Shared>, answer: &Answer) {
                 probes.want_round_in(interval);
             }
         }
-        let moved = state.first_measured(now) || state.choose(now);
+        let moving = state.handoff_from.is_some()
+            || state
+                .active
+                .is_some_and(|(slot, _)| shared.retiring(slot, &desired));
+        let moved = !moving && (state.first_measured(now) || state.choose(now));
         if moved {
             advance_generation(&peer);
         }
@@ -3112,12 +3147,7 @@ async fn settle(shared: &Arc<Shared>, peer: &Arc<Peer>) {
         let kept = state
             .active
             .filter(|&(index, id)| state.links[index] == Some(id) && state.eligible(index))
-            .filter(|(index, _)| {
-                state.measured()
-                    || shared
-                        .target(*index)
-                        .is_some_and(|target| !slots::allowed(&target, &desired))
-            });
+            .filter(|(index, _)| state.measured() || shared.retiring(*index, &desired));
         // On the direct path the relay links are standby: they carry nothing.
         let active = if state.on_direct() {
             None
@@ -3512,7 +3542,6 @@ async fn drive(shared: Arc<Shared>, index: usize) {
         {
             return;
         }
-        let spec = &selected.spec;
         let recently_healthy =
             last_healthy.is_some_and(|healthy: Instant| healthy.elapsed() < RECENT_HEALTH);
         let connect_deadline = if recently_healthy {
@@ -3558,12 +3587,13 @@ async fn drive(shared: Arc<Shared>, index: usize) {
                 }
                 continue;
             }
-            connection = connect(&shared, spec, connect_deadline, try_udp) => connection,
+            connection = dial_target(&shared, &selected, connect_deadline, try_udp) => connection,
         };
-        if let Some((client, notices)) = connection {
+        if let Some((client, notices, dialed_target)) = connection {
             if matches!(client, Session::Tcp(_)) && try_udp {
                 udp_unreachable_until = Some(Instant::now() + RECENT_HEALTH);
             }
+            let dialed = Dialed::for_target(&shared, Some(&dialed_target));
             let replaced = async {
                 tokio::select! {
                     () = stale(&shared, index, &mut changes, dialed) => {}
@@ -3575,7 +3605,7 @@ async fn drive(shared: Arc<Shared>, index: usize) {
                 index,
                 client,
                 notices,
-                selected.clone(),
+                dialed_target,
                 &mut underlay,
                 replaced,
             )
@@ -3623,6 +3653,36 @@ async fn drive(shared: Arc<Shared>, index: usize) {
             () = tokio::time::sleep(backoff) => {}
         }
     }
+}
+
+/// A retained carrier keeps its connection. On a later redial, try the newly listed
+/// address for that same relay first, with the previous working address as fallback.
+async fn dial_target(
+    shared: &Shared,
+    target: &slots::Target,
+    deadline: Duration,
+    try_udp: bool,
+) -> Option<(Session, SessionNotices, slots::Target)> {
+    let next = read(&shared.desired)
+        .iter()
+        .find(|entry| entry.name == target.spec.name)
+        .and_then(|entry| entry.address)
+        .filter(|address| {
+            target
+                .spec
+                .address
+                .is_some_and(|current| current != *address)
+        });
+    if let Some(address) = next {
+        let mut preferred = target.clone();
+        preferred.spec.address = Some(address);
+        if let Some((session, notices)) = connect(shared, &preferred.spec, deadline, try_udp).await
+        {
+            return Some((session, notices, preferred));
+        }
+    }
+    let (session, notices) = connect(shared, &target.spec, deadline, try_udp).await?;
+    Some((session, notices, target.clone()))
 }
 
 /// Wake on an underlay change or when the provider retires. Desktop relays have no monitor.

@@ -601,7 +601,20 @@ async fn many_peers_fixture(
     )
     .await
     .unwrap();
-    let live = Arc::new(Live::new(0, Session::Quic(Box::new(client))));
+    let spec = RelaySpec {
+        address: Some(relay.local_addr().unwrap()),
+        websocket: false,
+        name: "r.example.org".into(),
+    };
+    let target = slots::Target {
+        spec: spec.clone(),
+        standby_for: None,
+    };
+    let live = Arc::new(Live::new(
+        0,
+        Session::Quic(Box::new(client)),
+        target.clone(),
+    ));
     let engine = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let shared_socket = Arc::new(ShimSocket::bind(engine.local_addr().unwrap().port()).unwrap());
     let total = Arc::new(AtomicUsize::new(0));
@@ -621,7 +634,6 @@ async fn many_peers_fixture(
             probe_registration: NEXT_PROBE_REGISTRATION.fetch_add(1, Ordering::Relaxed),
             key: PairSecret::from_private(&[10; 32]).unwrap().public(),
             both_start: true,
-            tokens: vec![],
             prepare_handshake: Arc::new(|| Ok(())),
             handshake_starter: Arc::new(|| {}),
             rehandshake: Arc::new(move || {
@@ -636,6 +648,7 @@ async fn many_peers_fixture(
             state: Mutex::new(state),
             active: RwLock::new(None),
             relay_ready: AtomicBool::new(false),
+            handing_off: AtomicBool::new(false),
             refreshing_route_mtu: AtomicBool::new(false),
             next_round_ms: AtomicU64::new(0),
             received_us: Box::new([AtomicU64::new(0)]),
@@ -649,7 +662,6 @@ async fn many_peers_fixture(
     let shared = Arc::new(Shared {
         local: secret.public(),
         secret,
-        by_token: RwLock::default(),
         wg_port: 0,
         quic: Some(QuicDial {
             endpoint: endpoint.clone(),
@@ -659,12 +671,10 @@ async fn many_peers_fixture(
         network: watch::channel(NetworkChange::default()).0,
         carry: carry::Budget::new(1),
         fallback: None,
-        standby_for: Arc::from([None]),
-        relays: vec![RelaySpec {
-            address: Some(relay.local_addr().unwrap()),
-            websocket: false,
-            name: "r.example.org".into(),
-        }],
+        relays: vec![watch::channel(Some(target)).0],
+        desired: RwLock::new(vec![spec]),
+        list_revision: AtomicU64::new(0),
+        slot_changed: tokio::sync::Notify::new(),
         live: vec![RwLock::new(Some(live.clone()))],
         peers: RwLock::new(peers),
         events,
