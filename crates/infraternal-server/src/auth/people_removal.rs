@@ -158,6 +158,14 @@ impl PeopleRemoval {
             hosts.push((host, retired));
         }
 
+        // Account removal also exposes any unseen reports from foreign hosts.
+        let inbox_owner: Option<String> = sqlx::query_scalar(
+            "SELECT u.id FROM users u WHERE u.owner=1 AND u.removed_at IS NULL AND EXISTS(              SELECT 1 FROM remote_access_reports r JOIN remote_hosts h ON h.id=r.host_id              WHERE r.person_id=? AND r.seen_at IS NULL AND h.owner_id<>u.id)",
+        )
+        .bind(&target)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let inbox_recipient = inbox_owner.map(|owner| (auth.clone(), owner));
         let service = self.clone();
         let wake = auth.revocations.clone();
         let machines = hosts.len();
@@ -176,7 +184,7 @@ impl PeopleRemoval {
                         .map_err(|_| Error::Denied)?,
                 );
             }
-            tx.commit().await?;
+            crate::access_report::commit_inbox(tx, inbox_recipient).await?;
             for (host, retired) in hosts {
                 if retired {
                     service.0.store.1.tombstoned(host);
@@ -301,12 +309,18 @@ impl Delivery {
         let Some(job) = next else { return Ok(()) };
         let report = self.report(&job).await?;
         if let Some(report) = report {
-            let written = sqlx::query("UPDATE people_login_cleanup SET report=? WHERE person=? AND host=? AND report IS NULL")
+            let mut tx = self.store.0.begin_with("BEGIN IMMEDIATE").await?;
+            let changed = sqlx::query("UPDATE people_login_cleanup SET report=? WHERE person=? AND host=? AND report IS NULL")
                 .bind(serde_json::to_string(&report)?).bind(job.person).bind(job.host)
-                .execute(&self.store.0).await?;
-            if written.rows_affected() > 0 {
-                self.store.3.publish();
-            }
+                .execute(&mut *tx).await?.rows_affected() != 0;
+            let recipient = if changed && let Some(auth) = self.store.inbox_auth() {
+                crate::access_report::inbox_owner(&mut tx)
+                    .await?
+                    .map(|owner| (auth, owner))
+            } else {
+                None
+            };
+            crate::access_report::commit_inbox(tx, recipient).await?;
         }
         Ok(())
     }

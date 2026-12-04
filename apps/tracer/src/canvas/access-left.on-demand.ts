@@ -10,14 +10,13 @@
  * deletes infraternal and its state and nothing else.
  *
  * A report that arrives while the page is open is also said once in a toast; when the toast is gone the item stays in
- * the Inbox until it is dismissed. The control connection tells the page when to read it, including on reconnect.
- * A refusal withdraws everything and stops asking.
+ * the Inbox until it is dismissed. The connection signals report changes. A refusal withdraws the list.
  */
 import { ICON_ALERT, ICON_CIRCLE_CHECK } from "../../../../packages/ui/src/icons";
 import type { InboxItem } from "../../../../packages/ui/src/inbox";
 import type { CoreScreen } from "../core-screen";
 import { existingInbox, inboxFor } from "./inbox-host";
-import { inboxRefresh, type InboxChanges } from "./inbox-refresh";
+import { coalesceInboxReads } from "./inbox-refresh";
 
 /** One waiting report, as the server words it. Nothing here is reworded in the page. */
 export interface AccessReportEntry {
@@ -104,12 +103,11 @@ export interface AccessReportInbox {
   dispose(): void;
 }
 
-/** Read the Inbox after the server installs its watch and when it reports a change. */
-export function createAccessReportInbox(core: CoreScreen, service: AccessReportService, subscribe?: InboxChanges): AccessReportInbox {
+/** Read the report list when the connection invalidates it or a dismissal needs reconciliation. */
+export function createAccessReportInbox(core: CoreScreen, service: AccessReportService): AccessReportInbox {
   let entries: AccessReportEntry[] = [];
   let known = new Set<string>();
   let loaded = false;
-  let stopped = false;
   let disposed = false;
   const keyOf = (entry: AccessReportEntry): string => `${entry.host_id}:${entry.person_id}`;
   const publish = (): void => {
@@ -121,17 +119,13 @@ export function createAccessReportInbox(core: CoreScreen, service: AccessReportS
     // Gone at once; a failed call brings it back on the next ask, so a dismissal never looks done when it is not.
     entries = entries.filter((other) => keyOf(other) !== keyOf(entry));
     publish();
-    void service.dismiss(entry.host_id, entry.person_id).catch(() => {
-      if (disposed) return;
-      core.toast.show({ message: "Couldn't dismiss this report. Check your connection and try again.", tone: "error", duration: 6000 });
-      void reads.refresh();
-    });
+    void service.dismiss(entry.host_id, entry.person_id).catch(() => { core.toast.show({ message: "Couldn't dismiss this report. Check your connection and try again.", tone: "error", duration: 6000 }); void refresh(); });
   };
-  const reads = inboxRefresh(async () => {
-    if (stopped || disposed) return;
+  const refresh = coalesceInboxReads(async () => {
+    if (disposed || document.visibilityState !== "visible") return;
     try {
       const answer = await service.list();
-      if (disposed) return;
+      if (disposed || document.visibilityState !== "visible") return;
       entries = answer.reports;
       // The first answer says nothing aloud when the person already knew (no toast for what waited before this page);
       // later answers say what is new.
@@ -141,18 +135,16 @@ export function createAccessReportInbox(core: CoreScreen, service: AccessReportS
       publish();
       if (fresh.length) core.toast.show({ message: arrivalMessage(fresh), duration: TOAST_MS, dismissible: true, icon: fresh.some((entry) => entry.outcome !== "unchanged") ? ICON_ALERT : ICON_CIRCLE_CHECK });
     } catch (error) {
-      if (disposed) return;
-      // The next hint or retry can restore a failed read. A refusal withdraws the list for this reader.
-      if (!(error instanceof AccessReportError) || (error.status !== 401 && error.status !== 403)) throw error;
-      stopped = true;
-      entries = []; publish();
+      if (!disposed && error instanceof AccessReportError && (error.status === 403 || error.status === 401)) {
+        entries = [];
+        publish();
+      }
     }
-  }, subscribe);
+  });
   return {
-    refresh: reads.refresh,
+    refresh,
     dispose() {
       disposed = true;
-      reads.dispose();
       existingInbox(core)?.set("access-left", []);
     },
   };

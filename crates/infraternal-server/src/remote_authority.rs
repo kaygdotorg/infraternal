@@ -445,7 +445,7 @@ impl EnrollmentStore {
             .bind(person.to_string())
             .fetch_one(&mut *transaction)
             .await?;
-        let mut stored_report = false;
+        let mut recipient = None;
         if pending {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -475,7 +475,16 @@ impl EnrollmentStore {
                 let rootless = mode.as_deref() != Some("rootful");
                 let report = report.clone().decided(rootless);
                 crate::access_report::store(&mut transaction, host, person, &report, now).await?;
-                stored_report = true;
+                // Mirror the authorized read: a report for a foreign host is
+                // visible to the Owner only after the person has been removed.
+                let owner: Option<String> = sqlx::query_scalar(
+                    "SELECT u.id FROM users u JOIN remote_hosts h ON h.id=?                      WHERE u.owner=1 AND u.removed_at IS NULL AND (h.owner_id=u.id OR EXISTS(                      SELECT 1 FROM users p WHERE p.id=? AND p.removed_at IS NOT NULL))",
+                )
+                .bind(host.as_bytes().as_slice())
+                .bind(person.to_string())
+                .fetch_optional(&mut *transaction)
+                .await?;
+                recipient = owner.and_then(|owner| self.inbox_auth().map(|auth| (auth, owner)));
             }
         }
         if pending && answer.is_none() {
@@ -502,7 +511,7 @@ impl EnrollmentStore {
         sqlx::query("DELETE FROM remote_host_bootstrap WHERE host_id=? AND EXISTS(SELECT 1 FROM remote_host_removals r WHERE r.host_id=remote_host_bootstrap.host_id) AND EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=remote_host_bootstrap.host_id AND q.person_id=? AND q.confirmed=1)")
             .bind(host.as_bytes().as_slice()).bind(person.to_string())
             .execute(&mut *transaction).await?;
-        self.3.commit(transaction, stored_report).await?;
+        crate::access_report::commit_inbox(transaction, recipient).await?;
         self.1.tombstoned(host);
         self.publish_revoked_authority().await;
         self.2.publish();
@@ -870,6 +879,15 @@ impl EnrollmentStore {
             .auth
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(auth);
+    }
+
+    /// The runtime auth shared by the WebSocket and report writers.
+    pub(crate) fn inbox_auth(&self) -> Option<crate::auth::Auth> {
+        self.1
+            .auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Publish Console session revocations committed inside a host-revocation sink.

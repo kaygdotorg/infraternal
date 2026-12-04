@@ -79,7 +79,7 @@ fn assert_change_hint(wire: &[u8]) {
         decoded.frame,
         Frame::Event {
             sub_id: 71,
-            event_json: br#"{"type":"inbox.changed"}"#,
+            event_json: b"{}",
         }
     ));
 }
