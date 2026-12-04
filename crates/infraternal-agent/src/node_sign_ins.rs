@@ -312,6 +312,11 @@ impl Denials {
             .retain(|_, denial| now.saturating_sub(denial.learned) < ENDED_FOR.as_secs());
         let wanted = key(sign_in, session);
         if !inner.ended.contains_key(&wanted) && inner.ended.len() >= Self::CAPACITY {
+            // No new denial can be stored, but the person must still be cut at once:
+            // the live connections it covers are closed now, and while the ledger is
+            // full no new connection is admitted (see `admit`). The end is not
+            // acknowledged, so the coordinator keeps it and tries again.
+            Self::cut_live(&mut inner, wanted, through);
             return Err(std::io::Error::from(std::io::ErrorKind::StorageFull));
         }
         let denial = inner.ended.entry(wanted).or_insert(Denial {
@@ -326,21 +331,7 @@ impl Denials {
             denial.learned = now;
         }
         // Enforce first, then make it durable: a failed write never weakens the denial.
-        let woken: Vec<Key> = inner
-            .live
-            .keys()
-            .filter(|(live_sign_in, live_session)| {
-                *live_sign_in == wanted.0 && (wanted.1.is_nil() || *live_session == wanted.1)
-            })
-            .copied()
-            .collect();
-        for live in woken {
-            if let Some(signal) = inner.live.get(&live) {
-                signal.send_modify(|highest| {
-                    *highest = Some(highest.map_or(through, |h| h.max(through)));
-                });
-            }
-        }
+        Self::cut_live(&mut inner, wanted, through);
         let Some(file) = inner.file.clone() else {
             // Enforced in memory, but never acknowledged: a restart would forget it.
             return if inner.memory_only {
@@ -366,6 +357,26 @@ impl Denials {
         )
     }
 
+    /// Close the live connections `wanted` covers, up to `through`: signal each
+    /// watcher so its connection ends now.
+    fn cut_live(inner: &mut Inner, wanted: Key, through: u64) {
+        let woken: Vec<Key> = inner
+            .live
+            .keys()
+            .filter(|(live_sign_in, live_session)| {
+                *live_sign_in == wanted.0 && (wanted.1.is_nil() || *live_session == wanted.1)
+            })
+            .copied()
+            .collect();
+        for live in woken {
+            if let Some(signal) = inner.live.get(&live) {
+                signal.send_modify(|highest| {
+                    *highest = Some(highest.map_or(through, |h| h.max(through)));
+                });
+            }
+        }
+    }
+
     /// Whether `generation` of `sign_in`'s `session` is denied.
     #[must_use]
     pub fn ended(&self, sign_in: Uuid, session: Option<Uuid>, generation: u64) -> bool {
@@ -386,6 +397,16 @@ impl Denials {
     ) -> Option<Watch> {
         let mut inner = self.lock();
         if inner.denied(sign_in, session, generation) {
+            return None;
+        }
+        // Deny-safe at capacity: with the ledger full, a denial the coordinator is
+        // still trying to deliver may not be storable, so nothing new is admitted until
+        // a stored denial expires. Expired denials are dropped first.
+        let now = unix_now();
+        inner
+            .ended
+            .retain(|_, denial| now.saturating_sub(denial.learned) < ENDED_FOR.as_secs());
+        if inner.ended.len() >= Self::CAPACITY {
             return None;
         }
         inner.live.retain(|_, signal| signal.receiver_count() > 0);

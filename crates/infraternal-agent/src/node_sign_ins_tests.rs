@@ -170,6 +170,34 @@ fn an_end_that_cannot_be_stored_is_not_acknowledged_and_nothing_is_evicted() {
     assert_eq!(full.len(), Denials::CAPACITY, "nothing was evicted");
 }
 
+/// With the ledger full, a new end is still enforced on the live connections at
+/// once (it is only not acknowledged), and nothing new is admitted until room
+/// returns: a sign-out never waits on capacity.
+#[tokio::test]
+async fn a_full_ledger_still_cuts_live_connections_and_admits_nothing_new() {
+    let denials = Denials::in_memory();
+    let (sign_in, session) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut live = denials
+        .admit(sign_in, Some(session), 1, open())
+        .expect("admitted before the ledger fills");
+    for _ in 0..Denials::CAPACITY {
+        denials.end(Uuid::new_v4(), None, ALL).unwrap();
+    }
+    assert!(
+        denials.end(sign_in, None, ALL).is_err(),
+        "not stored, so not acknowledged"
+    );
+    tokio::time::timeout(Duration::from_secs(5), live.ended())
+        .await
+        .expect("the live connection is cut at once");
+    assert!(
+        denials
+            .admit(Uuid::new_v4(), Some(Uuid::new_v4()), 1, open())
+            .is_none(),
+        "deny-safe while no new denial can be stored"
+    );
+}
+
 /// A cut is "through generation N": it closes and refuses N and below, and a
 /// higher generation issued after a restore is admitted and never reached by it,
 /// whether the cut arrives before or after (J1668 round 4).
