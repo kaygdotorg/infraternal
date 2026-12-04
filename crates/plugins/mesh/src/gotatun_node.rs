@@ -495,7 +495,7 @@ impl Engine {
                 }
                 let state = RuntimeState {
                     tun: Some(tun),
-                    installed_keys: config.as_ref().map(admitted_peer_keys).unwrap_or_default(),
+                    installed_keys: config.as_ref().map_or_default(admitted_peer_keys),
                     device,
                     handshakes: JoinSet::new(),
                     pending,
@@ -905,8 +905,8 @@ async fn initialize(
         .map(peers_for_config)
         .transpose()?
         .unwrap_or_default();
-    let admitted_peers = config.map(admitted_peer_keys).unwrap_or_default();
-    let probe_sources = config.map(probe_sources_for_config).unwrap_or_default();
+    let admitted_peers = config.map_or_default(admitted_peer_keys);
+    let probe_sources = config.map_or_default(probe_sources_for_config);
     // GotaTun starts its packet workers only when the builder has peers.
     // Node::up precedes the coordinator's first snapshot, so the bound
     // transport and key wait for that first nonempty peer set; they also stay

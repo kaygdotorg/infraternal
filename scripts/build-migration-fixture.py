@@ -674,6 +674,24 @@ def seed_synthetic_data(conn: sqlite3.Connection) -> None:
         "UPDATE remote_hosts SET revoked_at = ? WHERE id = ?",
         (T0 + 500, h_revoked),
     )
+    if "credential_proxy_nodes" in table_names(conn):
+        conn.execute("INSERT INTO credential_proxy_nodes(node_id, generation) VALUES (3, 2)")
+        grant_id = uuid_str(300)
+        scope = {
+            "id": list(uuid_bytes(300)),
+            "proxy_node": 3,
+            "program": {"node": 2, "uid": list(uuid_bytes(301)), "name": "fixture-ci", "node_name": "beta-dev"},
+            "key_name": "fixture-release",
+            "expires_at": None,
+            "renewal_verifier": [0] * 32,
+        }
+        conn.execute(
+            "INSERT INTO credential_proxy_grants(id, request_hash, requester, requester_key_hash, "
+            "request_deadline, proxy_node, program_node, scope_json, approved_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (grant_id, "synthetic-proxy-request", "u-owner", "synthetic-proxy-manager",
+             T0 + 600, 3, 2, json.dumps(scope), T0 + 590),
+        )
     if "action_audit" in table_names(conn):
         # One change by a key, one counted refusal by a browser and one open local change.
         conn.executemany(

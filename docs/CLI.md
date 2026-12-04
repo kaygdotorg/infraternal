@@ -302,6 +302,35 @@ With no default features the CLI keeps the action contracts and registry, while
 Tokio and SQLx in the plugin API are enabled only by `socket-host`. Node-side
 plugin descriptors and bounded action routing do not need those dependencies.
 
+## Credential proxy grants
+
+Run `secrets identity init` as the Unix user who will use the proxy. The
+command creates a private proof file and prints the numeric Unix user ID and
+public verifier for the grant request. The app device signs the key, machine and
+user. The proxy needs a trusted device verifier to activate the grant. The proxy checks the enrolled machine and the private proof. All
+processes with access to that user's proof can share the grant.
+
+Use the grant ID and proxy TLS fingerprint from the approved receipt:
+
+```sh
+infraternal secrets use <proxy-mesh-ip> <grant-id> <proxy-fingerprint> <proof-file> <method> <https-url>
+```
+
+The CLI checks the fingerprint before sending any proof. It saves the short
+credential beside the proof file with owner-only access and renews it when
+needed. The proof file and its cache need the same access controls.
+
+New Community keys can reach public and private HTTPS origins by default.
+The proxy verifies the server certificate, including for a private address.
+The proxy operator can set a key to `listed` to require explicit origin
+approval, or to `deny-all` to block use. An origin includes the effective port.
+
+To renew a proxy's replay history, run `secrets proxy unmark <node>` and
+wait for the proxy to confirm the removal. Then run `secrets proxy mark <node>`.
+Removal revokes the existing grants and rotates the proxy TLS key. The vault
+and audit stay on the node. Ask the app to approve new grants for the new
+fingerprint.
+
 ## Saved-session automation (D314, #251)
 
 On Linux builds with `plugin-agent`, run these commands from a saved shell in

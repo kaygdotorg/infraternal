@@ -84,7 +84,7 @@ pub fn from_issuer(
     locked: Option<bool>,
     clock: Option<&ClockHealth>,
 ) -> Result<CaStatus, crate::ca::CaError> {
-    let roots = issuer.map(|issuer| vec![(1, issuer)]).unwrap_or_default();
+    let roots = issuer.map_or_default(|issuer| vec![(1, issuer)]);
     from_roots(&roots, locked, clock)
 }
 

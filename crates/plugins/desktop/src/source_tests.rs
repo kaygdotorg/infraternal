@@ -1,4 +1,4 @@
-//! Controls cleanup scheduling to prove a retired source generation cannot remove a freshly prepared UUID [D198,D232], #146.
+//! Exercises source admission and cleanup without starting a native helper [D198,D232], #146.
 #![allow(clippy::unwrap_used)]
 use super::*;
 use crate::protocol::{Size, Target};
@@ -16,6 +16,119 @@ fn start() -> Start {
             canvas_height: 600.0,
             backing_scale: 1.0,
         },
+    }
+}
+
+/// An unused lane lets the test detect admission before any helper can start.
+struct UnusedLane;
+
+impl WireLane for UnusedLane {
+    /// Uses a fixed stream ID because this lane never sends a packet.
+    fn stream_id(&self) -> u32 {
+        1
+    }
+
+    /// Stays pending if the bridge incorrectly starts reading this lane.
+    fn receive(&self) -> Operation<'_, Result<Bytes, ()>> {
+        Box::pin(std::future::pending())
+    }
+
+    /// Stays pending if the bridge incorrectly starts writing this lane.
+    fn send<'a>(&'a self, _: &'a [u8]) -> Operation<'a, Result<(), ()>> {
+        Box::pin(std::future::pending())
+    }
+
+    /// Has no external resource to retire.
+    fn retire(&self) {}
+}
+
+/// A concurrent join can publish failed cleanup after the attach precheck.
+#[tokio::test]
+async fn attach_rechecks_cleanup_after_concurrent_join() {
+    let bridge = SourceBridge::new("missing-runtime".into(), "missing-helper".into(), 2);
+    bridge.set_enabled(true).await.unwrap();
+    let id = Uuid::from_u128(1);
+    bridge.prepare(id, start()).unwrap();
+    let worker = Worker::new(
+        watch::channel(false).0,
+        None,
+        None,
+        tokio::spawn(async { Outcome::failed(Err(PluginError::Rejected)) }),
+    );
+    bridge
+        .0
+        .state
+        .lock()
+        .unwrap()
+        .prepared
+        .get_mut(&id)
+        .unwrap()
+        .worker = Some(worker.clone());
+    let concurrent_join = worker.join.lock().await;
+    bridge.retire_previous(id).await.unwrap();
+    drop(concurrent_join);
+    assert!(worker.retire().await.is_err());
+
+    assert!(
+        bridge
+            .attach_capture(id, Arc::new(UnusedLane), Delivery::Reliable, [8; 16])
+            .is_err(),
+        "a later attach replaced a worker whose cleanup failed"
+    );
+    let state = bridge.0.state.lock().unwrap();
+    assert!(Arc::ptr_eq(
+        state.prepared[&id].worker.as_ref().unwrap(),
+        &worker
+    ));
+}
+
+/// A known session only accepts a lane while both the bridge and the record allow it.
+#[tokio::test]
+async fn attach_refuses_each_closed_admission_gate() {
+    type CloseGate = fn(&mut State, Uuid);
+    let cases: [(&str, CloseGate); 5] = [
+        ("disabled", |state, _| {
+            state.enabled = false;
+        }),
+        ("no desktop capability", |state, _| {
+            state.native_caps = Some(0);
+        }),
+        ("stopping", |state, id| {
+            state.prepared.get_mut(&id).unwrap().stopping = true;
+        }),
+        ("window gone", |state, id| {
+            state.prepared[&id]
+                .metadata
+                .latch_gone(EndReason::WindowClosed);
+        }),
+        ("console changed", |state, id| {
+            state.prepared[&id].metadata.console_changed();
+        }),
+    ];
+    for (name, close_gate) in cases {
+        let bridge = SourceBridge::new("missing-runtime".into(), "missing-helper".into(), 2);
+        bridge.set_enabled(true).await.unwrap();
+        let id = Uuid::from_u128(1);
+        bridge.prepare(id, start()).unwrap();
+        close_gate(&mut bridge.0.state.lock().unwrap(), id);
+        let mut opening = Vec::new();
+        infraternal_protocol::encode_frame_into(
+            &Frame::Desktop(Message::NativeAttach {
+                attachment_id: &[8; 16],
+                session_id: id.as_bytes(),
+                delivery: Delivery::Reliable,
+            }),
+            &mut opening,
+        )
+        .unwrap();
+        let mut serving = bridge.serve(&WIRE, opening.into(), Arc::new(UnusedLane));
+        let result = std::future::poll_fn(|cx| Poll::Ready(serving.as_mut().poll(cx))).await;
+        assert_eq!(result, Poll::Ready(Err(())), "{name} admitted a lane");
+        assert!(
+            bridge.0.state.lock().unwrap().prepared[&id]
+                .worker
+                .is_none()
+        );
     }
 }
 
@@ -125,6 +238,28 @@ async fn a_held_lifecycle_lock_blocks_the_automatic_switch() {
     AgentPlugin::transport_capabilities(&mut bridge, WIRE.capability);
     assert!(!bridge.0.state.lock().unwrap().enabled);
     drop(held);
+}
+
+/// Registry capability refresh cannot override Off or recover its old session.
+#[tokio::test]
+async fn capability_refresh_and_explicit_on_cannot_revive_a_withdrawn_session() {
+    let mut bridge = SourceBridge::new("missing-runtime".into(), "missing-helper".into(), 2);
+    let id = Uuid::from_u128(7);
+    AgentPlugin::transport_capabilities(&mut bridge, WIRE.capability);
+    bridge.prepare(id, start()).unwrap();
+
+    bridge.set_enabled(false).await.unwrap();
+    AgentPlugin::transport_capabilities(&mut bridge, WIRE.capability);
+    assert!(!bridge.0.state.lock().unwrap().enabled);
+    let stopped = bridge.prepare_capture(id, start(), 0, true).unwrap();
+    assert_eq!(stopped["state"], "withdrawn");
+
+    bridge.set_enabled(true).await.unwrap();
+    let restarted = bridge.prepare_capture(id, start(), 0, true).unwrap();
+    assert_eq!(restarted["state"], "gone");
+    assert_eq!(restarted["reason"], "session_lost");
+    assert!(bridge.0.state.lock().unwrap().prepared.is_empty());
+    bridge.prepare(Uuid::from_u128(8), start()).unwrap();
 }
 
 /// A whole-screen session first shown for one console user is never shown

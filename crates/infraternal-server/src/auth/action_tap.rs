@@ -68,6 +68,16 @@ pub(crate) enum TapAction {
     /// Approve an immutable command submitted by a scoped CLI key.
     #[serde(rename = "people.command")]
     PeopleCommand { request: String },
+    /// Approve exactly the immutable scope named by this request.
+    #[cfg(feature = "credential-proxy")]
+    #[serde(rename = "secrets.proxy.grant")]
+    ProxyGrant {
+        /// Digest of the one draft reviewed in the app.
+        request: String,
+        /// The specific host decision displayed beside the draft, when offered.
+        #[serde(default)]
+        host_approval: Option<infraternal_plugin_secrets::proxy_policy::HostApproval>,
+    },
     /// Hand the result of this passkey sign-in to the app that holds the verifier.
     #[serde(rename = "native.sign-in")]
     NativeSignIn { challenge: String },
@@ -84,6 +94,20 @@ impl TapAction {
                 Err(Error::PeopleUsernameInvalid)
             }
             Self::PeopleCommand { request } => super::crypto::valid_secret(request),
+            #[cfg(feature = "credential-proxy")]
+            Self::ProxyGrant {
+                request,
+                host_approval,
+            } => {
+                super::crypto::valid_secret(request)?;
+                if host_approval
+                    .as_ref()
+                    .is_some_and(|approval| !approval.valid())
+                {
+                    return Err(Error::Invalid);
+                }
+                Ok(())
+            }
             Self::NativeSignIn { challenge } => super::crypto::valid_secret(challenge),
             Self::RotatePeopleInvite { id }
             | Self::CancelPeopleInvite { id }
@@ -126,6 +150,20 @@ pub(crate) fn digest(action: &TapAction) -> String {
         TapAction::PeopleCommand { request } => {
             format!("infraternal/tap/v1|people.command|{request}")
         }
+        #[cfg(feature = "credential-proxy")]
+        TapAction::ProxyGrant {
+            request,
+            host_approval,
+        } => host_approval.as_ref().map_or_else(
+            || format!("infraternal/tap/v1|secrets.proxy.grant|{request}"),
+            |approval| {
+                format!(
+                    "infraternal/tap/v1|secrets.proxy.grant|{request}|{}|{}",
+                    approval.origin,
+                    approval.choice.name(),
+                )
+            },
+        ),
         TapAction::NativeSignIn { challenge } => {
             format!("infraternal/tap/v1|native.sign-in|{challenge}")
         }

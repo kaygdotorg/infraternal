@@ -445,6 +445,16 @@ fn dispatch_action(
         CliHandler::MeshService => run_mesh_service(action, matches, json_output),
         CliHandler::Unavailable => run_unavailable(action, json_output),
         CliHandler::Status => run_status(registry, matches, json_output),
+        CliHandler::CredentialProxyLocal => {
+            #[cfg(all(feature = "plugin-secrets", target_os = "linux"))]
+            {
+                cli::proxy_local::run(&action.command.join(" "), matches, json_output)
+            }
+            #[cfg(not(all(feature = "plugin-secrets", target_os = "linux")))]
+            {
+                run_unavailable(action, json_output)
+            }
+        }
         CliHandler::HostedAction => {
             #[cfg(feature = "remote")]
             {
@@ -823,6 +833,7 @@ fn system_service_requested(matches: &ArgMatches) -> bool {
         .unwrap_or(false)
 }
 
+/// Starts device sign-in with the requested scopes and reports the result in the chosen format.
 fn run_sign_in(_action: &ActionDefinition, matches: &ArgMatches, json_output: bool) -> ExitCode {
     #[cfg(feature = "remote")]
     {
@@ -837,8 +848,7 @@ fn run_sign_in(_action: &ActionDefinition, matches: &ArgMatches, json_output: bo
         };
         let scopes = matches
             .get_many::<String>("scope")
-            .map(|values| values.map(String::as_str).collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or_default(|values| values.map(String::as_str).collect::<Vec<_>>());
         sign_in::run(server, &scopes, json_output)
     }
     #[cfg(not(feature = "remote"))]

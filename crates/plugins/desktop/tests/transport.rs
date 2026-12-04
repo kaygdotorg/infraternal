@@ -236,6 +236,53 @@ async fn viewer_cap_live_access_rules_handover_and_disable_are_enforced() {
     assert_eq!(session.retained_bytes(), 0);
     assert_eq!(session.publish(video(1, true, 10)), Err(Error::Unavailable));
 }
+/// Delayed fragments from both retired attachments cannot complete the new IDR.
+#[test]
+fn reassembly_drops_both_retired_attachment_ids_before_touching_the_current_frame() {
+    fn with_binding<'a>(mut packet: Message<'a>, id: &'a [u8; 16]) -> Message<'a> {
+        if let Message::Fragment { attachment_id, .. } = &mut packet {
+            *attachment_id = Some(id);
+        }
+        packet
+    }
+    let session = [1; 16];
+    let current = [3; 16];
+    let frame = video(1, true, 2 * FRAGMENT_BYTES);
+    let mut packets = Vec::new();
+    fragments(&session, &frame, |message| {
+        packets.push(message);
+        Ok(())
+    })
+    .unwrap();
+    let mut assembly = Reassembler::for_attachment(session, current);
+    let now = Instant::now();
+    assert!(
+        assembly
+            .push(with_binding(packets[0], &[1; 16]), now)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(assembly.retained_bytes(), 0);
+    assert!(
+        assembly
+            .push(with_binding(packets[0], &[3; 16]), now)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        assembly
+            .push(with_binding(packets[1], &[2; 16]), now)
+            .unwrap()
+            .is_none()
+    );
+    let received = assembly
+        .push(with_binding(packets[1], &[3; 16]), now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.bytes, frame.bytes);
+    assert!(!assembly.take_repair());
+}
+
 #[test]
 fn reversed_fragments_duplicates_conflicts_foreign_sessions_and_shapes() {
     let id = [1; 16];

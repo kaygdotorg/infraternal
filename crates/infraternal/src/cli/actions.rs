@@ -96,7 +96,7 @@ fn factories() -> &'static [PluginFactory] {
         #[cfg(feature = "plugin-secrets")]
         PluginFactory {
             id: infraternal_plugin_secrets::ID,
-            build: infraternal_plugin_secrets::cli_plugin,
+            build: secrets_plugin,
         },
         #[cfg(feature = "plugin-ssh")]
         PluginFactory {
@@ -432,6 +432,226 @@ fn hosted_server_actions() -> Vec<ActionDefinition> {
             JsonSchema::empty_object(),
         ),
     ]
+}
+
+/// Register the Secrets actions available in this binary.
+#[cfg(feature = "plugin-secrets")]
+fn secrets_plugin() -> PluginDefinition {
+    let plugin = infraternal_plugin_secrets::cli_plugin();
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
+    let plugin = extend_secrets_plugin(plugin, proxy_commands()).with_group(
+        "secrets proxy",
+        "Assign or remove the credential proxy role.",
+    );
+    #[cfg(target_os = "linux")]
+    let plugin = extend_secrets_plugin(plugin, proxy_local_commands())
+        .with_group("secrets key", "Manage keys held by this credential proxy.")
+        .with_group(
+            "secrets identity",
+            "Set up a Unix account to use a credential proxy.",
+        );
+    plugin
+}
+
+/// Extend the existing Secrets command group without changing its storage actions.
+#[cfg(all(
+    feature = "plugin-secrets",
+    any(
+        target_os = "linux",
+        all(feature = "remote", feature = "plugin-server")
+    )
+))]
+fn extend_secrets_plugin(
+    mut plugin: PluginDefinition,
+    actions: impl IntoIterator<Item = ActionDefinition>,
+) -> PluginDefinition {
+    "Manage encrypted vaults and credential proxy access.".clone_into(&mut plugin.description);
+    plugin.actions.extend(actions);
+    plugin
+}
+
+/// CLI actions that use the local root-owned vault and audit log.
+#[cfg(all(feature = "plugin-secrets", target_os = "linux"))]
+fn proxy_local_commands() -> Vec<ActionDefinition> {
+    let mut actions = vec![
+        ActionDefinition::new(
+            ["secrets", "key", "add"],
+            "Add a key to this node's credential proxy vault.",
+            "Run as root on an assigned proxy node.",
+            ["Pipe the key on standard input. The policy file contains only approved hosts and header settings."],
+            JsonSchema::object(
+                vec![
+                    ("name".to_owned(), JsonSchema::string("A unique local key name.")),
+                    ("policy_file".to_owned(), JsonSchema::string("JSON file with the key's approved use policy.")),
+                ],
+                vec!["name".to_owned(), "policy_file".to_owned()],
+            ),
+            JsonSchema::command_result(),
+            ActionContract::new(ActionTarget::Global, ActionEffect::Write, "secrets.proxy.local", DryRun::Unsupported),
+        )
+        .with_cli_positionals(["name", "policy_file"])
+        .with_cli_handler(CliHandler::CredentialProxyLocal),
+        ActionDefinition::new(
+            ["secrets", "log"],
+            "List recent credential proxy uses on this node.",
+            "Run as root on an assigned proxy node.",
+            ["Use --json to read the use rows in a script."],
+            JsonSchema::empty_object(),
+            JsonSchema::command_result(),
+            ActionContract::new(ActionTarget::Global, ActionEffect::Read, "secrets.proxy.local", DryRun::Unsupported),
+        )
+        .with_cli_handler(CliHandler::CredentialProxyLocal),
+    ];
+    actions.push(
+        ActionDefinition::new(
+            ["secrets", "identity", "init"],
+            "Create a private renewal identity for this Unix account.",
+            "Run as the account that will make proxy requests.",
+            [
+                "Keep the proof file private. Use the public verifier in a grant request.",
+                "Any process on this machine that can read the proof can use the grant.",
+                "The grant does not verify which executable is running.",
+            ],
+            JsonSchema::object(
+                vec![(
+                    "proof_file".to_owned(),
+                    JsonSchema::string("New owner-only identity file."),
+                )],
+                vec!["proof_file".to_owned()],
+            ),
+            JsonSchema::command_result(),
+            ActionContract::new(
+                ActionTarget::Global,
+                ActionEffect::Write,
+                "secrets.proxy.use",
+                DryRun::Unsupported,
+            ),
+        )
+        .with_cli_positionals(["proof_file"])
+        .with_cli_handler(CliHandler::CredentialProxyLocal),
+    );
+    #[cfg(feature = "remote")]
+    actions.push(
+        ActionDefinition::new(
+            ["secrets", "key", "mode"],
+            "Set the audited global host policy for this key.",
+            "Run as root on the assigned credential proxy node.",
+            ["Use any for public or private origins, listed for approved origins, or deny-all to block this key."],
+            JsonSchema::object(
+                vec![
+                    ("name".to_owned(), JsonSchema::string("Local key name.")),
+                    (
+                        "mode".to_owned(),
+                        JsonSchema::string("Set the key to any, listed, or deny-all."),
+                    ),
+                ],
+                vec!["name".to_owned(), "mode".to_owned()],
+            ),
+            JsonSchema::command_result(),
+            ActionContract::new(
+                ActionTarget::Global,
+                ActionEffect::Write,
+                "secrets.proxy.local",
+                DryRun::Unsupported,
+            ),
+        )
+        .with_cli_positionals(["name", "mode"])
+        .with_cli_handler(CliHandler::CredentialProxyLocal),
+    );
+    let use_fields = [
+        ("proxy", "Assigned proxy node's mesh address."),
+        ("grant", "Approved grant ID."),
+        (
+            "proxy_identity",
+            "Proxy TLS fingerprint from the approved grant receipt.",
+        ),
+        ("proof_file", "Private Unix account proof file."),
+        ("method", "HTTP method for the upstream request."),
+        ("url", "The HTTPS URL to call from the proxy."),
+    ];
+    let use_positionals = use_fields.map(|(name, _)| name);
+    actions.push(
+        ActionDefinition::new(
+            ["secrets", "use"],
+            "Make one HTTPS request through the credential proxy.",
+            "Run on the enrolled machine and Unix account named by a live grant.",
+            ["Use the approved receipt’s proxy fingerprint. Pipe a request body on standard input when needed."],
+            JsonSchema::object(
+                use_fields.map(|(name, description)| (name.to_owned(), JsonSchema::string(description))),
+                use_positionals.map(str::to_owned),
+            ),
+            JsonSchema::command_result(),
+            ActionContract::new(ActionTarget::Global, ActionEffect::Write, "secrets.proxy.use", DryRun::Unsupported),
+        )
+        .with_cli_positionals(use_positionals)
+        .with_cli_handler(CliHandler::CredentialProxyLocal),
+    );
+    actions
+}
+
+/// Stage and revoke proxy grants through the existing hosted CLI entry point.
+#[cfg(all(
+    feature = "plugin-secrets",
+    feature = "remote",
+    feature = "plugin-server"
+))]
+fn proxy_commands() -> impl Iterator<Item = ActionDefinition> {
+    [
+        (
+            &["secrets", "grant"][..],
+            "secrets.proxy.grant.request",
+            "Request a credential proxy grant.",
+            "scope_file",
+            "JSON file with the scope to show in the app.",
+        ),
+        (
+            &["secrets", "revoke"][..],
+            "secrets.proxy.grant.revoke",
+            "Revoke a credential proxy grant.",
+            "grant",
+            "The grant identifier from the app approval.",
+        ),
+        (
+            &["secrets", "proxy", "mark"][..],
+            "secrets.proxy.mark",
+            "Assign the credential proxy role.",
+            "node",
+            "Numeric ID of the enrolled mesh node.",
+        ),
+        (
+            &["secrets", "proxy", "unmark"][..],
+            "secrets.proxy.unmark",
+            "Remove the credential proxy role and revoke its grants.",
+            "node",
+            "Numeric ID of the enrolled mesh node.",
+        ),
+    ]
+    .into_iter()
+    .map(|(command, id, summary, argument, label)| {
+        let mut definition = infraternal_plugin_api::CORE_API_ACTIONS[2];
+        definition.id = id;
+        definition.summary = summary;
+        definition.instructions = if id == "secrets.proxy.grant.request" {
+            &["Open the approval link and confirm with your passkey."]
+        } else {
+            &["Use an approved proxy management key."]
+        };
+        definition.permission = infraternal_plugin_api::Permission::One("secrets.proxy");
+        definition.api_scope = Some(infraternal_sign_in::CREDENTIAL_PROXY_SCOPE);
+        definition.fresh_passkey = id == "secrets.proxy.grant.request";
+        definition.effect = infraternal_plugin_api::Effect::Write;
+        definition.input = infraternal_plugin_api::SchemaRef("SecretsProxyCommand");
+        definition.output = infraternal_plugin_api::SchemaRef("SecretsProxyReceipt");
+        hosted_action(
+            definition,
+            command,
+            JsonSchema::object(
+                [(argument.to_owned(), JsonSchema::string(label))],
+                [argument.to_owned()],
+            ),
+        )
+        .with_cli_positionals([argument])
+    })
 }
 
 /// Expose the shared key actions in the signed-in server CLI.

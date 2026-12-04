@@ -384,7 +384,7 @@ export class AppStream {
       if (ended) {
         this.keepControl = false;
         this.releaseSurface();
-        this.setState(ended === "console-user-changed" ? { kind: "closed", why: "console-user-changed" } : { kind: "closed" });
+        this.setState(ended === "window-closed" ? { kind: "closed" } : { kind: "closed", why: ended });
       } else {
         void this.diagnose(this.generation, new Error("closed"));
       }

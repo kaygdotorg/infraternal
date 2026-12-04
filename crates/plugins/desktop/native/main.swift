@@ -235,6 +235,12 @@ private final class Session {
     /// that reply so video can never be mistaken for the answer to the start request.
     var surfacePending = false
 
+    /// Starts the idle geometry refresh only for an attached window viewer.
+    func startFollowingWindow() {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in self?.geometry?.follow() }
+    }
+
     /// Ends sharing: restores the window's size, stops input, capture and encoding, and clears the target.
     /// Returns a state dictionary with `restored` telling whether the window was put back.
     func stop() -> [String: Any] {
@@ -251,7 +257,7 @@ private final class Session {
     /// Accessibility/event-posting access (see
     /// `RemoteControl.inject`); 5 stops; 6 refreshes geometry and stamps the time; 7 asks the surface
     /// capture for a keyframe; 8 lets go of held input; 9 reports congestion; 10 turns control on or
-    /// off.
+    /// off; 11 changes whether the capture has a viewer.
     func command(_ kind: UInt8, _ body: [String: Any]) throws -> (UInt8, [String: Any]) {
         switch kind {
         case 1: return (65,try inventory(knownIcons: body["known_icons"]))
@@ -280,7 +286,7 @@ private final class Session {
                 if encoderMode { try encoder.configure(width:w,height:h) }
                 // Reconcile only while streaming. Local activity defers following;
                 // managed windows never retry a native resize, including at idle.
-                if !surfaceMode { timer = Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in self?.geometry?.follow() } }
+                if geometry != nil { startFollowingWindow() }
                 return (66,state())
             } catch { _ = stop(); throw error }
         case 3:
@@ -321,6 +327,16 @@ private final class Session {
             guard geometry != nil || screen != nil, let active = body["active"] as? Bool else { throw HelperFailure.invalid }
             try control.setActive(active)
             return (68,["state":"on","control":active,"control_visible":control.controlVisible])
+        case 11:
+            guard geometry != nil || screen != nil, let active = body["active"] as? Bool else { throw HelperFailure.invalid }
+            geometry?.setViewerActive(active)
+            if active {
+                if geometry != nil { startFollowingWindow() }
+            } else {
+                surface?.setViewerActive(false)
+                timer?.invalidate(); timer = nil
+            }
+            return (68,["state":"on","viewer":active])
         case 9:
             // `kbit_s` is the server's measurement of the viewer's link, when it has one.
             let linkRate = (body["kbit_s"] as? Int).map { $0 * 1000 }
@@ -346,6 +362,36 @@ private final class Session {
 /// The AppKit application, in `accessory` mode: no Dock icon and no menu bar.
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+
+/// Transfers the ScreenCaptureKit start result to the private IPC reader.
+/// The semaphore orders the single write before the reader takes the result.
+private final class SurfaceStartReceipt {
+    /// Wakes the private reader after the asynchronous start task stores its result.
+    private let ready = DispatchSemaphore(value: 0)
+    /// The start task writes once before signaling. The reader waits before taking it.
+    private var result: Result<Void, Error>?
+
+    /// Opens the stream while leaving AppKit free to run.
+    func start(_ surface: SurfaceCapture) {
+        Task {
+            do {
+                try await surface.start()
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+            ready.signal()
+        }
+    }
+
+    /// Called by the IPC reader before it publishes its Start reply.
+    func wait() throws {
+        ready.wait()
+        guard let result else { throw HelperFailure.unavailable }
+        try result.get()
+    }
+}
+
 /// The one session. The reader loop below runs on a background thread and exits the app when the
 /// connection closes.
 private let session = Session()
@@ -374,10 +420,23 @@ DispatchQueue.global(qos:.userInteractive).async {
                 } else {
                     var reply: (UInt8,[String: Any])?
                     var failure: Error?
+                    var transitioningSurface: SurfaceCapture?
+                    var startingSurface: SurfaceCapture?
+                    let resuming = kind == 11 && body["active"] as? Bool == true
                     var dispatched: UInt64 = 0
                     DispatchQueue.main.sync {
                         if received != 0 { dispatched = nanos(mach_absolute_time()) }
-                        do { reply = try session.command(kind,body) } catch { failure = error }
+                        do {
+                            reply = try session.command(kind,body)
+                            if kind == 11 {
+                                transitioningSurface = session.surface
+                            }
+                            if session.surfacePending, let surface = session.surface {
+                                session.surfacePending = false
+                                surface.setViewerActive(false)
+                                startingSurface = surface
+                            }
+                        } catch { failure = error }
                     }
                     if received != 0 {
                         // One content-free write keeps concurrent capture receipts intact.
@@ -386,31 +445,24 @@ DispatchQueue.global(qos:.userInteractive).async {
                     }
                     if let failure { throw failure }
                     guard let reply else { throw HelperFailure.unavailable }
-                    try sendPacket(reply.0,try json(reply.1))
-                    // Start the asynchronous stream only after its solicited geometry
-                    // reply. Unsolicited video must never satisfy a Start exchange.
-                    DispatchQueue.main.sync {
-                        if session.surfacePending, let surface = session.surface {
-                            session.surfacePending = false
-                            Task {
-                                do { try await surface.start() }
-                                catch {
-                                    if surface.stop() {
-                                        if !CGPreflightScreenCaptureAccess() {
-                                            _ = CGRequestScreenCaptureAccess()
-                                            try? sendPacket(69,try json([
-                                                "error":"The desktop operation is unavailable.",
-                                                "state":"permission_missing",
-                                                "permission":DesktopPermission.screenRecording.rawValue
-                                            ]))
-                                        } else {
-                                            try? sendPacket(69,Data("{\"error\":\"The desktop operation is unavailable.\"}".utf8))
-                                        }
-                                    }
-                                }
+                    if let startingSurface {
+                        let receipt = SurfaceStartReceipt()
+                        receipt.start(startingSurface)
+                        do {
+                            try receipt.wait()
+                        } catch {
+                            DispatchQueue.main.sync { _ = session.stop() }
+                            if !CGPreflightScreenCaptureAccess() {
+                                _ = CGRequestScreenCaptureAccess()
+                                throw HelperFailure.permission(DesktopPermission.screenRecording.rawValue)
                             }
+                            throw error
                         }
                     }
+                    transitioningSurface?.fenceParkedPictures()
+                    try sendPacket(reply.0,try json(reply.1))
+                    startingSurface?.setViewerActive(true)
+                    if resuming { transitioningSurface?.setViewerActive(true) }
                 }
             } catch {
                 if kind == 4, let failure = error as? HelperFailure,

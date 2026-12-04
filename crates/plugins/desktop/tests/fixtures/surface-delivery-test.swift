@@ -79,9 +79,21 @@ enum HelperFailure: Error { case invalid, permission, unavailable }
         let beforeRepair = count()
         source.repair(); awaitCount(beforeRepair + 1)
         expect(lock.withLock { keys.last == true }, "static repair emits IDR")
+        // The keyframe above may schedule a sharp refresh. Parking cancels it
+        // and retains new damage without sending a picture to a missing viewer.
+        source.setViewerActive(false)
+        let beforePark = count()
+        fill(21)
+        source.receiveFrame(pixel, ticks: mach_absolute_time(), damage: damage)
+        source.repair()
+        Thread.sleep(forTimeInterval: 0.4)
+        expect(count() == beforePark, "no encoding output while the viewer is absent")
+        source.setViewerActive(true)
+        awaitCount(beforePark + 1)
+        expect(lock.withLock { keys.last == true }, "resume sends an IDR from the retained capture")
         source.stop()
         Thread.sleep(forTimeInterval: 0.1)
         expect(!lock.withLock { failed }, "no native error")
-        print("PASS production surface delivery: identical_callbacks=8 idle_pictures=\(idleCount) rate_mode=\(Encoder().mode.rawValue) distinct_changes=8 tile=1 static_repair=IDR")
+        print("PASS production surface delivery: identical_callbacks=8 idle_pictures=\(idleCount) rate_mode=\(Encoder().mode.rawValue) distinct_changes=8 tile=1 static_repair=IDR parked_pictures=0 resume=IDR")
     }
 }

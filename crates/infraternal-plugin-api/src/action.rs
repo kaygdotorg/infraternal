@@ -383,6 +383,8 @@ pub enum CliHandler {
     SignIn,
     /// Adapt one shared hosted action to the API-key HTTP or bootstrap WebSocket transport.
     HostedAction,
+    /// Manage the local assigned credential proxy without sending key bytes to the server.
+    CredentialProxyLocal,
     /// Enroll this Linux machine and install its system service.
     Up,
     /// Run the elevated half of `up` without placing credentials in process arguments.

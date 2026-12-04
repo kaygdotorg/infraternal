@@ -13,6 +13,8 @@ use infraternal_mesh_node::node_actions::{
 #[cfg(all(test, target_os = "linux"))]
 use infraternal_mesh_node::node_actions::{Cursor, parse};
 use infraternal_plugin_api::{ActionDef, AgentPlugin, PluginDescriptor, PluginError};
+#[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+use infraternal_plugin_secrets::proxy_policy::AssignmentTransfer;
 use serde_json::json;
 use std::sync::{
     Arc, Mutex,
@@ -129,6 +131,12 @@ pub struct MeshNodePlugin {
     /// The relay role and relay paths (D402); enabled on Linux and macOS nodes built with relays.
     #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
     relays: Option<relays::RelayManager>,
+    /// The assigned credential proxy, withdrawn when mesh or control authority ends.
+    #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+    credential_proxy: Option<infraternal_plugin_secrets::proxy_node::NodeProxy>,
+    /// One bounded, incomplete proxy snapshot from the coordinator.
+    #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+    proxy_transfer: AssignmentTransfer,
     /// Shared host network-change bus handed in by the infraternal agent for
     /// relay recovery and macOS power-event publication (J1552 P2-5, #580).
     network_changes: Option<infraternal_plugin_api::network_change::NetworkChanges>,
@@ -213,6 +221,10 @@ impl MeshNodePlugin {
             server_link: infraternal_plugin_api::server_path::ServerLink::default(),
             configuration_observer: None,
             proxy_containment: None,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            credential_proxy: None,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            proxy_transfer: AssignmentTransfer::default(),
             network_changes: None,
             dump: None,
         }
@@ -235,6 +247,10 @@ impl MeshNodePlugin {
             proxy_containment: None,
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays: None,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            credential_proxy: None,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            proxy_transfer: AssignmentTransfer::default(),
             network_changes: None,
             dump: None,
         }
@@ -285,9 +301,75 @@ impl MeshNodePlugin {
             proxy_containment: None,
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            credential_proxy: None,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            proxy_transfer: AssignmentTransfer::default(),
             network_changes: network_changes.cloned(),
             dump: None,
         }
+    }
+
+    /// Apply the private coordinator snapshot using only the installed mesh identity.
+    #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+    fn assign_credential_proxy(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        use infraternal_plugin_api::mesh_view::{MeshPeer, MeshView};
+        use infraternal_plugin_secrets::proxy_node::NodeProxy;
+        let chunk = serde_json::from_slice(input).map_err(|_| PluginError::Rejected)?;
+        let Some(assignment) = self
+            .proxy_transfer
+            .receive(chunk)
+            .map_err(|_| PluginError::Rejected)?
+        else {
+            return serde_json::to_vec(&json!({"accepted": true, "complete": false}))
+                .map_err(|_| PluginError::Rejected);
+        };
+        let mut owner = self.owner.lock().map_err(|_| PluginError::Rejected)?;
+        let path = owner.path.clone().ok_or(PluginError::Rejected)?;
+        let node = owner.node()?;
+        let mesh = node
+            .config()
+            .filter(|_| node.active() && node.enabled())
+            .map(|config| MeshView {
+                node: config.node.0,
+                addresses: vec![config.addresses.ipv4.into(), config.addresses.ipv6.into()],
+                interface: crate::wireguard::INTERFACE.to_owned(),
+                userspace_filter: false,
+                peers: config
+                    .peers
+                    .iter()
+                    .map(|(id, peer)| {
+                        (
+                            id.0,
+                            MeshPeer {
+                                addresses: vec![
+                                    peer.peer.addresses.ipv4.into(),
+                                    peer.peer.addresses.ipv6.into(),
+                                ],
+                                ssh_allowed: false,
+                            },
+                        )
+                    })
+                    .collect(),
+            });
+        // Only local enrolled device keys may verify scopes. The coordinator carries proofs.
+        let accepted = NodeProxy::apply(
+            &mut self.credential_proxy,
+            &path,
+            mesh.as_ref(),
+            assignment,
+            None,
+        )
+        .is_ok();
+        let active = self.credential_proxy.as_ref().filter(|_| accepted);
+        serde_json::to_vec(&json!({
+            "accepted": accepted,
+            "complete": true,
+            "proxy_identity": active.map(NodeProxy::identity),
+            "active_grants": active.map_or_else(Vec::new, NodeProxy::active_grants),
+            "rejected_grants": active.map_or_else(Vec::new, NodeProxy::rejected_grants),
+        }))
+        .map_err(|_| PluginError::Rejected)
     }
 
     /// Attach the shared host [`infraternal_plugin_api::network_change::NetworkChanges`]
@@ -366,6 +448,10 @@ impl Default for MeshNodePlugin {
             proxy_containment: None,
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays: None,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            credential_proxy: None,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            proxy_transfer: AssignmentTransfer::default(),
             network_changes: None,
             dump: None,
         }
@@ -498,6 +584,30 @@ struct IdentityResponse {
     side_port: bool,
 }
 
+/// Extend the private mesh control registry when the proxy role is compiled in.
+#[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+static CREDENTIAL_PROXY_CONTROL_ACTIONS: std::sync::LazyLock<Vec<ActionDef>> =
+    std::sync::LazyLock::new(|| {
+        CONTROL_ACTIONS
+            .iter()
+            .copied()
+            .chain([ActionDef {
+                id: infraternal_plugin_secrets::proxy_policy::ASSIGNMENT_ACTION,
+                summary: "Apply credential proxy role and grants",
+                instructions: &["Apply this snapshot from the authenticated coordinator."],
+                input: infraternal_plugin_api::SchemaRef("MeshCredentialProxyAssignment"),
+                output: infraternal_plugin_api::SchemaRef("MeshAssignmentAccepted"),
+                permission: infraternal_plugin_api::Permission::One("mesh.configure"),
+                effect: infraternal_plugin_api::Effect::Write,
+                target: infraternal_plugin_api::Target::Node,
+                dry_run: infraternal_plugin_api::DryRun::Unsupported,
+                opens: None,
+                api_scope: None,
+                fresh_passkey: false,
+            }])
+            .collect()
+    });
+
 impl AgentPlugin for MeshNodePlugin {
     fn preferred_server(&self) -> Option<std::net::IpAddr> {
         let mut owner = self.owner.lock().ok()?;
@@ -517,6 +627,11 @@ impl AgentPlugin for MeshNodePlugin {
     }
     fn set_server_link(&mut self, link: &infraternal_plugin_api::server_path::ServerLink) {
         self.server_link = link.clone();
+        #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+        if link.kind == infraternal_plugin_api::server_path::ServerLinkKind::Disconnected {
+            self.credential_proxy = None;
+            self.proxy_transfer = AssignmentTransfer::default();
+        }
     }
 
     fn descriptor(&self) -> &'static PluginDescriptor {
@@ -537,6 +652,11 @@ impl AgentPlugin for MeshNodePlugin {
         crate::node_presentation::present(action, output, width)
     }
     fn control_actions(&self) -> &'static [ActionDef] {
+        #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+        {
+            &CREDENTIAL_PROXY_CONTROL_ACTIONS
+        }
+        #[cfg(not(all(feature = "credential-proxy", target_os = "linux")))]
         CONTROL_ACTIONS
     }
     fn take_events(&mut self) -> Vec<(&'static str, Vec<u8>)> {
@@ -547,6 +667,10 @@ impl AgentPlugin for MeshNodePlugin {
         }
     }
     fn call(&mut self, action: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+        if action == infraternal_plugin_secrets::proxy_policy::ASSIGNMENT_ACTION {
+            return self.assign_credential_proxy(input);
+        }
         // Taken before a configuration chunk is applied: a handshake that completes while
         // the snapshot is applied is then newer than the time its peers were installed.
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
@@ -596,12 +720,10 @@ impl AgentPlugin for MeshNodePlugin {
                     let lan = match (&identity, candidates) {
                         (Some(identity), true) => {
                             // The node's own mesh addresses are never LAN candidates.
-                            let own: Vec<std::net::IpAddr> = node
-                                .config()
-                                .map(|config| {
+                            let own: Vec<std::net::IpAddr> =
+                                node.config().map_or_default(|config| {
                                     vec![config.addresses.ipv4.into(), config.addresses.ipv6.into()]
-                                })
-                                .unwrap_or_default();
+                                });
                             crate::candidates::lan_addresses(identity.port, &own)
                         }
                         _ => Vec::new(),
@@ -671,6 +793,11 @@ impl AgentPlugin for MeshNodePlugin {
                     value
                 }
                 Request::Down => {
+                    #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+                    {
+                        self.credential_proxy = None;
+                        self.proxy_transfer = AssignmentTransfer::default();
+                    }
                     node.down().map_err(|error| node_action_error(&error))?;
                     json!({"state":"Off","version":null})
                 }
@@ -752,6 +879,11 @@ impl AgentPlugin for MeshNodePlugin {
                 }
                 Request::Configure(chunk) => {
                     let applied = configure_result(node.chunk(*chunk), &mut self.configure_failed)?;
+                    #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+                    if applied {
+                        self.credential_proxy = None;
+                        self.proxy_transfer = AssignmentTransfer::default();
+                    }
                     let mut reply =
                         json!({"applied":applied,"version":node.config().map(|c|c.version)});
                     // Told after every snapshot, because applying one is when the node reads its link:
@@ -932,8 +1064,7 @@ const fn understands_routes(_node: &Node) -> bool {
 #[cfg(target_os = "linux")]
 fn advertised_routes(node: &Node) -> Vec<crate::policy::networks::Network> {
     node.advertised_routes()
-        .map(|networks| networks.into_iter().collect())
-        .unwrap_or_default()
+        .map_or_default(|networks| networks.into_iter().collect())
 }
 
 /// A Mac is a client of subnet routes only; it advertises none.

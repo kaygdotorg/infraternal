@@ -448,8 +448,7 @@ pub fn remember_stop_hook(hook: infraternal_plugin_api::stop_hook::StopHook) {
 pub async fn stop_components(bound: std::time::Duration) {
     let hooks: Vec<_> = STOP_HOOKS
         .lock()
-        .map(|mut hooks| std::mem::take(&mut *hooks))
-        .unwrap_or_default()
+        .map_or_default(|mut hooks| std::mem::take(&mut *hooks))
         .iter()
         .filter_map(std::sync::Weak::upgrade)
         .collect();

@@ -117,6 +117,12 @@ pub(crate) struct Snapshot {
     control_plane: TrafficPolicy,
 }
 impl Snapshot {
+    /// The revision bound by the node's already acknowledged mesh configuration.
+    #[cfg(feature = "credential-proxy")]
+    pub(crate) fn proxy_revision(&self) -> u64 {
+        self.loaded.revision
+    }
+
     /// Read the operator's Publish assignment from the same coordinated view as this node.
     pub(crate) fn publish_assigned(&self, node: NodeId) -> bool {
         self.loaded.publish_nodes.contains(&node)
@@ -762,6 +768,82 @@ fn process_authority_epoch() -> std::sync::Arc<str> {
 }
 
 impl Store {
+    /// Read one node's role and live approved grants from one database snapshot.
+    #[cfg(feature = "credential-proxy")]
+    pub(crate) async fn credential_proxy_assignment(
+        &self,
+        node: NodeId,
+    ) -> Option<infraternal_plugin_secrets::proxy_policy::Assignment> {
+        use infraternal_plugin_secrets::proxy_policy::{Assignment, MAX_PROXY_GRANTS};
+        let mut tx = self.pool.begin().await.ok()?;
+        let id = i64::try_from(node.0).ok()?;
+        let (assigned, generation) = sqlx::query_as::<_, (bool, i64)>(
+            "SELECT r.active AND EXISTS (
+                SELECT 1 FROM mesh_nodes n JOIN remote_hosts h
+                  ON lower(hex(h.id))=replace(n.dataplane_host,'-','')
+                WHERE n.id=r.node_id AND h.device_approved=1 AND h.revoked_at IS NULL
+                  AND h.mode='rootful'
+             ),r.generation FROM credential_proxy_nodes r WHERE r.node_id=?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .ok()?
+        .unwrap_or((false, 0));
+        let scopes: Vec<String> = if assigned {
+            sqlx::query_scalar(
+                "SELECT g.scope_json FROM credential_proxy_grants g
+                 WHERE g.proxy_node=? AND g.approved_at IS NOT NULL AND g.revoked_at IS NULL
+                   AND json_type(g.scope_json, '$.account.uid')='integer'
+                   AND (g.expires_at IS NULL OR g.expires_at>unixepoch())
+                   AND NOT EXISTS (SELECT 1 FROM credential_proxy_nodes r WHERE r.node_id=g.program_node)
+                   AND 2=(SELECT COUNT(*) FROM mesh_nodes n JOIN remote_hosts h
+                     ON lower(hex(h.id))=replace(n.dataplane_host,'-','')
+                     WHERE n.id IN (g.proxy_node,g.program_node) AND h.owner_id=g.requester
+                       AND h.device_approved=1 AND h.revoked_at IS NULL
+                       AND h.mode IN ('rootful','rootless'))
+                 ORDER BY g.id LIMIT ?",
+            ).bind(id).bind(i64::try_from(MAX_PROXY_GRANTS + 1).ok()?).fetch_all(&mut *tx).await.ok()?
+        } else {
+            Vec::new()
+        };
+        if scopes.len() > MAX_PROXY_GRANTS {
+            return None;
+        }
+        let grants = scopes
+            .iter()
+            .map(|scope| serde_json::from_str(scope))
+            .collect::<Result<_, _>>()
+            .ok()?;
+        Some(Assignment {
+            node: node.0,
+            generation,
+            assigned,
+            grants,
+        })
+    }
+
+    /// Record a proxy key only for the role generation accepted on its bound node link.
+    #[cfg(feature = "credential-proxy")]
+    pub(crate) async fn record_proxy_identity(
+        &self,
+        node: NodeId,
+        generation: i64,
+        pin: &str,
+    ) -> bool {
+        if infraternal_plugin_secrets::proxy_tls::parse_pin(pin).is_none() {
+            return false;
+        }
+        let Ok(id) = i64::try_from(node.0) else {
+            return false;
+        };
+        sqlx::query(
+            "UPDATE credential_proxy_nodes SET tls_identity=?
+             WHERE node_id=? AND active=1 AND generation=? AND (tls_identity IS NULL OR tls_identity=?)",
+        ).bind(pin).bind(id).bind(generation).bind(pin).execute(&self.pool)
+            .await.is_ok_and(|result| result.rows_affected() == 1)
+    }
+
     #[must_use]
     pub fn new(pool: SqlitePool) -> Self {
         Self::with_public_origin(pool, "")

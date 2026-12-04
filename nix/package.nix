@@ -112,7 +112,7 @@ let
     lockFile = ../Cargo.lock;
     # Fixed source hashes for commits pinned in Cargo.lock; required in the sandbox.
     outputHashes."gotatun-0.10.3" = "sha256-OvdNIAgCifkzf/USyyVrkkIeF/jwgnoA5ThrAUh7TEA=";
-    outputHashes."keepass-0.0.0-placeholder-version" = "sha256-8GMf0XfBU473VSwfEeYCBC4jgR/3dlkGwVHC+lJEc/I=";
+    outputHashes."keepass-0.0.0-placeholder-version" = "sha256-VPLVCyQ3TIozZMC875m1rDA8FqDOSoTWFMgU4sKvOhU=";
   };
   bunDeps = stdenv.mkDerivation {
     # The name carries the lock's hash, so a changed lock is always fetched again
@@ -139,7 +139,7 @@ let
     outputHashAlgo = "sha256";
     # Refresh this hash when either Bun input changes: a cached fixed output
     # can otherwise retain an older dependency tree without rebuilding it.
-    outputHash = "sha256-IfciYUi+uKapANltzI6KZadlrDaEjDYRezA2Gob75RE=";
+    outputHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
     dontFixup = true;
   };
   rustupShim = writeShellScriptBin "rustup" ''
@@ -161,16 +161,12 @@ let
     preUnpack = lowerBuildPriority;
     dontConfigure = true;
     dontFixup = true;
-    allowedReferences = [ "out" ];
     postPatch = "patchShebangs .cargo scripts";
     buildPhase = ''
       export CARGO_HOME="$TMPDIR/cargo" CARGO_TARGET_DIR="$TMPDIR/target"
       export CARGO_BUILD_JOBS="$NIX_BUILD_CORES" CARGO_NET_OFFLINE=true
-      # The Rust wrapper maps registry paths under CARGO_HOME to /cargo.
-      # Keep panic locations in the WASM independent of the Nix store.
-      mkdir -p "$CARGO_HOME/registry/src"
-      cp -RL ${cargoDeps} "$CARGO_HOME/registry/src/vendor"
-      sed "s|directory = \"cargo-vendor-dir\"|directory = \"$CARGO_HOME/registry/src/vendor\"|" \
+      mkdir -p "$CARGO_HOME"
+      sed 's|directory = "cargo-vendor-dir"|directory = "${cargoDeps}"|' \
         ${cargoDeps}/.cargo/config.toml > "$CARGO_HOME/config.toml"
       scripts/build-search-wasm "$TMPDIR/search"
     '';
@@ -252,11 +248,7 @@ in stdenv.mkDerivation {
     rm "$TMPDIR/bundle/SHA256SUMS"
     export INFRATERNAL_BUILD_COMMIT=${lib.escapeShellArg revision}
     export INFRATERNAL_BUILD_DATE="$(date -u -d @${toString epoch} +%Y-%m-%dT%H:%M:%S.000Z)"
-    export TRACER_DIST=dist TRACER_SEARCH_ASSETS="$TMPDIR/search-web"
-    # Bun preserves the source directory mode. Compression needs to write
-    # sidecars next to the copied files in dist/search.
-    cp -R ${searchWeb} "$TRACER_SEARCH_ASSETS"
-    chmod -R u+w "$TRACER_SEARCH_ASSETS"
+    export TRACER_DIST=dist TRACER_SEARCH_ASSETS=${searchWeb}
     cp -R ${bunDeps}/node_modules apps/tracer/node_modules
     chmod -R u+w apps/tracer/node_modules
     (cd apps/tracer && bun run build)
