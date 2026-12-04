@@ -989,9 +989,15 @@ impl AgentPlugin for MeshNodePlugin {
                     json!({"accepted": accepted})
                 }
                 Request::Relays(list) => {
-                    // The public part is saved first, so the node keeps its relays across a
-                    // restart even if starting them fails now (D285). The role's key is not.
-                    if let Some(path) = owner_path.as_deref()
+                    #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+                    let managed = self.relays.is_some();
+                    #[cfg(not(all(
+                        feature = "relay",
+                        any(target_os = "linux", target_os = "macos")
+                    )))]
+                    let managed = false;
+                    if !managed
+                        && let Some(path) = owner_path.as_deref()
                         && let Err(error) = crate::relay_list::save(path, &list)
                     {
                         tracing::warn!(%error, "mesh: could not save the relay list");

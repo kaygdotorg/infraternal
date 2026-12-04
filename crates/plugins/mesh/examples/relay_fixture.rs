@@ -316,6 +316,7 @@ async fn node() {
                     relay_path::Event::RelayDown { relay } => {
                         json!({"event": "relay_down", "relay": relay})
                     }
+                    relay_path::Event::CarriersChanged => continue,
                     relay_path::Event::Active { peer, relay } => json!({
                         "event": "active",
                         "peer": names.lock().unwrap().get(&peer).cloned().unwrap_or_else(|| peer.to_string()),

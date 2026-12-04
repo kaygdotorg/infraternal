@@ -1086,9 +1086,12 @@ def private_file(path: Path, text: str) -> Path:
     return path
 
 
+replacement_relay_name = "replacement.mesh.test"
+
+
 def relay_certificates(relay_fixture: str) -> dict[str, object]:
     """A disposable CA with a host leaf per side and one relay leaf, from `relay_fixture certs`."""
-    request = json.dumps({"hosts": list(HOST_UUIDS.values()), "relays": [RELAY_NAME]})
+    request = json.dumps({"hosts": list(HOST_UUIDS.values()), "relays": [RELAY_NAME, replacement_relay_name]})
     return json.loads(run(relay_fixture, "certs", input_data=request + "\n"))
 
 
@@ -1142,7 +1145,7 @@ def cut_quic(topology: Topology, members: list, pinger: Pinger, port: int, phase
 
 def cut_direct(
     topology: Topology, members: list, pingers: list[Pinger], targets: list[str],
-    phase_ms: int, case: str, measure_idle: bool, listed: dict,
+    phase_ms: int, case: str, measure_idle: bool, listed: dict, replacement: dict | None = None,
 ) -> dict:
     """Cut direct UDP after the installed pair has settled, leaving its relay reachable."""
     from mesh_agent_fixture import switch_growth, thread_switches
@@ -1189,6 +1192,9 @@ def cut_direct(
         result["replacement"] = replace_relay_list(
             members, pingers[-1], listed, resolves=case == "unreachable-replacement",
         )
+    if case == "successful-handoff" and result["first_reply_ms"] is not None:
+        assert replacement is not None
+        result["handoff"] = handoff(members, pingers[-1], replacement)
     return {**result, "case": case, "phase_ms": phase_ms,
             "idle_window_s": DIRECT_CUT_IDLE_SECONDS if measure_idle else 0,
             "idle_context_switches": idle_switches}
@@ -1237,7 +1243,7 @@ def replace_relay_list(members: list, pinger: Pinger, listed: dict, resolves: bo
     # Without an address, resolution fails inside the private topology.
     current = listed["relays"][0]
     failed = (
-        {**current, "port": current["port"] + 1}
+        {**current, "name": replacement_relay_name, "port": current["port"] + 1}
         if resolves
         else {"name": "unavailable.invalid", "port": RELAY_PORT}
     )
@@ -1247,10 +1253,33 @@ def replace_relay_list(members: list, pinger: Pinger, listed: dict, resolves: bo
     time.sleep(1)
     kept = pinger.first_after(time.monotonic(), 2, sent_after=True) is not None
     active = bool(relay_status(member).get("relayed"))
+    saved = json.loads((member.state / "mesh" / "mesh-relays.json").read_text())["relays"]
     member.call("mesh.relays", listed)
     replied, _ = wait_for_relay(members, [pinger], time.monotonic(), "coordinator-resumes")
-    return {"kept_working": kept, "kept_relay": active,
+    return {"kept_working": kept, "kept_relay": active, "kept_startup_list": saved == listed["relays"],
             "valid_list_reply_ms": round(replied[0] * 1000, 3) if replied[0] is not None else None}
+
+
+def handoff(members: list, pinger: Pinger, replacement: dict) -> dict:
+    """Keep using the original carrier until both peers can pass traffic on its replacement."""
+    members[0].call("mesh.relays", replacement)
+    assert pinger.first_after(time.monotonic(), 2, sent_after=True) is not None
+    kept = relay_status(members[0])["relayed"][0]["via"] == RELAY_NAME
+    start = time.monotonic()
+    members[1].call("mesh.relays", replacement)
+    last = False
+    while time.monotonic() - start < 15:
+        if all(any(pair.get("via") == replacement_relay_name for pair in relay_status(member).get("relayed", []))
+               for member in members):
+            last = all(json.loads((member.state / "mesh" / "mesh-relays.json").read_text())["relays"] == replacement["relays"]
+                       for member in members)
+            if last:
+                break
+        # sleep: space status reads while the existing carrier probes the candidate.
+        time.sleep(0.05)
+    delivered = pinger.first_after(time.monotonic(), 2, sent_after=True) is not None
+    return {"kept_until_linked": kept, "committed": last, "delivered": delivered,
+            "elapsed_ms": round((time.monotonic() - start) * 1000, 3)}
 
 
 def block_direct(topology: Topology, sides: tuple, case: str) -> float:
@@ -1434,12 +1463,28 @@ def run_relay_profile(
     pingers: list[Pinger] = []
     coordinator = None
     https = None
+    replacement_process = None
     row: dict[str, object] = {"scenario": scenario.name, "summary": scenario.summary, "coordinator_model": "relay"}
     try:
         certificates = relay_certificates(relay_fixture)
         ca = private_file(Path(scratch) / "ca.pem", certificates["ca"])
         topology.create()
         topology.add_server()
+        replacement = None
+        if direct_case == "successful-handoff":
+            leaf = certificates["relays"][replacement_relay_name]
+            replacement_process = subprocess.Popen(
+                ["nsenter", "-t", str(topology.node_pid["S"]), "-n", relay_fixture, "relay"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            )
+            replacement_process.stdin.write(json.dumps({
+                "listen": f"{SERVER_ADDRESS}:0", "cert": leaf["cert"], "key": leaf["key"],
+                "ca": certificates["ca"],
+            }) + "\n")
+            replacement_process.stdin.flush()
+            ready = json.loads(replacement_process.stdout.readline())
+            port = int(ready["address"].rsplit(":", 1)[1])
+            replacement = {"relays": [{"name": replacement_relay_name, "port": port, "addresses": [SERVER_ADDRESS]}]}
         relay = BinaryNode(binary, scratch, topology.node_pid["S"])
         nodes.append(relay)
         leaf = certificates["relays"][RELAY_NAME]
@@ -1538,7 +1583,7 @@ def run_relay_profile(
         if direct_cut_phase_ms is not None:
             row["direct_cut"] = cut_direct(
                 topology, members, pingers, [target, snapshot["addresses"][0]["ipv4"]],
-                direct_cut_phase_ms, direct_case, measure_idle, listed,
+                direct_cut_phase_ms, direct_case, measure_idle, listed, replacement,
             )
             return row
         pinger.take()
@@ -1606,6 +1651,13 @@ def run_relay_profile(
             except subprocess.TimeoutExpired:
                 https.kill()
                 https.wait(timeout=5)
+        if replacement_process is not None:
+            replacement_process.stdin.close()
+            try:
+                replacement_process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                replacement_process.kill()
+                replacement_process.wait(timeout=5)
         for node in nodes:
             try:
                 node.close()
@@ -1855,10 +1907,17 @@ def outer(args: argparse.Namespace) -> int:
             return int(stable != len(cuts))
         if args.direct_case in {"failed-replacement", "unreachable-replacement"}:
             recovered = sum(replacement.get("kept_working") and replacement.get("kept_relay")
+                            and replacement.get("kept_startup_list")
                             and replacement.get("valid_list_reply_ms") is not None
                             for cut in cuts if (replacement := cut.get("replacement")))
             print(json.dumps({"trials": len(cuts), "replacement_recovered": recovered}))
             return int(recovered != len(cuts))
+        if args.direct_case == "successful-handoff":
+            completed = sum(all(cut.get("handoff", {}).get(key)
+                                for key in ("kept_until_linked", "committed", "delivered"))
+                            for cut in cuts)
+            print(json.dumps({"trials": len(cuts), "handoff_completed": completed}))
+            return int(completed != len(cuts))
         if args.direct_case == "second-cut":
             recovered = sum(cut.get("via") == [RELAY_NAME] * 2
                             and cut.get("returned_to_direct")
@@ -1936,7 +1995,7 @@ def main() -> None:
         "one-sided", "two-sided", "one-sided-offline", "two-sided-offline", "loss-jitter",
         "startup-probe-loss", "ingress", "check-only-loss", "coordinator-resumes", "second-cut",
         "one-way", "failed-replacement",
-        "active-udp-cut", "established-tcp-cut", "unanswered-syn", "unreachable-replacement",
+        "active-udp-cut", "established-tcp-cut", "unanswered-syn", "unreachable-replacement", "successful-handoff",
     ), help="select the traffic direction and coordinator availability for the direct-path proof")
     parser.add_argument("--skip-direct-idle", action="store_true", help="skip the 30 second idle baseline")
     parser.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)

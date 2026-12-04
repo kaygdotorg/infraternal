@@ -240,7 +240,7 @@ impl std::fmt::Debug for PairSecret {
 }
 
 /// One relay in the shared, ordered list.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelaySpec {
     /// The relay's QUIC endpoint, when this node can resolve a usable address.
     pub address: Option<SocketAddr>,
@@ -259,6 +259,8 @@ pub enum Event {
     RelayDown {
         relay: usize,
     },
+    /// Carrier slots changed after a relay-list update or a completed handoff.
+    CarriersChanged,
     /// The relay a peer's packets now use; `None` while no relay links it.
     Active {
         peer: HostId,
@@ -474,12 +476,20 @@ impl SessionNotices {
 #[path = "relay_path_carry.rs"]
 mod carry;
 
+/// Stable carrier slots for relay list handoff.
+#[path = "relay_path_slots.rs"]
+mod slots;
+
 /// Holds a connected relay session and the peer links that use it.
 struct Live {
     /// Relay slot that owns this connection.
     index: usize,
     client: Session,
     links: RwLock<HashMap<LinkId, HostId>>,
+    /// Pair tokens requested on this carrier registration.
+    requested: RwLock<HashMap<Token, HostId>>,
+    /// The spec this connection actually dialed.
+    target: slots::Target,
     /// Relayed datagrams and notices received, for a carrier with no transport counts.
     arrived: AtomicU64,
     /// Whether [`carry::watch`] waits for the next arrival here.
@@ -492,11 +502,13 @@ struct Live {
 
 impl Live {
     /// A connected session on relay slot `index`, with no links yet.
-    fn new(index: usize, client: Session) -> Self {
+    fn new(index: usize, client: Session, target: slots::Target) -> Self {
         Self {
             index,
             client,
             links: RwLock::default(),
+            requested: RwLock::default(),
+            target,
             arrived: AtomicU64::new(0),
             awaited: AtomicBool::new(false),
             next_mtu_check_ms: AtomicU64::new(0),
@@ -537,8 +549,6 @@ struct Peer {
     key: PeerKey,
     /// Whether this end may start the pair's relayed session whatever the key order.
     both_start: bool,
-    /// The pair's token on each relay, by relay index (D402 Q8).
-    tokens: Vec<Token>,
     /// Moves the peer to the shim once a relay link is active (see `settle`).
     prepare_handshake: Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
     /// Starts a handshake through the engine that owns this peer.
@@ -562,6 +572,8 @@ struct Peer {
     active: RwLock<Option<(Arc<Live>, LinkId)>>,
     /// The selected relay has been installed in the engine.
     relay_ready: AtomicBool,
+    /// The data path has a handoff to confirm. Avoid the state lock on ordinary packets.
+    handing_off: AtomicBool,
     /// Limits concurrent route refreshes after an oversized relay packet.
     refreshing_route_mtu: std::sync::atomic::AtomicBool,
     /// Milliseconds since [`Shared::epoch`] before which no probe round starts. Read on every
@@ -714,6 +726,8 @@ struct PeerState {
     failed_quic: Option<usize>,
     /// The relay index and link id the data path uses.
     active: Option<(usize, LinkId)>,
+    /// Keep the prior slot until the selected replacement forwards a data packet.
+    handoff_from: Option<usize>,
     /// Per relay index: this pair's end-to-end round trips through the link there. Cleared
     /// whenever that link changes, so samples always describe the current link.
     rtt: Vec<Samples>,
@@ -750,6 +764,7 @@ impl PeerState {
             standby_for: Arc::from([]),
             failed_quic: None,
             active: None,
+            handoff_from: None,
             rtt: vec![Samples::default(); relays],
             probing: vec![None; relays],
             spared: vec![0; relays],
@@ -1257,10 +1272,11 @@ impl Dialed {
     /// A WebSocket-only relay with no resolved address and no QUIC sibling falls back to
     /// [`default_source`], so non-wake source-address changes still replace it (J1551 P3).
     fn now(shared: &Shared, index: usize) -> Self {
-        let address = shared.relays[index].address.or_else(|| {
-            // The extra TCP slot reaches the same relay as its QUIC sibling.
-            let primary = shared.standby_for.get(index).copied().flatten()?;
-            shared.relays[primary].address
+        let address = shared.target(index).and_then(|target| {
+            target.spec.address.or_else(|| {
+                // The extra TCP slot reaches the same relay as its QUIC sibling.
+                shared.target(target.standby_for?)?.spec.address
+            })
         });
         Self {
             wakes: shared.network.borrow().wakes,
@@ -1336,8 +1352,6 @@ struct Shared {
     local: PeerKey,
     /// Derives the pair tokens of new peers.
     secret: PairSecret,
-    /// Which peer each pair token belongs to, for every relay (tokens differ per relay).
-    by_token: RwLock<HashMap<Token, HostId>>,
     wg_port: u16,
     quic: Option<QuicDial>,
     /// Phones pause relay traffic offline and discard a carrier on every underlay change.
@@ -1347,9 +1361,14 @@ struct Shared {
     /// Shared per-relay-slot budget for post-change fresh rehandshakes ([`carry`]).
     carry: carry::Budget,
     fallback: Option<TcpFallback>,
-    relays: Vec<RelaySpec>,
-    /// For an extra TCP slot, the index of its QUIC sibling among the listed relays.
-    standby_for: Arc<[Option<usize>]>,
+    /// Stable carrier slots. A driver sleeps until its slot has a target.
+    relays: Vec<slots::Slot>,
+    /// The newest list accepted by the manager.
+    desired: RwLock<Vec<RelaySpec>>,
+    /// The relay list change last submitted to the slot watcher.
+    list_revision: AtomicU64,
+    /// Wakes after a peer starts carrying data or releases a slot.
+    slot_changed: tokio::sync::Notify,
     live: Vec<RwLock<Option<Arc<Live>>>>,
     peers: RwLock<HashMap<HostId, Arc<Peer>>>,
     events: mpsc::Sender<Event>,
@@ -1381,6 +1400,23 @@ pub struct TcpFallback {
 }
 
 impl Shared {
+    /// Read the current target of a stable carrier slot.
+    fn target(&self, index: usize) -> Option<slots::Target> {
+        self.relays.get(index)?.borrow().clone()
+    }
+
+    /// Read the relationship between a TCP standby slot and its QUIC primary.
+    fn primary(&self, index: usize) -> Option<usize> {
+        self.target(index)?.standby_for
+    }
+
+    /// Snapshot the slot relationships when registering a pair or changing the list.
+    fn standbys(&self) -> Arc<[Option<usize>]> {
+        (0..self.relays.len())
+            .map(|index| self.primary(index))
+            .collect()
+    }
+
     /// Monotonic time since this node's relay paths started.
     fn now(&self) -> Duration {
         self.epoch.elapsed()
@@ -1718,37 +1754,21 @@ impl RelayPaths {
         events: mpsc::Sender<Event>,
         underlay: Option<watch::Receiver<bool>>,
     ) -> Self {
-        let mut relays = relays;
-        let mut standby_for = vec![None; relays.len()];
-        if fallback.is_some() {
-            for index in 0..relays.len() {
-                if relays.len() == MAX_CONNECTED_RELAYS {
-                    break;
-                }
-                if relays[index].websocket && relays[index].address.is_some() {
-                    relays[index].websocket = false;
-                    relays.push(RelaySpec {
-                        address: None,
-                        websocket: true,
-                        name: relays[index].name.clone(),
-                    });
-                    standby_for.push(Some(index));
-                }
-            }
-        }
+        let slots = slots::initial(relays.clone(), fallback.is_some());
         let shared = Arc::new(Shared {
             local: secret.public(),
             secret,
-            by_token: RwLock::new(HashMap::new()),
             wg_port,
             quic,
             underlay,
             network: watch::channel(NetworkChange::default()).0,
-            carry: carry::Budget::new(relays.len()),
+            carry: carry::Budget::new(slots.len()),
             fallback,
-            standby_for: standby_for.into(),
-            live: relays.iter().map(|_| RwLock::new(None)).collect(),
-            relays,
+            live: slots.iter().map(|_| RwLock::new(None)).collect(),
+            relays: slots,
+            desired: RwLock::new(relays),
+            list_revision: AtomicU64::new(0),
+            slot_changed: tokio::sync::Notify::new(),
             peers: RwLock::new(HashMap::new()),
             events,
             counters: Counters::default(),
@@ -1760,6 +1780,7 @@ impl RelayPaths {
             .map(|index| tokio::spawn(drive(shared.clone(), index)))
             .collect();
         drivers.push(tokio::spawn(carry::watch(shared.clone())));
+        drivers.push(tokio::spawn(watch_slots(shared.clone())));
         Self {
             shared,
             drivers,
@@ -1767,6 +1788,46 @@ impl RelayPaths {
             add_peer_lock: tokio::sync::Mutex::new(()),
             stopped: AtomicBool::new(false),
         }
+    }
+
+    /// Apply a new list on the existing drivers and shims without redialing live carriers.
+    pub fn replace_relays(&self, relays: Vec<RelaySpec>) {
+        *write(&self.shared.desired) = relays;
+        self.shared.list_revision.fetch_add(1, Ordering::Release);
+        self.shared.slot_changed.notify_one();
+    }
+
+    /// Find the advertised name for a selected carrier, including one finishing a handoff.
+    pub fn relay_name(&self, index: usize) -> Option<String> {
+        Some(live(&self.shared, index)?.target.spec.name.clone())
+    }
+
+    /// Read the live carriers for a relay without relying on its position in the new list.
+    pub fn transport_named(&self, name: &str) -> Option<&'static str> {
+        (0..self.shared.relays.len())
+            .filter_map(|index| live(&self.shared, index))
+            .find(|live| live.target.spec.name == name)
+            .map(|live| live.client.transport())
+    }
+
+    /// Whether any live pair still depends on a carrier outside the desired list.
+    pub fn handoff_pending(&self) -> bool {
+        let desired = read(&self.shared.desired);
+        read(&self.shared.peers).values().any(|peer| {
+            let state = lock(&peer.state);
+            state.handoff_from.is_some()
+                || state.active.is_some_and(|(index, _)| {
+                    live(&self.shared, index).is_none_or(|live| {
+                        !desired.iter().any(|spec| {
+                            spec.name == live.target.spec.name
+                                && match live.client {
+                                    Session::Quic(_) => spec.address == live.target.spec.address,
+                                    Session::Tcp(_) => spec.websocket,
+                                }
+                        })
+                    })
+                })
+        })
     }
 
     /// Relay `peer`: bind its shim socket and ask the live relays for a link. The data
@@ -1815,13 +1876,6 @@ impl RelayPaths {
         // Tokens from the key the peer's sessions use now: during a key overlap that is the
         // previous key until the switch (`previous_active`), the same choice as its routes.
         let key = kernel.active_key();
-        let tokens = self
-            .shared
-            .relays
-            .iter()
-            .map(|relay| self.shared.secret.token(&key, &relay.name))
-            .collect::<Option<Vec<_>>>()
-            .ok_or(io::ErrorKind::InvalidInput)?;
         let existing = { read(&self.shared.peers).get(&peer).cloned() };
         let mut expected_addresses = Vec::new();
         for address in kernel
@@ -1845,7 +1899,6 @@ impl RelayPaths {
                 )
             };
             if existing.key == key
-                && existing.tokens == tokens
                 && existing_addresses == expected_addresses
                 && on_direct == standby
             {
@@ -1881,7 +1934,7 @@ impl RelayPaths {
         let (addresses, use_direct) = direct_moves(endpoint_updater, kernel, &restore)?;
         let relays = self.shared.relays.len();
         let mut state = PeerState::new(relays);
-        state.standby_for = self.shared.standby_for.clone();
+        state.standby_for = self.shared.standbys();
         if let Some((&first, others)) = addresses.split_first() {
             state = state
                 .with_direct(first, standby)
@@ -1892,7 +1945,6 @@ impl RelayPaths {
             probe_registration: NEXT_PROBE_REGISTRATION.fetch_add(1, Ordering::Relaxed),
             key,
             both_start,
-            tokens: tokens.clone(),
             prepare_handshake,
             handshake_starter,
             rehandshake,
@@ -1904,6 +1956,7 @@ impl RelayPaths {
             state: Mutex::new(state),
             active: RwLock::new(None),
             relay_ready: AtomicBool::new(false),
+            handing_off: AtomicBool::new(false),
             refreshing_route_mtu: std::sync::atomic::AtomicBool::new(false),
             next_round_ms: AtomicU64::new(0),
             received_us: (0..relays).map(|_| AtomicU64::new(0)).collect(),
@@ -1911,7 +1964,6 @@ impl RelayPaths {
             writes: Arc::default(),
             proof: Mutex::default(),
         });
-        write(&self.shared.by_token).extend(tokens.into_iter().map(|token| (token, peer)));
         write(&self.shared.peers).insert(peer, shim.clone());
         let task = tokio::spawn(outbound(self.shared.clone(), shim.clone()));
         lock(&self.shims).insert(peer, task);
@@ -2069,22 +2121,18 @@ impl RelayPaths {
         };
         let requested = shim.retire().await;
         carry::forget(&self.shared, peer);
-        {
-            let mut by_token = write(&self.shared.by_token);
-            for token in &shim.tokens {
-                if by_token.get(token) == Some(&peer) {
-                    by_token.remove(token);
-                }
-            }
-        }
         if let Some(task) = lock(&self.shims).remove(&peer) {
             task.abort();
         }
         for index in requested {
-            if let Some(live) = live(&self.shared, index) {
-                let _ = live.client.unlink(shim.tokens[index]).await;
+            if let Some(live) = live(&self.shared, index)
+                && let Some(token) = self.shared.secret.token(&shim.key, &live.target.spec.name)
+            {
+                write(&live.requested).remove(&token);
+                let _ = live.client.unlink(token).await;
             }
         }
+        self.shared.slot_changed.notify_one();
     }
 
     /// The relay index a peer's packets use now.
@@ -2163,7 +2211,7 @@ impl RelayPaths {
             .get(index)
             .and_then(|slot| read(slot).clone())
             .ok_or(io::ErrorKind::NotConnected)?;
-        let Some(SocketAddr::V4(address)) = self.shared.relays[index].address else {
+        let Some(SocketAddr::V4(address)) = live.target.spec.address else {
             return Err(io::ErrorKind::Unsupported.into());
         };
         let key = live.client.probe_key().ok_or(io::ErrorKind::Unsupported)?;
@@ -2172,12 +2220,7 @@ impl RelayPaths {
 
     /// Map a carrier slot back to the relay that advertised it.
     pub fn relay_index(&self, index: usize) -> usize {
-        self.shared
-            .standby_for
-            .get(index)
-            .copied()
-            .flatten()
-            .unwrap_or(index)
+        self.shared.primary(index).unwrap_or(index)
     }
 
     /// The transport connected at this slot.
@@ -2191,11 +2234,8 @@ impl RelayPaths {
             let (selected, _) = lock(&peer.state).active?;
             (self.relay_index(selected) == index).then_some(selected)
         });
-        let standby = self
-            .shared
-            .standby_for
-            .iter()
-            .position(|primary| *primary == Some(index));
+        let standby =
+            (0..self.shared.relays.len()).find(|slot| self.shared.primary(*slot) == Some(index));
         active
             .and_then(|slot| self.carrier(slot))
             .or_else(|| self.carrier(index))
@@ -2296,7 +2336,6 @@ impl RelayPaths {
             .drain()
             .map(|(_, peer)| peer)
             .collect();
-        write(&self.shared.by_token).clear();
         for peer in peers {
             // Only the restore below writes to the engine for this registration from here on.
             peer.retire().await;
@@ -2349,6 +2388,64 @@ impl Drop for RelayPaths {
 /// The live connection of relay `index`, with no lock held afterwards.
 fn live(shared: &Shared, index: usize) -> Option<Arc<Live>> {
     read(shared.live.get(index)?).clone()
+}
+
+/// React to list changes and completed handoffs. No slot is freed while a pair needs it.
+async fn watch_slots(shared: Arc<Shared>) {
+    let mut reported = 0;
+    loop {
+        shared.slot_changed.notified().await;
+        let desired = read(&shared.desired);
+        let peers = read(&shared.peers);
+        let mut states: Vec<_> = peers.values().map(|peer| lock(&peer.state)).collect();
+        let mut protected = [false; MAX_CONNECTED_RELAYS];
+        for state in &states {
+            if let Some((slot, _)) = state.active {
+                protected[slot] = true;
+            }
+            if let Some(slot) = state.handoff_from {
+                protected[slot] = true;
+            }
+        }
+        let current: Vec<_> = shared
+            .relays
+            .iter()
+            .map(|slot| slot.borrow().clone())
+            .collect();
+        let next = slots::reconcile(&current, &desired, &protected, shared.fallback.is_some());
+        let standbys: Arc<[Option<usize>]> = next
+            .iter()
+            .map(|target| target.as_ref().and_then(|target| target.standby_for))
+            .collect();
+        for state in &mut states {
+            state.standby_for = standbys.clone();
+        }
+        let mut changed = false;
+        for ((slot, previous), target) in shared.relays.iter().zip(current).zip(next) {
+            if previous != target {
+                slot.send_replace(target);
+                changed = true;
+            }
+        }
+        let revision = shared.list_revision.load(Ordering::Acquire);
+        if changed || revision != reported {
+            reported = revision;
+            emit(&shared, Event::CarriersChanged);
+        }
+    }
+}
+
+/// Keep the old link until the selected replacement forwards data.
+fn carried(shared: &Shared, peer: &Peer, slot: usize) {
+    if !peer.handing_off.load(Ordering::Acquire) {
+        return;
+    }
+    let mut state = lock(&peer.state);
+    if state.handoff_from.is_some() && state.active.is_some_and(|(active, _)| active == slot) {
+        state.handoff_from = None;
+        peer.handing_off.store(false, Ordering::Release);
+        shared.slot_changed.notify_one();
+    }
 }
 
 /// Advance the generation when relay state and the published data path select `expected`.
@@ -2406,6 +2503,7 @@ async fn outbound(shared: Arc<Shared>, peer: Arc<Peer>) {
                 // Only the pair's data starts a round: an idle pair's engine keepalives, which
                 // also pass here, must not wake the probes (D81).
                 if carries_data {
+                    carried(&shared, &peer, live.index);
                     live.note_traffic(shared.now());
                     probe_round(&shared, &peer);
                 }
@@ -2511,7 +2609,7 @@ async fn inbound(shared: Arc<Shared>, live: Arc<Live>) {
                 }
             } else if kind == PONG {
                 answered(&shared, &peer, live.index, id, token);
-            } else if let Some(primary) = shared.standby_for.get(live.index).copied().flatten() {
+            } else if let Some(primary) = shared.primary(live.index) {
                 promote_tcp(&shared, &peer, primary, StandbySwitch::Peer(live.index, id));
             }
             continue;
@@ -2519,6 +2617,9 @@ async fn inbound(shared: Arc<Shared>, live: Arc<Live>) {
         // A full loopback buffer drops the packet, as a congested path would.
         if peer.socket.try_send(payload).is_ok() {
             shared.counters.received.fetch_add(1, Ordering::Relaxed);
+            if direct_probe::is_traffic(payload) {
+                carried(&shared, &peer, live.index);
+            }
         } else {
             #[cfg(feature = "test-support")]
             shared
@@ -2748,6 +2849,7 @@ fn promote_tcp(shared: &Arc<Shared>, peer: &Arc<Peer>, primary: usize, reason: S
 fn answered(shared: &Arc<Shared>, peer: &Arc<Peer>, index: usize, id: LinkId, token: u64) {
     let now = shared.now();
     let moved = {
+        let desired = read(&shared.desired);
         let mut state = lock(&peer.state);
         let Some((expected, sent)) = state.probing[index] else {
             return;
@@ -2765,7 +2867,27 @@ fn answered(shared: &Arc<Shared>, peer: &Arc<Peer>, index: usize, id: LinkId, to
             .counters
             .probe_answers
             .fetch_add(1, Ordering::Relaxed);
-        let moved = state.first_measured(now) || state.choose(now);
+        let retiring = state.active.filter(|(slot, _)| {
+            shared
+                .target(*slot)
+                .is_some_and(|target| !slots::allowed(&target, &desired))
+        });
+        let candidate = shared
+            .target(index)
+            .is_some_and(|target| slots::allowed(&target, &desired));
+        let moved = if let Some((previous, _)) = retiring {
+            if candidate && previous != index {
+                state.handoff_from = Some(previous);
+                peer.handing_off.store(true, Ordering::Release);
+                state.active = Some((index, id));
+                state.selector.install(Some(Path::Relay(index)), now);
+                true
+            } else {
+                false
+            }
+        } else {
+            state.handoff_from.is_none() && (state.first_measured(now) || state.choose(now))
+        };
         if moved {
             advance_generation(peer);
         }
@@ -2953,10 +3075,17 @@ async fn request_everywhere(shared: &Arc<Shared>, peer: &Arc<Peer>) {
             }
             send
         };
-        if send
-            && connection.client.link(peer.tokens[index]).await.is_err()
-            && live(shared, index).is_some_and(|current| Arc::ptr_eq(&connection, &current))
+        if !send {
+            continue;
+        }
+        let sent = if let Some(token) = shared.secret.token(&peer.key, &connection.target.spec.name)
         {
+            write(&connection.requested).insert(token, peer.host);
+            connection.client.link(token).await.is_ok()
+        } else {
+            false
+        };
+        if !sent && live(shared, index).is_some_and(|current| Arc::ptr_eq(&connection, &current)) {
             let mut state = lock(&peer.state);
             if state.links[index].is_none() {
                 state.requested[index] = false;
@@ -2975,6 +3104,7 @@ async fn request_everywhere(shared: &Arc<Shared>, peer: &Arc<Peer>) {
 /// or the measured rule moves the pair.
 async fn settle(shared: &Arc<Shared>, peer: &Arc<Peer>) {
     let changed = {
+        let desired = read(&shared.desired);
         let mut state = lock(&peer.state);
         if state.retired {
             return;
@@ -2982,13 +3112,30 @@ async fn settle(shared: &Arc<Shared>, peer: &Arc<Peer>) {
         let kept = state
             .active
             .filter(|&(index, id)| state.links[index] == Some(id) && state.eligible(index))
-            .filter(|_| state.measured());
+            .filter(|(index, _)| {
+                state.measured()
+                    || shared
+                        .target(*index)
+                        .is_some_and(|target| !slots::allowed(&target, &desired))
+            });
         // On the direct path the relay links are standby: they carry nothing.
         let active = if state.on_direct() {
             None
         } else {
-            kept.or_else(|| state.best_link())
+            kept.or_else(|| {
+                let previous = state.handoff_from?;
+                state.links[previous].map(|id| (previous, id))
+            })
+            .or_else(|| state.best_link())
         };
+        if state
+            .handoff_from
+            .is_some_and(|previous| active.is_none_or(|(slot, _)| slot == previous))
+        {
+            state.handoff_from = None;
+            peer.handing_off.store(false, Ordering::Release);
+            shared.slot_changed.notify_one();
+        }
         let changed = state.active != active;
         if changed {
             // Route writers hold this lock through the install, so a path change either waits
@@ -3350,14 +3497,22 @@ async fn drive(shared: Arc<Shared>, index: usize) {
     let mut udp_unreachable_until = None;
     let mut underlay = shared.underlay.clone();
     let mut changes = shared.network.subscribe();
+    let mut target = shared.relays[index].subscribe();
     loop {
+        let selected = target.borrow_and_update().clone();
+        let Some(selected) = selected else {
+            if target.changed().await.is_err() {
+                return;
+            }
+            continue;
+        };
         if let Some(underlay) = &mut underlay
             && (underlay.has_changed().is_err()
                 || underlay.wait_for(|available| *available).await.is_err())
         {
             return;
         }
-        let spec = &shared.relays[index];
+        let spec = &selected.spec;
         let recently_healthy =
             last_healthy.is_some_and(|healthy: Instant| healthy.elapsed() < RECENT_HEALTH);
         let connect_deadline = if recently_healthy {
@@ -3369,6 +3524,10 @@ async fn drive(shared: Arc<Shared>, index: usize) {
         let dialed = Dialed::now(&shared, index);
         let connection = tokio::select! {
             biased;
+            Ok(()) = target.changed() => {
+                failures = 0;
+                continue;
+            }
             () = underlay_changed(&mut underlay) => {
                 failures = 0;
                 stale_replaces = 0;
@@ -3405,8 +3564,23 @@ async fn drive(shared: Arc<Shared>, index: usize) {
             if matches!(client, Session::Tcp(_)) && try_udp {
                 udp_unreachable_until = Some(Instant::now() + RECENT_HEALTH);
             }
-            let replaced = stale(&shared, index, &mut changes, dialed);
-            if serve(&shared, index, client, notices, &mut underlay, replaced).await {
+            let replaced = async {
+                tokio::select! {
+                    () = stale(&shared, index, &mut changes, dialed) => {}
+                    _ = target.wait_for(|next| next.as_ref().is_none_or(|next| next.spec != selected.spec)) => {}
+                }
+            };
+            if serve(
+                &shared,
+                index,
+                client,
+                notices,
+                selected.clone(),
+                &mut underlay,
+                replaced,
+            )
+            .await
+            {
                 udp_unreachable_until = None;
                 stale_replaces = if last_stale.is_some_and(|at| at.elapsed() < STALE_WINDOW) {
                     stale_replaces.saturating_add(1)
@@ -3439,6 +3613,7 @@ async fn drive(shared: Arc<Shared>, index: usize) {
             retry_after(failures, recently_healthy, standby_live(&shared, index))
         };
         tokio::select! {
+            Ok(()) = target.changed() => failures = 0,
             () = underlay_changed(&mut underlay) => failures = 0,
             // Any change may be the one that brought the network up.
             Ok(()) = changes.changed() => {
@@ -3483,10 +3658,8 @@ fn exponential_backoff(failures: u32, cap: Duration) -> Duration {
 
 /// Whether the TCP standby slot of QUIC slot `index` is connected.
 fn standby_live(shared: &Shared, index: usize) -> bool {
-    shared
-        .standby_for
-        .iter()
-        .position(|primary| *primary == Some(index))
+    (0..shared.relays.len())
+        .find(|slot| shared.primary(*slot) == Some(index))
         .is_some_and(|slot| live(shared, slot).is_some())
 }
 
@@ -3535,11 +3708,10 @@ async fn receive_notices(shared: &Arc<Shared>, live: &Live, mut notices: Session
             Notice::Linked { token, id } => (token, Some(id)),
             Notice::Unlinked { token } => (token, None),
         };
-        let host = read(&shared.by_token).get(&token).copied();
+        let host = read(&live.requested).get(&token).copied();
         let peer = host
             .and_then(|host| read(&shared.peers).get(&host).cloned())
-            // Tokens are per relay: one that names this pair on another relay is stray here.
-            .filter(|peer| peer.tokens.get(index) == Some(&token));
+            .filter(|peer| shared.secret.token(&peer.key, &live.target.spec.name) == Some(token));
         let Some(peer) = peer else {
             // A link for a peer this node no longer relays: withdraw it.
             if link.is_some() {
@@ -3587,10 +3759,11 @@ async fn serve(
     index: usize,
     client: Session,
     notices: SessionNotices,
+    target: slots::Target,
     underlay: &mut Option<watch::Receiver<bool>>,
     replaced: impl std::future::Future<Output = ()>,
 ) -> bool {
-    let live = Arc::new(Live::new(index, client));
+    let live = Arc::new(Live::new(index, client, target));
     *write(&shared.live[index]) = Some(live.clone());
     emit(shared, Event::RelayUp { relay: index });
     let reader = tokio::spawn(inbound(shared.clone(), live.clone()));
@@ -3610,6 +3783,7 @@ async fn serve(
     live.client.close();
     reader.abort();
     *write(&shared.live[index]) = None;
+    shared.slot_changed.notify_one();
     carry::connection_ended(shared);
     emit(shared, Event::RelayDown { relay: index });
     let peers: Vec<Arc<Peer>> = read(&shared.peers).values().cloned().collect();
@@ -4549,7 +4723,18 @@ mod relay_identity_refresh_tests {
         )
         .await
         .unwrap();
-        let live = Arc::new(Live::new(0, Session::Quic(Box::new(client))));
+        let live = Arc::new(Live::new(
+            0,
+            Session::Quic(Box::new(client)),
+            slots::Target {
+                spec: RelaySpec {
+                    address: Some(relay.local_addr().unwrap()),
+                    websocket: false,
+                    name: "r.example.org".into(),
+                },
+                standby_for: None,
+            },
+        ));
         *write(&shim.active) = Some((live, infraternal_plugin_relay::wire::LinkId(1)));
         paths.release(host).await;
         assert!(
