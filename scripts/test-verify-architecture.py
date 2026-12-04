@@ -2,7 +2,9 @@
 """Check static gate dispatch and native runtime probes on both build hosts (#296)."""
 
 from pathlib import Path
+import json
 import os
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -141,15 +143,56 @@ def main():
     static_probes()
 
 
+def openssl_output_selection():
+    """Use the current x86 build record even when the target has a newer stale archive."""
+    select = runpy.run_path(str(ROOT / "scripts/test-openssl-avx512-gcm.py"))["openssl_install"]
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch).resolve()
+        messages = root / "cargo.jsonl"
+        x86 = root / "x86_64-unknown-linux-musl/release/build/openssl-sys"
+        current = x86 / "current/out"
+        stale = x86 / "stale/out"
+        foreign = root / "aarch64-unknown-linux-musl/release/build/openssl-sys/current/out"
+        for directory in (current, stale):
+            archive = directory / "openssl-build/install/lib/libcrypto.a"
+            archive.parent.mkdir(parents=True)
+            archive.touch()
+            timestamp = 200 if directory == stale else 100
+            os.utime(archive, (timestamp, timestamp))
+
+        def record(directory):
+            """Make a Cargo record for the given target and build fingerprint."""
+            return json.dumps({
+                "reason": "build-script-executed",
+                "package_id": "registry+https://github.com/rust-lang/crates.io-index#openssl-sys@0.9.118",
+                "out_dir": str(directory),
+            }) + "\n"
+
+        messages.write_text(record(foreign) + record(current))
+        assert select(messages, root) == current / "openssl-build/install"
+        for records, count in ((record(foreign), 0), (record(current) + record(stale), 2)):
+            messages.write_text(records)
+            try:
+                select(messages, root)
+            except SystemExit as error:
+                assert str(error).endswith(f"found {count}"), error
+            else:
+                raise AssertionError(f"accepted {count} x86 OpenSSL build-script outputs")
+    print("current Cargo OpenSSL record selected; missing and ambiguous records rejected PASS")
+
+
 def static_probes():
     """Require both linkage checks and propagate a failure from either binary."""
+    openssl_output_selection()
     for host, native in (("x86_64", "x86_64"), ("aarch64", "aarch64")):
         for fail in ("", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"):
             result = subprocess.run(
                 ["bash", "-c",
                  'source "$1"; CARGO_TARGET_DIR=target; test_host=$2; fail=$3; uname() { echo "$test_host"; }; '
-                 'scripts/auth-toolchain() { :; }; scripts/static-cargo() { printf "BUILD %s\\n" "$*"; }; '
-                 'python3() { printf "PY %s\\n" "$*"; }; bun() { :; }; '
+                 'scripts/auth-toolchain() { :; }; '
+                 'scripts/static-cargo() { printf "BUILD %s\\n" "$*" >&2; echo current-build; }; '
+                 'python3() { printf "PY %s\\n" "$1"; '
+                 'if [[ "$1" == scripts/test-openssl-avx512-gcm.py ]]; then cat "$2"; fi; }; bun() { :; }; '
                  'rust_check_static_binary() { printf "LINK %s\\n" "$1"; [[ "$1" != "$fail" ]]; }; '
                  'prlimit() { printf "EXEC %s\\n" "$*"; }; '
                  'rust_check_cli_stub() { printf "CLI %s\\n" "$1"; }; '
@@ -162,10 +205,11 @@ def static_probes():
             links = [line for line in result.stdout.splitlines() if line.startswith("LINK ")]
             assert links == ["LINK x86_64-unknown-linux-musl", "LINK aarch64-unknown-linux-musl"], result.stdout
             binary = f"target/{native}-unknown-linux-musl/release/infraternal"
-            builds = [line for line in result.stdout.splitlines() if line.startswith("BUILD ")]
+            builds = [line for line in result.stderr.splitlines() if line.startswith("BUILD ")]
             assert builds == [
                 "BUILD build --locked --release --package infraternal "
-                "--target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl"
+                "--target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl "
+                "--message-format=json-render-diagnostics"
             ], result.stdout
             assert result.stdout.count(f"CLI {binary}\n") == 2, result.stdout
             assert result.stdout.count("EXEC ") == 1, result.stdout
@@ -173,6 +217,7 @@ def static_probes():
             assert "SKIP key memory:" in result.stdout, result.stdout
             runs_x86_vector = "PY scripts/test-openssl-avx512-gcm.py\n" in result.stdout
             assert runs_x86_vector == (host == "x86_64"), result.stdout
+            assert ("current-build\n" in result.stdout) == runs_x86_vector, result.stdout
             if host == "aarch64":
                 assert "SKIP x86 AES-GCM runtime vector:" in result.stdout, result.stdout
         print(f"{host}: native CLI/key-memory execution; foreign runtime skips PASS")

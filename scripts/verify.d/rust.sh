@@ -473,7 +473,8 @@ rust_check_static_key_memory() {
     prlimit --memlock=8388608 -- "$binary" __key-memory-check
 }
 
-rust_static_build_check() {
+# Keep the current Cargo invocation's messages private until the vector consumes them.
+rust_static_build_check() (
     local target
     local targets=("x86_64-unknown-linux-musl" "aarch64-unknown-linux-musl")
     local target_dir="${CARGO_TARGET_DIR:-target}"
@@ -502,12 +503,16 @@ rust_static_build_check() {
 
     # One Cargo job pool can run work for either target while the other links.
     # Both images must build successfully before the artifact probes below.
+    local cargo_messages
+    cargo_messages="$(mktemp)" || return 1
+    trap 'rm -f -- "$cargo_messages"' EXIT
     scripts/static-cargo build --locked --release --package infraternal \
-        --target "${targets[0]}" --target "${targets[1]}" || return $?
+        --target "${targets[0]}" --target "${targets[1]}" \
+        --message-format=json-render-diagnostics >"$cargo_messages" || return $?
     for target in "${targets[@]}"; do
         if [[ "$target" == x86_64-unknown-linux-musl ]]; then
             if [[ "$(uname -m)" == x86_64 ]]; then
-                CARGO_TARGET_DIR="$target_dir" python3 scripts/test-openssl-avx512-gcm.py || return $?
+                CARGO_TARGET_DIR="$target_dir" python3 scripts/test-openssl-avx512-gcm.py "$cargo_messages" || return $?
             else
                 printf 'SKIP x86 AES-GCM runtime vector: host %s; native x86_64 execution required\n' "$(uname -m)"
             fi
@@ -523,7 +528,7 @@ rust_static_build_check() {
     rust_check_cli_stub "$native_binary" "server" || failed=1
     rust_check_cli_group "$native_binary" "agent" || failed=1
     return "$failed"
-}
+)
 
 # Runs `cargo test <args>` with a hang bound around the TEST RUN only (#509, #596).
 # Usage: rust_bounded_cargo_test <seconds> <cargo test args>...
