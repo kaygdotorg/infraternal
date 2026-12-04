@@ -547,6 +547,7 @@ async fn remote_router(
     let mut enrollment_store = crate::enrollment::EnrollmentStore::new(pool.clone());
     enrollment_store.2 = hosts.5.clone();
     enrollment_store.set_auth(auth.clone());
+    enrollment_store.3 = auth.access_reports_events.clone();
     // No provisioning batch survives a process restart. Consume its durable
     // retirement intent before any listener can admit the abandoned identity.
     enrollment_store

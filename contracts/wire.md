@@ -144,6 +144,15 @@ before sending or resending its size. `px_w` and `px_h` are the pixels of that
 grid (columns x cell width, rows x cell height), so pixels divided by cells is the
 cell size even when the grid is capped.
 
+The Inbox uses `Subscribe` on control stream 0 with
+`{"topic":"auth.device-waiting"}` or `{"topic":"remote.access-reports"}`.
+The device topic is for the owner and administrators. The access report topic
+is for the owner. The server installs the watch, then sends
+`{"type":"inbox.changed"}` on that subscription, and sends the same hint after
+a committed change. A hint carries no item details. Read the matching HTTPS list
+on the first hint, on changes and after a new connection's first hint. An update
+during a read may require one more read, even when the browser already read once.
+
 The core Mesh inventory uses `Subscribe` and `Event` on control stream 0 with
 the additive JSON contract in contracts/mesh-api.md. It does not allocate new
 frame IDs or change the frozen frame codec.

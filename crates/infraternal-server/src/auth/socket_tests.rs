@@ -1,5 +1,9 @@
 //! Real WebSocket regressions for upgrade reservation, revoked idle sockets and clean Close.
 use super::*;
+/// Inbox changes on the existing browser control stream.
+#[path = "socket_tests/inbox.rs"]
+mod inbox;
+
 /// A full host counts only the terminals of sockets that still answer (#562).
 #[path = "socket_tests/host_full.rs"]
 mod host_full;

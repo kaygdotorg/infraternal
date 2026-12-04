@@ -282,6 +282,10 @@ pub struct Auth {
     join_approval_changes: Arc<account_events::AccountEvents>,
     /// Cap long requests even when clients reuse a valid capability.
     join_approval_waiters: Arc<tokio::sync::Semaphore>,
+    /// Pending device approvals visible to the owner and administrators.
+    pub(crate) waiting_devices_events: crate::inbox_events::InboxEvents,
+    /// Access reports visible to the owner. The remote store shares this source.
+    pub(crate) access_reports_events: crate::inbox_events::InboxEvents,
     recovery_changes: Arc<account_events::AccountEvents>,
     recovery_clock: Arc<recovery::Clock>,
     revocations: Arc<account_events::AccountEvents>,
@@ -438,6 +442,8 @@ impl Auth {
             action_approvals: people_command::PeopleCommands::default(),
             join_approval_changes: Arc::default(),
             join_approval_waiters: Arc::new(tokio::sync::Semaphore::new(128)),
+            waiting_devices_events: crate::inbox_events::InboxEvents::default(),
+            access_reports_events: crate::inbox_events::InboxEvents::default(),
             recovery_changes: Arc::default(),
             recovery_clock,
             revocations: Arc::default(),

@@ -253,13 +253,15 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     hasRemoteHosts: () => sessions.hosts().some((entry) => entry.id !== "embedded"),
     onHostsChange: (listener) => sessions.onChange(listener),
   });
+  const subscribeInbox = (topic: "auth.device-waiting" | "remote.access-reports") => (changed: () => void) =>
+    connection.subscribe({ topic }, (event) => { if (event.type === "inbox.changed") changed(); });
   // What a revoked person left behind (D398): the owner's Inbox reports. Loaded when the browser is idle; the server
   // answers anyone but the owner with a refusal, which ends the asking.
   let accessLeft: import("./access-left.on-demand").AccessReportInbox | undefined;
   let accessLeftDisposed = false;
   whenIdle(() => {
     void onDemand(() => import("./access-left.on-demand")).then((module) => {
-      if (!accessLeftDisposed) accessLeft = module.createAccessReportInbox(core, module.serverAccessReports(), (listener) => sessions.onChange(listener));
+      if (!accessLeftDisposed) accessLeft = module.createAccessReportInbox(core, module.serverAccessReports(), subscribeInbox("remote.access-reports"));
     }).catch(() => undefined);
   }, 1000);
   const disposeAccessLeft = (): void => { accessLeftDisposed = true; accessLeft?.dispose(); };
@@ -269,7 +271,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   let waitingDisposed = false;
   whenIdle(() => {
     void onDemand(() => import("./devices-waiting.on-demand")).then((module) => {
-      if (!waitingDisposed) waiting = module.createDevicesWaitingInbox(core, module.serverDevicesWaiting());
+      if (!waitingDisposed) waiting = module.createDevicesWaitingInbox(core, module.serverDevicesWaiting(), undefined, subscribeInbox("auth.device-waiting"));
     }).catch(() => undefined);
   }, 1000);
   const disposeWaiting = (): void => { waitingDisposed = true; waiting?.dispose(); };

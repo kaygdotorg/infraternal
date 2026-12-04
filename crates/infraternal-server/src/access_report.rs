@@ -684,6 +684,7 @@ pub(crate) async fn inbox(pool: &SqlitePool, owner: &str) -> Result<Inbox, sqlx:
 /// repeated dismissal changes nothing.
 pub(crate) async fn dismiss(
     pool: &SqlitePool,
+    events: &crate::inbox_events::InboxEvents,
     owner: &str,
     host: Uuid,
     person: Uuid,
@@ -706,8 +707,9 @@ pub(crate) async fn dismiss(
     let shared = sqlx::query(
         "UPDATE people_login_cleanup SET seen_at=? WHERE host=? AND person=? AND report IS NOT NULL AND seen_at IS NULL",
     ).bind(now).bind(key).bind(person.to_string()).execute(&mut *tx).await?.rows_affected();
-    tx.commit().await?;
-    Ok(remote + shared > 0)
+    let changed = remote + shared > 0;
+    events.commit(tx, changed).await?;
+    Ok(changed)
 }
 
 #[cfg(test)]
