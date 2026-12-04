@@ -190,6 +190,10 @@ impl Inventory for Source {
             let mut inventory = actor.session_inventory();
             let mut available = false;
             loop {
+                // Created before the pass reads anything, so a reservation recorded
+                // while the scan below is blocked or running wakes the next wait
+                // (a future made after the scan would miss it).
+                let reserved = crate::terminal_remote_gone::reservation_recorded();
                 // Read the latest census under the same mutex as output admission:
                 // a newer session cannot be removed by an older parked observation.
                 let snapshot = {
@@ -248,9 +252,6 @@ impl Inventory for Source {
                 }
                 // A quiet host sends no census, so wake for the next reservation
                 // that can age out; a new census wakes the loop sooner.
-                // Created before the wait so a reservation recorded during the pass above
-                // is not missed.
-                let reserved = crate::terminal_remote_gone::reservation_recorded();
                 let wait = async {
                     match recheck {
                         Some(after) => tokio::time::sleep(after).await,

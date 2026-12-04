@@ -136,3 +136,21 @@ async fn a_new_reservation_wakes_a_waiting_observer() {
         .await
         .expect("woken by the reservation");
 }
+
+/// The observer makes its wake future before it scans, as `observe` does: a
+/// reservation recorded while the scan is still running is not lost, so the wait
+/// that follows the scan resolves at once (J1785 P2).
+#[tokio::test]
+async fn a_reservation_recorded_during_the_scan_still_wakes_the_wait() {
+    let (pool, host, _other) = world().await;
+    let waiting = reservation_recorded();
+    let scan = async {
+        // The record lands while the scan is in flight.
+        reserved();
+        expire_unreported(&pool, host, &[], 1_000).await.unwrap()
+    };
+    let _ = scan.await;
+    tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+        .await
+        .expect("a reservation made during the scan wakes the next wait");
+}
