@@ -701,7 +701,7 @@ class Pinger:
 FLOW_RECEIVER = r"""import socket,sys,time
 kind = socket.SOCK_DGRAM if sys.argv[2] == "udp" else socket.SOCK_STREAM
 with socket.socket(socket.AF_INET, kind) as listener:
-    listener.bind((sys.argv[1], 18231))
+    listener.bind((sys.argv[1], int(sys.argv[3])))
     if kind == socket.SOCK_STREAM:
         listener.listen(1)
     print("ready", flush=True)
@@ -719,7 +719,7 @@ kind = socket.SOCK_DGRAM if sys.argv[2] == "udp" else socket.SOCK_STREAM
 with socket.socket(socket.AF_INET, kind) as sender:
     if kind == socket.SOCK_STREAM:
         sender.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    sender.connect((sys.argv[1], 18231))
+    sender.connect((sys.argv[1], int(sys.argv[3])))
     while True:
         sender.sendall(f"{time.monotonic()}\n".encode())
         time.sleep(0.05)  # Pace each fixture flow through the cut.
@@ -729,10 +729,11 @@ with socket.socket(socket.AF_INET, kind) as sender:
 class FlowProbe(Pinger):
     """Measure receipt inside the namespace on one UDP socket or one TCP connection."""
 
-    def __init__(self, topology: Topology, address: str, protocol: str):
+    def __init__(self, topology: Topology, address: str, protocol: str, port: int = 18231):
         """Start a sink before sending, and record sender and receiver timestamps."""
         self.process = subprocess.Popen(
-            ["ip", "netns", "exec", topology.nodes["B"], "python3", "-c", FLOW_RECEIVER, address, protocol],
+            ["ip", "netns", "exec", topology.nodes["B"], "python3", "-c",
+             FLOW_RECEIVER, address, protocol, str(port)],
             stdout=subprocess.PIPE, text=True,
         )
         self.sender = None
@@ -745,7 +746,8 @@ class FlowProbe(Pinger):
             self.thread = threading.Thread(target=self.drain, daemon=True)
             self.thread.start()
             self.sender = subprocess.Popen(
-                ["ip", "netns", "exec", topology.nodes["A"], "python3", "-c", FLOW_SENDER, address, protocol]
+                ["ip", "netns", "exec", topology.nodes["A"], "python3", "-c",
+                 FLOW_SENDER, address, protocol, str(port)]
             )
         except BaseException:
             self.stop()
@@ -1146,7 +1148,7 @@ def cut_quic(topology: Topology, members: list, pinger: Pinger, port: int, phase
 def cut_direct(
     topology: Topology, members: list, pingers: list[Pinger], targets: list[str],
     phase_ms: int, case: str, measure_idle: bool, listed: dict, replacement: dict | None = None,
-    restart=None,
+    restart=None, candidate_stats=None,
 ) -> dict:
     """Cut direct UDP after the installed pair has settled, leaving its relay reachable."""
     from mesh_agent_fixture import switch_growth, thread_switches
@@ -1162,15 +1164,16 @@ def cut_direct(
         topology.impair_edges(delay=200, jitter=200, loss=1)
         return direct_without_flap(members, pinger, case)
     if case == "check-only-loss":
-        block_startup_probes(topology.nodes["A"])
-        return direct_without_flap(members, pinger, case)
+        result = direct_without_flap(members, pinger, case)
+        result["blocked_checks"] = packet_count(topology.nodes["A"], "monitor_echo_loss")
+        return result
     pinger.stop()
     # Allow the final echo replies and their checks to finish. The passive peer
     # must have no outstanding probe when the cut starts.
     time.sleep(1)
     if case == "one-way":
         return one_way_delivery(topology, members, targets[0])
-    if case in {"active-udp-cut", "established-tcp-cut"}:
+    if case in {"active-udp-cut", "established-tcp-cut", "cut-before-first-check"}:
         return flow_cut(topology, members, pingers, targets[0], case)
     if case == "unanswered-syn":
         return unanswered_syn(topology, members, pingers, targets[0])
@@ -1197,6 +1200,11 @@ def cut_direct(
     if case == "successful-handoff" and result["first_reply_ms"] is not None:
         assert replacement is not None
         result["handoff"] = handoff(members, pingers[-1], replacement)
+    if case == "restart-linked-handoff" and result["first_reply_ms"] is not None:
+        assert replacement is not None and restart is not None and candidate_stats is not None
+        result["replacement"] = restart_linked_handoff(
+            members, pingers, listed, replacement, restart, candidate_stats,
+        )
     return {**result, "case": case, "phase_ms": phase_ms,
             "idle_window_s": DIRECT_CUT_IDLE_SECONDS if measure_idle else 0,
             "idle_context_switches": idle_switches}
@@ -1298,6 +1306,39 @@ def handoff(members: list, pinger: Pinger, replacement: dict) -> dict:
             "elapsed_ms": round((time.monotonic() - start) * 1000, 3)}
 
 
+def restart_linked_handoff(members, pingers, listed, replacement, restart, candidate_stats) -> dict:
+    """Restart the sender after the new relay linked and dropped its tunnel data."""
+    member = members[0]
+    members[1].call("mesh.relays", {"relays": listed["relays"] + replacement["relays"]})
+    member.call("mesh.relays", replacement)
+    deadline = time.monotonic() + 5
+    linked = dropped = 0
+    saved = saved_relays(member)
+    while time.monotonic() < deadline:
+        stats = candidate_stats()
+        linked = max(linked, stats["links"])
+        dropped = stats["dropped"]
+        saved = saved_relays(member)
+        if linked and dropped and saved != listed["relays"]:
+            break
+        # sleep: leave the damaged candidate enough time to receive the queued datagrams.
+        time.sleep(0.02)
+        if linked and dropped:
+            saved = saved_relays(member)
+            break
+    started = time.monotonic()
+    members[0] = restart(member)
+    replies, _ = wait_for_relay(members, [pingers[-2]], started, "restart-handoff")
+    restored = any(pair.get("via") == RELAY_NAME for pair in relay_status(members[0]).get("relayed", []))
+    return {
+        "candidate_links": linked,
+        "candidate_dropped_data": dropped,
+        "kept_startup_list": saved == listed["relays"],
+        "restarted_on_previous_relay": restored,
+        "restart_reply_ms": round(replies[0] * 1000, 3) if replies[0] is not None else None,
+    }
+
+
 def block_direct(topology: Topology, sides: tuple, case: str) -> float:
     """Cut underlay UDP and return the time the namespace rules took effect."""
     hook, address = ("input", "saddr") if case == "ingress" else ("output", "daddr")
@@ -1350,18 +1391,27 @@ def packet_count(namespace: str, table: str) -> int:
 
 def flow_cut(topology: Topology, members: list, pingers: list[Pinger], target: str, case: str) -> dict:
     """Cut a running flow without opening a new socket or sending an echo request."""
-    protocol = "udp" if case == "active-udp-cut" else "tcp"
-    flow = FlowProbe(topology, target, protocol)
+    protocol = "udp" if case in {"active-udp-cut", "cut-before-first-check"} else "tcp"
+    port = 5211 if case == "port-only-tcp-cut" else 18231
+    flow = FlowProbe(topology, target, protocol, port)
     pingers.append(flow)
     assert flow.first_after(time.monotonic(), 3) is not None, "flow did not establish before cut"
+    assert not any(relay_status(member).get("relayed") for member in members)
     started = time.monotonic()
     installed = block_direct(topology, ("A",), case)
+    blocked_checks = 0
+    if case == "cut-before-first-check":
+        blocked_checks = packet_count(topology.nodes["A"], "monitor_echo_loss")
+        assert blocked_checks > 0, "the first monitor request was not intercepted"
+        for side in ("A", "B"):
+            ns(topology.nodes[side], "nft", "delete", "table", "ip", "monitor_echo_loss")
     wake_at = [None, None]
     replies, notices = wait_for_relay(members, [flow], installed, case, wake_at)
     first = replies[0]
     via = [next((pair.get("via") for pair in relay_status(member).get("relayed", [])), None)
            for member in members]
     return {"case": case, "via": via, "control_wakes": notices,
+            "blocked_checks_before_cut": blocked_checks,
             "blocked_direct_packets": blocked_direct_packets(topology, ("A",)),
             "first_wake_ms": round((wake_at[0] - started) * 1000, 3) if wake_at[0] is not None else None,
             "first_reply_ms": round((installed - started + first) * 1000, 3) if first is not None else None}
@@ -1437,7 +1487,8 @@ def wait_for_relay(
     notices = [0, 0]
     with ThreadPoolExecutor(max_workers=len(pingers)) as executor:
         # A TCP sender can wait for its next retransmit after the path is back.
-        timeout = {"restart-handoff": 10, "coordinator-resumes": 4, "established-tcp-cut": 4}.get(case, 2)
+        timeout = {"restart-handoff": 10, "coordinator-resumes": 4,
+                   "established-tcp-cut": 5, "port-only-tcp-cut": 5}.get(case, 2)
         replies = [executor.submit(pinger.first_after, installed, timeout, sent_after=True)
                    for pinger in pingers]
         while not all(reply.done() for reply in replies):
@@ -1481,6 +1532,16 @@ def block_startup_probes(namespace: str) -> None:
     }""")
 
 
+def block_monitor_echoes(namespace: str) -> None:
+    """Drop the monitor's marked inner echo requests, leaving ordinary pings alone."""
+    apply_nft(namespace, """table ip monitor_echo_loss {
+        chain output {
+            type filter hook output priority filter; policy accept;
+            icmp type echo-request @th,64,32 0x49666470 counter drop
+        }
+    }""")
+
+
 def startup_without_flap(namespace: str, members: list, pinger: Pinger, applied: float) -> dict:
     """Prove startup traffic works without a probe before the install deadline."""
     reply = pinger.first_after(applied + 2, 2, sent_after=True)
@@ -1519,7 +1580,7 @@ def run_relay_profile(
         topology.create()
         topology.add_server()
         replacement = None
-        if direct_case == "successful-handoff":
+        if direct_case in {"successful-handoff", "restart-linked-handoff"}:
             leaf = certificates["relays"][replacement_relay_name]
             replacement_process = subprocess.Popen(
                 ["nsenter", "-t", str(topology.node_pid["S"]), "-n", relay_fixture, "relay"],
@@ -1527,7 +1588,7 @@ def run_relay_profile(
             )
             replacement_process.stdin.write(json.dumps({
                 "listen": f"{SERVER_ADDRESS}:0", "cert": leaf["cert"], "key": leaf["key"],
-                "ca": certificates["ca"],
+                "ca": certificates["ca"], "drop_tunnel_data": direct_case == "restart-linked-handoff",
             }) + "\n")
             replacement_process.stdin.flush()
             ready = json.loads(replacement_process.stdout.readline())
@@ -1577,6 +1638,13 @@ def run_relay_profile(
         row["engine"] = engines[0]
         row["peer_engines"] = engines
         if direct_cut_phase_ms is not None:
+            def candidate_stats():
+                """Read the candidate's link and forwarding counters."""
+                assert replacement_process is not None
+                replacement_process.stdin.write("stats\n")
+                replacement_process.stdin.flush()
+                return json.loads(replacement_process.stdout.readline())
+
             expected_engine = os.environ.get("INFRATERNAL_MESH_ENGINE", engines[0])
             if expected_engine is None or engines != [expected_engine] * 2:
                 raise RuntimeError("both peers must use the selected Linux mesh engine")
@@ -1599,10 +1667,29 @@ def run_relay_profile(
         endpoints = topology.reflexive_endpoints(ports)
         row["published_endpoints"] = endpoints
         coordinator = CoordinatorFixture(coordinator_path)
-        snapshot = coordinator.configuration("allow", identities, endpoints)
+        if direct_case == "port-only-tcp-cut":
+            coordinator.configuration("deny", identities, endpoints)
+            snapshot = coordinator.request({
+                "mode": "port", "endpoints": endpoints, "full_snapshot": True,
+            })
+        else:
+            snapshot = coordinator.configuration("allow", identities, endpoints)
         target = snapshot["addresses"][1]["ipv4"]
         if direct_case == "startup-probe-loss":
             block_startup_probes(topology.nodes["A"])
+        if direct_case == "check-only-loss":
+            block_monitor_echoes(topology.nodes["A"])
+        if direct_case == "cut-before-first-check":
+            for side in ("A", "B"):
+                block_monitor_echoes(topology.nodes[side])
+        if direct_case == "port-only-tcp-cut":
+            for index, node in enumerate(members):
+                for chunk in snapshot["chunks"][index]:
+                    node.request(chunk)
+            # sleep: leave install grace before testing recovery with a port-only grant.
+            time.sleep(6)
+            row["direct_cut"] = flow_cut(topology, members, pingers, target, direct_case)
+            return row
         pinger = Pinger(topology.nodes["A"], target)
         pingers.append(pinger)
         applied = time.monotonic()
@@ -1644,7 +1731,7 @@ def run_relay_profile(
 
             row["direct_cut"] = cut_direct(
                 topology, members, pingers, [target, snapshot["addresses"][0]["ipv4"]],
-                direct_cut_phase_ms, direct_case, measure_idle, listed, replacement, restart,
+                direct_cut_phase_ms, direct_case, measure_idle, listed, replacement, restart, candidate_stats,
             )
             return row
         pinger.take()
@@ -1952,6 +2039,7 @@ def outer(args: argparse.Namespace) -> int:
             return int(waiting != len(cuts))
         if args.direct_case in {"loss-jitter", "check-only-loss"}:
             stable = sum(cut.get("replies", 0) > 0 and cut.get("relayed_during_trial") is False
+                         and (args.direct_case != "check-only-loss" or cut.get("blocked_checks", 0) > 0)
                          for cut in cuts)
             print(json.dumps({"trials": len(cuts), "kept_direct": stable}))
             return int(stable != len(cuts))
@@ -1973,10 +2061,13 @@ def outer(args: argparse.Namespace) -> int:
                             for cut in cuts if (replacement := cut.get("replacement")))
             print(json.dumps({"trials": len(cuts), "replacement_recovered": recovered}))
             return int(recovered != len(cuts))
-        if args.direct_case == "restart-handoff":
+        if args.direct_case in {"restart-handoff", "restart-linked-handoff"}:
             recovered = sum(replacement.get("kept_startup_list")
                             and replacement.get("restarted_on_previous_relay")
                             and replacement.get("restart_reply_ms") is not None
+                            and (args.direct_case != "restart-linked-handoff"
+                                 or replacement.get("candidate_links", 0) > 0
+                                 and replacement.get("candidate_dropped_data", 0) > 0)
                             for cut in cuts if (replacement := cut.get("replacement")))
             print(json.dumps({"trials": len(cuts), "previous_relay_restored": recovered}))
             return int(recovered != len(cuts))
@@ -2001,13 +2092,15 @@ def outer(args: argparse.Namespace) -> int:
             and cut.get("via") == [RELAY_NAME] * 2
             and (required_wakes is None or [bool(n) for n in cut.get("control_wakes", [])] == required_wakes)
             and (args.direct_case != "coordinator-resumes" or sum(cut["control_wakes"]) >= 2)
-            and (args.direct_case != "established-tcp-cut"
+            and (args.direct_case not in {"established-tcp-cut", "port-only-tcp-cut"}
                  or cut.get("first_wake_ms") is not None and cut["first_wake_ms"] < 2_000)
         ]
         spread = {"min_ms": min(recovered, default=None), "p50_ms": percentile(recovered, 0.5),
                   "p95_ms": percentile(recovered, 0.95), "max_ms": max(recovered, default=None)}
         print(json.dumps({"cuts": len(cuts), "recovered": len(recovered), **spread}))
-        limit = 4_000 if args.direct_case in {"coordinator-resumes", "established-tcp-cut"} else 2_000
+        limit = 4_000 if args.direct_case in {
+            "coordinator-resumes", "established-tcp-cut", "port-only-tcp-cut",
+        } else 2_000
         return int(len(cuts) != len(recovered) or spread["max_ms"] >= limit)
     if args.relay_https_fixture:
         for row in rows:
@@ -2066,7 +2159,8 @@ def main() -> None:
         "startup-probe-loss", "ingress", "check-only-loss", "coordinator-resumes", "second-cut",
         "one-way", "failed-replacement",
         "active-udp-cut", "established-tcp-cut", "unanswered-syn", "unreachable-replacement",
-        "successful-handoff", "restart-handoff",
+        "successful-handoff", "restart-handoff", "restart-linked-handoff",
+        "port-only-tcp-cut", "cut-before-first-check",
     ), help="select the traffic direction and coordinator availability for the direct-path proof")
     parser.add_argument("--skip-direct-idle", action="store_true", help="skip the 30 second idle baseline")
     parser.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)

@@ -131,6 +131,9 @@ async fn relay() {
         cert: String,
         key: String,
         ca: String,
+        /// Keep the relay and linked peers up while dropping tunnel data.
+        #[serde(default)]
+        drop_tunnel_data: bool,
     }
     let mut input = lines();
     let config: Config = serde_json::from_str(&input.recv().await.unwrap()).unwrap();
@@ -141,6 +144,9 @@ async fn relay() {
         Arc::new(|_| true),
     )
     .unwrap();
+    if config.drop_tunnel_data {
+        relay.drop_tunnel_data_for_test();
+    }
     say(json!({"event": "ready", "address": relay.local_addr().unwrap()}));
     while let Some(line) = input.recv().await {
         if line.trim() == "stats" {
