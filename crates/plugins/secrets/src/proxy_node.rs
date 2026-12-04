@@ -7,7 +7,10 @@
 use crate::{
     VaultId, VaultKey,
     proxy_approval::DeviceVerifier,
-    proxy_policy::{Assignment, Credential, Destination, Grant, GrantScope, MeshPeer, RenewalKey},
+    proxy_policy::{
+        Assignment, Credential, Destination, Grant, GrantScope, MeshPeer, REQUEST_METHODS,
+        RenewalKey,
+    },
     proxy_service::{AuditRow, CredentialProxy, Use},
     proxy_tls,
     proxy_vault::{HostMode, KeyPolicy, ProxyVault, VaultFailure},
@@ -768,6 +771,7 @@ async fn serve(
                         let _ = hyper::server::conn::http1::Builder::new()
                             .keep_alive(false)
                             .wipe_read_buffers(true)
+                            .allowed_request_methods(REQUEST_METHODS)
                             .serve_connection(TokioIo::new(stream), handler)
                             .await;
                     };

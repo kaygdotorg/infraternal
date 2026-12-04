@@ -169,13 +169,14 @@ fn contains_marker(bytes: &[u8], markers: &[Zeroizing<Vec<u8>>]) -> bool {
 }
 
 /// Remove connection-specific fields and let the local HTTP writer frame the body.
+/// Names nominated by a received Connection value use the wiping parser too.
 fn end_to_end_headers(mut headers: HeaderMap) -> HeaderMap {
     let connected: Vec<_> = headers
         .get_all(header::CONNECTION)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
-        .filter_map(|name| header::HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .filter_map(|name| header::HeaderName::from_bytes_wiping(name.trim().as_bytes()).ok())
         .collect();
     for name in connected {
         headers.remove(name);

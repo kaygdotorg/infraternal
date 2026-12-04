@@ -1936,11 +1936,11 @@ dependencies = [
 [[package]]
 name = "http"
 version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
+source = "git+https://github.com/kaygdotorg/http?rev=acdc6e48e99830123bfa1a82b8bdda44743fc71c#acdc6e48e99830123bfa1a82b8bdda44743fc71c"
 dependencies = [
  "bytes",
  "itoa",
+ "zeroize",
 ]
 
 [[package]]
@@ -1999,7 +1999,7 @@ dependencies = [
 [[package]]
 name = "hyper"
 version = "1.13.0"
-source = "git+https://github.com/kaygdotorg/hyper?rev=741bef827b647b2ebc23dbb835157c088453b7b1#741bef827b647b2ebc23dbb835157c088453b7b1"
+source = "git+https://github.com/kaygdotorg/hyper?rev=c6dd57b518db0da24099e011875484509c9fcf63#c6dd57b518db0da24099e011875484509c9fcf63"
 dependencies = [
  "atomic-waker",
  "bytes",

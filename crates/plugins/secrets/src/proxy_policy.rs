@@ -5,6 +5,7 @@
 //! entry owns the one host policy.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use hyper::Method;
 use ring::hmac;
 use std::io;
 use tokio::sync::watch;
@@ -325,6 +326,17 @@ impl RenewalKey {
 /// The renewal verifier cannot be reused as a MAC for a different product purpose.
 const RENEWAL_DOMAIN: &[u8] = b"infraternal/credential-proxy/renewal-verifier/v1";
 
+/// Accept only known methods, so wire extension tokens stay in wiping receive storage.
+pub(crate) const REQUEST_METHODS: &[Method] = &[
+    Method::GET,
+    Method::HEAD,
+    Method::POST,
+    Method::PUT,
+    Method::PATCH,
+    Method::DELETE,
+    Method::OPTIONS,
+];
+
 /// One requested method and canonical HTTPS URL.
 #[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -351,10 +363,9 @@ impl Destination {
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none()
-            && matches!(
-                self.method.as_str(),
-                "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
-            ))
+            && REQUEST_METHODS
+                .iter()
+                .any(|method| method.as_str() == self.method))
         .then_some(url)
     }
 }
