@@ -2,6 +2,8 @@
 #![cfg(all(feature = "agent", feature = "server", target_os = "linux"))]
 #![allow(clippy::unwrap_used)]
 
+#[cfg(all(feature = "mesh-dns", feature = "test-support"))]
+use infraternal_plugin_api::AgentPlugin as _;
 use infraternal_plugin_mesh::api as mesh_approval_fixture_api;
 /// Shared proof for exact removal in this fixture.
 #[path = "../fixtures/member_approval.rs"]
@@ -44,7 +46,7 @@ async fn reenroll(fallback: bool) {
     });
     let identity = node.up().unwrap();
     let (old_id, _) = store
-        .attach(HOST, identity.public_key, None, false)
+        .attach_named(HOST, identity.public_key, None, false, Some("reenrolled"))
         .await
         .unwrap();
     let old = store.config(old_id).await.unwrap();
@@ -79,32 +81,545 @@ async fn reenroll(fallback: bool) {
     assert_eq!(enrolled["node_id"], new_id.0);
     assert_ne!(new_id, old_id);
     let new = store.config(new_id).await.unwrap();
-    // The coordinator discards its acknowledged source when the old binding
-    // disappears and sends this full snapshot. Its unit fixture accepts every
-    // snapshot; this fixture uses the same Node::chunk as the shipping plugin.
-    let result = configuration::chunks(None, &new)
-        .unwrap()
-        .into_iter()
-        .try_for_each(|chunk| node.chunk(chunk).map(|_| ()));
-    let retained = node.config().unwrap().node;
-    node.down().unwrap();
+    let chunks = configuration::chunks(None, &new).unwrap();
+    let mut unbound = chunks[0].clone();
+    unbound.local_key = None;
+    assert!(node.chunk(unbound).is_err());
+    assert_eq!(node.config(), Some(&old));
+    #[cfg(all(feature = "mesh-dns", feature = "test-support"))]
+    {
+        check_dns_handoff(node, &old, &new, fallback);
+    }
+    #[cfg(not(all(feature = "mesh-dns", feature = "test-support")))]
+    {
+        // The coordinator discards its acknowledged source when the old binding
+        // disappears and sends this full snapshot. Its unit fixture accepts every
+        // snapshot; this fixture uses the same Node::chunk as the shipping plugin.
+        let started = std::time::Instant::now();
+        let result = chunks
+            .into_iter()
+            .try_for_each(|chunk| node.chunk(chunk).map(|_| ()));
+        let apply_us = started.elapsed().as_micros();
+        let retained = node.config().unwrap().node;
+        assert!(
+            result.is_ok(),
+            "authorized re-enrollment refused: old={} new={} retained={} result={result:?}",
+            old_id.0,
+            new_id.0,
+            retained.0
+        );
+        assert_eq!(retained, new_id);
+        #[cfg(feature = "mesh-dns")]
+        {
+            assert!(dns_answer(&new));
+            check_old_dns_sockets_released(old.addresses.ipv4);
+            eprintln!(
+                "re-enrollment dns old={} new={} apply_us={apply_us} udp_answer=true old_udp_tcp_released=true",
+                old.addresses.ipv4, new.addresses.ipv4
+            );
+        }
+        #[cfg(not(feature = "mesh-dns"))]
+        eprintln!("re-enrollment apply_us={apply_us}");
+        node.down().unwrap();
+    }
+}
+
+/// Exercises the production action and a failed host handoff while probing both live listeners.
+#[cfg(all(feature = "mesh-dns", feature = "test-support"))]
+fn check_dns_handoff(
+    node: Node,
+    old: &infraternal_plugin_mesh::dataplane::Config,
+    new: &infraternal_plugin_mesh::dataplane::Config,
+    fallback: bool,
+) {
+    use infraternal_plugin_mesh::{
+        node::{BEFORE_HOST_DNS_UPDATE, BEFORE_TRANSACTION_SAVE},
+        node_actions::MeshNodePlugin,
+    };
+    let notified = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observe = notified.clone();
+    let version = new.version;
+    let mut plugin = MeshNodePlugin::from_node(node).with_configuration_observer(
+        std::sync::Arc::new(move |config, _| {
+            if config.is_some_and(|config| config.version == version) {
+                observe.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Ok(())
+        }),
+    );
+    let proxy_update = plugin.proxy_ingress_observer();
+    let lock_available = plugin.owner_lock_available();
+    let sample_lock = plugin.owner_lock_available();
+    let (prior, candidate) = (old.clone(), new.clone());
+    let (observations, observed) = std::sync::mpsc::channel();
+    let status = plugin
+        .concurrent_read("mesh.status", std::sync::Arc::new(|| {}))
+        .unwrap();
+    let peers = plugin
+        .concurrent_read("mesh.peers", std::sync::Arc::new(|| {}))
+        .unwrap();
+    *BEFORE_TRANSACTION_SAVE.lock().unwrap() = Some(Box::new(move || {
+        let requested = std::time::Instant::now();
+        let read_version = |read: &infraternal_plugin_api::ConcurrentRead| {
+            let reply: serde_json::Value = serde_json::from_slice(&read(b"{}").unwrap()?).unwrap();
+            Ok::<_, infraternal_plugin_api::PluginError>(reply["version"].as_u64())
+        };
+        let status_version = read_version(&status).unwrap();
+        let peers_version = read_version(&peers).unwrap();
+        eprintln!(
+            "dns apply read_pair_us={} status_version={status_version:?} peers_version={peers_version:?}",
+            requested.elapsed().as_micros()
+        );
+        assert_eq!(status_version, Some(prior.version));
+        assert_eq!(peers_version, Some(prior.version));
+        let unlocked = lock_available();
+        let old_answers = dns_answer(&prior);
+        let new_answers = dns_answer(&candidate);
+        observations
+            .send((old_answers, new_answers, unlocked))
+            .unwrap();
+        Ok(())
+    }));
+    *BEFORE_HOST_DNS_UPDATE.lock().unwrap() = Some(Box::new(|| {
+        Err(std::io::Error::other("fixture host resolver failure"))
+    }));
+    let apply = |plugin: &mut MeshNodePlugin| {
+        let mut result = Ok(Vec::new());
+        for chunk in configuration::chunks(None, new).unwrap() {
+            result = plugin.call("mesh.configure", &serde_json::to_vec(&chunk).unwrap());
+            if result.is_err() {
+                break;
+            }
+        }
+        result
+            .and_then(|body| {
+                serde_json::from_slice::<serde_json::Value>(&body)
+                    .map_err(|_| infraternal_plugin_api::PluginError::Rejected)
+            })
+            .is_ok_and(|reply| reply["applied"] == true)
+    };
+    let host_route = std::sync::Arc::new(std::sync::Mutex::new(old.addresses.ipv4));
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    let (
+        early_ack,
+        replay_ack,
+        apply_us,
+        replay_us,
+        old_during_failure,
+        lock_us,
+        probes,
+        observed_policy,
+        proxy_kept_guard,
+    ) = std::thread::scope(|scope| {
+        let lock_sample = scope.spawn(|| sample_owner_lock(&stopped, sample_lock));
+        let (ready, first) = std::sync::mpsc::channel();
+        let route_ref = &host_route;
+        let stop_flag = &stopped;
+        let dns_sample = scope.spawn(move || sample_dns(stop_flag, route_ref, old, new, &ready));
+        first.recv().unwrap();
+        let started = std::time::Instant::now();
+        let early_ack = apply(&mut plugin);
+        let apply_us = started.elapsed().as_micros();
+        let observed_policy = notified.load(std::sync::atomic::Ordering::Acquire);
+        proxy_update(Default::default(), true).unwrap();
+        let proxy_kept_guard = dns_delivery_guard(old.addresses.ipv4, fallback);
+        eprintln!(
+            "dns pending policy_notified={observed_policy} proxy_kept_guard={proxy_kept_guard}"
+        );
+        let old_during_failure = dns_answer_at(new, old.addresses.ipv4);
+        let route = host_route.clone();
+        let new_address = new.addresses.ipv4;
+        *BEFORE_HOST_DNS_UPDATE.lock().unwrap() = Some(Box::new(move || {
+            *route.lock().unwrap() = new_address;
+            Ok(())
+        }));
+        let replay_started = std::time::Instant::now();
+        let replay_ack = apply(&mut plugin);
+        let replay_us = replay_started.elapsed().as_micros();
+        stopped.store(true, std::sync::atomic::Ordering::Release);
+        (
+            early_ack,
+            replay_ack,
+            apply_us,
+            replay_us,
+            old_during_failure,
+            lock_sample.join().unwrap(),
+            dns_sample.join().unwrap(),
+            observed_policy,
+            proxy_kept_guard,
+        )
+    });
+    let (old_during_save, new_during_save, unlocked) = observed.recv().unwrap();
+    let new_after_replay = *host_route.lock().unwrap() == new.addresses.ipv4 && dns_answer(new);
+    eprintln!(
+        "dns handoff apply_us={apply_us} replay_us={replay_us} sampled_lock_busy_us={lock_us} queries={} failed_queries={} max_reply_gap_us={} old_during_save={old_during_save} new_during_save={new_during_save} lock_available={unlocked} early_ack={early_ack} old_during_failure={old_during_failure} replay_ack={replay_ack}",
+        probes.0, probes.1, probes.2
+    );
+    if replay_ack {
+        check_old_dns_sockets_released(old.addresses.ipv4);
+    }
+    plugin.call("mesh.down", b"{}").unwrap();
     assert!(
-        result.is_ok(),
-        "authorized re-enrollment refused: old={} new={} retained={} result={result:?}",
-        old_id.0,
-        new_id.0,
-        retained.0
+        old_during_save
+            && new_during_save
+            && unlocked
+            && !early_ack
+            && old_during_failure
+            && replay_ack
+            && new_after_replay
+            && observed_policy
+            && proxy_kept_guard
+            && probes.1 == 0,
+        "expected overlapping DNS, a free owner lock, and successful replay after an unacknowledged failure"
     );
 }
 
+/// Reads the underlay delivery drop for the old address from the live firewall.
+#[cfg(all(feature = "mesh-dns", feature = "test-support"))]
+fn dns_delivery_guard(address: std::net::Ipv4Addr, fallback: bool) -> bool {
+    let output = if fallback {
+        std::process::Command::new("/usr/sbin/iptables-nft")
+            .args(["-t", "raw", "-S"])
+            .output()
+    } else {
+        std::process::Command::new("nft")
+            .args(["list", "ruleset"])
+            .output()
+    }
+    .unwrap();
+    assert!(output.status.success());
+    let address = address.to_string();
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .any(|line| line.contains(&address) && (line.contains("drop") || line.contains("DROP")))
+}
+
+/// Samples the longest period that a request could not acquire the owner mutex.
+#[cfg(all(feature = "mesh-dns", feature = "test-support"))]
+fn sample_owner_lock(
+    stopped: &std::sync::atomic::AtomicBool,
+    available: impl Fn() -> bool,
+) -> u128 {
+    use std::{
+        sync::atomic::Ordering,
+        time::{Duration, Instant},
+    };
+    let mut busy = None;
+    let mut longest = 0;
+    while !stopped.load(Ordering::Acquire) {
+        if available() {
+            if let Some(since) = busy.take() {
+                longest = longest.max(Instant::now().duration_since(since).as_micros());
+            }
+        } else if busy.is_none() {
+            busy = Some(Instant::now());
+        }
+        // sleep: sample contention without keeping a core busy during the transaction.
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    busy.map_or(longest, |since| longest.max(since.elapsed().as_micros()))
+}
+
+/// Sends real DNS queries through the fixture's selected host forwarding address.
+#[cfg(all(feature = "mesh-dns", feature = "test-support"))]
+fn sample_dns(
+    stopped: &std::sync::atomic::AtomicBool,
+    route: &std::sync::Mutex<std::net::Ipv4Addr>,
+    old: &infraternal_plugin_mesh::dataplane::Config,
+    new: &infraternal_plugin_mesh::dataplane::Config,
+    ready: &std::sync::mpsc::Sender<()>,
+) -> (usize, usize, u128) {
+    use std::{
+        sync::atomic::Ordering,
+        time::{Duration, Instant},
+    };
+    let (mut count, mut failures, mut longest) = (0, 0, 0);
+    let mut previous_reply = Instant::now();
+    while !stopped.load(Ordering::Acquire) {
+        let answer = {
+            // This fixture changes the forwarding address between in-flight queries.
+            let current = route.lock().unwrap();
+            old.name
+                .as_deref()
+                .and_then(|name| dns_query(name, *current))
+        };
+        count += 1;
+        if answer.is_some_and(|ip| ip == old.addresses.ipv4 || ip == new.addresses.ipv4) {
+            let now = Instant::now();
+            longest = longest.max(now.duration_since(previous_reply).as_micros());
+            previous_reply = now;
+        } else {
+            failures += 1;
+        }
+        if count == 1 {
+            ready.send(()).unwrap();
+        }
+        // sleep: probe the fixture at one-millisecond intervals throughout the cutover.
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    (
+        count,
+        failures,
+        longest.max(previous_reply.elapsed().as_micros()),
+    )
+}
+
+/// Queries the new listener for its own name, as a local host resolver would.
+#[cfg(feature = "mesh-dns")]
+fn dns_answer(config: &infraternal_plugin_mesh::dataplane::Config) -> bool {
+    dns_answer_at(config, config.addresses.ipv4)
+}
+
+/// Asks a specific listener for the configured name and checks the address in the reply.
+#[cfg(feature = "mesh-dns")]
+fn dns_answer_at(
+    config: &infraternal_plugin_mesh::dataplane::Config,
+    address: std::net::Ipv4Addr,
+) -> bool {
+    config
+        .name
+        .as_deref()
+        .and_then(|name| dns_query(name, address))
+        == Some(config.addresses.ipv4)
+}
+
+/// Returns the IPv4 answer served for one name by the given listener.
+#[cfg(feature = "mesh-dns")]
+fn dns_query(name: &str, address: std::net::Ipv4Addr) -> Option<std::net::Ipv4Addr> {
+    use hickory_proto::{
+        op::{Message, Query},
+        rr::{Name, RData, RecordType},
+    };
+    use std::{net::UdpSocket, time::Duration};
+
+    let name = Name::from_ascii(format!("{name}.internal.")).unwrap();
+    let mut query = Message::query();
+    query.add_query(Query::query(name, RecordType::A));
+    let socket = UdpSocket::bind((address, 0)).ok()?;
+    socket
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+    socket
+        .connect((address, infraternal_plugin_mesh::dns::DNS_PORT))
+        .ok()?;
+    socket.send(&query.to_vec().unwrap()).ok()?;
+    let mut reply = [0; 512];
+    let length = socket.recv(&mut reply).ok()?;
+    Message::from_vec(&reply[..length])
+        .unwrap()
+        .answers
+        .iter()
+        .find_map(|record| {
+            if let RData::A(address) = &record.data {
+                Some(address.0)
+            } else {
+                None
+            }
+        })
+}
+
+/// Temporarily makes the retired address local in this fixture to prove both sockets were closed.
+#[cfg(feature = "mesh-dns")]
+fn check_old_dns_sockets_released(address: std::net::Ipv4Addr) {
+    use std::{
+        io::ErrorKind,
+        net::{TcpListener, UdpSocket},
+        process::Command,
+    };
+
+    assert_eq!(
+        UdpSocket::bind((address, 0)).unwrap_err().kind(),
+        ErrorKind::AddrNotAvailable
+    );
+    let host = format!("{address}/32");
+    let change_alias = |operation| {
+        assert!(
+            Command::new("ip")
+                .args(["addr", operation, &host, "dev", "lo"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    change_alias("add");
+    let endpoint = (address, infraternal_plugin_mesh::dns::DNS_PORT);
+    let udp = UdpSocket::bind(endpoint);
+    let tcp = TcpListener::bind(endpoint);
+    change_alias("del");
+    assert!(udp.is_ok(), "{udp:?}");
+    assert!(tcp.is_ok(), "{tcp:?}");
+}
+
+/// Runs the live re-enrollment with nft.
 #[tokio::test]
 #[ignore = "Run in a disposable user/network namespace, #173."]
 async fn nft_authorized_reenrollment_reaches_the_live_node() {
     reenroll(false).await;
 }
 
+/// Runs the live re-enrollment with the `nf_tables` frontend.
 #[tokio::test]
 #[ignore = "Run in a disposable user/network namespace, #173."]
 async fn nf_tables_authorized_reenrollment_reaches_the_live_node() {
     reenroll(true).await;
 }
+
+/// Builds a bound full snapshot for the restart fixture without a coordinator process.
+#[cfg(all(feature = "mesh-dns", feature = "test-support"))]
+fn restart_snapshot(id: u8, local_key: PublicKey) -> infraternal_plugin_mesh::dataplane::Chunk {
+    serde_json::from_value(json!({
+        "local_key": local_key,
+        "node": id,
+        "name": "reenrolled",
+        "dns_suffix": "internal",
+        "version": id,
+        "index": 0,
+        "last": true,
+        "addresses": {"ipv4": format!("10.254.0.{id}"), "ipv6": format!("fd01::{id}")},
+        "default_policy": "Deny",
+        "upserted": {},
+        "removed": []
+    }))
+    .unwrap()
+}
+
+/// Changes the split-only suffix in the real dnsmasq fixture to require a reload.
+#[cfg(all(feature = "mesh-dns", feature = "test-support"))]
+fn fixture_restart_snapshot(id: u8, key: PublicKey) -> infraternal_plugin_mesh::dataplane::Chunk {
+    let mut snapshot = restart_snapshot(id, key);
+    if std::env::var("J1743_DNS_RESOLVER").as_deref() == Ok("networkmanager") {
+        snapshot.dns_suffix = "mesh.test".to_owned();
+    }
+    snapshot
+}
+
+/// Stops between the durable commit and resolver update in the parent's isolated namespace.
+#[cfg(all(feature = "mesh-dns", feature = "test-support"))]
+#[test]
+fn dns_handoff_restart_child() {
+    let Ok(state) = std::env::var("J1743_DNS_RESTART_STATE") else {
+        return;
+    };
+    use infraternal_plugin_mesh::node::{BEFORE_HOST_DNS_UPDATE, EngineKind};
+    let mut node =
+        Node::restore_with_engine(std::path::Path::new(&state), EngineKind::GotaTun).unwrap();
+    let identity = node.up().unwrap();
+    assert!(
+        node.chunk(restart_snapshot(2, identity.public_key))
+            .unwrap()
+    );
+    if std::env::var_os("J1743_DNS_RESTART_WAIT").is_some() {
+        // Wait for the parent to observe the real stub before allowing the crash.
+        use std::io::Read;
+        let mut trigger = [0];
+        std::io::stdin().lock().read_exact(&mut trigger).unwrap();
+        assert_eq!(trigger, [1]);
+    }
+    let seam = if std::env::var("J1743_DNS_RESOLVER").as_deref() == Ok("networkmanager") {
+        &infraternal_plugin_mesh::node::BEFORE_NM_DNS_RELOAD
+    } else {
+        &BEFORE_HOST_DNS_UPDATE
+    };
+    *seam.lock().unwrap() = Some(Box::new(|| std::process::exit(53)));
+    let _ = node.chunk(fixture_restart_snapshot(3, identity.public_key));
+    panic!("candidate never reached the host DNS update");
+}
+
+/// A crash after save must keep the old route usable and withhold replay's acknowledgment.
+#[cfg(all(feature = "mesh-dns", feature = "test-support"))]
+#[test]
+#[ignore = "Run in a disposable user/network namespace, #761."]
+fn dns_handoff_restart_cannot_ack_a_failed_update() {
+    use infraternal_plugin_mesh::node::{BEFORE_HOST_DNS_UPDATE, EngineKind};
+    use std::{io, os::unix::fs::DirBuilderExt, path::Path, process::Command};
+    let state = Path::new("/run/j1743-restart");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(state)
+        .unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "dns_handoff_restart_child", "--nocapture"])
+        .env("J1743_DNS_RESTART_STATE", state)
+        .status()
+        .unwrap();
+    assert_eq!(child.code(), Some(53));
+    let fail = || Box::new(|| Err(io::Error::other("fixture resolver still unavailable")));
+    *BEFORE_HOST_DNS_UPDATE.lock().unwrap() = Some(fail());
+    let mut node = Node::restore_with_engine(state, EngineKind::GotaTun).unwrap();
+    let key = node.config().unwrap().local_key.unwrap();
+    let replay = restart_snapshot(3, key);
+    *BEFORE_HOST_DNS_UPDATE.lock().unwrap() = Some(fail());
+    let early_ack = matches!(node.chunk(replay.clone()), Ok(true));
+    let old_still_answers = dns_query("reenrolled", [10, 254, 0, 2].into()).is_some();
+    eprintln!("restart early_ack={early_ack} old_still_answers={old_still_answers}");
+    *BEFORE_HOST_DNS_UPDATE.lock().unwrap() = Some(Box::new(|| Ok(())));
+    let recovered = matches!(node.chunk(replay), Ok(true));
+    node.down().unwrap();
+    assert!(!early_ack && old_still_answers && recovered);
+}
+
+/// A failed DNS switch must not keep a revoked peer or an alias that gained a new owner.
+#[cfg(all(feature = "mesh-dns", feature = "test-support"))]
+#[test]
+#[ignore = "Run in a disposable user/network namespace, #761."]
+fn pending_dns_does_not_delay_newer_revocations() {
+    use infraternal_plugin_mesh::node::BEFORE_HOST_DNS_UPDATE;
+    use std::{io, net::UdpSocket};
+    let peer = |id| {
+        serde_json::from_value(json!({
+            "peer": {
+                "key": PublicKey([id; 32]),
+                "addresses": {"ipv4": format!("10.254.0.{id}"), "ipv6": format!("fd01::{id}")},
+                "endpoint": null
+            },
+            "inbound": "All",
+            "outbound": "All"
+        }))
+        .unwrap()
+    };
+    let revoked = infraternal_plugin_mesh::policy::model::NodeId(9);
+    let reassigned = infraternal_plugin_mesh::policy::model::NodeId(10);
+    let mut node = Node::default();
+    let key = node.up().unwrap().public_key;
+    let mut old = restart_snapshot(2, key);
+    old.upserted.insert(revoked, peer(9));
+    assert!(node.chunk(old).unwrap());
+    let mut first = restart_snapshot(3, key);
+    first.upserted.insert(revoked, peer(9));
+    let fail = || Box::new(|| Err(io::Error::other("fixture DNS update failed")));
+    *BEFORE_HOST_DNS_UPDATE.lock().unwrap() = Some(fail());
+    assert!(node.chunk(first).is_err());
+    assert!(dns_query("reenrolled", [10, 254, 0, 2].into()).is_some());
+
+    // The newer binding moves again, revokes the prior peer and reuses the alias.
+    let mut next = restart_snapshot(4, key);
+    let mut new_owner: infraternal_plugin_mesh::dataplane::PeerPolicy = peer(10);
+    new_owner.peer.addresses.ipv4 = [10, 254, 0, 2].into();
+    next.upserted.insert(reassigned, new_owner);
+    *BEFORE_HOST_DNS_UPDATE.lock().unwrap() = Some(fail());
+    assert!(node.chunk(next.clone()).is_err());
+    let applied = node.config().unwrap();
+    assert_eq!(applied.version, 4);
+    assert!(!applied.peers.contains_key(&revoked));
+    assert!(applied.peers.contains_key(&reassigned));
+    assert_eq!(
+        UdpSocket::bind((std::net::Ipv4Addr::new(10, 254, 0, 2), 0))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AddrNotAvailable
+    );
+    *BEFORE_HOST_DNS_UPDATE.lock().unwrap() = Some(fail());
+    assert!(
+        node.chunk(next.clone()).is_err(),
+        "replay lost the DNS obligation"
+    );
+    *BEFORE_HOST_DNS_UPDATE.lock().unwrap() = Some(Box::new(|| Ok(())));
+    assert!(node.chunk(next).unwrap());
+    node.down().unwrap();
+}
+
+/// Drives the actual local stub while a private resolver process uses the mesh listeners.
+#[cfg(all(feature = "mesh-dns", feature = "test-support"))]
+#[path = "reenrollment/host_resolver.rs"]
+mod host_resolver;

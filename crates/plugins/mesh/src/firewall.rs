@@ -433,8 +433,19 @@ impl Firewall {
         proxy_ingress: &infraternal_mesh::proxy_ports::MeshProxyIngress,
         confirmed: bool,
     ) -> io::Result<()> {
+        self.apply_proxy_ingress_with_aliases(config, proxy_ingress, confirmed, &[])
+    }
+
+    /// Refreshes proxy policy without dropping guards for addresses still serving DNS.
+    pub(crate) fn apply_proxy_ingress_with_aliases(
+        &mut self,
+        config: &Config,
+        proxy_ingress: &infraternal_mesh::proxy_ports::MeshProxyIngress,
+        confirmed: bool,
+        aliases: &[crate::policy::model::Addresses],
+    ) -> io::Result<()> {
         if self.guard_only() {
-            self.install(config, &[], false, config, proxy_ingress)?;
+            self.install(config, aliases, false, config, proxy_ingress)?;
             self.proxy_ingress = proxy_ingress.clone();
             self.accepted = Some(config.clone());
             if confirmed {
@@ -443,7 +454,7 @@ impl Firewall {
             return Ok(());
         }
         if self.proxy_ingress != *proxy_ingress || self.accepted.as_ref() != Some(config) {
-            self.install(config, &[], false, config, proxy_ingress)?;
+            self.install(config, aliases, false, config, proxy_ingress)?;
         }
         let previous = std::mem::replace(&mut self.proxy_ingress, proxy_ingress.clone());
         let reference = self.proxy_config.clone().or_else(|| self.accepted.clone());
@@ -459,10 +470,19 @@ impl Firewall {
         }
         Ok(())
     }
-    // The node persists public intent between installation and irreversible retirement.
+    /// Installs new grants before the node persists them and retires revoked connections.
     pub(crate) fn install_pending(&mut self, config: &Config) -> io::Result<()> {
+        self.install_pending_with_aliases(config, &[])
+    }
+
+    /// Installs new grants while the old DNS address still needs the delivery and spoofing guards.
+    pub(crate) fn install_pending_with_aliases(
+        &mut self,
+        config: &Config,
+        aliases: &[crate::policy::model::Addresses],
+    ) -> io::Result<()> {
         let proxy_ingress = self.proxy_ingress.clone();
-        self.install(config, &[], false, config, &proxy_ingress)
+        self.install(config, aliases, false, config, &proxy_ingress)
     }
     /// Retire revoked conntrack entries after the full policy snapshot has committed.
     pub(crate) fn complete(&mut self, config: &Config) -> io::Result<()> {

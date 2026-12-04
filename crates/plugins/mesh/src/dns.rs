@@ -697,6 +697,18 @@ impl Resolver {
         }
     }
 
+    /// Restores an already committed listener and its records after a process restart.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bind_snapshot_for_node(records: Records) -> io::Result<Self> {
+        Self::bind_records(records.local_address(), records, system_port_for_node())
+    }
+
+    /// Serves the `NetworkManager` forwarder through a stable loopback endpoint.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bind_host_forwarder(records: Records) -> io::Result<Self> {
+        Self::bind_records(Ipv4Addr::LOCALHOST, records, false)
+    }
+
     /// Starts serving on `address` with no names, so both protocols and eligible ports are held before publish.
     #[cfg(target_os = "linux")]
     pub(crate) fn bind_empty_for_node(address: Ipv4Addr) -> io::Result<Self> {
@@ -833,6 +845,21 @@ impl Resolver {
             .records
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(records));
+    }
+
+    /// Borrows the published snapshot without holding its lock during host reconfiguration.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_records<T>(
+        &self,
+        read: impl FnOnce(&Records) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let records = self
+            .records
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or(io::ErrorKind::NotConnected)?;
+        read(&records)
     }
 }
 

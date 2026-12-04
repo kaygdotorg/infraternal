@@ -958,6 +958,13 @@ pub struct ActionReply {
     pub after_write: Option<AfterReply>,
 }
 
+/// A public read that can answer from applied state while its plugin owns a slow write.
+pub type ConcurrentRead =
+    std::sync::Arc<dyn Fn(&[u8]) -> Option<Result<Vec<u8>, PluginError>> + Send + Sync>;
+
+/// Notifies the dispatcher that concurrent reads can use a new applied view.
+pub type ReadReady = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// A plugin implementation that can be routed without feature-specific agent code.
 pub trait AgentPlugin: Send {
     /// Propose an applied server address; disabled components return none.
@@ -1009,6 +1016,14 @@ pub trait AgentPlugin: Send {
     /// # Errors
     /// Returns a bounded plugin error for a rejected action, unknown action, or oversized body.
     fn call(&mut self, action_id: &str, input: &[u8]) -> Result<Vec<u8>, PluginError>;
+    /// Optionally reads a public snapshot without calling the serialized worker.
+    ///
+    /// The reader must return `None` to defer to normal dispatch when it has no
+    /// suitable snapshot. Readers may neither mutate state nor depend on session context.
+    /// Call `ready` after publishing a view so reads already queued can use it as well.
+    fn concurrent_read(&self, _action_id: &str, _ready: ReadReady) -> Option<ConcurrentRead> {
+        None
+    }
     /// Optional owned asynchronous action. Returning a static future releases
     /// registry admission before native I/O; existing synchronous plugins keep
     /// their behavior and deferred-after-write contract.
@@ -1318,6 +1333,29 @@ impl PluginRegistry {
             .map(std::convert::AsRef::as_ref)
             .ok_or(PluginError::UnknownAction)
     }
+    /// Collects opt-in readers only for declared public read actions.
+    #[must_use]
+    pub fn concurrent_reads(
+        &self,
+        ready: &ReadReady,
+    ) -> std::collections::BTreeMap<&'static str, ConcurrentRead> {
+        self.plugins
+            .iter()
+            .flat_map(|plugin| {
+                plugin
+                    .descriptor()
+                    .actions
+                    .iter()
+                    .filter(|action| action.effect == Effect::Read)
+                    .filter_map(|action| {
+                        plugin
+                            .concurrent_read(action.id, ready.clone())
+                            .map(|reader| (action.id, reader))
+                    })
+            })
+            .collect()
+    }
+
     /// Dispatch only public node actions from a local operator surface.
     /// # Errors
     /// Machine control actions remain available only through the admitted channel adapter.

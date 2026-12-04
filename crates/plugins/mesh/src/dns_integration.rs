@@ -92,6 +92,14 @@ const NETWORKMANAGER_PATHS: &[&str] = &[
 /// The directory where `NetworkManager` reads dnsmasq plugin drop-ins.
 #[cfg(target_os = "linux")]
 const NETWORKMANAGER_DNSMASQ_DIRECTORY: &str = "/etc/NetworkManager/dnsmasq.d";
+/// A non-recursive query for this local TXT record proves dnsmasq loaded the split routes.
+#[cfg(target_os = "linux")]
+const NETWORKMANAGER_ROUTE_PROOF: &str = "infraternal-route.localhost";
+
+/// Test hook after publishing the actual drop-in, before reloading dnsmasq.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+pub static BEFORE_NM_DNS_RELOAD: crate::node::TransactionSeam = std::sync::Mutex::new(None);
+
 /// The one `NetworkManager` dnsmasq drop-in owned by mesh DNS.
 #[cfg(target_os = "linux")]
 const NETWORKMANAGER_MESH_DNS_FILE: &str = "infraternal-mesh.conf";
@@ -359,6 +367,12 @@ pub struct DnsIntegration {
     /// Active Linux resolver mechanism and its last accepted route.
     #[cfg(target_os = "linux")]
     linux: Option<LinuxInstall>,
+    /// The dnsmasq route stays aimed at this local listener across mesh address changes.
+    #[cfg(target_os = "linux")]
+    host_forwarder: Option<crate::dns::Resolver>,
+    /// The saved route must stay pending if its resolver is unavailable after a restart.
+    #[cfg(target_os = "linux")]
+    recovering_mode: Option<LinuxMode>,
     /// Suffixes and address currently represented by the Mac resolver files.
     #[cfg(target_os = "macos")]
     macos: MacosDns,
@@ -378,8 +392,8 @@ struct MacosDns {
 
 /// The Linux DNS mechanism currently owning the mesh suffix route.
 #[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LinuxMode {
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum LinuxMode {
     /// systemd-resolved has a per-link DNS server and a routing-only domain.
     Resolved,
     /// Last resort: a marked block in `/etc/hosts` lists the mesh names. It needs no resolver
@@ -625,7 +639,7 @@ impl DnsIntegration {
                     format!(
                         "NetworkManager's dnsmasq forwards {} to {}:{}",
                         install.suffixes.join(", "),
-                        install.address,
+                        Ipv4Addr::LOCALHOST,
                         crate::dns::DNS_PORT
                     ),
                 ),
@@ -736,6 +750,53 @@ impl DnsIntegration {
         }
     }
 
+    /// Supplies the active resolver choice for the durable handoff record.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn installed_linux_mode(&self) -> Option<LinuxMode> {
+        self.linux
+            .as_ref()
+            .map(|install| install.mode)
+            .or(self.recovering_mode)
+    }
+
+    /// Retries the last resolver's route after a process restart.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn recover_linux_mode(&mut self, mode: Option<LinuxMode>) {
+        self.recovering_mode = mode;
+    }
+
+    /// Publishes accepted names to an existing dnsmasq route even while cutover is pending.
+    ///
+    /// After a process restart, its surviving drop-in still names the same endpoint.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn publish_pending_forwarder(&mut self, records: &Records) -> io::Result<()> {
+        if let Some(forwarder) = &self.host_forwarder {
+            forwarder.publish(records.clone().for_local_listener(Ipv4Addr::LOCALHOST));
+        } else if self.recovering_mode == Some(LinuxMode::NetworkManager) {
+            in_host_network_namespace()?;
+            self.host_forwarder = Some(crate::dns::Resolver::bind_host_forwarder(
+                records.clone().for_local_listener(Ipv4Addr::LOCALHOST),
+            )?);
+        }
+        Ok(())
+    }
+
+    /// Switches host forwarding while both DNS addresses are live.
+    ///
+    /// A node outside the host network namespace has no host route to switch.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn handoff(&mut self, records: &Records) -> io::Result<()> {
+        if self.linux.is_none() && in_host_network_namespace().is_err() {
+            return Ok(());
+        }
+        self.configure(
+            crate::wireguard::INTERFACE,
+            records,
+            nix::unistd::Uid::effective().as_raw(),
+            false,
+        )
+    }
+
     /// Does the work of [`Self::configure`]; the wrapper keeps the status error current.
     #[cfg(target_os = "linux")]
     fn configure_inner(
@@ -820,11 +881,13 @@ impl DnsIntegration {
     pub(crate) fn remove(&mut self) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
+            self.recovering_mode = None;
             if let Some(install) = self.linux.as_mut() {
                 install.valid = false;
                 remove_linux_install(install)?;
                 self.linux = None;
             }
+            self.host_forwarder = None;
             // The stale cleanups edit host-wide files that a node in another network namespace
             // (a test fixture, a container sharing /etc) never wrote, so they run only from the
             // host's own namespace (#584).
@@ -863,6 +926,29 @@ impl DnsIntegration {
         let search = search_domain_requested();
         let protected = protected_dns_hosts();
         let exact_names = needs_exact_hosts(suffixes, &protected);
+        if let Some(current) = self.linux.as_mut()
+            && !exact_names
+            && current.mode == LinuxMode::NetworkManager
+            && current.valid
+        {
+            let forwarder = self
+                .host_forwarder
+                .as_ref()
+                .ok_or(io::ErrorKind::NotConnected)?;
+            forwarder.publish(records.clone().for_local_listener(Ipv4Addr::LOCALHOST));
+            if current.address != address
+                || current.suffixes != suffixes
+                || !linux_install_is_intact(current)?
+            {
+                let nmcli = trusted_program("nmcli", NMCLI_PATHS)?;
+                // Keep the loaded rules in place until a replacement is confirmed.
+                install_networkmanager_dns(&nmcli, suffixes)?;
+            }
+            current.address = address;
+            current.suffixes = suffixes.to_vec();
+            current.search = search;
+            return Ok(());
+        }
         // Names change with every snapshot, so the hosts block is rewritten whenever it differs.
         if let Some(current) = self.linux.as_mut()
             && current.mode == LinuxMode::Hosts
@@ -871,12 +957,26 @@ impl DnsIntegration {
         {
             let block = render_hosts_block(records, suffixes);
             if block != current.hosts_block || current.suffixes != suffixes {
-                current.valid = false;
                 write_hosts_block(Path::new(HOSTS_PATH), &block, 0)?;
                 current.hosts_block = block;
                 current.suffixes = suffixes.to_vec();
-                current.valid = true;
             }
+            current.address = address;
+            return Ok(());
+        }
+        if let Some(current) = self.linux.as_mut()
+            && current.interface == interface
+            && current.address != address
+            && !exact_names
+            && current.mode == LinuxMode::Resolved
+            && current.valid
+        {
+            // An update error leaves the previous install and its cleanup recipe
+            // intact. The old and new DNS addresses both answer until a retry succeeds.
+            update_linux_resolver_address(current, address, suffixes, search)?;
+            current.address = address;
+            current.suffixes = suffixes.to_vec();
+            current.search = search;
             return Ok(());
         }
         if let Some(current) = self.linux.as_mut()
@@ -886,20 +986,15 @@ impl DnsIntegration {
             && current.suffixes == suffixes
             && current.search == search
             && current.valid
-            && current.mode != LinuxMode::Hosts
+            && current.mode == LinuxMode::Resolved
         {
             // Invalidate before any fallible inspection: an unsafe or missing file is not success.
             current.valid = false;
             current.valid = linux_install_is_intact(current)?;
             if current.valid {
+                current.address = address;
                 return Ok(());
             }
-        }
-
-        // A previous process may have left a marked dnsmasq drop-in without an in-memory install.
-        // Reconcile it before selecting this process's resolver, including when the mode changed.
-        if self.linux.is_none() {
-            clear_stale_networkmanager_dns()?;
         }
 
         if let Some(current) = self.linux.as_mut() {
@@ -943,7 +1038,9 @@ impl DnsIntegration {
                 let ifindex = resolved_link(interface)?;
                 run_commands(program, &[vec!["revert".to_owned(), ifindex.to_string()]])?;
             }
-            return self.install_exact_hosts(interface, records, suffixes, search);
+            self.install_exact_hosts(interface, records, suffixes, search)?;
+            self.recovering_mode = None;
+            return Ok(());
         }
         let nmcli = trusted_program("nmcli", NMCLI_PATHS);
         if let Err(error) = &nmcli {
@@ -975,11 +1072,25 @@ impl DnsIntegration {
             dnsmasq_enabled: nm_dnsmasq,
             nmcli_available: nmcli.is_ok(),
         };
-        let mode = select_linux_mode(resolved_available, nm_support);
+        let discovered = select_linux_mode(resolved_available, nm_support);
+        let mode = match self.recovering_mode {
+            Some(LinuxMode::Resolved) if !resolved_available => {
+                return Err(resolver_setup_error(&failures));
+            }
+            Some(LinuxMode::NetworkManager) if !nm_support.usable() => {
+                return Err(resolver_setup_error(&failures));
+            }
+            Some(mode) => Some(mode),
+            None => discovered,
+        };
 
-        if mode.is_none() {
+        if matches!(mode, None | Some(LinuxMode::Hosts)) {
+            if self.recovering_mode.is_none() {
+                clear_stale_networkmanager_dns()?;
+            }
             return self
                 .install_exact_hosts(interface, records, suffixes, search)
+                .inspect(|()| self.recovering_mode = None)
                 .map_err(|error| {
                     failures.push(format!(
                         "could not list mesh names in {HOSTS_PATH}: {error}"
@@ -1010,6 +1121,8 @@ impl DnsIntegration {
                         search,
                         hosts_block: String::new(),
                     });
+                    self.recovering_mode = None;
+                    clear_stale_networkmanager_dns()?;
                     return Ok(());
                 }
                 Err(error) => {
@@ -1018,6 +1131,9 @@ impl DnsIntegration {
                         resolvectl.display(),
                         RESOLVECTL_PATHS.join(", ")
                     ));
+                    if self.recovering_mode.is_some() {
+                        return Err(resolver_setup_error(&failures));
+                    }
                     if let Err(revert_error) = run_commands(
                         resolvectl,
                         &[vec!["revert".to_owned(), ifindex.to_string()]],
@@ -1036,7 +1152,13 @@ impl DnsIntegration {
             && fallback_mode == Some(LinuxMode::NetworkManager)
             && let Ok(nmcli) = &nmcli
         {
-            match install_networkmanager_dns(nmcli, address, suffixes) {
+            let local = records.clone().for_local_listener(Ipv4Addr::LOCALHOST);
+            if let Some(forwarder) = &self.host_forwarder {
+                forwarder.publish(local);
+            } else {
+                self.host_forwarder = Some(crate::dns::Resolver::bind_host_forwarder(local)?);
+            }
+            match install_networkmanager_dns(nmcli, suffixes) {
                 Ok(()) => {
                     self.linux = Some(LinuxInstall {
                         valid: true,
@@ -1048,6 +1170,7 @@ impl DnsIntegration {
                         search,
                         hosts_block: String::new(),
                     });
+                    self.recovering_mode = None;
                     return Ok(());
                 }
                 Err(error) => {
@@ -1056,7 +1179,9 @@ impl DnsIntegration {
                         nmcli.display(),
                         NMCLI_PATHS.join(", ")
                     ));
-                    if let Err(cleanup_error) = clear_networkmanager_dns(nmcli) {
+                    if self.recovering_mode.is_none()
+                        && let Err(cleanup_error) = clear_networkmanager_dns(nmcli)
+                    {
                         failures.push(format!(
                             "nmcli at {} could not clean up the failed mesh DNS update: {cleanup_error}",
                             nmcli.display()
@@ -1120,6 +1245,34 @@ impl DnsIntegration {
     }
 }
 
+/// Changes the upstream for an existing Linux suffix route without removing that route first.
+#[cfg(target_os = "linux")]
+fn update_linux_resolver_address(
+    install: &LinuxInstall,
+    address: Ipv4Addr,
+    suffixes: &[String],
+    search: bool,
+) -> io::Result<()> {
+    match install.mode {
+        LinuxMode::Resolved => {
+            let ifindex = resolved_link(&install.interface)?;
+            if install.ifindex != Some(ifindex) {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            let program = trusted_program("resolvectl", RESOLVECTL_PATHS)?;
+            if install.suffixes == suffixes && install.search == search {
+                run_commands(&program, &[resolved_dns_command(ifindex, address)])
+            } else {
+                run_commands(
+                    &program,
+                    &resolved_route_commands(ifindex, address, suffixes, search),
+                )
+            }
+        }
+        LinuxMode::NetworkManager | LinuxMode::Hosts => Err(io::ErrorKind::Unsupported.into()),
+    }
+}
+
 impl Drop for DnsIntegration {
     fn drop(&mut self) {
         let _ = self.remove();
@@ -1152,12 +1305,18 @@ fn resolved_route_commands(
     }
     vec![
         vec!["default-route".to_owned(), link.clone(), "no".to_owned()],
-        vec![
-            "dns".to_owned(),
-            link,
-            format!("{address}:{}", crate::dns::DNS_PORT),
-        ],
+        resolved_dns_command(ifindex, address),
         domains,
+    ]
+}
+
+/// Sets the DNS server for a proved mesh link while preserving its domain routing settings.
+#[cfg(target_os = "linux")]
+fn resolved_dns_command(ifindex: u32, address: Ipv4Addr) -> Vec<String> {
+    vec![
+        "dns".to_owned(),
+        ifindex.to_string(),
+        format!("{address}:{}", crate::dns::DNS_PORT),
     ]
 }
 
@@ -1185,10 +1344,7 @@ fn networkmanager_dns_reload_commands() -> Vec<Vec<String>> {
 
 /// Renders `NetworkManager` dnsmasq routes without changing the host's search list.
 #[cfg(target_os = "linux")]
-fn render_networkmanager_dnsmasq_config(
-    address: Ipv4Addr,
-    suffixes: &[String],
-) -> io::Result<String> {
+fn render_networkmanager_dnsmasq_config(suffixes: &[String]) -> io::Result<String> {
     // Only suffix servers belong here; NetworkManager keeps its existing search list and upstreams.
     let mut contents = format!("{NETWORKMANAGER_MESH_DNS_MARKER}\n");
     for suffix in suffixes {
@@ -1196,27 +1352,98 @@ fn render_networkmanager_dnsmasq_config(
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid mesh DNS suffix"))?;
         writeln!(
             &mut contents,
-            "server=/{suffix}/{address}#{}",
+            "server=/{suffix}/127.0.0.1#{}",
             crate::dns::DNS_PORT
         )
         .map_err(|_| io::Error::other("could not render mesh DNS forwarding rule"))?;
     }
+    writeln!(
+        &mut contents,
+        "txt-record={NETWORKMANAGER_ROUTE_PROOF},{}",
+        suffixes.join(",")
+    )
+    .map_err(io::Error::other)?;
     Ok(contents)
 }
 
 /// Writes and applies the one `NetworkManager` dnsmasq file owned by mesh DNS.
 #[cfg(target_os = "linux")]
-fn install_networkmanager_dns(
-    nmcli: &Path,
-    address: Ipv4Addr,
-    suffixes: &[String],
-) -> io::Result<()> {
-    let contents = render_networkmanager_dnsmasq_config(address, suffixes)?;
+fn install_networkmanager_dns(nmcli: &Path, suffixes: &[String]) -> io::Result<()> {
+    let contents = render_networkmanager_dnsmasq_config(suffixes)?;
     let directory = Path::new(NETWORKMANAGER_DNSMASQ_DIRECTORY);
     ensure_networkmanager_directory(directory, 0)?;
     let path = directory.join(NETWORKMANAGER_MESH_DNS_FILE);
-    write_networkmanager_dns_file(&path, contents.as_bytes(), 0)?;
-    run_commands(nmcli, &networkmanager_route_commands())
+    let matches =
+        networkmanager_dns_file_is_managed(&path, 0)? && fs::read(&path)? == contents.as_bytes();
+    if matches && networkmanager_dns_is_loaded(suffixes)? {
+        return Ok(());
+    }
+    if !matches {
+        write_networkmanager_dns_file(&path, contents.as_bytes(), 0)?;
+    }
+    #[cfg(feature = "test-support")]
+    crate::node::run_transaction_seam(&BEFORE_NM_DNS_RELOAD)?;
+    run_commands(nmcli, &networkmanager_route_commands())?;
+    // The reload reply can precede the new plugin accepting connections. Retry
+    // only during activation, with a bound independent of coordinator replay.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    while std::time::Instant::now() < deadline {
+        if networkmanager_dns_is_loaded(suffixes)? {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotConnected,
+        "dnsmasq did not load the mesh DNS routes",
+    ))
+}
+
+/// Reads the loaded suffix list from dnsmasq itself. The question has recursion disabled.
+#[cfg(target_os = "linux")]
+fn networkmanager_dns_is_loaded(suffixes: &[String]) -> io::Result<bool> {
+    use hickory_proto::{
+        op::{Message, Query},
+        rr::{Name, RData, RecordType},
+    };
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+        time::Duration,
+    };
+    let name =
+        Name::from_ascii(format!("{NETWORKMANAGER_ROUTE_PROOF}.")).map_err(io::Error::other)?;
+    let mut query = Message::query();
+    query.add_query(Query::query(name.clone(), RecordType::TXT));
+    let body = query.to_vec().map_err(io::Error::other)?;
+    let size = u16::try_from(body.len())
+        .map_err(io::Error::other)?
+        .to_be_bytes();
+    let timeout = Duration::from_millis(40);
+    let exchange = || -> io::Result<Vec<u8>> {
+        let mut socket = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, 53).into(), timeout)?;
+        socket.set_read_timeout(Some(timeout))?;
+        socket.set_write_timeout(Some(timeout))?;
+        socket.write_all(&size)?;
+        socket.write_all(&body)?;
+        let mut size = [0; 2];
+        socket.read_exact(&mut size)?;
+        let mut reply = vec![0; usize::from(u16::from_be_bytes(size))];
+        socket.read_exact(&mut reply)?;
+        Ok(reply)
+    };
+    let Ok(reply) = exchange() else {
+        return Ok(false);
+    };
+    let Ok(reply) = Message::from_vec(&reply) else {
+        return Ok(false);
+    };
+    Ok(reply.id == query.id
+        && reply.answers.iter().any(|answer| {
+            answer.name == name
+                && matches!(&answer.data, RData::TXT(txt)
+            if txt.txt_data.iter().map(AsRef::as_ref).eq(suffixes.iter().map(String::as_bytes)))
+        }))
 }
 
 /// Creates the dnsmasq drop-in directory only beneath an already safe parent.
@@ -1713,8 +1940,7 @@ fn linux_install_is_intact(install: &LinuxInstall) -> io::Result<bool> {
     if !networkmanager_dns_file_is_managed(&path, 0)? {
         return Ok(false);
     }
-    Ok(fs::read_to_string(path)?
-        == render_networkmanager_dnsmasq_config(install.address, &install.suffixes)?)
+    Ok(fs::read_to_string(path)? == render_networkmanager_dnsmasq_config(&install.suffixes)?)
 }
 
 /// Removes the resolver mechanism recorded for one Linux node.
@@ -2560,13 +2786,13 @@ mod tests {
     #[test]
     fn networkmanager_dnsmasq_config_routes_suffixes_to_mesh_listener() {
         assert_eq!(
-            render_networkmanager_dnsmasq_config(
-                Ipv4Addr::new(10, 254, 0, 2),
-                &["internal".to_owned(), "mesh.kayg.org".to_owned()],
-            )
+            render_networkmanager_dnsmasq_config(&[
+                "internal".to_owned(),
+                "mesh.kayg.org".to_owned()
+            ],)
             .expect("valid mesh DNS suffixes"),
             format!(
-                "{NETWORKMANAGER_MESH_DNS_MARKER}\nserver=/internal/10.254.0.2#1053\nserver=/mesh.kayg.org/10.254.0.2#1053\n"
+                "{NETWORKMANAGER_MESH_DNS_MARKER}\nserver=/internal/127.0.0.1#1053\nserver=/mesh.kayg.org/127.0.0.1#1053\ntxt-record=infraternal-route.localhost,internal,mesh.kayg.org\n"
             )
         );
     }
@@ -2575,11 +2801,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn networkmanager_dnsmasq_config_rejects_invalid_suffixes() {
-        let error = render_networkmanager_dnsmasq_config(
-            Ipv4Addr::new(10, 254, 0, 2),
-            &["internal\nlisten-address=0.0.0.0".to_owned()],
-        )
-        .expect_err("invalid DNS text must not reach the root-owned plugin config");
+        let error =
+            render_networkmanager_dnsmasq_config(&["internal\nlisten-address=0.0.0.0".to_owned()])
+                .expect_err("invalid DNS text must not reach the root-owned plugin config");
 
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
@@ -2594,11 +2818,11 @@ mod tests {
         ensure_networkmanager_directory(&directory, owner_uid)
             .expect("create owned dnsmasq directory");
         let path = directory.join("infraternal-mesh.conf");
-        let first = format!("{NETWORKMANAGER_MESH_DNS_MARKER}\nserver=/internal/10.254.0.2#1053\n");
+        let first = format!("{NETWORKMANAGER_MESH_DNS_MARKER}\nserver=/internal/127.0.0.1#1053\n");
         write_networkmanager_dns_file(&path, first.as_bytes(), owner_uid)
             .expect("write the owned dnsmasq file");
         let second =
-            format!("{NETWORKMANAGER_MESH_DNS_MARKER}\nserver=/mesh.kayg.org/10.254.0.2#1053\n");
+            format!("{NETWORKMANAGER_MESH_DNS_MARKER}\nserver=/mesh.kayg.org/127.0.0.1#1053\n");
         write_networkmanager_dns_file(&path, second.as_bytes(), owner_uid)
             .expect("replace the owned dnsmasq file");
         assert_eq!(
@@ -2986,10 +3210,10 @@ mod tests {
             ["domain", "7", "~test.ssh.kayg.org", "~internal"]
         );
 
-        let dnsmasq = render_networkmanager_dnsmasq_config(Ipv4Addr::new(10, 254, 0, 2), &suffixes)
-            .expect("valid dnsmasq config");
-        assert!(dnsmasq.contains("server=/test.ssh.kayg.org/10.254.0.2#1053\n"));
-        assert!(dnsmasq.contains("server=/internal/10.254.0.2#1053\n"));
+        let dnsmasq =
+            render_networkmanager_dnsmasq_config(&suffixes).expect("valid dnsmasq config");
+        assert!(dnsmasq.contains("server=/test.ssh.kayg.org/127.0.0.1#1053\n"));
+        assert!(dnsmasq.contains("server=/internal/127.0.0.1#1053\n"));
         assert!(!dnsmasq.contains("server=/kayg.org/"));
     }
 

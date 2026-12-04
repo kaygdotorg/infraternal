@@ -22,7 +22,9 @@
 //! exists until a pair is relayed; from then on the relay paths keep one QUIC connection per
 //! listed relay with its keep-alive (see `tls::KEEP_ALIVE`).
 
+#[cfg(test)]
 use super::Owner;
+use super::SharedOwner;
 /// Local stream entrance owned by the relay role.
 #[path = "relay_stream_bridge.rs"]
 mod stream_bridge;
@@ -229,7 +231,7 @@ impl Drop for Starting {
 
 /// The node's relay role and relay paths.
 pub(super) struct RelayManager {
-    owner: Arc<Mutex<Owner>>,
+    owner: Arc<SharedOwner>,
     state: Arc<Mutex<State>>,
     /// The relay's own runtime, made on first use: plugin actions run outside any runtime,
     /// and relayed packets should not share the agent's event loop. Its two worker threads
@@ -271,12 +273,15 @@ fn direct_move(node: &crate::node::Node, peer: &Peer) -> io::Result<Option<Direc
 
 /// Hands the relay paths the node's engine callbacks, taking the owner lock only for the
 /// moment each callback is built.
-struct OwnerUpdater(Arc<Mutex<Owner>>);
+struct OwnerUpdater(Arc<SharedOwner>);
 
 impl OwnerUpdater {
     /// Run `run` on the restored node under the owner lock, briefly.
     fn with_node<T>(&self, run: impl FnOnce(&crate::node::Node) -> io::Result<T>) -> io::Result<T> {
-        let mut owner = lock(&self.0);
+        let mut owner = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let node = owner
             .node()
             .map_err(|_| io::Error::from(io::ErrorKind::NotConnected))?;
@@ -350,7 +355,7 @@ impl SetListOutcome {
 
 impl RelayManager {
     /// A manager for `owner`'s node that starts from the relay list saved last (D285).
-    pub(super) fn new(owner: Arc<Mutex<Owner>>, saved: &RelayList) -> Self {
+    pub(super) fn new(owner: Arc<SharedOwner>, saved: &RelayList) -> Self {
         #[cfg(feature = "mesh-dns")]
         crate::dns_integration::set_protected_relay_hosts(
             saved.relays.iter().map(|relay| relay.name.as_str()),
@@ -740,7 +745,7 @@ impl RelayManager {
                     self.state.clone(),
                     self.redirect_lock.clone(),
                 );
-                // On the relay runtime, as the caller still holds the node's lock.
+                // Run on the relay runtime after configure returns the live node.
                 // Serialize and re-read the latest peer from `state.schedule.pairs` so rapid
                 // snapshots can never install an older candidate list over a newer one (#580).
                 self.spawn(async move {
@@ -887,7 +892,7 @@ fn begin_paths(state: &Arc<Mutex<State>>) -> Option<PathsStart> {
 /// Start the relay paths now if [`begin_paths`] says so, from inside a relay task. A plain
 /// function on purpose: `run_paths` spawns `judge`, and `judge` calling `run_paths` directly
 /// would make the two futures contain each other's types.
-fn start_paths_now(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>) {
+fn start_paths_now(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>) {
     if let Some(start) = begin_paths(&state) {
         spawn(run_paths(owner, state, start));
     }
@@ -895,7 +900,7 @@ fn start_paths_now(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>) {
 
 /// Start the relay paths for `start.relays`, replacing running ones, then move every pair
 /// that wants a relay onto them.
-async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: PathsStart) {
+async fn run_paths(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>, start: PathsStart) {
     let PathsStart {
         relays,
         generation,
@@ -908,7 +913,9 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
     if relays.iter().any(|relay| relay.listed_ipv4().is_none()) {
         // Recheck before native lookup even if the engine restarted under this manager.
-        let mut node_owner = lock(&owner);
+        let mut node_owner = owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         {
             let state = lock(&state);
             if !state.matches_start(generation, &relays) {
@@ -952,7 +959,9 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
     }
     let network_changes = lock(&state).network_changes.clone();
     let started = {
-        let mut owner = lock(&owner);
+        let mut owner = owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !lock(&state).matches_start(generation, &relays) {
             return;
         }
@@ -1069,7 +1078,7 @@ fn node_pair_secret(node: &crate::node::Node) -> io::Result<relay_path::PairSecr
 /// The deadline of one installed peer: relay it if it has had no handshake since then, or
 /// at once when `relayed` (it was relayed before and its paths were replaced).
 async fn judge(
-    owner: &Arc<Mutex<Owner>>,
+    owner: &Arc<SharedOwner>,
     state: &Arc<Mutex<State>>,
     node: NodeId,
     generation: u64,
@@ -1094,7 +1103,9 @@ async fn judge(
         )
     };
     let failed = relayed || {
-        let mut owner = lock(owner);
+        let mut owner = owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Ok(node) = owner.node() else {
             return;
         };
@@ -1320,10 +1331,11 @@ mod tests {
         let first_root = first_ca.pem();
         let mut second_ca = Authority::new();
         let second_root = second_ca.pem();
-        let owner = Arc::new(Mutex::new(Owner {
+        let owner = Arc::new(SharedOwner::new(Owner {
             node: None,
             path: None,
             restore_failed: false,
+            applying: None,
         }));
         let manager = RelayManager::new(owner, &RelayList::default());
         let mut list = RelayList {
@@ -1396,10 +1408,10 @@ mod mesh_down_review_tests {
 
         let mut plugin =
             crate::node_actions::MeshNodePlugin::from_node(crate::node::Node::default());
-        plugin.relays = Some(RelayManager::new(
+        plugin.relays = Some(Arc::new(RelayManager::new(
             plugin.owner.clone(),
             &RelayList::default(),
-        ));
+        )));
         {
             let manager = plugin.relays.as_ref().expect("relay manager");
             let mut state = lock(&manager.state);
@@ -1440,10 +1452,11 @@ mod mesh_down_review_tests {
     /// Mesh down invalidates a path start that is still using the previous mesh identity.
     #[test]
     fn mesh_down_invalidates_an_inflight_start() {
-        let owner = Arc::new(Mutex::new(Owner {
+        let owner = Arc::new(SharedOwner::new(Owner {
             node: None,
             path: None,
             restore_failed: false,
+            applying: None,
         }));
         let manager = RelayManager::new(owner, &RelayList::default());
         {
@@ -1464,10 +1477,11 @@ mod mesh_down_review_tests {
     /// A key commit invalidates startup work that captured the predecessor mesh identity.
     #[test]
     fn identity_change_invalidates_an_inflight_start() {
-        let owner = Arc::new(Mutex::new(Owner {
+        let owner = Arc::new(SharedOwner::new(Owner {
             node: None,
             path: None,
             restore_failed: false,
+            applying: None,
         }));
         let manager = RelayManager::new(owner, &RelayList::default());
         {

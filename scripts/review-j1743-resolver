@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# Measure mesh handoff through a real resolved or NetworkManager host stub (#761).
+# Run in the development shell from the checkout root, using a test-support
+# review_authorized_reenrollment executable built on this machine.
+# J1743_DNSMASQ and J1743_NM name the flake's dnsmasq and NetworkManager package
+# outputs. The default upstream is a second dnsmasq, with caching disabled.
+set -euo pipefail
+backend=${1:?resolved or networkmanager}
+case "$backend" in
+    resolved|networkmanager) ;;
+    *) exit 2 ;;
+esac
+umask 022
+trap 'echo "resolver fixture failed at line $LINENO" >&2' ERR
+binary=${2:?absolute path to the mesh test binary}
+if [ "${3:-}" != inside ]; then
+    INFRATERNA_TEST_ROOT_OWNED_NFT=$(PYTHONDONTWRITEBYTECODE=1 python3 - <<'PYTHON'
+from importlib.machinery import SourceFileLoader
+vp = SourceFileLoader('vp', 'scripts/verify-privileged').load_module()
+print(':'.join(path for path in vp.FIREWALL_TOOL_PATHS if vp.root_owned_executable(path)))
+PYTHON
+)
+    export INFRATERNA_TEST_ROOT_OWNED_NFT
+    # No caller can reach the fixture bus, and PID 1's exit kills its descendants.
+    exec timeout 180 unshare -Urnmpf --kill-child --mount-proc bash "$0" "$backend" "$binary" inside
+fi
+read -r uid outside count < /proc/self/uid_map
+test "$uid" = 0 && test "$outside" != 0 && test "$count" = 1
+ip_tool=$(command -v ip)
+mount --make-rprivate /
+mount -t tmpfs -o mode=755,size=16m tmpfs /run
+mount -t tmpfs -o mode=1777,size=64m tmpfs /tmp
+mount -t tmpfs -o mode=755,size=16m tmpfs /etc
+mount -t tmpfs -o mode=755,size=16m tmpfs /var/lib
+mount -t tmpfs -o mode=755,size=16m tmpfs /var/log
+mkdir /tmp/nix-store
+mount --bind /nix/store /tmp/nix-store
+/usr/bin/mount -t tmpfs -o mode=755,size=16m tmpfs /nix
+/usr/bin/mkdir -p /nix/store
+/usr/bin/mount --bind /tmp/nix-store /nix/store
+/usr/bin/mount -o remount,bind,ro /nix/store
+mkdir -p /run/dbus /etc/systemd /etc/NetworkManager/dnsmasq.d /run/j1743
+chmod 0700 /run/j1743
+# All daemon users inside this namespace map to this fixture's own host uid.
+printf 'root:x:0:0:root:/:/bin/sh\nsystemd-resolve:x:0:0:resolved:/:/bin/false\nnobody:x:0:0:nobody:/:/bin/false\n' > /etc/passwd
+printf 'root:x:0:\nsystemd-resolve:x:0:\nnobody:x:0:\nnogroup:x:0:\n' > /etc/group
+printf '127.0.0.1 localhost\n' > /etc/hosts
+printf 'hosts: files dns\n' > /etc/nsswitch.conf
+printf 'db37fb82a04b4ce3b15de0bc67076bf8\n' > /etc/machine-id
+"$ip_tool" link set lo up
+test -z "$("$ip_tool" route show default)"
+test -z "$("$ip_tool" -6 route show default)"
+test "$("$ip_tool" -o link show | cut -d: -f2 | xargs)" = lo
+cat > /etc/dbus-fixture.conf <<'BUS'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>system</type>
+  <listen>unix:path=/run/dbus/system_bus_socket</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow own="*"/>
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+  </policy>
+</busconfig>
+BUS
+/usr/bin/dbus-daemon --config-file=/etc/dbus-fixture.conf --nofork --nopidfile > /run/bus.log 2>&1 &
+for _ in {1..50}; do
+    if [ -S /run/dbus/system_bus_socket ]; then break; fi
+    sleep 0.05
+done
+test -S /run/dbus/system_bus_socket
+mkdir -p /nix/var/nix/profiles/default/bin
+if [ "$backend" = resolved ]; then
+    cat > /etc/systemd/resolved.conf <<'RESOLVED'
+[Resolve]
+DNS=127.0.0.2
+FallbackDNS=
+Cache=no
+LLMNR=no
+MulticastDNS=no
+DNSStubListener=yes
+RESOLVED
+    mkdir /run/systemd
+    cp /usr/bin/resolvectl /run/j1743-resolvectl
+    cat > /nix/var/nix/profiles/default/bin/resolvectl <<'CTL'
+#!/bin/sh
+if [ "$1" = dns ] && [ -f /run/j1743-refuse-dns ]; then
+    : > /run/j1743-dns-command-refused
+    exit 77
+fi
+exec /run/j1743-resolvectl "$@"
+CTL
+    chmod 0755 /nix/var/nix/profiles/default/bin/resolvectl
+    /usr/lib/systemd/systemd-resolved > /run/resolver.log 2>&1 &
+    control=(/nix/var/nix/profiles/default/bin/resolvectl status)
+    export J1743_DNS_STUB=127.0.0.53
+    default_server=127.0.0.2
+
+else
+    : "${J1743_NM:?set the NetworkManager package path}" "${J1743_DNSMASQ:?set the dnsmasq package path}"
+    printf '#!/bin/sh\nexit 1\n' > /nix/var/nix/profiles/default/bin/resolvectl
+    chmod 0755 /nix/var/nix/profiles/default/bin/resolvectl
+    test -x "$J1743_NM/bin/NetworkManager"
+    test -x "$J1743_NM/bin/nmcli"
+    printf '#!/bin/sh\nexec "%s" "$@"\n' "$J1743_NM/bin/NetworkManager" > /nix/var/nix/profiles/default/bin/NetworkManager
+    ln -s "$J1743_NM/bin/nmcli" /run/j1743-nmcli
+    cat > /nix/var/nix/profiles/default/bin/nmcli <<'CTL'
+#!/bin/sh
+if [ "$*" = 'general reload dns-full' ] && [ -f /run/j1743-refuse-dns ]; then
+    : > /run/j1743-dns-command-refused
+    exit 77
+fi
+exec /run/j1743-nmcli "$@"
+CTL
+    chmod 0755 /nix/var/nix/profiles/default/bin/{NetworkManager,nmcli}
+    export PATH="$J1743_DNSMASQ/bin:$J1743_DNSMASQ/sbin:$PATH"
+    mkdir -p /etc/NetworkManager/conf.d /run/NetworkManager /var/lib/NetworkManager
+    cat > /etc/NetworkManager/NetworkManager.conf <<'NM'
+[main]
+dns=dnsmasq
+rc-manager=file
+no-auto-default=*
+[connectivity]
+enabled=false
+NM
+    # A mapped UID cannot change supplementary groups. Run the real plugin
+    # in debug foreground mode, which leaves only this fixture's group in use.
+    printf 'cache-size=0\nno-daemon\nuser=root\ngroup=root\nlog-facility=-\n' > /etc/NetworkManager/dnsmasq.d/fixture.conf
+    /nix/var/nix/profiles/default/bin/NetworkManager --debug --log-level=DEBUG --log-domains=DNS,CORE \
+        > /run/resolver.log 2>&1 &
+    control=(/nix/var/nix/profiles/default/bin/nmcli general status)
+    export J1743_DNS_STUB=127.0.0.1
+fi
+for _ in {1..80}; do
+    if "${control[@]}" >/run/resolver-status.log 2>&1; then break; fi
+    sleep 0.05
+done
+if ! "${control[@]}"; then
+    cat /run/bus.log /run/resolver.log /run/resolver-status.log
+    exit 1
+fi
+if [ "$backend" = networkmanager ]; then
+    # An isolated dummy link gives NetworkManager its own default upstream.
+    default_server=198.18.0.1
+    nmcli=/nix/var/nix/profiles/default/bin/nmcli
+    "$nmcli" connection add type dummy ifname fixture-uplink con-name fixture-uplink \
+        ipv4.method manual ipv4.addresses "$default_server/32" ipv4.dns "$default_server" \
+        ipv4.never-default yes ipv6.method disabled
+    "$nmcli" connection up fixture-uplink
+fi
+: "${J1743_DNSMASQ:?set the dnsmasq package path}"
+cp "$J1743_DNSMASQ/bin/dnsmasq" /run/j1743-default
+/run/j1743-default --conf-file=/dev/null \
+    --no-daemon --user=root --group=root --no-resolv --cache-size=0 \
+    --bind-interfaces --listen-address="$default_server" --address=/outside.test/127.0.0.3 \
+    > /run/default-resolver.log 2>&1 &
+export J1743_DNS_RESOLVER="$backend" TMPDIR=/tmp
+# The only usable routes are local to this fixture.
+test -z "$("$ip_tool" route show default)"
+test -z "$("$ip_tool" -6 route show default)"
+if test "$binary" = probe; then
+    sleep 0.25
+    python3 - <<'PYTHON'
+import os, socket
+query = bytes.fromhex("123401000001000000000000076f75747369646504746573740000010001")
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.settimeout(0.5)
+sock.sendto(query, (os.environ["J1743_DNS_STUB"], 53))
+response, _ = sock.recvfrom(512)
+assert response[:2] == query[:2] and response[-4:] == bytes([127, 0, 0, 3]), response.hex()
+print("default stub route answered over UDP")
+PYTHON
+    cat /run/resolver.log
+    exit 0
+fi
+if ! "$binary" --exact host_resolver::dns_host_stub_handoff_and_restart --ignored --nocapture 2>&1 | tee /run/j1743-libtest.log \
+    || [ "$(grep -c '^test result: ok\. 1 passed; 0 failed; 0 ignored;' /run/j1743-libtest.log)" != 1 ]; then
+    echo 'Expected exactly one successful resolver case.' >&2
+    cat /run/bus.log /run/resolver.log /run/default-resolver.log
+    exit 1
+fi

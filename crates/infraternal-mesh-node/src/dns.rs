@@ -169,6 +169,13 @@ impl Records {
         self.local_address
     }
 
+    /// Uses this snapshot on a retiring local listener without changing the addresses it answers.
+    #[must_use]
+    pub fn for_local_listener(mut self, address: Ipv4Addr) -> Self {
+        self.local_address = address;
+        self
+    }
+
     /// Every name as `(host label, IPv4 address, IPv6 address)`, in label order.
     ///
     /// The hosts-file fallback uses it to publish the same names the resolver answers when the

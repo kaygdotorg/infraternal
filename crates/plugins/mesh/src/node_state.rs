@@ -115,6 +115,109 @@ fn lock_mesh_directory_shared(path: &Path) -> io::Result<nix::fcntl::Flock<fs::F
         .map_err(|(_, error)| io::Error::from(error))
 }
 
+/// A DNS switch owed by one accepted local binding.
+#[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct DnsHandoff {
+    /// Address the host may still use, if still unassigned to another peer.
+    pub(crate) old: Option<crate::policy::model::Addresses>,
+    /// New address in the accepted configuration.
+    next: crate::policy::model::Addresses,
+    /// Identity that accepted the replacement address.
+    node: crate::policy::model::NodeId,
+    /// Authority that allocated both addresses.
+    authority_epoch: Option<String>,
+    /// Resolver that owned the suffix route when the address changed.
+    pub(crate) resolver: Option<crate::dns_integration::LinuxMode>,
+}
+
+#[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+impl DnsHandoff {
+    /// Matches the local binding that committed the obligation.
+    fn matches(&self, config: &Config) -> bool {
+        self.node == config.node
+            && self.next == config.addresses
+            && self.authority_epoch == config.authority_epoch
+    }
+}
+
+#[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+impl Store {
+    /// Recovers an obligation only if the corresponding local binding actually committed.
+    pub(crate) fn pending_dns_handoff(
+        &self,
+        config: Option<&Config>,
+    ) -> io::Result<Option<DnsHandoff>> {
+        let Some(config) = config else {
+            return Ok(None);
+        };
+        let pending: Option<Vec<DnsHandoff>> = read_public(&self.dns_handoff_path())?;
+        Ok(pending
+            .into_iter()
+            .flatten()
+            .find(|entry| entry.matches(config))
+            .map(|mut entry| {
+                entry.old = entry.old.filter(|alias| {
+                    alias.ipv4 != config.addresses.ipv4
+                        && !config
+                            .peers
+                            .values()
+                            .any(|peer| peer.peer.addresses.ipv4 == alias.ipv4)
+                });
+                entry
+            }))
+    }
+
+    /// Writes the obligation before committing the new binding.
+    pub(crate) fn record_dns_handoff(
+        &self,
+        previous: Option<&Config>,
+        config: &Config,
+        old: Option<crate::policy::model::Addresses>,
+        resolver: Option<crate::dns_integration::LinuxMode>,
+    ) -> io::Result<()> {
+        let path = self.dns_handoff_path();
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let _writer = lock_mesh_store_writer(parent, &self.directory_lease)?;
+        let pending = DnsHandoff {
+            old,
+            next: config.addresses,
+            node: config.node,
+            authority_epoch: config.authority_epoch.clone(),
+            resolver,
+        };
+        // Keep the accepted obligation until the candidate binding commits.
+        let mut entries = vec![pending];
+        if let Some(previous) = previous
+            && !entries[0].matches(previous)
+            && let Some(accepted) = self.pending_dns_handoff(Some(previous))?
+        {
+            entries.push(accepted);
+        }
+        write_public(
+            &path,
+            &serde_json::to_vec(&entries).map_err(io::Error::other)?,
+        )
+    }
+
+    /// Forgets a settled DNS switch and syncs the directory entry.
+    pub(crate) fn clear_dns_handoff(&self) -> io::Result<()> {
+        let path = self.dns_handoff_path();
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let _writer = lock_mesh_store_writer(parent, &self.directory_lease)?;
+        match fs::remove_file(&path) {
+            Ok(()) => fs::File::open(parent)?.sync_all(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Locates the DNS obligation beside this node's public snapshot.
+    fn dns_handoff_path(&self) -> PathBuf {
+        self.path.with_file_name("dns-handoff.json")
+    }
+}
+
 /// Serialize one state update while the caller's Store holds its shared directory lease.
 ///
 /// Migration takes the exclusive directory lock and waits for every Store to close. A separate
