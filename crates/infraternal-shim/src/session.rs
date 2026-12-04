@@ -1968,6 +1968,7 @@ fn run_configured(
                 }
             }
             if used > 0 {
+                pty.check_resize_after_output();
                 scan_program_status(&mut pty, &bytes[..used], exit.is_none());
                 terminal.process(&bytes[..used]);
                 ring.append(&bytes[..used])?;

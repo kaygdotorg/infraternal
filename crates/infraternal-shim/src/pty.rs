@@ -16,7 +16,7 @@ use std::{
     io,
     mem::MaybeUninit,
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd},
         unix::process::CommandExt,
     },
     process::{Child, Command, Stdio},
@@ -183,6 +183,8 @@ pub struct Pty {
     pub(crate) session_label: crate::process_label::LabelSampler,
     /// At most one fixed capability reply, tied to the foreground group.
     pub(crate) capability_reply: Option<nix::unistd::Pid>,
+    /// The latest applied size whose single corrective write has yet to be used.
+    pub(crate) resize_check: Option<Winsize>,
 }
 
 /// Publish a staged directory without replacing even an empty destination.
@@ -764,6 +766,7 @@ impl Pty {
             program_status: crate::status_scanner::StatusScanner::default(),
             session_label: crate::process_label::LabelSampler::new(user.dir),
             capability_reply: None,
+            resize_check: None,
         })
     }
 
@@ -817,15 +820,55 @@ impl Pty {
             program_status: crate::status_scanner::StatusScanner::default(),
             session_label: crate::process_label::LabelSampler::new(user.dir),
             capability_reply: None,
+            resize_check: None,
         })
     }
-    pub fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> io::Result<()> {
+    /// Set the kernel size and give this resize one corrective write on future output.
+    pub fn resize(&mut self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> io::Result<()> {
         let size = Winsize {
             ws_col: cols,
             ws_row: rows,
             ws_xpixel: px_w,
             ws_ypixel: px_h,
         };
+        self.set_window_size(size)?;
+        self.resize_check = Some(size);
+        Ok(())
+    }
+
+    /// Check the latest resize when a nonempty PTY output batch arrives.
+    /// Matching output can precede the stale write. The kernel size read
+    /// tells us the current size but gives no acknowledgment from the program.
+    #[inline]
+    pub(crate) fn check_resize_after_output(&mut self) {
+        if let Some(expected) = self.resize_check {
+            self.reapply_overwritten_size(expected);
+        }
+    }
+
+    /// Keep the repair armed until a mismatch uses it or a new resize replaces it.
+    #[cold]
+    fn reapply_overwritten_size(&mut self, expected: Winsize) {
+        if let Ok(actual) = window_size(self.master.as_fd())
+            && (
+                actual.ws_col,
+                actual.ws_row,
+                actual.ws_xpixel,
+                actual.ws_ypixel,
+            ) != (
+                expected.ws_col,
+                expected.ws_row,
+                expected.ws_xpixel,
+                expected.ws_ypixel,
+            )
+        {
+            self.resize_check = None;
+            let _ = self.set_window_size(expected);
+        }
+    }
+
+    /// Set the kernel size without scheduling another check.
+    fn set_window_size(&self, size: Winsize) -> io::Result<()> {
         // SAFETY: TIOCSWINSZ reads exactly a valid Winsize; the owned master is
         // live throughout this call, and no pointer is retained by the kernel.
         if unsafe {
@@ -907,8 +950,8 @@ fn allowed_signal(number: u8) -> io::Result<Signal> {
     }
     Ok(signal)
 }
-/// Columns of the terminal behind standard output; `None` for a pipe, a file or a zero-width reply.
-pub fn stdout_columns() -> Option<u16> {
+/// Read all four size fields from a live terminal descriptor.
+fn window_size(fd: BorrowedFd<'_>) -> io::Result<Winsize> {
     let mut size = Winsize {
         ws_row: 0,
         ws_col: 0,
@@ -916,9 +959,19 @@ pub fn stdout_columns() -> Option<u16> {
         ws_ypixel: 0,
     };
     // SAFETY: TIOCGWINSZ writes exactly one Winsize through the pointer, which
-    // outlives the call; descriptor 1 is only inspected and never closed.
-    let status = unsafe { nix::libc::ioctl(1, nix::libc::TIOCGWINSZ, &raw mut size) };
-    (status == 0 && size.ws_col > 0).then_some(size.ws_col)
+    // outlives the call; the borrowed descriptor stays open throughout.
+    let status = unsafe { nix::libc::ioctl(fd.as_raw_fd(), nix::libc::TIOCGWINSZ, &raw mut size) };
+    if status == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(size)
+    }
+}
+
+/// Columns of the terminal behind standard output; `None` for a pipe, a file or a zero-width reply.
+pub fn stdout_columns() -> Option<u16> {
+    let size = window_size(io::stdout().as_fd()).ok()?;
+    (size.ws_col > 0).then_some(size.ws_col)
 }
 /// What the interrupt handler writes to standard output before it exits; set once, read in the handler.
 static INTERRUPT_NOTICE: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
@@ -2971,7 +3024,6 @@ mod inherited_login_process_tests {
     //! Process pins cross exec without asking the child to inspect a protected parent's descriptors.
     use super::*;
     use std::io::Read as _;
-    use std::os::fd::AsFd as _;
     /// Checks that a login child's readiness descriptor still reaches the reserved socket when the
     /// process pin is passed to the same child.
     ///
