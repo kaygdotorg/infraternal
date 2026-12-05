@@ -21,14 +21,14 @@ use zeroize::Zeroizing;
 /// Handle account commands separately from the proxy node's root operator commands.
 pub(super) fn run(command: &str, matches: &ArgMatches, json_output: bool) -> ExitCode {
     let result = match command {
-        "secrets identity init" => identity(matches),
+        "secrets identity init" => identity(matches).map(ProgramOutput::Public),
         #[cfg(feature = "remote")]
-        "secrets use" => request(matches),
+        "secrets use" => request(matches).map(ProgramOutput::Private),
         _ => Err(io::ErrorKind::InvalidInput.into()),
     };
     let (state, exit, message, data) = match result {
         Ok(result) => {
-            let status = result["status"].as_u64();
+            let status = result.status();
             if status == Some(428) {
                 (
                     CommandState::Refused,
@@ -73,22 +73,109 @@ pub(super) fn run(command: &str, matches: &ArgMatches, json_output: bool) -> Exi
                     "The credential proxy could not complete the request.",
                 ),
             };
-            (CommandState::Failed, exit, message, json!({}))
+            (
+                CommandState::Failed,
+                exit,
+                message,
+                ProgramOutput::Public(json!({})),
+            )
         }
     };
-    let body = data["body"]
-        .as_str()
-        .filter(|body| !body.is_empty())
-        .map(|text| {
-            text.chars()
-                .filter(|char| !char.is_control() || matches!(char, '\n' | '\t'))
-                .collect::<String>()
-        });
-    let mut reply = CommandResult::new(command, state, message, data);
-    if !json_output && let Some(body) = body {
-        reply = reply.with_body(body);
+    match data {
+        ProgramOutput::Public(data) => emit(
+            CommandResult::new(command, state, message, data),
+            json_output,
+            exit,
+        ),
+        #[cfg(feature = "remote")]
+        ProgramOutput::Private(reply) => reply.emit(command, state, message, json_output, exit),
     }
-    emit(reply, json_output, exit)
+}
+
+/// Separate public account fields from bytes owned by the wiping reply path.
+enum ProgramOutput {
+    /// Identity output and fixed failures have no received body.
+    Public(Value),
+    /// Received replies are kept out of untyped JSON and the ordinary text renderer.
+    #[cfg(feature = "remote")]
+    Private(ProxyReply),
+}
+
+impl ProgramOutput {
+    /// Only an HTTP reply has an upstream status.
+    fn status(&self) -> Option<u16> {
+        match self {
+            Self::Public(_) => None,
+            #[cfg(feature = "remote")]
+            Self::Private(reply) => Some(reply.status),
+        }
+    }
+}
+
+/// Received response bytes and public protocol metadata.
+#[cfg(feature = "remote")]
+struct ProxyReply {
+    /// Effective HTTP status.
+    status: u16,
+    /// Wiping aggregate, moved from the HTTP receiver.
+    body: Zeroizing<Vec<u8>>,
+    /// Whether the external endpoint omitted hybrid TLS.
+    classical_tls: bool,
+}
+
+#[cfg(feature = "remote")]
+impl ProxyReply {
+    /// Borrow UTF-8 from the owner. Encode binary data directly into wipeable bytes.
+    fn emit(
+        self,
+        command: &str,
+        state: CommandState,
+        message: &str,
+        json: bool,
+        exit: Exit,
+    ) -> ExitCode {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        #[derive(serde::Serialize)]
+        struct Data<'a> {
+            status: u16,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            body: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            body_base64: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            upstream_tls: Option<&'static str>,
+        }
+
+        let mut encoded = Zeroizing::new(Vec::new());
+        let (body, body_base64) = if let Ok(text) = std::str::from_utf8(&self.body) {
+            (Some(text), None)
+        } else {
+            let Some(size) = base64::encoded_len(self.body.len(), true) else {
+                return ExitCode::from(Exit::Failed.code());
+            };
+            encoded.resize(size, 0);
+            let Ok(written) = STANDARD.encode_slice(self.body.as_slice(), encoded.as_mut_slice())
+            else {
+                return ExitCode::from(Exit::Failed.code());
+            };
+            (None, std::str::from_utf8(&encoded[..written]).ok())
+        };
+        let data = Data {
+            status: self.status,
+            body,
+            body_base64,
+            upstream_tls: self.classical_tls.then_some("not post-quantum"),
+        };
+        super::output::emit_private(
+            CommandResult::new(command, state, message, data),
+            json,
+            exit,
+            body.or(body_base64).unwrap_or_default(),
+            body_base64.is_some(),
+            self.status,
+            self.classical_tls,
+        )
+    }
 }
 
 /// Create one private local renewal identity and print only its public grant fields.
@@ -138,7 +225,7 @@ fn read_proof(path: &Path) -> io::Result<RenewalKey> {
 
 /// Renew and call over the selected mesh address. Request bodies come from stdin.
 #[cfg(feature = "remote")]
-fn request(matches: &ArgMatches) -> io::Result<Value> {
+fn request(matches: &ArgMatches) -> io::Result<ProxyReply> {
     use infraternal_plugin_secrets::{proxy_http::HttpsEndpoint, proxy_policy::Destination};
     use std::{
         io::IsTerminal as _,
@@ -230,18 +317,14 @@ fn request(matches: &ArgMatches) -> io::Result<Value> {
             target.cache(proof_file, &renewed.1);
             use_request(credential, body).await?
         };
-        let status = status.as_u16();
-        let mut output = match std::str::from_utf8(&body) {
-            Ok(text) => json!({"status":status,"body":text}),
-            Err(_) => json!({
-                "status":status,"body_base64":base64::engine::general_purpose::STANDARD.encode(&*body),
-            }),
-        };
         if classical_tls {
-            output["upstream_tls"] = json!("not post-quantum");
             eprintln!("The external service connection is not post-quantum.");
         }
-        Ok(output)
+        Ok(ProxyReply {
+            status: status.as_u16(),
+            body,
+            classical_tls,
+        })
     })
 }
 
