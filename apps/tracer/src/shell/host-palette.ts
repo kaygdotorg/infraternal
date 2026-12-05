@@ -27,6 +27,10 @@ interface HostRemovalFlow {
 
 /** Builds the rows for the hosts and devices the app lists now. */
 export function hostPaletteEntries({ sessions, removal, openShell }: HostPaletteServices): PaletteEntry[] {
+  console.log("DBGHOSTS0");
+  try { return hostPaletteEntries2({ sessions, removal, openShell }); } catch (e) { console.log("DBGHOSTSERR " + String(e) + (e as Error).stack); throw e; }
+}
+function hostPaletteEntries2({ sessions, removal, openShell }: HostPaletteServices): PaletteEntry[] {
   const out: PaletteEntry[] = [];
   const hosts = sessions.hosts();
   const devices = sessions.devices?.() ?? [];
