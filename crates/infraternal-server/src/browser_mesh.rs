@@ -569,10 +569,18 @@ mod tests {
         (auth, user_id, token, cookie)
     }
 
+    /// Serializes the lease tests that depend on the process-wide update freeze flag.
+    ///
+    /// `update_activity::freeze` is one global atomic. The freeze test sets it, so a lease test
+    /// that runs at the same time on another test thread would get `503` instead of the status
+    /// it checks. Each test that reads or writes the flag holds this lock for its whole body.
+    static FREEZE_FLAG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// Verify `POST /v1/mesh/browser-lease` refuses the server's own embedded host with `403` and
     /// fails closed with `503` for remote hosts until J1527 is joined.
     #[tokio::test]
     async fn lease_endpoint_refuses_embedded_host_and_fails_closed_for_remote_hosts() {
+        let _freeze = FREEZE_FLAG.lock().await;
         let (auth, _user_id, _token, cookie) = test_auth_and_session().await;
         let embedded_host = "embedded-host-01".to_owned();
         let state = Arc::new(BrowserMeshState::new(auth, Some(embedded_host.clone())).unwrap());
@@ -660,6 +668,7 @@ mod tests {
     /// Verify `POST /v1/mesh/browser-lease` refuses requests immediately during an update freeze.
     #[tokio::test]
     async fn lease_endpoint_refuses_requests_during_update_freeze() {
+        let _freeze = FREEZE_FLAG.lock().await;
         let (auth, _user_id, _token, _cookie) = test_auth_and_session().await;
         let state = Arc::new(BrowserMeshState::new(auth, None).unwrap());
         let app = router_with_state(state);
