@@ -1209,6 +1209,8 @@ def cut_direct(
         result["handoff"] = candidate_idle(topology, members, pingers[-1], replacement, candidate_stats)
     if case == "same-name-address" and result["first_reply_ms"] is not None:
         result["handoff"] = same_name_address(members, pingers[-1], replacement, candidate_stats, stop_saved)
+    if case == "one-way-dead-address" and result["first_reply_ms"] is not None:
+        result["handoff"] = one_way_dead_address(topology, members, pingers, targets, replacement)
     if case == "stalled-relay" and result["first_reply_ms"] is not None:
         result["handoff"] = stalled_relay(
             topology, members, pingers, targets, replacement, candidate_stats, control_saved,
@@ -1425,6 +1427,60 @@ def same_name_address(members, pinger, replacement, candidate_stats, stop_saved)
         time.sleep(0.02)
     return {"early_hosts": early_hosts, "delivered_while_old_live": delivered_while_old_live,
             "replacement_reply_ms": round(restored * 1000, 3) if restored is not None else None}
+
+
+def one_way_dead_address(topology, members, pingers, targets, replacement) -> dict:
+    """Keep a healthy relay carrier when one-way traffic meets a dead same-name address.
+
+    One side sends UDP and the other never answers, so the stall check sees outbound data
+    with no input. The list then names a new address for the same relay that nothing serves.
+    The carrier must stay and deliver every packet (#705 J1825 F2)."""
+    for pinger in pingers:
+        pinger.stop()
+    # sleep: let the last echo replies drain so only the one-way flow remains.
+    time.sleep(1.5)
+    receiver = """import json, socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind((sys.argv[1], 18231))
+s.settimeout(3)
+print("ready", flush=True)
+times = []
+while True:
+    try:
+        s.recv(64)
+        times.append(time.monotonic())
+    except TimeoutError:
+        break
+gaps = [round(b - a, 3) for a, b in zip(times, times[1:]) if b - a > 0.3]
+print(json.dumps({"received": len(times), "gaps": gaps}))
+"""
+    sender = """import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for sequence in range(int(sys.argv[2])):
+    s.sendto(str(sequence).encode(), (sys.argv[1], 18231))
+    # sleep: pace the one-way flow at 20 packets per second.
+    time.sleep(0.05)
+"""
+
+    def phase(count: int) -> dict:
+        with subprocess.Popen(
+            ["ip", "netns", "exec", topology.nodes["B"], "python3", "-c", receiver, targets[0]],
+            stdout=subprocess.PIPE, text=True,
+        ) as sink:
+            assert sink.stdout.readline().strip() == "ready"
+            ns(topology.nodes["A"], "python3", "-c", sender, targets[0], str(count))
+            out, _ = sink.communicate(timeout=10)
+        return {"sent": count, **json.loads(out)}
+
+    control = phase(100)
+    # Nothing listens on the next port: the replacement fixture holds only its own.
+    dead = {"relays": [{"name": RELAY_NAME, "port": replacement["relays"][0]["port"] + 1,
+                        "addresses": [SERVER_ADDRESS]}]}
+    accepted = [bool(member.call("mesh.relays", dead).get("accepted")) for member in members]
+    after = phase(300)
+    via = [next((pair.get("via") for pair in relay_status(node).get("relayed", [])), None)
+           for node in members]
+    return {"accepted": accepted, "control": control, "after_dead_list": after, "via": via}
 
 
 def stalled_relay(topology, members, pingers, targets, replacement, candidate_stats, control_saved) -> dict:
@@ -1910,8 +1966,8 @@ def run_relay_profile(
         replacement = None
         if direct_case in {"successful-handoff", "unproved-handoff", "restart-linked-handoff",
                            "restart-dead-saved-relay", "handoff-return-on-old", "candidate-idle",
-                           "same-name-address", "stalled-relay"}:
-            name = RELAY_NAME if direct_case in {"same-name-address", "stalled-relay"} else replacement_relay_name
+                           "same-name-address", "stalled-relay", "one-way-dead-address"}:
+            name = RELAY_NAME if direct_case in {"same-name-address", "stalled-relay", "one-way-dead-address"} else replacement_relay_name
             replacement_process, port = start_relay_fixture(
                 topology.node_pid["S"], relay_fixture, certificates["relays"][name], certificates["ca"],
                 drop_data=direct_case == "restart-linked-handoff",
@@ -2419,6 +2475,17 @@ def outer(args: argparse.Namespace) -> int:
                         for cut in cuts if (handoff := cut.get("handoff")))
             print(json.dumps({"trials": len(cuts), "same_name_moved": moved}))
             return int(moved != len(cuts))
+        if args.direct_case == "one-way-dead-address":
+            # Loopback namespaces drop nothing, so the carrier must deliver every packet and
+            # still be the pair's relay at the end.
+            kept = sum(handoff.get("accepted") == [True, True]
+                       and handoff["control"]["received"] == handoff["control"]["sent"]
+                       and handoff["after_dead_list"]["received"] == handoff["after_dead_list"]["sent"]
+                       and handoff.get("via") == [RELAY_NAME] * 2
+                       for cut in cuts if (handoff := cut.get("handoff")))
+            print(json.dumps({"trials": len(cuts), "one_way_carrier_kept": kept,
+                              "results": [cut.get("handoff") for cut in cuts]}))
+            return int(kept != len(cuts))
         if args.direct_case == "stalled-relay":
             moved = sum(handoff.get("old_alive") and handoff.get("dropped", 0) > 0
                         and handoff.get("candidate_links", 0) > 0
@@ -2534,7 +2601,7 @@ def main() -> None:
         "active-udp-cut", "established-tcp-cut", "unanswered-syn", "unreachable-replacement",
         "successful-handoff", "unproved-handoff", "restart-handoff", "restart-linked-handoff", "handoff-return-on-old",
         "port-only-tcp-cut", "cut-before-first-check", "warm-first-send", "restart-dead-saved-relay",
-        "candidate-idle", "same-name-address", "stalled-relay",
+        "candidate-idle", "same-name-address", "stalled-relay", "one-way-dead-address",
     ), help="select the traffic direction and coordinator availability for the direct-path proof")
     parser.add_argument("--skip-direct-idle", action="store_true", help="skip the 30 second idle baseline")
     parser.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)

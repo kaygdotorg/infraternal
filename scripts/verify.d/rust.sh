@@ -81,7 +81,7 @@ verify_mesh_carriers() (
         --example coordinator_fixture --example relay_fixture || return
     for engine in kernel gotatun; do
         for case in restart-linked-handoff restart-dead-saved-relay candidate-idle \
-            successful-handoff unproved-handoff stalled-relay; do
+            successful-handoff unproved-handoff stalled-relay one-way-dead-address; do
             INFRATERNAL_MESH_ENGINE="$engine" python3 scripts/mesh_nat_censorship_proof.py \
                 --model relay --scenario full-cone-both --direct-cuts 1 --direct-case "$case" \
                 --skip-direct-idle --scratch "$scratch/$engine" \
