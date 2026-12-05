@@ -206,6 +206,10 @@ output  {"session_id": uuid, "permission": hex, "expires_at": u64,
 - The checks are those of a terminal open on the server path: the signed-in
   session is live, the person owns the host, the host is not revoked or being
   upgraded, and the login grant is computed fresh (D235).
+- Before the direct lane is enabled, send new opens with no known execution
+  account through the server path, even for an any-account grant. That path
+  records the account the node chose so a later rule can name it. The provisional
+  direct lane still allows any-account opens without a name.
 - Refused when the host has no mesh address or no direct route; the client then
   uses the server path.
 - `expires_at` is at most 900 seconds ahead, and never later than the sign-in

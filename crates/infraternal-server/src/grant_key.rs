@@ -127,10 +127,21 @@ impl GrantKeys {
         })
     }
 
+    /// Prepare grant-key rotation only when the direct lane is enabled.
+    /// The check comes before loading the retained key or preparing a timer.
+    pub(crate) fn rotation_task(
+        &self,
+        enabled: bool,
+        rotation: server_leaf::Rotation,
+        roots: Vec<X509>,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static + use<>> {
+        enabled.then(|| self.keep(rotation, roots))
+    }
+
     /// The task that keeps this handle supplied with a fresh grant key for as
     /// long as it runs, using `rotation`'s CA source and directory. The retained
     /// key serves at once, so a locked server signs after a restart.
-    pub(crate) fn keep(
+    fn keep(
         &self,
         rotation: server_leaf::Rotation,
         roots: Vec<X509>,

@@ -604,13 +604,13 @@ async fn remote_router(
         .await
         .map_err(ServerError::Listener)?;
         if let Some(rotation) = rotation {
-            // The grant key that signs node permissions rotates beside the leaf
-            // while the listeners live (D416).
-            listeners.keep_task(
-                hosts
-                    .grant_keys()
-                    .keep(rotation.clone(), remote.roots.clone()),
-            );
+            if let Some(task) = hosts.grant_keys().rotation_task(
+                infraternal_plugin_api::direct_lane_enabled(),
+                rotation.clone(),
+                remote.roots.clone(),
+            ) {
+                listeners.keep_task(task);
+            }
             listeners.rotate_server_leaf(rotation, identity.certificate);
         }
         // The server's node serves the relay role when asked to (D402 Q4); the task lives

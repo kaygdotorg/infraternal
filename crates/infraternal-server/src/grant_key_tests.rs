@@ -89,6 +89,22 @@ fn unlocked(material: &CaMaterial) -> Arc<MemoryCaSource> {
     source
 }
 
+/// A disabled lane starts no task even when the CA could issue a grant key.
+#[test]
+fn a_disabled_direct_lane_has_no_grant_key_rotation_task() {
+    let directory = Directory::new();
+    let material = crate::ca::tests::test_material();
+    let keys = GrantKeys::default();
+    assert!(
+        keys.rotation_task(
+            false,
+            rotation(unlocked(&material), &directory),
+            vec![material.issuer().clone()],
+        )
+        .is_none()
+    );
+}
+
 /// An unlocked CA issues a grant key whose permissions a node accepts; after a
 /// restart with a locked CA the saved key signs at once (D168).
 #[tokio::test]
