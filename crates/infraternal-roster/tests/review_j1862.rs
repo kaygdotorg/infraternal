@@ -419,3 +419,27 @@ fn second_keeper_instance_is_refused() {
     );
     assert_eq!(keeper.view().policy(&policy_id).unwrap().uses, 1);
 }
+
+/// F7: genesis is hashed and compared with its pin before the body is
+/// decoded, so a body that would not even decode is refused as a pin
+/// mismatch, and the real genesis still verifies.
+#[test]
+fn genesis_pin_is_checked_before_decoding() {
+    let fx = Fixture::new();
+    // The delegation count follows the header, the 8-byte time, the admin
+    // count and the fixture's one admin record.
+    let at = infraternal_roster::object::HEADER_BYTES
+        + 8
+        + 2
+        + infraternal_roster::limits::ADMIN_RECORD_BYTES;
+    let mut broken = fx.genesis.clone();
+    broken[at..at + 2].copy_from_slice(&u16::MAX.to_be_bytes());
+    assert_eq!(
+        infraternal_roster::Verifier::from_genesis(&broken, &fx.pin).unwrap_err(),
+        infraternal_roster::RosterError::PinMismatch
+    );
+    assert!(infraternal_roster::Verifier::from_genesis(&fx.genesis, &fx.pin).is_ok());
+    // Too short to hold the signatures it announces.
+    let short = &fx.genesis[..infraternal_roster::object::HEADER_BYTES + 10];
+    assert!(infraternal_roster::Verifier::from_genesis(short, &fx.pin).is_err());
+}

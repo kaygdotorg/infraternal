@@ -569,12 +569,28 @@ impl Genesis {
         if header.deployment != pin.deployment {
             return Err(RosterError::PinMismatch);
         }
-        let mut state = RosterState::read_body(&mut r, header.deployment, 0, Digest::ZERO)?;
-        let signed_len = bytes.len() - r.remaining();
+        // Hash before decoding (#763 F7): a genesis that does not match the
+        // pin costs one SHA-512 pass, not a full decode and index build.
+        // The body ends where the signatures start: one per admin plus the
+        // keeper's, and the admin count sits at a fixed offset (after the
+        // header and the 8-byte last-accepted time).
+        let admin_count = bytes
+            .get(HEADER_BYTES + 8..HEADER_BYTES + 10)
+            .map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))
+            .ok_or(DecodeError::Truncated)?;
+        let signed_len = bytes
+            .len()
+            .checked_sub((admin_count + 1) * SIGNATURE_BYTES)
+            .filter(|&len| len >= HEADER_BYTES + 10)
+            .ok_or(DecodeError::Truncated)?;
         let digest = Digest::of(domains::GENESIS, &[&bytes[..signed_len]]);
         if digest != pin.digest {
             return Err(RosterError::PinMismatch);
         }
+        let mut body = Reader::new(&bytes[HEADER_BYTES..signed_len]);
+        let mut state = RosterState::read_body(&mut body, header.deployment, 0, Digest::ZERO)?;
+        body.finish()?;
+        let mut r = Reader::new(&bytes[signed_len..]);
         let mut admin_sigs = Vec::with_capacity(state.admins.len());
         for _ in 0..state.admins.len() {
             admin_sigs.push(RawSignature::read(&mut r)?);

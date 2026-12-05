@@ -42,11 +42,13 @@ fn genesis_needs_its_exact_pin() {
         Err(RosterError::Signature(_))
     ));
 
+    // A trailing byte moves where the signatures start, so the signed
+    // part no longer hashes to the pin (the pin is checked first).
     let mut trailing = fx.genesis.clone();
     trailing.push(0);
     assert_eq!(
         Verifier::from_genesis(&trailing, &fx.pin).unwrap_err(),
-        RosterError::Decode(DecodeError::TrailingBytes)
+        RosterError::PinMismatch
     );
 }
 
