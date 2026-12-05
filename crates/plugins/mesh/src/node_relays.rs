@@ -513,7 +513,22 @@ impl RelayManager {
         if state.pending_relays.as_deref() == Some(relays)
             && state.dns_status == DnsStatus::Refreshing
         {
-            return Ok(true);
+            // A fresh activation is evidence that the old resolver snapshot may be stale.
+            // Advance the epoch so that snapshot cannot finish this intent, then coalesce
+            // one replacement job behind the worker. This retry has no timer or idle wake.
+            state.dns_generation = state.dns_generation.wrapping_add(1);
+            let generation = state.dns_generation;
+            drop(state);
+            return match refresh_dns().into() {
+                DnsRefresh::Ready(result) => self.finish_dns(generation, result),
+                DnsRefresh::Blocking(refresh) => {
+                    self.queue_dns(DnsJob {
+                        generation,
+                        refresh,
+                    });
+                    Ok(true)
+                }
+            };
         }
         if state.relays == relays && state.pending_relays.is_none() {
             return Ok(true);
@@ -1645,6 +1660,50 @@ mod tests {
             !manager.has_relays(),
             "an older DNS result cannot revive a withdrawn path"
         );
+    }
+
+    /// A same-list activation during DNS refresh schedules one current-epoch retry.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    #[test]
+    fn j1816_same_list_activation_retries_after_blocked_refresh() {
+        let _guard = lock(&crate::node_actions::RELAY_DNS_TEST_LOCK);
+        let (manager, list) = dns_review_fixture();
+        let (first_started, first_running) = std::sync::mpsc::channel();
+        let (release_first, first_waiting) = std::sync::mpsc::channel::<()>();
+        let (retry_started, retry_running) = std::sync::mpsc::channel();
+        let retry_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_retry = retry_count.clone();
+
+        assert!(
+            manager
+                .set_list(&list, None, || DnsRefresh::Blocking(Box::new(move || {
+                    first_started.send(()).expect("signal first refresh");
+                    first_waiting.recv().expect("release first refresh");
+                    Ok(false)
+                })))
+                .accepted
+        );
+        first_running
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first DNS refresh starts");
+
+        assert!(manager.activate_pending(|| {
+            DnsRefresh::Blocking(Box::new(move || {
+                count_retry.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                retry_started.send(()).expect("signal DNS retry");
+                Ok(true)
+            }))
+        }));
+        release_first.send(()).expect("finish stale DNS snapshot");
+
+        let retry_result = retry_running.recv_timeout(Duration::from_secs(5));
+        assert_eq!(
+            retry_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "expected 1 retry, got {}",
+            retry_count.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        retry_result.expect("current DNS retry starts after the stale snapshot");
     }
 
     /// A mixed list with one protected name and one authenticated listed UDP address.
