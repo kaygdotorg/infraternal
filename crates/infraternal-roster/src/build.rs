@@ -130,8 +130,19 @@ impl GenesisBuilder {
         if self.state.delegations.len() > crate::limits::MAX_DELEGATIONS {
             return Err(RosterError::OverLimit("delegations"));
         }
+        // The indexes collapse duplicates, so a count mismatch means two
+        // records shared an installation ID, identity key or WireGuard key.
         if self.state.by_identity.len() != self.state.machines.len() {
             return Err(RosterError::Refused("duplicate machine identity key"));
+        }
+        let with_wireguard = self
+            .state
+            .machines
+            .values()
+            .filter(|m| m.wireguard_key.is_some())
+            .count();
+        if self.state.by_wireguard.len() != with_wireguard {
+            return Err(RosterError::Refused("duplicate WireGuard key"));
         }
         for machine in self.state.machines.values() {
             machine.check_fields()?;
