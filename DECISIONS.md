@@ -3780,6 +3780,20 @@ access (#341 B19).
      *Pointer (2026-12-01, #691):* D418 supersedes the canvas layout saving
      model here: Workspaces save automatically, and layouts and Workspaces
      are saved on the coordinators end-to-end encrypted.
+     - **Amendment (owner, 2026-12-05, #769):** "our app (and sub apps)
+       must work offline fully as far as it makes sense" and "read
+       everything offline, queue safe edits". The app opens offline with
+       the last layout and the cached lists, without a local unlock, kept
+       on the device encrypted and erased at sign-out. Unsent edits that
+       have no security effect (layouts and Workspaces, Secrets items,
+       dismissing Inbox reports, renaming a machine) are queued on the
+       device, encrypted, and shown as "not sent yet", never "saved".
+       Nothing with a security effect or a passkey tap is queued. Terminal
+       screens are never written to disk. This replaces "Opening the app
+       offline shows 'Connect to load your layout'" and "no layout edits in
+       browser storage" above. Secrets unlock offline after a restart only
+       with a passkey tap on the device (recovery key as fallback), after a
+       real-device airplane-mode proof (owner "agreed"; D419 stands).
 313. **Mesh direct paths and relays: grill round 1 (owner, 2026-10-30, #220;
      extends D163, D176, D185, D196, D197, D201):** answers to the #220 design
      questions Q1–Q7; Q8 (port mapping and connection checklist code) waits
