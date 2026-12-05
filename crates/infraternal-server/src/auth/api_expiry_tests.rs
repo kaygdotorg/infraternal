@@ -494,3 +494,22 @@ async fn an_explicit_idle_limit_slides_only_on_allowed_use() {
         Err(Error::Denied)
     ));
 }
+
+/// A key with both dates set to forever remains usable beyond the server's idle setting.
+#[tokio::test]
+async fn both_expiry_clocks_can_be_disabled() {
+    let f = fixture().await;
+    let token = key(&f).await;
+    sqlx::query("UPDATE api_keys SET inactivity_seconds=0,expires_at=? WHERE token_hash=?")
+        .bind(i64::MAX)
+        .bind(hash(&token))
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    f.auth.set_test_http_time(NOW + 400 * 86_400);
+    assert_eq!(
+        f.auth.api_authorize(&token, "hosts:read").await.unwrap(),
+        f.user
+    );
+    assert_eq!(expiry(&f.auth, &token).await, i64::MAX);
+}

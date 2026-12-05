@@ -51,6 +51,10 @@ const MAX_RECORD_BYTES: usize = infraternal_roster::limits::MACHINE_RECORD_MIN_B
     + 16
     + 16 * infraternal_roster::limits::MAX_TAGS;
 
+/// Allow several authenticated bursts to wait for the single writer. Unrecognized keys never
+/// reserve a slot. Only a caller that holds the app database writer starts blocking keeper I/O.
+const PENDING_KEEPER_REQUESTS: usize = 32;
+
 /// Typed creation input from the trusted admin device after its settings-specific passkey tap.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,7 +164,7 @@ impl JoinKeys {
     fn new(keeper: Keeper) -> Self {
         Self {
             keeper: Arc::new(Mutex::new(keeper)),
-            work: Arc::new(Semaphore::new(1)),
+            work: Arc::new(Semaphore::new(PENDING_KEEPER_REQUESTS)),
         }
     }
 }
@@ -846,12 +850,8 @@ mod tests {
         };
         let (a, b) = tokio::join!(send(&first), send(&second));
         let (winner, loser, receipt) = match (a, b) {
-            (Ok(a), Err(ClaimRefusal::Exhausted | ClaimRefusal::Throttled(_))) => {
-                (&first, &second, a)
-            }
-            (Err(ClaimRefusal::Exhausted | ClaimRefusal::Throttled(_)), Ok(b)) => {
-                (&second, &first, b)
-            }
+            (Ok(a), Err(ClaimRefusal::Exhausted)) => (&first, &second, a),
+            (Err(ClaimRefusal::Exhausted), Ok(b)) => (&second, &first, b),
             _ => panic!("exactly one machine must be admitted"),
         };
         let retry = send(winner).await.ok().unwrap();
