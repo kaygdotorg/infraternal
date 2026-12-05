@@ -1019,6 +1019,71 @@ pub mod tests {
         );
     }
 
+    /// Offer only X25519 with valid trust and the identity state required by the ALPN.
+    fn classical_client(ca: &Identity, identity: Option<&Identity>, alpn: &[u8]) -> ClientConfig {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider
+            .kx_groups
+            .retain(|group| group.name() == rustls::NamedGroup::X25519);
+        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots_der(std::slice::from_ref(&ca.certificate)).unwrap());
+        let mut config = match identity {
+            Some(identity) => {
+                builder.with_client_cert_resolver(certified_identity(identity).unwrap())
+            }
+            None => builder.with_no_client_auth(),
+        };
+        config.alpn_protocols = vec![alpn.to_vec()];
+        Arc::new(config)
+    }
+
+    /// Private TCP rejects an otherwise trusted client at key exchange.
+    #[tokio::test]
+    async fn private_tls_refuses_classical_only_client() {
+        let ca = root();
+        let identity = leaf(&ca, false);
+        let client = classical_client(&ca, Some(&identity), PROTOCOL);
+        let server = server_config(&leaf(&ca, true), &[ca.certificate]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (dial, accepted) = tokio::join!(dial(address, "localhost", &client), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            accept(socket, &server).await
+        });
+        assert!(dial.is_err());
+        assert_eq!(
+            accepted
+                .err()
+                .expect("classical client was accepted")
+                .to_string(),
+            tls_hybrid::required().to_string()
+        );
+    }
+
+    /// Recovery rejects a classical-only client even when it may omit its certificate.
+    #[tokio::test]
+    async fn recovery_tls_refuses_classical_only_client() {
+        let ca = root();
+        let client = classical_client(&ca, None, RECOVERY_PROTOCOL);
+        let server = recovery_server_config(&leaf(&ca, true), &[ca.certificate]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (dial, accepted) = tokio::join!(dial_recovery(address, "localhost", &client), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            accept_recovery_aware(socket, &server).await
+        });
+        assert!(dial.is_err());
+        assert_eq!(
+            accepted
+                .err()
+                .expect("classical client was accepted")
+                .to_string(),
+            tls_hybrid::required().to_string()
+        );
+    }
+
     /// No application traffic is required for the kernel to retire a vanished
     /// server. Exercise the real socket, rather than transport configuration data.
     #[cfg(all(feature = "agent", target_os = "linux"))]
