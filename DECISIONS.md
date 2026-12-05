@@ -6534,6 +6534,13 @@ access (#341 B19).
        with a wrong clock could extend old rules); auditing every renewal
        (noise without new information); copying buffers out and wiping only
        our copies (the libraries' own buffers would keep plaintext).
+     - **Amendment (owner, 2026-12-05, #609):** the proxy may open DNS, TCP
+       and TLS to the service while the admission audit row is being synced;
+       no key or request bytes leave before the row is durable. When a call
+       fails after the service may already have run it, the CLI says the
+       outcome is unknown and warns against retrying blindly (exact words
+       through a short grill, D452). Copies of received plaintext made while
+       sending (write buffers, forwarded headers) are wiped too.
 
 451. **Release train and first-owner setup wording (owner, 2026-12-05):**
      - Production gets dev "as often as necessary after a test walk": each
@@ -6575,6 +6582,19 @@ access (#341 B19).
        rule). Reports are kept 90 days; limits are 1.5 MB per picture,
        2 minutes of voice and 4 MB per report. Sending needs no passkey tap.
      - The report surfaces follow D452: grill and mockup first.
+     - **Report screens (owner, 2026-12-05):** started from search, the
+       version pill, a desktop shortcut and a "Report a problem" row in the
+       phone's account sheet (no permanent button, as in D281). The report
+       opens as "just another foregrounded window with the feedback reports,
+       which is full-screened": a window kind of its own, maximised and in
+       front. Voice is tap to start, tap to stop, with editable text live.
+       One review step shows exactly what leaves; the private project copy
+       is off by default. The server owner can mark a report Seen or Fixed
+       and write one reply, which the sender sees in their history.
+     - **Tokenizer (owner, 2026-12-05):** moonshine-tiny's tokenizer, which is
+       the Llama 1/2 tokenizer labelled MIT by Moonshine, is accepted under
+       that MIT label and served from the person's own server, with a note
+       in the third-party notices (#773).
      - **Rejected:** public GitHub Discussions for reports with pictures and
        voice; picture-only first; a browser speech API (Chrome sends audio
        to a vendor by default).
@@ -6587,3 +6607,30 @@ access (#341 B19).
      get the glass without the bend. Rejected: the page-copy path in Safari
      (1.52% late frames against 0.75% without glass) and Chromium-only for
      good.
+     - **Amendment (owner, 2026-12-05): blur follows the system's Clear look.**
+       Under Liquid glass the blur matches the system's Clear setting (about
+       4 px), so text behind a bar stays a faint ghost: "Match SwiftUI: ~4
+       px, text stays a faint ghost". The owner keeps the system slider on
+       Clear. This replaces the TASTE row "Glass shows colour, never
+       legible text" for Liquid surfaces only; plain glass keeps it.
+     - **Real or nothing (owner, 2026-12-05):** "if liquid glass on the web
+       is not real, real like apple's liquid glass on their devices with
+       refractions, light bending, etc, we might drop it." Liquid glass ships
+       only if it refracts and bends light where the person uses it (the
+       iPhone app is Safari), at 120 fps. If the WebGL2 measurement fails,
+       the orchestrator brings the owner the choice to drop the Liquid option.
+
+455. **Secrets item fields (owner, 2026-12-05):**
+     - **Custom fields.** Any item can add fields of any type: text, hidden,
+       URL, email, phone, one-time code (live, with a countdown ring), date,
+       note and file, reordered by drag.
+     - **Show large.** Every field's menu has "Show large": full screen,
+       monospace, one character per cell with its position number, and
+       digits, letters and symbols in different colours. Hidden fields need
+       a reveal first.
+     - **Show as QR.** Next to it, "Show as QR" makes a QR code on the device
+       when asked. Hidden fields only after a reveal; the code hides when the
+       app loses focus.
+     - These surfaces follow D452: grill and mockup first.
+     - **Rejected:** fixed templates only; a bigger font in place; a QR code
+       always visible on the item page (it shows secrets to any camera).
