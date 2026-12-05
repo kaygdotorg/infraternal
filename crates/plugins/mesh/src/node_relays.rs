@@ -1599,6 +1599,9 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
                 None => paths,
             })
             .map(|paths| {
+                if !locked.saved_relays.is_empty() && locked.saved_relays != relays {
+                    paths.prove_startup_replacement();
+                }
                 locked.resolved_relays = relays;
                 locked.paths = Some(Paths {
                     running: Arc::new(paths),
@@ -2057,6 +2060,28 @@ mod tests {
         assert_eq!(label(NodeId(7)), label(NodeId(7)));
         assert_ne!(label(NodeId(7)), label(NodeId(8)));
         assert_eq!(label(NodeId(1)).0[15], 1);
+    }
+
+    /// A replay starts no timer until a pair is recovering. Only that attempt gets a deadline.
+    #[test]
+    fn a_startup_replay_waits_for_recovery_and_arms_once() {
+        let mut state = State {
+            startup_replacement: Some(StartupReplacement {
+                relays: Vec::new(),
+                offer_at: None,
+            }),
+            ..State::default()
+        };
+        assert!(state.arm_startup_replacement().is_none());
+        state
+            .recovery
+            .insert(NodeId(1), Recovery::new(1, Reason::RecoveryRace, true));
+        let before = Instant::now();
+        let deadline = state
+            .arm_startup_replacement()
+            .expect("active race arms the trial");
+        assert!(deadline.duration_since(before) >= Duration::from_millis(500));
+        assert!(state.arm_startup_replacement().is_none());
     }
 
     /// An expired race does no idle work. The next app packet can reopen the attempt.

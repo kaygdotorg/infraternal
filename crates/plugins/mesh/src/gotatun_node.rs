@@ -305,6 +305,9 @@ enum WorkerCommand {
         reply: sync::SyncSender<io::Result<()>>,
     },
     Counters(sync::SyncSender<io::Result<CounterMap>>),
+    /// Read a peer's authenticated receive address instead of its configured send address.
+    #[cfg(feature = "relay")]
+    ConfirmedEndpoint(PublicKey, sync::SyncSender<Option<SocketAddr>>),
     /// Return installed identities outside the next snapshot, including rotation aliases.
     RetiredPeerKeys {
         /// All identities the next snapshot still knows, whether admitted or denied.
@@ -666,6 +669,16 @@ impl Engine {
             .send(WorkerCommand::Counters(reply))
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         result.recv().map_err(|_| io::ErrorKind::BrokenPipe)?
+    }
+
+    /// Return the authenticated receive source for the peer's stable route key.
+    #[cfg(feature = "relay")]
+    pub(crate) fn confirmed_endpoint(&self, key: PublicKey) -> Option<SocketAddr> {
+        let (reply, result) = sync::sync_channel(1);
+        self.commands
+            .send(WorkerCommand::ConfirmedEndpoint(key, reply))
+            .ok()?;
+        result.recv().ok().flatten()
     }
 
     /// Return only installed identities absent from the next snapshot.
@@ -1120,6 +1133,10 @@ async fn run_worker(
                 }
                 Some(WorkerCommand::Counters(reply)) => {
                     let _ = reply.send(state.counters().await);
+                }
+                #[cfg(feature = "relay")]
+                Some(WorkerCommand::ConfirmedEndpoint(key, reply)) => {
+                    let _ = reply.send(state.live_peer_endpoint_snapshot().await.get(&key).copied().flatten());
                 }
                 #[cfg(feature = "relay")]
                 Some(WorkerCommand::PrepareHandshake { key, endpoint, reply }) => {

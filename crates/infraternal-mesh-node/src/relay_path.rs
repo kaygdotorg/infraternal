@@ -491,6 +491,15 @@ mod slots;
 #[path = "relay_path_handoff.rs"]
 mod handoff;
 
+/// Close a stalled registration before dialing a newly advertised address.
+#[path = "relay_path_rotation.rs"]
+mod rotation;
+pub use rotation::AddressRotation;
+
+/// A private loopback source records which carrier delivered authenticated data.
+#[path = "relay_path_ingress.rs"]
+mod ingress;
+
 /// Holds a connected relay session and the peer links that use it.
 struct Live {
     /// Relay slot that owns this connection.
@@ -588,6 +597,8 @@ struct Peer {
     restore: Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
     /// Connected loopback socket for receiving engine traffic and injecting relay traffic.
     socket: Arc<ShimSocket>,
+    /// Optional receive source for a candidate, distinct from the configured send endpoint.
+    ingress: Mutex<ingress::Sources>,
     state: Mutex<PeerState>,
     /// Serializes MTU route writes and invalidates results from an older selected path.
     route_mtu_generation: Mutex<u64>,
@@ -674,6 +685,7 @@ impl Peer {
         };
         // A settle task that still sleeps must not send into the closed loopback socket.
         *write(&self.active) = None;
+        *lock(&self.ingress) = ingress::Sources::default();
         self.end_proof();
         self.writes.close().await;
         requested
@@ -1437,6 +1449,8 @@ struct Shared {
     stage_traffic: connection::StageTraffic,
     /// Wakes after a peer starts carrying data or releases a slot.
     slot_changed: tokio::sync::Notify,
+    /// An expired staged driver waits here until a peer changes its published carrier.
+    usage_changed: watch::Sender<()>,
     live: Vec<RwLock<Option<Arc<Live>>>>,
     peers: RwLock<HashMap<HostId, Arc<Peer>>>,
     events: mpsc::Sender<Event>,
@@ -1874,6 +1888,7 @@ impl RelayPaths {
             proved_revision: Mutex::new(None),
             stage_traffic: connection::StageTraffic::default(),
             slot_changed: tokio::sync::Notify::new(),
+            usage_changed: watch::channel(()).0,
             peers: RwLock::new(HashMap::new()),
             events,
             counters: Counters::default(),
@@ -2074,6 +2089,7 @@ impl RelayPaths {
             use_direct: Mutex::new(use_direct),
             restore,
             socket,
+            ingress: Mutex::default(),
             route_mtu_generation: Mutex::new(0),
             state: Mutex::new(state),
             active: RwLock::new(None),
@@ -2089,7 +2105,11 @@ impl RelayPaths {
             proof: Mutex::default(),
         });
         write(&self.shared.peers).insert(peer, shim.clone());
-        let task = tokio::spawn(outbound(self.shared.clone(), shim.clone()));
+        let task = tokio::spawn(outbound(
+            self.shared.clone(),
+            Arc::downgrade(&shim),
+            shim.socket.clone(),
+        ));
         lock(&self.shims).insert(peer, task);
         if standby {
             if let Some(probes) = self.shared.probes.get() {
@@ -2246,6 +2266,7 @@ impl RelayPaths {
             return;
         };
         let requested = shim.retire().await;
+        self.shared.usage_changed.send_modify(|()| {});
         carry::forget(&self.shared, peer);
         if let Some(task) = lock(&self.shims).remove(&peer) {
             task.abort();
@@ -2614,15 +2635,18 @@ fn emit(shared: &Shared, event: Event) {
 }
 
 /// Kernel ciphertext for one peer, out through its active link.
-async fn outbound(shared: Arc<Shared>, peer: Arc<Peer>) {
+async fn outbound(shared: Arc<Shared>, peer: std::sync::Weak<Peer>, socket: Arc<ShimSocket>) {
     loop {
-        if peer.socket.readable().await.is_err() {
+        if socket.readable().await.is_err() {
             return;
         }
+        let Some(peer) = peer.upgrade() else {
+            return;
+        };
         let mut buffer = BytesMut::with_capacity(wire::HEADER + PACKET);
         buffer.put_u32(0);
         // Read readiness can go stale, and a refused send can surface on this receive.
-        if peer.socket.try_recv(&mut buffer).is_err() {
+        if socket.try_recv(&mut buffer).is_err() {
             continue;
         }
         // Only real tunnel data may wake a staged carrier.
@@ -2758,7 +2782,13 @@ async fn inbound(shared: Arc<Shared>, live: Arc<Live>) {
             continue;
         }
         // A full loopback buffer drops the packet, as a congested path would.
-        if peer.socket.try_send(payload).is_ok() {
+        let incoming = ingress::source(&shared, &peer, &live, id, payload);
+        if incoming
+            .as_deref()
+            .unwrap_or(&peer.socket)
+            .try_send(payload)
+            .is_ok()
+        {
             shared.counters.received.fetch_add(1, Ordering::Relaxed);
         } else {
             #[cfg(feature = "test-support")]
@@ -3465,6 +3495,7 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
             }
         }
     }
+    shared.usage_changed.send_modify(|()| {});
     // Prepare the endpoint only after the relay is active. Existing sessions are
     // retained with an endpoint-only update; incomplete handshakes are reset on
     // both ends, which then start the replacement session after settling.

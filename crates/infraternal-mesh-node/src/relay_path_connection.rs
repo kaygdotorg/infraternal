@@ -291,16 +291,7 @@ async fn dial_target(
     deadline: Duration,
     try_udp: bool,
 ) -> Option<(Connected, slots::Target)> {
-    let next = read(&shared.desired)
-        .iter()
-        .find(|entry| entry.name == target.spec.name)
-        .and_then(|entry| entry.address)
-        .filter(|address| {
-            target
-                .spec
-                .address
-                .is_some_and(|current| current != *address)
-        });
+    let next = super::rotation::newer_address(shared, &target.spec);
     if let Some(address) = next {
         let mut preferred = target.clone();
         preferred.spec.address = Some(address);
@@ -446,24 +437,38 @@ async fn receive_notices(shared: &Arc<Shared>, live: &Live, mut notices: Session
     }
 }
 
-/// Drop a candidate that never carried a pair. The driver then parks on traffic.
+/// Drop an unselected candidate after the trial window. The driver then parks on traffic.
 async fn unused_stage(shared: &Shared, live: &Live) {
     if live.target.staged {
-        // sleep: allow link setup and its single delivery proof before parking the carrier.
-        tokio::time::sleep(STAGED_WINDOW).await;
-        let staged = shared
-            .target(live.index)
-            .is_some_and(|target| target.staged);
-        let serves_pair = read(&shared.peers).values().any(|peer| {
-            lock(&peer.state)
-                .active
-                .is_some_and(|(slot, _)| slot == live.index)
-        });
-        if staged && !serves_pair {
-            return;
-        }
+        wait_for_unused_stage(shared.usage_changed.subscribe(), || {
+            shared
+                .target(live.index)
+                .filter(|target| target.staged)
+                .map(|_| {
+                    read(&shared.peers).values().any(|peer| {
+                        read(&peer.active)
+                            .as_ref()
+                            .is_some_and(|(carrier, _)| std::ptr::eq(carrier.as_ref(), live))
+                    })
+                })
+        })
+        .await;
+        return;
     }
     pending::<()>().await;
+}
+
+/// After the one-shot trial window, a staged connection wakes only on a carrier change.
+async fn wait_for_unused_stage(mut usage: watch::Receiver<()>, current: impl Fn() -> Option<bool>) {
+    // sleep: allow link setup and its single delivery proof before parking the carrier.
+    tokio::time::sleep(STAGED_WINDOW).await;
+    loop {
+        match current() {
+            Some(false) => return,
+            Some(true) if usage.changed().await.is_ok() => {}
+            _ => pending::<()>().await,
+        }
+    }
 }
 
 /// Serve one relay connection until its control stream closes, watching path MTU changes too.
@@ -526,6 +531,23 @@ mod tests {
     //! Registration ownership lasts through the carrier's lifetime.
 
     use super::*;
+
+    /// A candidate used at its deadline parks when its last pair leaves it.
+    #[tokio::test(start_paused = true)]
+    async fn stage_parks_after_its_late_last_pair_leaves() {
+        let (usage, changes) = watch::channel(());
+        let used = std::sync::atomic::AtomicBool::new(true);
+        let check = wait_for_unused_stage(changes, || Some(used.load(Ordering::Relaxed)));
+        tokio::pin!(check);
+        assert!(
+            tokio::time::timeout(STAGED_WINDOW + BACKOFF, &mut check)
+                .await
+                .is_err()
+        );
+        used.store(false, Ordering::Relaxed);
+        usage.send_modify(|()| {});
+        assert!(tokio::time::timeout(BACKOFF, check).await.is_ok());
+    }
 
     /// A second slot cannot dial the same HTTPS relay while the live owner holds it.
     #[tokio::test]

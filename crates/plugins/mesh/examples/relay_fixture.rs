@@ -151,6 +151,10 @@ async fn relay() {
     }
     say(json!({"event": "ready", "address": relay.local_addr().unwrap()}));
     while let Some(line) = input.recv().await {
+        if line.trim() == "drop-payload" {
+            relay.drop_tunnel_data_for_test();
+            say(json!({"event": "payload-stopped"}));
+        }
         if line.trim() == "stats" {
             let stats = relay.stats();
             say(json!({

@@ -13,6 +13,7 @@ use crate::{
 use infraternal_mesh_node::{
     candidate_walks::active_peer_key,
     direct_probe::{PING, PONG, canonical, challenge, frame, parse},
+    relay_path::AddressRotation,
     relay_wake::{allowed_peer, pair_selector},
 };
 use std::{
@@ -127,14 +128,12 @@ struct Sample {
 
 impl Sample {
     /// A recent session supplies prior path evidence even when its application was idle.
-    fn warm_session(&self) -> bool {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .is_ok_and(|now| {
-                now.as_secs()
-                    .checked_sub(self.handshake_secs)
-                    .is_some_and(|age| age < SESSION_WARM_SECS)
-            })
+    fn warm_session(&self, now: SystemTime) -> bool {
+        now.duration_since(UNIX_EPOCH).is_ok_and(|now| {
+            now.as_secs()
+                .checked_sub(self.handshake_secs)
+                .is_some_and(|age| age < SESSION_WARM_SECS)
+        })
     }
 }
 
@@ -163,6 +162,7 @@ async fn watch(
     config_revision: Arc<AtomicU64>,
 ) {
     let mut pending = BTreeMap::<NodeId, Pending>::new();
+    let mut rotations = BTreeMap::<NodeId, (Instant, AddressRotation)>::new();
     let mut seen = BTreeMap::<NodeId, Seen>::new();
     let mut inbound = BTreeMap::<NodeId, Instant>::new();
     let mut revision = config_revision.load(Ordering::Acquire);
@@ -176,9 +176,14 @@ async fn watch(
             seen.clear();
             inbound.clear();
             pending.clear();
+            rotations.clear();
             revision = current;
         }
-        let deadline = pending.values().map(|entry| entry.until).min();
+        let deadline = pending
+            .values()
+            .map(|entry| entry.until)
+            .chain(rotations.values().map(|(until, _)| *until))
+            .min();
         tokio::select! {
             sample = direct_activity::next(&activity, &mut scratch), if sampling => {
                 let samples = match sample {
@@ -197,6 +202,8 @@ async fn watch(
                     let node = match sample {
                         direct_activity::Sample::Sent(node) => node,
                         direct_activity::Sample::Received(node) => {
+                            rotations.remove(&node);
+                            confirm_replacement_input(&owner, &state, node);
                             if lock(&state).schedule.pairs.get(&node)
                                 .is_some_and(|pair| pair.relayed.is_none()) {
                                 inbound.insert(node, Instant::now());
@@ -204,6 +211,12 @@ async fn watch(
                             continue;
                         }
                     };
+                    if rotations.len() < OUTSTANDING
+                        && let std::collections::btree_map::Entry::Vacant(entry) = rotations.entry(node)
+                        && let Some(rotation) = address_rotation(&state, node)
+                    {
+                        entry.insert((Instant::now() + CHECK_TIME, rotation));
+                    }
                     if retry_on_traffic(&owner, &state, node) {
                         continue;
                     }
@@ -264,6 +277,15 @@ async fn watch(
                 }
             } => {
                 let now = Instant::now();
+                let expired: Vec<_> = rotations.iter().filter_map(|(node, (until, _))|
+                    (*until <= now).then_some(*node)).collect();
+                for node in expired {
+                    if let Some((_, rotation)) = rotations.remove(&node)
+                        && revision == config_revision.load(Ordering::Acquire)
+                    {
+                        rotation.redial();
+                    }
+                }
                 pending.retain(|node, check| {
                     if check.until > now {
                         return true;
@@ -271,7 +293,7 @@ async fn watch(
                     if revision == config_revision.load(Ordering::Acquire)
                         && (seen.get(node).is_some_and(|seen| seen.proved && seen.path == check.sample.path)
                             || inbound.get(node).is_some_and(|at| now.duration_since(*at) <= RECENT_INPUT)
-                            || check.sample.warm_session())
+                            || check.sample.warm_session(SystemTime::now()))
                         && no_progress(&owner, &state, *node, &check.sample)
                     {
                         publish(&owner, &state, *node, check.sample.path.generation);
@@ -280,6 +302,46 @@ async fn watch(
                 });
             }
         }
+    }
+}
+
+/// Use the currently published relay path. A new list alone starts no timeout.
+fn address_rotation(state: &Mutex<State>, node: NodeId) -> Option<AddressRotation> {
+    let state = lock(state);
+    state.schedule.pairs.get(&node)?.relayed?;
+    state
+        .paths
+        .as_ref()?
+        .running
+        .address_rotation(super::label(node))
+}
+
+/// A post-policy input event can prove a candidate's private receive-only loopback source.
+fn confirm_replacement_input(owner: &Arc<Mutex<Owner>>, state: &Mutex<State>, node: NodeId) {
+    let host = super::label(node);
+    let paths = lock(state)
+        .paths
+        .as_ref()
+        .map(|paths| paths.running.clone());
+    let Some(paths) = paths.filter(|paths| paths.awaits_replacement_input(host)) else {
+        return;
+    };
+    let endpoint = OwnerUpdater::new(owner.clone()).with_node(|owner| {
+        let policy = owner
+            .config()
+            .and_then(|config| config.peers.get(&node))
+            .filter(|policy| policy.has_network_access())
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        if let Some(engine) = owner.gotatun.as_ref() {
+            return Ok(engine.confirmed_endpoint(policy.peer.key));
+        }
+        Ok(owner
+            .counters()?
+            .get(&active_peer_key(&policy.peer))
+            .and_then(|counter| counter.endpoint))
+    });
+    if let Ok(Some(endpoint)) = endpoint {
+        paths.confirm_replacement_input(host, canonical(endpoint));
     }
 }
 
@@ -500,6 +562,25 @@ fn publish(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>, node: NodeId, g
 mod tests {
     //! Echo evidence belongs to the snapshot that sent the check.
     use super::*;
+
+    /// Keep the first outbound check useful on a warm session and age that evidence out.
+    #[test]
+    fn warm_session_ends_at_the_rekey_boundary() {
+        let address = Ipv4Addr::LOCALHOST;
+        let sample = Sample {
+            path: Path {
+                selector: [0; 16],
+                endpoint: SocketAddr::from((address, 1)),
+                generation: 1,
+                address,
+            },
+            received_bytes: 0,
+            handshake_secs: 10,
+        };
+        assert!(sample.warm_session(UNIX_EPOCH + Duration::from_secs(129)));
+        assert!(!sample.warm_session(UNIX_EPOCH + Duration::from_secs(130)));
+        assert!(!sample.warm_session(UNIX_EPOCH + Duration::from_secs(9)));
+    }
 
     /// A late reply between a config update and its first traffic cannot prove the new path.
     #[test]

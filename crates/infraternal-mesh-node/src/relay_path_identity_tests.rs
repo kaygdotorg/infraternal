@@ -27,6 +27,17 @@ fn peer_restart_prefers_the_previous_carrier_when_its_link_returns() {
     assert_eq!(state.resumed_link(), None);
 }
 
+/// A candidate that is still under trial cannot become the preferred restart carrier.
+#[test]
+fn candidate_unlink_does_not_displace_the_proved_carrier() {
+    let mut state = PeerState::new(2);
+    state.handoff_from = Some(0);
+    state.active = Some((1, LinkId(2)));
+    state.links[1] = Some(LinkId(2));
+    state.note_peer_unlinked(1);
+    assert_eq!(state.resumed_link(), None);
+}
+
 /// A reconnect after the relay closes asks the credential source for another client config.
 #[tokio::test]
 async fn relay_reconnect_reads_fresh_client_configuration() {
