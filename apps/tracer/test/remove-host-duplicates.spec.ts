@@ -88,7 +88,7 @@ for (const size of [
 
       test("Remove host and Open shell rows are distinguishable, aligned and readable", async ({ page }) => {
         const { startedIds } = await openWithDuplicates(page, theme);
-        await page.keyboard.press("Control+Shift+K");
+        await page.keyboard.press("Control+Shift+KeyK");
         const input = page.locator("#palette-input");
         await expect(input).toBeVisible();
         await input.fill(`Remove host: ${HOST_NAME}`);

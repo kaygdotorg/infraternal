@@ -79,7 +79,7 @@ async function pick(page: Page, name: string): Promise<void> {
   // next card then never opens (seen once in sixteen runs). Wait for that real state, then for the palette to be open.
   await expect(page.getByRole("button", { name: "Remove", exact: true })).toHaveCount(0);
   await expect(page.locator("#palette-input")).toBeHidden();
-  await page.keyboard.press("Control+Shift+K");
+  await page.keyboard.press("Control+Shift+KeyK");
   await expect(page.locator("#palette-input")).toBeVisible();
   await page.locator("#palette-input").fill(`Remove host: ${name}`);
   await page.locator("#palette-input").fill("worker"); await page.waitForTimeout(1500); console.log("DBGPAL", JSON.stringify(await page.evaluate(() => document.body.dataset.dbg)));
