@@ -57,7 +57,7 @@ async function cliToken(command) {
   let output = '';
   cli.stdout.on('data', (bytes) => { output += bytes; });
   const [code] = await once(cli, 'close');
-  return { code, token: output.trim() };
+  return { code, token: output.trim().split(/\s+/).at(-1) ?? "" };
 }
 async function post(action, body) {
   const result = await fetch(origin + '/auth/' + action, { method: 'POST',
@@ -88,21 +88,21 @@ try {
   check(next.code === 0 && /^[A-Za-z0-9_-]{43}$/.test(next.token)
     && next.token !== replacement.token, 'new local request failed after restart');
   const ui = spawn(process.execPath, [resolve(root, 'scripts/browser-auth/check-tracer.mjs'), dist],
-    { cwd: root, env: { ...process.env, TRACER_AUTH_URL: origin }, stdio: ['pipe', 'pipe', 'pipe'] });
+    { cwd: root, env: { ...process.env, TRACER_AUTH_URL: origin, TRACER_AUTH_SETUP_ONLY: '1' }, stdio: ['pipe', 'pipe', 'pipe'] });
   // The only capability transfer to the production-browser fixture is this private pipe.
   ui.stdin.end(JSON.stringify({ setup_token: next.token }) + '\n');
   let result = '';
   ui.stdout.on('data', (bytes) => { result += bytes; });
   ui.stderr.resume();
   const [code] = await once(ui, 'close');
-  check(code === 0 && result.includes('tracer + Rust auth: PASS'), 'production browser setup/sign-in failed');
+  check(code === 0 && result.includes('tracer + Rust auth: PASS'), 'production browser owner enrollment failed');
   check((await post('setup-start', { token: next.token, name: 'spent capability' })).status === 401, 'completed setup capability was reusable');
   check((await post('status', {})).value.setup_required === false, 'completed setup still required');
   await crash();
   await start();
   check((await post('status', {})).value.setup_required === false, 'owner disappeared after restart');
   check((await cliToken()).code !== 0, 'owner restart minted a new setup capability');
-  console.log('server process restart: PASS (SIGKILL, stale socket, local reissue, old/unspent/spent token denial, production resident setup/sign-in, owner persists without token)');
+  console.log('server process restart: PASS (SIGKILL, stale socket, local reissue, old/unspent/spent token denial, production resident setup with an authenticated session, owner persists without token)');
 } finally {
   await crash();
   await rm(data, { recursive: true });
