@@ -585,11 +585,11 @@ async fn serve(
         request_everywhere(shared, peer).await;
     }
     let notices = receive_notices(shared, &live, notices);
-    let stage = unused_stage(shared, &live);
+    let unused = unused_stage(shared, &live);
     // Never ends by itself. As part of this future it stops with the connection, also
     // when the driver itself is aborted.
     let mtu = watch_relay_mtu(shared, &live);
-    tokio::pin!(notices, stage, mtu, replaced);
+    tokio::pin!(notices, unused, mtu, replaced);
     let mut dial: Option<ReplacementDial<'_>> = None;
     let mut closed = false;
     let ended = loop {
@@ -619,7 +619,7 @@ async fn serve(
                 }
                 closed = true;
             }
-            () = &mut stage => break Ended::Closed,
+            () = &mut unused => break Ended::Closed,
             () = &mut mtu => break Ended::Closed,
         }
     };
