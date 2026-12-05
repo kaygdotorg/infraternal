@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/** Check the exact messages that cross the approved page-to-worker bridge. */
+import { expect, test } from "bun:test";
+import type { Port } from "./browser";
+import { EXTENSION_CHANNEL, type Request } from "./channel";
+import { installContentBridge } from "./content-bridge";
+
+/** Connect a fake page and worker through the real content bridge. */
+function connect(request: Request) {
+  const origin = "https://product.example.test";
+  const posted: unknown[] = [];
+  const received: unknown[] = [];
+  let incoming: ((event: MessageEvent) => void) | undefined;
+  let reply: ((message: unknown) => void) | undefined;
+  const pageWindow = {
+    location: { origin },
+    get top() { return this; },
+    addEventListener(type: string, listener: (event: MessageEvent) => void) {
+      if (type === "message") incoming = listener;
+    },
+    removeEventListener() {},
+  };
+  const pageDocument = new EventTarget() as Document;
+  const page = { onmessage: (_event: { data: unknown }) => {}, postMessage: (data: unknown) => received.push(data) };
+  const port: Port = {
+    name: EXTENSION_CHANNEL,
+    onMessage: { addListener(listener) { reply = listener; } },
+    onDisconnect: { addListener() {} },
+    postMessage: (message) => posted.push(message),
+    disconnect() {},
+  };
+  installContentBridge(pageWindow as unknown as Window, pageDocument, { connect: () => port }, origin);
+  incoming?.({ source: pageWindow, origin, data: { channel: EXTENSION_CHANNEL, request }, ports: [page] } as unknown as MessageEvent);
+  return { posted, received, send: (data: unknown) => page.onmessage({ data }), reply };
+}
+
+test("terminal frames cross either side with only type and bytes", () => {
+  const request = { type: "open", id: "p".repeat(43), ticket: "t".repeat(43) } as const;
+  const bridge = connect(request);
+  const bytes = new Uint8Array([1]).buffer;
+  const incoming = { type: "bytes", bytes, extra: { ignored: true } };
+  bridge.send(incoming);
+  bridge.reply?.(incoming);
+  expect(bridge.posted).toEqual([request, { type: "bytes", bytes }]);
+  expect(bridge.received).toEqual([{ type: "bytes", bytes }]);
+});
+
+test("profile ports do not forward binary messages", () => {
+  const request = { type: "redeem", ticket: "t".repeat(43) } as const;
+  const bridge = connect(request);
+  const frame = { type: "bytes", bytes: new Uint8Array([1]).buffer };
+  bridge.send(frame);
+  bridge.reply?.(frame);
+  expect(bridge.posted).toEqual([request]);
+  expect(bridge.received).toEqual([]);
+});
