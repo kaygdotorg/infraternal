@@ -203,6 +203,11 @@ async fn watch(
                         direct_activity::Sample::Sent(node) => node,
                         direct_activity::Sample::Received(node) => {
                             rotations.remove(&node);
+                            if !rotations.is_empty()
+                                && let Some(carrying) = address_rotation(&state, node)
+                            {
+                                rotations.retain(|_, (_, candidate)| !candidate.shares_registration(&carrying));
+                            }
                             confirm_replacement_input(&owner, &state, node);
                             if lock(&state).schedule.pairs.get(&node)
                                 .is_some_and(|pair| pair.relayed.is_none()) {

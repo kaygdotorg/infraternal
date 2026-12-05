@@ -1955,6 +1955,7 @@ impl RelayPaths {
         !read(&self.shared.peers).values().any(|peer| {
             let state = lock(&peer.state);
             state.handoff_from.is_some()
+                || ingress::older_carrier(&self.shared, &state, &desired)
                 || state.active.is_some_and(|(index, _)| {
                     live(&self.shared, index).is_none_or(|live| !live.listed(&desired))
                 })

@@ -47,7 +47,7 @@ impl Source {
 }
 
 /// A live registration still counts as older even before its requested link comes up.
-fn older_carrier(shared: &Shared, state: &PeerState, desired: &[RelaySpec]) -> bool {
+pub(super) fn older_carrier(shared: &Shared, state: &PeerState, desired: &[RelaySpec]) -> bool {
     state.links.iter().enumerate().any(|(slot, id)| {
         (id.is_some() || state.requested[slot])
             && live(shared, slot).is_some_and(|carrier| !carrier.listed(desired))

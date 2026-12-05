@@ -1,6 +1,6 @@
 //! Bind a traffic timeout to one relay registration and one list revision.
 
-use super::{HostId, Live, RelayPaths, RelaySpec, Shared, read};
+use super::{HostId, Live, RelayPaths, RelaySpec, Shared, live, lock, read};
 use std::{
     net::SocketAddr,
     sync::{Arc, Weak},
@@ -12,6 +12,7 @@ pub struct AddressRotation {
     carrier: Weak<Live>,
     peer: HostId,
     replacement: SocketAddr,
+    revision: u64,
 }
 
 /// Find a different address advertised for this same QUIC registration.
@@ -34,23 +35,40 @@ impl RelayPaths {
             carrier: Arc::downgrade(&carrier),
             peer,
             replacement,
+            revision: *self.shared.list_revision.borrow(),
         })
     }
 }
 
 impl AddressRotation {
+    /// Authenticated progress from any pair can keep this shared registration in use.
+    pub fn shares_registration(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.carrier, &other.carrier)
+    }
+
     /// Stop the stalled carrier only if this pair still uses it and the list still asks
     /// for the same replacement. Its one driver closes it before dialing again.
     pub fn redial(self) {
         let (Some(pool), Some(carrier)) = (self.pool.upgrade(), self.carrier.upgrade()) else {
             return;
         };
-        if newer_address(&pool, &carrier.target.spec) == Some(self.replacement)
-            && read(&pool.peers)
-                .get(&self.peer)
-                .and_then(|peer| peer.current_relay())
-                .is_some_and(|(current, _)| Arc::ptr_eq(&carrier, &current))
+        if *pool.list_revision.borrow() != self.revision
+            || newer_address(&pool, &carrier.target.spec) != Some(self.replacement)
+            || live(&pool, carrier.index).is_none_or(|current| !Arc::ptr_eq(&carrier, &current))
         {
+            return;
+        }
+        let still_waiting = read(&pool.peers).get(&self.peer).is_some_and(|peer| {
+            let state = lock(&peer.state);
+            !state.retired
+                && !state.on_direct()
+                && state
+                    .active
+                    .map_or(state.requested[carrier.index], |(slot, _)| {
+                        slot == carrier.index
+                    })
+        });
+        if still_waiting {
             carrier.client.close();
         }
     }
