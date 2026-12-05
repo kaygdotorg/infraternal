@@ -2152,13 +2152,7 @@ mod browser_relay_tests {
                 .await
         });
 
-        let link_id = admit_and_link(
-            &mut client,
-            &lease_wire,
-            &secret,
-            Token(pair_token),
-        )
-        .await;
+        let link_id = admit_and_link(&mut client, &lease_wire, &secret, Token(pair_token)).await;
         assert!(matches!(
             node_peer.recv_notice().await,
             Some(Notice::Linked { id, .. }) if id == link_id
@@ -2259,13 +2253,7 @@ mod browser_relay_tests {
                 .await
         });
 
-        let link_id = admit_and_link(
-            &mut client,
-            &lease_wire,
-            &secret,
-            Token(pair_token),
-        )
-        .await;
+        let link_id = admit_and_link(&mut client, &lease_wire, &secret, Token(pair_token)).await;
         assert!(matches!(
             node_peer.recv_notice().await,
             Some(Notice::Linked { id, .. }) if id == link_id
@@ -2356,13 +2344,7 @@ mod browser_relay_tests {
                 .await
         });
 
-        let _link_id = admit_and_link(
-            &mut client,
-            &lease_wire,
-            &secret,
-            Token(pair_token),
-        )
-        .await;
+        let _link_id = admit_and_link(&mut client, &lease_wire, &secret, Token(pair_token)).await;
         assert_eq!(acceptor.stats().hosts, 2);
 
         // Revoke the session while the relay stream is live.

@@ -42,9 +42,7 @@ use std::sync::Arc;
 
 use bytes::BytesMut;
 use gotatun::{
-    noise::{
-        PresharedKey, Tunn, TunnResult, index_table::IndexTable, rate_limiter::RateLimiter,
-    },
+    noise::{PresharedKey, Tunn, TunnResult, index_table::IndexTable, rate_limiter::RateLimiter},
     packet::{Packet, WgKind},
     tun::MtuWatcher,
     x25519::{PublicKey, StaticSecret},
@@ -279,7 +277,8 @@ pub mod wasm {
                 target_host_id: target_host_id.try_into().map_err(invalid)?,
                 pair_token: pair_token.try_into().map_err(invalid)?,
             };
-            let pin = PinnedNodeVerifier::new(binding.target_host_id, node_identity).map_err(to_js)?;
+            let pin =
+                PinnedNodeVerifier::new(binding.target_host_id, node_identity).map_err(to_js)?;
             let kem = MlKem768Initiator::generate().map_err(to_js)?;
             Ok(Self {
                 binding,
@@ -819,7 +818,10 @@ mod tests {
 
     /// Run the post-quantum exchange between the two keys with the real providers and return the
     /// browser's and the node's preshared keys.
-    fn pq_exchange(browser: &LocalKey, node: &LocalKey) -> (pq::PresharedSecret, pq::PresharedSecret) {
+    fn pq_exchange(
+        browser: &LocalKey,
+        node: &LocalKey,
+    ) -> (pq::PresharedSecret, pq::PresharedSecret) {
         let binding = pq::Binding {
             browser_wg: browser.public_key_array(),
             node_wg: node.public_key_array(),
@@ -845,10 +847,20 @@ mod tests {
         let server_ip = [10, 254, 0, 1];
         let (browser_psk, server_psk) = pq_exchange(&browser_key, &server_key);
         let mut browser = browser_key
-            .connect(&server_key.public_key_array(), &browser_ip, &server_ip, &browser_psk)
+            .connect(
+                &server_key.public_key_array(),
+                &browser_ip,
+                &server_ip,
+                &browser_psk,
+            )
             .expect("browser peer");
         let mut server = server_key
-            .connect(&browser_key.public_key_array(), &server_ip, &browser_ip, &server_psk)
+            .connect(
+                &browser_key.public_key_array(),
+                &server_ip,
+                &browser_ip,
+                &server_psk,
+            )
             .expect("server peer");
 
         let init = browser.initiate_native().expect("init");
@@ -941,11 +953,13 @@ mod tests {
         let key = LocalKey::generate_native();
         let (psk, _) = pq_exchange(&key, &LocalKey::generate_native());
         assert_eq!(
-            key.connect(&[0; 31], &[10, 0, 0, 1], &[10, 0, 0, 2], &psk).err(),
+            key.connect(&[0; 31], &[10, 0, 0, 1], &[10, 0, 0, 2], &psk)
+                .err(),
             Some(PeerError::InvalidKeyLength)
         );
         assert_eq!(
-            key.connect(&[0; 32], &[10, 0, 0], &[10, 0, 0, 2], &psk).err(),
+            key.connect(&[0; 32], &[10, 0, 0], &[10, 0, 0, 2], &psk)
+                .err(),
             Some(PeerError::InvalidIpv4Length)
         );
     }
@@ -959,7 +973,12 @@ mod tests {
         let (browser_psk, _) = pq_exchange(&browser_key, &server_key);
         let (_, other_server_psk) = pq_exchange(&browser_key, &server_key);
         let mut browser = browser_key
-            .connect(&server_key.public_key_array(), &[10, 0, 0, 2], &[10, 0, 0, 1], &browser_psk)
+            .connect(
+                &server_key.public_key_array(),
+                &[10, 0, 0, 2],
+                &[10, 0, 0, 1],
+                &browser_psk,
+            )
             .expect("browser peer");
         let mut server = server_key
             .connect(
@@ -979,7 +998,10 @@ mod tests {
                 established |= browser.receive_datagram_events(&response).is_ok();
             }
         }
-        assert!(!established, "a WireGuard session formed with mismatched preshared keys");
+        assert!(
+            !established,
+            "a WireGuard session formed with mismatched preshared keys"
+        );
     }
 
     /// Verify 4 MiB messages round-trip through both `BrowserPeer` and the shared UDP segmenter,

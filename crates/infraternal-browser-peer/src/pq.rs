@@ -521,7 +521,11 @@ pub mod providers {
                 return Err(PqError::NodeProof);
             }
             self.key
-                .verify(NODE_PROOF_CONTEXT, transcript, &Signature::from_bytes(signature))
+                .verify(
+                    NODE_PROOF_CONTEXT,
+                    transcript,
+                    &Signature::from_bytes(signature),
+                )
                 .map_err(|_| PqError::NodeProof)
         }
     }
@@ -575,8 +579,14 @@ mod tests {
         let prover = CompositeNodeProver { key: &node_key };
         let (reply, node_psk) =
             responder_reply(&binding(), &hello, &MlKem768Responder, &prover).unwrap();
-        assert_eq!(reply.len(), 2 + 1_088 + 2 + infraternal_sig::SIGNATURE_BYTES);
-        assert!(reply.len() > 2 * PQ_FRAGMENT_PAYLOAD, "reply spans several fragments");
+        assert_eq!(
+            reply.len(),
+            2 + 1_088 + 2 + infraternal_sig::SIGNATURE_BYTES
+        );
+        assert!(
+            reply.len() > 2 * PQ_FRAGMENT_PAYLOAD,
+            "reply spans several fragments"
+        );
         let reply = carry(PQ_KIND_REPLY, &reply);
         let browser_psk = initiator_finish(&binding(), &kem, &reply, &pin).unwrap();
         assert_eq!(browser_psk.as_bytes(), node_psk.as_bytes());

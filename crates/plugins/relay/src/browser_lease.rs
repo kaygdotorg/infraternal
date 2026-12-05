@@ -454,8 +454,7 @@ impl BrowserLeaseVerifier {
         secret: &[u8; PROOF_SECRET_BYTES],
         now_secs: i64,
     ) -> Result<BrowserLeasePayload, LeaseError> {
-        if signed_lease.len() < 2 + SIGNATURE_BYTES || signed_lease.len() > MAX_SIGNED_LEASE_BYTES
-        {
+        if signed_lease.len() < 2 + SIGNATURE_BYTES || signed_lease.len() > MAX_SIGNED_LEASE_BYTES {
             return Err(LeaseError::Malformed);
         }
         let payload_len = usize::from(u16::from_be_bytes([signed_lease[0], signed_lease[1]]));
