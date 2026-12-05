@@ -401,14 +401,19 @@ async fn closed_terminals_and_abandoned_permissions_drop_their_rows_without_ends
     assert!(world.ends.shell_account(closed).await.unwrap().is_none());
 }
 
-/// At the bound a new permission is refused and nothing recorded is dropped; a
-/// permission that replaces an existing row needs no room.
+/// At capacity every issue would add a generation, even for an existing
+/// sign-in, terminal and host. The refusal keeps all existing rows.
 #[tokio::test]
 async fn at_capacity_a_new_permission_is_refused_and_nothing_is_dropped() {
     let world = World::new().await;
     world.sign_in("h", 9_000).await;
+    let (session, host) = (Uuid::new_v4(), Uuid::new_v4());
+    world
+        .permit("h", session, host, None, &accounts(&["x"]))
+        .await;
+    let other_rows = MAX_AUTHORIZATIONS - 1;
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{MAX_AUTHORIZATIONS}) \
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{other_rows}) \
          INSERT INTO node_authorizations(sign_in,session,host,person,session_hash,account,grant_json,created_at) \
          SELECT randomblob(16),randomblob(16),randomblob(16),'{}','h',NULL,'{{}}',1000 FROM n",
         world.person
@@ -420,8 +425,8 @@ async fn at_capacity_a_new_permission_is_refused_and_nothing_is_dropped() {
     let grant = accounts(&["x"]);
     let new = Authorization {
         sign_in: sign_in_id("h"),
-        session: Uuid::new_v4(),
-        host: Uuid::new_v4(),
+        session,
+        host,
         person: &world.person,
         session_hash: "h",
         account: None,
@@ -560,13 +565,101 @@ async fn a_second_permission_does_not_strand_the_first_ones_renewal() {
     let mut generations: Vec<i64> = due.iter().map(|renewal| renewal.generation).collect();
     generations.sort_unstable();
     assert_eq!(generations, vec![1, 2], "both are renewed, each as itself");
-    // After the older one's end has passed it is dropped; the newer one stays.
-    sqlx::query("UPDATE node_authorizations SET stream_until=10 WHERE generation=1")
+    // Once both the original and any possible extension have passed, the
+    // older row can go while the newer generation is still live.
+    sqlx::query(
+        "UPDATE node_authorizations SET stream_until=10, renewal_until=0 WHERE generation=1",
+    )
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    world.ends.reconcile(2_000, &reading(None)).await.unwrap();
+    assert_eq!(world.ends.counts().await.0, 1);
+}
+
+/// The last generation schedules its own cleanup and cannot renew once its
+/// acknowledged bound has passed. A lost reply may still leave a live stream.
+#[tokio::test]
+async fn the_last_generation_is_kept_only_as_long_as_it_could_be_live() {
+    let world = World::new().await;
+    world.sign_in("h", 9_000_000).await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world
+        .ends
+        .issue(
+            &Authorization {
+                sign_in: sign_in_id("h"),
+                session,
+                host,
+                person: &world.person,
+                session_hash: "h",
+                account: Some("a"),
+                grant: &accounts(&["a"]),
+                opens: true,
+                stream_until: 4_000,
+            },
+            1,
+            1_000,
+            Some,
+        )
+        .await
+        .unwrap();
+
+    let renewal = world
+        .ends
+        .claim_renewals(2_000, 64, 20_000, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    world.ends.renewed(&renewal, None, 2_000).await.unwrap();
+    let retire_at = renewal.until + node_permission::CLOCK_SKEW;
+    assert_eq!(world.ends.next_wake().await, Ok(Some(retire_at)));
+    assert!(
+        world
+            .ends
+            .claim_renewals(6_000, 64, 9_000_000, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    world
+        .ends
+        .reconcile(retire_at - 1, &reading(None))
+        .await
+        .unwrap();
+    assert_eq!(world.ends.counts().await.0, 1);
+    world
+        .ends
+        .reconcile(retire_at, &reading(None))
+        .await
+        .unwrap();
+    assert_eq!(world.ends.counts().await.0, 0);
+    assert_eq!(world.ends.next_wake().await, Ok(None));
+}
+
+/// A failed send on the old connection cannot change the retry claimed on the
+/// new one, even when the reconnect and both claims happen in the same second.
+#[tokio::test]
+async fn a_late_failure_cannot_restore_backoff_after_reconnect() {
+    let world = World::new().await;
+    let host = Uuid::new_v4();
+    sqlx::query("INSERT INTO node_ends(sign_in,session,host,due_at,attempts,give_up_at) VALUES (randomblob(16),randomblob(16),?,2000,3,99999)")
+        .bind(host.as_bytes().as_slice())
         .execute(&world.pool)
         .await
         .unwrap();
-    world.ends.reconcile(2_000, &reading(None)).await.unwrap();
-    assert_eq!(world.ends.counts().await.0, 1);
+    let old = world.ends.claim_due(2_000, 64).await.unwrap().remove(0);
+    world.ends.host_reachable(host, 2_000).await.unwrap();
+    let retry = world.ends.claim_due(2_000, 64).await.unwrap().remove(0);
+    assert_eq!(retry.attempts, 0);
+    world.ends.finish(&old, false, 2_000).await.unwrap();
+    assert_eq!(world.ends.next_wake().await, Ok(Some(2_000 + CLAIM)));
+    world.ends.finish(&retry, false, 2_000).await.unwrap();
+    assert_eq!(
+        world.ends.next_wake().await,
+        Ok(Some(2_000 + RETRY_AFTER[0]))
+    );
 }
 
 /// A node that comes back after a long outage gets its undelivered ends at once,

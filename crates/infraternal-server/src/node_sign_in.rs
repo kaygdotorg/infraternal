@@ -67,7 +67,7 @@ use std::{
 use tokio::sync::{Notify, Semaphore};
 use uuid::Uuid;
 
-/// The most (sign-in, terminal, node) rows kept.
+/// The most authorization generations kept.
 pub(crate) const MAX_AUTHORIZATIONS: i64 = 16_384;
 /// The most undelivered ends kept.
 pub(crate) const MAX_ENDS: i64 = 16_384;
@@ -77,6 +77,8 @@ const IN_FLIGHT: usize = 16;
 const BATCH: i64 = 64;
 /// Seconds to wait before each further delivery attempt; the last repeats.
 const RETRY_AFTER: [u64; 4] = [5, 30, 300, 1_800];
+/// Prune after even a node whose clock lagged at admission has reached the bound.
+const RETIRE_SKEW: i64 = node_permission::CLOCK_SKEW as i64;
 /// What a signed permission says about the connection bound it carries, so [`NodeEnds::issue`]
 /// can store the deadline the node holds and not the one that was asked for.
 pub(crate) trait SignedDeadline {
@@ -250,6 +252,8 @@ pub(crate) struct End {
     pub(crate) host: Uuid,
     /// Attempts made so far.
     attempts: u32,
+    /// Identifies the in-flight attempt. Reconnect and new cuts invalidate it.
+    claim: Uuid,
     /// Every generation up to this one is cut ([`i64::MAX`]: the whole sign-in).
     pub(crate) through: i64,
 }
@@ -347,21 +351,19 @@ impl NodeEnds {
 
     /// A node just became reachable: its undelivered ends are tried now and not
     /// after the rest of their wait (up to half an hour after a long outage).
-    /// Ends currently claimed by a pass (hidden for [`CLAIM`] seconds) are left
-    /// alone, so a delivery already in flight is not doubled.
+    /// An attempt on the previous connection can no longer delay this retry.
     ///
     /// # Errors
     /// Reports a database error; the ends then keep their own schedule.
     pub(crate) async fn host_reachable(&self, host: Uuid, now: u64) -> Result<(), ()> {
         let pool = self.pool().map_err(|_| ())?;
         let at = i64::try_from(now).map_err(|_| ())?;
-        let claimed = i64::try_from(now.saturating_add(CLAIM)).map_err(|_| ())?;
         let moved = sqlx::query(
-            "UPDATE node_ends SET due_at=?1, attempts=0 WHERE host=?2 AND due_at>?1 AND due_at>?3",
+            "UPDATE node_ends SET due_at=?1, attempts=0, claim=NULL \
+             WHERE host=?2 AND (due_at>?1 OR claim IS NOT NULL)",
         )
         .bind(at)
         .bind(host.as_bytes().as_slice())
-        .bind(claimed)
         .execute(pool)
         .await
         .map_err(|_| ())?;
@@ -428,9 +430,8 @@ impl NodeEnds {
     /// generation rises by one, and `sign` is given it and must sign it into the
     /// permission; if `sign` returns `None` nothing is recorded and an older row of
     /// the same sign-in is untouched. A new row is refused at the bounds and nothing
-    /// recorded is ever dropped to make room; a row that replaces an existing one needs
-    /// no room. Once committed the engine is woken, so the first tracked sign-in arms
-    /// its expiry timer.
+    /// recorded is ever dropped to make room. Each issue takes one row. The
+    /// commit wakes the engine so it can arm the first sign-in's expiry timer.
     ///
     /// # Errors
     /// [`Refused::Full`] at the bounds, [`Refused::Unavailable`] when the revision
@@ -458,27 +459,14 @@ impl NodeEnds {
             authorization.session.as_bytes().to_vec(),
             authorization.host.as_bytes().to_vec(),
         );
-        let known: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM node_authorizations WHERE sign_in=? AND session=? AND host=?)",
+        let (held, pending): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM node_authorizations), (SELECT count(*) FROM node_ends)",
         )
-        .bind(&sign_in)
-        .bind(&session)
-        .bind(&host)
         .fetch_one(&mut *tx)
         .await
         .map_err(failed)?;
-        if !known {
-            let held: i64 = sqlx::query_scalar("SELECT count(*) FROM node_authorizations")
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(failed)?;
-            let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM node_ends")
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(failed)?;
-            if held >= MAX_AUTHORIZATIONS || pending >= MAX_ENDS {
-                return Err(Refused::Full);
-            }
+        if held >= MAX_AUTHORIZATIONS || pending >= MAX_ENDS {
+            return Err(Refused::Full);
         }
         let generation: i64 = sqlx::query_scalar(
             "INSERT INTO node_generations(session, generation) VALUES (?, 1) \
@@ -491,7 +479,7 @@ impl NodeEnds {
         let grant = serde_json::to_string(authorization.grant).map_err(|_| Refused::Unavailable)?;
         let created = i64::try_from(now).map_err(|_| Refused::Unavailable)?;
         sqlx::query(
-            "INSERT OR REPLACE INTO node_authorizations \
+            "INSERT INTO node_authorizations \
              (sign_in,session,host,person,session_hash,account,grant_json,created_at,generation,rule_rev,\
               stream_until,renew_at,named_account) \
              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -638,7 +626,7 @@ impl NodeEnds {
              SELECT DISTINCT a.sign_in,?2,a.host,?1,0,?3,9223372036854775807 FROM node_authorizations a WHERE ",
             dead!(),
             " ON CONFLICT(sign_in,session,host) DO UPDATE SET through=excluded.through, due_at=?1, \
-             attempts=0, give_up_at=MAX(give_up_at, excluded.give_up_at)"
+             attempts=0, claim=NULL, give_up_at=MAX(give_up_at, excluded.give_up_at)"
         ))
         .bind(at)
         .bind(WHOLE.as_slice())
@@ -690,18 +678,14 @@ impl NodeEnds {
         }
         drop_finished!("node_authorizations");
         drop_finished!("node_shells");
-        // An older permission of a terminal is kept only while its connection can
-        // still be open: once its end has passed, the newer row stands for the
-        // terminal. The newest row of a key is never dropped here.
-        sqlx::query(
-            "DELETE FROM node_authorizations WHERE stream_until<=?1 AND generation < \
-               (SELECT MAX(b.generation) FROM node_authorizations b WHERE b.sign_in=node_authorizations.sign_in \
-                  AND b.session=node_authorizations.session AND b.host=node_authorizations.host)",
-        )
-        .bind(at)
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| ())?;
+        // Keep a claimed extension until its longest possible deadline even if
+        // the node's acknowledgement was lost. A new generation cannot stand
+        // in for an older connection that may still need a cut.
+        sqlx::query("DELETE FROM node_authorizations WHERE MAX(stream_until, renewal_until)<=?")
+            .bind(at.saturating_sub(RETIRE_SKEW))
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ())?;
         // A terminal's generation counter is kept only while something can still
         // refer to it: a permission or a pending end for the terminal, or a
         // terminal that can still be given a new permission. One that closed (or
@@ -788,7 +772,7 @@ impl NodeEnds {
                     "INSERT INTO node_ends(sign_in,session,host,due_at,attempts,give_up_at,through) \
                      VALUES (?,?,?,?,0,?,?) \
                      ON CONFLICT(sign_in,session,host) DO UPDATE SET through=MAX(through, excluded.through), due_at=excluded.due_at, \
-                     attempts=0, give_up_at=MAX(give_up_at, excluded.give_up_at)",
+                     attempts=0, claim=NULL, give_up_at=MAX(give_up_at, excluded.give_up_at)",
                 )
                 .bind(&sign_in)
                 .bind(&session)
@@ -858,14 +842,18 @@ impl NodeEnds {
         for row in rows {
             let (sign_in, session, host): (Vec<u8>, Vec<u8>, Vec<u8>) =
                 (row.get("sign_in"), row.get("session"), row.get("host"));
-            sqlx::query("UPDATE node_ends SET due_at=? WHERE sign_in=? AND session=? AND host=?")
-                .bind(hidden)
-                .bind(&sign_in)
-                .bind(&session)
-                .bind(&host)
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| ())?;
+            let claim = Uuid::new_v4();
+            sqlx::query(
+                "UPDATE node_ends SET due_at=?, claim=? WHERE sign_in=? AND session=? AND host=?",
+            )
+            .bind(hidden)
+            .bind(claim.as_bytes().as_slice())
+            .bind(&sign_in)
+            .bind(&session)
+            .bind(&host)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ())?;
             let (Ok(sign_in), Ok(host)) = (Uuid::from_slice(&sign_in), Uuid::from_slice(&host))
             else {
                 continue;
@@ -879,6 +867,7 @@ impl NodeEnds {
                 host,
                 attempts: u32::try_from(row.get::<i64, _>("attempts")).unwrap_or(u32::MAX),
                 through,
+                claim,
             });
         }
         tx.commit().await.map_err(|_| ())?;
@@ -886,9 +875,9 @@ impl NodeEnds {
     }
 
     /// Record the outcome of one delivery: an acknowledged end is forgotten only if
-    /// it still cuts no further than what was sent (a larger cut recorded meanwhile
-    /// stays and is sent again at once); an unacknowledged one is tried again after
-    /// its next wait.
+    /// it still cuts no further than what was sent. Schedule a retry only when
+    /// the failure belongs to the current claim. New cuts and reconnects set
+    /// their own schedule.
     ///
     /// # Errors
     /// Reports a database error; the claim then lapses and the end is retried.
@@ -906,28 +895,19 @@ impl NodeEnds {
             .execute(pool)
             .await
             .map_err(|_| ())?;
-            // A larger cut that arrived while this one was out is due at once.
-            sqlx::query(
-                "UPDATE node_ends SET due_at=?, attempts=0 WHERE sign_in=? AND session=? AND host=?",
-            )
-            .bind(i64::try_from(now).map_err(|_| ())?)
-            .bind(end.sign_in.as_bytes().as_slice())
-            .bind(session.as_slice())
-            .bind(end.host.as_bytes().as_slice())
-            .execute(pool)
-            .await
-            .map_err(|_| ())?;
         } else {
             let wait = RETRY_AFTER[usize::try_from(end.attempts)
                 .unwrap_or(usize::MAX)
                 .min(RETRY_AFTER.len() - 1)];
             sqlx::query(
-                "UPDATE node_ends SET attempts=attempts+1, due_at=? WHERE sign_in=? AND session=? AND host=?",
+                "UPDATE node_ends SET attempts=attempts+1, due_at=?, claim=NULL \
+                 WHERE sign_in=? AND session=? AND host=? AND claim=?",
             )
             .bind(i64::try_from(now.saturating_add(wait)).map_err(|_| ())?)
             .bind(end.sign_in.as_bytes().as_slice())
             .bind(session.as_slice())
             .bind(end.host.as_bytes().as_slice())
+            .bind(end.claim.as_bytes().as_slice())
             .execute(pool)
             .await
             .map_err(|_| ())?;
@@ -948,7 +928,10 @@ impl NodeEnds {
                SELECT MIN(due_at) AS at FROM node_ends \
                UNION ALL SELECT MIN(s.expires) FROM sessions s \
                  WHERE s.token_hash IN (SELECT session_hash FROM node_authorizations) \
-               UNION ALL SELECT MIN(MAX(renew_at, created_at+?2)) FROM node_authorizations \
+               UNION ALL SELECT MIN(MAX(a.renew_at, a.created_at+?2)) FROM node_authorizations a \
+                 JOIN sessions s ON s.token_hash=a.session_hash AND s.user_id=a.person AND s.unlocked=1 \
+                 WHERE MAX(a.renew_at, a.created_at+?2)<MIN(a.stream_until, s.expires) \
+               UNION ALL SELECT MIN(MAX(stream_until, renewal_until))+?3 FROM node_authorizations \
                UNION ALL SELECT MIN(a.created_at)+?1 FROM node_authorizations a \
                  WHERE NOT EXISTS(SELECT 1 FROM terminal_sessions t WHERE t.id=a.session))",
         )
@@ -960,6 +943,7 @@ impl NodeEnds {
             i64::try_from(node_permission::MAX_LIFETIME + node_permission::CLOCK_SKEW)
                 .map_err(|_| ())?,
         )
+        .bind(RETIRE_SKEW)
         .fetch_one(pool)
         .await
         .map_err(|_| ())?;
@@ -1000,7 +984,8 @@ impl NodeEnds {
             "SELECT a.sign_in,a.session,a.host,a.person,a.named_account,a.generation,a.stream_until,a.grant_json,s.expires \
              FROM node_authorizations a JOIN sessions s \
                ON s.token_hash=a.session_hash AND s.user_id=a.person AND s.unlocked=1 AND s.expires>?1 \
-             WHERE a.renew_at<=?1 AND a.created_at+?3<=?1 ORDER BY a.renew_at LIMIT ?2",
+             WHERE a.renew_at<=?1 AND a.created_at+?3<=?1 AND a.stream_until>?1 \
+             ORDER BY a.renew_at LIMIT ?2",
         )
         .bind(at)
         .bind(limit)
@@ -1026,9 +1011,18 @@ impl NodeEnds {
                 now.saturating_add(RENEW_RETRY)
             };
             sqlx::query(
-                "UPDATE node_authorizations SET renew_at=? WHERE sign_in=? AND session=? AND host=? AND generation=?",
+                "UPDATE node_authorizations SET renew_at=?, renewal_until=MAX(renewal_until, ?) \
+                 WHERE sign_in=? AND session=? AND host=? AND generation=?",
             )
             .bind(i64::try_from(next).map_err(|_| ())?)
+            // Persist the upper bound before sending. A crash or lost reply can
+            // hide an accepted extension from the coordinator, but cannot make
+            // the row disappear while that extension may still be live.
+            .bind(if worth {
+                i64::try_from(until).map_err(|_| ())?
+            } else {
+                0
+            })
             .bind(&sign_in)
             .bind(&session)
             .bind(&host)
@@ -1083,7 +1077,7 @@ impl NodeEnds {
                JOIN sessions s ON s.token_hash=a.session_hash AND s.user_id=a.person \
                  AND s.unlocked=1 AND s.expires>?1 \
                JOIN node_rule_state r ON r.singleton=1 AND r.revision=?2 \
-             WHERE a.sign_in=?3 AND a.session=?4 AND a.host=?5 AND a.generation=?6",
+             WHERE a.sign_in=?3 AND a.session=?4 AND a.host=?5 AND a.generation=?6 AND a.stream_until>?1",
         )
         .bind(at)
         .bind(renewal.revision)

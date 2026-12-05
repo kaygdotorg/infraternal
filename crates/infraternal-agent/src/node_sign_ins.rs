@@ -438,12 +438,11 @@ impl Denials {
         })
     }
 
-    /// Move the end of the open connections of `sign_in` and `session`, up to
+    /// Move the end of the open connections of `sign_in`, `session` and
     /// `generation`, held for `person` and `account` to `until` (Unix seconds,
     /// the coordinator's word), never later than [`MAX_STREAM`] from now and
     /// never earlier than the end they already have. A generation a cut covers is
-    /// refused: a renewal after a cut changes nothing. Returns whether the
-    /// renewal was accepted (a connection that is not open is not an error).
+    /// refused. Acknowledge only if a matching live connection holds the bound.
     pub fn renew(
         &self,
         sign_in: Uuid,
@@ -458,6 +457,7 @@ impl Denials {
             return false;
         }
         let ends_at = ends_at(unix_now(), boot_now(), until, u64::MAX);
+        let mut matched = false;
         for open in &inner.streams {
             // A renewal moves only the connections of the exact generation it names.
             // An older generation may have a cut the coordinator owes and the node
@@ -475,6 +475,7 @@ impl Denials {
                 // revives a connection the node is closing.
                 && *open.ends_at.borrow() > boot_now()
             {
+                matched = true;
                 open.ends_at.send_if_modified(|current| {
                     let later = ends_at > *current;
                     if later {
@@ -484,7 +485,7 @@ impl Denials {
                 });
             }
         }
-        true
+        matched
     }
 }
 

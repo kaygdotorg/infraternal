@@ -6,8 +6,7 @@
 -- and ended at its original deadline although its person was still allowed. The
 -- generation joins the key: each permission keeps its own row, is renewed with its
 -- own exact generation (the signed renewal format is unchanged), and is dropped
--- once its connection can no longer be open (reconcile prunes older generations
--- whose end has passed). A cut still covers every generation up to the one it
+-- once its connection can no longer be open. A cut still covers every generation up to the one it
 -- names, so an older row's renewal is refused by the node once a cut is stored.
 CREATE TABLE node_authorizations_per_generation (
     sign_in BLOB NOT NULL,
@@ -22,6 +21,8 @@ CREATE TABLE node_authorizations_per_generation (
     rule_rev INTEGER NOT NULL DEFAULT 0,
     stream_until INTEGER NOT NULL DEFAULT 0,
     renew_at INTEGER NOT NULL DEFAULT 0,
+    -- Upper bound of a renewal that may have been delivered without its reply.
+    renewal_until INTEGER NOT NULL DEFAULT 0,
     named_account TEXT,
     PRIMARY KEY (sign_in, session, host, generation)
 ) WITHOUT ROWID;
@@ -33,3 +34,6 @@ DROP TABLE node_authorizations;
 ALTER TABLE node_authorizations_per_generation RENAME TO node_authorizations;
 CREATE INDEX node_authorizations_hash ON node_authorizations(session_hash);
 CREATE INDEX node_authorizations_person_host ON node_authorizations(person, host);
+-- Reconnect can invalidate an in-flight cut without letting its late failure
+-- overwrite the schedule for the new connection.
+ALTER TABLE node_ends ADD COLUMN claim BLOB;
