@@ -1134,19 +1134,22 @@ function handleControlFrame(connection: Connection, frame: WireFrame): void {
       });
       return;
     }
-    case "Subscribe":
-      if (JSON.parse(new TextDecoder().decode(frame.filterJson))?.topic === "remote.hosts") {
+    case "Subscribe": {
+      const filter = JSON.parse(new TextDecoder().decode(frame.filterJson)) as { topic?: string } | null;
+      if (filter?.topic === "remote.hosts") {
         connection.remoteHostSubscriptions.add(frame.subId);
         sendFrame(connection.socket, 0, { type: "Event", subId: frame.subId, eventJson: new TextEncoder().encode('{"type":"changed"}') });
         return;
       }
       if (frame.subId === 45 && new TextDecoder().decode(frame.filterJson) === '{"topic":"auth.recovery"}') return;
-      if (JSON.parse(new TextDecoder().decode(frame.filterJson))?.topic === "terminal.sessions") {
+      // The double has no Inbox requests to publish. The shell can still listen for changes.
+      if (filter?.topic === "auth.device-waiting" || filter?.topic === "remote.access-reports") return;
+      if (filter?.topic === "terminal.sessions") {
         connection.sessionInventorySubscriptions.add(frame.subId);
         sendSessionInventory(connection, frame.subId);
         return;
       }
-      if (meshDouble && JSON.parse(new TextDecoder().decode(frame.filterJson))?.topic === "mesh") {
+      if (meshDouble && filter?.topic === "mesh") {
         const { socket } = connection;
         const { subId } = frame;
         const stop = meshDouble.subscribe("mesh", (event) => { sendFrame(socket, 0, { type: "Event", subId, eventJson: new TextEncoder().encode(JSON.stringify(event)) }); }, () => undefined);
@@ -1155,6 +1158,7 @@ function handleControlFrame(connection: Connection, frame: WireFrame): void {
       }
       connection.socket.close(1002, "unexpected test-double subscription");
       return;
+    }
     case "Event": {
       if (!connection.viewerVisibility || frame.subId !== 0 || frame.eventJson.byteLength > 128) { connection.socket.close(1002, "invalid visibility notice"); return; }
       const notice = JSON.parse(new TextDecoder().decode(frame.eventJson)) as { topic?: unknown; hidden?: unknown };
