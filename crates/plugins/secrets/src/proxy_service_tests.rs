@@ -1209,7 +1209,10 @@ async fn audit_late_rows_share_the_next_barrier() {
     };
     let first = append(1);
     let limit = Duration::from_secs(2);
-    tokio::time::timeout(limit, syncs.recv()).await.unwrap().unwrap();
+    tokio::time::timeout(limit, syncs.recv())
+        .await
+        .unwrap()
+        .unwrap();
     let second = append(2);
     let third = append(3);
     tokio::time::timeout(limit, async {
@@ -1220,14 +1223,25 @@ async fn audit_late_rows_share_the_next_barrier() {
     .await
     .unwrap();
     release.send(()).unwrap();
-    tokio::time::timeout(limit, first).await.unwrap().unwrap().unwrap();
-    tokio::time::timeout(limit, syncs.recv()).await.unwrap().unwrap();
+    tokio::time::timeout(limit, first)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(limit, syncs.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(audit.sync.state().durable, 1);
     assert!(!second.is_finished());
     assert!(!third.is_finished());
     release.send(()).unwrap();
     for join in [second, third] {
-        tokio::time::timeout(limit, join).await.unwrap().unwrap().unwrap();
+        tokio::time::timeout(limit, join)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
     assert_eq!(audit.sync.state().durable, 3);
 }

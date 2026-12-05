@@ -764,16 +764,7 @@ async fn serve(
                         let socket = DeliverySocket {
                             socket, role: role.clone(), delivery: Arc::clone(&delivery),
                         };
-                        let Ok(stream) = tls
-                            .accept_with(socket, |connection| connection.enable_receive_buffer_wiping())
-                            .await
-                        else { return };
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .keep_alive(false)
-                            .wipe_read_buffers(true)
-                            .allowed_request_methods(REQUEST_METHODS)
-                            .serve_connection(TokioIo::new(stream), handler)
-                            .await;
+                        serve_http(&tls, socket, handler).await;
                     };
                     let mut close_role = role.clone();
                     tokio::select! {
@@ -786,6 +777,33 @@ async fn serve(
             }
         }
     }
+}
+
+/// Serve one proxy HTTP exchange with wiping at both sides of the TLS boundary.
+pub(crate) async fn serve_http<S, H>(tls: &tokio_rustls::TlsAcceptor, socket: S, handler: H)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    H: hyper::service::Service<
+            Request<Incoming>,
+            Response = Response<Full<Bytes>>,
+            Error = std::convert::Infallible,
+        >,
+{
+    let Ok(stream) = tls
+        .accept_with(socket, |connection| {
+            connection.enable_receive_buffer_wiping()
+        })
+        .await
+    else {
+        return;
+    };
+    let _ = hyper::server::conn::http1::Builder::new()
+        .keep_alive(false)
+        .wipe_read_buffers(true)
+        .wipe_write_buffers(true)
+        .allowed_request_methods(REQUEST_METHODS)
+        .serve_connection(TokioIo::new(stream), handler)
+        .await;
 }
 
 /// Drop the whole HTTP connection when its selected grant closes.

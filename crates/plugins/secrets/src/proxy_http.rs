@@ -290,7 +290,7 @@ impl Client {
         let header = authorization_header(&key)?;
         let transport = SensitiveHeaderIo::new(stream, header).with_target(endpoint);
         let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
-            .writev(false)
+            .writev(true)
             .wipe_read_buffers(true)
             .handshake(TokioIo::new(transport))
             .await
@@ -399,8 +399,8 @@ fn unicast_endpoint(ip: IpAddr) -> bool {
 /// Insert the checked credential and optional path at the TLS writer.
 /// The wiping head owns them outside Hyper's regular write buffer.
 ///
-/// Use this with Hyper's HTTP/1 client and `writev(false)`. The client presents
-/// the complete HTTP head before its body. A different framing fails closed.
+/// Use this with Hyper's HTTP/1 client and `writev(true)`. The client queues
+/// its complete HTTP head ahead of the body buffers. A split head fails closed.
 pub struct SensitiveHeaderIo<S> {
     /// Only an already authenticated connection should carry this writer.
     socket: S,
@@ -506,6 +506,25 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SensitiveHeaderIo<S> {
             return Poll::Ready(Ok(end + 2));
         }
         Pin::new(&mut self.socket).poll_write(cx, buf)
+    }
+
+    /// Replace the leading HTTP head and pass all body slices through without copying.
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffers: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        ready!(self.poll_head(cx))?;
+        if self.header.is_some() {
+            let head = buffers.iter().find(|buffer| !buffer.is_empty());
+            return self.poll_write(cx, head.map_or(&[], |head| &head[..]));
+        }
+        Pin::new(&mut self.socket).poll_write_vectored(cx, buffers)
+    }
+
+    /// Let Hyper queue the head and body as separate buffers.
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     /// Flush a completed Hyper head even when there is no request body.

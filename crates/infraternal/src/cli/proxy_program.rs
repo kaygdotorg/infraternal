@@ -433,8 +433,9 @@ impl ProxyTarget {
             let value = wiping_header(authorization).map_err(|_| io::ErrorKind::InvalidInput)?;
             let transport = SensitiveHeaderIo::new(socket, (header::AUTHORIZATION, value));
             let (mut sender, driver) = hyper::client::conn::http1::Builder::new()
-                .writev(false)
+                .writev(true)
                 .wipe_read_buffers(true)
+                .wipe_write_buffers(true)
                 .handshake(TokioIo::new(transport))
                 .await
                 .map_err(|_| io::ErrorKind::Other)?;

@@ -114,8 +114,8 @@ let
     outputHashes."gotatun-0.10.3" = "sha256-OvdNIAgCifkzf/USyyVrkkIeF/jwgnoA5ThrAUh7TEA=";
     outputHashes."keepass-0.0.0-placeholder-version" = "sha256-VPLVCyQ3TIozZMC875m1rDA8FqDOSoTWFMgU4sKvOhU=";
     outputHashes."http-1.6.0" = "sha256-FFXS5L82wl48RDB91gxN78Oc/rjyYmu1veX8rwfZ5ng=";
-    outputHashes."hyper-1.13.0" = "sha256-Or+S3Q52YeDJiSuqQ83eR2kxgvxC7eGN/tCeTIeaZWM=";
-    outputHashes."rustls-0.23.47" = "sha256-BgLGuMJHy5nIStZIpqPbCB/W10xKwN9Q8X8KrAwuXNY=";
+    outputHashes."hyper-1.13.0" = "sha256-36UCsX8o9YgId4in9aydGBTDqbNirzGIPhv3CIb80fg=";
+    outputHashes."rustls-0.23.47" = "sha256-3ETZjd7syW0l0M9xdYs4jeQi7rvmpmCflrroAb/Y+z0=";
   };
   bunDeps = stdenv.mkDerivation {
     # The name carries the lock's hash, so a changed lock is always fetched again
