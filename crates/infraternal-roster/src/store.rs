@@ -20,7 +20,9 @@
 //! chain must reach the pinned head with that exact digest; every change is
 //! verified again, so a tampered log cannot add anything. A log that ends
 //! before the pinned head means the disk was rolled back: loading fails
-//! closed and the peer re-pairs from a trusted checkpoint.
+//! closed and the peer re-pairs from a trusted checkpoint. A torn last
+//! append (a crash inside [`PinStore::record`], before the pin moved) is
+//! cut off on load, so the next append starts on a record boundary.
 //!
 //! [`PinStore::compact`] writes a fresh checkpoint and empties the log; the
 //! caller runs it when the log grows past [`COMPACT_AFTER`] changes, on a
@@ -183,10 +185,12 @@ impl PinStore {
         let log = fs::read(self.dir.join("changes.log"))?;
         let mut rest = log.as_slice();
         let mut count = 0;
-        while rest.len() >= 4 {
-            let len = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        while !rest.is_empty() {
+            let len = match rest.first_chunk::<4>() {
+                Some(prefix) => u32::from_be_bytes(*prefix) as usize,
+                None => break,
+            };
             if rest.len() < 4 + len {
-                // A torn final append; the pin was never moved past it.
                 break;
             }
             let change = &rest[4..4 + len];
@@ -196,6 +200,17 @@ impl PinStore {
                 Offer::Known | Offer::Stale => {}
                 Offer::Gap { .. } => return Err(StoreError::RolledBack),
             }
+        }
+        if !rest.is_empty() {
+            // A torn final append: record() syncs the log before it moves
+            // the pin, so the pin never covers these bytes. Cut them off
+            // before any new append lands behind them (#763 F2).
+            let whole = (log.len() - rest.len()) as u64;
+            let file = OpenOptions::new()
+                .write(true)
+                .open(self.dir.join("changes.log"))?;
+            file.set_len(whole)?;
+            file.sync_all()?;
         }
         let now = verifier.head();
         if head.deployment != now.deployment || now.generation < head.generation {

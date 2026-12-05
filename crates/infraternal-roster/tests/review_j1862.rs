@@ -12,14 +12,14 @@ mod common;
 
 use std::cell::Cell;
 
-use common::{Fixture, machine, order, plain_change};
+use common::{Fixture, add_machine_change, machine, order, plain_change};
 use infraternal_roster::keeper::{Continuity, Keeper, KeeperError, SetupClaim, TrustedClock};
 use infraternal_roster::object::{RawSignature, claim_statement, contexts};
 use infraternal_roster::permit::GrantSubkey;
 use infraternal_roster::setup::{SetupSecret, commit};
 use infraternal_roster::{
-    AccountId, AdminRecord, AdminSigner, CompositeKey, LocalAdminKey, Operation, PolicyId,
-    RequestId, Role, RoleKey, SetupPolicy, propose, prove_possession,
+    AccountId, AdminRecord, AdminSigner, CompositeKey, LocalAdminKey, Offer, Operation, PinStore,
+    PolicyId, RequestId, Role, RoleKey, SetupPolicy, propose, prove_possession,
 };
 
 /// A test clock the keeper trusts, set by hand.
@@ -253,4 +253,43 @@ fn replaced_keeper_refuses_and_database_stays_usable() {
         peer.offer(&change).unwrap();
     }
     assert_eq!(peer.head(), head);
+}
+
+/// R2 (F2): a torn final append is cut off on load, so the next record
+/// starts on a record boundary and the store keeps loading. Covers a torn
+/// length prefix too.
+#[test]
+fn torn_append_then_record_still_loads() {
+    for torn in [2usize, 4 + 100] {
+        let fx = Fixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("roster");
+        let mut v = fx.verifier();
+        let mut store = PinStore::open(&root).unwrap();
+        store.initialize(&v).unwrap();
+        let (record, secret) = machine(vec![]);
+        let first = add_machine_change(&fx, &v.view(), &record, &secret);
+        v.offer(&first).unwrap();
+        store.record(&v, &first).unwrap();
+        // Crash in the middle of appending the next change.
+        let (r2, s2) = machine(vec![]);
+        let c2 = add_machine_change(&fx, &v.view(), &r2, &s2);
+        let mut framed = u32::try_from(c2.len()).unwrap().to_be_bytes().to_vec();
+        framed.extend_from_slice(&c2);
+        {
+            use std::io::Write;
+            let mut log = std::fs::OpenOptions::new()
+                .append(true)
+                .open(root.join("changes.log"))
+                .unwrap();
+            log.write_all(&framed[..torn]).unwrap();
+        }
+        let mut store = PinStore::open(&root).unwrap();
+        let mut v = store.load().unwrap();
+        assert_eq!(v.head().generation, 1);
+        assert_eq!(v.offer(&c2).unwrap(), Offer::Applied);
+        store.record(&v, &c2).unwrap();
+        let again = PinStore::open(&root).unwrap().load().unwrap();
+        assert_eq!(again.head(), v.head());
+    }
 }
