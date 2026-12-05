@@ -78,7 +78,7 @@ const BATCH: i64 = 64;
 /// Seconds to wait before each further delivery attempt; the last repeats.
 const RETRY_AFTER: [u64; 4] = [5, 30, 300, 1_800];
 /// Prune after even a node whose clock lagged at admission has reached the bound.
-const RETIRE_SKEW: i64 = node_permission::CLOCK_SKEW as i64;
+const RETIRE_SKEW: i64 = node_permission::CLOCK_SKEW.cast_signed();
 /// What a signed permission says about the connection bound it carries, so [`NodeEnds::issue`]
 /// can store the deadline the node holds and not the one that was asked for.
 pub(crate) trait SignedDeadline {
