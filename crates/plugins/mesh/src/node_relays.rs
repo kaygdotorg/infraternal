@@ -231,6 +231,28 @@ struct DnsJob {
     refresh: Box<dyn FnOnce() -> io::Result<bool> + Send>,
 }
 
+/// The one DNS worker and the newest job waiting behind it. A job only waits while the
+/// worker runs; newer intent replaces it.
+#[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+#[derive(Default)]
+enum DnsQueue {
+    /// No worker runs and no job waits.
+    #[default]
+    Idle,
+    /// A worker runs. It takes the waiting job, if any, when it finishes the current one.
+    Running(Option<DnsJob>),
+}
+
+#[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+impl DnsQueue {
+    /// Drop a waiting job that newer intent or a mesh-down made obsolete.
+    fn drop_waiting(&mut self) {
+        if let Self::Running(waiting) = self {
+            *waiting = None;
+        }
+    }
+}
+
 /// Whether the accepted relay intent is waiting on host DNS.
 #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -260,10 +282,7 @@ struct State {
     dns_generation: u64,
     /// Keep one worker and only the newest job waiting behind it.
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
-    dns_worker: bool,
-    /// Replaced by newer intent while the worker handles an older refresh.
-    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
-    dns_job: Option<DnsJob>,
+    dns_queue: DnsQueue,
     role: Option<Role>,
     paths: Option<Paths>,
     /// A mesh-down pool that must finish closing before any new drivers can start.
@@ -837,7 +856,7 @@ impl RelayManager {
                 .is_some_and(requires_host_dns);
         state.dns_generation = state.dns_generation.wrapping_add(1);
         let generation = state.dns_generation;
-        state.dns_job = None;
+        state.dns_queue.drop_waiting();
         state.dns_status = if refresh {
             DnsStatus::Refreshing
         } else {
@@ -922,18 +941,23 @@ impl RelayManager {
         if state.dns_generation != job.generation {
             return;
         }
-        state.dns_job = Some(job);
-        if state.dns_worker {
-            return;
+        match &mut state.dns_queue {
+            DnsQueue::Running(waiting) => {
+                *waiting = Some(job);
+                return;
+            }
+            DnsQueue::Idle => state.dns_queue = DnsQueue::Running(Some(job)),
         }
-        state.dns_worker = true;
         let manager = Arc::downgrade(self);
         handle.spawn_blocking(move || {
             while let Some(current) = manager.upgrade() {
                 let job = {
                     let mut state = lock(&current.state);
-                    let Some(job) = state.dns_job.take() else {
-                        state.dns_worker = false;
+                    let DnsQueue::Running(waiting) = &mut state.dns_queue else {
+                        break;
+                    };
+                    let Some(job) = waiting.take() else {
+                        state.dns_queue = DnsQueue::Idle;
                         break;
                     };
                     job
@@ -1078,7 +1102,7 @@ impl RelayManager {
                 if state.dns_status == DnsStatus::Refreshing {
                     state.dns_status = DnsStatus::Deferred;
                 }
-                state.dns_job = None;
+                state.dns_queue.drop_waiting();
                 let relays = std::mem::take(&mut state.relays);
                 if state.pending_relays.is_none() && !relays.is_empty() {
                     state.pending_relays = Some(relays);
@@ -2686,7 +2710,7 @@ mod tests {
         }
         release.send(()).expect("finish the stale DNS snapshot");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while lock(&manager.state).dns_worker {
+        while matches!(lock(&manager.state).dns_queue, DnsQueue::Running(_)) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the DNS worker must finish the stale job"
