@@ -416,6 +416,7 @@ async fn prove_channel<C: Channel>(
     Ok(())
 }
 
+/// Publish the current direct path and clear any notice from the former HTTPS carrier.
 fn report(
     registry: &crate::plugin_control::Registry,
     link: Option<&Link>,

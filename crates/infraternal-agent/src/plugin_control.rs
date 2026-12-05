@@ -1568,6 +1568,7 @@ mod tests {
             serde_json::to_vec(&self.link).map_err(|_| PluginError::Rejected)
         }
     }
+    /// Apply retained path intent and report the observed transport without starting extra work.
     #[tokio::test]
     async fn retained_path_and_observed_transport_cross_the_lazy_worker() {
         use infraternal_plugin_api::server_path::{ServerLink, ServerLinkKind, ServerLinkReason};

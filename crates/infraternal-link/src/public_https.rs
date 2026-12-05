@@ -225,6 +225,8 @@ impl rustls::client::danger::ServerCertVerifier for PinnedServer {
 
 #[cfg(test)]
 mod tests {
+    //! Public HTTPS uses the protected host bundle for system trust.
+
     /// Hosted actions and host removal share the protected system bundle.
     #[test]
     fn loads_the_host_ca_bundle() {
