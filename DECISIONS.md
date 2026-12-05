@@ -6544,3 +6544,46 @@ access (#341 B19).
        Paste the token", uses the one word "token" on the screen and in the
        CLI, and says "Running it again replaces the old token." Owner:
        "please make sure to maintain our app aesthetic with motion".
+
+452. **Every feature surface is grilled and mocked up before it is built
+     (owner, 2026-12-05; sharpens PROCESS.md section 8):** "please make sure
+     every feature surface needs grilling/mockups before it is implemented".
+     No screen, sheet, menu, row or other user-facing surface goes into the
+     product until its design grill is answered and the owner has seen its
+     mockup in the shell preview. Backend work may still start after the
+     backend grill. A job that finds an ungrilled surface stops and reports
+     it as a question.
+
+453. **Feedback reports: picture, drawing and voice, kept private (owner,
+     2026-12-05, #773; amends D281):**
+     - **Scope.** A report holds a picture of the app taken inside the page,
+       drawing on it, and a voice note. Screen recording comes later, on
+       desktop only, measured first (iPhone Safari cannot record the screen;
+       recording in Chromium raised p95 frame time to 27-59 ms).
+     - **Destination (amends D281).** A report goes to the server owner's
+       Inbox. A copy goes to the project only if the person opts in, and it
+       is private, not a public discussion. Own reports go to a history in
+       Settings; other people's go to the Inbox.
+     - **Voice.** Speech becomes text on the device with moonshine-tiny,
+       only after its licence passes the AGPL check and it runs on a real
+       iPhone. English first.
+     - **Masking.** The Inbox copy hides text that matches secret patterns
+       with solid blocks (never blur); the project copy hides all terminal
+       text.
+     - **Defaults.** The picture is taken when the report toolbar opens. No
+       shake to report (a live motion sensor breaks the zero idle work
+       rule). Reports are kept 90 days; limits are 1.5 MB per picture,
+       2 minutes of voice and 4 MB per report. Sending needs no passkey tap.
+     - The report surfaces follow D452: grill and mockup first.
+     - **Rejected:** public GitHub Discussions for reports with pictures and
+       voice; picture-only first; a browser speech API (Chrome sends audio
+       to a vendor by default).
+
+454. **Liquid glass bend outside Chromium is measured, not assumed (owner,
+     2026-12-05, #691):** the edge bend runs in Chromium. For Safari
+     (including the iPhone app) and Firefox, a job measures a WebGL2
+     renderer of our own at 120 Hz on real Safari and Firefox. It ships only
+     if it holds 120 fps with no dropped frames; until then those browsers
+     get the glass without the bend. Rejected: the page-copy path in Safari
+     (1.52% late frames against 0.75% without glass) and Chromium-only for
+     good.
