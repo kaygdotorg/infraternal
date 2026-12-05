@@ -478,7 +478,9 @@ impl EnrollmentStore {
                 // Mirror the authorized read: a report for a foreign host is
                 // visible to the Owner only after the person has been removed.
                 let owner: Option<String> = sqlx::query_scalar(
-                    "SELECT u.id FROM users u JOIN remote_hosts h ON h.id=?                      WHERE u.owner=1 AND u.removed_at IS NULL AND (h.owner_id=u.id OR EXISTS(                      SELECT 1 FROM users p WHERE p.id=? AND p.removed_at IS NOT NULL))",
+                    "SELECT u.id FROM users u JOIN remote_hosts h ON h.id=?
+                     WHERE u.owner=1 AND u.removed_at IS NULL AND (h.owner_id=u.id OR EXISTS(
+                       SELECT 1 FROM users p WHERE p.id=? AND p.removed_at IS NOT NULL))",
                 )
                 .bind(host.as_bytes().as_slice())
                 .bind(person.to_string())

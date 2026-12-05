@@ -160,7 +160,9 @@ impl PeopleRemoval {
 
         // Account removal also exposes any unseen reports from foreign hosts.
         let inbox_owner: Option<String> = sqlx::query_scalar(
-            "SELECT u.id FROM users u WHERE u.owner=1 AND u.removed_at IS NULL AND EXISTS(              SELECT 1 FROM remote_access_reports r JOIN remote_hosts h ON h.id=r.host_id              WHERE r.person_id=? AND r.seen_at IS NULL AND h.owner_id<>u.id)",
+            "SELECT u.id FROM users u WHERE u.owner=1 AND u.removed_at IS NULL AND EXISTS(
+              SELECT 1 FROM remote_access_reports r JOIN remote_hosts h ON h.id=r.host_id
+              WHERE r.person_id=? AND r.seen_at IS NULL AND h.owner_id<>u.id)",
         )
         .bind(&target)
         .fetch_optional(&mut *tx)
