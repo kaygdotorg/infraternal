@@ -984,7 +984,7 @@ pub(crate) fn outbound_tls_connector(
             .map_err(|_| ClientFailure::TlsConfiguration);
     }
     #[cfg(not(feature = "test-trust-anchor"))]
-    let extra_roots = Vec::new();
+    let extra_roots = Vec::<Vec<u8>>::new();
     #[cfg(feature = "test-trust-anchor")]
     let extra_roots = test_trust_anchor::roots()?;
     public_https::public(extra_roots.into_iter().map(Into::into), false)
