@@ -51,6 +51,8 @@ host-login = ["nix/uio"]
 ca-handoff = ["dep:openssl", "locked-bytes"]
 # Private page-backed buffers for process-local keys.
 locked-bytes = []
+# Test-only allocator that checks synthetic markers at heap release.
+plaintext-probe = []
 # The root agent's per-user desktop helper entry and its peer code-signing
 # check (D203 C2, #146); compiled only with app windows.
 desktop-user = ["dep:infraternal-code-identity"]
