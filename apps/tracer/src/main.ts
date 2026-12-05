@@ -256,10 +256,14 @@ async function start(): Promise<void> {
  * answer leads to replaces either card. What wakes up: two one-shot timeouts and, while "Connecting" shows, the shared
  * count-up's four updates a second; all of them stop at the first answer or once the offline card shows. "Try again"
  * uses it with `showConnecting` false: only the deadline, since its button already counts.
+ * @param fontsReady resolves when the card may be drawn without a font swap
+ * @param showConnecting false to skip the "Connecting" card and keep only the deadline
+ * @param counting a count-up already shown (the "Try again" button's); it stops with the wait, so no interval or
+ *   animation outlives the screen that showed it (zero idle timers rule, J1885 X1)
  */
-function watchStartup(fontsReady: Promise<void>, showConnecting = true): void {
+function watchStartup(fontsReady: Promise<void>, showConnecting = true, counting?: ReturnType<typeof loading>): void {
   endStartupWait();
-  let busy: ReturnType<typeof loading> | undefined;
+  let busy: ReturnType<typeof loading> | undefined = counting;
   const connecting = !showConnecting ? 0 : window.setTimeout(() => {
     void fontsReady.then(() => {
       if (startupWait !== stop) return;
@@ -309,10 +313,13 @@ function renderOffline(): void {
   renderUnavailable(offlineSentence(offlineReason()), undefined, true);
 }
 
-/** Retry startup with fresh auth requests after a connection failure or cooldown. */
-async function refreshAuth(): Promise<void> {
+/**
+ * Retry startup with fresh auth requests after a connection failure or cooldown.
+ * @param counting the "Try again" button's count-up, if any; the wait stops it at the answer or the deadline
+ */
+async function refreshAuth(counting?: ReturnType<typeof loading>): Promise<void> {
   // The same deadline as start-up, without the "Connecting" card: the button already shows the wait (J1875 N2).
-  watchStartup(Promise.resolve(), false);
+  watchStartup(Promise.resolve(), false, counting);
   try {
     await showAuthState(await checkStatus());
   } catch (error: unknown) {
@@ -453,8 +460,7 @@ function renderUnavailable(message: string, retryAt?: number, retryWhenOnline = 
     retry.addEventListener("click", () => {
       if (previewProto()) { location.reload(); return; }
       retry.disabled = true;
-      loading(retry.querySelector<HTMLElement>(".busy-count")!, 400);
-      void refreshAuth();
+      void refreshAuth(loading(retry.querySelector<HTMLElement>(".busy-count")!, 400));
     }, { once: true });
     if (retryWhenOnline) {
       window.addEventListener("online", () => {

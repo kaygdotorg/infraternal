@@ -194,6 +194,57 @@ test("a lie-fi cold start shows Connecting at once, then says the server is not 
   } finally { await context.close(); }
 });
 
+/**
+ * Counts the page's live intervals and its animation frames; added before the page's own scripts. Lets a test prove a
+ * still screen keeps no timer or animation running (zero idle timers rule).
+ */
+function timerProbe(): void {
+  const live = new Set<number>();
+  const setInterval = window.setInterval.bind(window);
+  const clearInterval = window.clearInterval.bind(window);
+  const requestAnimationFrame = window.requestAnimationFrame.bind(window);
+  let frames = 0;
+  const probed = window as unknown as Record<string, unknown>;
+  probed.setInterval = (handler: TimerHandler, ms?: number, ...rest: unknown[]): number => { const id = setInterval(handler, ms, ...rest); live.add(id); return id; };
+  probed.clearInterval = (id?: number): void => { if (id !== undefined) live.delete(id); clearInterval(id); };
+  probed.requestAnimationFrame = (callback: FrameRequestCallback): number => requestAnimationFrame((time) => { frames++; callback(time); });
+  probed.__timers = { live: () => live.size, frames: () => frames };
+}
+
+test("Try again in lie-fi leaves no interval or animation running once the offline card is back (J1885 X1)", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await installShell(context);
+    await server.switch("lie-fi");
+    const page = await context.newPage();
+    await page.addInitScript(timerProbe);
+    await page.goto(origin, { waitUntil: "commit", timeout: 10_000 });
+    await expect(page.getByRole("heading", { name: "Connect to load your layout" })).toBeVisible({ timeout: 6_000 });
+    type Timers = { __timers: { live(): number; frames(): number } };
+    const live = (): Promise<number> => page.evaluate(() => (window as unknown as Timers).__timers.live());
+    const framesIn2s = async (): Promise<number> => {
+      const start = await page.evaluate(() => (window as unknown as Timers).__timers.frames());
+      await page.waitForTimeout(2_000);
+      return (await page.evaluate(() => (window as unknown as Timers).__timers.frames())) - start;
+    };
+    await page.waitForTimeout(500);
+    const before = { live: await live(), frames: await framesIn2s() };
+    for (let i = 0; i < 3; i++) {
+      const button = page.getByRole("button", { name: "Try again" });
+      const clicked = await button.elementHandle();
+      await button.click();
+      // The 3 s deadline puts a new offline card in place of the clicked one.
+      await expect.poll(() => clicked!.evaluate((element) => element.isConnected), { timeout: 6_000 }).toBe(false);
+      await expect(page.getByRole("button", { name: "Try again" })).toBeEnabled();
+    }
+    await page.waitForTimeout(500);
+    const after = { live: await live(), frames: await framesIn2s() };
+    console.log(`offline-start retries: live intervals ${before.live} -> ${after.live}, frames per 2 s ${before.frames} -> ${after.frames}`);
+    expect(after.live).toBe(0);
+    expect(after.frames).toBeLessThanOrEqual(before.frames + 2);
+  } finally { await context.close(); }
+});
+
 test("a cold start with the server down says the server is not reachable at once, from the cached shell", async ({ browser }) => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   try {
