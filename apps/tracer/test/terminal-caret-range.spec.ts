@@ -67,6 +67,11 @@ test("the clipboard selection survives: a dragged selection keeps its text and c
   await expect.poll(() => hostRanges(page)).toBe(0);
   expect(await page.evaluate(() => window.__tracerTestDouble!.selectionText())).toBe(chosen);
   await page.keyboard.press("ControlOrMeta+c");
+  // Chromium lets the page read the clipboard it was granted; WebKit refuses the permission, so a trusted paste carries the text.
+  if (browserName === "chromium") {
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(chosen);
+    return;
+  }
   await page.evaluate(() => {
     document.querySelector("#terminal-host textarea")!.addEventListener("paste", (event: Event) => {
       const paste = event as ClipboardEvent;

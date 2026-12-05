@@ -279,7 +279,7 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
   void onDemand(() => import("./host-removal.on-demand")).then((module) => module.createHostRemoval(core, (id) => {
     setupPendingHostIds.delete(id);
     sessions.forgetHost(id);
-  })).then((adapter) => { readyRemoval = adapter; });
+  })).then((adapter) => { readyRemoval = adapter; core.refreshPalette(); });
   const offTakeoverWelcome = connection.onWelcome(() => takeover.welcomed());
   /** Ends the takeover toast and its listeners (both teardown paths). */
   const disposeTakeover = (): void => { offTakeoverWelcome(); document.removeEventListener("visibilitychange", onTakeoverVisibility); takeover.dispose(); };
