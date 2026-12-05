@@ -615,14 +615,12 @@ async fn the_last_generation_is_kept_only_as_long_as_it_could_be_live() {
     world.ends.renewed(&renewal, None, 2_000).await.unwrap();
     let retire_at = renewal.until + node_permission::CLOCK_SKEW;
     assert_eq!(world.ends.next_wake().await, Ok(Some(retire_at)));
-    assert!(
-        world
-            .ends
-            .claim_renewals(6_000, 64, 9_000_000, 1)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let expired = world
+        .ends
+        .claim_renewals(6_000, 64, 9_000_000, 1)
+        .await
+        .unwrap();
+    assert_eq!(expired.len(), 0, "an expired confirmed bound cannot renew");
     world
         .ends
         .reconcile(retire_at - 1, &reading(None))
