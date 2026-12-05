@@ -106,7 +106,7 @@ pub async fn connect(connector: &Connector, host: &str, socket: TcpStream) -> io
 pub fn notice(connection: &ClientConnection) -> Option<&'static str> {
     (connection
         .negotiated_key_exchange_group()
-        .map(|group| group.name())
+        .map(rustls::crypto::SupportedKxGroup::name)
         != Some(NamedGroup::X25519MLKEM768))
     .then_some(infraternal_plugin_api::server_path::NOT_POST_QUANTUM)
 }
