@@ -43,11 +43,11 @@ export interface Scenario {
 
 /** The account screens this fixture can show. */
 export const SCENARIOS: Scenario[] = [
-  { id: "community", label: "Community owner", hint: "no organisation, no role, no email", keywords: "community ce owner empty email", person: KAYG },
-  { id: "member", label: "Enterprise member", hint: "Northwind Labs · Member · email set", keywords: "enterprise member ee organisation role northwind",
-    person: { name: "Asha Verma", username: "asha", email: "asha@northwind.example", org: { name: "Northwind Labs", role: "Member" }, loginAs: [{ account: "asha", hosts: [MANY[0]!, MANY[1]!, mac("mac-studio", "design"), MANY[2]!, MANY[5]!] }], passkeys: 2, recovery: verified(21), devices: 3 } },
-  { id: "admin", label: "Admin (EE)", hint: "Northwind Labs · Admin", keywords: "admin administrator ee organisation role northwind",
-    person: { name: "Ravi Menon", username: "ravi", email: "ravi@northwind.example", org: { name: "Northwind Labs", role: "Admin" }, loginAs: [{ account: "ravi", hosts: MANY.slice(0, 9) }, { account: "root", hosts: [MANY[0]!, MANY[4]!, MANY[2]!] }, { account: "deploy", hosts: [MANY[5]!, MANY[7]!] }], passkeys: 3, recovery: verified(2), devices: 5 } },
+  { id: "owner", label: "Owner", hint: "no email", keywords: "owner empty email", person: KAYG },
+  { id: "member", label: "Member", hint: "email set", keywords: "member role",
+    person: { name: "Asha Verma", username: "asha", email: "asha@northwind.example", role: "member", loginAs: [{ account: "asha", hosts: [MANY[0]!, MANY[1]!, mac("mac-studio", "design"), MANY[2]!, MANY[5]!] }], passkeys: 2, recovery: verified(21), devices: 3 } },
+  { id: "admin", label: "Admin", hint: "multiple logins", keywords: "admin administrator role",
+    person: { name: "Ravi Menon", username: "ravi", email: "ravi@northwind.example", role: "admin", loginAs: [{ account: "ravi", hosts: MANY.slice(0, 9) }, { account: "root", hosts: [MANY[0]!, MANY[4]!, MANY[2]!] }, { account: "deploy", hosts: [MANY[5]!, MANY[7]!] }], passkeys: 3, recovery: verified(2), devices: 5 } },
   { id: "recovery", label: "recovery key never verified", hint: "the value says it; amber mark on the pill", keywords: "attention recovery key never verified amber concern",
     person: { ...KAYG, recovery: { setUp: true, verifiedAt: null } } },
   { id: "recovery-stale", label: "recovery key not verified for months", hint: "\"Not verified since <date>, verify now\"", keywords: "attention recovery key stale old verify date amber concern",
@@ -82,7 +82,7 @@ const WORST: Person = {
   name: "Aleksandra Wiśniewska-Kowalczyk",
   username: "aleksandra.wisniewska-kowalczyk2",
   email: "aleksandra.wisniewska-kowalczyk+billing-notifications@northwind-industries-holdings.example.com",
-  org: { name: "Northwind Industries Holdings International (EMEA Platform Infrastructure)", role: "Admin" },
+  role: "admin",
   loginAs: [
     { account: "aleksandra.wisniewska-kowalczyk2", hosts: [linux("build-agent-eu-central-1a-ephemeral-0042.internal.example.com", "ci", "customer-acme-corporation-emea-production-tier-1", "eu-central", "prod"), mac("mac-studio-design-floor-3-east", "dev"), ...fleet(1200)] },
     { account: "root", hosts: fleet(41, 100) },
@@ -100,7 +100,7 @@ const WORST: Person = {
   passkeys: 12, recovery: verified(420), devices: 38,
 };
 
-/** Nothing set: no name, no email, no organisation, no machines, no passkey, no recovery key, no devices. */
+/** Nothing set: no name, no email, no machines, no passkey, no recovery key, no devices. */
 const EMPTY: Person = { name: "", username: "kayg", email: "", loginAs: [], passkeys: 0, recovery: { setUp: false, verifiedAt: null }, devices: 0 };
 
 /** Everything at exactly one: a one-letter name, the shortest realistic email, one account on one tagged machine, one passkey, one device. */
@@ -116,7 +116,13 @@ export interface AccountDouble extends AccountModel {
   setData(id: DataId): void;
 }
 
-export function createAccountDouble(initial = "community"): AccountDouble {
+/**
+ * Creates an in-memory Account test double seeded with the named scenario.
+ *
+ * Clones fixture data on each switch so preview edits never leak across
+ * scenarios or test cases.
+ */
+export function createAccountDouble(initial = "owner"): AccountDouble {
   const find = (id: string): Scenario => SCENARIOS.find((s) => s.id === id) ?? SCENARIOS[0]!;
   let id = find(initial).id;
   let person: Person = structuredClone(find(id).person);

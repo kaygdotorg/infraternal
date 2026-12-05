@@ -108,8 +108,8 @@ class ReleaseScripts(unittest.TestCase):
             (repo / 'scripts/release/traefik_component.py').write_text('''import argparse, hashlib, json
 from pathlib import Path
 p=argparse.ArgumentParser(); p.add_argument("--release-version", required=True); p.add_argument("--os", required=True); p.add_argument("--arch", required=True); p.add_argument("--output", type=Path, required=True); a=p.parse_args()
-name=f"traefik_v3.7.17_{a.os}_{a.arch}.tar.gz"; relative=f"components/{a.release_version}/proxy/{a.os}/{a.arch}/{name}"; payload=f"fixture:{a.os}:{a.arch}".encode(); destination=a.output/relative; destination.parent.mkdir(parents=True, exist_ok=True); destination.write_bytes(payload)
-manifest={"component":"traefik","version":"3.7.17","release_version":a.release_version,"os":a.os,"arch":a.arch,"archive_filename":name,"archive_url":f"https://github.com/traefik/traefik/releases/download/v3.7.17/{name}","mirror_path":relative,"archive_sha256":hashlib.sha256(payload).hexdigest(),"archive_size":len(payload),"executable":"traefik","executable_sha256":"0"*64,"executable_size":1,"license":"MIT"}
+name=f"traefik_v3.8.0_{a.os}_{a.arch}.tar.gz"; relative=f"components/{a.release_version}/proxy/{a.os}/{a.arch}/{name}"; payload=f"fixture:{a.os}:{a.arch}".encode(); destination=a.output/relative; destination.parent.mkdir(parents=True, exist_ok=True); destination.write_bytes(payload)
+manifest={"component":"traefik","version":"3.8.0","release_version":a.release_version,"os":a.os,"arch":a.arch,"archive_filename":name,"archive_url":f"https://github.com/traefik/traefik/releases/download/v3.8.0/{name}","mirror_path":relative,"archive_sha256":hashlib.sha256(payload).hexdigest(),"archive_size":len(payload),"executable":"traefik","executable_sha256":"0"*64,"executable_size":1,"license":"MIT"}
 (a.output/f"proxy-traefik-{a.os}-{a.arch}.json").write_text(json.dumps(manifest)+"\\n")
 ''')
             # The web build stand-in: a tiny archive, so the test needs no bun (#211 S6).
@@ -153,7 +153,7 @@ manifest={"component":"traefik","version":"3.7.17","release_version":a.release_v
                 self.assertEqual((bundle / 'infraternal-web.tar').read_text(), 'web-fixture\n')
                 targets = [('linux', 'amd64'), ('linux', 'arm64'), ('darwin', 'amd64'), ('darwin', 'arm64')]
                 for os_name, arch in targets:
-                    name = f'traefik_v3.7.17_{os_name}_{arch}.tar.gz'
+                    name = f'traefik_v3.8.0_{os_name}_{arch}.tar.gz'
                     relative = Path('components') / bundle.name / 'proxy' / os_name / arch / name
                     self.assertTrue((bundle / f'proxy-traefik-{os_name}-{arch}.json').is_file())
                     self.assertTrue((bundle / relative).is_file())
@@ -351,13 +351,13 @@ manifest={"component":"traefik","version":"3.7.17","release_version":a.release_v
                         files[name] = (ROOT / name).read_bytes()
             component_archives = {}
             for os_name, arch in [('linux', 'amd64'), ('linux', 'arm64'), ('darwin', 'amd64'), ('darwin', 'arm64')]:
-                filename = f'traefik_v3.7.17_{os_name}_{arch}.tar.gz'
+                filename = f'traefik_v3.8.0_{os_name}_{arch}.tar.gz'
                 relative = f'components/{version}/proxy/{os_name}/{arch}/{filename}'
                 payload = f'synthetic archive {os_name} {arch}'.encode()
                 manifest = {
-                    'component': 'traefik', 'version': '3.7.17', 'release_version': version,
+                    'component': 'traefik', 'version': '3.8.0', 'release_version': version,
                     'os': os_name, 'arch': arch, 'archive_filename': filename,
-                    'archive_url': f'https://github.com/traefik/traefik/releases/download/v3.7.17/{filename}',
+                    'archive_url': f'https://github.com/traefik/traefik/releases/download/v3.8.0/{filename}',
                     'mirror_path': relative, 'archive_sha256': hashlib.sha256(payload).hexdigest(),
                     'archive_size': len(payload), 'executable': 'traefik',
                     'executable_sha256': hashlib.sha256(b'synthetic executable').hexdigest(),

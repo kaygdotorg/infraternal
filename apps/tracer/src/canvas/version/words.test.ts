@@ -1,12 +1,13 @@
-/** Verify the wording of the version and licence states. */
+/** Verify the wording of the version and update states. */
 
 import { describe, expect, test } from "bun:test";
 import type { VersionFacts } from "./source";
 import type { Fleet } from "./updates";
-import { editionTag, endLine, licenceLabel, panelTitle, pillState, targetNames, updatesAvailable, updatesLine } from "./words";
+import { panelTitle, pillState, targetNames, updatesAvailable, updatesLine } from "./words";
 
+/** Builds a minimal VersionFacts fixture with an unchecked update state for wording tests. */
 const facts = (over: Partial<VersionFacts> = {}): VersionFacts => ({
-  version: "0.4.2", copy: "0.4.2-abc", hosts: [], licence: { tier: "community" }, updates: { kind: "unknown" }, ...over,
+  version: "0.4.2", copy: "0.4.2-abc", hosts: [], updates: { kind: "unknown" }, ...over,
 });
 const T = (name: string) => ({ name, from: "0.4.0", to: "0.4.2" });
 
@@ -48,39 +49,16 @@ describe("the pill", () => {
     expect(pillState(facts(), { kind: "unknown" }).status).toBe("unknown");
   });
 
-  test("the tip and the spoken name carry the status and the edition in words", () => {
+  test("the tip and the spoken name carry the version and update status", () => {
     const s = pillState(facts(), { kind: "available", targets: [T("a"), T("b")] });
-    expect(s.tip).toBe("2 updates available · Community");
-    expect(s.label).toBe("Version 0.4.2. 2 updates available. Community edition. Opens version and updates");
-    expect(pillState(facts(), { kind: "unknown" }).tip).toBe("Version 0.4.2 · Community");
+    expect(s.tip).toBe("2 updates available");
+    expect(s.label).toBe("Version 0.4.2. 2 updates available. Opens version and updates");
+    expect(pillState(facts(), { kind: "unknown" }).tip).toBe("Version 0.4.2");
+    expect(pillState(facts(), { kind: "unknown" }).label).toBe("Version 0.4.2. Opens version and updates");
   });
 
-  test("a licence about to end tints the edition and the tip says when", () => {
-    const f = facts({ licence: { tier: "enterprise", days: 7 } });
-    expect(pillState(f, { kind: "current" })).toMatchObject({ edition: "EE", attention: "soon" });
-    expect(pillState(f, { kind: "current" }).tip).toBe("Up to date · Enterprise, licence ends in 7 days");
-    expect(pillState(facts({ licence: { tier: "enterprise", days: -2, endedTier: "enterprise" } }), { kind: "current" })).toMatchObject({ edition: "CE", attention: "ended" });
-  });
 });
 
-describe("the licence lines", () => {
-  test("the section is titled by the edition, and the heading says the version once", () => {
-    expect(licenceLabel({ tier: "community" })).toBe("Community edition");
-    expect(licenceLabel({ tier: "enterprise", holder: "Northwind Labs" })).toBe("Enterprise edition · Northwind Labs");
-    expect(panelTitle(facts())).toBe("infraternal 0.4.2");
-    expect(editionTag({ tier: "enterprise" })).toBe("EE");
-  });
-
-  test("a licence says when it ends in plain words", () => {
-    const now = Date.UTC(2026, 9, 15);
-    expect(endLine({ tier: "enterprise" }, now)).toEqual({ key: "Valid", value: "Never ends" });
-    expect(endLine({ tier: "enterprise", days: 7 }, now).value).toMatch(/22 Oct 2026 · in 7 days/);
-    expect(endLine({ tier: "enterprise", days: 79 }, now).key).toBe("Renews");
-    expect(endLine({ tier: "community", endedTier: "enterprise", days: -7 }, now).value).toMatch(/^Enterprise ended 8 Oct 2026$/);
-  });
-
-  test("no prices anywhere in the wording", () => {
-    const all = [licenceLabel({ tier: "community" }), licenceLabel({ tier: "enterprise", holder: "X" }), pillState(facts(), { kind: "current" }).tip].join(" ");
-    expect(all).not.toMatch(/[$€£]|\bprice|\bper (seat|month|year)/i);
-  });
+test("the panel heading gives the product and version", () => {
+  expect(panelTitle(facts())).toBe("infraternal 0.4.2");
 });

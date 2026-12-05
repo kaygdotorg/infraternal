@@ -1,5 +1,7 @@
 /** Bundles the tracer and workers, copies licensed fonts, and writes static compressed encodings. */
 import { cp, mkdir, rm } from "node:fs/promises";
+import { verifySearchWorker } from "./check-search-assets";
+import { SEARCH_LOADER_PATH } from "./src/search-wire";
 import { precompress } from "./precompress";
 import { pngToIco } from "./favicon-ico";
 import { browserFileLoader } from "./browser-build";
@@ -38,10 +40,11 @@ const plugins: BunPlugin[] = [...(docsDataset ? [docsDatasetPlugin] : []), ...(c
       builder.onLoad({ filter: /.*/, namespace: "left-out" }, () => ({ contents: "export const mountMockup = undefined; export const mountAddHostPrototype = undefined; export const mountCanvas = undefined; export const mountPerfHud = undefined; export const createLayoutReviewDouble = undefined;", loader: "js" }));
     },
   }])];
+/** Emit the page and independent worker entries for the browser. */
 const build = await Bun.build({
   // The app-window decode worker is an on-demand entry: its file name ends in `.on-demand.ts`, so the transfer gate counts it
   // with the other on-demand code and not with the first screen (chunk-classes.ts).
-  entrypoints: ["src/main.ts", "src/offline.worker.ts", "../../packages/ui/src/backdrop.worker.ts", "../../packages/ui/src/faulty-terminal.worker.ts", "src/canvas/appwin/decode.worker.on-demand.ts"],
+  entrypoints: ["src/main.ts", "src/offline.worker.ts", "src/search.worker.on-demand.ts", "../../packages/ui/src/backdrop.worker.ts", "../../packages/ui/src/faulty-terminal.worker.ts", "src/canvas/appwin/decode.worker.on-demand.ts"],
   outdir: dist,
   naming: { entry: "[name].js" },
   // TRACER_NO_MINIFY=1 or TRACER_BUILD_READABLE=1 keeps function names, so a CPU profile can be read.
@@ -98,8 +101,22 @@ const entryName = names.get("main.js")!;
 // The bundler's lists name the entry `main.js`; follow the rename so the chunk classes and the preload hints are about real files.
 /** The bundler's outputs with the entry under its hashed name. */
 const outputs = Object.fromEntries(Object.entries((build as unknown as { metafile: { outputs: Record<string, MetaOutput> } }).metafile.outputs).map(([path, out]) => [path.replace(/^\.\/main\.js$/, `./${entryName}`).replace(/^main\.js$/, entryName), out]));
-// The budget gate reads this: which chunks the first screen needs and which load later (D188).
-await Bun.write(`${dist}/chunks.json`, JSON.stringify(classifyChunks(outputs), null, 1));
+/** When fast asks, identify only the two Inbox chunks in an external test receipt for J1791 (#765). */
+const hiddenWorkMap = process.env.TRACER_HIDDEN_WORK_MAP;
+if (hiddenWorkMap) {
+  const chunksFor = (source: string): string[] => Object.entries(outputs)
+    .filter(([, output]) => Object.keys(output.inputs ?? {}).some((path) => path.endsWith(source)))
+    .map(([path]) => path.split("/").at(-1)!);
+  await Bun.write(hiddenWorkMap, JSON.stringify({
+    devicesWaiting: chunksFor("/canvas/devices-waiting.on-demand.ts"),
+    accessLeft: chunksFor("/canvas/access-left.on-demand.ts"),
+  }));
+}
+/** The first screen and deferred assets, grouped for the transfer budget (D188). */
+const classes = classifyChunks(outputs);
+// The generated binding is loaded by name from the worker after its first request.
+classes.onDemand.push(SEARCH_LOADER_PATH);
+await Bun.write(`${dist}/chunks.json`, JSON.stringify(classes, null, 1));
 // The first screen's code is fetched in parallel with the page instead of one import level per round trip (entry-preload.ts).
 // A device that has signed in before also gets the code of the screen it is about to open, so the terminal does not wait for the session answer.
 /** The files every visit needs at once: the entry and its static imports. */
@@ -112,5 +129,16 @@ if (engineFiles.length !== 1) throw new Error(`expected one engine wasm in the b
 await Bun.write(`${dist}/index.html`, withReturningVisitPreload(withModulePreload(withHashedReferences(page, names, pageFonts), firstScreen), returningVisit, engineFiles));
 // Tools ask for /favicon.ico by habit, whatever the page's <link> says; give them a real icon (#518).
 await Bun.write(`${dist}/favicon.ico`, pngToIco(new Uint8Array(await Bun.file("icons/dark-32.png").arrayBuffer())));
+/** The binding loads on the worker's first request, outside the page preload. */
+const searchAssets = process.env.TRACER_SEARCH_ASSETS;
+if (searchAssets) {
+  await cp(searchAssets, `${dist}/search`, { recursive: true });
+} else {
+  const search = Bun.spawn(["../../scripts/build-search-wasm", `${dist}/search`], {
+    stdout: "inherit", stderr: "inherit",
+  });
+  if (await search.exited !== 0) throw new Error("search WebAssembly build failed");
+}
+await verifySearchWorker(dist);
 await precompress(dist);
 console.log(`built ${build.outputs.map((output) => output.path.split("/").at(-1)).join(", ")}`);

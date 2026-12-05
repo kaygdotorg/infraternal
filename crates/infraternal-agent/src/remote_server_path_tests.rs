@@ -10,6 +10,7 @@ use infraternal_plugin_api::{
 };
 use infraternal_plugin_remote::remote_bindings::{Bindings, LeasedBinding};
 use infraternal_protocol::Frame;
+use quinn::AsyncUdpSocket;
 use std::net::IpAddr;
 
 /// Only TLS alert codes count as an identity refusal; other QUIC failures do not trigger the fallback.
@@ -59,6 +60,7 @@ async fn run(
             renewal,
             registry.clone(),
             connected,
+            infraternal_plugin_api::network_change::NetworkChanges::new(),
         )
     }))
     .await
@@ -2067,6 +2069,7 @@ async fn failed_control_worker_returns_to_retry_owner() {
             None,
             crate::plugin_control::Registry::unavailable(),
             tokio::sync::watch::channel(false).0,
+            infraternal_plugin_api::network_change::NetworkChanges::new(),
         )),
     )
     .await
@@ -2254,6 +2257,9 @@ async fn backed_discovery_keeps_control_cancellation_and_udp_recovery_bounded() 
                     std::task::Poll::Ready(Steered::Retired(_)) => {
                         panic!("the peer never sent a retirement frame")
                     }
+                    std::task::Poll::Ready(Steered::NetworkChanged) => {
+                        panic!("no network change was published in this test")
+                    }
                     std::task::Poll::Pending => std::task::Poll::Ready(false),
                 })
                 .await;
@@ -2379,4 +2385,233 @@ async fn https_link_advice_keeps_its_own_window() {
         })
         .unwrap();
     assert!(line.contains("HTTPS server link: 1 more"));
+}
+
+/// J1552 P1-2: `watch_https_after_changes` drops an unanswered HTTPS link at
+/// the concrete 1 s `NETWORK_CHANGE_PING_DEADLINE` (fails if raised to 60 s).
+#[tokio::test(start_paused = true)]
+async fn watch_https_after_changes_drops_silent_link_at_1s_deadline() {
+    let changes = infraternal_plugin_api::network_change::NetworkChanges::new();
+    let mut net_rx = changes.subscribe();
+    let probe = crate::remote_websocket::WebSocketProbe::default();
+    changes.publish(
+        infraternal_plugin_api::network_change::NetworkChangeKind::NetworkChange {
+            source_changed: true,
+        },
+    );
+    let started = tokio::time::Instant::now();
+    super::watch_https_after_changes(&probe, &mut net_rx).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(2),
+        "expected silent HTTPS link to drop at 1 s deadline, took {elapsed:?}"
+    );
+}
+
+/// Gates client input and signals when Quinn handles the receive barrier.
+#[derive(Debug)]
+struct CuttableReceive {
+    path: Arc<PathSocket>,
+    closed: std::sync::atomic::AtomicBool,
+    rebound: tokio::sync::Notify,
+}
+
+impl AsyncUdpSocket for CuttableReceive {
+    /// Quinn creates a poller when its connection handles the rebind event.
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            self.rebound.notify_one();
+        }
+        self.path.clone().create_io_poller()
+    }
+
+    /// Sends through the selected path, including the silent destination.
+    fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
+        self.path.try_send(transmit)
+    }
+
+    /// Leaves any unread datagrams in the socket once the fixture cuts input.
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<io::Result<usize>> {
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            std::task::Poll::Pending
+        } else {
+            self.path.poll_recv(cx, bufs, meta)
+        }
+    }
+
+    /// Keeps the physical socket and address the same across the barrier.
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.path.local_addr()
+    }
+}
+
+/// J1552 P1-2: `watch_link_after_changes` drops an unanswered QUIC link at
+/// the concrete 1 s `NETWORK_CHANGE_PING_DEADLINE` (fails if raised to 60 s).
+#[tokio::test]
+async fn watch_link_after_changes_drops_silent_quic_link_at_1s_deadline() {
+    let ca = root();
+    let server = Server::new(
+        &leaf(&ca, true),
+        std::slice::from_ref(&ca.certificate),
+        "127.0.0.1:0".parse().unwrap(),
+    );
+    let enrolled = server.endpoint.local_addr().unwrap();
+    let identity = identity(&ca, enrolled);
+    let driver = DialRuntime::new();
+    let path = PathSocket::from_udp(
+        std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+        enrolled,
+        driver.runtime().as_ref(),
+    )
+    .unwrap();
+    let socket = Arc::new(CuttableReceive {
+        path: path.clone(),
+        closed: std::sync::atomic::AtomicBool::new(false),
+        rebound: tokio::sync::Notify::new(),
+    });
+    let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        socket.clone(),
+        driver.runtime(),
+    )
+    .unwrap();
+    endpoint.set_default_client_config(
+        remote_quic::client_config(&identity.identity, &identity.roots).unwrap(),
+    );
+    let connection = super::super::quic_connect(&endpoint, &identity)
+        .await
+        .unwrap();
+    assert!(super::quic_ping_within(&connection, Duration::from_secs(2)).await);
+
+    let silent = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
+    path.use_mesh(silent.local_addr().unwrap());
+    socket
+        .closed
+        .store(true, std::sync::atomic::Ordering::Release);
+    // Rebind queues an event behind any datagrams already handed to the
+    // connection driver. It processes that queue in order before making the
+    // new poller. Both socket references share the closed receive gate.
+    endpoint.rebind_abstract(socket.clone()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), socket.rebound.notified())
+        .await
+        .expect("QUIC must process the receive barrier before the probe");
+    let frames = || format!("{:?}", connection.stats().frame_rx);
+    let link = Link {
+        connected: Connected::Quic(connection.clone()),
+        endpoint: Some(endpoint),
+        driver: Some(driver),
+        path: Some(path),
+        address: enrolled,
+        proof: None,
+        standby: tokio::sync::watch::channel(None).0,
+    };
+    let changes = infraternal_plugin_api::network_change::NetworkChanges::new();
+    let mut net_rx = changes.subscribe();
+    changes.publish(
+        infraternal_plugin_api::network_change::NetworkChangeKind::NetworkChange {
+            source_changed: true,
+        },
+    );
+    // The received-frame counters name any frame that kept the link alive
+    // when this test fails (#754): a late answer shows up as a changed count.
+    let before = frames();
+    let started = tokio::time::Instant::now();
+    let dropped = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::watch_link_after_changes(&link, &mut net_rx),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert!(
+        dropped.is_ok()
+            && elapsed >= Duration::from_millis(900)
+            && elapsed < Duration::from_secs(2),
+        "expected silent QUIC link to drop at 1 s deadline, took {elapsed:?} (hung: {}); \
+         received frames before the probe: {before}; after: {}",
+        dropped.is_err(),
+        frames()
+    );
+    drop(server);
+}
+
+/// J1552 P1-3: a burst of flaps queued during a live HTTPS ping is drained once
+/// the ping succeeds so no stale back-to-back pings replay after the network settles.
+#[tokio::test]
+async fn flap_burst_during_https_ping_does_not_replay_stale_pings() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{Message, protocol::Role};
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let client_ws =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+    let mut server_ws =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+    let probe = crate::remote_websocket::WebSocketProbe::default();
+    let mut carrier = crate::remote_websocket::WebSocketCarrier::without_keepalive(client_ws)
+        .with_probe(probe.clone());
+    let reader = tokio::spawn(async move {
+        let mut buf = [0u8; 16];
+        let _ = tokio::io::AsyncReadExt::read(&mut carrier, &mut buf).await;
+    });
+
+    let changes = infraternal_plugin_api::network_change::NetworkChanges::new();
+    let mut net_rx = changes.subscribe();
+    let watcher = tokio::spawn(async move {
+        super::watch_https_after_changes(&probe, &mut net_rx).await;
+    });
+
+    // Trigger one flap, then queue 10 more flaps before the server answers the first ping.
+    changes.publish(
+        infraternal_plugin_api::network_change::NetworkChangeKind::NetworkChange {
+            source_changed: true,
+        },
+    );
+    let Some(Ok(Message::Ping(payload))) =
+        tokio::time::timeout(Duration::from_secs(1), server_ws.next())
+            .await
+            .expect("first ping must arrive")
+    else {
+        panic!("expected first WebSocket Ping");
+    };
+    for _ in 0..10 {
+        changes.publish(
+            infraternal_plugin_api::network_change::NetworkChangeKind::NetworkChange {
+                source_changed: false,
+            },
+        );
+    }
+    server_ws.send(Message::Pong(payload)).await.unwrap();
+
+    // After the Pong, all 10 queued flaps must be drained: no second ping should arrive.
+    let second = tokio::time::timeout(Duration::from_millis(120), server_ws.next()).await;
+    assert!(
+        second.is_err(),
+        "stale flaps must be drained without replaying another ping, got {second:?}"
+    );
+    watcher.abort();
+    reader.abort();
+}
+
+/// J1552 P2-6: normal links keep the 1 s QUIC ping deadline while slow links
+/// (700 ms RTT satellite) get room for two RTTs plus jitter, capped at 3 s.
+#[test]
+fn quic_ping_deadline_scales_for_slow_links_and_caps_at_3s() {
+    assert_eq!(
+        super::quic_ping_deadline(Duration::from_millis(50)),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        super::quic_ping_deadline(Duration::from_millis(700)),
+        Duration::from_millis(1600)
+    );
+    assert_eq!(
+        super::quic_ping_deadline(Duration::from_secs(5)),
+        Duration::from_secs(3)
+    );
 }

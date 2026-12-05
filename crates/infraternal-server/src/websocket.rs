@@ -18,6 +18,7 @@ fn addhost_timeline(step: &'static str) {
 }
 use crate::{
     account_sockets::{AccountSlot, AccountSockets, TAKEOVER_WAIT, Viewer},
+    action_authority::{Caller, Gate, OwnerGrant},
     auth::Auth,
     plugins::{Dispatch, PluginRuntime, SocketPlugins},
     stream_close::{
@@ -40,6 +41,7 @@ use axum::{
 };
 use bytes::{Bytes, BytesMut};
 use futures_util::{FutureExt, SinkExt, Stream, StreamExt};
+use infraternal_plugin_api::authority::{ActionCall, ActionError, Surface};
 use infraternal_plugin_api::{ActionDef, Operation, Permission, PluginDescriptor, SocketHost};
 use infraternal_protocol::{
     CLOSE_SESSION_GONE, DecodeError, Frame, MAX_FRAME_LEN, SESSION_GONE_REASON, decode_muxed_frame,
@@ -122,7 +124,13 @@ pub(super) const MAX_SOCKET_BUFFER: usize = MAX_FRAME_LEN + 10;
 const SOCKET_READ_CHUNK: usize = 32 * 1024;
 const MAX_CREDIT: u64 = 8 * 1024 * 1024;
 
-type PendingPluginCall = (u32, Result<Vec<u8>, AgentError>);
+/// Distinguish server-side admission from a failure on the node leg.
+pub(crate) enum BrowserCallError {
+    Agent(AgentError),
+    Governed(&'static str, ActionError),
+}
+/// Result of one in-flight browser plugin call paired with its wire call ID.
+type PendingPluginCall = (u32, Result<Vec<u8>, BrowserCallError>);
 /// Running and waiting plugin calls of one socket (#556).
 type PluginCalls = crate::plugin_calls::PluginCalls<PendingPluginCall>;
 
@@ -267,6 +275,8 @@ impl WebSocketState {
         let plugins = crate::plugins::compiled_with_hosts(
             &pool,
             public_origin,
+            #[cfg(any(feature = "release", feature = "secrets"))]
+            auth.database(),
             #[cfg(feature = "remote")]
             hosts.clone(),
         )
@@ -352,7 +362,14 @@ impl WebSocketState {
     }
 
     /// Bind this socket to the generic host authority bridge without starting features.
-    pub(crate) fn plugin_socket(self: &Arc<Self>, user: &str, token: &str) -> SocketPlugins {
+    pub(crate) fn plugin_socket(
+        self: &Arc<Self>,
+        user: &str,
+        token: &str,
+        source: Option<std::net::IpAddr>,
+    ) -> SocketPlugins {
+        #[cfg(not(all(feature = "mesh", feature = "remote")))]
+        let _ = source;
         #[cfg(any(test, feature = "native-streams"))]
         let host: Arc<dyn SocketHost> =
             Arc::new_cyclic(|weak: &std::sync::Weak<PluginHost>| PluginHost {
@@ -360,6 +377,8 @@ impl WebSocketState {
                 state: Arc::clone(self),
                 user: user.to_owned(),
                 hash: crate::auth::hash(token),
+                #[cfg(all(feature = "mesh", feature = "remote"))]
+                source,
                 incarnation: crate::auth::session_incarnation(token),
                 token: token.to_owned(),
             });
@@ -368,6 +387,8 @@ impl WebSocketState {
             state: Arc::clone(self),
             user: user.to_owned(),
             hash: crate::auth::hash(token),
+            #[cfg(all(feature = "mesh", feature = "remote"))]
+            source,
             incarnation: crate::auth::session_incarnation(token),
             token: token.to_owned(),
         });
@@ -521,6 +542,7 @@ pub(crate) fn router(state: WebSocketState) -> Router {
 async fn upgrade(
     State(state): State<Arc<WebSocketState>>,
     headers: HeaderMap,
+    source: Option<axum::Extension<crate::runtime::ClientAddress>>,
     ws: WebSocketUpgrade,
 ) -> Response {
     // A new release on trial takes no terminal traffic until the trial commits (#211 S4).
@@ -567,7 +589,16 @@ async fn upgrade(
             let _permit = permit;
             // Held until `run_socket` has marked the connection row inactive, so the freed slot and row go together.
             let viewer = user_slot.viewer();
-            run_socket(socket, state, session.user_id, session_token, owner, viewer).await;
+            run_socket(
+                socket,
+                state,
+                session.user_id,
+                session_token,
+                owner,
+                viewer,
+                source.map(|axum::Extension(source)| source.0),
+            )
+            .await;
             drop(user_slot);
         })
 }
@@ -629,6 +660,7 @@ async fn run_socket(
     session_token: String,
     owner: bool,
     viewer: Arc<Viewer>,
+    client_source: Option<std::net::IpAddr>,
 ) {
     // One absolute budget covers server Hello, authority reads, client Hello and Resume.
     // Starting a fresh five seconds after a slow initial write would retain admission too long.
@@ -642,6 +674,8 @@ async fn run_socket(
     let mut recovery_snapshot = RecoverySnapshot::Unread;
     let mut session_changes = state.session_changes.subscribe();
     let mut terminal_sessions_subscribed = None;
+    let mut waiting_devices = InboxSubscription::new(state.auth.waiting_devices_events.subscribe());
+    let mut access_reports = InboxSubscription::new(state.auth.access_reports_events.subscribe());
     let mut revocations = state.auth.revocation_events(&user_id);
     let (mut sink, mut source) = socket.split();
     let mut receive = BytesMut::with_capacity(4096);
@@ -772,7 +806,7 @@ async fn run_socket(
     // bounded queue instead of being refused (plugin_calls.rs, #556).
     // Shutdown below aborts and joins every call before releasing socket state.
     let mut pending_plugin_calls = PluginCalls::new();
-    let mut plugins = state.plugin_socket(&user_id, &session_token);
+    let mut plugins = state.plugin_socket(&user_id, &session_token, client_source);
     plugins.set_peer_capabilities(peer_capabilities);
     let mut output_open = true;
     // Welcome certifies that the non-renewing proof lease and initial expiry
@@ -846,6 +880,26 @@ async fn run_socket(
                         && while_authorized(&state, &user_id, &session_token, false,
                             send_terminal_sessions_snapshot(&state, &user_id, sub_id, &mut sink, &mut encode)
                         ).await.is_err() { break; }
+                }
+                changed = waiting_devices.changed() => {
+                    let Ok(sub_id) = changed else { break; };
+                    match while_authorized_value(&state, &user_id, &session_token, false,
+                        send_inbox_change(&state, &user_id, owner, InboxTopic::WaitingDevices, sub_id, &mut sink, &mut encode)
+                    ).await {
+                        Ok(true) => {},
+                        Ok(false) => waiting_devices.sub_id = None,
+                        Err(()) => break,
+                    }
+                }
+                changed = access_reports.changed() => {
+                    let Ok(sub_id) = changed else { break; };
+                    match while_authorized_value(&state, &user_id, &session_token, false,
+                        send_inbox_change(&state, &user_id, owner, InboxTopic::AccessReports, sub_id, &mut sink, &mut encode)
+                    ).await {
+                        Ok(true) => {},
+                        Ok(false) => access_reports.sub_id = None,
+                        Err(()) => break,
+                    }
                 }
                 changed = revocations.changed() => {
                     if changed.is_err() { break; }
@@ -972,6 +1026,25 @@ async fn run_socket(
                         }
                         if let Ok(decoded) = decode_muxed_frame(&wire)
                             && decoded.stream_id == CONTROL_STREAM
+                            && let Frame::Subscribe { sub_id, filter_json } = decoded.frame
+                            && let Some(topic) = InboxTopic::from_filter(filter_json) {
+                            let subscription = match topic {
+                                InboxTopic::WaitingDevices => &mut waiting_devices,
+                                InboxTopic::AccessReports => &mut access_reports,
+                            };
+                            // Mark the generation before telling the browser to read. Any
+                            // mutation that races that first read remains visible to the next select.
+                            subscription.changes.borrow_and_update();
+                            match while_authorized_value(&state, &user_id, &session_token, true,
+                                send_inbox_change(&state, &user_id, owner, topic, sub_id, &mut sink, &mut encode)
+                            ).await {
+                                Ok(permitted) => subscription.sub_id = permitted.then_some(sub_id),
+                                Err(()) => break,
+                            }
+                            continue;
+                        }
+                        if let Ok(decoded) = decode_muxed_frame(&wire)
+                            && decoded.stream_id == CONTROL_STREAM
                             && let Frame::Close { code, reason } = decoded.frame {
                             record_control_close(
                                 &state,
@@ -1059,8 +1132,17 @@ async fn run_socket(
                     let Some(Ok((call_id, result))) = plugin_call else { loop_result = Err(()); break; };
                     let (ok, json) = match result {
                         Ok(json) => (true, json),
-                        Err(AgentError::OpenRefused(reason)) => {
+                        Err(BrowserCallError::Agent(AgentError::OpenRefused(reason))) => {
                             let Ok(json) = reason.json() else { break; };
+                            (false, json)
+                        }
+                        Err(BrowserCallError::Governed(action, error)) => {
+                            let reply = if let Some(event) = error.challenge_event(action) {
+                                serde_json::to_vec(&event)
+                            } else {
+                                serde_json::to_vec(&json!({"error":error.message()}))
+                            };
+                            let Ok(json) = reply else { break; };
                             (false, json)
                         }
                         Err(_) => (false, br#"{"error":"action unavailable"}"#.to_vec()),
@@ -1263,6 +1345,7 @@ async fn while_authorized_value<T: Send>(
     value.ok_or(())
 }
 
+/// Run a socket operation while observing session revocation and authority deadlines.
 async fn while_authorized_operation(
     state: &WebSocketState,
     user: &str,
@@ -1341,6 +1424,88 @@ async fn while_authorized_operation(
         *completed = true;
     }
     result
+}
+
+/// The server-owned lists that send a change hint instead of repeating a read at idle.
+#[derive(Clone, Copy)]
+enum InboxTopic {
+    WaitingDevices,
+    AccessReports,
+}
+
+impl InboxTopic {
+    /// Recognize only the exact built-in subscription filters.
+    fn from_filter(filter: &[u8]) -> Option<Self> {
+        let value = serde_json::from_slice::<serde_json::Value>(filter).ok()?;
+        if value == json!({"topic": "auth.device-waiting"}) {
+            Some(Self::WaitingDevices)
+        } else if value == json!({"topic": "remote.access-reports"}) {
+            Some(Self::AccessReports)
+        } else {
+            None
+        }
+    }
+}
+
+/// A socket observes only the Inbox topics on which it was admitted.
+struct InboxSubscription {
+    changes: watch::Receiver<()>,
+    sub_id: Option<u32>,
+}
+
+impl InboxSubscription {
+    /// Keep the watch silent until Subscribe admits it.
+    fn new(changes: watch::Receiver<()>) -> Self {
+        Self {
+            changes,
+            sub_id: None,
+        }
+    }
+
+    /// Wait for one coalesced change. An unregistered subscription never wakes the socket.
+    async fn changed(&mut self) -> Result<u32, ()> {
+        let Some(id) = self.sub_id else {
+            return std::future::pending().await;
+        };
+        self.changes.changed().await.map_err(|_| ())?;
+        Ok(id)
+    }
+}
+
+/// A hint carries no record details. Apply the authority used by the HTTPS list before sending even its timing.
+async fn send_inbox_change<K>(
+    state: &WebSocketState,
+    user: &str,
+    owner: bool,
+    topic: InboxTopic,
+    sub_id: u32,
+    sink: &mut K,
+    encode: &mut Vec<u8>,
+) -> Result<bool, ()>
+where
+    K: futures_util::Sink<Message, Error = axum::Error> + Unpin,
+{
+    let permitted = match topic {
+        InboxTopic::WaitingDevices => state
+            .auth
+            .may_see_waiting_devices(user)
+            .await
+            .map_err(|_| ())?,
+        InboxTopic::AccessReports => cfg!(feature = "remote") && owner,
+    };
+    if permitted {
+        send_frame(
+            sink,
+            CONTROL_STREAM,
+            &Frame::Event {
+                sub_id,
+                event_json: br#"{"type":"inbox.changed"}"#,
+            },
+            encode,
+        )
+        .await?;
+    }
+    Ok(permitted)
 }
 
 // Initial subscription must distinguish an unread state from a known absence.
@@ -2139,6 +2304,89 @@ fn token_hash(token: &[u8; 32]) -> [u8; 32] {
     Sha256::digest(token).into()
 }
 
+/// Check D432 in the caller's task and pass a memory-only dispatch token to the embedded actor.
+/// The node-local CLI still calls its own component directly.
+pub(crate) async fn call_embedded_node(
+    auth: &crate::auth::Auth,
+    user_id: &str,
+    gate: Gate,
+    agent: &EmbeddedAgent,
+    action: ActionDef,
+    input: Vec<u8>,
+) -> Result<Vec<u8>, BrowserCallError> {
+    use crate::embedded::CheckedPublication;
+    use infraternal_plugin_api::publication::{UnpublishRequest, valid_selector};
+
+    let refused = |reason| BrowserCallError::Governed(action.id, ActionError::Refused(reason));
+    let request: UnpublishRequest = serde_json::from_slice(&input).map_err(|_| {
+        BrowserCallError::Governed(
+            action.id,
+            ActionError::Handler("Give a local port or exact published DNS name."),
+        )
+    })?;
+    if !valid_selector(&request.target) {
+        return Err(BrowserCallError::Governed(
+            action.id,
+            ActionError::Handler("Give a local port or exact published DNS name."),
+        ));
+    }
+    let target = request
+        .target
+        .parse::<std::num::NonZeroU16>()
+        .map_or(request.target, |port| port.to_string());
+    if gate
+        .refuse_native_console_unpublish(&action, &target)
+        .await
+        .map_err(refused)?
+    {
+        return Err(BrowserCallError::Governed(
+            action.id,
+            ActionError::Handler("Remove published services from the web app."),
+        ));
+    }
+    // Subscribe before the durable check so any revocation landing during or after
+    // admission is visible to the actor's memory-only guard.
+    let revoked = auth.revocation_events(user_id);
+    let admission = gate
+        .admit(&ActionCall {
+            action,
+            target: Some(target),
+            grant: &OwnerGrant,
+        })
+        .await
+        .map_err(refused)?;
+    let (fresh_at, window_deadline) = match gate.session_window_times().await {
+        Ok(times) => times,
+        Err(reason) => {
+            admission.note_refusal(reason);
+            admission.finish(Err("publish removal refused")).await;
+            return Err(refused(reason));
+        }
+    };
+    let Ok(now) = crate::runtime::unix_seconds() else {
+        admission.finish(Err("publish removal failed")).await;
+        return Err(BrowserCallError::Agent(AgentError::Unavailable));
+    };
+    let remaining = u64::try_from(window_deadline.saturating_sub(now)).unwrap_or_default();
+    let monotonic_deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(remaining);
+    let checked = CheckedPublication {
+        admission,
+        revoked,
+        fresh_at,
+        admin_window: gate.admin_window.clone(),
+        window_deadline,
+        monotonic_deadline,
+    };
+    agent
+        .call_with_publication_admission(action.id.to_owned(), input, Some(checked))
+        .await
+        .map_err(|error| match error {
+            AgentError::Governed(reason) => refused(reason),
+            other => BrowserCallError::Agent(other),
+        })
+}
+
 /// Validates one browser frame and routes it without allocating a second terminal payload. A plugin call goes
 /// to `pending_plugin_calls`, which runs it now or queues it behind the busy ones (#556); only a full queue refuses.
 /// `fresh_after_resume` says the socket asked to resume but was welcomed as a fresh connection (#569).
@@ -2241,7 +2489,7 @@ where
                             serde_json::to_vec(&json!({"session_id":session_id,"account":opened.account,"requested_account":opened.requested_account,"fallback":opened.fallback,"note":opened.note}))
                                 .map_err(|_| AgentError::Unavailable)
                         });
-                    (call_id, result)
+                    (call_id, result.map_err(BrowserCallError::Agent))
                 });
                 return Ok(());
             }
@@ -2286,7 +2534,7 @@ where
                 })
                 .await
                 .unwrap_or(Err(AgentError::Unavailable));
-                (call_id, result)
+                (call_id, result.map_err(BrowserCallError::Agent))
             });
             Ok(())
         }
@@ -2295,28 +2543,47 @@ where
             action_id,
             input_json,
         } if stream_id == CONTROL_STREAM => {
-            let action = state.action(action_id);
             // Node-side actions retain their owner-only grant source. Mesh tag roles
             // authorize Mesh operations, never host-wide reads or configuration.
             // A valid unlocked session alone must not forward work to leg B.
-            let authorized = action_id.len() <= 128
+            if action_id.len() <= 128
                 && input_json.len() <= infraternal_plugin_api::MAX_ACTION_BYTES
-                && action.is_some_and(|action| {
+                && let Some(action) = state.action(action_id).filter(|action| {
                     owner
                         && match action.permission {
                             Permission::One(permission) => !permission.is_empty(),
                             Permission::Any(permissions) => !permissions.is_empty(),
                         }
+                })
+                && pending_plugin_calls.has_room()
+            {
+                let gate = (action.id == "proxy.unpublish").then(|| Gate {
+                    pool: state.pool.clone(),
+                    admin_window: state.auth.admin_window.clone(),
+                    surface: Surface::Web,
+                    caller: Caller::Session {
+                        person: user_id.to_owned(),
+                        token_hash: crate::auth::hash(session_token),
+                    },
+                    refusal: Arc::default(),
                 });
-            if authorized && pending_plugin_calls.has_room() {
+                let auth = state.auth.clone();
+                let person = user_id.to_owned();
                 let agent = state.agent.clone();
-                let action_id = action_id.to_owned();
-                let input_json = input_json.to_vec();
+                let input = input_json.to_vec();
                 pending_plugin_calls.submit(false, async move {
-                    let result =
-                        tokio::time::timeout(BACKEND_TIMEOUT, agent.call(action_id, input_json))
-                            .await
-                            .unwrap_or(Err(AgentError::Unavailable));
+                    let result = tokio::time::timeout(BACKEND_TIMEOUT, async {
+                        if let Some(gate) = gate {
+                            call_embedded_node(&auth, &person, gate, &agent, action, input).await
+                        } else {
+                            agent
+                                .call(action.id.to_owned(), input)
+                                .await
+                                .map_err(BrowserCallError::Agent)
+                        }
+                    })
+                    .await
+                    .unwrap_or(Err(BrowserCallError::Agent(AgentError::Unavailable)));
                     (call_id, result)
                 });
                 return Ok(());
@@ -3279,10 +3546,10 @@ async fn open_terminal(
     // - Admission is the upgrade check itself (one atomic word, no separate pre-check that could
     //   race), and its guard then holds the open inside the window until the row is persisted.
     #[cfg(feature = "remote")]
-    let (agent, _terminal_admission) = match host {
-        None => (state.agent.clone(), None),
+    let (agent, terminal_admission, restore_pending) = match host {
+        None => (state.agent.clone(), None, false),
         Some(host) => {
-            owns_remote_host(state, user_id, host)
+            let restore_pending = owns_remote_host(state, user_id, host)
                 .await
                 .map_err(|()| crate::embedded::AgentError::Unavailable)?;
             let admission = state
@@ -3303,7 +3570,7 @@ async fn open_terminal(
                 .actor(host)
                 .await
                 .ok_or(crate::embedded::AgentError::Unavailable)?;
-            (agent, Some(admission))
+            (agent, Some(admission), restore_pending)
         }
     };
     #[cfg(not(feature = "remote"))]
@@ -3331,6 +3598,12 @@ async fn open_terminal(
     let grant = crate::login_access::grant(&state.pool, user_id, host)
         .await
         .map_err(|_| crate::embedded::AgentError::Unavailable)?;
+    #[cfg(feature = "remote")]
+    if restore_pending && let (Some(host), Some(admission)) = (host, &terminal_admission) {
+        admission
+            .restore_approved_login(&state.pool, host, person, &agent)
+            .await?;
+    }
     let opened = match tokio::time::timeout(
         connect_timeout,
         agent.open_for_with_metadata(
@@ -3385,6 +3658,8 @@ async fn open_terminal(
         return Err(crate::embedded::AgentError::Unavailable);
     }
     state.sessions_changed();
+    #[cfg(feature = "remote")]
+    drop(terminal_admission);
     Ok(opened)
 }
 
@@ -3471,16 +3746,19 @@ async fn terminal_agent(
     state.remote_hosts.actor(host).await.ok_or(())
 }
 
-/// `Ok` only when `user` owns remote host `host`, it is not revoked and it runs the infraternal agent.
+/// Read the owner's pending login restore for a live host that can run the infraternal agent.
 /// A `device` (#580) is never a place for terminals, so it answers like a host that does not exist.
 ///
 /// Run this before telling a person anything about a host the browser named: a host ID from the
 /// browser is untrusted, and a non-owner must learn nothing about it, not even that it exists.
 #[cfg(feature = "remote")]
-async fn owns_remote_host(state: &WebSocketState, user: &str, host: uuid::Uuid) -> Result<(), ()> {
-    let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND owner_id=? AND revoked_at IS NULL AND mode IN ('rootless','rootful'))")
-        .bind(host.as_bytes().as_slice()).bind(user).fetch_one(&state.pool).await.map_err(|_|())?;
-    allowed.then_some(()).ok_or(())
+async fn owns_remote_host(
+    state: &WebSocketState,
+    user: &str,
+    host: uuid::Uuid,
+) -> Result<bool, ()> {
+    sqlx::query_scalar("SELECT login_restore_pending FROM remote_hosts WHERE id=? AND owner_id=? AND revoked_at IS NULL AND mode IN ('rootless','rootful')")
+        .bind(host.as_bytes().as_slice()).bind(user).fetch_optional(&state.pool).await.map_err(|_|())?.ok_or(())
 }
 
 /// The session's host for this account: `None` when the account has no such session,
@@ -3914,6 +4192,8 @@ struct PluginHost {
     token: String,
     hash: String,
     incarnation: String,
+    #[cfg(all(feature = "mesh", feature = "remote"))]
+    source: Option<std::net::IpAddr>,
 }
 impl SocketHost for PluginHost {
     fn session_incarnation(&self) -> Option<&str> {
@@ -3997,6 +4277,10 @@ impl SocketHost for PluginHost {
             ))
         }
     }
+    /// Give hosted writes the same policy as the browser admission check.
+    fn admin_window(&self) -> infraternal_plugin_api::AdminWindow {
+        self.state.auth.admin_window.clone()
+    }
     fn fresh(&self, now: i64) -> Operation<'_, bool> {
         Box::pin(async move {
             self.state
@@ -4008,6 +4292,58 @@ impl SocketHost for PluginHost {
     }
     fn live(&self) -> Operation<'_, bool> {
         Box::pin(session_is_live(&self.state, &self.user, &self.token))
+    }
+    #[cfg(all(feature = "mesh", feature = "remote"))]
+    fn request_mesh_member_deletion(
+        &self,
+        node: u64,
+    ) -> Operation<
+        '_,
+        Result<
+            infraternal_plugin_api::authority::ChallengeEvent<'static>,
+            infraternal_plugin_api::authority::Refusal,
+        >,
+    > {
+        Box::pin(async move {
+            use infraternal_plugin_api::authority::Refusal;
+            let mesh = self
+                .state
+                .plugins
+                .mesh_approval_runtime()
+                .ok_or(Refusal::NotPermitted)?;
+            let now = unix_seconds().map_err(|()| Refusal::Unavailable)?;
+            self.state
+                .auth
+                .request_mesh_member_deletion(mesh, &self.token, node, self.source, now)
+                .await
+        })
+    }
+
+    fn admit<'a>(
+        &'a self,
+        call: &'a infraternal_plugin_api::authority::ActionCall<'_>,
+    ) -> Operation<
+        'a,
+        Result<
+            Arc<dyn infraternal_plugin_api::authority::Admission>,
+            infraternal_plugin_api::authority::Refusal,
+        >,
+    > {
+        Box::pin(async move {
+            // The check reads this socket's own session again, never the person's other logins.
+            crate::action_authority::Gate {
+                admin_window: self.state.auth.admin_window.clone(),
+                pool: self.state.pool.clone(),
+                surface: infraternal_plugin_api::authority::Surface::Web,
+                caller: crate::action_authority::Caller::Session {
+                    person: self.user.clone(),
+                    token_hash: self.hash.clone(),
+                },
+                refusal: Arc::default(),
+            }
+            .admit(call)
+            .await
+        })
     }
     fn may_configure(&self) -> Operation<'_, bool> {
         Box::pin(async move {
@@ -4027,7 +4363,7 @@ impl SocketHost for PluginHost {
                     &self.hash,
                     &self.user,
                     unix_seconds().unwrap_or(i64::MAX),
-                    infraternal_plugin_api::ADMIN_WINDOW_SECONDS,
+                    self.state.auth.admin_window.seconds(),
                 )
                 .await
                 .unwrap_or(false)

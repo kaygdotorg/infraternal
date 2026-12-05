@@ -31,17 +31,19 @@ use crate::{
     policy::model::NodeId,
     relay_list::{RelayEntry, RelayList},
     relay_path::{
-        self, EndpointUpdater, Event, RelayPaths, RelaySpec, RouteMtuUpdater, TcpFallback,
-        resolve_relays as resolve,
+        self, DirectMove, EndpointUpdater, Event, RelayPaths, RelaySpec, RouteMtuUpdater,
+        TcpFallback, resolve_relays as resolve,
     },
 };
 #[cfg(test)]
 use infraternal_mesh_node::relay_peers::Pair;
 use infraternal_mesh_node::{
     candidate_walks::active_peer_key as active_key,
+    direct_probe::Answer,
     peer_stats::CounterMap,
     relay_peers::{GRACE, Reason, Schedule, label},
 };
+use infraternal_plugin_api::network_change::NetworkChanges;
 use infraternal_plugin_relay::{
     relay::{Admission, Limits, Relay},
     stream::OpenCarrier,
@@ -92,6 +94,7 @@ pub fn set_credentials(source: CredentialSource) {
 /// with `test-support` (never shipped) reads one from the PEM files the proof names in
 /// `INFRATERNAL_TEST_RELAY_HOST_LEAF` (certificate then key) and `INFRATERNAL_TEST_RELAY_CA`.
 #[cfg(feature = "test-support")]
+#[must_use]
 pub fn test_credentials(websocket: Option<OpenCarrier>) -> Option<CredentialSource> {
     let leaf = std::env::var_os("INFRATERNAL_TEST_RELAY_HOST_LEAF")?;
     let ca = std::env::var_os("INFRATERNAL_TEST_RELAY_CA")?;
@@ -138,18 +141,75 @@ struct Paths {
 /// Everything behind the manager's one lock (never held across an `.await`).
 #[derive(Default)]
 struct State {
+    /// The relay list workers can start from after host DNS is ready.
     relays: Vec<RelayEntry>,
+    /// Saved relay intent waits here until Linux can refresh host DNS.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    pending_relays: Option<Vec<RelayEntry>>,
     role: Option<Role>,
     paths: Option<Paths>,
     /// The relay each relayed pair uses now, by pair label, from the paths' events.
     active: HashMap<HostId, Option<usize>>,
     schedule: Schedule,
-    /// The relay list changed; the next start replaces the paths.
+    /// A changed list or identity needs to replace running or starting paths.
     starting: bool,
     /// Bumped by every start; a start that finishes after a newer one began closes its own.
     paths_generation: u64,
     /// A first start is running, so pairs failing at the same deadline start it only once.
     paths_starting: Option<u64>,
+    /// Shared host network-change bus passed to each started [`RelayPaths`] (#580).
+    network_changes: Option<NetworkChanges>,
+    /// The current engine gives out its probe receiver once. Reuse it when the relay
+    /// list changes without an engine restart.
+    direct_answers: Option<Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Answer>>>>,
+}
+
+impl State {
+    /// Invalidates a worker that has reserved a start, even before it installs paths.
+    fn retire_start(&mut self) -> bool {
+        if self.paths_starting.take().is_none() {
+            return false;
+        }
+        self.paths_generation = self.paths_generation.wrapping_add(1);
+        true
+    }
+
+    /// A list or identity change keeps the demand from any retired start.
+    fn request_replacement(&mut self) {
+        let was_starting = self.retire_start();
+        self.starting |= was_starting || self.paths.is_some();
+    }
+
+    /// Whether a worker still has the current list and the right to publish.
+    fn matches_start(&self, generation: u64, relays: &[RelayEntry]) -> bool {
+        self.paths_generation == generation && self.relays == relays
+    }
+
+    /// Reserves paths for a queued replacement or the first pair that needs one.
+    fn begin_paths(&mut self, credentials: CredentialSource) -> Option<PathsStart> {
+        let wanted = self
+            .schedule
+            .pairs
+            .values()
+            .any(|pair| pair.relayed.is_some());
+        let replace =
+            std::mem::take(&mut self.starting) && (self.paths.is_some() || !self.relays.is_empty());
+        let first = self.paths.is_none()
+            && self.paths_starting.is_none()
+            && wanted
+            && !self.relays.is_empty();
+        if !replace && !first {
+            return None;
+        }
+        self.paths_generation = self.paths_generation.wrapping_add(1);
+        let generation = self.paths_generation;
+        self.paths_starting = Some(generation);
+        Some(PathsStart {
+            relays: self.relays.clone(),
+            generation,
+            credentials,
+        })
+    }
 }
 
 /// Clears [`State::paths_starting`] when a start ends, whichever way it ends.
@@ -176,6 +236,9 @@ pub(super) struct RelayManager {
     /// park when nothing is relayed, so an idle node pays no wakeups (D81); a node with no
     /// relays and no role never creates it.
     runtime: OnceLock<tokio::runtime::Runtime>,
+    /// Serializes `redirect` updates so rapid snapshots never install an older candidate list
+    /// over a newer one (#580, P2-5).
+    redirect_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Drop for RelayManager {
@@ -187,11 +250,23 @@ impl Drop for RelayManager {
     }
 }
 
-/// Lock a mutex, taking the data of a poisoned one (no invariant spans a panic here).
+/// Recover a mutex lock, taking the data of a poisoned one (no invariant spans a panic here).
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The Mac node's way to move a peer to a direct address.
+#[cfg(target_os = "macos")]
+fn direct_move(node: &crate::node::Node, peer: &Peer) -> io::Result<Option<DirectMove>> {
+    node.relay_direct_move(peer).map(Some)
+}
+
+/// The Linux node's way to move a peer to a direct address, if its engine has one.
+#[cfg(target_os = "linux")]
+fn direct_move(node: &crate::node::Node, peer: &Peer) -> io::Result<Option<DirectMove>> {
+    node.relay_direct_move(peer)
 }
 
 /// Hands the relay paths the node's engine callbacks, taking the owner lock only for the
@@ -210,6 +285,11 @@ impl OwnerUpdater {
 }
 
 impl EndpointUpdater for OwnerUpdater {
+    fn starts_from_both_ends(&self) -> bool {
+        self.with_node(|node| Ok(node.relay_starts_from_both_ends()))
+            .unwrap_or(false)
+    }
+
     fn handshake_preparer(
         &self,
         peer: &Peer,
@@ -219,6 +299,14 @@ impl EndpointUpdater for OwnerUpdater {
 
     fn handshake_starter(&self, peer: &Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
         self.with_node(|node| node.relay_handshake_starter(peer))
+    }
+
+    fn direct_move(&self, peer: &Peer) -> io::Result<Option<DirectMove>> {
+        self.with_node(|node| direct_move(node, peer))
+    }
+
+    fn rehandshake(&self, peer: &Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        self.with_node(|node| node.relay_rehandshake(peer))
     }
 
     fn route_mtu_updater(&self, peer: &Peer) -> RouteMtuUpdater {
@@ -238,17 +326,47 @@ impl EndpointUpdater for OwnerUpdater {
     }
 }
 
+/// Result of applying a pushed [`RelayList`] to [`RelayManager`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SetListOutcome {
+    /// Whether the relay role accepted the update.
+    pub accepted: bool,
+    /// The UDP port the relay role serves on, when active.
+    pub serving: Option<u16>,
+    /// Whether the local WebSocket stream entrance is listening.
+    pub websocket: bool,
+}
+
+impl SetListOutcome {
+    /// Default reply when no relay manager is attached to the plugin.
+    pub(super) const fn unchanged() -> Self {
+        Self {
+            accepted: true,
+            serving: None,
+            websocket: false,
+        }
+    }
+}
+
 impl RelayManager {
     /// A manager for `owner`'s node that starts from the relay list saved last (D285).
     pub(super) fn new(owner: Arc<Mutex<Owner>>, saved: &RelayList) -> Self {
+        #[cfg(feature = "mesh-dns")]
+        crate::dns_integration::set_protected_relay_hosts(
+            saved.relays.iter().map(|relay| relay.name.as_str()),
+        );
         let state = State {
+            #[cfg(not(all(target_os = "linux", feature = "mesh-dns")))]
             relays: saved.relays.clone(),
+            #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+            pending_relays: (!saved.relays.is_empty()).then(|| saved.relays.clone()),
             ..State::default()
         };
         Self {
             owner,
             state: Arc::new(Mutex::new(state)),
             runtime: OnceLock::new(),
+            redirect_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -278,21 +396,100 @@ impl RelayManager {
         }
     }
 
-    /// Take a new list from the coordinator: run, renew or stop the relay role, and restart the
-    /// relay paths when the relays changed. Returns the UDP port the relay role serves on.
+    /// Applies a pushed list. The caller holds `Owner` and refreshes host DNS before
+    /// any background worker can read new relay names (#580).
     pub(super) fn set_list(
         &self,
         list: &RelayList,
         directory: Option<&std::path::Path>,
-    ) -> (bool, Option<u16>, bool) {
-        let reply = self.set_role(list, directory);
+        refresh_dns: impl FnOnce() -> io::Result<bool>,
+    ) -> SetListOutcome {
+        let (accepted, serving, websocket) = self.set_role(list, directory);
+        let ready = self.install_relays(&list.relays, refresh_dns);
+        #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+        if !matches!(ready, Ok(true)) {
+            lock(&self.state).pending_relays = Some(list.relays.clone());
+        }
+        if let Err(error) = ready {
+            tracing::warn!(%error, "relay: host DNS could not be updated");
+            return SetListOutcome {
+                accepted: false,
+                serving,
+                websocket,
+            };
+        }
+        SetListOutcome {
+            accepted,
+            serving,
+            websocket,
+        }
+    }
+
+    /// Retries saved or deferred intent on activation. Returns true when it becomes ready.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    pub(super) fn activate_pending(&self, refresh_dns: impl FnOnce() -> io::Result<bool>) -> bool {
+        let pending = lock(&self.state).pending_relays.clone();
+        let Some(pending) = pending else {
+            return false;
+        };
+        match self.install_relays(&pending, refresh_dns) {
+            Ok(ready) => ready,
+            Err(error) => {
+                tracing::warn!(%error, "relay: saved relay names are waiting for host DNS");
+                false
+            }
+        }
+    }
+
+    /// Refreshes protected names under the caller's owner lock before publishing relay intent.
+    /// An inactive node reports that DNS is still pending.
+    fn install_relays(
+        &self,
+        relays: &[RelayEntry],
+        refresh_dns: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        let state = lock(&self.state);
+        let relays_changed = state.relays != relays;
+        #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+        let names_changed = relays_changed
+            || state
+                .pending_relays
+                .as_deref()
+                .is_some_and(|pending| pending != relays);
+        #[cfg(not(all(target_os = "linux", feature = "mesh-dns")))]
+        let names_changed = relays_changed;
+        drop(state);
+        if names_changed {
+            #[cfg(feature = "mesh-dns")]
+            crate::dns_integration::set_protected_relay_hosts(
+                relays.iter().map(|relay| relay.name.as_str()),
+            );
+            match refresh_dns() {
+                Ok(false) if !relays.is_empty() => return Ok(false),
+                Ok(_) => {}
+                Err(error) => {
+                    #[cfg(feature = "mesh-dns")]
+                    crate::dns_integration::set_protected_relay_hosts(
+                        lock(&self.state)
+                            .relays
+                            .iter()
+                            .map(|relay| relay.name.as_str()),
+                    );
+                    return Err(error);
+                }
+            }
+        }
         let mut state = lock(&self.state);
+        #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+        {
+            state.pending_relays = None;
+        }
         // Pairs installed while no relay was listed had no deadline; they get one now.
-        let first_relays = state.relays.is_empty() && !list.relays.is_empty();
-        if state.relays != list.relays {
-            state.relays.clone_from(&list.relays);
-            state.starting = true;
-            if list.relays.is_empty() {
+        let first_relays = state.relays.is_empty() && !relays.is_empty();
+        if relays_changed {
+            relays.clone_into(&mut state.relays);
+            state.request_replacement();
+            if relays.is_empty() {
                 for pair in state.schedule.pairs.values_mut() {
                     pair.relayed = None;
                 }
@@ -319,7 +516,7 @@ impl RelayManager {
         for (node, generation, wait) in pending {
             self.deadline(node, generation, wait);
         }
-        reply
+        Ok(true)
     }
 
     /// Stop pair paths after the node removes its mesh interface and private key.
@@ -331,6 +528,14 @@ impl RelayManager {
             state.starting = false;
             state.schedule.pairs.clear();
             state.active.clear();
+            state.direct_answers = None;
+            #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+            {
+                let relays = std::mem::take(&mut state.relays);
+                if state.pending_relays.is_none() && !relays.is_empty() {
+                    state.pending_relays = Some(relays);
+                }
+            }
             state.paths.take().map(|paths| paths.running)
         };
         if let Some(paths) = paths {
@@ -342,13 +547,9 @@ impl RelayManager {
     pub(super) fn identity_changed(&self) {
         {
             let mut state = lock(&self.state);
+            state.request_replacement();
             if state.paths.is_some() {
-                state.starting = true;
                 state.active.clear();
-            } else if state.paths_starting.is_some() {
-                // Invalidate a start that may already have read the previous host identity.
-                state.paths_generation = state.paths_generation.wrapping_add(1);
-                state.paths_starting = None;
             }
         }
         self.start_paths();
@@ -532,6 +733,32 @@ impl RelayManager {
                 let paths = paths.clone();
                 self.spawn(async move { paths.release(label(node)).await });
             }
+            for (node, _peer) in changes.redirected {
+                let (paths, owner, state, redirect_lock) = (
+                    paths.clone(),
+                    self.owner.clone(),
+                    self.state.clone(),
+                    self.redirect_lock.clone(),
+                );
+                // On the relay runtime, as the caller still holds the node's lock.
+                // Serialize and re-read the latest peer from `state.schedule.pairs` so rapid
+                // snapshots can never install an older candidate list over a newer one (#580).
+                self.spawn(async move {
+                    let _serial = redirect_lock.lock().await;
+                    let Some(peer) = lock(&state)
+                        .schedule
+                        .pairs
+                        .get(&node)
+                        .map(|pair| pair.peer.clone())
+                    else {
+                        return;
+                    };
+                    let mut updater = OwnerUpdater(owner);
+                    if let Err(error) = paths.redirect(&mut updater, label(node), &peer).await {
+                        tracing::warn!(peer = node.0, %error, "relay: could not take new addresses");
+                    }
+                });
+            }
         }
         if !relays_listed {
             return;
@@ -541,21 +768,37 @@ impl RelayManager {
         }
     }
 
+    /// Give started relay paths the host bus for both recovery paths. Store the bus
+    /// without starting the relay runtime while there are no relays to use (D81, #580).
+    pub(super) fn set_network_changes(&self, changes: NetworkChanges) {
+        lock(&self.state).network_changes = Some(changes);
+    }
+
+    /// The relay and carrier selected for this pair. A connected standby alone does not
+    /// establish that the pair uses a relay.
+    pub(super) fn active_relay(&self, node: NodeId) -> Option<(String, &'static str)> {
+        let state = lock(&self.state);
+        let paths = state.paths.as_ref()?;
+        let (slot, transport) = paths.running.active_carrier(label(node))?;
+        let name = paths
+            .specs
+            .get(paths.running.relay_index(slot))?
+            .name
+            .clone();
+        Some((name, transport))
+    }
+
     /// The relays this node knows, the role it serves and its relayed pairs, for
     /// `mesh.status` and `relay status`.
     pub(super) fn status(&self) -> serde_json::Value {
         let state = lock(&self.state);
-        let names: Vec<&str> = state
-            .paths
-            .as_ref()
-            .map(|paths| {
-                paths
-                    .specs
-                    .iter()
-                    .map(|relay| relay.name.as_str())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let names: Vec<&str> = state.paths.as_ref().map_or_default(|paths| {
+            paths
+                .specs
+                .iter()
+                .map(|relay| relay.name.as_str())
+                .collect()
+        });
         let relayed: Vec<serde_json::Value> = state
             .schedule
             .pairs
@@ -638,28 +881,7 @@ fn begin_paths(state: &Arc<Mutex<State>>) -> Option<PathsStart> {
         .get()
         .cloned()
         .or_else(|| test_credentials(None))?;
-    let mut state = lock(state);
-    let wanted = state
-        .schedule
-        .pairs
-        .values()
-        .any(|pair| pair.relayed.is_some());
-    let replace = std::mem::take(&mut state.starting) && state.paths.is_some();
-    let first = state.paths.is_none()
-        && state.paths_starting.is_none()
-        && wanted
-        && !state.relays.is_empty();
-    if !replace && !first {
-        return None;
-    }
-    state.paths_generation += 1;
-    let generation = state.paths_generation;
-    state.paths_starting = Some(generation);
-    Some(PathsStart {
-        relays: state.relays.clone(),
-        generation,
-        credentials,
-    })
+    lock(state).begin_paths(credentials)
 }
 
 /// Start the relay paths now if [`begin_paths`] says so, from inside a relay task. A plain
@@ -683,11 +905,44 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
         state: state.clone(),
         generation,
     };
-    let old = lock(&state).paths.take();
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    if relays.iter().any(|relay| relay.listed_ipv4().is_none()) {
+        // Recheck before native lookup even if the engine restarted under this manager.
+        let mut node_owner = lock(&owner);
+        {
+            let state = lock(&state);
+            if !state.matches_start(generation, &relays) {
+                return;
+            }
+        }
+        let ready = node_owner.node().is_ok_and(|node| {
+            node.refresh_dns()
+                .inspect_err(|error| tracing::warn!(%error, "relay: host DNS is not ready"))
+                .unwrap_or(false)
+        });
+        if !ready {
+            let mut state = lock(&state);
+            if state.matches_start(generation, &relays) {
+                if state.pending_relays.is_none() {
+                    state.pending_relays = Some(relays);
+                }
+                state.relays.clear();
+                state.retire_start();
+            }
+            return;
+        }
+    }
+    let old = {
+        let mut state = lock(&state);
+        if !state.matches_start(generation, &relays) {
+            return;
+        }
+        state.paths.take()
+    };
     if let Some(old) = old {
         old.running.shutdown(relays.is_empty()).await;
     }
-    if relays.is_empty() {
+    if relays.is_empty() || !lock(&state).matches_start(generation, &relays) {
         return;
     }
     let specs = resolve(&relays).await;
@@ -695,15 +950,28 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
         tracing::warn!("relay: no transport is reachable for the listed relays");
         return;
     }
+    let network_changes = lock(&state).network_changes.clone();
     let started = {
         let mut owner = lock(&owner);
+        if !lock(&state).matches_start(generation, &relays) {
+            return;
+        }
         let Ok(node) = owner.node() else {
             return;
         };
         let (Ok(secret), Some(port)) = (node_pair_secret(node), node.listen_port()) else {
             return;
         };
-        let probes = node.direct_probes();
+        let probes = node.direct_probes().and_then(|(probes, answers)| {
+            let mut state = lock(&state);
+            if let Some(answers) = answers {
+                state.direct_answers = Some(Arc::new(tokio::sync::Mutex::new(answers)));
+            }
+            state
+                .direct_answers
+                .clone()
+                .map(|answers| (probes, answers))
+        });
         let (events, queue) = tokio::sync::mpsc::channel(256);
         let fallback = credentials()
             .ok()
@@ -730,8 +998,12 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
             events,
         )
         .map(|paths| match probes {
-            Some((probes, Some(answers))) => paths.with_direct_probes(probes, answers),
+            Some((probes, answers)) => paths.with_retained_direct_probes(probes, answers),
             _ => paths,
+        })
+        .map(|paths| match network_changes.as_ref() {
+            Some(changes) => paths.with_network_changes(changes),
+            None => paths,
         })
         .map(|paths| (paths, queue))
     };
@@ -739,21 +1011,26 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
         tracing::warn!("relay: the relay paths could not start");
         return;
     };
-    // A newer start began meanwhile: it owns the paths, so these close again.
-    let superseded = lock(&state).paths_generation != generation;
-    if superseded {
-        paths.close().await;
-        return;
-    }
-    let rejudge: Vec<(NodeId, u64)> = {
+    // A retiring list and the publication compete under the same state lock.
+    let publication = {
         let mut locked = lock(&state);
-        locked.paths = Some(Paths {
-            running: Arc::new(paths),
-            specs,
-        });
-        // Existing deadline tasks remain the sole owner of unrelayed pairs. Only pairs that
-        // already failed a direct-path check need an immediate judge on the replacement paths.
-        take_rejudges(&mut locked)
+        if locked.matches_start(generation, &relays) {
+            locked.paths = Some(Paths {
+                running: Arc::new(paths),
+                specs,
+            });
+            // Waiting pairs keep their deadline tasks. Rejudge pairs that already failed.
+            Ok(take_rejudges(&mut locked))
+        } else {
+            Err(paths)
+        }
+    };
+    let rejudge = match publication {
+        Ok(rejudge) => rejudge,
+        Err(retired) => {
+            retired.close().await;
+            return;
+        }
     };
     for (node, pair_generation) in rejudge {
         let owner = owner.clone();
@@ -765,8 +1042,12 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
     let events_state = state.clone();
     spawn(async move {
         while let Some(event) = queue.recv().await {
+            let mut state = lock(&events_state);
+            if state.paths_generation != generation {
+                break;
+            }
             if let Event::Active { peer, relay } = event {
-                lock(&events_state).active.insert(peer, relay);
+                state.active.insert(peer, relay);
             }
         }
     });
@@ -956,6 +1237,44 @@ mod tests {
         assert_eq!(take_rejudges(&mut state), vec![(failed, 12)]);
         assert_eq!(state.schedule.pairs[&waiting].relayed, None);
         assert_eq!(state.schedule.pairs[&failed].relayed, None);
+    }
+
+    /// Replacing the list during the first lookup retires it and preserves its demand.
+    #[test]
+    fn replacing_the_first_relay_start_queues_the_latest_list() {
+        let state = Arc::new(Mutex::new(State::default()));
+        let credentials: CredentialSource = Arc::new(|| Err(io::ErrorKind::NotConnected.into()));
+        let old = {
+            let mut state = lock(&state);
+            state.relays.push(RelayEntry {
+                name: "old-relay.internal".to_owned(),
+                port: 443,
+                addresses: Vec::new(),
+                websocket: false,
+            });
+            state
+                .schedule
+                .pairs
+                .insert(NodeId(1), pair(1, Some(Reason::NoHandshake)));
+            state.begin_paths(credentials.clone()).expect("first start")
+        };
+        let retiring = Starting {
+            state: state.clone(),
+            generation: old.generation,
+        };
+        let current = {
+            let mut state = lock(&state);
+            state.relays[0].name = "new-relay.internal".to_owned();
+            state.request_replacement();
+            state.schedule.pairs.clear();
+            assert!(!state.matches_start(old.generation, &old.relays));
+            state.begin_paths(credentials).expect("replacement start")
+        };
+        drop(retiring);
+        let state = lock(&state);
+        assert_eq!(current.relays[0].name, "new-relay.internal");
+        assert_eq!(state.paths_starting, Some(current.generation));
+        assert!(state.matches_start(current.generation, &current.relays));
     }
 
     /// The relay reason reads as the end of "because ...".
@@ -1304,5 +1623,133 @@ mod stale_relay_path_review_tests {
                 "relay-4.internal",
             ]
         );
+    }
+
+    /// Production constructors (`MeshNodePlugin::from_node_at` ->
+    /// `run_paths`) subscribe `RelayPaths` to Slice B's `NetworkChanges` bus so `Wake` clears
+    /// direct-address back-offs while `Sleep` leaves them alone (#580, P1-1).
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn production_relay_manager_wires_network_changes_bus() {
+        use infraternal_plugin_api::network_change::{NetworkChangeKind, NetworkChanges};
+        use infraternal_plugin_relay::{
+            relay::{Limits, Relay},
+            testing::{Authority, Purpose},
+        };
+        use std::net::IpAddr;
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "infraternal-p1-1-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let (store, _) = crate::node_state::Store::open(&dir).unwrap();
+        let secret = [21_u8; 32];
+        store.write_private_key(&secret).unwrap();
+        let identity = crate::dataplane::Identity {
+            public_key: PairSecret::from_private(&secret).unwrap().public(),
+            port: 51821,
+            compact_access: false,
+            #[cfg(feature = "mesh-dns")]
+            dns_names: false,
+            key_rotation: false,
+            authority_epoch: false,
+            rotation_continuity: false,
+        };
+        let node = crate::node::Node::with_identity_and_store_for_test(identity, store);
+        let bus = NetworkChanges::new();
+        let plugin = crate::node_actions::MeshNodePlugin::from_node_at(node, &dir, Some(&bus));
+        let manager = plugin.relays.as_ref().expect("relay manager");
+        assert!(manager.runtime.get().is_none());
+
+        let mut authority = Authority::new();
+        let relay = Relay::start(
+            "127.0.0.1:0".parse().unwrap(),
+            authority.issue(Purpose::Relay("relay.example.org")),
+            Limits::default(),
+            Arc::new(|_| true),
+        )
+        .unwrap();
+        let relay_port = relay.local_addr().unwrap().port();
+        let host_creds = authority.issue(Purpose::Host(HostId([21; 16])));
+        let host_cert = host_creds.chain[0].as_ref().to_vec();
+        let host_key = host_creds.key.secret_der().to_vec();
+        let host_roots: Vec<Vec<u8>> = host_creds
+            .roots
+            .iter()
+            .map(|root| root.as_ref().to_vec())
+            .collect();
+        let credentials: CredentialSource = Arc::new(move || {
+            Ok(HostLeaf {
+                certificate: host_cert.clone(),
+                key: zeroize::Zeroizing::new(host_key.clone()),
+                roots: host_roots.clone(),
+                websocket: None,
+            })
+        });
+        let start = PathsStart {
+            relays: vec![RelayEntry {
+                name: "relay.example.org".into(),
+                addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                port: relay_port,
+                websocket: false,
+            }],
+            generation: 1,
+            credentials,
+        };
+        {
+            // Seed an approved list for this loopback-only network-change fixture.
+            let mut state = lock(&manager.state);
+            state.relays.clone_from(&start.relays);
+            state.paths_generation = start.generation;
+        }
+        run_paths(plugin.owner.clone(), manager.state.clone(), start).await;
+
+        let paths = lock(&manager.state)
+            .paths
+            .as_ref()
+            .expect("run_paths installed RelayPaths")
+            .running
+            .clone();
+        let target: SocketAddr = (Ipv4Addr::LOCALHOST, 51820).into();
+        let mut peer = test_peer(22);
+        peer.endpoint = Some(target);
+        let host = label(NodeId(22));
+        let mut updater = TestUpdater;
+        let _ = paths
+            .relay_with_endpoint(&mut updater, host, &peer)
+            .await
+            .unwrap();
+        assert!(paths.fail_direct_proof_for_test(host));
+        assert!(paths.is_direct_backed_off_for_test(host, target));
+
+        // Sleep must not clear direct back-off.
+        let _ = bus.publish(NetworkChangeKind::Sleep);
+        // sleep: give the subscriber task a moment to process the Sleep event.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(paths.is_direct_backed_off_for_test(host, target));
+
+        // Wake clears direct back-off through the production-wired bus.
+        let _ = bus.publish(NetworkChangeKind::Wake);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if !paths.is_direct_backed_off_for_test(host, target) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Wake published on NetworkChanges did not clear direct back-off"
+            );
+            // sleep: poll until the bus subscriber processes Wake.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        paths.shutdown(false).await;
+        relay.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

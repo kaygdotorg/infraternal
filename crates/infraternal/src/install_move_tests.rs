@@ -109,8 +109,14 @@ impl Install {
 }
 
 impl Drop for Install {
-    /// Remove the test fixture when the move has finished.
+    /// Remove the private test tree, including the read-only backup the move leaves behind.
     fn drop(&mut self) {
+        if fs::symlink_metadata(&self.root).is_ok_and(|metadata| metadata.is_dir()) {
+            let _ = std::process::Command::new("chmod")
+                .args(["-R", "u+rwX", "--"])
+                .arg(&self.root)
+                .status();
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -230,34 +236,25 @@ fn pre_switch_retry_snapshots_data_written_after_old_unit_booted() {
 
 /// A retry preserves commits that are still in the original SQLite WAL.
 #[cfg(all(target_os = "linux", feature = "release"))]
-#[tokio::test]
-async fn pre_switch_retry_preserves_committed_wal_rows() {
-    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+#[test]
+fn pre_switch_retry_preserves_committed_wal_rows() {
+    use rusqlite::Connection;
 
     let fixture = Install::new();
     let service = Fake::default();
     let original = fixture.old.join("infraternal.sqlite");
     fs::remove_file(&original).unwrap();
-    let options = SqliteConnectOptions::new()
-        .filename(&original)
-        .create_if_missing(true)
-        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
-    let mut writer = SqliteConnection::connect_with(&options).await.unwrap();
-    sqlx::query("CREATE TABLE receipt (id INTEGER PRIMARY KEY)")
-        .execute(&mut writer)
-        .await
+    let writer = Connection::open(&original).unwrap();
+    writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+    writer
+        .execute("CREATE TABLE receipt (id INTEGER PRIMARY KEY)", [])
         .unwrap();
     let failure = apply(&fixture.plan(&fixture.old), &service, UNIX_EPOCH, || {
         Err(io::Error::other("interrupted before switching the unit"))
     });
     assert!(failure.is_err());
-    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(&mut writer)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO receipt VALUES (42)")
-        .execute(&mut writer)
-        .await
+    writer
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO receipt VALUES (42);")
         .unwrap();
     // Keep the idle connection open to model committed WAL pages left by an
     // abrupt exit. A last clean close can checkpoint and remove the WAL.
@@ -268,13 +265,11 @@ async fn pre_switch_retry_preserves_committed_wal_rows() {
             > 32
     );
     fixture.apply(&fixture.old, &service).unwrap();
-    let options = SqliteConnectOptions::new().filename(fixture.new.join("infraternal.sqlite"));
-    let mut moved = SqliteConnection::connect_with(&options).await.unwrap();
-    let rows: Vec<i64> = sqlx::query_scalar("SELECT id FROM receipt")
-        .fetch_all(&mut moved)
-        .await
+    let moved = Connection::open(fixture.new.join("infraternal.sqlite")).unwrap();
+    let receipt: i64 = moved
+        .query_one("SELECT id FROM receipt", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(rows, [42]);
+    assert_eq!(receipt, 42);
     assert!(
         plan(&fixture.new, &fixture.new, &fixture.unit)
             .unwrap()

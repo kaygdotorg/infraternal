@@ -49,7 +49,7 @@ const COME_BACK: Duration = Duration::from_mins(1);
 /// `--unit`, `--dry-run`). Prints the result and returns its exit code (D303).
 pub(crate) fn run(matches: &clap::ArgMatches, json_output: bool) -> ExitCode {
     let get = |name: &str| matches.try_get_one::<String>(name).ok().flatten().cloned();
-    let release = get("release").map(PathBuf::from).unwrap_or_default();
+    let release = get("release").map_or_default(PathBuf::from);
     let unit = get("unit").unwrap_or_else(|| "infraternal-server".to_owned());
     let dry_run = matches.try_get_one::<bool>("dry_run").ok().flatten() == Some(&true);
     let data =

@@ -6,10 +6,19 @@ pub mod descriptor;
 #[cfg(feature = "server")]
 pub mod latest;
 pub mod pointer;
+/// Retention of downloaded release folders on a server (keep newest 3 plus protected; #580).
+#[cfg(feature = "server")]
+pub mod retention;
 #[cfg(feature = "server")]
 pub mod service;
 #[cfg(feature = "server")]
 mod socket;
+/// Release preferences and commit-time authority on the server database.
+#[cfg(feature = "server")]
+pub mod storage;
+/// A caller the check always admits, for this crate's own tests.
+#[cfg(all(test, feature = "server"))]
+mod test_caller;
 /// The server's own update check, download and staging (#211 S3).
 #[cfg(feature = "server")]
 pub mod update;

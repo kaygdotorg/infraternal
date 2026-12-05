@@ -106,6 +106,37 @@ export function hasKeepableContent(source: HistorySource): boolean {
  * `undefined` when there is nothing to keep, and then the caller repaints as before.
  */
 export function keepHistoryVt(source: HistorySource, options: KeepOptions): KeptHistory | undefined {
+  const parts = historyVtParts(source, options);
+  const text: string[] = [];
+  let part = parts.next();
+  while (!part.done) {
+    if (part.value) text.push(part.value);
+    part = parts.next();
+  }
+  return part.value && { bytes: encoder.encode(text.join("")), screen: part.value.screen };
+}
+
+/** Encode at most a few milliseconds of history per pull. The source must stay unchanged between pulls. */
+export function* keepHistoryVtSlices(source: HistorySource, options: KeepOptions): Generator<Uint8Array, Pick<KeptHistory, "screen"> | undefined> {
+  const parts = historyVtParts(source, options);
+  for (;;) {
+    const deadline = performance.now() + 3;
+    const text: string[] = [];
+    for (let row = 0; row < 24; row++) {
+      const part = parts.next();
+      if (part.done) {
+        if (text.length) yield encoder.encode(text.join(""));
+        return part.value;
+      }
+      if (part.value) text.push(part.value);
+      if (performance.now() >= deadline) break;
+    }
+    yield encoder.encode(text.join(""));
+  }
+}
+
+/** The exact bytes of each saved row. Empty parts yield while comparing the previous screen. */
+function* historyVtParts(source: HistorySource, options: KeepOptions): Generator<string, Pick<KeptHistory, "screen"> | undefined> {
   const { cols, rows } = source.getDimensions();
   // The history belongs to the primary screen, and the alternate screen cannot see it. The terminal is about to be
   // discarded, so leave the alternate screen (all three ways programs enter it) to reach the history. The host's
@@ -117,14 +148,13 @@ export function keepHistoryVt(source: HistorySource, options: KeepOptions): Kept
   const defaults = source.getColors();
   const defaultFg = rgb(defaults.foreground.r, defaults.foreground.g, defaults.foreground.b);
   const defaultBg = rgb(defaults.background.r, defaults.background.g, defaults.background.b);
-  const parts: string[] = [];
   let written = 0;
 
   const historyRows = source.getScrollbackLength();
   for (let offset = 0; offset < historyRows; offset += 1) {
     // A row the terminal cannot give is kept as an empty one, so the rows after it stay where they were.
     const cells = source.getScrollbackLine(offset) ?? [];
-    parts.push(rowVt(cells, defaultFg, defaultBg, (col) => source.getScrollbackGrapheme(offset, col)), "\r\n");
+    yield `${rowVt(cells, defaultFg, defaultBg, (col) => source.getScrollbackGrapheme(offset, col))}\r\n`;
     written += 1;
   }
 
@@ -132,8 +162,7 @@ export function keepHistoryVt(source: HistorySource, options: KeepOptions): Kept
   if (options.skipped) {
     // The host's repaint restores both screens, so the screen of a terminal that was on the alternate screen (a
     // program's own display, not output) is not copied into the history.
-    let copied = "";
-    let copiedRows = 0;
+    const copiedRows: string[] = [];
     if (!wasAlternate) {
       source.update();
       const viewport = source.getViewport();
@@ -141,17 +170,18 @@ export function keepHistoryVt(source: HistorySource, options: KeepOptions): Kept
       while (last >= 0 && rowIsBlank(viewport, last * cols, cols, defaultBg)) last -= 1;
       for (let row = 0; row <= last; row += 1) {
         const cells = viewport.slice(row * cols, row * cols + cols);
-        copied += `${rowVt(cells, defaultFg, defaultBg, (col) => source.getGrapheme(row, col))}\r\n`;
-        copiedRows += 1;
+        copiedRows.push(`${rowVt(cells, defaultFg, defaultBg, (col) => source.getGrapheme(row, col))}\r\n`);
+        yield "";
       }
     }
     // The same screen as last time carries nothing new, and the marker before it already says output was skipped.
-    if (copied !== options.previousScreen || copiedRows === 0) {
-      parts.push(copied);
-      written += copiedRows;
-      if (copiedRows > 0) screen = copied;
+    const copied = copiedRows.join("");
+    if (copied !== options.previousScreen || copiedRows.length === 0) {
+      yield* copiedRows;
+      written += copiedRows.length;
+      if (copiedRows.length > 0) screen = copied;
       if (written > 0) {
-        parts.push(`${ESC}[2m${SKIPPED_OUTPUT_MARKER}${ESC}[0m\r\n`);
+        yield `${ESC}[2m${SKIPPED_OUTPUT_MARKER}${ESC}[0m\r\n`;
         written += 1;
       }
     }
@@ -161,8 +191,8 @@ export function keepHistoryVt(source: HistorySource, options: KeepOptions): Kept
   // Every row is in the terminal, but the last `rows - 1` are still on the screen. Line feeds from the bottom push
   // them into the scrollback one at a time, and only content scrolls out: the rows below it are blank. (Scroll-up
   // and clear-screen do not reach the scrollback here, so they cannot do this job.) Then home the cursor.
-  parts.push("\n".repeat(rows - 1), `${ESC}[0m${ESC}[H`);
-  return { bytes: encoder.encode(parts.join("")), screen };
+  yield "\n".repeat(rows - 1) + `${ESC}[0m${ESC}[H`;
+  return { screen };
 }
 
 /**

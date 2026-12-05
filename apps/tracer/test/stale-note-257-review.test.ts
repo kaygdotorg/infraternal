@@ -25,11 +25,11 @@ for (const socketOpenedFirst of [false, true]) for (const scenario of [
     conn: { streamAttached: () => {} },
     cancelStreamRetry: () => {}, tryAttach: () => {}, resendUnacknowledgedInput: () => {},
     startPings: () => {}, setStatus: () => {},
-  }) as { streamHandler(): StreamHandler; releaseReplayResponsesAfterPaint(): void };
+  }) as { streamHandler(): StreamHandler; releaseReplayResponsesAfterApply(): void };
   const handler = client.streamHandler();
   if (!socketOpenedFirst) handler.onSocketOpen(false);
   handler.onWelcome(true);
-  client.releaseReplayResponsesAfterPaint();
+  client.releaseReplayResponsesAfterApply();
   expire?.();
   expect(changes).toEqual(scenario.shown ? [true] : []);
   watch.output(11n);

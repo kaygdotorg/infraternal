@@ -21,7 +21,6 @@ use keepass::{
     db::{CustomDataItem, CustomDataValue, Entry, EntryId, History, fields},
 };
 use serde::{Deserialize, Serialize};
-use std::io::Cursor;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -357,8 +356,8 @@ pub fn open_kdbx_bytes(bytes: &[u8], vault_key: &VaultKey) -> Result<Database, K
 /// errors as [`open_kdbx_bytes`].
 pub(crate) fn read_kdbx_bytes(bytes: &[u8], vault_key: &VaultKey) -> Result<Database, KdbxError> {
     let db_key = database_key_from_vault_key(vault_key);
-    let mut cursor = Cursor::new(bytes);
-    Database::open_with_limits(&mut cursor, db_key, safe_open_limits())
+    // The fallback reader copies its input. Borrow the caller's wiping buffer instead.
+    Database::parse_with_limits(bytes, db_key, safe_open_limits())
         .map_err(|_| KdbxError::OpenFailed)
 }
 
@@ -820,8 +819,7 @@ fn save_reopenable_kdbx_bytes(db: &Database, vault_key: &VaultKey) -> Result<Vec
 fn database_key_from_vault_key(vault_key: &VaultKey) -> DatabaseKey {
     let mut hex_buf = Zeroizing::new([0u8; 64]);
     let hex_str = base16ct::lower::encode_str(vault_key.as_bytes(), &mut *hex_buf).unwrap_or("");
-    let password = Zeroizing::new(hex_str.to_owned());
-    DatabaseKey::new().with_password(&password)
+    DatabaseKey::new().with_password(hex_str)
 }
 
 /// Adds `entry`'s current state to its KDBX `<History>`, dropping nothing: the
@@ -1000,7 +998,15 @@ mod tests {
     /// Saves with the full-vault choice switched on, adopting the result.
     fn save_with_choice_on(db: &mut Database) -> Result<(), KdbxError> {
         let key = VaultKey::from_bytes([9; 32]);
-        seal_with_full_vault_choice(db, &VaultId::generate(), 0, &key, "req", true)?.adopt();
+        seal_with_full_vault_choice(
+            db,
+            &VaultId::generate().expect("os random"),
+            0,
+            &key,
+            "req",
+            true,
+        )?
+        .adopt();
         Ok(())
     }
 

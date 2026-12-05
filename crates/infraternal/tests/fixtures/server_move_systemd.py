@@ -439,11 +439,20 @@ def run_case(workspace, case, combined=False):
             systemctl("start", server)
         elif case == "failed-recovery":
             assert result.returncode != 0 and not health(port), result
+            # Cancel the pending automatic restart before the manual recovery.
+            # While the unit waits in auto-restart, a manual start request waits
+            # too, and systemd charges it one start-limit token again on every
+            # daemon-reload. Parallel tests reload this user manager, so five
+            # reloads inside the 2 s RestartSec hit StartLimitBurst before the
+            # restart ran (#754, J1742d). reset-failed does not cancel the wait.
+            systemctl("stop", server)
             assert copied_database_values(old) == copied_database_values(new) == rows
             if combined:
                 assert {p.name: identity(p) for p in originals()} == journal["original_entries"]
             (root / "fail-start").unlink()
-            systemctl("reset-failed", server)
+            # After the stop, the inactive unit may already be unloaded, and
+            # reset-failed then reports "not loaded". The counter is reset either way.
+            systemctl("reset-failed", server, check=False)
             systemctl("start", server)
             assert copied_database_values(backup, retained=True) == rows
         else:

@@ -30,6 +30,15 @@ mod tests {
 
     static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
+    /// A changed list appears verbatim in the unsupported-scope hint.
+    #[test]
+    fn the_scope_hint_uses_the_supplied_scopes() {
+        assert_eq!(
+            super::scope_hint(&["fixture:read", "fixture:write"]),
+            "Choose a supported scope: fixture:read or fixture:write."
+        );
+    }
+
     #[test]
     fn stored_key_selection_requires_one_server_or_an_explicit_origin() {
         let directory = TemporaryDirectory::new();
@@ -662,7 +671,8 @@ fn local_device_name() -> String {
     }
 }
 
-fn credential_directory() -> io::Result<PathBuf> {
+/// The private per-user configuration root shared by the CLI's device keys and host pins.
+pub(crate) fn credential_directory() -> io::Result<PathBuf> {
     let base = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -1078,19 +1088,33 @@ fn exit_for_failure(failure: Failure) -> Exit {
     }
 }
 
+/// The sentence that names every scope a sign-in can add, read from the one list the server and
+/// the browser's approval page also use, so it cannot fall behind them.
+fn scope_hint(scopes: &[&str]) -> String {
+    match scopes {
+        [] => String::new(),
+        [scope] => format!("Choose a supported scope: {scope}."),
+        [rest @ .., last] => format!("Choose a supported scope: {} or {last}.", rest.join(", ")),
+    }
+}
+
 /// Give sign-in failures a recovery step and preserve the machine result.
 fn fail(json_output: bool, failure: Failure) -> ExitCode {
+    let hint: String;
     let (state, message, next) = match failure {
         Failure::InvalidServer => (
             CommandState::Refused,
             "Use an HTTPS server origin, such as https://infra.example.org.",
             "Remove any path, credentials, query or fragment from the server address.",
         ),
-        Failure::InvalidScope => (
-            CommandState::Refused,
-            "That API-key scope is not supported.",
-            "Choose a supported scope: hosts:write, terminal:connect or actions:dry-run.",
-        ),
+        Failure::InvalidScope => {
+            hint = scope_hint(&infraternal_sign_in::ADDITIONAL_SCOPES);
+            (
+                CommandState::Refused,
+                "That API-key scope is not supported.",
+                hint.as_str(),
+            )
+        }
         Failure::Dns => (
             CommandState::Unknown,
             "Could not find this server's address.",

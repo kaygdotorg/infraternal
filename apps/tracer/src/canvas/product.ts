@@ -47,6 +47,7 @@ import type { DetailsSourceLoader } from "./windows/details-source";
 import { buildSettingsMapView } from "./settings-rows/model";
 import { rebuildSettingsView } from "./settings-rows/rebuild";
 import { onRoutesSource } from "./mesh/networks";
+import { onUpdatesSource } from "./updates/source";
 import { createRowsDocs } from "./settings-rows/docs-adapter";
 import { createProductRows } from "./settings-rows/product-source";
 
@@ -213,6 +214,8 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     // the layout is waiting and already says to keep the tab open. A second transient toast said the same and stacked on it (#377).
   }, options.onSessionRevoked, (look) => {
     if (!disposed) lookBridge()?.lookRefused(look);
+  }, () => {
+    if (!disposed) core.toast.show({ message: "A layout change may not have saved. The saved layout is shown.", tone: "error", duration: 5000 });
   });
   const pendingNotice = mountToast(core.stage, { aboveNotifications: true });
   // Shown only when an edit is still unsaved after about a second, so a normal move never flashes it (D358).
@@ -250,13 +253,15 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     hasRemoteHosts: () => sessions.hosts().some((entry) => entry.id !== "embedded"),
     onHostsChange: (listener) => sessions.onChange(listener),
   });
+  const subscribeInbox = (topic: "auth.device-waiting" | "remote.access-reports") => (changed: () => void) =>
+    connection.subscribe({ topic }, (event) => { if (event.type === "inbox.changed") changed(); });
   // What a revoked person left behind (D398): the owner's Inbox reports. Loaded when the browser is idle; the server
   // answers anyone but the owner with a refusal, which ends the asking.
   let accessLeft: import("./access-left.on-demand").AccessReportInbox | undefined;
   let accessLeftDisposed = false;
   whenIdle(() => {
     void onDemand(() => import("./access-left.on-demand")).then((module) => {
-      if (!accessLeftDisposed) accessLeft = module.createAccessReportInbox(core, module.serverAccessReports(), (listener) => sessions.onChange(listener));
+      if (!accessLeftDisposed) accessLeft = module.createAccessReportInbox(core, module.serverAccessReports(), subscribeInbox("remote.access-reports"));
     }).catch(() => undefined);
   }, 1000);
   const disposeAccessLeft = (): void => { accessLeftDisposed = true; accessLeft?.dispose(); };
@@ -266,7 +271,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   let waitingDisposed = false;
   whenIdle(() => {
     void onDemand(() => import("./devices-waiting.on-demand")).then((module) => {
-      if (!waitingDisposed) waiting = module.createDevicesWaitingInbox(core, module.serverDevicesWaiting());
+      if (!waitingDisposed) waiting = module.createDevicesWaitingInbox(core, module.serverDevicesWaiting(), undefined, subscribeInbox("auth.device-waiting"));
     }).catch(() => undefined);
   }, 1000);
   const disposeWaiting = (): void => { waitingDisposed = true; waiting?.dispose(); };
@@ -312,7 +317,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   let accountLoading: Promise<import("./account/session.on-demand").AccountSession> | undefined;
   const shellListeners = new Set<() => void>();
   const loadAccount = (): Promise<import("./account/session.on-demand").AccountSession> => accountLoading ??= onDemand(() => import("./account/session.on-demand")).then((module) => {
-    const session = module.createAccountSession({ person: person!, accountId: options.accountId, sessionIncarnation: options.sessionIncarnation, toast: core.toast });
+    const session = module.createAccountSession({ person: person!, accountId: options.accountId, lifetime: () => store.lifetime ?? options.sessionIncarnation, toast: core.toast });
     accountLoaded = session;
     // One subscription covers both rows: the model drives the text, and the passkey row's own busy state reports through it.
     session.statuses[0]?.onChange(() => { for (const listener of shellListeners) listener(); });
@@ -395,6 +400,8 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   const offMeshView = offerMeshView(canvas.cx, mesh, { keep: Boolean(savedMesh) });
   // Settings › Mesh › Networks appears once the server lists subnet routes to this person (its owner), and goes with them (D197 M3).
   const offRoutes = onRoutesSource(() => rebuildSettingsView(canvas.cx, productRows.map()));
+  // Settings › Machines › Updates likewise appears once the server answers this person (the owner or an administrator) with its update state (#211).
+  const offUpdates = onUpdatesSource(() => rebuildSettingsView(canvas.cx, productRows.map()));
   if (savedMesh) {
     const view = canvas.cx.views.get("mesh");
     if (view) { if (savedMesh.layout.type === "graph") view.view.graphPins = savedMesh.layout.pinned; view.view.x = savedMesh.cell.x * CELL; view.view.y = savedMesh.cell.y * CELL; view.sx.set(view.view.x, true); view.sy.set(view.view.y, true); }
@@ -462,7 +469,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     .then((area) => { if (disposed) area?.dispose(); else versionArea = area; })
     .catch(() => { /* the pill is news, not a dependency */ });
   // The owner's Updates controls (#211 S5): the live source over the same connection, once the page is idle. The passkey ask is the
-  // one App Windows uses (a sign-in older than 15 minutes is refused by the server), so both share it.
+  // one App Windows uses (a passkey tap outside the admin window is refused by the server), so both share it.
   let stopUpdates: (() => void) | undefined;
   whenIdle(() => {
     void onDemand(() => import("./updates/mount.on-demand")).then((m) => {
@@ -529,7 +536,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
       disposeWaiting();
       startupHints.dispose();
       offMeshView();
-      offRoutes();
+      offRoutes(); offUpdates();
       addHost.dispose(); docs.dispose();
       canvas.dispose();
       appWindows.dispose();

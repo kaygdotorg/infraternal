@@ -6,8 +6,9 @@
 //! multiplexed socket it handles two kinds of traffic:
 //!
 //! - **Calls** on the control stream (stream 0) whose action id starts with
-//!   `mesh.`. Destructive actions need a fresh passkey confirmation, not just
-//!   an unlocked socket.
+//!   `mesh.`. Destructive actions, and writes that create or widen access, need
+//!   a passkey tap inside the admin window ([`needs_admin_window`]), not just
+//!   an unlocked socket [D333].
 //! - **Watches** (subscriptions) on their own streams. A watch starts with a
 //!   `snapshot` event, then gets `changed` notices, `resync` snapshots after
 //!   missed changes, presence changes or a liveness deadline, or an `error`.
@@ -20,12 +21,12 @@
 //! infraternal agent (see [`MeshPlugin::node_connected`]).
 use crate::{
     api::{MAX_MESH_FRAME_LEN, MeshApiError, MeshChange, MeshFilter, MeshService},
-    descriptor::DESCRIPTOR,
+    descriptor::{DELETE_NODE, DESCRIPTOR, PUBLISH_ACTIONS, needs_admin_window},
 };
 use bytes::Bytes;
 use futures_util::{FutureExt, SinkExt};
 use infraternal_plugin_api::{
-    Effect, MAX_SUBSCRIPTIONS, Operation, Plugin, PluginDescriptor, ReplySender, SocketHost,
+    CONFIRM_AGAIN, MAX_SUBSCRIPTIONS, Operation, Plugin, PluginDescriptor, ReplySender, SocketHost,
     SubscriptionRegistry, subscription_current,
 };
 use infraternal_protocol::{Frame, decode_muxed_frame, encode_muxed_frame_into};
@@ -280,7 +281,9 @@ fn mesh_error_event(error: MeshApiError) -> Value {
     let message = match error {
         MeshApiError::InvalidInput => "invalid input",
         MeshApiError::Denied => "forbidden",
-        MeshApiError::FreshRequired => "confirm with your passkey again",
+        MeshApiError::NotPermitted => "not permitted",
+        MeshApiError::FreshRequired => CONFIRM_AGAIN,
+        MeshApiError::Challenge(challenge) => challenge.message(),
         MeshApiError::NotFound => "not found",
         MeshApiError::Conflict => "conflict",
         MeshApiError::Reserved => "reserved for the server",
@@ -527,8 +530,8 @@ pub fn parse_subscription(input: &[u8]) -> Result<MeshFilter, MeshApiError> {
 ///
 /// A watch is registered before its first snapshot is built, and a bad filter
 /// answers with an `error` event that ends the watch. For a call, the result
-/// frame is only sent if the socket is still live afterwards, and destructive
-/// actions first require a fresh passkey confirmation.
+/// frame is only sent if the socket is still live afterwards, and an action that
+/// [`needs_admin_window`] first requires a recent passkey tap.
 async fn handle_mesh_frame<K>(
     wire: Bytes,
     state: &MeshPlugin,
@@ -599,21 +602,53 @@ where
             input_json,
         } if stream_id == CONTROL_STREAM && action_id.starts_with("mesh.") => {
             let now = unix_seconds()?;
-            // Destructive policy and inventory edits need the same fresh passkey
-            // authority as account changes [28]; an unlocked socket alone is insufficient.
+            if action_id == DELETE_NODE.id {
+                let result = match serde_json::from_slice::<crate::api::NodeIdInput>(input_json) {
+                    Ok(input) => host
+                        .request_mesh_member_deletion(input.node_id)
+                        .await
+                        .map_err(MeshApiError::from),
+                    Err(_) => Err(MeshApiError::InvalidInput),
+                };
+                if !host.live().await {
+                    return Err(());
+                }
+                let json = match result {
+                    Ok(event) => serde_json::to_vec(&event).map_err(|_| ())?,
+                    Err(error) => error.wire_error().to_vec(),
+                };
+                return send_frame(
+                    sink,
+                    CONTROL_STREAM,
+                    &Frame::Result {
+                        call_id,
+                        ok: false,
+                        json: &json,
+                    },
+                    encode,
+                )
+                .await;
+            }
+            // Edits that destroy, or that create or widen access, run only inside the
+            // browser's admin window [D28, D333, D375 A4]; an unlocked socket alone is
+            // insufficient. The service rechecks it in the write transaction.
             let requires_fresh = DESCRIPTOR
                 .actions
                 .iter()
                 .find(|action| action.id == action_id)
-                .is_some_and(|action| action.effect == Effect::Destructive);
+                .is_some_and(needs_admin_window);
+            let service = state.mesh.with_review_session(host.token_hash().to_owned());
             let service = if requires_fresh {
-                state
-                    .mesh
-                    .with_fresh_authority(host.token_hash().to_owned())
+                service.with_fresh_authority(host.token_hash().to_owned(), host.admin_window())
             } else {
-                state.mesh.clone()
+                service
             };
-            let value = if requires_fresh && !host.fresh(now).await {
+            let value = if PUBLISH_ACTIONS.iter().any(|action| action.id == action_id) {
+                // Every surface shares this entry and its one authority check (D410, #686).
+                service
+                    .publish_assignment(host, action_id, input_json, now)
+                    .await
+            } else if requires_fresh && !host.fresh(now).await {
                 Err(MeshApiError::FreshRequired)
             } else {
                 service.execute(user_id, action_id, input_json, now).await
@@ -637,13 +672,25 @@ where
                     .await
                 }
                 Err(error) => {
+                    let encoded;
+                    let json = if let MeshApiError::Challenge(challenge) = error {
+                        encoded = serde_json::to_vec(
+                            &infraternal_plugin_api::authority::ChallengeEvent::new(
+                                action_id, challenge,
+                            ),
+                        )
+                        .map_err(|_| ())?;
+                        encoded.as_slice()
+                    } else {
+                        error.wire_error()
+                    };
                     send_frame(
                         sink,
                         CONTROL_STREAM,
                         &Frame::Result {
                             call_id,
                             ok: false,
-                            json: error.wire_error(),
+                            json,
                         },
                         encode,
                     )

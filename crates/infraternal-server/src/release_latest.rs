@@ -3,7 +3,8 @@ use infraternal_plugin_api::Operation;
 use infraternal_plugin_release::{
     ReleasePlugin,
     latest::{DownloadError, ReleaseEngine, VerifiedLookup},
-    service::ReleaseService,
+    service::{ReleaseLookup, ReleaseService},
+    storage::ReleaseStorage,
 };
 use std::{
     path::{Path, PathBuf},
@@ -131,11 +132,13 @@ fn origin() -> String {
 /// embedded infraternal agent image that the trial checks for local logins.
 pub(crate) fn start_updates(
     pool: sqlx::SqlitePool,
+    database: Option<&infraternal_db::Database>,
     data: &Path,
     listen: std::net::SocketAddr,
     executable: std::path::PathBuf,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let artifact = infraternal_plugin_release::update::availability(release_build()).ok()?;
+    let storage = crate::release_store::storage(pool.clone(), database);
     let timing = crate::update_apply::Timing::from_environment();
     let mut updater = infraternal_plugin_release::update::Updater::new(
         data,
@@ -146,7 +149,7 @@ pub(crate) fn start_updates(
             #[cfg(test)]
             trust: None,
         }),
-        infraternal_plugin_release::service::settings_reader(pool.clone()),
+        infraternal_plugin_release::service::settings_reader(storage.clone()),
     );
     if let Some(period) = timing.checks {
         updater = updater.with_period(period);
@@ -155,6 +158,7 @@ pub(crate) fn start_updates(
     crate::update_apply::start(
         Arc::clone(&updater),
         pool,
+        storage,
         data.to_owned(),
         listen,
         artifact,
@@ -170,6 +174,26 @@ pub(crate) fn release_build() -> bool {
     env!("INFRATERNAL_RELEASE_BUILD") == "1"
 }
 
+/// Check the local operator's selected channel with the server's release verifier.
+///
+/// # Errors
+/// Returns the public reason when the release cannot be downloaded or verified.
+pub async fn local_release_latest(
+    state: &Path,
+    channel: &str,
+) -> Result<serde_json::Value, &'static str> {
+    VerifiedLookup::new(
+        state.to_owned(),
+        origin(),
+        Arc::new(Engine {
+            #[cfg(test)]
+            trust: None,
+        }),
+    )
+    .latest(channel)
+    .await
+}
+
 /// Bind declared release actions to an existing private state directory; never initialize a server.
 ///
 /// Where updates can run (see [`infraternal_plugin_release::update::availability`]) the service also gets
@@ -178,6 +202,19 @@ pub(crate) fn release_build() -> bool {
 /// rollback refuse until S4's applier is plugged in with `with_applier`.
 #[must_use]
 pub fn release_service(pool: sqlx::SqlitePool, state: &Path) -> ReleaseService {
+    release_service_with_storage(
+        pool.clone(),
+        crate::release_store::storage(pool, None),
+        state,
+    )
+}
+
+/// Bind the same release service to the runtime's shared database.
+fn release_service_with_storage(
+    pool: sqlx::SqlitePool,
+    storage: Arc<dyn ReleaseStorage>,
+    state: &Path,
+) -> ReleaseService {
     let availability = infraternal_plugin_release::update::availability(release_build());
     let engine = || {
         Arc::new(Engine {
@@ -194,16 +231,56 @@ pub fn release_service(pool: sqlx::SqlitePool, state: &Path) -> ReleaseService {
             infraternal_plugin_api::VERSION.into(),
             artifact.into(),
             engine(),
-            infraternal_plugin_release::service::settings_reader(pool.clone()),
+            infraternal_plugin_release::service::settings_reader(storage.clone()),
         )));
     }
-    let service = ReleaseService::new(pool, Arc::new(lookup));
+    let service = ReleaseService::new(pool.clone(), storage, Arc::new(lookup));
     // S4 does the switching and the undo; the owner controls only decide who may ask for them (#211 S5).
     match availability {
         Ok(artifact) => service.with_applier(Arc::new(crate::update_apply::ServerApplier::new(
-            state, artifact,
+            state, artifact, pool,
         ))),
         Err(_) => service,
+    }
+}
+
+/// Release services that tests put in place of the production one, by data folder, so the whole
+/// server (browser socket, bearer API and control socket) runs against a throwaway signed channel
+/// and a recording applier.
+#[cfg(test)]
+pub(crate) mod test_services {
+    use infraternal_plugin_release::{latest::ReleaseEngine, service::ReleaseService};
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex},
+    };
+
+    /// One entry per data folder a test serves.
+    static SERVICES: Mutex<Vec<(PathBuf, ReleaseService)>> = Mutex::new(Vec::new());
+
+    /// Use `service` for the server whose data folder is `state`.
+    pub(crate) fn install(state: &Path, service: ReleaseService) {
+        let state = state.canonicalize().expect("test data folder");
+        SERVICES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((state, service));
+    }
+
+    /// The service a test installed for `state`.
+    pub(super) fn installed(state: &Path) -> Option<ReleaseService> {
+        let state = state.canonicalize().ok()?;
+        SERVICES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(folder, _)| *folder == state)
+            .map(|(_, service)| service.clone())
+    }
+
+    /// The server's downloader and verifier, trusting only the fixture keys in `trust`.
+    pub(crate) fn engine(trust: String) -> Arc<dyn ReleaseEngine> {
+        Arc::new(super::Engine { trust: Some(trust) })
     }
 }
 
@@ -214,6 +291,7 @@ pub fn release_service(pool: sqlx::SqlitePool, state: &Path) -> ReleaseService {
 /// `infraternal server update` runs through it (D400).
 pub(crate) async fn plugin(
     pool: sqlx::SqlitePool,
+    database: Option<&infraternal_db::Database>,
 ) -> Result<ReleasePlugin, crate::plugins::PluginError> {
     let (_, _, filename): (i64, String, String) =
         sqlx::query_as("SELECT seq,name,file FROM pragma_database_list WHERE name='main'")
@@ -228,10 +306,14 @@ pub(crate) async fn plugin(
             || PathBuf::from("/nonexistent/infraternal-release-state"),
             Path::to_owned,
         );
-    let service = release_service(pool, &state);
+    let storage = crate::release_store::storage(pool.clone(), database);
+    let service = release_service_with_storage(pool.clone(), storage, &state);
+    #[cfg(test)]
+    let service = test_services::installed(&state).unwrap_or(service);
     // The private control socket runs `infraternal server update` through this same service (D400).
     if !filename.is_empty() {
-        crate::release_control::register(&state, service.clone());
+        let local = crate::release_control::LocalRelease::new(pool, service.clone());
+        crate::release_control::register(&state, local);
     }
     Ok(ReleasePlugin(service))
 }

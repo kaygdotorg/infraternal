@@ -27,12 +27,13 @@
  * - Positions are the canvas's: the server holds none. Pins arrive from the saved canvas document and leave
  *   through the canvas document (`pin` marks the node; the canvas saves it, D180).
  */
+import { CONFIRM_AGAIN } from "../../connection";
 import type { Grant } from "../model/types";
 import { MeshClient, type MeshSubscriptionEvent } from "../../../../../packages/protocol/src/mesh";
 import { ACTION, ActionRefused, endpointJson, parseAnswer, parseRouteAnswer, parseRoutes, parseSnapshot, type MeshTransport, type Snapshot, type WireAccess, type WireGrant, type WireNode, type WireRoute } from "./protocol";
 import { networkNodeId, setRoutesSource, routesSource, type MeshNetwork, type RoutesSource } from "./networks";
 import { drawnInMesh, refusalWords } from "./networks-words";
-import { derivedGrantName, endName, tagNodeId, type MeshSource, type MeshStatus } from "./source";
+import { derivedGrantName, endName, tagNodeId, type GrantRemovalReview, type MeshSource, type MeshStatus } from "./source";
 
 export interface MeshApiOptions {
   transport: MeshTransport;
@@ -219,6 +220,7 @@ export function createMeshApi(options: MeshApiOptions): MeshSource {
   const routeFailure = (what: string, error: unknown): string => {
     if (!(error instanceof ActionRefused)) return `Could not ${what}. Check your connection and try again.`;
     switch (error.reason) {
+      case CONFIRM_AGAIN:
       case "forbidden": return `Could not ${what}. Only the server's owner can, with a fresh passkey check. Sign in again and try once more.`;
       case "not found": return `Could not ${what}: the machine no longer offers it, or it changed. The list is up to date again.`;
       case "invalid input": return `Could not ${what}: the server did not accept those details.`;
@@ -359,9 +361,9 @@ export function createMeshApi(options: MeshApiOptions): MeshSource {
       if (disposed) return;
       undo(); notify(true);
       fail(!(error instanceof ActionRefused) ? `Could not ${what}. Check your connection and try again.`
-        // Changing or ending access also needs a recent passkey check; the server answers both "no" and "check first" alike.
-        : error.reason === "forbidden" ? `Could not ${what}. Your account may not allow it, or it needs a fresh passkey check first. Sign in again and try once more.`
-        : error.reason === "conflict" ? `Could not ${what}: that already exists.`
+        // Changing access also needs a recent passkey tap: the server says `CONFIRM_AGAIN` for that, and "forbidden" for "no".
+        : error.reason === "forbidden" || error.reason === CONFIRM_AGAIN ? `Could not ${what}. Your account may not allow it, or it needs a fresh passkey check first. Sign in again and try once more.`
+        : error.reason === "conflict" ? (action === ACTION.remove ? "The rule or its impact changed. Review it again." : `Could not ${what}: that already exists.`)
         : error.reason === "reserved for the server" ? `Could not ${what}: that name belongs to the server.`
         : error.reason === "not found" ? `Could not ${what}: it is no longer there.`
         : error.reason === "invalid input" ? `Could not ${what}: the server did not accept those details.`
@@ -456,12 +458,55 @@ export function createMeshApi(options: MeshApiOptions): MeshSource {
       notify(true);
       send(`rename ${before ?? grant.id}`, ACTION.rename, { name: before ?? "", new_name: name }, () => { if (before !== undefined) grant.name = before; grant.auto = auto === true; }, () => undefined);
     },
-    removeGrant(grant) {
+    async reviewGrantRemoval(grant) {
+      const name = grant.name;
+      if (!name) throw new Error("The rule has no saved name.");
+      const change = { operation: "remove", name };
+      type Cursor = { revision: number; offset: number };
+      const readPage = async (cursor?: Cursor, continuation?: string, firstReceipt?: string): Promise<GrantRemovalReview> => {
+        const page = await transport.call(ACTION.review, { change, ...(cursor ? { cursor, continuation } : {}) }) as {
+          pairs?: Array<{ before: unknown; after: unknown; points?: Array<{ kind?: string; text?: string }> }>;
+          next_cursor?: Cursor | null;
+          total_pairs: number;
+          more_pairs?: boolean;
+          continuation?: string;
+          review?: string;
+        } | null;
+        if (disposed || !grants.includes(grant) || grant.name !== name
+          || !page || !Array.isArray(page.pairs) || !Number.isSafeInteger(page.total_pairs)
+          || page.total_pairs < page.pairs.length) throw new Error("The rule changed during the review.");
+        const receipt = firstReceipt ?? page.review;
+        if (typeof receipt !== "string" || !receipt) throw new Error("The server did not confirm the review.");
+        const effects: string[] = [];
+        let lost = 0;
+        for (const pair of page.pairs) {
+          if (JSON.stringify(pair.before) === JSON.stringify(pair.after)) continue;
+          const impact = pair.points?.find((point) => point.kind === "impact");
+          // Confirm only when each changed pair can be shown in the dialog.
+          if (typeof impact?.text !== "string" || !impact.text) throw new Error("The server did not describe the rule impact.");
+          effects.push(impact.text);
+          if (pair.after === "None") lost += 1;
+        }
+        const next: { revision: number; offset: number } | null | undefined = page.next_cursor;
+        if (!next) {
+          return { name, receipt, total: page.total_pairs, morePairs: page.more_pairs === true, effects, lost };
+        }
+        if (!Number.isSafeInteger(next.revision) || !Number.isSafeInteger(next.offset)
+          || next.offset <= (cursor?.offset ?? 0) || (cursor && next.revision !== cursor.revision)
+          || typeof page.continuation !== "string" || !page.continuation) {
+          throw new Error("The server did not confirm the next review page.");
+        }
+        const token = page.continuation;
+        return { name, receipt, total: page.total_pairs, morePairs: page.more_pairs === true, effects, lost, next: () => readPage(next, token, receipt) };
+      };
+      return readPage();
+    },
+    removeGrant(grant, review, onSuccess) {
       const at = grants.indexOf(grant);
-      if (at < 0) return;
+      if (at < 0 || grant.name !== review.name || !review.receipt) { fail("The rule changed. Review its impact again."); return; }
       grants = grants.filter((o) => o !== grant); grantById.delete(grant.id);
       notify(true);
-      send(`stop ${endName(grant.from)} reaching ${endName(grant.to)}`, ACTION.remove, { name: grant.name }, () => { grants.splice(Math.min(at, grants.length), 0, grant); grantById.set(grant.id, grant); }, () => undefined);
+      send(`stop ${endName(grant.from)} reaching ${endName(grant.to)}`, ACTION.remove, { name: review.name, review: review.receipt }, () => { grants.splice(Math.min(at, grants.length), 0, grant); grantById.set(grant.id, grant); }, onSuccess);
     },
     renameNode(name, newName) {
       const wanted = newName.trim();

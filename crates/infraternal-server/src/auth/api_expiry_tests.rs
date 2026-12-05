@@ -90,6 +90,7 @@ async fn api_key_use_slides_expiry_only_once_per_hour() {
     assert_eq!(expiry(&f.auth, &key).await, NOW + 5_184_001);
 }
 
+/// A denied scope cannot renew a key and revocation ends even a renewed key.
 #[tokio::test]
 async fn api_key_denied_scope_never_renews_and_revocation_stays_immediate() {
     let f = fixture().await;
@@ -101,10 +102,7 @@ async fn api_key_denied_scope_never_renews_and_revocation_stays_immediate() {
     ));
     assert_eq!(expiry(&f.auth, &key).await, NOW + 2_592_000);
     f.auth.api_authorize(&key, "hosts:read").await.unwrap();
-    f.auth
-        .api_revoke(&f.session, &hash(&key), NOW + 1)
-        .await
-        .unwrap();
+    revoke_fixture_key(&f.auth, &f.session, &hash(&key), NOW + 1).await;
     assert!(matches!(
         f.auth.api_authorize(&key, "hosts:read").await,
         Err(Error::Denied)

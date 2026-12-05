@@ -15,10 +15,9 @@
 //! the shells they exec run with the original limit. This is the same pattern
 //! as the transparent-huge-page policy of #522.
 //!
-//! The embedded infraternal agent is started with `posix_spawn`, which cannot
-//! change limits. The server hands it the original through
-//! [`HANDOFF_ENV`]; the agent takes the variable out of its environment at
-//! startup, so no shell ever sees it.
+//! The embedded launcher restores the original limit before exec. It also
+//! passes the recorded value through [`HANDOFF_ENV`]. The infraternal agent
+//! takes this value out of its environment at startup.
 
 #![allow(unsafe_code)]
 

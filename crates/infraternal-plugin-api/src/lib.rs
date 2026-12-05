@@ -15,6 +15,8 @@ pub use action::{
 };
 
 pub mod admission;
+/// The one authority check every caller of a governed action passes (D318, D333, #686).
+pub mod authority;
 pub mod channel;
 /// Plain-language explanations printed before interactive `sudo` prompts (#616).
 pub mod elevation_prompt;
@@ -27,9 +29,16 @@ pub mod mesh_view;
 /// Name lookups one address family at a time, for dials that must not wait (#580).
 #[cfg(feature = "name-lookup")]
 pub mod name_lookup;
+/// Host network-change and power-state event bus (#580).
+pub mod network_change;
 pub mod node_channel;
 pub mod present;
+/// Shared publication removal request and selector validation.
+pub mod publication;
 pub mod release_version;
+/// Shared upstream DNS transport for split DNS and server-link lookups.
+#[cfg(feature = "upstream-dns")]
+pub mod upstream_dns;
 /// One pipeline-stamped identity shared by reported versions and lockstep downloads [225,226].
 pub const VERSION: &str = env!("INFRATERNAL_VERSION");
 /// Static header avoids a per-download formatting allocation [226].
@@ -39,6 +48,8 @@ pub mod datagrams;
 pub mod path;
 pub mod routing;
 pub mod server_path;
+/// When each step of this process's start first happened (#580).
+pub mod startup;
 pub mod stop_hook;
 #[cfg(feature = "socket-host")]
 pub mod storage;
@@ -55,7 +66,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
 };
 #[cfg(feature = "socket-host")]
@@ -63,13 +74,46 @@ use tokio::sync::mpsc;
 
 /// The interface version compiled into every descriptor.
 pub const API_VERSION: u16 = 1;
-/// How recent the tap must be that one per-action change spends (D333: key approval, passkey
-/// and recovery-key changes, security settings) [28].
-pub const FRESH_SECONDS: i64 = 300;
-/// D333: "In the browser, one tap starts 15 minutes of admin actions without taps." Admin
-/// actions (plugin switches, mesh and release settings, node approvals, key revocation) accept
-/// a session whose tap is at most this old. Per-action changes still spend their own tap.
-pub const ADMIN_WINDOW_SECONDS: i64 = 900;
+/// Default time after a passkey tap for ordinary browser admin actions (D423).
+pub const DEFAULT_ADMIN_WINDOW_MINUTES: i64 = 60;
+
+/// Whether the owner can use this duration for the browser admin window (D423).
+#[must_use]
+pub const fn valid_admin_window_minutes(minutes: i64) -> bool {
+    minutes >= 5 && minutes <= 1440
+}
+
+/// The running server's shared browser admin window. Clones see the same policy changes.
+#[derive(Clone, Debug)]
+pub struct AdminWindow(Arc<AtomicI64>);
+
+impl Default for AdminWindow {
+    /// Create the default policy for a new server.
+    fn default() -> Self {
+        Self(Arc::new(AtomicI64::new(DEFAULT_ADMIN_WINDOW_MINUTES * 60)))
+    }
+}
+
+impl AdminWindow {
+    /// Read the current window for a Rust comparison or SQL bind. This is one atomic load.
+    #[must_use]
+    pub fn seconds(&self) -> i64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Publish a validated duration. The server serializes policy writes around the commit.
+    ///
+    /// # Panics
+    /// Debug builds reject a caller that supplies an out-of-range duration.
+    pub fn publish_minutes(&self, minutes: i64) {
+        debug_assert!(valid_admin_window_minutes(minutes));
+        self.0.store(minutes * 60, Ordering::Release);
+    }
+}
+
+/// What a browser is told when a change needs a newer passkey tap than its session has. Pages match
+/// this text to say "sign in again", so a change to it is a protocol change.
+pub const CONFIRM_AGAIN: &str = "confirm with your passkey again";
 /// A plugin operation remains cancellable by the host's session watchdog.
 pub type Operation<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Permission and confirmation semantics exposed to every adapter.
@@ -116,8 +160,11 @@ pub const CORE_API_ACTIONS: &[ActionDef] = &[
     },
     ActionDef {
         id: "sessions.list",
-        summary: "List terminal sessions.",
-        instructions: &["Read the current person's session snapshot."],
+        summary: "List your terminal sessions on the server.",
+        instructions: &[
+            "Read the current person's server session snapshot.",
+            "From a saved shell, run `infraternal sessions local --json` to list saved sessions on that machine.",
+        ],
         input: SchemaRef("Empty"),
         output: SchemaRef("sessions.snapshot"),
         permission: Permission::One("authenticated"),
@@ -143,6 +190,169 @@ pub const CORE_API_ACTIONS: &[ActionDef] = &[
         fresh_passkey: false,
     },
 ];
+/// Read the browser admin policy without creating an approval request.
+pub const ADMIN_WINDOW_READ: ActionDef = ActionDef {
+    id: "security.admin-window.read",
+    summary: "Show the browser admin window.",
+    input: SchemaRef("empty"),
+    output: SchemaRef("admin-window"),
+    permission: Permission::One("server.configure"),
+    api_scope: None,
+    ..CORE_API_ACTIONS[2]
+};
+
+/// Request an exact-value passkey approval for the browser admin policy.
+pub const ADMIN_WINDOW_UPDATE: ActionDef = ActionDef {
+    id: "security.admin-window.update",
+    summary: "Change the browser admin window.",
+    instructions: &["Open the approval link and confirm the duration with your passkey."],
+    input: SchemaRef("admin-window"),
+    fresh_passkey: true,
+    effect: Effect::Write,
+    ..ADMIN_WINDOW_READ
+};
+
+/// People mutations accept scoped key requests and run only after approval (D425).
+pub const PEOPLE_APPROVAL_ACTIONS: [(&str, ActionDef); 4] = [
+    (
+        "invite",
+        people_approval(
+            "people.invite.request",
+            "Invite one person.",
+            Effect::Write,
+            r#"{"type":"object","properties":{"username":{"type":"string"},"role":{"enum":["member","admin"]}},"required":["username"],"additionalProperties":false}"#,
+        ),
+    ),
+    (
+        "role",
+        people_approval(
+            "people.role.request",
+            "Change a person's role.",
+            Effect::Write,
+            r#"{"type":"object","properties":{"username":{"type":"string"},"role":{"enum":["member","admin"]}},"required":["username","role"],"additionalProperties":false}"#,
+        ),
+    ),
+    (
+        "cancel",
+        people_approval(
+            "people.cancel.request",
+            "Cancel an open invite.",
+            Effect::Write,
+            PERSON_NAME,
+        ),
+    ),
+    (
+        "remove",
+        people_approval(
+            "people.remove.request",
+            "Remove one person.",
+            Effect::Destructive,
+            PERSON_NAME,
+        ),
+    ),
+];
+
+/// The common input for selecting an account or an invitation by username.
+const PERSON_NAME: &str = r#"{"type":"object","properties":{"username":{"type":"string"}},"required":["username"],"additionalProperties":false}"#;
+
+/// Define an action request without duplicating the approval scope between adapters.
+const fn people_approval(
+    id: &'static str,
+    summary: &'static str,
+    effect: Effect,
+    schema: &'static str,
+) -> ActionDef {
+    ActionDef {
+        id,
+        summary,
+        instructions: &["Open the approval link and confirm with your passkey."],
+        effect,
+        input: SchemaRef(schema),
+        output: SchemaRef("people.receipt"),
+        api_scope: Some("people:write"),
+        fresh_passkey: true,
+        dry_run: if matches!(effect, Effect::Destructive) {
+            DryRun::Required
+        } else {
+            DryRun::Unsupported
+        },
+        ..CORE_API_ACTIONS[2]
+    }
+}
+
+/// Read the result of a People approval using the same live key that asked.
+pub const PEOPLE_APPROVAL_RESULT: ActionDef = ActionDef {
+    id: "people.approval.result",
+    summary: "Read the result of a People approval.",
+    instructions: &["Send the request value returned when the action asked for approval."],
+    input: SchemaRef(
+        r#"{"type":"object","properties":{"token":{"type":"string"}},"required":["token"],"additionalProperties":false}"#,
+    ),
+    output: SchemaRef("people.receipt"),
+    api_scope: Some("people:write"),
+    ..CORE_API_ACTIONS[2]
+};
+
+/// Read a scoped host action's approval result with the exact key that asked.
+pub const HOST_APPROVAL_RESULT: ActionDef = ActionDef {
+    id: "remote.host.approval.result",
+    summary: "Read the result of a host action approval.",
+    api_scope: Some("hosts:write"),
+    ..PEOPLE_APPROVAL_RESULT
+};
+
+/// List your own active API keys without exposing bearer secrets (#741).
+pub const KEYS_LIST: ActionDef = ActionDef {
+    id: "keys.list",
+    summary: "List your active API keys.",
+    instructions: &["Read key IDs, names, scopes and effective expiry for your account."],
+    input: SchemaRef(
+        r#"{"type":"object","additionalProperties":false,"properties":{"after":{"type":"integer","minimum":0}}}"#,
+    ),
+    output: SchemaRef("keys.list"),
+    permission: Permission::One("authenticated"),
+    effect: Effect::Read,
+    target: Target::Global,
+    dry_run: DryRun::Unsupported,
+    opens: None,
+    api_scope: Some("keys:read"),
+    fresh_passkey: false,
+};
+
+/// Revoke one of your API keys after reviewing its name and effect (#741).
+pub const KEYS_REVOKE: ActionDef = ActionDef {
+    id: "keys.revoke",
+    summary: "Revoke one of your API keys.",
+    instructions: &[
+        "First call with the key ID and dry_run true to get the name and effect.",
+        "Confirm the named key with the person. Then call with the same ID, dry_run false and the returned review_token.",
+    ],
+    input: SchemaRef(concat!(
+        r#"{"type":"object","required":["id","dry_run"],"additionalProperties":false,"properties":{"#,
+        r#""id":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},"dry_run":{"type":"boolean"},"review_token":{"type":"string"}}}"#,
+    )),
+    output: SchemaRef("keys.revoke"),
+    permission: Permission::One("authenticated"),
+    effect: Effect::Destructive,
+    target: Target::Global,
+    dry_run: DryRun::Required,
+    opens: None,
+    api_scope: Some("keys:write"),
+    fresh_passkey: false,
+};
+
+/// Shared API key actions for the CLI, API and MCP catalogues (#741).
+pub const KEY_ACTIONS: &[ActionDef] = &[KEYS_LIST, KEYS_REVOKE];
+
+/// A key ID is a 32-byte digest encoded as unpadded base64url.
+#[must_use]
+pub fn is_api_key_id(id: &str) -> bool {
+    id.len() == 43
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Read visibility may follow any management action without introducing a view-only role [187].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Permission {
@@ -213,10 +423,34 @@ pub trait SocketHost: Send + Sync {
         &'a self,
         operation: Operation<'a, Result<(), ()>>,
     ) -> Operation<'a, Result<(), ()>>;
+    /// Return the shared window for checks made inside a hosted write's own transaction.
+    fn admin_window(&self) -> AdminWindow {
+        AdminWindow::default()
+    }
     fn fresh(&self, now: i64) -> Operation<'_, bool>;
     fn live(&self) -> Operation<'_, bool>;
     /// The host checks owner and fresh session authority at a feature switch.
     fn may_configure(&self) -> Operation<'_, bool>;
+    /// Ask the server's shared action route for an exact Mesh member removal.
+    #[cfg(feature = "socket-host")]
+    fn request_mesh_member_deletion(
+        &self,
+        _node: u64,
+    ) -> Operation<'_, Result<authority::ChallengeEvent<'static>, authority::Refusal>> {
+        Box::pin(async { Err(authority::Refusal::NotPermitted) })
+    }
+    /// Admit one governed action for this caller: the single authority check (D318).
+    ///
+    /// Only the host knows how it authenticated its caller, so only the host can ask the
+    /// question. The default refuses: an adapter that does not implement admission reaches no
+    /// governed handler.
+    #[cfg(feature = "socket-host")]
+    fn admit<'a>(
+        &'a self,
+        _call: &'a authority::ActionCall<'_>,
+    ) -> Operation<'a, Result<Arc<dyn authority::Admission>, authority::Refusal>> {
+        Box::pin(async { Err(authority::Refusal::NotPermitted) })
+    }
 }
 /// Fixed slots include queued subscriptions; admission is bounded independently of workers.
 pub const MAX_SUBSCRIPTIONS: usize = 32;
@@ -382,6 +616,10 @@ pub trait Plugin: Send + Sync {
         registry: SubscriptionRegistry,
     ) -> Operation<'static, ()>;
 }
+/// Shared predicate for a live, unlocked session inside the commit-time admin window.
+#[cfg(feature = "socket-host")]
+pub const FRESH_SESSION_SQL: &str = "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>MAX(?,unixepoch()) AND fresh>MAX(?,unixepoch())-? AND fresh<=MAX(?,unixepoch()))";
+
 /// Check destructive authority at the transaction's commit boundary using SQLite's clock [28].
 /// The host and plugins share this query so freshness cannot diverge by adapter.
 ///
@@ -395,8 +633,15 @@ pub async fn fresh_session_tx(
     now: i64,
     fresh_seconds: i64,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>MAX(?,unixepoch()) AND fresh>MAX(?,unixepoch())-? AND fresh<=MAX(?,unixepoch()))")
-        .bind(token_hash).bind(user).bind(now).bind(now).bind(fresh_seconds).bind(now).fetch_one(&mut **tx).await
+    sqlx::query_scalar(FRESH_SESSION_SQL)
+        .bind(token_hash)
+        .bind(user)
+        .bind(now)
+        .bind(now)
+        .bind(fresh_seconds)
+        .bind(now)
+        .fetch_one(&mut **tx)
+        .await
 }
 
 /// A contract type name or inline settings schema, serialized as the existing string.

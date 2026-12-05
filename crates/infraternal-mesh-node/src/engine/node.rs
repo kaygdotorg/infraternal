@@ -294,6 +294,8 @@ impl RotationKey {
 /// The serialized worker mutates the tunnel; enrollment binding scopes restored config to one host.
 pub struct Node<H: NodeHost> {
     state: NodeState<H>,
+    #[cfg(all(feature = "test-support", feature = "mesh-dns"))]
+    dns_refresh_count: usize,
 }
 
 /// Fields supplied by the engine's integration fixtures.
@@ -347,6 +349,8 @@ impl<H: NodeHost> Default for Node<H> {
                 binding: None,
                 network_status: H::NetworkStatus::default(),
             },
+            #[cfg(all(feature = "test-support", feature = "mesh-dns"))]
+            dns_refresh_count: 0,
         }
     }
 }
@@ -493,7 +497,18 @@ impl<H: NodeHost> Node<H> {
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn from_test_state(state: NodeState<H>) -> Self {
-        Self { state }
+        Self {
+            state,
+            #[cfg(feature = "mesh-dns")]
+            dns_refresh_count: 0,
+        }
+    }
+
+    /// Number of times [`Self::refresh_dns`] was called on this node in tests (#580).
+    #[cfg(all(feature = "test-support", feature = "mesh-dns"))]
+    #[must_use]
+    pub const fn dns_refresh_count(&self) -> usize {
+        self.dns_refresh_count
     }
 
     /// Inspect fixture state after exercising the shipping state machine.
@@ -591,6 +606,8 @@ impl<H: NodeHost> Node<H> {
                 store: Some(store),
                 ..Self::default().state
             },
+            #[cfg(all(feature = "test-support", feature = "mesh-dns"))]
+            dns_refresh_count: 0,
         };
         if node.enabled() {
             node.up_with_open(open)?;
@@ -1103,6 +1120,28 @@ impl<H: NodeHost> Node<H> {
             .map_or_else(|| Ok(CounterMap::new()), Worker::counters)
     }
 
+    /// Re-evaluate host DNS integration against the current protected host names (#580).
+    #[cfg(feature = "mesh-dns")]
+    pub fn refresh_dns(&mut self) {
+        #[cfg(feature = "test-support")]
+        {
+            self.dns_refresh_count += 1;
+        }
+        if let Some(worker) = self.state.worker.as_ref() {
+            let _ = worker.refresh_dns();
+        }
+    }
+
+    /// Whether this userspace node may start relayed sessions from both ends of a pair.
+    ///
+    /// A userspace engine settles crossing starts without tearing down a live session, so
+    /// either end can initiate immediately after restart or wake.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    pub fn relay_starts_from_both_ends(&self) -> bool {
+        true
+    }
+
     /// Return a relay callback that points `peer` at its relay shim and starts a handshake.
     /// # Errors
     /// Reports a stopped worker or a peer without a relay shim endpoint.
@@ -1118,6 +1157,43 @@ impl<H: NodeHost> Node<H> {
             .ok_or(io::ErrorKind::NotConnected)?;
         let endpoint = peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?;
         Ok(worker.handshake_starter(crate::candidate_walks::active_peer_key(peer), endpoint))
+    }
+
+    /// A callback that moves `peer` to the direct address in `peer.endpoint` and starts
+    /// a handshake there (see [`crate::relay_path::EndpointUpdater::direct_move`]).
+    /// # Errors
+    /// Reports a stopped node or a peer with no address.
+    #[cfg(feature = "relay")]
+    pub fn relay_direct_move(
+        &self,
+        peer: &crate::dataplane::Peer,
+    ) -> io::Result<crate::relay_path::DirectMove> {
+        let endpoint = peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?;
+        let worker = self
+            .state
+            .worker
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?;
+        Ok(worker.direct_move(crate::candidate_walks::active_peer_key(peer), endpoint))
+    }
+
+    /// Return a relay callback that sends `peer` a fresh handshake at the expected shim,
+    /// even while a session is live or an earlier initiation is unanswered (see
+    /// [`crate::relay_path::EndpointUpdater::rehandshake`]).
+    /// # Errors
+    /// Reports a stopped worker or a peer without a relay shim endpoint.
+    #[cfg(feature = "relay")]
+    pub fn relay_rehandshake(
+        &self,
+        peer: &crate::dataplane::Peer,
+    ) -> io::Result<std::sync::Arc<dyn Fn() + Send + Sync>> {
+        let worker = self
+            .state
+            .worker
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let endpoint = peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(worker.rehandshaker(crate::candidate_walks::active_peer_key(peer), endpoint))
     }
 
     /// Return a relay callback that preserves a live session or resets an incomplete handshake.
@@ -1189,6 +1265,25 @@ impl<H: NodeHost> Node<H> {
         Option<tokio::sync::mpsc::Receiver<crate::direct_probe::Answer>>,
     )> {
         self.state.worker.as_ref()?.direct_probes()
+    }
+
+    /// How long the first peer took to answer after the start, the latest wake and the
+    /// latest network change; `None` while no worker runs.
+    #[must_use]
+    pub fn recovery_report(&self) -> Option<crate::recovery::Report> {
+        self.state.worker.as_ref()?.recovery_report().ok()
+    }
+
+    /// Watch the rounds this node runs after a wake or a network change (#580).
+    /// # Errors
+    /// Reports a stopped worker.
+    #[cfg(feature = "relay")]
+    pub fn recoveries(&self) -> io::Result<tokio::sync::watch::Receiver<crate::recovery::Round>> {
+        self.state
+            .worker
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .recoveries()
     }
 
     /// Initiate a fresh handshake on the current direct endpoint after a network move.

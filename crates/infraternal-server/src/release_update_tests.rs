@@ -497,18 +497,14 @@ async fn the_timer_stages_on_its_own_and_status_reports_it() {
     assert!((11 * 60..=19 * 60).contains(&next), "{next}");
     task.abort();
     // The plugin's status action reads the same state for S5.
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    sqlx::raw_sql("CREATE TABLE plugin_settings(role TEXT,plugin TEXT,enabled INTEGER,settings TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(role,plugin)); INSERT INTO plugin_settings VALUES('server','release',1,'{\"channel\":\"edge\"}');")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let pool = owner_database().await;
+    let operator = crate::release_control::LocalOperator::with_uid(
+        pool.clone(),
+        nix::unistd::geteuid().as_raw(),
+    );
     let service = release_service(pool, &release.root);
     let shown = service
-        .call("release.update.status", b"{}", None)
+        .call("release.update.status", b"{}", Some(&operator))
         .await
         .unwrap();
     assert_eq!(shown["staged"], NEW);
@@ -763,8 +759,8 @@ async fn refusals_and_disabled_updates_never_back_off() {
     assert_eq!(state(&release, OLD).failures, 0);
 }
 
-/// A signed-in owner's socket in the owner-controls test.
-struct OwnerHost;
+/// A signed-in owner's browser socket, admitted by the server's own authority check.
+struct OwnerHost(sqlx::SqlitePool);
 impl infraternal_plugin_api::SocketHost for OwnerHost {
     fn user_id(&self) -> &'static str {
         "owner"
@@ -787,6 +783,46 @@ impl infraternal_plugin_api::SocketHost for OwnerHost {
     fn may_configure(&self) -> infraternal_plugin_api::Operation<'_, bool> {
         Box::pin(async { true })
     }
+    fn admit<'a>(
+        &'a self,
+        call: &'a infraternal_plugin_api::authority::ActionCall<'_>,
+    ) -> infraternal_plugin_api::Operation<
+        'a,
+        Result<
+            Arc<dyn infraternal_plugin_api::authority::Admission>,
+            infraternal_plugin_api::authority::Refusal,
+        >,
+    > {
+        Box::pin(async move {
+            crate::action_authority::Gate {
+                admin_window: infraternal_plugin_api::AdminWindow::default(),
+                pool: self.0.clone(),
+                surface: infraternal_plugin_api::authority::Surface::Web,
+                caller: crate::action_authority::Caller::Session {
+                    person: "owner".into(),
+                    token_hash: "session-hash".into(),
+                },
+                refusal: Arc::default(),
+            }
+            .admit(call)
+            .await
+        })
+    }
+}
+
+/// The shipped schema with the owner and the release plugin on the edge channel.
+async fn owner_database() -> sqlx::SqlitePool {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    sqlx::raw_sql("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'x','owner','Owner'); INSERT INTO plugin_settings(role,plugin,enabled,settings) VALUES('server','release',1,'{\"channel\":\"edge\"}');")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool
 }
 
 /// An applier that only records which release it was handed, standing in for S4.
@@ -795,6 +831,8 @@ impl infraternal_plugin_release::applier::UpdateApplier for Recorder {
     fn apply(
         &self,
         release: infraternal_plugin_release::update::Confirmed,
+        admission: Arc<dyn infraternal_plugin_api::authority::Admission>,
+        _audit: Option<infraternal_plugin_api::authority::RestartAudit>,
     ) -> infraternal_plugin_api::Operation<
         '_,
         Result<infraternal_plugin_release::applier::Started, &'static str>,
@@ -802,6 +840,7 @@ impl infraternal_plugin_release::applier::UpdateApplier for Recorder {
         self.0.lock().unwrap().push(release.version().to_owned());
         let to = release.version().to_owned();
         Box::pin(async move {
+            admission.finish(Ok(())).await;
             Ok(infraternal_plugin_release::applier::Started {
                 to,
                 lost_since: None,
@@ -810,12 +849,17 @@ impl infraternal_plugin_release::applier::UpdateApplier for Recorder {
     }
     fn rollback(
         &self,
+        admission: Arc<dyn infraternal_plugin_api::authority::Admission>,
+        _review: infraternal_plugin_release::applier::RollbackReview,
     ) -> infraternal_plugin_api::Operation<
         '_,
         Result<infraternal_plugin_release::applier::Started, &'static str>,
     > {
-        self.0.lock().unwrap().push("rollback".into());
-        Box::pin(async {
+        Box::pin(async move {
+            admission
+                .recheck(&infraternal_plugin_api::authority::ServerAdmin)
+                .await?;
+            self.0.lock().unwrap().push("rollback".into());
             Ok(infraternal_plugin_release::applier::Started {
                 to: OLD.into(),
                 lost_since: Some(1_700_000_000),
@@ -826,6 +870,7 @@ impl infraternal_plugin_release::applier::UpdateApplier for Recorder {
         Some(infraternal_plugin_release::applier::RollbackPlan {
             to: OLD.into(),
             copy_taken_at: 1_700_000_000,
+            copy_id: "fixture-copy".to_owned(),
         })
     }
 }
@@ -840,15 +885,7 @@ async fn owner_controls_need_a_fresh_owner_and_reach_the_applier() {
     let old = Release::with_version(4096, OLD);
     bucket.files.lock().unwrap().extend(old.files.clone());
     let trust = format!("{}{}", release.trust, old.trust);
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    sqlx::raw_sql("CREATE TABLE plugin_settings(role TEXT,plugin TEXT,enabled INTEGER,settings TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(role,plugin)); CREATE TABLE users(id TEXT,owner INTEGER,admin INTEGER NOT NULL DEFAULT 0); CREATE TABLE sessions(token_hash TEXT,user_id TEXT,unlocked INTEGER,expires INTEGER,fresh INTEGER); INSERT INTO users(id,owner) VALUES('owner',1); INSERT INTO plugin_settings VALUES('server','release',1,'{\"channel\":\"edge\"}');")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let pool = owner_database().await;
     let lookup = infraternal_plugin_release::latest::VerifiedLookup::new(
         release.root.clone(),
         bucket.origin.clone(),
@@ -864,20 +901,38 @@ async fn owner_controls_need_a_fresh_owner_and_reach_the_applier() {
         &trust,
     )));
     let recorder = Arc::new(Recorder(std::sync::Mutex::default()));
-    let service =
-        infraternal_plugin_release::service::ReleaseService::new(pool.clone(), Arc::new(lookup))
-            .with_applier(recorder.clone());
-    let host: Option<&dyn infraternal_plugin_api::SocketHost> = Some(&OwnerHost);
+    let service = infraternal_plugin_release::service::ReleaseService::new(
+        pool.clone(),
+        crate::release_store::storage(pool.clone(), None),
+        Arc::new(lookup),
+    )
+    .with_applier(recorder.clone());
+    let owner = OwnerHost(pool.clone());
+    let host: &dyn infraternal_plugin_api::SocketHost = &owner;
     let call = |action: &'static str, input: &'static [u8]| {
         let service = service.clone();
-        async move { service.call(action, input, host).await }
+        async move { service.call(action, input, Some(host)).await }
     };
-    // An owner whose session is not fresh may check the channel, and nothing else.
+    // Without a caller there is nobody to admit, and without a live session nobody is signed in.
     assert_eq!(
-        call("release.update.check", b"{}").await.unwrap()["outcome"],
-        "current"
+        service.call("release.update.status", b"{}", None).await,
+        Err("not permitted")
     );
+    assert_eq!(
+        call("release.update.status", b"{}").await,
+        Err("not permitted")
+    );
+    // An owner whose last tap is older than the admin window reads, and changes nothing.
+    let cutoff = host.admin_window().seconds();
+    sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES('session-hash','owner','browser',unixepoch()+600,unixepoch()-?,1)")
+        .bind(cutoff + 1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(call("release.update.status", b"{}").await.is_ok());
+    assert!(call("release.update.history", b"{}").await.is_ok());
     for (action, input) in [
+        ("release.update.check", "{}".to_owned()),
         ("release.update.check", format!("{{\"version\":\"{OLD}\"}}")),
         ("release.update.apply", "{}".into()),
         ("release.update.rollback", "{}".into()),
@@ -885,28 +940,33 @@ async fn owner_controls_need_a_fresh_owner_and_reach_the_applier() {
         ("release.update.settings", "{\"quiet_minutes\":30}".into()),
     ] {
         let input: &'static [u8] = Box::leak(input.into_bytes().into_boxed_slice());
-        assert_eq!(call(action, input).await, Err("not permitted"), "{action}");
+        assert_eq!(
+            call(action, input).await,
+            Err(infraternal_plugin_api::CONFIRM_AGAIN),
+            "{action}"
+        );
     }
     assert!(recorder.0.lock().unwrap().is_empty());
-    // A non-owner is refused even the plain check.
+    sqlx::query("UPDATE sessions SET fresh=unixepoch()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // A person who is not the owner is refused, a read included.
     sqlx::query("UPDATE users SET owner=0")
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(
-        call("release.update.check", b"{}").await,
-        Err("not permitted")
-    );
+    for action in ["release.update.check", "release.update.status"] {
+        assert_eq!(call(action, b"{}").await, Err("not permitted"), "{action}");
+    }
     sqlx::query("UPDATE users SET owner=1")
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query(
-        "INSERT INTO sessions VALUES('session-hash','owner',1,unixepoch()+600,unixepoch())",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
+    assert_eq!(
+        call("release.update.check", b"{}").await.unwrap()["outcome"],
+        "current"
+    );
     // Stage the older release by version: held, listed in the status.
     let input: &'static [u8] = Box::leak(
         format!("{{\"version\":\"{OLD}\"}}")
@@ -938,7 +998,7 @@ async fn owner_controls_need_a_fresh_owner_and_reach_the_applier() {
     assert_eq!(shown["quiet_minutes"], 5);
     assert_eq!(
         shown["rollback"],
-        json!({"to":OLD,"copy_taken_at":1_700_000_000})
+        json!({"to":OLD,"copy_taken_at":1_700_000_000,"copy_id":"fixture-copy"})
     );
     let shown = call("release.update.settings", b"{\"quiet_minutes\":30}")
         .await
@@ -975,7 +1035,9 @@ async fn owner_controls_need_a_fresh_owner_and_reach_the_applier() {
         );
     }
     // Rollback reaches the applier and says which data is lost.
-    let back = call("release.update.rollback", b"{}").await.unwrap();
+    let request = format!("{{\"version\":\"{OLD}\",\"copy_id\":\"fixture-copy\"}}");
+    let request: &'static [u8] = Box::leak(request.into_bytes().into_boxed_slice());
+    let back = call("release.update.rollback", request).await.unwrap();
     assert_eq!(back["lost_since"], 1_700_000_000);
     // Cancel removes the hold; history lists newest first.
     let cancelled = call("release.update.cancel", b"{}").await.unwrap();
@@ -1080,15 +1142,15 @@ async fn a_superseded_release_stays_staged_until_its_successor_is_ready() {
 /// Serve the private control socket at `<data>/restart/control.sock` the way the server's restart
 /// control does for update actions (D400): admit a peer only when [`caller_allowed`] says so for a
 /// server running as `server_uid`, read the release header, and answer with `service`. A refused
-/// peer is dropped without an answer, as the restart control drops it. (The server finds `service`
-/// through `release_control::registered`, a process-wide slot that other tests in this binary also
-/// fill, so the test hands it over directly; the microVM proof covers the registered path.)
+/// peer is dropped without an answer, as the restart control drops it. (The server finds its
+/// release through `release_control::registered`; this fixture serves a bare service and hands it
+/// over directly. The governed action tests cover the registered path.)
 ///
 /// [`caller_allowed`]: crate::release_control::caller_allowed
 fn serve_control(
     data: &std::path::Path,
     server_uid: u32,
-    service: infraternal_plugin_release::service::ReleaseService,
+    release: crate::release_control::LocalRelease,
 ) -> tokio::task::JoinHandle<()> {
     use std::os::unix::fs::DirBuilderExt;
     use tokio::io::AsyncReadExt;
@@ -1108,11 +1170,11 @@ fn serve_control(
             let mut header = [0; 3];
             stream.read_exact(&mut header).await.unwrap();
             assert_eq!(header, crate::release_control::RELEASE_REQUEST);
-            let service = service.clone();
+            let release = release.clone();
             tokio::spawn(async move {
                 let _ = crate::release_control::answer(
                     &mut stream,
-                    Some(service),
+                    Some(release),
                     std::path::Path::new("/nonexistent"),
                 )
                 .await;
@@ -1134,16 +1196,8 @@ async fn the_local_control_socket_updates_without_a_passkey_and_refuses_other_ac
     let old = Release::with_version(4096, OLD);
     bucket.files.lock().unwrap().extend(old.files.clone());
     let trust = format!("{}{}", release.trust, old.trust);
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
     // No sessions at all: nobody has tapped a passkey.
-    sqlx::raw_sql("CREATE TABLE plugin_settings(role TEXT,plugin TEXT,enabled INTEGER,settings TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(role,plugin)); CREATE TABLE users(id TEXT,owner INTEGER,admin INTEGER NOT NULL DEFAULT 0); CREATE TABLE sessions(token_hash TEXT,user_id TEXT,unlocked INTEGER,expires INTEGER,fresh INTEGER); INSERT INTO users(id,owner) VALUES('owner',1); INSERT INTO plugin_settings VALUES('server','release',1,'{\"channel\":\"edge\"}');")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let pool = owner_database().await;
     let lookup = infraternal_plugin_release::latest::VerifiedLookup::new(
         release.root.clone(),
         bucket.origin.clone(),
@@ -1159,21 +1213,25 @@ async fn the_local_control_socket_updates_without_a_passkey_and_refuses_other_ac
         &trust,
     )));
     let recorder = Arc::new(Recorder(std::sync::Mutex::default()));
-    let service =
-        infraternal_plugin_release::service::ReleaseService::new(pool.clone(), Arc::new(lookup))
-            .with_applier(recorder.clone());
+    let service = infraternal_plugin_release::service::ReleaseService::new(
+        pool.clone(),
+        crate::release_store::storage(pool.clone(), None),
+        Arc::new(lookup),
+    )
+    .with_applier(recorder.clone());
     let me = nix::unistd::geteuid().as_raw();
-    let server = serve_control(&release.root, me, service.clone());
+    let local = crate::release_control::LocalRelease::new(pool.clone(), service.clone());
+    let server = serve_control(&release.root, me, local.clone());
     let data = release.root.as_path();
 
-    // The WebSocket rule is unchanged: an owner without a fresh passkey tap may not stage by version.
+    // From a browser the rule is unchanged: without a live, freshly tapped session, no stage.
     let pinned = format!("{{\"version\":\"{OLD}\"}}");
     assert_eq!(
         service
             .call(
                 "release.update.check",
                 pinned.as_bytes(),
-                Some(&OwnerHost as &dyn infraternal_plugin_api::SocketHost)
+                Some(&OwnerHost(pool.clone()) as &dyn infraternal_plugin_api::SocketHost)
             )
             .await,
         Err("not permitted")
@@ -1219,6 +1277,30 @@ async fn the_local_control_socket_updates_without_a_passkey_and_refuses_other_ac
         .await
         .unwrap();
     assert_eq!(history["entries"][0]["kind"], "removed");
+    // Every local call left its own audit entry, recorded as the local operator.
+    let local_audit: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT surface,actor,action_id,state FROM action_audit WHERE action_id='release.update.apply' AND surface='local' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        local_audit,
+        [
+            (
+                "local".into(),
+                "local".into(),
+                "release.update.apply".into(),
+                "failed".into()
+            ),
+            (
+                "local".into(),
+                "local".into(),
+                "release.update.apply".into(),
+                "complete".into()
+            ),
+        ]
+    );
     // Only update actions are served here; bad input is refused plainly.
     assert_eq!(
         call(data, "release.channel.set", &json!({"channel": "edge"})).await,
@@ -1246,7 +1328,7 @@ async fn the_local_control_socket_updates_without_a_passkey_and_refuses_other_ac
         let other = release.root.join("other-account");
         std::fs::create_dir(&other).unwrap();
         std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let refusing = serve_control(&other, me + 1, service.clone());
+        let refusing = serve_control(&other, me + 1, local.clone());
         for action in [
             "release.update.apply",
             "release.update.rollback",

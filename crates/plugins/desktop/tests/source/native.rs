@@ -28,8 +28,10 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
+use tokio::io::AsyncWriteExt as _;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 #[derive(Default)]
 struct TargetParent {
@@ -204,6 +206,7 @@ impl Pair {
         self.lanes_available(id, writer, mode, mode == Delivery::Datagram)
             .await
     }
+    /// Opens a fixture lane with its requested delivery and datagram availability set independently.
     async fn lanes_available(
         &self,
         id: Uuid,
@@ -244,7 +247,9 @@ impl Pair {
             )
             .unwrap(),
         );
-        let packet = packet(Message::Attach {
+        let attachment = Uuid::new_v4();
+        let packet = packet(Message::NativeAttach {
+            attachment_id: attachment.as_bytes(),
             session_id: id.as_bytes(),
             delivery: mode,
         });
@@ -258,11 +263,22 @@ fn packet(message: Message<'_>) -> Bytes {
     encode_frame_into(&Frame::Desktop(message), &mut bytes).unwrap();
     bytes.into()
 }
+/// Reads the next reliable picture, skipping the opening echo if it is still queued.
 async fn next_video(lane: &dyn WireLane) -> (u64, u64) {
-    let bytes = tokio::time::timeout(Duration::from_secs(3), lane.receive())
-        .await
-        .unwrap()
-        .unwrap();
+    let bytes = tokio::time::timeout(Duration::from_secs(3), async {
+        let first = lane.receive().await?;
+        if matches!(
+            decode_frame(&first).unwrap().frame,
+            Frame::Desktop(Message::AttachAccepted { .. })
+        ) {
+            lane.receive().await
+        } else {
+            Ok(first)
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
     let Frame::Desktop(Message::Video {
         sequence,
         capture_ns,
@@ -383,8 +399,9 @@ async fn fresh_source_resumes_above_sequence_floor_and_keeps_higher_local_sequen
     worker.await.unwrap().unwrap();
 }
 
+/// Relay loss releases input and reattaches to the same native capture [D104,D416].
 #[tokio::test]
-async fn known_session_reconnect_keeps_resize_sequence_and_input_clock_routing() {
+async fn known_session_reconnect_keeps_capture_resize_sequence_and_input_clock_routing() {
     let fixture = Fixture::new();
     fixture.bridge.set_enabled(true).await.unwrap();
     let id = Uuid::from_u128(1);
@@ -453,8 +470,32 @@ async fn known_session_reconnect_keeps_resize_sequence_and_input_clock_routing()
     serving.await.unwrap().unwrap();
     let events = fixture.events();
     let starts: Vec<_> = events.iter().filter(|event| event["kind"] == 2).collect();
-    assert_eq!(starts.len(), 2);
-    assert_eq!(starts[1]["body"]["size"]["width"], 1280);
+    assert_eq!(starts.len(), 1, "reattach started a second native capture");
+    let release = events
+        .iter()
+        .position(|event| event["kind"] == 10 && event["body"]["active"] == false)
+        .expect("the detached controller must release native input");
+    let repair = events
+        .iter()
+        .position(|event| event["kind"] == 7)
+        .expect("the new lane needs a decodable picture");
+    let parked = events
+        .iter()
+        .position(|event| event["kind"] == 11 && event["body"]["active"] == false)
+        .expect("relay loss must park encoding and withdraw resize authority");
+    let resumed = events
+        .iter()
+        .position(|event| event["kind"] == 11 && event["body"]["active"] == true)
+        .expect("the same capture must resume on reattach");
+    assert!(release < parked && parked < resumed && resumed < repair);
+    assert_eq!(
+        events[parked..repair]
+            .iter()
+            .filter(|event| event["kind"] == 3)
+            .count(),
+        0,
+        "reattaching must not give the helper a new viewer Size"
+    );
     assert!(events.iter().any(|event| event["kind"] == 4
         && event["body"]["x"] == 640.0
         && event["body"]["y"] == 360.0));
@@ -466,6 +507,265 @@ async fn known_session_reconnect_keeps_resize_sequence_and_input_clock_routing()
     assert!(pair.server.close_reason().is_none());
     fixture.bridge.set_enabled(false).await.unwrap();
     assert_eq!(fixture.bridge.status().active_work, 0);
+}
+
+/// Dropping the first requester closes the private pipe before its held Start reply.
+#[tokio::test]
+async fn dropped_requester_ends_start_before_the_native_reply() {
+    let fixture = Fixture::new();
+    let gate = tokio::net::UnixListener::bind(fixture.runtime.join("start-ack.sock")).unwrap();
+    fixture.bridge.set_enabled(true).await.unwrap();
+    let id = Uuid::from_u128(1);
+    fixture.bridge.prepare(id, start()).unwrap();
+    let pair = Pair::new().await;
+    let (requester, provider, opening) = pair.lanes(id, 42, Delivery::Reliable).await;
+    let serving = tokio::spawn(fixture.bridge.serve(&WIRE, opening, provider));
+    let (start, _) = tokio::time::timeout(Duration::from_secs(5), gate.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut premature_acceptance = requester.receive();
+    let readiness =
+        std::future::poll_fn(|context| Poll::Ready(premature_acceptance.as_mut().poll(context)))
+            .await;
+    assert!(readiness.is_pending());
+    drop(premature_acceptance);
+    // Keep the competing native timeout paused so only caller drop can close the
+    // pipe. The wall deadline bounds a broken test independently of Tokio time.
+    tokio::time::pause();
+    serving.abort();
+    assert!(serving.await.unwrap_err().is_cancelled());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut marker = [0];
+    while marker == [0] && std::time::Instant::now() < deadline {
+        match start.try_read(&mut marker) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                tokio::task::yield_now().await;
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    tokio::time::resume();
+    drop(start);
+    fixture.bridge.stop(id).await.unwrap();
+    assert_eq!(
+        marker,
+        [2],
+        "the source waited for the Start timeout after caller drop"
+    );
+}
+
+/// A capture with no replacement relay retires at the grace deadline [D416].
+#[tokio::test]
+async fn abandoned_detached_capture_retires_at_the_grace_deadline() {
+    let fixture = Fixture::new();
+    fixture.bridge.set_enabled(true).await.unwrap();
+    let id = Uuid::from_u128(1);
+    fixture.bridge.prepare(id, start()).unwrap();
+    let pair = Pair::new().await;
+    let (requester, provider, opening) = pair.lanes(id, 42, Delivery::Reliable).await;
+    let serving = tokio::spawn(fixture.bridge.serve(&WIRE, opening, provider));
+    assert_eq!(next_video(requester.as_ref()).await.0, 1);
+    let events = fixture.events();
+    let pid = events.iter().find(|event| event["kind"] == 2).unwrap()["pid"]
+        .as_u64()
+        .unwrap();
+    let process = PathBuf::from(format!("/proc/{pid}"));
+    requester.retire();
+    drop(requester);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(())
+    );
+    assert_eq!(fixture.bridge.status().active_work, 1);
+    assert!(process.exists());
+
+    // Use the contract's duration independently of the production constant.
+    // Run the process cleanup on real time so EOF and exit can use OS scheduling.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(15)).await;
+    tokio::time::resume();
+    let retired = tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.bridge.status().active_work != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let process_retired = !process.exists();
+    fixture.bridge.stop(id).await.unwrap();
+    assert!(
+        retired.is_ok(),
+        "capture still active after the grace deadline"
+    );
+    assert!(
+        process_retired,
+        "helper still running after the grace deadline"
+    );
+}
+
+/// A queued attachment whose caller already left cannot renew the detached deadline.
+#[tokio::test]
+async fn cancelled_attachment_keeps_the_original_grace_deadline() {
+    let fixture = Fixture::new();
+    fixture.bridge.set_enabled(true).await.unwrap();
+    let id = Uuid::from_u128(1);
+    fixture.bridge.prepare(id, start()).unwrap();
+    let pair = Pair::new().await;
+    let (requester, provider, opening) = pair.lanes(id, 42, Delivery::Reliable).await;
+    let serving = tokio::spawn(fixture.bridge.serve(&WIRE, opening, provider));
+    next_video(requester.as_ref()).await;
+    let (_unused, provider, opening) = pair.lanes(id, 44, Delivery::Reliable).await;
+    requester.retire();
+    drop(requester);
+    assert_eq!(serving.await.unwrap(), Err(()));
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(14)).await;
+    tokio::time::resume();
+    {
+        let mut cancelled = fixture.bridge.serve(&WIRE, opening, provider);
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(cancelled.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        // Drop the caller before yielding to the capture worker.
+    }
+    fixture
+        .call("desktop.source.clock", json!({"session_id":id}))
+        .await
+        .unwrap();
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    let retired = tokio::time::timeout(Duration::from_secs(3), async {
+        while fixture.bridge.status().active_work != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    fixture.bridge.stop(id).await.unwrap();
+    assert!(
+        retired.is_ok(),
+        "a cancelled lane extended the original grace"
+    );
+    assert!(fixture.events().iter().all(|event| event["kind"] != 7));
+}
+
+/// Startup commands can reach the helper without giving the replacement a picture.
+#[tokio::test]
+async fn startup_commands_without_a_picture_keep_the_original_grace_deadline() {
+    let fixture = Fixture::new();
+    fixture.bridge.set_enabled(true).await.unwrap();
+    let id = Uuid::from_u128(1);
+    fixture.bridge.prepare(id, start()).unwrap();
+    let pair = Pair::new().await;
+    let (requester, provider, opening) = pair.lanes(id, 42, Delivery::Reliable).await;
+    let first = tokio::spawn(fixture.bridge.serve(&WIRE, opening, provider));
+    next_video(requester.as_ref()).await;
+    let (replacement, provider, opening) = pair.lanes(id, 44, Delivery::Reliable).await;
+    requester.retire();
+    drop(requester);
+    assert_eq!(first.await.unwrap(), Err(()));
+    fs::write(fixture.runtime.join("suppress-repair-video"), []).unwrap();
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(14)).await;
+    tokio::time::resume();
+    let second = tokio::spawn(fixture.bridge.serve(&WIRE, opening, provider));
+    replacement
+        .send(&packet(Message::Input(Input::Release)))
+        .await
+        .unwrap();
+    replacement
+        .send(&packet(Message::Repair { last_sequence: 0 }))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let events = fixture.events();
+            if events.iter().any(|event| event["kind"] == 8)
+                && events.iter().filter(|event| event["kind"] == 7).count() == 2
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the helper must receive both relay startup commands");
+    replacement.retire();
+    drop(replacement);
+    assert_eq!(second.await.unwrap(), Err(()));
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    let retired = tokio::time::timeout(Duration::from_secs(3), async {
+        while fixture.bridge.status().active_work != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    fixture.bridge.stop(id).await.unwrap();
+    assert!(
+        retired.is_ok(),
+        "startup commands renewed grace without a picture"
+    );
+}
+
+/// Polls a new lane once. Refusal is synchronous, and a pending reply means the lane was admitted.
+async fn probe_attachment(
+    bridge: &SourceBridge,
+    pair: &Pair,
+    id: Uuid,
+    stream: u32,
+) -> Poll<Result<(), ()>> {
+    let (_requester, provider, opening) = pair.lanes(id, stream, Delivery::Reliable).await;
+    let mut serving = bridge.serve(&WIRE, opening, provider);
+    std::future::poll_fn(|cx| Poll::Ready(serving.as_mut().poll(cx))).await
+}
+
+/// A second lane must wait until the old lane's native input release is acknowledged [D416].
+#[tokio::test]
+async fn second_attach_is_refused_until_native_input_release_is_acknowledged() {
+    let fixture = Fixture::new();
+    let gate = tokio::net::UnixListener::bind(fixture.runtime.join("release-ack.sock")).unwrap();
+    fixture.bridge.set_enabled(true).await.unwrap();
+    let id = Uuid::from_u128(1);
+    fixture.bridge.prepare(id, start()).unwrap();
+    let pair = Pair::new().await;
+    let (requester, provider, opening) = pair.lanes(id, 42, Delivery::Reliable).await;
+    let serving = tokio::spawn(fixture.bridge.serve(&WIRE, opening, provider));
+    assert_eq!(next_video(requester.as_ref()).await.0, 1);
+    let while_active = probe_attachment(&fixture.bridge, &pair, id, 44).await;
+
+    requester.retire();
+    drop(requester);
+    let (mut release, _) = tokio::time::timeout(Duration::from_secs(5), gate.accept())
+        .await
+        .expect("the helper must request release acknowledgement")
+        .unwrap();
+    let while_releasing = probe_attachment(&fixture.bridge, &pair, id, 46).await;
+    release.write_all(&[1]).await.unwrap();
+    assert_eq!(serving.await.unwrap(), Err(()));
+    fixture.bridge.stop(id).await.unwrap();
+
+    assert_eq!(
+        while_active,
+        Poll::Ready(Err(())),
+        "active lane was replaced"
+    );
+    assert_eq!(
+        while_releasing,
+        Poll::Ready(Err(())),
+        "lane was admitted before the native helper acknowledged input release"
+    );
 }
 
 #[tokio::test]
@@ -579,6 +879,7 @@ async fn ten_concurrent_sources_own_distinct_helpers_and_off_joins_every_group()
     assert!(pair.server.close_reason().is_none());
 }
 
+/// Datagram negotiation either yields fragments or fails before starting the helper.
 #[tokio::test]
 async fn explicit_datagram_source_delivers_fragments_and_unavailable_mode_starts_no_helper() {
     let fixture = Fixture::new();
@@ -598,11 +899,27 @@ async fn explicit_datagram_source_delivers_fragments_and_unavailable_mode_starts
     );
     assert_eq!(fixture.events(), Vec::<Value>::new());
     let (requester, provider, opening) = pair.lanes(id, 44, Delivery::Datagram).await;
+    let Frame::Desktop(Message::NativeAttach { attachment_id, .. }) =
+        decode_frame(&opening).unwrap().frame
+    else {
+        panic!("expected native opening")
+    };
+    let attachment_id = *attachment_id;
     let provider_datagrams = provider.datagrams().unwrap();
     let bridge = fixture.bridge.clone();
     let worker = tokio::spawn(async move { bridge.serve(&WIRE, opening, provider).await });
     let datagrams = requester.datagrams().unwrap();
-    let mut assembly = infraternal_plugin_desktop::datagram::Reassembler::new(*id.as_bytes());
+    let accepted = requester.receive().await.unwrap();
+    assert_eq!(
+        decode_frame(&accepted).unwrap().frame,
+        Frame::Desktop(Message::AttachAccepted {
+            attachment_id: &attachment_id
+        })
+    );
+    let mut assembly = infraternal_plugin_desktop::datagram::Reassembler::for_attachment(
+        *id.as_bytes(),
+        attachment_id,
+    );
     let video = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let packet = datagrams.receive().await.unwrap();

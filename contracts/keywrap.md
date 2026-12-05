@@ -38,6 +38,7 @@ server authentication still requires the server's login challenge.
 Passkey wrapping input key material (IKM) is the 32-byte `prf.results.first`.
 For legacy recovery envelopes only, the 32-byte BIP-39 entropy is IKM.
 New recovery envelopes use the browser-only v2 wrapping sibling specified below.
+The vector `contracts/vectors/secrets/recovery-wrap-v1.json` (made by `generate-recovery-wrap.mjs` with Node's own crypto) holds a recovery wrap and the same key under the passkey kind. The Rust core and the browser module both open it from the 32 bytes (`crates/plugins/secrets/tests/recovery_wrap_vector.rs`, `wasm/tests/exchange.mjs`); the module's `unlockWithRecovery` takes those 32 bytes, not words.
 Neither mnemonic UTF-8 nor BIP-39's PBKDF2 seed is wrapping material. There is
 no optional BIP-39 passphrase. Generate fresh random salt (32 bytes) and nonce
 (12 bytes) for **every wrapping operation**, including rewraps. Never reuse a
@@ -105,10 +106,13 @@ Argon2 work at two simultaneous calls; exhausted capacity fails closed.
 | device-approve-start | `{code}` + session (owner for a machine join; join codes must be inspected first) | passkey `{ceremony,options}` bound to this code and session |
 | device-approve-finish | `{code,ceremony,proof}` + the same session | `{ok:true}`; one tap approves exactly this request, once (#263) |
 | device-redeem | `{token:poll_token}` | `{api_key}` once |
-| api-list | `{}` + session | device/scopes and nonsecret revocation `id` |
-| security-settings | `{}` + live owner session | `{api_key_lifetime_days}` |
+| api-list | `{after?}` + live unlocked session | Up to 64 active keys with device, scopes, nonsecret ID and expiry, plus `next_cursor` when there are more |
+| security-settings | `{}` + live owner session | `{api_key_lifetime_days, admin_window_minutes}` |
 | security-settings-update | `{api_key_lifetime_days: integer 1..365}` + owner session tapped for `security.settings` with this value | saved `{api_key_lifetime_days}` |
-| api-revoke | `{id}` + fresh session | `{ok:true}` |
+| security-settings-update | `{admin_window_minutes: integer 5..1440}` + owner session tapped for `security.admin-window` with this value | saved `{admin_window_minutes}` |
+| admin-window-cli-read | `{}` + live owner key scoped to `security:admin-window` | `{admin_window_minutes}` |
+| api-revoke | `{id,dry_run:true}` + live unlocked session | Name and effect, plus a 120-second receipt for this session and key ID |
+| api-revoke | `{id,dry_run:false,review_token}` + same live session | Named key is permanently inactive. Returns key ID and whether this request revoked it |
 | logout | `{}` + session | revoked session and expired cookie |
 
 `setup-check` is additive and read-only. While no owner exists, it compares the
@@ -127,12 +131,16 @@ cookie-authenticated HTTP action refreshes the name and expiry from that row.
 The server selects by login sequence, then expiry, never by Cookie-header order.
 Older fixed-name cookies are accepted only during migration and retired on a
 successful authenticated response. The client calls `session` on app resume to
-check validity. A sign-in tap opens the 15-minute admin window (D333). Server
-action adapters call `Auth::fresh_session` to enforce it without duplicating policy.
+check validity. A sign-in or renewal tap opens the admin window (D333, D423).
+It defaults to 60 minutes and each check reads the current server setting.
+Ordinary use can renew the session itself. The admin window still counts from the last
+passkey tap. Shortening it applies immediately to open sessions. The owner confirms
+every change with a passkey and each saved change records the actor and both values.
 
 Per-action taps (D333, D336) are bound to the one action shown on screen. The browser signs in
 again with `login-start {user_id?, action}`, where `action` is one of `{"kind":"passkey.add"}`,
-`{"kind":"recovery.rotate"}` or `{"kind":"security.settings","api_key_lifetime_days":n}`. An
+`{"kind":"recovery.rotate"}` or `{"kind":"security.settings","api_key_lifetime_days":n}` or
+`{"kind":"security.admin-window","admin_window_minutes":n}`. An
 unknown kind, an extra field or an out-of-range value is `400`. The server keeps a
 domain-separated digest of the action and its parameters on the ceremony, and `login-finish`
 writes it on the new session. The matching change spends it once in its own writer
@@ -146,6 +154,15 @@ role changes use their own operation-bound ceremonies (`contracts/remote.md`). C
 never establish a fresh browser session. Initial scopes are `hosts:read`,
 `terminal:connect`, `actions:dry-run`; destructive MCP execution is not granted
 by this lane. Action adapters must require the separate dry-run contract [28].
+
+An owner key with `security:admin-window` can send
+`{"admin_window_minutes":n}` to `/auth/admin-window-cli-update`. Valid requests
+answer HTTP 428 with a typed `approval_needed` event and a link to review
+the exact duration. The request and its result are audited. The policy and
+its change audit are written together only when the owner approves. The same
+key reads the result at `/auth/admin-window-cli-result` with `{token:request_id}`.
+Set `wait:true` to wait for a change. A refused or expired request has a receipt
+and leaves the policy in place.
 
 Ceremonies expire in five minutes and are consumed before validation, including
 failed validation. Retries start a new ceremony. Challenges stay on the server;
@@ -314,15 +331,16 @@ base64. Domain separation keeps it distinct from the cookie and stored token has
 no additional schema or pending allocation is needed. The browser keeps it only
 in the current page call, never local/session storage, URLs or logs.
 
-Only `unlock-session` identity and `wraps` reads are allowed; ordinary `session`,
+Only the transaction-bound `unlock-session` identity and `wraps` reads are allowed. Ordinary `session`,
 WebSocket upgrade and all other authenticated actions deny pending authority.
 After local AES-GCM unwrap succeeds, the browser calls `unlock-finish` with
 `{pending_transaction}`. The server requires both the exact cookie and its id,
 then atomically consumes the pending flag and begins normal sliding expiry.
-Missing ids fail closed; mismatched, stale, replayed or expired ids return 401
-without activating/deleting another pending row or replacing its cookie.
-Failed-login cleanup sends `logout` with the same id and deletes only that exact
-pending login. Each login stores a server-monotonic sequence with its session row.
+Missing ids fail closed. Mismatched or expired ids return 401 without changing
+another pending row or cookie. If the activation reply is lost, the browser
+retries the same transaction once. A retry on the exact active session succeeds
+without extending the database expiry. Failed-login cleanup sends `logout` with
+the same id and deletes only that exact pending login and its cookie. Each login stores a server-monotonic sequence with its session row.
 Its persistent host-only cookie is named
 `__Host-infraternal-session-<login-sequence>-<database-expiry>` and carries the
 opaque session token as its value. The cookie keeps Secure, HttpOnly,
@@ -331,7 +349,9 @@ the database row. Its name's sequence and expiry are ordering hints only; the
 live database row remains the authority. Older fixed-name cookies are accepted
 only during migration and are retired on a successful authenticated response.
 
-On a successful authenticated HTTP action, the server returns the cookie name
+Until activation, the browser keeps the previous cookie so a failed unwrap can
+return to that session. On a successful authenticated HTTP action with an
+unlocked session, the server returns the cookie name
 for that session's current database deadline and expires older session-cookie
 names seen in the request. Login sequence sorts first, then the absolute expiry;
 Cookie-header order does not choose the session. A delayed reply can restore an

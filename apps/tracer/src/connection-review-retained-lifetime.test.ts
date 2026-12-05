@@ -3,6 +3,7 @@ import { KeyAckRtt } from "./key-ack-rtt";
 import { expect, test } from "bun:test";
 import { Osc52Scanner } from "./osc52";
 import { TerminalClient } from "./terminal";
+import { ActionRefused, type StreamHandler } from "./connection";
 import type { ToastMessage } from "../../../packages/ui/src/toast";
 import type { WireFrame } from "../../../packages/protocol/src/codec";
 
@@ -13,8 +14,8 @@ interface Probe {
   attachmentConfirmed: boolean;
   closed: boolean;
   nextInSeq: bigint;
-  /** A different session: empty screen, output and input both at zero. */
-  restartCursors(): void;
+  ackedInSeq: bigint;
+  sessionId: Uint8Array | undefined;
   /** A fresh writer for the same session (#569): input at zero, unacknowledged typing kept for consent. */
   restartWriter(retain: boolean): void;
   showInputResendNotice(): void;
@@ -22,6 +23,9 @@ interface Probe {
   discardRetainedInput(): void;
   resendUnacknowledgedInput(): void;
   handleInput(text: string): void;
+  streamHandler(): StreamHandler;
+  /** Finish replay once the terminal has applied output through the replay fence. */
+  releaseReplayResponsesAfterApply(): void;
 }
 
 /** Keep transport and renderer out of these state-transition checks; execute production consent methods. */
@@ -34,6 +38,7 @@ function fixture() {
     get length() { return bytes.length; },
     get free() { return 1024 * 1024 - bytes.length; },
     clear() { bytes.fill(0); bytes.length = 0; },
+    consume(length: number) { bytes.splice(0, length); },
     push(value: Uint8Array) { bytes.push(...value); return true; },
     copyOut(offset: number, target: Uint8Array) {
       const value = Uint8Array.from(bytes).subarray(offset, offset + target.length);
@@ -49,8 +54,11 @@ function fixture() {
     inputQueue: queue, inputScratch: new Uint8Array(16 * 1024),
     inputModifiers: { ctrl: "off", alt: "off" }, cursorEpoch: 0,
     nextInSeq: 0n, ackedInSeq: 0n, sessionId: new Uint8Array(16),
-    outputQueue: { clear() {} }, terminal: { reset() {} },
-    config: { hooks: {} }, sampleRoundTrip() {}, conn: { retryForInput() {} }, keyAck: new KeyAckRtt(),
+    outputQueue: { clear() {} }, terminal: { reset() {}, focus() {} },
+    config: { hooks: {} }, sampleRoundTrip() {}, conn: {
+      retryForInput() {}, closeStream() {}, openStream() { return 3; },
+    }, keyAck: new KeyAckRtt(),
+    cancelStreamRetry() {}, setStatus() {}, tryAttach() {},
     inputResendNotice: {
       show(value: ToastMessage) { notice = value; },
       dismiss() { dismissals += 1; },
@@ -88,6 +96,167 @@ test("review: saved typing can be declined without closing the live shell", () =
   expect(f.sent).toHaveLength(1);
   expect(f.sent[0]?.type === "Input" ? f.sent[0].inSeq : undefined).toBe(0n);
 });
+
+/** Uses the terminal's ordinary retarget path for a retry or a different shell. */
+function retarget(client: Probe, session: string | null = "00000000-0000-0000-0000-000000000000"): void {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "matchMedia");
+  try {
+    Object.defineProperty(globalThis, "matchMedia", { configurable: true, value: () => ({ matches: false }) });
+    const terminal = client as unknown as TerminalClient;
+    if (session === null) terminal.openNewSession(); else terminal.retarget(session);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "matchMedia", original);
+    else Reflect.deleteProperty(globalThis, "matchMedia");
+  }
+}
+
+test("Try again before the first Welcome leaves typing queued for the first open", () => {
+  const f = fixture();
+  f.client.sessionId = undefined;
+  f.client.handleInput("first");
+  retarget(f.client, null);
+  expect(f.queue.length).toBe(5);
+  expect(f.client.retainedInput).toBeUndefined();
+  f.client.attachmentConfirmed = true;
+  f.client.resendUnacknowledgedInput();
+  expect(f.sent).toEqual([{ type: "Input", inSeq: 0n, bytes: new TextEncoder().encode("first") }]);
+});
+
+test("a permanently gone session clears both batches and retires the consent action", () => {
+  const f = waiting();
+  const held = f.client.retainedInput!;
+  const staleAction = f.notice().action!;
+  f.client.attachmentConfirmed = false;
+  f.client.handleInput("unsent");
+  (f.client as unknown as TerminalClient).markSessionGone(3);
+  expect(held.every((byte) => byte === 0)).toBe(true);
+  expect(f.client.retainedInput).toBeUndefined();
+  expect(f.queue.length).toBe(0);
+  expect((f.client as unknown as TerminalClient).hasPendingInputResend()).toBe(false);
+  expect(f.dismissals()).toBe(1);
+  staleAction.onSelect();
+  expect(f.sent).toEqual([]);
+});
+
+test("New shell from a known ended session drops both old input batches", () => {
+  const f = waiting();
+  const held = f.client.retainedInput!;
+  const staleAction = f.notice().action!;
+  f.client.attachmentConfirmed = false;
+  f.client.handleInput("unsent");
+  Object.assign(f.client, { pendingExit: { status: 0, finalSeq: 0n } });
+  retarget(f.client, null);
+  expect(f.client.sessionId).toBeUndefined();
+  expect(f.queue.length).toBe(0);
+  expect(held.every((byte) => byte === 0)).toBe(true);
+  staleAction.onSelect();
+  expect(f.sent).toEqual([]);
+});
+
+test("mixed delivery holds the whole line and consent sends it in order", () => {
+  const f = fixture();
+  f.client.attachmentConfirmed = true;
+  f.client.handleInput("echo ");
+  f.client.attachmentConfirmed = false;
+  f.client.handleInput("whole\n");
+  retarget(f.client);
+  f.client.attachmentConfirmed = true;
+  f.sent.length = 0;
+  f.client.resendUnacknowledgedInput();
+  expect(f.sent).toEqual([]);
+  f.client.showInputResendNotice();
+  expect(f.notice().message).toBe("Send saved typing to this shell? Some keys may already have arrived.");
+  f.notice().action!.onSelect();
+  expect(f.sent).toEqual([{ type: "Input", inSeq: 0n, bytes: new TextEncoder().encode("echo whole\n") }]);
+});
+
+test("same-session Retry sends the whole unsent batch once the old prefix is acknowledged", () => {
+  const f = fixture();
+  f.client.attachmentConfirmed = true;
+  f.client.handleInput("abc");
+  f.client.ackedInSeq = 3n;
+  f.queue.consume(3);
+  f.client.attachmentConfirmed = false;
+  f.client.handleInput("whole\n");
+  retarget(f.client);
+  f.sent.length = 0;
+  f.client.attachmentConfirmed = true;
+  f.client.resendUnacknowledgedInput();
+  expect(f.sent).toEqual([{ type: "Input", inSeq: 0n, bytes: new TextEncoder().encode("whole\n") }]);
+  expect(f.client.inputNeedsResend).toBe(false);
+});
+
+test("another same-session Retry keeps the earlier batch before the new buffered line", () => {
+  const f = waiting("first\n");
+  f.client.attachmentConfirmed = false;
+  f.client.handleInput("second\n");
+  retarget(f.client);
+  expect(f.queue.length).toBe(0);
+  expect(new TextDecoder().decode(f.client.retainedInput)).toBe("first\nsecond\n");
+});
+
+for (const resumed of [true, false]) {
+  for (const prior of ["", "saved\n"]) {
+    test(`welcome with ${resumed ? "the original" : "a replacement"} writer ${prior ? "with" : "without"} earlier saved typing`, () => {
+      const f = prior ? waiting(prior) : fixture();
+      Object.assign(f.client, { hasAttached: true });
+      f.client.attachmentConfirmed = true;
+      f.client.handleInput("abc");
+      f.client.ackedInSeq = 1n;
+      f.queue.consume(1);
+      f.client.attachmentConfirmed = false;
+      f.client.handleInput("de");
+      f.client.streamHandler().onWelcome(resumed);
+      f.sent.length = 0;
+      f.client.attachmentConfirmed = true;
+      f.client.resendUnacknowledgedInput();
+      if (resumed) {
+        expect(f.sent).toEqual([{ type: "Input", inSeq: 1n, bytes: new TextEncoder().encode("bcde") }]);
+        expect(new TextDecoder().decode(f.client.retainedInput)).toBe(prior);
+      } else {
+        expect(f.sent).toEqual([]);
+        expect(new TextDecoder().decode(f.client.retainedInput)).toBe(prior + "bcde");
+      }
+    });
+  }
+}
+
+for (const refusal of [undefined, "host_upgrading"]) {
+  test(`automatic replacement holds input after ${refusal ?? "a pending open disconnects"}`, async () => {
+    const f = fixture();
+    let calls = 0;
+    Object.assign(f.client, {
+      sessionId: undefined,
+      config: { hostId: "6f1d0a52-7c3e-4b8a-9d21-0a5e4c7b1f30", hooks: {}, status: { textContent: "" } },
+      tryAttach() { Object.assign(f.client, { attached: true,receivedOutSeq: 0n, lastOutSeq: 0n, replayResponseFence: 0n }); },
+      startPings() {},
+      conn: { isOpen: true, retryForInput() {}, streamAttached() {}, call() {
+        calls++;
+        if (calls === 1 && refusal) return Promise.reject(new ActionRefused("refused", refusal));
+        if (calls === 2) return Promise.resolve({ session_id: "11111111-1111-1111-1111-111111111111", account: "replacement-login" });
+        return new Promise(() => {});
+      } },
+    });
+    const stream = f.client.streamHandler();
+    stream.onWelcome(false);
+    f.client.handleInput("before");
+    if (refusal) await Promise.resolve();
+    stream.onDisconnected(false);
+    expect(f.queue.length).toBe(6);
+    expect(f.client.retainedInput).toBeUndefined();
+    stream.onWelcome(false);
+    expect(calls).toBe(2);
+    expect(new TextDecoder().decode(f.client.retainedInput)).toBe("before");
+    expect(f.queue.length).toBe(0);
+    await Promise.resolve();
+    expect((f.client as unknown as TerminalClient).sessionUuid).toBe("11111111-1111-1111-1111-111111111111");
+    expect(f.sent).toEqual([]);
+    f.client.releaseReplayResponsesAfterApply();
+    expect(f.sent).toEqual([]);
+    f.notice().action!.onSelect();
+    expect(f.sent).toEqual([{ type: "Input", inSeq: 0n, bytes: new TextEncoder().encode("before") }]);
+  });
+}
 
 test("review: new typing reaches the fresh shell while saved typing stays pending", () => {
   const f = waiting();
@@ -130,13 +299,15 @@ test("review: selecting a different session removes saved typing and its action"
   const f = waiting();
   const held = f.client.retainedInput!;
   const staleAction = f.notice().action!;
-  f.client.restartCursors();
+  f.client.attachmentConfirmed = false;
+  retarget(f.client, "11111111-1111-1111-1111-111111111111");
   expect(held.every((byte) => byte === 0)).toBe(true);
   expect(f.client.retainedInput).toBeUndefined();
   expect(f.queue.length).toBe(0);
   expect(f.dismissals()).toBe(1);
   staleAction.onSelect();
   expect(f.sent).toHaveLength(0);
+  f.client.attachmentConfirmed = true;
   f.client.handleInput("fresh\n");
   expect(f.sent).toHaveLength(1);
   expect(f.sent[0]?.type === "Input" ? f.sent[0].inSeq : undefined).toBe(0n);

@@ -3,6 +3,38 @@
 use super::agent::ProxyAgentPlugin;
 use infraternal_plugin_api::AgentPlugin;
 
+/// A successful publication listing matches the data shape advertised by the generated skill.
+#[test]
+fn publish_skill_schema_describes_service_listing() {
+    let mut agent = ProxyAgentPlugin::default();
+    let reply = agent
+        .call("proxy.publish", b"{}")
+        .expect("publication list");
+    let data = agent
+        .present("proxy.publish", &reply, 80)
+        .expect("publication presentation")
+        .data;
+    let actions = super::cli::plugin();
+    let schema = &actions.actions[0].output_schema.properties["data"];
+    let actual = data.as_object().expect("publication data");
+    assert!(actual.keys().all(|key| schema.properties.contains_key(key)));
+    let services = schema.properties["services"]
+        .items
+        .as_ref()
+        .expect("service items");
+    for key in [
+        "port",
+        "hostname",
+        "url",
+        "public",
+        "reachable",
+        "access",
+        "certificate",
+    ] {
+        assert!(services.properties.contains_key(key), "{key}");
+    }
+}
+
 fn missing_reply(target: &str) -> serde_json::Value {
     let mut plugin = ProxyAgentPlugin::default();
     let result = plugin.call(

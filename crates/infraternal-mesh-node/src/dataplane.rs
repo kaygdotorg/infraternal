@@ -45,20 +45,13 @@ pub struct Identity {
     pub rotation_continuity: bool,
 }
 
-/// Explicit pair rules replace this fallback, so port grants also narrow an open mesh.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The own-machines starter's saved state (D421/D425). Node snapshots
+/// contain the compiled result for each peer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DefaultPolicy {
+    #[default]
     Allow,
     Deny,
-}
-impl Default for DefaultPolicy {
-    fn default() -> Self {
-        if cfg!(feature = "ee") {
-            Self::Deny
-        } else {
-            Self::Allow
-        }
-    }
 }
 /// Public kernel peer; only host routes are supported in this slice.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,6 @@
 //! Same-origin HTTP adapter. Cookies are capabilities; mutation requests require the pinned Origin.
-#[cfg(feature = "remote")]
-use super::people_command::PeopleCommands;
+#[cfg(feature = "secrets")]
+use super::secrets_unlock::{self, SecretsUnlock};
 use super::{Auth, Error, Wrap, device_approval::ApprovalTarget};
 use axum::{
     Json, Router,
@@ -42,7 +42,9 @@ pub(crate) fn router_with_invitation_issuer(
         auth,
         invitation_issuer,
         people_removal: None,
-        people_commands: PeopleCommands::default(),
+        host_removal: None,
+        #[cfg(feature = "secrets")]
+        unlock: SecretsUnlock::default(),
     })
 }
 
@@ -54,6 +56,7 @@ pub(crate) fn runtime_router(
     store: crate::enrollment::EnrollmentStore,
     agent: crate::embedded::EmbeddedAgent,
     hosts: crate::remote_runtime::RemoteHosts,
+    host_removal: Option<crate::remote_removal::Removal>,
 ) -> Router {
     router_with_state(HttpState {
         auth,
@@ -61,7 +64,9 @@ pub(crate) fn runtime_router(
         people_removal: Some(super::people_removal::PeopleRemoval::new(
             store, agent, hosts,
         )),
-        people_commands: PeopleCommands::default(),
+        host_removal,
+        #[cfg(feature = "secrets")]
+        unlock: SecretsUnlock::default(),
     })
 }
 
@@ -73,8 +78,12 @@ struct HttpState {
     invitation_issuer: Option<crate::remote_http::InvitationIssuer>,
     #[cfg(feature = "remote")]
     people_removal: Option<super::people_removal::PeopleRemoval>,
+    /// Executes the exact host removal claimed during the shared approval finish.
     #[cfg(feature = "remote")]
-    people_commands: PeopleCommands,
+    host_removal: Option<crate::remote_removal::Removal>,
+    /// Open QR unlock requests (#609).
+    #[cfg(feature = "secrets")]
+    unlock: SecretsUnlock,
 }
 
 impl HttpState {
@@ -87,7 +96,9 @@ impl HttpState {
             #[cfg(feature = "remote")]
             people_removal: None,
             #[cfg(feature = "remote")]
-            people_commands: PeopleCommands::default(),
+            host_removal: None,
+            #[cfg(feature = "secrets")]
+            unlock: SecretsUnlock::default(),
         }
     }
 }
@@ -152,17 +163,62 @@ struct Recovery {
     username: Option<String>,
     verifier: String,
 }
+/// A new recovery wrap and its verifier, replacing the old recovery key.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecoveryRotation {
     recovery_wrap: Wrap,
     recovery_verifier: String,
 }
+/// Names one open QR unlock request.
+#[cfg(feature = "secrets")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnlockRequest {
+    request_id: String,
+}
+/// The request and the approval digest a phone asks to tap for.
+#[cfg(feature = "secrets")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnlockCeremony {
+    request_id: String,
+    approval_digest: String,
+}
+/// The phone's approval with the passkey proof of its ceremony.
+#[cfg(feature = "secrets")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnlockApproval {
+    ceremony: String,
+    proof: Value,
+    approval: infraternal_plugin_secrets::unlock::qr::QrApproval,
+}
 /// A request bearing one opaque capability.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Token {
     token: String,
+}
+
+/// The original key can wait for a change to its exact approval request.
+#[cfg(feature = "remote")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalPoll {
+    token: String,
+    #[serde(default)]
+    wait: bool,
+}
+
+/// Passkey proof for the shared ceremony started for one action request.
+#[cfg(feature = "remote")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FinishActionApproval {
+    token: String,
+    ceremony: String,
+    proof: Value,
 }
 
 /// Reserve one place. Missing role means Member.
@@ -180,6 +236,30 @@ struct PeopleInvite {
 struct PeopleRegistration {
     token: String,
     display_name: Option<String>,
+}
+
+/// Optional new key-host decision from the same app passkey review.
+#[cfg(feature = "credential-proxy")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProxyGrantApproval {
+    /// Pending grant code from the CLI.
+    token: String,
+    /// Exact choice shown when the tap started.
+    host_approval: Option<infraternal_plugin_secrets::proxy_policy::HostApproval>,
+    /// The approving device's signature over the exact scope.
+    device_approval: Option<infraternal_plugin_secrets::proxy_approval::DeviceApproval>,
+}
+
+/// Set a coordinator-owned proxy role assignment by stable mesh ID.
+#[cfg(feature = "credential-proxy")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProxyRole {
+    /// The node whose role is changed.
+    node: u64,
+    /// Whether this node should hold the credential proxy role.
+    assigned: bool,
 }
 
 /// Identify a roster item by its stable account or reservation ID.
@@ -247,10 +327,20 @@ fn approval_target<'a>(
         _ => Err(Error::Invalid),
     }
 }
+/// Cursor for one page of the signed-in person's API keys.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyList {
+    after: Option<i64>,
+}
+
+/// Review a key or spend a receipt tied to the current session and exact key ID.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Revoke {
     id: String,
+    dry_run: bool,
+    review_token: Option<String>,
 }
 
 /// The selected session bearer, or `Denied` when there is none.
@@ -289,10 +379,16 @@ fn session_cookie(token: &str, login_sequence: i64, expires: i64) -> super::Resu
         ))
         .ok_or(Error::Invalid)?;
     let expires_text = httpdate::fmt_http_date(expires_at);
+    let pair = session_cookie_pair(token, login_sequence, expires);
     HeaderValue::from_str(&format!(
-        "__Host-infraternal-session-{login_sequence}-{expires}={token}; Expires={expires_text}; Secure; HttpOnly; SameSite=Strict; Path=/"
+        "{pair}; Expires={expires_text}; Secure; HttpOnly; SameSite=Strict; Path=/"
     ))
     .map_err(|_| Error::Invalid)
+}
+
+/// The versioned name and bearer both transports present to the server.
+fn session_cookie_pair(token: &str, login_sequence: i64, expires: i64) -> String {
+    format!("__Host-infraternal-session-{login_sequence}-{expires}={token}")
 }
 /// A `Set-Cookie` value that deletes the named session cookie in the browser.
 fn expired_session_cookie(name: &str) -> super::Result<HeaderValue> {
@@ -323,9 +419,14 @@ async fn refresh_session_cookie(
     if !response.status().is_success() {
         return response;
     }
-    let observed = super::cookies::observed_session_names(headers);
-    if matches!(action, "registration-finish" | "login-finish" | "logout") {
-        retire_observed(&mut response, observed);
+    if matches!(action, "login-finish" | "logout" | "native-authorize") {
+        return response;
+    }
+    if action == "registration-finish" {
+        retire_observed(
+            &mut response,
+            super::cookies::observed_session_names(headers),
+        );
         return response;
     }
     let Some(cookie) = super::cookies::session(headers) else {
@@ -335,17 +436,24 @@ async fn refresh_session_cookie(
         return response;
     };
     match auth.cookie_state(cookie.token, now).await {
-        Ok(Some(state)) => {
+        Ok(Some(state)) if state.unlocked => {
             let name = format!(
                 "__Host-infraternal-session-{}-{}",
                 state.login_sequence, state.expires
             );
             if let Ok(value) = session_cookie(cookie.token, state.login_sequence, state.expires) {
                 response.headers_mut().append(header::SET_COOKIE, value);
-                retire_observed_cookies(&mut response, observed, &name);
+                retire_observed_cookies(
+                    &mut response,
+                    super::cookies::observed_session_names(headers),
+                    &name,
+                );
             }
         }
-        Ok(None) => retire_observed(&mut response, observed),
+        // While unwrap is pending, keep the previous cookie. A failed confirmation
+        // or an expired pending cookie clears only the cookie that was selected.
+        Ok(Some(_)) => {}
+        Ok(None) => retire_observed(&mut response, vec![cookie.name]),
         Err(error) => {
             tracing::warn!(error = %error, "session cookie deadline refresh failed");
         }
@@ -426,6 +534,8 @@ async fn dispatch(
                 | "people-command-review"
                 | "people-command-approve"
                 | "registration-finish"
+                | "secrets-unlock-approve-start"
+                | "secrets-unlock-approve-finish"
         )
     {
         // Only these fixed action names are logged. Request data stays private.
@@ -437,6 +547,8 @@ async fn dispatch(
     }
     let response = match result {
         Ok(response) => response,
+        #[cfg(feature = "secrets")]
+        Err(Error::SecretsUnlock(error)) => secrets_unlock::refusal(&error),
         Err(Error::Throttled) => (
             StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, "60")],
@@ -585,27 +697,111 @@ async fn execute(
                 .people_removal
                 .as_ref()
                 .ok_or(Error::RemoteUnavailable)?;
-            let key = people_command_bearer(headers)?;
-            state
-                .people_commands
-                .start(auth, key, body(value)?, now)
-                .await?
+            let key = command_bearer(headers)?;
+            let challenge = auth
+                .action_approvals
+                .start_from(
+                    auth,
+                    key,
+                    body(value)?,
+                    approval_source(headers, source),
+                    now,
+                )
+                .await?;
+            return Ok((StatusCode::PRECONDITION_REQUIRED, Json(challenge)).into_response());
         }
         #[cfg(feature = "remote")]
         "people-command-result" => {
-            let key = people_command_bearer(headers)?;
+            let key = command_bearer(headers)?;
+            let b: ApprovalPoll = body(value)?;
+            if b.wait {
+                auth.action_approvals
+                    .wait_for_result(
+                        auth,
+                        key,
+                        &b.token,
+                        super::people_command::ReceiptScope::People,
+                        now,
+                    )
+                    .await?
+            } else {
+                auth.action_approvals
+                    .result(auth, key, &b.token, now)
+                    .await?
+            }
+        }
+        #[cfg(feature = "remote")]
+        "action-approval-refuse" => {
             let b: Token = body(value)?;
-            state
-                .people_commands
-                .result(auth, key, &b.token, now)
+            auth.action_approvals
+                .refuse(auth, cookie(headers)?, &b.token, now)
+                .await?;
+            json!({"state":"refused"})
+        }
+        #[cfg(feature = "remote")]
+        "action-approval-result" | "admin-window-cli-result" => {
+            use super::people_command::ReceiptScope;
+            let scope = if action == "admin-window-cli-result" {
+                ReceiptScope::AdminWindow
+            } else {
+                ReceiptScope::Hosts
+            };
+            let b: ApprovalPoll = body(value)?;
+            if scope == ReceiptScope::Hosts && !headers.contains_key(header::AUTHORIZATION) {
+                let token = cookie(headers)?;
+                if b.wait {
+                    auth.action_approvals
+                        .wait_for_browser_host_result(auth, token, &b.token, now)
+                        .await?
+                } else {
+                    auth.action_approvals
+                        .browser_host_result(auth, token, &b.token, now)
+                        .await?
+                }
+            } else if b.wait {
+                let key = command_bearer(headers)?;
+                auth.action_approvals
+                    .wait_for_result(auth, key, &b.token, scope, now)
+                    .await?
+            } else {
+                let key = command_bearer(headers)?;
+                auth.action_approvals
+                    .result_scoped(auth, key, &b.token, scope, now)
+                    .await?
+            }
+        }
+        #[cfg(feature = "remote")]
+        "people-command-review" | "action-approval-review" => {
+            let b: Token = body(value)?;
+            auth.action_approvals
+                .review(auth, cookie(headers)?, &b.token, now)
                 .await?
         }
         #[cfg(feature = "remote")]
-        "people-command-review" => {
+        "action-approve-start" => {
             let b: Token = body(value)?;
-            state
-                .people_commands
-                .review(auth, cookie(headers)?, &b.token, now)
+            auth.action_approvals
+                .approval_start(auth, cookie(headers)?, &b.token, now)
+                .await?
+        }
+        #[cfg(feature = "remote")]
+        "action-approve-finish" => {
+            let b: FinishActionApproval = body(value)?;
+            let removal = state
+                .people_removal
+                .as_ref()
+                .ok_or(Error::RemoteUnavailable)?;
+            auth.action_approvals
+                .approval_finish(
+                    auth,
+                    removal,
+                    state.host_removal.as_ref(),
+                    cookie(headers)?,
+                    &b.token,
+                    &b.ceremony,
+                    b.proof,
+                    now,
+                )
                 .await?
         }
         #[cfg(feature = "remote")]
@@ -615,11 +811,140 @@ async fn execute(
                 .people_removal
                 .as_ref()
                 .ok_or(Error::RemoteUnavailable)?;
-            state
-                .people_commands
+            auth.action_approvals
                 .approve(auth, removal, cookie(headers)?, &b.token, now)
                 .await?;
             json!({"ok":true})
+        }
+        #[cfg(feature = "credential-proxy")]
+        "proxy-grant-start" => {
+            auth.proxy_grant_start(command_bearer(headers)?, body(value)?, now)
+                .await?
+        }
+        #[cfg(feature = "credential-proxy")]
+        "proxy-grant-review" => {
+            let request: Token = body(value)?;
+            auth.proxy_grant_review(cookie(headers)?, &request.token, now)
+                .await?
+        }
+        #[cfg(feature = "credential-proxy")]
+        "proxy-grant-approve" => {
+            let request: ProxyGrantApproval = body(value)?;
+            auth.proxy_grant_approve(
+                cookie(headers)?,
+                &request.token,
+                request.host_approval,
+                request.device_approval,
+                now,
+            )
+            .await?
+        }
+        #[cfg(feature = "credential-proxy")]
+        "proxy-grant-result" => {
+            let request: Token = body(value)?;
+            auth.proxy_grant_result(command_bearer(headers)?, &request.token, now)
+                .await?
+        }
+        #[cfg(feature = "credential-proxy")]
+        "proxy-grant-revoke" => {
+            let request: PeopleId = body(value)?;
+            let mut receipt = auth
+                .proxy_grant_revoke(command_bearer(headers)?, &request.id, now)
+                .await?;
+            if let (Some(node), Some(generation)) =
+                (receipt["node"].as_u64(), receipt["generation"].as_i64())
+            {
+                receipt["applied"] = json!(
+                    infraternal_plugin_secrets::proxy_policy::await_applied(node, generation).await
+                );
+            }
+            receipt
+        }
+        #[cfg(feature = "credential-proxy")]
+        "proxy-set-role" => {
+            let request: ProxyRole = body(value)?;
+            let mut receipt = auth
+                .proxy_set_role(
+                    command_bearer(headers)?,
+                    request.node,
+                    request.assigned,
+                    now,
+                )
+                .await?;
+            if !request.assigned {
+                let applied = if let Some(generation) = receipt["generation"].as_i64() {
+                    infraternal_plugin_secrets::proxy_policy::await_applied(
+                        request.node,
+                        generation,
+                    )
+                    .await
+                } else {
+                    true
+                };
+                receipt["applied"] = json!(applied);
+            }
+            receipt
+        }
+        #[cfg(feature = "secrets")]
+        "secrets-unlock-start" => {
+            let b: infraternal_plugin_secrets::unlock::qr::QrStart = body(value)?;
+            state
+                .unlock
+                .start(auth, cookie(headers)?, &b, source, now)
+                .await?
+        }
+        #[cfg(feature = "secrets")]
+        "secrets-unlock-read" => {
+            let b: UnlockRequest = body(value)?;
+            state
+                .unlock
+                .read(auth, cookie(headers)?, &b.request_id, now)
+                .await?
+        }
+        #[cfg(feature = "secrets")]
+        "secrets-unlock-refuse" => {
+            let b: UnlockRequest = body(value)?;
+            state
+                .unlock
+                .refuse(auth, cookie(headers)?, &b.request_id, now)
+                .await?
+        }
+        #[cfg(feature = "secrets")]
+        "secrets-unlock-approve-start" => {
+            let b: UnlockCeremony = body(value)?;
+            state
+                .unlock
+                .approve_start(
+                    auth,
+                    cookie(headers)?,
+                    &b.request_id,
+                    &b.approval_digest,
+                    now,
+                )
+                .await?
+        }
+        #[cfg(feature = "secrets")]
+        "secrets-unlock-approve-finish" => {
+            let b: UnlockApproval = body(value)?;
+            state
+                .unlock
+                .approve_finish(
+                    auth,
+                    cookie(headers)?,
+                    &b.ceremony,
+                    b.proof,
+                    b.approval,
+                    now,
+                )
+                .await?
+        }
+        #[cfg(feature = "secrets")]
+        "secrets-unlock-wait" => {
+            let b: UnlockRequest = body(value)?;
+            state
+                .unlock
+                .wait(auth, cookie(headers)?, &b.request_id)
+                .await?
         }
         "people-invite" => {
             let b: PeopleInvite = body(value)?;
@@ -696,9 +1021,11 @@ async fn execute(
         }
         "wraps" => auth.wraps(cookie(headers)?, now).await?,
         "unlock-session" => {
-            let _: Empty = body(value)?;
+            let request: Unlock = body(value)?;
+            let token = cookie(headers)?;
+            super::sessions::require_pending_transaction(token, &request.pending_transaction)?;
             return Ok(Json(authenticated_session(
-                auth.unlock_session(cookie(headers)?, now).await?,
+                auth.unlock_session(token, now).await?,
             ))
             .into_response());
         }
@@ -706,9 +1033,31 @@ async fn execute(
             let b: Unlock = body(value)?;
             auth.unlock_finish(cookie(headers)?, &b.pending_transaction, now)
                 .await?;
-            // The browser can hold another tab's login by the time this reply arrives.
-            // Activation changes only the matched database row, never the cookie jar.
+            // Cookie refresh only retires names observed in this request. A later
+            // login uses a distinct name, so a delayed finish cannot clear it.
             return Ok(Json(json!({"ok":true})).into_response());
+        }
+        "native-authorize" => {
+            let code = auth
+                .native_authorize(cookie(headers)?, body(value)?, now)
+                .await?;
+            json!({"code": code.as_str()})
+        }
+        "native-redeem" => {
+            let token = auth.native_redeem(body(value)?, now).await?;
+            let state = auth.cookie_state(&token, now).await?.ok_or(Error::Denied)?;
+            json!({"cookie": session_cookie_pair(&token, state.login_sequence, state.expires)})
+        }
+        "native-sessions" => {
+            json!(
+                auth.native_sessions(cookie(headers)?, body(value)?, now)
+                    .await?
+            )
+        }
+        "native-revoke" => {
+            auth.native_revoke(cookie(headers)?, body(value)?, now)
+                .await?;
+            json!({"ok": true})
         }
         "session" => {
             return Ok(Json(authenticated_session(
@@ -837,6 +1186,30 @@ async fn execute(
                 api_key: zeroize::Zeroizing::new(auth.device_redeem(&b.token, now).await?),
             })?
         }
+        #[cfg(feature = "remote")]
+        "admin-window-cli-read" => {
+            let _: Empty = body(value)?;
+            auth.cli_admin_window(
+                command_bearer(headers)?,
+                approval_source(headers, source).surface,
+            )
+            .await?
+        }
+        #[cfg(feature = "remote")]
+        "admin-window-cli-update" => {
+            let settings: super::security_settings::WindowDuration = body(value)?;
+            let event = auth
+                .action_approvals
+                .start_admin_window(
+                    auth,
+                    command_bearer(headers)?,
+                    settings.admin_window_minutes,
+                    approval_source(headers, source),
+                    now,
+                )
+                .await?;
+            return Ok((StatusCode::PRECONDITION_REQUIRED, Json(event)).into_response());
+        }
         "security-settings" => {
             let _: Empty = body(value)?;
             auth.security_settings(cookie(headers)?, now).await?
@@ -846,18 +1219,37 @@ async fn execute(
             auth.update_security_settings(cookie(headers)?, b, now)
                 .await?
         }
-        "api-list" => auth.api_list(cookie(headers)?, now).await?,
+        "api-list" => {
+            let request: KeyList = body(value)?;
+            auth.api_list_page(cookie(headers)?, request.after, now)
+                .await?
+        }
         "api-revoke" => {
             let b: Revoke = body(value)?;
-            auth.api_revoke(cookie(headers)?, &b.id, now).await?;
-            json!({"ok":true})
+            let result = auth
+                .api_revoke(
+                    cookie(headers)?,
+                    &b.id,
+                    b.dry_run,
+                    b.review_token.as_deref(),
+                    now,
+                )
+                .await?;
+            let Some(result) = result else {
+                return Ok(StatusCode::NOT_FOUND.into_response());
+            };
+            result
         }
         "logout" => {
             let b: Logout = body(value)?;
             if let Some(transaction) = b.pending_transaction {
-                auth.logout_pending(cookie(headers)?, &transaction).await?;
-                // A delayed cleanup reply must not clear a later login's cookie.
-                return Ok(Json(json!({"ok":true})).into_response());
+                let pending = super::cookies::session(headers).ok_or(Error::Denied)?;
+                auth.logout_pending(pending.token, &transaction).await?;
+                let mut response = Json(json!({"ok":true})).into_response();
+                response
+                    .headers_mut()
+                    .append(header::SET_COOKIE, expired_session_cookie(pending.name)?);
+                return Ok(response);
             }
             // The browser may hold several login generations while old requests
             // are still in flight. Revoke every valid presented capability of the
@@ -871,7 +1263,12 @@ async fn execute(
             }
             let selected = super::cookies::session(headers).map(|cookie| cookie.token);
             auth.logout_presented(selected, &tokens).await?;
-            return Ok(Json(json!({"ok":true})).into_response());
+            let mut response = Json(json!({"ok":true})).into_response();
+            retire_observed(
+                &mut response,
+                super::cookies::observed_session_names(headers),
+            );
+            return Ok(response);
         }
         _ => return Err(Error::Invalid),
     };
@@ -913,9 +1310,22 @@ async fn require_signed_out(auth: &Auth, headers: &HeaderMap, now: i64) -> super
     Ok(())
 }
 
-/// CLI request and receipt endpoints accept bearer authority alone.
+/// Bind the trusted IP and the reported adapter to the one shared approval review.
 #[cfg(feature = "remote")]
-fn people_command_bearer(headers: &HeaderMap) -> super::Result<&str> {
+fn approval_source(headers: &HeaderMap, source: IpAddr) -> super::people_command::ApprovalSource {
+    super::people_command::ApprovalSource {
+        address: (!source.is_unspecified()).then_some(source),
+        surface: infraternal_plugin_api::authority::Surface::reported(
+            headers
+                .get(infraternal_plugin_api::authority::SURFACE_HEADER)
+                .and_then(|value| value.to_str().ok()),
+        ),
+    }
+}
+
+/// CLI request and receipt endpoints accept bearer authority alone.
+#[cfg(any(feature = "remote", feature = "credential-proxy"))]
+fn command_bearer(headers: &HeaderMap) -> super::Result<&str> {
     if headers.contains_key(header::COOKIE) {
         return Err(Error::Denied);
     }
@@ -1070,11 +1480,25 @@ async fn ingress(
     now: i64,
     session_admitted: bool,
 ) -> super::Result<()> {
-    // CLI approval polling uses its own bearer capability, never a browser cookie.
-    if !matches!(
-        action,
-        "device-start" | "device-redeem" | "people-command-start" | "people-command-result"
-    ) && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(auth.origin())
+    // A browser receipt uses the original session and the installed Origin check.
+    let scoped_receipt =
+        action == "action-approval-result" && headers.contains_key(header::AUTHORIZATION);
+    if !scoped_receipt
+        && !matches!(
+            action,
+            "device-start"
+                | "device-redeem"
+                | "people-command-start"
+                | "people-command-result"
+                | "proxy-grant-start"
+                | "proxy-grant-result"
+                | "proxy-grant-revoke"
+                | "proxy-set-role"
+                | "admin-window-cli-read"
+                | "admin-window-cli-update"
+                | "admin-window-cli-result"
+        )
+        && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(auth.origin())
     {
         return Err(Error::Denied);
     }

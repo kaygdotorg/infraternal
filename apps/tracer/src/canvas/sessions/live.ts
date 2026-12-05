@@ -102,6 +102,8 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
   const settle = (): void => { if (!firstSettled) { firstSettled = true; options.onFirstTerminalSettled?.(); } };
   let active: Binding | undefined;
   let serial = 0;
+  // Once a shell has loaded the renderer, a split can reuse it without another import turn.
+  let terminalModule: typeof import("../../terminal") | undefined;
   // The last known screens (screen-cache.on-demand.ts) load at idle; until then a switch simply has no picture to show.
   let cache: ScreenCache | undefined;
   let cacheRequested = false;
@@ -363,7 +365,7 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
       // while the terminal module loads must cancel restore focus permanently.
       const focusIntent = captureFocusIntent(document);
       try {
-        const { TerminalClient } = await terminalModulePromise;
+        const { TerminalClient } = (terminalModule ??= await terminalModulePromise);
         if (this.disposed) return;
         const client = await TerminalClient.open({
           // Only the currently selected window may take initial focus. open()

@@ -113,7 +113,8 @@ impl Coordinator {
     }
 
     /// The members an endpoint names now: the node if it is a member, every member with the tag, and nobody for a user or a network (a network is never a node-to-node endpoint).
-    fn endpoint(&self, endpoint: &Endpoint) -> BTreeSet<NodeId> {
+    #[must_use]
+    pub fn endpoint(&self, endpoint: &Endpoint) -> BTreeSet<NodeId> {
         match endpoint {
             Endpoint::Node(id) => self
                 .members
@@ -184,15 +185,35 @@ impl Coordinator {
     /// owner decision on #221).
     #[must_use]
     pub fn granted(&self, from: NodeId, to: NodeId) -> TrafficPolicy {
-        let mut policy = TrafficPolicy::None;
-        if let Some(grants) = self.grants.get(&(from, to)) {
-            for id in grants {
-                if let Some(arrow) = self.rules.get(id) {
-                    policy.union(&arrow.ports);
-                }
-            }
-        }
-        policy
+        self.granted_with(from, to, None)
+    }
+    /// Reuse the enforced union while reviewing the removal of one rule.
+    #[must_use]
+    pub fn granted_with(
+        &self,
+        from: NodeId,
+        to: NodeId,
+        excluded: Option<RuleId>,
+    ) -> TrafficPolicy {
+        self.covering_rules(from, to)
+            .filter(|rule| Some(rule.id) != excluded)
+            .fold(TrafficPolicy::None, |mut policy, rule| {
+                policy.union(&rule.ports);
+                policy
+            })
+    }
+    /// Iterate only the current indexed rules for this directed pair.
+    pub fn covering_rules(&self, from: NodeId, to: NodeId) -> impl Iterator<Item = &Arrow> {
+        self.grants
+            .get(&(from, to))
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.rules.get(id))
+    }
+    /// Read a stored arrow by stable rule identity.
+    #[must_use]
+    pub fn arrow(&self, id: RuleId) -> Option<&Arrow> {
+        self.rules.get(&id)
     }
     fn peer(&self, owner: NodeId, other: NodeId) -> Option<Peer> {
         let member = self.members.get(&other)?;
@@ -548,27 +569,43 @@ impl Coordinator {
     /// size of the rule table.
     #[must_use]
     pub fn network_granted(&self, from: NodeId, id: NetworkId) -> TrafficPolicy {
-        let mut policy = TrafficPolicy::None;
-        let Some(network) = self.networks.get(&id) else {
-            return policy;
-        };
-        if network.router == from || !self.members.contains_key(&from) {
-            return policy;
-        }
-        for rule in self
-            .endpoint_rules
-            .get(&Endpoint::Network(id))
+        self.network_granted_with(from, id, None)
+    }
+
+    /// Reuse the enforced routed-network union while excluding one reviewed rule.
+    #[must_use]
+    pub fn network_granted_with(
+        &self,
+        from: NodeId,
+        id: NetworkId,
+        excluded: Option<RuleId>,
+    ) -> TrafficPolicy {
+        self.covering_network_rules(from, id)
+            .filter(|rule| Some(rule.id) != excluded)
+            .fold(TrafficPolicy::None, |mut policy, rule| {
+                policy.union(&rule.ports);
+                policy
+            })
+    }
+
+    /// Iterate only rules for an approved subnet that match this machine.
+    pub fn covering_network_rules(
+        &self,
+        from: NodeId,
+        id: NetworkId,
+    ) -> impl Iterator<Item = &Arrow> {
+        let target = Endpoint::Network(id);
+        let routed = self
+            .networks
+            .get(&id)
+            .is_some_and(|network| network.router != from && self.members.contains_key(&from));
+        routed
+            .then(|| self.endpoint_rules.get(&target))
+            .flatten()
             .into_iter()
             .flatten()
-        {
-            if let Some(arrow) = self.rules.get(rule)
-                && arrow.to == Endpoint::Network(id)
-                && self.endpoint_contains(&arrow.from, from)
-            {
-                policy.union(&arrow.ports);
-            }
-        }
-        policy
+            .filter_map(|id| self.rules.get(id))
+            .filter(move |arrow| arrow.to == target && self.endpoint_contains(&arrow.from, from))
     }
     /// # Errors
     /// Returns `UnknownNode` for a missing member.
@@ -658,16 +695,12 @@ impl Coordinator {
             member.retire_after = Some(retire_after);
         }
         self.keys.insert(key, id);
-        let dirty = self
-            .views
-            .get(&id)
-            .map(|view| {
-                view.peers
-                    .keys()
-                    .map(|other| Self::canonical((id, *other)))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let dirty = self.views.get(&id).map_or_default(|view| {
+            view.peers
+                .keys()
+                .map(|other| Self::canonical((id, *other)))
+                .collect()
+        });
         let mut change = self.refresh(dirty);
         if let Some(member) = self.members.get(&id) {
             change.local_keys.insert(id, member.keys.clone());
@@ -707,8 +740,7 @@ impl Coordinator {
         let neighbours = self
             .views
             .get(&id)
-            .map(|view| view.peers.keys().copied().collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or_default(|view| view.peers.keys().copied().collect::<Vec<_>>());
         if now_secs < deadline
             || neighbours
                 .iter()
@@ -752,8 +784,7 @@ impl Coordinator {
         let neighbours = self
             .views
             .get(&id)
-            .map(|view| view.peers.keys().copied().collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or_default(|view| view.peers.keys().copied().collect::<Vec<_>>());
         if now_secs < deadline
             || neighbours
                 .iter()
@@ -800,8 +831,7 @@ impl Coordinator {
         let neighbours = self
             .views
             .get(&id)
-            .map(|view| view.peers.keys().copied().collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or_default(|view| view.peers.keys().copied().collect::<Vec<_>>());
         let member = self.members.get_mut(&id).ok_or(MeshError::UnknownNode)?;
         self.keys.remove(&member.keys.current);
         if let Some(previous) = member.keys.previous.take() {

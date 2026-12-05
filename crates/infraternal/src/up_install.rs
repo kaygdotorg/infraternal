@@ -991,7 +991,7 @@ fn unit_failure(systemctl: &Path, owner: u32, unit: &str) -> String {
             .env("LC_ALL", "C")
             .output()
             .ok()
-            .map(|output| {
+            .map_or_default(|output| {
                 String::from_utf8_lossy(&output.stdout)
                     .lines()
                     .map(|line| {
@@ -1004,7 +1004,6 @@ fn unit_failure(systemctl: &Path, owner: u32, unit: &str) -> String {
                     .take(FAILURE_LOG_LINES)
                     .collect::<Vec<_>>()
             })
-            .unwrap_or_default()
     };
     let result = read(
         systemctl,
@@ -1023,7 +1022,7 @@ fn unit_failure(systemctl: &Path, owner: u32, unit: &str) -> String {
     report.push('.');
     let lines =
         crate::trusted_program::trusted_program(&[systemctl.with_file_name("journalctl")], owner)
-            .map(|journal| {
+            .map_or_default(|journal| {
                 let count = FAILURE_LOG_LINES.to_string();
                 read(
                     &journal,
@@ -1038,8 +1037,7 @@ fn unit_failure(systemctl: &Path, owner: u32, unit: &str) -> String {
                         "cat",
                     ],
                 )
-            })
-            .unwrap_or_default();
+            });
     if lines.is_empty() {
         let _ = write!(report, " Read its log with: journalctl -u {unit}");
     } else {

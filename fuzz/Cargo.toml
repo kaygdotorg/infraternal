@@ -10,10 +10,12 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+infraternal-search = { version = "0.1.0", path = "../crates/infraternal-search", features = ["fuzz"] }
 infraternal-plugin-canvas = { version = "0.1.0", path = "../crates/plugins/canvas" }
 infraternal-plugin-remote = { version = "0.1.0", path = "../crates/plugins/remote", default-features = false, features = ["agent", "test-support"] }
 infraternal-plugin-release = { version = "0.1.0", path = "../crates/plugins/release", default-features = false }
 infraternal-plugin-desktop = { version = "0.1.0", path = "../crates/plugins/desktop", features = ["source", "server"] }
+infraternal-plugin-vnc = { version = "0.1.0", path = "../crates/plugins/vnc", features = ["test-support"] }
 serde_json.workspace = true
 infraternal-plugin-ssh = { version = "0.1.0", path = "../crates/plugins/ssh", features = ["session-bridge"] }
 infraternal-agent = { version = "0.1.0", path = "../crates/infraternal-agent", default-features = false, features = ["remote", "parser-checks"] }
@@ -21,12 +23,13 @@ infraternal-server = { version = "0.1.0", path = "../crates/infraternal-server",
 axum.workspace = true
 libfuzzer-sys.workspace = true
 infraternal-plugin-api.workspace = true
+infraternal-plugin-secrets = { version = "0.1.0", path = "../crates/plugins/secrets", default-features = false }
 infraternal-shim = { workspace = true, features = ["host-login", "parser-checks"] }
 infraternal-protocol.workspace = true
 infraternal-plugin-host-facts = { version = "0.1.0", path = "../crates/plugins/host-facts" }
 infraternal-plugin-mesh = { version = "0.1.0", path = "../crates/plugins/mesh", default-features = false, features = ["server"] }
 # The vendored SSH engine (D289) with its packet-reader fuzz hook (#538).
-russh = { version = "=0.65.2", default-features = false, features = ["ring", "fuzz-hooks"] }
+russh = { version = "=0.65.4", default-features = false, features = ["ring", "fuzz-hooks"] }
 
 [[bin]]
 name = "shim_frame_decode"
@@ -350,6 +353,27 @@ bench = false
 [[bin]]
 name = "terminal_query_decode"
 path = "fuzz_targets/terminal_query_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "secrets_qr_parse"
+path = "fuzz_targets/secrets_qr_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vnc_wire_decode"
+path = "fuzz_targets/vnc_wire_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "catalogue_search"
+path = "fuzz_targets/catalogue_search.rs"
 test = false
 doc = false
 bench = false

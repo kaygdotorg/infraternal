@@ -57,6 +57,9 @@ pub(crate) struct LinuxTun {
     read_buffer: Arc<Mutex<Vec<u8>>>,
     writer: TunWriter,
     refused: Arc<AtomicU64>,
+    /// Socketpair stand-ins created by [`Self::from_fd`] have no kernel netdev for MTU queries.
+    #[cfg(test)]
+    fake_mtu: bool,
 }
 
 impl LinuxTun {
@@ -97,6 +100,8 @@ impl LinuxTun {
             mtu_updates,
             read_buffer: Arc::new(Mutex::new(vec![0; MAX_TUN_FRAME_LEN])),
             refused,
+            #[cfg(test)]
+            fake_mtu: false,
         })
     }
 
@@ -125,6 +130,7 @@ impl LinuxTun {
             mtu_updates,
             read_buffer: Arc::new(Mutex::new(vec![0; MAX_TUN_FRAME_LEN])),
             refused,
+            fake_mtu: true,
         })
     }
 
@@ -164,6 +170,10 @@ impl LinuxTun {
     /// # Errors
     /// Reports a missing or replaced interface and malformed netlink replies.
     pub(crate) fn current_mtu(&self) -> io::Result<u16> {
+        #[cfg(test)]
+        if self.fake_mtu {
+            return Ok(*self.mtu_updates.borrow());
+        }
         crate::wireguard::Device::mtu(self.owned_ifindex()?)
     }
 
@@ -171,6 +181,11 @@ impl LinuxTun {
     /// # Errors
     /// Reports a missing or replaced interface and route-netlink failures.
     pub(crate) fn set_mtu(&self, mtu: u16) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fake_mtu {
+            self.mtu_updates.send_replace(mtu);
+            return Ok(());
+        }
         crate::wireguard::Device::set_mtu(self.owned_ifindex()?, mtu)?;
         self.mtu_updates.send_replace(mtu);
         Ok(())

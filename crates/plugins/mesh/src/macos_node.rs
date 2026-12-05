@@ -96,7 +96,7 @@ pub(crate) fn authority_replacement_crash_checkpoint() {
 }
 
 /// The routing-socket listener that announces underlay changes to live sessions (#483).
-mod underlay;
+pub(crate) mod underlay;
 
 /// Shared device runtime specialized with the Mac host effects.
 type RuntimeState = infraternal_mesh_node::engine::runtime::RuntimeState<MacHostNet>;
@@ -149,11 +149,16 @@ impl OpenUtun {
     /// # Errors
     /// Returns socket-control, interface lookup or helper failures.
     fn open() -> io::Result<Self> {
-        if crate::macos_helper::user_mode() {
+        use infraternal_plugin_api::startup::{self, Step};
+        startup::mark(Step::TunnelAsked);
+        let open = if crate::macos_helper::user_mode() {
             let (fd, name) = crate::macos_helper::open_utun()?;
-            return Ok(Self { fd, name });
-        }
-        Self::open_kernel()
+            Self { fd, name }
+        } else {
+            Self::open_kernel()?
+        };
+        startup::mark(Step::TunnelOpen);
+        Ok(open)
     }
 
     /// Ask the kernel for one fresh utun and read back the assigned interface unit.
@@ -508,6 +513,10 @@ impl HostNet for MacHostNet {
         listener.resync();
     }
 
+    fn recovers_peers() -> bool {
+        true
+    }
+
     async fn reconcile_networks<'a>(
         state: &'a mut RuntimeState,
         confirmed: Option<&'a [(crate::policy::model::PublicKey, std::net::SocketAddr)]>,
@@ -530,6 +539,15 @@ impl HostNet for MacHostNet {
         resolver.publish(records);
     }
 
+    /// Prevents completions from writing to a tunnel that is being stopped.
+    #[cfg(feature = "mesh-dns")]
+    fn retire_tunnel_dns(utun: &MacUtun) {
+        *utun
+            .tunnel_dns
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     #[cfg(feature = "mesh-dns")]
     fn stop_dns(
         integration: &mut Self::DnsIntegration,
@@ -543,9 +561,8 @@ impl HostNet for MacHostNet {
             )
             .map(|_| ());
         }
-        integration.remove()?;
         *resolver = None;
-        Ok(())
+        integration.remove()
     }
 
     /// Complete the existing synchronous macOS settings update on the worker.

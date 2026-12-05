@@ -44,7 +44,8 @@
           1,
           1,
           1
-        ]
+        ],
+        "host_id": "00000000-0000-4000-8000-000000000001"
       }
     },
     {
@@ -134,7 +135,8 @@
     {
       "action": "mesh.grant.delete",
       "input": {
-        "name": "web"
+        "name": "web",
+        "review": "00000000-0000-4000-8000-000000000001"
       }
     },
     {
@@ -177,7 +179,8 @@
       "action": "mesh.default.set",
       "input": {
         "default_policy": "Deny",
-        "expected_revision": 0
+        "expected_revision": 0,
+        "review": "00000000-0000-4000-8000-000000000001"
       }
     }
   ],

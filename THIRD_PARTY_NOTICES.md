@@ -88,6 +88,23 @@ terms are in its `LICENSE.txt`.
 | Source Code Pro | github.com/adobe-fonts/source-code-pro 2.042R-u/1.062R-i/1.026R-vf | SIL OFL 1.1, `fonts/source-code-pro/OFL.txt` |
 | Cascadia Code | github.com/microsoft/cascadia-code v2407.24 | SIL OFL 1.1, `fonts/cascadia-code/OFL.txt` |
 
+## Fonts in the iPhone app
+
+The iPhone bundle ships the unmodified Maple Mono NF Regular and SemiBold faces
+from [Maple Mono v7.9](https://github.com/subframe7536/maple-font/releases/tag/v7.9).
+The archive's copyright notice and SIL Open Font License 1.1 are in
+[`ios/App/Fonts/MapleMono-NF-OFL.txt`](ios/App/Fonts/MapleMono-NF-OFL.txt)
+and copied into the app bundle. Settings shows this notice under Font licence.
+The faces keep their original names and ligatures. They remain under the OFL
+alongside the AGPL-3.0-only app.
+
+The release includes the Nerd Fonts v3.4.0 symbol set. Its sources and terms
+are listed in the
+[Nerd Fonts glyph licence audit](https://github.com/ryanoasis/nerd-fonts/blob/v3.4.0/license-audit.md#glyphicon-sources).
+The iPhone bundle carries the source notices in
+[`ios/App/Fonts/MapleMono-NF-Glyphs.txt`](ios/App/Fonts/MapleMono-NF-Glyphs.txt).
+The Font licence screen shows that file after the original OFL notice.
+
 ## Nerd Symbols glyph sources
 
 `apps/tracer/fonts/` ships only these Nerd Symbols ranges from the Maple Mono NF
@@ -118,7 +135,7 @@ Attribution and complete licence texts ship with the production build.
   - Licence: MPL-2.0. infraternal builds it, unchanged, from our fork. Under MPL-2.0
     §3.2, its Source Code Form is available from
     <https://github.com/kaygdotorg/gotatun> at commit
-    `e662387100ac49bced8561a4b283d5c40cb26bcf`, the commit pinned in the
+    `cfb799f3609bbe9611ce0c692b4eb653d2ca5652`, the commit pinned in the
     workspace `Cargo.toml`. The licence text is the file `LICENSE`
     there, and at <https://www.mozilla.org/MPL/2.0/>.
   - Code contributed before 5 March 2026 is also under the BSD 3-Clause licence
@@ -140,7 +157,7 @@ Attribution and complete licence texts ship with the production build.
 - `keepass` (Rust crate, KDBX 4.1 vault parser and writer in `crates/plugins/secrets`, D405):
   - Licence: MIT. Built from our fork at
     <https://github.com/kaygdotorg/keepass-rs> at commit
-    `3a1a0337ab1937ec894fc0088218147f2936a627`, pinned in `Cargo.toml`.
+    `7f78e90a15651d4a6210b0f10f292557d33c9304`, pinned in `Cargo.toml`.
     Upstream repository: <https://github.com/sseemayer/keepass-rs> (v0.17.0,
     Stefan Seemayer and contributors; full MIT licence text in `LICENSE` there).
 - `dns-lookup` 4.0.2 (Rust crate, a wrapper around the system's `getaddrinfo`,

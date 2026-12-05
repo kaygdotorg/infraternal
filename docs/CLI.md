@@ -268,8 +268,20 @@ passkey tap. The stored credential powers hosted actions through
 credential when more than one is present.
 
 The hosted key actions are `status`, `hosts list`, `hosts add`, `hosts remove`,
-`hosts forget` and `sessions list`. `hosts add` streams each setup step and the captured
-remote setup failure detail. `hosts remove <id> --dry-run` shows what would be
+`hosts forget` and `sessions list`. Run `infraternal hosts add user@host[:port]`
+from a device that can reach the Linux target over SSH. Load your key into your
+local SSH agent, or enter the target's SSH password when prompted in a terminal.
+Verify the fingerprint with the host operator before accepting a new key.
+The target needs HTTPS access to `infraternal.com` and OpenSSH 8.1 or later to
+download and verify the server's signed release. The device that runs the command
+needs OpenSSH 8.5 or later: setup reads the numeric peer and host key from its
+diagnostic log, and an older client waits 30 seconds and then fails. Direct setup refuses configured
+SSH proxies. Use `--root` to consent to installing as root. Use a known host key
+and a loaded local SSH key when running with `--json`.
+If setup stops, run the same command from the same device. The CLI saves the
+attempt so it can finish a confirmed setup or remove the files from a failed one.
+
+`hosts remove <id> --dry-run` shows what would be
 removed and changes nothing. `hosts remove <id>` first shows that same dry run, asks
 `Type yes to confirm`, and only then removes the host and uninstalls its
 infraternal agent (D28). `--yes` skips the question for scripts; `--json` and
@@ -289,6 +301,42 @@ CLI service-creation path.
 With no default features the CLI keeps the action contracts and registry, while
 Tokio and SQLx in the plugin API are enabled only by `socket-host`. Node-side
 plugin descriptors and bounded action routing do not need those dependencies.
+
+## Credential proxy grants
+
+Run `secrets identity init` as the Unix user who will use the proxy. The
+command creates a private proof file and prints the numeric Unix user ID and
+public verifier for the grant request. The app device signs the key, machine and
+user. The proxy needs a trusted device verifier to activate the grant. The proxy checks the enrolled machine and the private proof. All
+processes with access to that user's proof can share the grant.
+
+Use the grant ID and proxy TLS fingerprint from the approved receipt:
+
+```sh
+infraternal secrets use <proxy-mesh-ip> <grant-id> <proxy-fingerprint> <proof-file> <method> <https-url>
+```
+
+The CLI checks the fingerprint before sending any proof. It saves the short
+credential beside the proof file with owner-only access and renews it when
+needed. The proof file and its cache need the same access controls.
+
+New Community keys can reach public and private HTTPS origins by default.
+The proxy verifies the server certificate, including for a private address.
+The proxy operator can set a key to `listed` to require explicit origin
+approval, or to `deny-all` to block use. An origin includes the effective port.
+
+The proxy appends a `Started` audit row before it contacts the service. It appends
+the result before it sends a reply. The kernel receives each complete row before
+the proxy continues. The proxy syncs groups of rows to disk in the background.
+A kernel crash or power loss can lose writes from a group that has yet to sync.
+If the log has a `started` row without a result for the same request ID, the
+outcome is unknown. Restarting the proxy never repeats that request.
+
+To renew a proxy's replay history, run `secrets proxy unmark <node>` and
+wait for the proxy to confirm the removal. Then run `secrets proxy mark <node>`.
+Removal revokes the existing grants and rotates the proxy TLS key. The vault
+and audit stay on the node. Ask the app to approve new grants for the new
+fingerprint.
 
 ## Saved-session automation (D314, #251)
 

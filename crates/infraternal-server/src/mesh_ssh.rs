@@ -22,15 +22,21 @@
 //! The owner's settings are socket actions in the same plugin: per-node on
 //! and off, the login rules, and the "Names match people here" marker. The
 //! CLI words for them wait for remote CLI actions (#303).
+//!
+//! A change that creates or widens access (a new login rule, mesh SSH on,
+//! names match on) runs only inside the browser's admin window
+//! [D333, D375 A4], checked in the transaction that writes it. Removing or
+//! narrowing needs a live administrator session only. Every change is audited
+//! in that same transaction (#733).
 
 use crate::{
     ca::{CaKeySource, CertificateAuthority},
     login_access,
 };
 use infraternal_plugin_api::{
-    ActionDef, Dependency, DryRun, Effect, Operation, Permission, Plugin, PluginDescriptor,
-    ReplySender, RoleDef, SchemaRef, SocketHost, SubscriptionRegistry, Target,
-    node_channel::NodeChannel,
+    ActionDef, AdminWindow, CONFIRM_AGAIN, Dependency, DryRun, Effect, Operation, Permission,
+    Plugin, PluginDescriptor, ReplySender, RoleDef, SchemaRef, SocketHost, SubscriptionRegistry,
+    Target, fresh_session_tx, node_channel::NodeChannel,
 };
 use infraternal_plugin_ssh::{
     mesh_authority::{Issued, Snapshot},
@@ -50,7 +56,9 @@ const RENEW_BEFORE: u64 = 12 * 60 * 60;
 /// How long to wait before retrying a push that could not complete: a node
 /// that refused it (stale or busy) must get the current state soon.
 const RETRY: Duration = Duration::from_secs(10);
-/// The one refusal text: it never says which check failed.
+/// The one refusal text: it never says which check failed. The one exception is an
+/// administrator whose passkey tap is too old for an access-widening change: they are told to
+/// confirm again ([`CONFIRM_AGAIN`]).
 const REFUSED: &str = "mesh SSH settings unavailable or unauthorized";
 
 /// One owner action of the mesh SSH server plugin.
@@ -60,6 +68,7 @@ const fn action(id: &'static str, summary: &'static str, effect: Effect) -> Acti
         summary,
         instructions: &[
             "Sign in as the owner.",
+            "Confirm with your passkey to add or widen access.",
             "Changes reach every connected machine at once.",
         ],
         input: SchemaRef("Object"),
@@ -548,11 +557,13 @@ impl MeshSshPlugin {
         }
     }
 
-    /// Owner-only actions, checked against the live session in one transaction.
+    /// Owner-only actions, checked against the live session in one transaction. Changes that
+    /// widen access also need a recent passkey tap, and every change is audited (module docs).
     async fn call(
         &self,
         person: &str,
         token_hash: &str,
+        window: &AdminWindow,
         action: &str,
         input: &[u8],
     ) -> Result<Value, &'static str> {
@@ -564,7 +575,7 @@ impl MeshSshPlugin {
             .map_err(|_| REFUSED)?;
         let owner: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id \
-             WHERE s.user_id = ? AND s.token_hash = ? AND s.unlocked = 1 AND s.expires > unixepoch() AND (u.owner=1 OR u.admin=1))",
+             WHERE s.user_id = ? AND s.token_hash = ? AND s.unlocked = 1 AND s.expires > unixepoch() AND u.removed_at IS NULL AND (u.owner=1 OR u.admin=1))",
         )
         .bind(person)
         .bind(token_hash)
@@ -579,6 +590,12 @@ impl MeshSshPlugin {
             host_ref(host).map_err(|()| "invalid input")?;
             Ok(host.to_owned())
         };
+        // What can add access: any new rule, and either switch turned on.
+        let widens = match action {
+            "mesh-ssh.login-rule-add" => true,
+            "mesh-ssh.set" | "mesh-ssh.names-match" => input["enabled"] == true,
+            _ => false,
+        };
         let reply = match action {
             "mesh-ssh.set" => {
                 let host = host_of(&input["host"])?;
@@ -589,7 +606,9 @@ impl MeshSshPlugin {
                     .execute(&mut *tx)
                     .await
                     .map_err(|_| REFUSED)?;
-                json!({ "host": host, "enabled": enabled })
+                let change = json!({ "host": host, "enabled": enabled });
+                record_change(&mut tx, person, action, &host, &change).await?;
+                change
             }
             "mesh-ssh.login-rules" => list_rules(&mut tx).await?,
             "mesh-ssh.login-rule-add" => {
@@ -602,8 +621,9 @@ impl MeshSshPlugin {
                         host_ref(&host_of(value)?).map_err(|()| "invalid input")?,
                     )),
                 };
-                let id: i64 = sqlx::query_scalar(
-                    "INSERT INTO login_rules(subject, account_kind, account, host_id, created_at) VALUES (?, ?, ?, ?, unixepoch()) RETURNING id",
+                let row: RuleRow = sqlx::query_as(
+                    "INSERT INTO login_rules(subject, account_kind, account, host_id, created_at) VALUES (?, ?, ?, ?, unixepoch()) \
+                     RETURNING id, subject, account_kind, account, host_id",
                 )
                 .bind(subject)
                 .bind(kind)
@@ -612,36 +632,74 @@ impl MeshSshPlugin {
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|_| "invalid input")?;
+                let id = row.0;
+                record_change(&mut tx, person, action, &id.to_string(), &rule_json(row)).await?;
                 json!({ "id": id })
             }
             "mesh-ssh.login-rule-remove" => {
                 let id = input["id"].as_i64().ok_or("invalid input")?;
-                let removed = sqlx::query("DELETE FROM login_rules WHERE id = ?")
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|_| REFUSED)?
-                    .rows_affected();
-                json!({ "removed": removed == 1 })
+                infraternal_plugin_mesh::api::validate_login_removal_review(
+                    &mut tx,
+                    person,
+                    token_hash,
+                    id,
+                    input["review"].as_str(),
+                )
+                .await
+                .map_err(|_| "Review the impact of removing this rule again.")?;
+                let removed: Option<RuleRow> = sqlx::query_as(
+                    "DELETE FROM login_rules WHERE id = ? \
+                     RETURNING id, subject, account_kind, account, host_id",
+                )
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| REFUSED)?;
+                let found = removed.is_some();
+                if let Some(row) = removed {
+                    record_change(&mut tx, person, action, &id.to_string(), &rule_json(row))
+                        .await?;
+                }
+                json!({ "removed": found })
             }
             "mesh-ssh.names-match" => {
-                let host =
-                    host_blob(host_ref(&host_of(&input["host"])?).map_err(|()| "invalid input")?);
+                let name = host_of(&input["host"])?;
+                let host = host_blob(host_ref(&name).map_err(|()| "invalid input")?);
                 let enabled = input["enabled"].as_bool().ok_or("invalid input")?;
                 let query = if enabled {
                     "INSERT OR IGNORE INTO login_names_match(host_id) VALUES (?)"
                 } else {
                     "DELETE FROM login_names_match WHERE host_id = ?"
                 };
-                sqlx::query(query)
+                let changed = sqlx::query(query)
                     .bind(host)
                     .execute(&mut *tx)
                     .await
-                    .map_err(|_| REFUSED)?;
+                    .map_err(|_| REFUSED)?
+                    .rows_affected();
+                if changed == 1 {
+                    let change = json!({ "host": name, "enabled": enabled });
+                    record_change(&mut tx, person, action, &name, &change).await?;
+                }
                 json!({ "enabled": enabled })
             }
             _ => return Err("unknown action"),
         };
+        // Checked here, after every wait for the writer and immediately before commit: a refusal
+        // drops the transaction, so neither the change nor its audit row is kept.
+        if widens
+            && !fresh_session_tx(
+                &mut tx,
+                token_hash,
+                person,
+                i64::try_from(now()).map_err(|_| REFUSED)?,
+                window.seconds(),
+            )
+            .await
+            .map_err(|_| REFUSED)?
+        {
+            return Err(CONFIRM_AGAIN);
+        }
         tx.commit().await.map_err(|_| REFUSED)?;
         if action != "mesh-ssh.login-rules" {
             self.changed();
@@ -661,20 +719,45 @@ async fn list_rules(tx: &mut sqlx::SqliteConnection) -> Result<Value, &'static s
     .fetch_all(&mut *tx)
     .await
     .map_err(|_| REFUSED)?;
-    let rules: Vec<Value> = rows
-        .into_iter()
-        .map(|(id, subject, kind, account, host)| {
-            json!({
-                "id": id,
-                "subject": subject,
-                "account_kind": kind,
-                "account": account,
-                "host": host.map(|host| uuid::Uuid::from_slice(&host)
-                    .map_or_else(|_| "server".to_owned(), |id| id.to_string())),
-            })
-        })
-        .collect();
+    let rules: Vec<Value> = rows.into_iter().map(rule_json).collect();
     Ok(json!({ "rules": rules }))
+}
+
+/// One stored rule as the settings list and the audit show it: the host by ID, or `server` for
+/// the server's own host, or null for every host.
+fn rule_json((id, subject, kind, account, host): RuleRow) -> Value {
+    json!({
+        "id": id,
+        "subject": subject,
+        "account_kind": kind,
+        "account": account,
+        "host": host.map(|host| uuid::Uuid::from_slice(&host)
+            .map_or_else(|_| "server".to_owned(), |id| id.to_string())),
+    })
+}
+
+/// Record who changed who may log in where, in the transaction that makes the change, in the same
+/// table as the Mesh's own access changes. `resource` is the rule ID or the host. These settings
+/// do not advance the Mesh revision, so the row carries 0 like other changes outside it.
+async fn record_change(
+    tx: &mut sqlx::SqliteConnection,
+    person: &str,
+    action: &str,
+    resource: &str,
+    detail: &Value,
+) -> Result<(), &'static str> {
+    sqlx::query(
+        "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json) \
+         VALUES (?,?,?,0,unixepoch(),?)",
+    )
+    .bind(person)
+    .bind(action)
+    .bind(resource)
+    .bind(detail.to_string())
+    .execute(tx)
+    .await
+    .map_err(|_| REFUSED)?;
+    Ok(())
 }
 
 impl Plugin for MeshSshPlugin {
@@ -712,7 +795,13 @@ impl Plugin for MeshSshPlugin {
                             return Err(());
                         };
                         let (ok, value) = match service
-                            .call(host.user_id(), host.token_hash(), action_id, input_json)
+                            .call(
+                                host.user_id(),
+                                host.token_hash(),
+                                &host.admin_window(),
+                                action_id,
+                                input_json,
+                            )
                             .await
                         {
                             Ok(value) => (true, value),

@@ -18,6 +18,7 @@
 //! The same UDP port answers authenticated address probes (`probe`), which are
 //! taken out in front of quinn so a relay needs one port.
 
+use crate::refusals::{PROCESS_REPORTER, Reason, Refusals};
 use crate::{
     probe::{self, ProbeKey},
     stream::{self, Frame},
@@ -53,6 +54,51 @@ const PAIR_FORWARD_QUEUE_UNITS: usize = PAIR_FORWARD_QUEUE_BYTES / QUEUE_ACCOUNT
 const HOST_FORWARD_QUEUE_UNITS: usize = HOST_FORWARD_QUEUE_BYTES / QUEUE_ACCOUNTING_UNIT_BYTES;
 const MAX_HANDSHAKES: usize = 256;
 const MAX_HANDSHAKES_PER_IP: usize = 8;
+
+/// Read a local QUIC TLS alert. An alert sent by the peer can claim any reason.
+fn quic_refusal(error: &quinn::ConnectionError) -> Option<Reason> {
+    use rustls::AlertDescription::{
+        BadCertificate, BadCertificateStatusResponse, CertificateExpired, CertificateRequired,
+        CertificateRevoked, CertificateUnknown, DecryptError, NoApplicationProtocol, UnknownCA,
+        UnsupportedCertificate,
+    };
+    let quinn::ConnectionError::TransportError(error) = error else {
+        return None;
+    };
+    let code = |alert: rustls::AlertDescription| quinn::TransportErrorCode::crypto(alert.into());
+    if error.code == code(NoApplicationProtocol) {
+        return Some(Reason::Alpn);
+    }
+    // Rustls also uses decrypt_error for invalid certificate signatures.
+    // Quinn keeps the local Rustls reason for this error. Use it only to
+    // distinguish a certificate failure from other decrypt_error alerts.
+    let bad_signature =
+        error.code == code(DecryptError) && error.reason.starts_with("invalid peer certificate:");
+    let certificate_alert = [
+        BadCertificate,
+        BadCertificateStatusResponse,
+        CertificateExpired,
+        CertificateRequired,
+        CertificateRevoked,
+        CertificateUnknown,
+        UnknownCA,
+        UnsupportedCertificate,
+    ]
+    .into_iter()
+    .any(|alert| error.code == code(alert));
+    (bad_signature || certificate_alert).then_some(Reason::Certificate)
+}
+
+/// Read only the local error from the stream's TLS acceptor.
+fn stream_refusal(error: &io::Error) -> Option<Reason> {
+    match error.get_ref()?.downcast_ref::<rustls::Error>()? {
+        rustls::Error::NoApplicationProtocol => Some(Reason::Alpn),
+        rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented => {
+            Some(Reason::Certificate)
+        }
+        _ => None,
+    }
+}
 
 /// Resource bounds; every table and queue in the relay has one.
 #[derive(Clone, Copy, Debug)]
@@ -658,6 +704,8 @@ struct Shared {
     counters: Counters,
     datagrams: Arc<QueueBudget>,
     pre_auth: Arc<PreAuthLimiter>,
+    /// Aggregate refusal counts for both carrier listeners.
+    refusals: Option<Arc<Refusals>>,
     limits: Limits,
     admission: Admission,
     /// Current mutual TLS configuration for new stream handshakes, absent for browser-only relays.
@@ -681,10 +729,18 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Read the current host and link table.
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Table> {
         self.table
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Record a fixed refusal reason for the process reporter.
+    fn record_refusal(&self, reason: Reason) {
+        if let Some(refusals) = &self.refusals {
+            refusals.record(reason);
+        }
     }
 
     /// Add an admitted host after rechecking its leaf under the host-table lock.
@@ -1050,6 +1106,23 @@ impl Relay {
         limits: Limits,
         admission: Admission,
     ) -> io::Result<Self> {
+        Self::start_reporting(
+            listen,
+            credentials,
+            limits,
+            admission,
+            PROCESS_REPORTER.clone(),
+        )
+    }
+
+    /// Start the relay with the process reporter shared by its listeners.
+    fn start_reporting(
+        listen: SocketAddr,
+        credentials: tls::Credentials,
+        limits: Limits,
+        admission: Admission,
+        refusals: Option<Arc<Refusals>>,
+    ) -> io::Result<Self> {
         let stream_tls = Arc::new(tls::stream_server_config(credentials)?);
         let config = tls::quic_server_config((*stream_tls).clone())?;
         let shared = Arc::new(Shared {
@@ -1058,6 +1131,7 @@ impl Relay {
             counters: Counters::default(),
             datagrams: Arc::new(QueueBudget::new(GLOBAL_FORWARD_QUEUE_UNITS)),
             pre_auth: PreAuthLimiter::new(limits.handshakes, limits.handshakes_per_ip),
+            refusals,
             limits,
             admission,
             stream_tls: RwLock::new(Some(stream_tls)),
@@ -1165,6 +1239,9 @@ impl Relay {
 
 impl Drop for Relay {
     fn drop(&mut self) {
+        if let Some(refusals) = &self.shared.refusals {
+            refusals.flush();
+        }
         self.close_streams();
         self.accept.abort();
         self.endpoint
@@ -1185,10 +1262,21 @@ async fn accept(endpoint: quinn::Endpoint, shared: Arc<Shared>) {
 /// Serve one incoming connection: admit it, read its control stream, forward its datagrams.
 async fn serve(incoming: quinn::Incoming, shared: Arc<Shared>, pre_auth: PreAuthPermit) {
     let limit = shared.limits.handshake;
-    let Ok(Ok(connection)) = tokio::time::timeout(limit, incoming).await else {
-        return;
+    let connection = match tokio::time::timeout(limit, incoming).await {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(error)) => {
+            if let Some(reason) = quic_refusal(&error) {
+                shared.record_refusal(reason);
+            }
+            return;
+        }
+        Err(_) => return,
     };
-    let Some(host) = tls::peer_host(&connection).filter(|host| (shared.admission)(*host)) else {
+    let host = tls::peer_host(&connection);
+    if host.is_none() {
+        shared.record_refusal(Reason::Certificate);
+    }
+    let Some(host) = host.filter(|host| (shared.admission)(*host)) else {
         connection.close(quinn::VarInt::from_u32(1), b"not admitted");
         return;
     };
@@ -1200,6 +1288,9 @@ async fn serve(incoming: quinn::Incoming, shared: Arc<Shared>, pre_auth: PreAuth
         let (send, mut recv) = connection.accept_bi().await.ok()?;
         let mut hello = [0; 4];
         recv.read_exact(&mut hello).await.ok()?;
+        if hello != tls::HELLO {
+            shared.record_refusal(Reason::Hello);
+        }
         (hello == tls::HELLO).then_some((send, recv))
     })
     .await;
@@ -1353,19 +1444,35 @@ impl StreamAcceptor {
             return;
         };
         let handshake = async {
-            let mut stream = tokio_rustls::TlsAcceptor::from(config)
+            let mut stream = match tokio_rustls::TlsAcceptor::from(config)
                 .accept(carrier)
                 .await
-                .ok()?;
+            {
+                Ok(stream) => stream,
+                Err(error) => {
+                    if let Some(reason) = stream_refusal(&error) {
+                        shared.record_refusal(reason);
+                    }
+                    return None;
+                }
+            };
             let peer = stream.get_ref().1;
             if peer.alpn_protocol() != Some(tls::ALPN) {
+                shared.record_refusal(Reason::Alpn);
                 return None;
             }
             let leaf = peer.peer_certificates()?.first()?.as_ref();
-            let host = tls::leaf_host(leaf).filter(|host| (shared.admission)(*host))?;
+            let host = tls::leaf_host(leaf);
+            if host.is_none() {
+                shared.record_refusal(Reason::Certificate);
+            }
+            let host = host.filter(|host| (shared.admission)(*host))?;
             let expires = tls::leaf_not_after(leaf)?;
             let mut hello = [0; tls::HELLO.len()];
             stream.read_exact(&mut hello).await.ok()?;
+            if hello != tls::HELLO {
+                shared.record_refusal(Reason::Hello);
+            }
             (hello == tls::HELLO).then_some((stream, host, expires))
         };
         let Ok(Some((mut stream, host, expires))) =
@@ -2484,3 +2591,9 @@ mod browser_relay_tests {
         }
     }
 }
+
+/// Test the service sink and report backpressure over real relay handshakes.
+#[cfg(all(test, feature = "test-support"))]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+#[path = "relay_refusal_tests.rs"]
+mod relay_refusal_tests;

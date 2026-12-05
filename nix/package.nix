@@ -1,7 +1,7 @@
 # The release bundle, built with the shipping scripts and their pinned toolchains.
 { lib, stdenv, rust-bin, rustPlatform, writeShellScriptBin, fetchurl, runCommand,
   bun, cacert, coreutils, curl, git, minisign, python3, perl, gnumake, xz, pkg-config, ripgrep,
-  util-linux, binutils, source, revision, epoch, releaseVersion ? null }:
+  util-linux, binutils, binaryen, wasm-bindgen-cli, source, revision, epoch, releaseVersion ? null }:
 let
   # The daemon does not inherit the client's nice level. Lower only this
   # builder, without raising a priority already reduced by the host policy.
@@ -111,11 +111,15 @@ let
   cargoDeps = rustPlatform.importCargoLock {
     lockFile = ../Cargo.lock;
     # Fixed source hashes for commits pinned in Cargo.lock; required in the sandbox.
-    outputHashes."gotatun-0.10.3" = "sha256-OOEvQ5ZgpXtv/tDavHBOX+PDi6FBMI6tj4jEAUqVLI4=";
-    outputHashes."keepass-0.0.0-placeholder-version" = "sha256-8GMf0XfBU473VSwfEeYCBC4jgR/3dlkGwVHC+lJEc/I=";
+    outputHashes."gotatun-0.10.3" = "sha256-OvdNIAgCifkzf/USyyVrkkIeF/jwgnoA5ThrAUh7TEA=";
+    outputHashes."keepass-0.0.0-placeholder-version" = "sha256-VPLVCyQ3TIozZMC875m1rDA8FqDOSoTWFMgU4sKvOhU=";
+    # This hash also covers the patched crate's dependencies from the same Git revision.
+    outputHashes."libcrux-ml-dsa-0.0.12" = "sha256-YJzhSkINc7u4fW53fd8uunKAVxHxMxQYRUH1pKDIxME=";
   };
   bunDeps = stdenv.mkDerivation {
-    name = "infraternal-bun-deps";
+    # The name carries the lock's hash, so a changed lock is always fetched again
+    # and a stale outputHash fails everywhere, not only on hosts without the old output.
+    name = "infraternal-bun-deps-${builtins.substring 0 12 (builtins.hashFile "sha256" ../apps/tracer/bun.lock)}";
     src = lib.fileset.toSource {
       root = ../apps/tracer;
       fileset = lib.fileset.unions [ ../apps/tracer/package.json ../apps/tracer/bun.lock ];
@@ -137,7 +141,7 @@ let
     outputHashAlgo = "sha256";
     # Refresh this hash when either Bun input changes: a cached fixed output
     # can otherwise retain an older dependency tree without rebuilding it.
-    outputHash = "sha256-r6aHNw0NsOimex8a0vkKs7Ki7mIXe1liDZPGQx/R8oQ=";
+    outputHash = "sha256-VmsqcXV40ZHATvT4wg83KnTU+KFObmJoe/Lgna4IW5U=";
     dontFixup = true;
   };
   rustupShim = writeShellScriptBin "rustup" ''
@@ -148,6 +152,33 @@ let
     echo 'rustup: nix provides the pinned toolchain' >&2
     exit 1
   '';
+  # D425 search is deferred browser code and builds independently of the server.
+  searchWeb = stdenv.mkDerivation {
+    name = "infraternal-search-web";
+    src = source;
+    nativeBuildInputs = [
+      (rust.override { targets = [ "wasm32-unknown-unknown" ]; })
+      rustupShim wasm-bindgen-cli binaryen util-linux
+    ];
+    preUnpack = lowerBuildPriority;
+    dontConfigure = true;
+    dontFixup = true;
+    postPatch = "patchShebangs .cargo scripts";
+    buildPhase = ''
+      export CARGO_HOME="$TMPDIR/cargo" CARGO_TARGET_DIR="$TMPDIR/target"
+      export CARGO_BUILD_JOBS="$NIX_BUILD_CORES" CARGO_NET_OFFLINE=true
+      # Match the pinned Cargo sparse registry's path after the archive build
+      # remaps CARGO_HOME to /cargo. Panic diagnostics embed these paths.
+      export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--remap-path-prefix=${cargoDeps}=/cargo/registry/src/index.crates.io-1949cf8c6b5b557f"
+      mkdir -p "$CARGO_HOME"
+      sed 's|directory = "cargo-vendor-dir"|directory = "${cargoDeps}"|' \
+        ${cargoDeps}/.cargo/config.toml > "$CARGO_HOME/config.toml"
+      scripts/build-search-wasm "$TMPDIR/search"
+    '';
+    installPhase = ''
+      cp -R "$TMPDIR/search" "$out"
+    '';
+  };
   # Commit identity and web stamping do not invalidate the expensive static build.
   binaries = stdenv.mkDerivation {
     pname = "infraternal-static";
@@ -222,7 +253,10 @@ in stdenv.mkDerivation {
     rm "$TMPDIR/bundle/SHA256SUMS"
     export INFRATERNAL_BUILD_COMMIT=${lib.escapeShellArg revision}
     export INFRATERNAL_BUILD_DATE="$(date -u -d @${toString epoch} +%Y-%m-%dT%H:%M:%S.000Z)"
-    export TRACER_DIST=dist
+    # The web build copies the search directory with its modes, then writes
+    # compression sidecars into that copy. Stage writable modes before the copy.
+    export TRACER_DIST=dist TRACER_SEARCH_ASSETS="$TMPDIR/search-web"
+    bash ${./stage-search-assets.sh} ${searchWeb} "$TRACER_SEARCH_ASSETS"
     cp -R ${bunDeps}/node_modules apps/tracer/node_modules
     chmod -R u+w apps/tracer/node_modules
     (cd apps/tracer && bun run build)

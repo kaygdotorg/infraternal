@@ -1,6 +1,11 @@
 //! Public allocation, restart and removed-host regressions against the production SQLite schema [165,166,216].
 #![cfg(feature = "server")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+use infraternal_plugin_mesh::api as mesh_approval_fixture_api;
+/// Shared proof for exact removal in this fixture.
+#[path = "../fixtures/member_approval.rs"]
+mod member_approval;
+
 use infraternal_plugin_mesh::{
     api::{MeshApiError, MeshCursor, MeshService},
     dataplane::DefaultPolicy,
@@ -8,6 +13,7 @@ use infraternal_plugin_mesh::{
     store::Store,
 };
 use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
+
 async fn pool() -> SqlitePool {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
@@ -25,6 +31,19 @@ fn key(id: u64) -> PublicKey {
     key[..8].copy_from_slice(&id.to_le_bytes());
     PublicKey(key)
 }
+/// Create the person who owns the server and the fixture's enrolled nodes.
+async fn insert_mesh_owner(pool: &SqlitePool) {
+    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')")
+        .execute(pool).await.unwrap();
+}
+
+/// Record durable ownership for one fixture machine and return its binding.
+async fn insert_owned_host(conn: &mut sqlx::SqliteConnection, id: uuid::Uuid) -> String {
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)")
+        .bind(id.as_bytes().as_slice()).execute(conn).await.unwrap();
+    id.to_string()
+}
+
 /// A peer key replacement keeps that host's identity and address allocation across restart.
 #[tokio::test]
 async fn key_replacement_preserves_identity_and_addresses_after_restart() {
@@ -46,14 +65,7 @@ async fn key_replacement_preserves_identity_and_addresses_after_restart() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(
-        default,
-        if cfg!(feature = "ee") {
-            "deny"
-        } else {
-            "allow"
-        }
-    );
+    assert_eq!(default, "allow");
     let (same, changed) = store
         .attach(
             "host",
@@ -181,6 +193,14 @@ async fn publication_identity_tracks_server_public_host_across_restart() {
 #[cfg(all(feature = "agent", feature = "mesh-dns"))]
 async fn a_fallback_named_node_is_not_published_in_mesh_dns_until_it_has_a_real_name() {
     let pool = pool().await;
+    insert_mesh_owner(&pool).await;
+    let mut conn = pool.acquire().await.unwrap();
+    insert_owned_host(
+        &mut conn,
+        uuid::Uuid::parse_str("00000000-0000-4000-8000-0000000000aa").unwrap(),
+    )
+    .await;
+    drop(conn);
     let store = Store::new(pool.clone());
     let (server, _) = store.attach("server", key(1), None, true).await.unwrap();
     let (unnamed, _) = store
@@ -236,6 +256,7 @@ async fn a_fallback_named_node_is_not_published_in_mesh_dns_until_it_has_a_real_
     );
 }
 
+/// The removed host keeps its tombstone until the owner enrolls it again.
 #[tokio::test]
 async fn removed_host_cannot_restore_membership_without_authorized_enrollment() {
     let pool = pool().await;
@@ -248,9 +269,7 @@ async fn removed_host_cannot_restore_membership_without_authorized_enrollment() 
     let old = store.config(node).await.unwrap();
     sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
     let service = MeshService::new(pool.clone());
-    let input = serde_json::to_vec(&serde_json::json!({"node_id":node.0})).unwrap();
-    service
-        .execute("owner", "mesh.node.delete", &input, 1_800_000_000)
+    member_approval::remove_member(&service, "owner", node.0, 1_800_000_000)
         .await
         .unwrap();
     assert!(
@@ -277,19 +296,23 @@ async fn removed_host_cannot_restore_membership_without_authorized_enrollment() 
     let config = store.config(new).await.unwrap();
     assert_ne!(config.addresses, old.addresses);
 }
+/// At scale each page advances its candidate cursor and reports offline endpoints.
 #[tokio::test]
 async fn scale_preview_pages_do_not_allocate_the_pair_matrix() {
     let pool = pool().await;
+    insert_mesh_owner(&pool).await;
     let store = Store::new(pool.clone());
     store.attach("server", key(1), None, true).await.unwrap();
     // Bulk fixture enrollment is public and uses the same durable high-water sequence.
     let mut tx = pool.begin().await.unwrap();
     for id in 2i64..=1000 {
+        let host =
+            insert_owned_host(&mut tx, uuid::Uuid::from_u128(u128::try_from(id).unwrap())).await;
         sqlx::query("INSERT INTO mesh_nodes(id,name,public_key,dataplane_host) VALUES(?,?,?,?)")
             .bind(id)
             .bind(format!("node-{id}"))
             .bind(key(u64::try_from(id).unwrap()).0.as_slice())
-            .bind(format!("host-{id}"))
+            .bind(host)
             .execute(&mut *tx)
             .await
             .unwrap();
@@ -305,7 +328,7 @@ async fn scale_preview_pages_do_not_allocate_the_pair_matrix() {
         .unwrap();
     let started = std::time::Instant::now();
     let page = store.preview_page(DefaultPolicy::Deny, None).await.unwrap();
-    assert_eq!(page["total_pairs"], 998_001);
+    assert_eq!(page["total_pairs"], 999_000);
     assert!(serde_json::to_vec(&page).unwrap().len() <= 64 * 1024);
     assert_ne!(page["loses_reach"].as_array().unwrap().len(), 0);
     let cursor: MeshCursor = serde_json::from_value(page["next_cursor"].clone()).unwrap();
@@ -314,6 +337,20 @@ async fn scale_preview_pages_do_not_allocate_the_pair_matrix() {
         .await
         .unwrap();
     assert_ne!(page["loses_reach"][0], next["loses_reach"][0]);
+    let next_cursor: MeshCursor = serde_json::from_value(next["next_cursor"].clone()).unwrap();
+    let third = store
+        .preview_page(DefaultPolicy::Deny, Some(next_cursor))
+        .await
+        .unwrap();
+    assert_ne!(next["loses_reach"][0], third["loses_reach"][0]);
+    assert_ne!(
+        next["pairs"][0]["offline_pending"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
     sqlx::query("UPDATE mesh_state SET revision=revision+1")
         .execute(&pool)
         .await
@@ -323,7 +360,7 @@ async fn scale_preview_pages_do_not_allocate_the_pair_matrix() {
         Err(MeshApiError::Conflict)
     ));
     println!(
-        "METRIC mesh_preview nodes=1000 pairs=998001 first_two_pages_us={} bytes={} load={}",
+        "METRIC mesh_preview nodes=1000 pairs=999000 first_two_pages_us={} bytes={} load={}",
         started.elapsed().as_micros(),
         serde_json::to_vec(&page).unwrap().len(),
         // Context for the metric only; macOS has no /proc (#320).
@@ -333,18 +370,16 @@ async fn scale_preview_pages_do_not_allocate_the_pair_matrix() {
     );
 }
 
+/// The exact review and writer keep the required server member available.
 #[tokio::test]
 async fn required_server_membership_cannot_be_deleted() {
     let pool = pool().await;
     let store = Store::new(pool.clone());
     let (server, _) = store.attach("server", key(1), None, true).await.unwrap();
     sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(&pool).await.unwrap();
-    let input = serde_json::to_vec(&serde_json::json!({"node_id":server.0})).unwrap();
     let service = MeshService::new(pool.clone());
     assert!(matches!(
-        service
-            .execute("owner", "mesh.node.delete", &input, 1_800_000_000)
-            .await,
+        member_approval::remove_member(&service, "owner", server.0, 1_800_000_000).await,
         Err(MeshApiError::Denied)
     ));
     assert!(store.config(server).await.is_ok());
@@ -434,14 +469,20 @@ async fn attach_cancelled_at_any_await_leaves_the_store_writable() {
 #[tokio::test]
 async fn closing_the_default_previews_ssh_lost_toward_the_server() {
     let pool = pool().await;
-    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')")
-        .execute(&pool).await.unwrap();
+    insert_mesh_owner(&pool).await;
+    let mut conn = pool.acquire().await.unwrap();
+    let granted_host = insert_owned_host(&mut conn, uuid::Uuid::from_u128(2)).await;
+    let ungranted_host = insert_owned_host(&mut conn, uuid::Uuid::from_u128(3)).await;
+    drop(conn);
     let service = MeshService::new(pool.clone());
     let store = service.dataplane();
     let (server, _) = store.attach("server", key(1), None, true).await.unwrap();
-    let (granted, _) = store.attach("granted", key(2), None, false).await.unwrap();
+    let (granted, _) = store
+        .attach(&granted_host, key(2), None, false)
+        .await
+        .unwrap();
     let (ungranted, _) = store
-        .attach("ungranted", key(3), None, false)
+        .attach(&ungranted_host, key(3), None, false)
         .await
         .unwrap();
     service

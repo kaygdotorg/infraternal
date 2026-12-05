@@ -62,6 +62,15 @@ pub mod connection_state;
 #[cfg(all(feature = "agent", target_os = "linux"))]
 pub mod proxy_access;
 
+/// Bounded exact port policies used by access reviews.
+#[cfg(feature = "server")]
+mod review_ports;
+/// Session-bound confirmation receipts for completed access reviews.
+#[cfg(feature = "server")]
+mod review_receipt;
+/// Reports the effective changes when the mesh-wide starter is replaced.
+#[cfg(feature = "server")]
+mod starter_preview;
 #[cfg(feature = "server")]
 pub mod store;
 
@@ -214,6 +223,9 @@ pub mod publish_node_api;
 /// Administrator actions for subnet routes: list, approve, revoke (D197 M3).
 #[cfg(feature = "server")]
 pub mod route_api;
+/// A caller that asks the real grant, for this crate's publish node tests.
+#[cfg(all(test, feature = "server"))]
+mod test_caller;
 
 #[cfg(feature = "server")]
 pub mod node_coordination;

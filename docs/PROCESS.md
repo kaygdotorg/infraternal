@@ -98,7 +98,10 @@ Definition of Done (it is in every job prompt):
    `scripts/verify fast` (static builds included) is the final gate: it runs
    at milestones and always on the branch head before you report done, hand
    off to review, push for integration or merge; its output is quoted
-   verbatim on the issue. Both modes run the `tracer unit suite` row with
+   verbatim on the issue. Start that final run with `scripts/gate`: it runs
+   `scripts/verify fast` and records the result for the commit. The release
+   runner counts only the records its own gate job signs
+   (docs/operations/release.md, D23). Both modes run the `tracer unit suite` row with
    `cd apps/tracer && bun test src` in one process, so module mocks and browser
    globals leaking between source test files cannot hide behind separate runs
    or a hand-picked file list (#503). A green `iterate` run is never quoted as the final
@@ -789,6 +792,12 @@ from `cargo metadata` (for example `infraternal-linux-tun`, `relay`,
 the tests that cover it (J266, 80581). Shared build inputs (workspace
 manifest, lockfile, toolchain) select all four areas. Other changes skip the
 row, which exits 77 and shows as `SKIP` in the gate table, never as `PASS`.
+
+For a release cut from dev, run `VERIFY_PRIVILEGED_ALL=1 scripts/verify fast`
+to run all four areas even when the diff is empty (#681). The row logs the
+comparison base and that all areas were requested. It fails if the host lacks
+the required mesh tools. Use the same setting with
+`scripts/verify-privileged` to run the privileged row on its own.
 
 **Which tests:** every ignored test in the area's packages whose reason asks
 for root or a disposable namespace, each alone in a fresh sandbox. The reason

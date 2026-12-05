@@ -379,10 +379,14 @@ fn an_update_installs_its_web_build_and_a_roll_back_brings_the_previous_one_back
     let b = updates.join("releases").join(B);
     assert_eq!(std::fs::read(b.join("web/index.html")).unwrap(), b"web-b");
     let running = std::fs::File::open(updates.join("releases").join(A).join(IMAGE)).unwrap();
-    switch.save_previous(&running, IMAGE).unwrap();
-    switch
-        .save_previous_web(Some(&updates.join("releases").join(A).join(FOLDER)))
+    let prepared = switch
+        .prepare_previous(
+            &running,
+            IMAGE,
+            Some(&updates.join("releases").join(A).join(FOLDER)),
+        )
         .unwrap();
+    switch.publish_previous(prepared).unwrap();
     assert_eq!(
         std::fs::read(updates.join("previous/web/index.html")).unwrap(),
         b"web-a"
@@ -414,7 +418,12 @@ fn an_update_installs_its_web_build_and_a_roll_back_brings_the_previous_one_back
     )
     .unwrap();
     drop(from);
-    crate::apply::begin_manual_rollback(&data, IMAGE, B, &"bb".repeat(32)).unwrap();
+    std::fs::write(
+        updates.join("previous").join(crate::apply::DATABASE),
+        b"fixture backup",
+    )
+    .unwrap();
+    crate::apply::begin_manual_rollback(&data, IMAGE, B, &"bb".repeat(32), |_, _| Ok(())).unwrap();
     assert_eq!(
         std::fs::read(updates.join("current/web/index.html")).unwrap(),
         b"web-a",

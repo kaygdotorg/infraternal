@@ -1,4 +1,5 @@
 //! Declares Mesh coordinator actions and node CLI metadata, permissions, settings and defaults [16,187,198,201,202].
+//! [`needs_admin_window`] says which actions a browser may run only soon after a passkey tap.
 use infraternal_plugin_api::{
     ActionDef, Effect,
     Permission::{Any, One},
@@ -25,8 +26,81 @@ const DESTRUCTIVE: &[&str] = &[
     "Confirm with your passkey.",
     "Submit the action and read the resulting revision.",
 ];
+/// Steps for a write that creates or widens access; see [`needs_admin_window`].
+const ADDS_ACCESS: &[&str] = &[
+    "Sign in to the server.",
+    "Choose the hosts or tags covered by your Mesh management role.",
+    "Confirm with your passkey.",
+    "Submit the action and read the resulting revision.",
+];
+/// Writes that create or widen access, or change what an access rule is called. A tag member add
+/// counts because the machine gains every rule that names the tag. They are `Write` and not
+/// `Destructive` because nothing is lost, so the passkey rule has to name them here (#733).
+const WIDENS_ACCESS: [&str; 3] = [
+    "mesh.grant.create",
+    "mesh.grant.rename",
+    "mesh.tag.member.add",
+];
+
+/// Whether a browser may run this Mesh action only inside the admin window its passkey
+/// tap started [D333]: every destructive action, and every write that creates or widens access
+/// [D209, D375 A4]. The socket checks it on admission and again inside the write transaction.
+#[must_use]
+pub fn needs_admin_window(action: &ActionDef) -> bool {
+    action.effect == Effect::Destructive || WIDENS_ACCESS.contains(&action.id)
+}
+/// Explain a visible saved access rule using the current inventory.
+pub const RULE_EXPLAIN: ActionDef = ActionDef {
+    id: "mesh.rule.explain",
+    summary: "Explain an access rule.",
+    instructions: &["Choose the Mesh starter, a saved network rule, or a login rule."],
+    input: infraternal_plugin_api::SchemaRef(
+        r#"{"type":"object","oneOf":[{"type":"object","properties":{"kind":{"const":"starter"}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"const":"network"},"name":{"type":"string"}},"required":["kind","name"],"additionalProperties":false},{"type":"object","properties":{"kind":{"const":"login"},"id":{"type":"integer","minimum":1}},"required":["kind","id"],"additionalProperties":false}]}"#,
+    ),
+    output: infraternal_plugin_api::SchemaRef("AccessRuleExplanation"),
+    target: infraternal_plugin_api::Target::Global,
+    effect: Effect::Read,
+    permission: One("authenticated"),
+    dry_run: infraternal_plugin_api::DryRun::Unsupported,
+    opens: None,
+    api_scope: Some("access:read"),
+    fresh_passkey: false,
+};
+
+/// Compare effective network access before and after a proposed rule change.
+pub const RULE_PREVIEW: ActionDef = ActionDef {
+    id: "mesh.rule.preview",
+    summary: "Preview an access rule change.",
+    instructions: &[
+        "Choose a rule to remove or describe one to add.",
+        "Follow the cursor to read more affected pairs.",
+    ],
+    input: infraternal_plugin_api::SchemaRef(
+        r#"{"type":"object","properties":{"change":{"type":"object"},"cursor":{"type":["object","null"]},"continuation":{"type":"string"}},"required":["change"],"additionalProperties":false}"#,
+    ),
+    output: infraternal_plugin_api::SchemaRef("AccessRulePreview"),
+    ..RULE_EXPLAIN
+};
+
 /// The mesh coordinator's actions (Access, inventory, defaults, rotation and subnet routes) with their permissions and passkey rules.
 pub const ACTIONS: &[ActionDef] = &[
+    RULE_EXPLAIN,
+    RULE_PREVIEW,
+    ActionDef {
+        id: "mesh.rule.note.edit",
+        summary: "Edit an access rule note",
+        instructions: &[
+            "Open a rule you can edit.",
+            "Save the Markdown note with the version you read.",
+        ],
+        input: infraternal_plugin_api::SchemaRef(
+            r#"{"type":"object","properties":{"rule":{"type":"object"},"markdown":{"type":"string","maxLength":4096},"expected_version":{"type":"integer","minimum":0},"edit_stamp":{"type":"integer","minimum":0}},"required":["rule","markdown","expected_version","edit_stamp"],"additionalProperties":false}"#,
+        ),
+        output: infraternal_plugin_api::SchemaRef("AccessRuleNote"),
+        effect: Effect::Write,
+        api_scope: None,
+        ..RULE_EXPLAIN
+    },
     ActionDef {
         target: infraternal_plugin_api::Target::Global,
         dry_run: infraternal_plugin_api::DryRun::Unsupported,
@@ -111,10 +185,10 @@ pub const ACTIONS: &[ActionDef] = &[
         api_scope: None,
         fresh_passkey: false,
         id: "mesh.default.get",
-        summary: "Read Mesh default",
+        summary: "Read the Mesh starter rule",
         instructions: &[
             "Sign in as the server owner.",
-            "Read the stored Mesh default, or the edition default before first use.",
+            "Read the stored Mesh default. A new mesh starts with Allow.",
         ],
         input: infraternal_plugin_api::SchemaRef("Empty"),
         output: infraternal_plugin_api::SchemaRef("MeshDefault"),
@@ -128,7 +202,7 @@ pub const ACTIONS: &[ActionDef] = &[
         api_scope: None,
         fresh_passkey: false,
         id: "mesh.default.preview",
-        summary: "Preview lost Mesh reach",
+        summary: "Preview replacing the Mesh starter rule",
         instructions: &[
             "Sign in as the server owner.",
             "Preview member pairs that would lose reach under the proposed default.",
@@ -147,7 +221,7 @@ pub const ACTIONS: &[ActionDef] = &[
         api_scope: None,
         fresh_passkey: false,
         id: "mesh.default.set",
-        summary: "Change Mesh default",
+        summary: "Replace the Mesh starter rule",
         instructions: &[
             "Sign in as the server owner.",
             "Preview member pairs that would lose reach under the proposed default.",
@@ -249,20 +323,7 @@ pub const ACTIONS: &[ActionDef] = &[
         permission: One("mesh.manage_nodes"),
         effect: Effect::Write,
     },
-    ActionDef {
-        target: infraternal_plugin_api::Target::Node,
-        dry_run: infraternal_plugin_api::DryRun::Required,
-        opens: None,
-        api_scope: None,
-        fresh_passkey: false,
-        id: "mesh.node.delete",
-        summary: "Remove a host",
-        instructions: DESTRUCTIVE,
-        input: infraternal_plugin_api::SchemaRef("NodeIdInput"),
-        output: infraternal_plugin_api::SchemaRef("Revision"),
-        permission: One("mesh.manage_nodes"),
-        effect: Effect::Destructive,
-    },
+    DELETE_NODE,
     ActionDef {
         target: infraternal_plugin_api::Target::Node,
         dry_run: infraternal_plugin_api::DryRun::Unsupported,
@@ -313,7 +374,7 @@ pub const ACTIONS: &[ActionDef] = &[
         fresh_passkey: false,
         id: "mesh.tag.member.add",
         summary: "Add a host to a tag",
-        instructions: WRITE,
+        instructions: ADDS_ACCESS,
         input: infraternal_plugin_api::SchemaRef("MembershipInput"),
         output: infraternal_plugin_api::SchemaRef("Revision"),
         permission: One("mesh.manage_tags"),
@@ -341,7 +402,7 @@ pub const ACTIONS: &[ActionDef] = &[
         fresh_passkey: false,
         id: "mesh.grant.create",
         summary: "Create a named grant",
-        instructions: WRITE,
+        instructions: ADDS_ACCESS,
         input: infraternal_plugin_api::SchemaRef("GrantCreate"),
         output: infraternal_plugin_api::SchemaRef("GrantCreated"),
         permission: One("mesh.manage_grants"),
@@ -383,7 +444,7 @@ pub const ACTIONS: &[ActionDef] = &[
         fresh_passkey: false,
         id: "mesh.grant.rename",
         summary: "Rename a grant",
-        instructions: WRITE,
+        instructions: ADDS_ACCESS,
         input: infraternal_plugin_api::SchemaRef("RenameInput"),
         output: infraternal_plugin_api::SchemaRef("Revision"),
         permission: One("mesh.manage_grants"),
@@ -417,16 +478,102 @@ pub const ACTIONS: &[ActionDef] = &[
         permission: One("mesh.manage_roles"),
         effect: Effect::Destructive,
     },
+    PUBLISH_LIST,
+    PUBLISH_MARK,
+    PUBLISH_UNMARK,
 ];
+
+/// Who may use the publish node actions, said the same way on every surface.
+const PUBLISH_WHO: &str = "You need to be the owner or an administrator, or hold a Mesh role with mesh.manage_nodes that covers every tag of the node. An untagged node needs a role with no tag limit. The web app uses the server's browser admin window. A key needs the mesh:write scope. On the server machine, root or the server's account can run it directly.";
+/// The input that names one node for a publish assignment.
+const PUBLISH_NODE_INPUT: infraternal_plugin_api::SchemaRef = infraternal_plugin_api::SchemaRef(
+    r#"{"type":"object","properties":{"node":{"type":"string","minLength":1,"maxLength":253,"description":"Mesh name or node number."}},"required":["node"],"additionalProperties":false}"#,
+);
+
+/// Remove one Mesh member after an exact passkey approval (D427).
+pub const DELETE_NODE: ActionDef = ActionDef {
+    target: infraternal_plugin_api::Target::Node,
+    dry_run: infraternal_plugin_api::DryRun::Required,
+    opens: None,
+    api_scope: None,
+    fresh_passkey: true,
+    id: "mesh.node.delete",
+    summary: "Remove a host",
+    instructions: &[
+        "Sign in to the server.",
+        "Review the affected nodes and access rules.",
+        "Approve this exact removal with your passkey.",
+    ],
+    input: infraternal_plugin_api::SchemaRef("NodeIdInput"),
+    output: infraternal_plugin_api::SchemaRef("Revision"),
+    permission: One("mesh.manage_nodes"),
+    effect: Effect::Destructive,
+};
+
+/// List the mesh nodes that hold the Publish role (#640, D410).
+pub const PUBLISH_LIST: ActionDef = ActionDef {
+    id: "mesh.publish.assignment.list",
+    summary: "List the publish nodes.",
+    instructions: &[
+        "Read the mesh nodes that hold the Publish role; the list shows role assignments, not each node's local state.",
+        "A Mesh role scoped to tags lists only the nodes it covers.",
+        "A long list comes in pages: pass next_after as after to read the rest.",
+    ],
+    input: infraternal_plugin_api::SchemaRef(
+        r#"{"type":"object","properties":{"after":{"type":"integer","minimum":0,"description":"Continue after this node number."}},"additionalProperties":false}"#,
+    ),
+    output: infraternal_plugin_api::SchemaRef("PublishNodes"),
+    permission: One("mesh.manage_nodes"),
+    effect: Effect::Read,
+    target: infraternal_plugin_api::Target::Global,
+    dry_run: infraternal_plugin_api::DryRun::Unsupported,
+    opens: None,
+    api_scope: Some("mesh:read"),
+    fresh_passkey: false,
+};
+/// Give one eligible mesh node the Publish role (#640, D410).
+pub const PUBLISH_MARK: ActionDef = ActionDef {
+    id: "mesh.publish.assignment.mark",
+    summary: "Make a mesh node a publish node.",
+    instructions: &[
+        "Give the mesh name or node number.",
+        "Only a Linux node installed as root can be a publish node.",
+        PUBLISH_WHO,
+    ],
+    input: PUBLISH_NODE_INPUT,
+    output: infraternal_plugin_api::SchemaRef("PublishAssignment"),
+    permission: One("mesh.manage_nodes"),
+    effect: Effect::Write,
+    target: infraternal_plugin_api::Target::Node,
+    dry_run: infraternal_plugin_api::DryRun::Unsupported,
+    opens: None,
+    api_scope: Some("mesh:write"),
+    fresh_passkey: false,
+};
+/// Take the Publish role away from one mesh node (#640, D410).
+pub const PUBLISH_UNMARK: ActionDef = ActionDef {
+    id: "mesh.publish.assignment.unmark",
+    summary: "Remove the Publish role from a mesh node.",
+    instructions: &["Give the mesh name or node number.", PUBLISH_WHO],
+    input: PUBLISH_NODE_INPUT,
+    output: infraternal_plugin_api::SchemaRef("PublishAssignment"),
+    permission: One("mesh.manage_nodes"),
+    effect: Effect::Write,
+    target: infraternal_plugin_api::Target::Node,
+    dry_run: infraternal_plugin_api::DryRun::Unsupported,
+    opens: None,
+    api_scope: Some("mesh:write"),
+    fresh_passkey: false,
+};
+/// The publish node actions every surface runs through the one authority check (D318, D410,
+/// #686). The admitted node's own `mesh.publish.assignment` control message is separate: it
+/// carries the coordinator's decision to the node.
+pub const PUBLISH_ACTIONS: [ActionDef; 3] = [PUBLISH_LIST, PUBLISH_MARK, PUBLISH_UNMARK];
 /// The server part requires an existing server; a future node part joins this same plugin [201].
 pub const DESCRIPTOR: PluginDescriptor = PluginDescriptor {
     defaults: &[infraternal_plugin_api::SettingDefault {
         id: "default_policy",
-        value: infraternal_plugin_api::DefaultValue::Text(if cfg!(feature = "ee") {
-            "Deny"
-        } else {
-            "Allow"
-        }),
+        value: infraternal_plugin_api::DefaultValue::Text("Allow"),
     }],
     dependencies: &[],
     can_enable_components: &[],
@@ -436,11 +583,9 @@ pub const DESCRIPTOR: PluginDescriptor = PluginDescriptor {
     api: infraternal_plugin_api::API_VERSION,
     actions: ACTIONS,
     topics: &["mesh"],
-    settings: Some(infraternal_plugin_api::SchemaRef(if cfg!(feature = "ee") {
-        r#"{"type":"object","properties":{"enabled":{"type":"boolean","default":true},"default_policy":{"type":"string","title":"Mesh default","enum":["Allow","Deny"],"default":"Deny"}},"additionalProperties":false}"#
-    } else {
-        r#"{"type":"object","properties":{"enabled":{"type":"boolean","default":true},"default_policy":{"type":"string","title":"Mesh default","enum":["Allow","Deny"],"default":"Allow"}},"additionalProperties":false}"#
-    })),
+    settings: Some(infraternal_plugin_api::SchemaRef(
+        r#"{"type":"object","properties":{"enabled":{"type":"boolean","default":true},"default_policy":{"type":"string","title":"Mesh default","enum":["Allow","Deny"],"default":"Allow"}},"additionalProperties":false}"#,
+    )),
     roles: &[RoleDef {
         id: "server",
         requires: &["server"],

@@ -4,11 +4,12 @@ set -euo pipefail
 
 # Ghostty VT and vendored C share the one checksum-pinned Zig [94][213].
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
-target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
+target_dir="${CARGO_TARGET_DIR:-${VERIFY_TARGET_DIR:-$repo_root/target}}"
 [[ "$target_dir" = /* ]] || target_dir="$repo_root/$target_dir"
-# Exported so unit tests that place private fixtures under the target folder
-# (release staging tests) find it whether or not the caller set it.
-export CARGO_TARGET_DIR="$target_dir"
+# Scoped calls below still supply the artifact path to scripts that read it.
+# The Cargo entry point removes the variable before invoking the compiler.
+unset CARGO_TARGET_DIR
+export VERIFY_TARGET_DIR="$target_dir"
 # A gate builds each crate once, so incremental caches never get reused but cost about a fifth of
 # the target (12 of 56 GB, #574). Callers that iterate on one checkout may still set it to 1.
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
@@ -45,7 +46,7 @@ if [[ "${1:-}" == latency && -n "${INFRATERNAL_LATENCY_BINARY:-}" ]]; then
 fi
 
 if [[ "$prebuilt_latency" == 0 ]]; then
-    "$repo_root/scripts/auth-toolchain"
+    CARGO_TARGET_DIR="$target_dir" "$repo_root/scripts/auth-toolchain"
     export PATH="$target_dir/auth-tools/zig:$PATH"
 
     # Nix hosts may expose Rust but omit OpenSSL's native build drivers. CI installs
@@ -63,6 +64,24 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "${script_dir}/verify.d/rust.sh"
 source "${script_dir}/verify.d/ts.sh"
 source "${script_dir}/verify.d/quick.sh"
+
+# Route nested Cargo calls too, including static-cargo and the Python fixture
+# builders. Resolve the toolchain again at each gate entry, even for nested gates.
+if [[ "$prebuilt_latency" == 0 ]]; then
+    cargo_adapter="$script_dir/verify.d/bin"
+    cargo_bin=""
+    while IFS= read -r candidate; do
+        [[ "$candidate" -ef "$cargo_adapter/cargo" || "$candidate" == */scripts/verify.d/bin/cargo ]] && continue
+        cargo_bin="$(cd -- "$(dirname -- "$candidate")" && pwd -P)/cargo"
+        break
+    done < <(type -aP cargo)
+    if [[ -z "$cargo_bin" ]]; then
+        printf 'verify requires Cargo on PATH\n' >&2
+        exit 1
+    fi
+    export VERIFY_CARGO_BIN="$cargo_bin"
+    export PATH="$cargo_adapter:$PATH"
+fi
 
 # The latency profile (D375): runs every producer of a D375 row, keeps the whole
 # output as evidence outside the checkout, and ends with the ten-row table. The
@@ -87,9 +106,9 @@ verify_latency() {
 # The measuring steps of the latency profile; verify_latency records and reports them.
 verify_latency_steps() {
     local repo_dir="$(cd -- "${script_dir}/.." && pwd)"
-    local target_dir="${CARGO_TARGET_DIR:-$repo_dir/target}"
+    local target_dir="$VERIFY_TARGET_DIR"
     local failed=0
-    export CARGO_TARGET_DIR="$target_dir"
+    local -x CARGO_TARGET_DIR="$target_dir"
     export TRACER_TEST_PORT="${TRACER_TEST_PORT:-4621}"
     # Production (ssh.kayg.org) serves HTTP/2; default first-paint-network.spec.ts to http2
     # while keeping FIRST_PAINT_PROTOCOL=http1 (or both) selectable (#573).
@@ -190,8 +209,9 @@ verify_latency_steps() {
 # on real sessions (apps/tracer/real). INFRATERNAL_BIN overrides the binary that is built here.
 verify_integration() {
     local repo_dir="$(cd -- "${script_dir}/.." && pwd)"
-    local target_dir="${CARGO_TARGET_DIR:-$repo_dir/target}"
-    export CARGO_TARGET_DIR="$target_dir"
+    local target_dir="$VERIFY_TARGET_DIR"
+    local -x CARGO_TARGET_DIR="$target_dir"
+    local -x TRACER_HIDDEN_WORK_MAP="$target_dir/hidden-work-inbox.json"
     if [[ -z "${INFRATERNAL_BIN:-}" ]]; then
         scripts/static-cargo build --locked --release --package infraternal --target x86_64-unknown-linux-musl || return 1
         export INFRATERNAL_BIN="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/infraternal"
@@ -207,6 +227,28 @@ verify_integration() {
     )
 }
 
+# The hidden-work budget uses a production bundle and a private server. Run only its idle row
+# and scheduling canaries here. Full recovery and timing checks belong to verify integration.
+verify_hidden_work() (
+    local repo_dir="$(cd -- "${script_dir}/.." && pwd)"
+    local native_target evidence
+    case "$(uname -m)" in
+        x86_64) native_target=x86_64-unknown-linux-musl ;;
+        aarch64) native_target=aarch64-unknown-linux-musl ;;
+        *) printf 'unsupported hidden-work gate host: %s\n' "$(uname -m)" >&2; return 1 ;;
+    esac
+    export INFRATERNAL_BIN="$VERIFY_TARGET_DIR/$native_target/release/infraternal"
+    evidence="$(mktemp -d)" || return $?
+    trap 'rm -rf -- "$evidence"' EXIT
+    export INFRATERNAL_EVIDENCE_DIR="$evidence"
+    export TRACER_HIDDEN_WORK_MAP="$VERIFY_TARGET_DIR/hidden-work-inbox.json"
+    export TRACER_TEST_BROWSER=chromium TRACER_MEASURE_ONLY=0 TRACER_BACKGROUND_LINK_ONLY=0
+    cd -- "$repo_dir/apps/tracer" &&
+        bun x playwright install --only-shell chromium &&
+        bun x playwright test -c playwright.real.config.ts real/background-tab.spec.ts \
+            --grep 'settled hidden tab|hidden work probe'
+)
+
 if [[ $# -ne 1 ]]; then
     printf 'usage: scripts/verify {quick|fast|iterate|nightly|integration|browser|latency|bench}\n' >&2
     exit 2
@@ -215,7 +257,7 @@ fi
 case "$1" in
     quick)
         # Pre-check before the gate (#329): never a substitute for "fast".
-        verify_quick
+        CARGO_TARGET_DIR="$target_dir" verify_quick
         ;;
     fast|iterate)
         # "fast" is the full final gate. "iterate" is the cheaper loop for use
@@ -227,12 +269,21 @@ case "$1" in
         printf '\n==> Repository artifact size gate\n'
         python3 "${script_dir}/verify.d/evidence-size.py"
         printf '\n==> Release deployment functional checks\n'
+        python3 "${script_dir}/test-gate.py"
         python3 "${script_dir}/release/deploy_test.py"
         python3 "${script_dir}/release/staging_artifacts_test.py"
         bun test "${script_dir}/release/deploy-review.test.ts"
+        # Check compression of staged release assets before the Rust build.
+        (cd -- "$repo_root/apps/tracer" && bun test ./precompress.test.ts)
         python3 "${script_dir}/latency_proxy.py" self-test --samples 3 --forwarding-only
-        rust_verify_fast "$mode"
-        ts_verify_fast
+        CARGO_TARGET_DIR="$target_dir" rust_verify_fast "$mode"
+        if [[ "$mode" == final ]]; then
+            TRACER_HIDDEN_WORK_MAP="$target_dir/hidden-work-inbox.json" CARGO_TARGET_DIR="$target_dir" ts_verify_fast
+            printf '\n==> Required hidden browser app work\n'
+            verify_hidden_work
+        else
+            CARGO_TARGET_DIR="$target_dir" ts_verify_fast
+        fi
         if [[ "$mode" == iterate ]]; then
             printf '\nITERATE gate passed. This is not the final gate: run scripts/verify fast before reporting done.\n'
         fi
@@ -251,12 +302,12 @@ case "$1" in
             VT_SNAPSHOT_INITIAL=RIS cargo test --release --locked -p infraternal-shim --lib fidelity_extended_nightly \
                 -- --ignored --nocapture --test-threads=1 2>&1 | tr -c '[:print:]\n' '.'
         }
-        rust_run_gate "VT nightly corpus" vt_nightly_corpus
+        CARGO_TARGET_DIR="$target_dir" rust_run_gate "VT nightly corpus" vt_nightly_corpus
         rust_print_summary
         exit "$RUST_GATE_FAILED"
         ;;
     browser)
-        "${script_dir}/verify-auth-browser"
+        CARGO_TARGET_DIR="$target_dir" "${script_dir}/verify-auth-browser"
         ;;
     latency)
         verify_latency

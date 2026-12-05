@@ -1,6 +1,6 @@
 //! Multiplexes one source helper's control replies and bounded media while keeping native input independent of video writes [D200,D203,D232].
 //!
-//! [`run`] is the task behind one served data lane. It starts a private helper,
+//! [`run`] owns one capture across attached relay lanes. It starts a private helper,
 //! sends it the session's `Start` request, and then runs two cooperating loops:
 //!
 //! - The pump reads from the lane and the helper. Commands from the server
@@ -15,10 +15,11 @@
 //!   about 100 ms behind loses them, and then a keyframe is requested, because
 //!   a delta frame after a gap cannot be decoded.
 //!
-//! When the task ends for any reason, the helper is stopped and its cleanup
+//! When the capture ends, the helper is stopped and its cleanup
 //! result is reported separately from the session's own result.
 use crate::{
     backlog::{Admission, Backlog},
+    cross_user::ConsoleWatch,
     media::{ASSEMBLY_TIMEOUT, Video},
     protocol::{self, Input, Kind, Size},
     source::{Control, Metadata, Outcome},
@@ -33,37 +34,83 @@ use infraternal_protocol::{
 use serde_json::Value;
 use std::{
     collections::VecDeque,
+    future::{Future, poll_fn},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
 };
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc, oneshot, watch};
+use tokio::time::Instant;
 use uuid::Uuid;
 
-/// Everything a worker needs to serve one lane.
-pub(super) struct Leg {
+/// One admitted relay lane. The slot stays held until its input is released.
+pub(super) struct Attachment {
+    lane: Arc<dyn WireLane>,
+    delivery: Delivery,
+    /// An opaque ID from the authenticated Attach. Every fragment echoes it.
+    id: [u8; 16],
+    done: oneshot::Sender<Result<(), ()>>,
+    slot: OwnedSemaphorePermit,
+}
+impl Attachment {
+    /// Builds a lane lease whose caller waits on `done`.
+    pub(super) fn new(
+        lane: Arc<dyn WireLane>,
+        delivery: Delivery,
+        id: [u8; 16],
+        done: oneshot::Sender<Result<(), ()>>,
+        slot: OwnedSemaphorePermit,
+    ) -> Self {
+        Self {
+            lane,
+            delivery,
+            id,
+            done,
+            slot,
+        }
+    }
+    /// Echoes readiness on the reliable lane. The relay uses this to bind
+    /// incoming datagrams before any fragment can enter reassembly.
+    async fn accept(lane: &dyn WireLane, id: &[u8; 16]) -> Result<(), PluginError> {
+        let mut packet = Vec::new();
+        encode_frame_into(
+            &Frame::Desktop(Message::AttachAccepted { attachment_id: id }),
+            &mut packet,
+        )
+        .map_err(|_| PluginError::Rejected)?;
+        tokio::time::timeout(ASSEMBLY_TIMEOUT, lane.send(&packet))
+            .await
+            .map_err(|_| PluginError::Rejected)?
+            .map_err(|()| PluginError::Rejected)
+    }
+    /// Makes the slot available before waking the caller.
+    fn finish(self, result: Result<(), ()>) {
+        self.lane.retire();
+        drop(self.slot);
+        let _ = self.done.send(result);
+    }
+}
+
+/// Everything the node needs to run one native capture.
+pub(super) struct Capture {
     /// The session id, used to tag datagram fragments.
     pub id: Uuid,
     /// The session's shared size and sequence counter.
     pub metadata: Arc<Metadata>,
-    pub lane: Arc<dyn WireLane>,
-    /// Reliable frames or datagram fragments.
-    pub delivery: Delivery,
-    /// Becomes true when the worker should stop.
+    /// At most one admitted replacement lane.
+    pub incoming: mpsc::Receiver<Attachment>,
+    /// Becomes true when the capture should stop.
     pub cancelled: watch::Receiver<bool>,
     /// Requests from elsewhere in the plugin (such as a clock query).
     pub requests: mpsc::Receiver<Control>,
     /// Lets the video sender queue keyframe and congestion requests.
     pub repair: mpsc::Sender<Control>,
 }
-/// Retires the lane when dropped, however the worker ends.
-struct Lease(Arc<dyn WireLane>);
-impl Drop for Lease {
-    fn drop(&mut self) {
-        self.0.retire();
-    }
-}
+
+/// Keeps a disconnected capture alive through a brief relay interruption.
+const REATTACH_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 // A solicited reply owns one fixed send+reply deadline; video never renews it.
 const CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// A command sent to the helper whose reply has not arrived yet.
@@ -72,6 +119,8 @@ struct Pending {
     deadline: tokio::time::Instant,
     /// The reply kind that answers it. Replies must come back in order.
     expected: Kind,
+    /// The requested producer state if this receipt acknowledges a transition.
+    viewer: Option<bool>,
     /// Where to pass the reply body on, for requests that want it.
     reply: Option<tokio::sync::oneshot::Sender<Result<Value, PluginError>>>,
 }
@@ -80,7 +129,6 @@ struct Pending {
 /// One in-flight write plus an age-bounded [`Backlog`] bound storage: a
 /// stalled lane can hold at most about 100 ms of video, never an unbounded
 /// queue ahead of new damage.
-#[derive(Default)]
 struct Waiting {
     /// Frames the sender has not taken yet, oldest first.
     backlog: Mutex<Backlog<Video>>,
@@ -89,14 +137,120 @@ struct Waiting {
     ready: Notify,
     /// The pump has finished; the sender ends once the backlog is empty.
     closed: AtomicBool,
+    /// The first IDR and grace expiry share one arbiter for this lane.
+    delivery: DeliveryBoundary,
+}
+
+impl Waiting {
+    /// Checks console continuity at picture completion. The first IDR also
+    /// competes with the existing grace deadline in the same transport poll.
+    async fn finish_picture(
+        &self,
+        console: &ConsoleWatch,
+        first: bool,
+        write: impl Future<Output = Result<(), ()>>,
+    ) -> Result<(), ()> {
+        console
+            .while_current(async {
+                if first {
+                    self.delivery.finish_write(write).await
+                } else {
+                    write.await
+                }
+            })
+            .await
+            .ok_or(())?
+    }
+}
+
+/// The terminal decision for the first IDR on this attachment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FirstPicture {
+    /// Neither the source nor the timer has ended this race.
+    Pending,
+    /// The source finished the complete write at this instant.
+    Written(Instant),
+    /// The original grace expired before the source finished.
+    Expired,
+}
+
+/// Serializes the final source-write poll and the grace timer. Each lane has
+/// its own boundary, so a delayed sender cannot credit a replacement.
+struct DeliveryBoundary {
+    deadline: Option<Instant>,
+    first: Mutex<FirstPicture>,
+}
+
+impl DeliveryBoundary {
+    /// Arms the existing grace for a replacement lane.
+    fn new(deadline: Option<Instant>) -> Self {
+        Self {
+            deadline,
+            first: Mutex::new(FirstPicture::Pending),
+        }
+    }
+
+    /// Closes the pending key at the deadline. The write must finish strictly earlier.
+    fn expire_if_due(&self, first: &mut FirstPicture, now: Instant) {
+        if *first == FirstPicture::Pending && self.deadline.is_some_and(|deadline| now >= deadline)
+        {
+            *first = FirstPicture::Expired;
+        }
+    }
+
+    /// Reads the sender's decision even when its wakeup has not been received.
+    fn delivered(&self) -> bool {
+        self.first.lock().is_ok_and(|first| match *first {
+            FirstPicture::Written(stamp) => self.deadline.is_none_or(|limit| stamp < limit),
+            _ => false,
+        })
+    }
+
+    /// Resolves expiry with the same lock used by the final write poll.
+    fn expired(&self) -> bool {
+        self.first.lock().map_or(true, |mut first| {
+            self.expire_if_due(&mut first, Instant::now());
+            *first == FirstPicture::Expired
+        })
+    }
+
+    /// Polls the final write of the first IDR. A pending poll keeps no lock.
+    async fn finish_write(&self, write: impl Future<Output = Result<(), ()>>) -> Result<(), ()> {
+        let mut write = std::pin::pin!(write);
+        poll_fn(|cx| {
+            let Ok(mut first) = self.first.lock() else {
+                return Poll::Ready(Err(()));
+            };
+            self.expire_if_due(&mut first, Instant::now());
+            if *first == FirstPicture::Expired {
+                return Poll::Ready(Err(()));
+            }
+            let result = write.as_mut().poll(cx);
+            if result == Poll::Ready(Ok(())) {
+                let finished = Instant::now();
+                self.expire_if_due(&mut first, finished);
+                if *first == FirstPicture::Expired {
+                    return Poll::Ready(Err(()));
+                }
+                *first = FirstPicture::Written(finished);
+            }
+            result
+        })
+        .await
+    }
 }
 /// The producing end of [`Waiting`]. Dropping it lets the sender finish.
 struct PendingVideo {
     waiting: Arc<Waiting>,
 }
 /// Creates the frame queue: the publisher and the sender's end.
-fn pending_video() -> (PendingVideo, Arc<Waiting>) {
-    let waiting = Arc::new(Waiting::default());
+fn pending_video(grace: Option<Instant>) -> (PendingVideo, Arc<Waiting>) {
+    let waiting = Arc::new(Waiting {
+        backlog: Mutex::new(Backlog::default()),
+        ready: Notify::new(),
+        closed: AtomicBool::new(false),
+        delivery: DeliveryBoundary::new(grace),
+    });
     (
         PendingVideo {
             waiting: Arc::clone(&waiting),
@@ -129,20 +283,25 @@ impl Drop for PendingVideo {
         self.waiting.ready.notify_one();
     }
 }
-/// Runs one lane to completion: starts a helper, opens the capture, pumps until
-/// the lane ends or `leg.cancelled` is set, and stops the helper.
+/// Starts the capture on the first lane and keeps it until explicit stop,
+/// helper failure, or the reattach grace period ends.
 ///
 /// The returned [`Outcome`] has two parts. `output` is `Ok` for a normal or
 /// cancelled end and an error if something failed. `cleanup` says whether the
 /// helper was confirmed stopped.
-pub(super) async fn run(config: Config, mut leg: Leg) -> Outcome {
-    let _lease = Lease(leg.lane.clone());
+pub(super) async fn run(config: Config, mut leg: Capture) -> Outcome {
     if *leg.cancelled.borrow() {
         return Outcome {
             output: Ok(Value::Null),
             cleanup: Ok(()),
         };
     }
+    let Some(mut attachment) = leg.incoming.recv().await else {
+        return Outcome {
+            output: Ok(Value::Null),
+            cleanup: Ok(()),
+        };
+    };
     // A root agent's helper runs as the person at the screen. With nobody
     // logged in, wait (idle, nothing started) instead of failing at once,
     // which would only make the server attach again in a tight loop.
@@ -154,19 +313,42 @@ pub(super) async fn run(config: Config, mut leg: Leg) -> Outcome {
                     cleanup: Ok(()),
                 };
             }
+            () = attachment.done.closed() => return Outcome { output: Ok(Value::Null), cleanup: Ok(()) },
             () = crate::cross_user::someone_at_screen() => {}
         }
     }
+    let Ok(console) = ConsoleWatch::new(config.cross_user.is_some()) else {
+        if !*leg.cancelled.borrow() {
+            leg.metadata.console_changed();
+        }
+        return Outcome::failed(Ok(()));
+    };
+    let console = Arc::new(console);
     let mut helper = match Helper::start(&config, &mut leg.cancelled).await {
         Ok(helper) => helper,
-        Err(error) => return Outcome::failed(error.cleanup()),
+        Err(error) => {
+            if !*leg.cancelled.borrow() && !console.current() {
+                leg.metadata.console_changed();
+            }
+            return Outcome::failed(error.cleanup());
+        }
     };
     // A session first shown for one person never shows another's screen: a
     // leg whose helper runs for someone else ends the session before `Start`.
-    if !leg.metadata.bind_console(helper.console_uid()) {
+    if !*leg.cancelled.borrow()
+        && (!console.current() || !leg.metadata.bind_console(helper.console_uid()))
+    {
+        leg.metadata.console_changed();
+        leg.incoming.close();
+        attachment.lane.retire();
         return Outcome::failed(helper.stop().await.map_err(|_| PluginError::Rejected));
     }
+    let mut attachment = Some(attachment);
     let result = async {
+        let lane = attachment.as_mut().ok_or(PluginError::Rejected)?;
+        if lane.done.is_closed() || *leg.cancelled.borrow() {
+            return Ok(());
+        }
         let start = leg
             .metadata
             .start
@@ -174,9 +356,11 @@ pub(super) async fn run(config: Config, mut leg: Leg) -> Outcome {
             .map_err(|_| PluginError::Rejected)?
             .clone();
         let opening = serde_json::to_vec(&start).map_err(|_| PluginError::Rejected)?;
-        let started: std::io::Result<()> = tokio::select! { biased;
-            _ = leg.cancelled.changed() => Ok(()),
-            result = async {
+        let started: Option<std::io::Result<()>> = tokio::select! { biased;
+            _ = leg.cancelled.changed() => return Ok(()),
+            () = console.changed() => return Err(PluginError::Rejected),
+            () = lane.done.closed() => return Ok(()),
+            result = console.while_current(async {
                 let (kind, body) = tokio::time::timeout(CONTROL_TIMEOUT, async {
                     helper.send(Kind::Start, &opening).await?;
                     helper.receive().await
@@ -189,18 +373,33 @@ pub(super) async fn run(config: Config, mut leg: Leg) -> Outcome {
                     return Err(std::io::ErrorKind::PermissionDenied.into());
                 }
                 Ok(())
-            } => result,
+            }) => result,
         };
-        started.map_err(|_| PluginError::Rejected)?;
-        if *leg.cancelled.borrow() {
-            Ok(())
-        } else {
-            pump(&mut helper, &mut leg).await
-        }
+        started
+            .ok_or(PluginError::Rejected)?
+            .map_err(|_| PluginError::Rejected)?;
+        serve_attachments(&mut helper, &mut leg, &mut attachment, &console).await
     }
     .await;
-    let cancelled = *leg.cancelled.borrow();
+    leg.incoming.close();
+    if let Some(lane) = &attachment {
+        lane.lane.retire();
+    }
+    if !*leg.cancelled.borrow() && !console.current() {
+        leg.metadata.console_changed();
+    }
     let cleanup = helper.stop().await.map_err(|_| PluginError::Rejected);
+    let cancelled = *leg.cancelled.borrow();
+    if !cancelled && !console.current() {
+        leg.metadata.console_changed();
+    }
+    if let Some(attachment) = attachment {
+        attachment.finish(if cleanup.is_ok() && (cancelled || result.is_ok()) {
+            Ok(())
+        } else {
+            Err(())
+        });
+    }
     Outcome {
         output: if cancelled {
             Ok(Value::Null)
@@ -211,92 +410,346 @@ pub(super) async fn run(config: Config, mut leg: Leg) -> Outcome {
     }
 }
 
-/// The main loop once the helper is capturing; see the module docs.
-///
-/// At most 64 commands may await replies at a time. It fails if a reply is
-/// overdue, arrives out of order, or is an error, if the helper sends something
-/// unexpected, or if the video sender fails. It returns `Ok` when cancelled or
-/// when the request channel closes. On the way out the lane is retired and the
-/// video sender is stopped.
-async fn pump(helper: &mut Helper, leg: &mut Leg) -> Result<(), PluginError> {
-    let (send, receive) = pending_video();
-    let lane = leg.lane.clone();
+/// Runs the relay lanes in order without restarting the native capture.
+async fn serve_attachments(
+    helper: &mut Helper,
+    leg: &mut Capture,
+    attachment: &mut Option<Attachment>,
+    console: &Arc<ConsoleWatch>,
+) -> Result<(), PluginError> {
+    let mut pending = VecDeque::new();
+    let mut deadline = None;
+    loop {
+        let lane = attachment.as_mut().ok_or(PluginError::Rejected)?;
+        if *leg.cancelled.borrow() || !console.current() {
+            return Ok(());
+        }
+        let accepted = tokio::select! { biased;
+            _ = leg.cancelled.changed() => return Ok(()),
+            () = console.changed() => return Ok(()),
+            () = wait_for_deadline(deadline) => return Ok(()),
+            () = lane.done.closed() => false,
+            result = console.while_current(Attachment::accept(lane.lane.as_ref(), &lane.id)) => {
+                matches!(result, Some(Ok(())))
+            },
+        };
+        let delivered = if accepted {
+            let LaneEnd::Lost { delivered } =
+                pump(helper, leg, lane, &mut pending, deadline, console).await?
+            else {
+                return Ok(());
+            };
+            delivered
+        } else {
+            lane.lane.retire();
+            false
+        };
+        let expires = deadline
+            .filter(|_| !delivered)
+            .unwrap_or_else(|| tokio::time::Instant::now() + REATTACH_GRACE);
+        deadline = Some(expires);
+        if !matches!(
+            detached(helper, leg, &mut pending, expires, false, console).await?,
+            Detached::Ready
+        ) {
+            return Ok(());
+        }
+        // Turn off the indicator and release held keys and buttons. Its reply
+        // also fences input and size changes already sent on the old lane.
+        forward(
+            helper,
+            &mut pending,
+            Kind::Control,
+            br#"{"active":false}"#,
+            None,
+            console,
+        )
+        .await?;
+        forward(
+            helper,
+            &mut pending,
+            Kind::Viewer,
+            br#"{"active":false}"#,
+            None,
+            console,
+        )
+        .await?;
+        if !matches!(
+            detached(helper, leg, &mut pending, expires, false, console).await?,
+            Detached::Ready
+        ) {
+            return Ok(());
+        }
+        attachment
+            .take()
+            .ok_or(PluginError::Rejected)?
+            .finish(Err(()));
+        let Detached::Attached(next) =
+            detached(helper, leg, &mut pending, expires, true, console).await?
+        else {
+            return Ok(());
+        };
+        *attachment = Some(next);
+        forward(
+            helper,
+            &mut pending,
+            Kind::Viewer,
+            br#"{"active":true}"#,
+            None,
+            console,
+        )
+        .await?;
+        if !matches!(
+            detached(helper, leg, &mut pending, expires, false, console).await?,
+            Detached::Ready
+        ) {
+            return Ok(());
+        }
+        // No delta from the detached interval can be decoded on the replacement lane.
+        forward(helper, &mut pending, Kind::Keyframe, b"{}", None, console).await?;
+    }
+}
+
+/// The outcome of waiting without an active relay sender.
+enum Detached {
+    /// All old commands, including release, have been acknowledged.
+    Ready,
+    /// The replacement lane can start.
+    Attached(Attachment),
+    /// Explicit stop or no replacement arrived in time.
+    Ended,
+}
+
+/// Drains native video while detached. The companion retains pixels and can
+/// produce a keyframe even when nothing on the screen has changed.
+async fn detached(
+    helper: &mut Helper,
+    leg: &mut Capture,
+    pending: &mut VecDeque<Pending>,
+    deadline: tokio::time::Instant,
+    wait_for_lane: bool,
+    console: &ConsoleWatch,
+) -> Result<Detached, PluginError> {
+    loop {
+        if *leg.cancelled.borrow() || !console.current() || Instant::now() >= deadline {
+            return Ok(Detached::Ended);
+        }
+        if !wait_for_lane && pending.is_empty() {
+            return Ok(Detached::Ready);
+        }
+        tokio::select! { biased;
+            _ = leg.cancelled.changed() => return Ok(Detached::Ended),
+            () = console.changed() => return Ok(Detached::Ended),
+            () = reply_deadline(pending) => return Err(PluginError::Rejected),
+            () = tokio::time::sleep_until(deadline) => return Ok(Detached::Ended),
+            incoming = leg.incoming.recv(), if wait_for_lane => {
+                match incoming {
+                    Some(next) if next.done.is_closed() => next.finish(Err(())),
+                    Some(next) => return Ok(Detached::Attached(next)),
+                    None => return Ok(Detached::Ended),
+                }
+            }
+            Some(request) = leg.requests.recv(), if wait_for_lane && pending.len() < 64 => {
+                forward(helper, pending, request.kind, b"{}", request.reply, console).await?;
+            }
+            message = helper.receive() => {
+                let (kind, body) = message.map_err(|_| PluginError::Rejected)?;
+                if kind != Kind::Video {
+                    console.with_current(|| receive_reply(&leg.metadata, pending, kind, &body))
+                        .ok_or(PluginError::Rejected)??;
+                }
+            }
+        }
+    }
+}
+
+/// Sends a command within the earlier of its own budget or the oldest
+/// unanswered command's deadline.
+async fn forward(
+    helper: &mut Helper,
+    pending: &mut VecDeque<Pending>,
+    kind: Kind,
+    body: &[u8],
+    reply: Option<oneshot::Sender<Result<Value, PluginError>>>,
+    console: &ConsoleWatch,
+) -> Result<(), PluginError> {
+    let deadline = tokio::time::Instant::now() + CONTROL_TIMEOUT;
+    let send_deadline = pending
+        .front()
+        .map_or(deadline, |response| response.deadline.min(deadline));
+    console
+        .while_current(tokio::time::timeout_at(
+            send_deadline,
+            helper.send(kind, body),
+        ))
+        .await
+        .ok_or(PluginError::Rejected)?
+        .map_err(|_| PluginError::Rejected)?
+        .map_err(|_| PluginError::Rejected)?;
+    pending.push_back(Pending {
+        deadline,
+        expected: reply_kind(kind),
+        viewer: if kind == Kind::Viewer {
+            Some(
+                serde_json::from_slice::<protocol::Activity>(body)
+                    .map_err(|_| PluginError::Rejected)?
+                    .active,
+            )
+        } else {
+            None
+        },
+        reply,
+    });
+    Ok(())
+}
+
+/// Resolves a solicited native reply, or records a terminal native failure.
+fn receive_reply(
+    metadata: &Metadata,
+    pending: &mut VecDeque<Pending>,
+    kind: Kind,
+    body: &[u8],
+) -> Result<(), PluginError> {
+    if kind == Kind::Error {
+        remember_closed_window(metadata, body);
+        remember_missing_permission(metadata, body);
+        return Err(PluginError::Rejected);
+    }
+    if pending
+        .front()
+        .is_some_and(|response| response.expected == kind)
+    {
+        if kind == Kind::InputResult {
+            note_input_result(metadata, body);
+        }
+        crate::measurement::control("source_control_ack", kind);
+        let response = pending.pop_front().ok_or(PluginError::Rejected)?;
+        if let Some(expected) = response.viewer
+            && serde_json::from_slice::<Value>(body)
+                .ok()
+                .and_then(|value| value["viewer"].as_bool())
+                != Some(expected)
+        {
+            return Err(PluginError::Rejected);
+        }
+        if let Some(reply) = response.reply {
+            let value = serde_json::from_slice(body).map_err(|_| PluginError::Rejected);
+            let _ = reply.send(value);
+        }
+    } else if kind != Kind::Geometry {
+        return Err(PluginError::Rejected);
+    }
+    Ok(())
+}
+
+/// Arms no timer while the helper owes no replies.
+async fn reply_deadline(pending: &VecDeque<Pending>) {
+    wait_for_deadline(pending.front().map(|response| response.deadline)).await;
+}
+
+/// Sleeps until a deadline is set for this wait. With no deadline it never wakes.
+async fn wait_for_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// How an active relay lane ended.
+enum LaneEnd {
+    /// The capture was explicitly stopped.
+    Stopped,
+    /// The lane went away. Only delivery of a complete picture earns a fresh grace.
+    Lost { delivered: bool },
+}
+
+/// Pumps one lane. An error means the native state cannot be used again.
+async fn pump(
+    helper: &mut Helper,
+    leg: &mut Capture,
+    attachment: &mut Attachment,
+    pending: &mut VecDeque<Pending>,
+    grace: Option<tokio::time::Instant>,
+    console: &Arc<ConsoleWatch>,
+) -> Result<LaneEnd, PluginError> {
+    let (send, receive) = pending_video(grace);
+    let lane = attachment.lane.clone();
     let repair = leg.repair.clone();
     let id = leg.id;
-    let mode = leg.delivery;
-    let mut sender = tokio::spawn(async move { send_video(lane, mode, id, receive, repair).await });
-    let mut pending = VecDeque::<Pending>::new();
-    // A keyframe request for an overflowed backlog could not be queued yet.
+    let attachment_id = attachment.id;
+    let mode = attachment.delivery;
+    let sender_console = console.clone();
+    let mut sender = tokio::spawn(async move {
+        send_video(
+            lane,
+            mode,
+            id,
+            attachment_id,
+            receive,
+            repair,
+            sender_console,
+        )
+        .await
+    });
     let mut repair_owed = false;
-    // A root agent's helper runs as the person at the screen. When that person
-    // changes, the session ends for good (`gone`), whole-screen ones included.
-    let mut console = helper.console_watch();
     let result = async {
         loop {
-            if *leg.cancelled.borrow() { return Ok(()); }
+            if *leg.cancelled.borrow() || !console.current() { return Ok(true); }
             tokio::select! { biased;
-                _ = leg.cancelled.changed() => return Ok(()),
-                () = console.changed() => {
-                    leg.metadata.console_changed();
-                    return Err(PluginError::Rejected);
+                _ = leg.cancelled.changed() => return Ok(true),
+                () = console.changed() => return Ok(true),
+                () = reply_deadline(pending) => return Err(PluginError::Rejected),
+                () = wait_for_deadline(grace), if !send.waiting.delivery.delivered() => {
+                    if send.waiting.delivery.expired() {
+                        return Ok(true);
+                    }
                 }
-                // No deadline exists while video is idle and no control reply is owed.
-                () = async { match pending.front() { Some(response) => tokio::time::sleep_until(response.deadline).await, None => std::future::pending().await } } => return Err(PluginError::Rejected),
-                result = &mut sender => return result.map_err(|_| PluginError::Rejected).and_then(|result| result),
-                packet = leg.lane.receive(), if pending.len() < 64 => {
-                    let packet = packet.map_err(|()| PluginError::Rejected)?;
+                _ = &mut sender => return Ok(false),
+                () = attachment.done.closed() => return Ok(false),
+                packet = attachment.lane.receive(), if pending.len() < 64 => {
+                    let Ok(packet) = packet else { return Ok(false); };
                     let (kind, body) = command(&packet, &leg.metadata)?;
                     crate::measurement::control("source_control_receive", kind);
-                    let deadline = tokio::time::Instant::now() + CONTROL_TIMEOUT;
-                    let send_deadline = pending.front().map_or(deadline, |response| response.deadline.min(deadline));
-                    tokio::time::timeout_at(send_deadline, helper.send(kind, &body)).await.map_err(|_| PluginError::Rejected)?.map_err(|_| PluginError::Rejected)?;
+                    forward(helper, pending, kind, &body, None, console).await?;
                     crate::measurement::control("source_control_sent", kind);
-                    pending.push_back(Pending { deadline, expected: reply_kind(kind), reply: None });
                 },
                 request = leg.requests.recv(), if pending.len() < 64 => {
-                    let Some(request) = request else { return Ok(()); };
-                    let deadline = tokio::time::Instant::now() + CONTROL_TIMEOUT;
-                    let send_deadline = pending.front().map_or(deadline, |response| response.deadline.min(deadline));
-                    tokio::time::timeout_at(send_deadline, helper.send(request.kind, b"{}")).await.map_err(|_| PluginError::Rejected)?.map_err(|_| PluginError::Rejected)?;
-                    pending.push_back(Pending { deadline, expected: reply_kind(request.kind), reply: request.reply });
+                    let Some(request) = request else { return Ok(true); };
+                    forward(helper, pending, request.kind, b"{}", request.reply, console).await?;
                 },
                 message = helper.receive() => {
                     let (kind, body) = message.map_err(|_| PluginError::Rejected)?;
                     if kind == Kind::Video {
                         let video = video(&body, &leg.metadata)?;
                         crate::measurement::frame("source_helper_read", &video);
-                        // The sender fell beyond the backlog's bound: only an IDR can
-                        // follow. Ask once per overflow; retry on later sealed deltas
-                        // only while the bounded repair queue had no room.
                         let admission = send.publish(video);
                         if admission == Admission::Overflowed || (admission == Admission::Sealed && repair_owed) {
                             repair_owed = leg.repair.try_send(Control { kind: Kind::Keyframe, reply: None }).is_err();
                         }
-                    } else if kind == Kind::Error {
-                        remember_closed_window(&leg.metadata, &body);
-                        remember_missing_permission(&leg.metadata, &body);
-                        return Err(PluginError::Rejected);
+                    } else {
+                        console.with_current(|| receive_reply(&leg.metadata, pending, kind, &body))
+                            .ok_or(PluginError::Rejected)??;
                     }
-                    else if pending.front().is_some_and(|response| response.expected == kind) {
-                        if kind == Kind::InputResult {
-                            note_input_result(&leg.metadata, &body);
-                        }
-                        crate::measurement::control("source_control_ack", kind);
-                        let response = pending.pop_front().ok_or(PluginError::Rejected)?;
-                        if let Some(reply) = response.reply { let value = serde_json::from_slice(&body).map_err(|_| PluginError::Rejected); let _ = reply.send(value); }
-                    } else if kind != Kind::Geometry { return Err(PluginError::Rejected); }
                 },
             }
         }
     }.await;
     // A cancelled provider operation never detaches its video writer. Closing
     // this native lease cancels pending writes before joining the owned task.
-    leg.lane.retire();
+    attachment.lane.retire();
     if !sender.is_finished() {
         sender.abort();
         let _ = sender.await;
     }
-    result
+    result.map(|stopped| {
+        if stopped {
+            LaneEnd::Stopped
+        } else {
+            LaneEnd::Lost {
+                delivered: send.waiting.delivery.delivered(),
+            }
+        }
+    })
 }
 
 /// Keeps the companion's permanent closure result across replacement capture lanes.
@@ -448,8 +901,10 @@ async fn send_video(
     lane: Arc<dyn WireLane>,
     mode: Delivery,
     id: Uuid,
+    attachment_id: [u8; 16],
     frames: Arc<Waiting>,
     repair: mpsc::Sender<Control>,
+    console: Arc<ConsoleWatch>,
 ) -> Result<(), PluginError> {
     let datagrams = match mode {
         Delivery::Reliable => None,
@@ -498,6 +953,7 @@ async fn send_video(
                     encode_frame_into(
                         &Frame::Desktop(Message::Fragment {
                             session_id: id.as_bytes(),
+                            attachment_id: Some(&attachment_id),
                             sequence: video.sequence,
                             capture_ns: video.capture_ns,
                             keyframe: video.keyframe,
@@ -508,7 +964,23 @@ async fn send_video(
                         &mut wire,
                     )
                     .map_err(|_| ())?;
-                    datagrams.send(&wire).await?;
+                    let write = datagrams.send(&wire);
+                    if offset as usize + chunk.len() == video.bytes.len() {
+                        frames
+                            .finish_picture(&console, previous == 0, write)
+                            .await?;
+                    } else if index == 0 {
+                        // Gate admission once per picture with a direct
+                        // kernel check, even before the event wakes a waiter.
+                        console.while_current(write).await.ok_or(())??;
+                    } else {
+                        // A control write can hold the owner inside its
+                        // branch. Watch for retirement on the sender too.
+                        tokio::select! { biased;
+                            () = console.changed() => return Err(()),
+                            result = write => result?,
+                        }
+                    }
                 }
                 Ok(())
             } else {
@@ -522,7 +994,9 @@ async fn send_video(
                     &mut wire,
                 )
                 .map_err(|_| ())?;
-                lane.send(&wire).await
+                frames
+                    .finish_picture(&console, previous == 0, lane.send(&wire))
+                    .await
             }
         };
         tokio::time::timeout(ASSEMBLY_TIMEOUT, send)
@@ -677,6 +1151,134 @@ mod pacing_tests {
     use super::*;
     use infraternal_plugin_api::Operation;
 
+    /// A datagram writer that holds the middle fragment until the test releases it.
+    struct HeldDatagrams {
+        entered: mpsc::UnboundedSender<u32>,
+        release: Notify,
+    }
+
+    impl infraternal_plugin_api::streams::DatagramLane for HeldDatagrams {
+        fn receive(&self) -> Operation<'_, Result<bytes::Bytes, ()>> {
+            Box::pin(std::future::pending())
+        }
+        fn send<'a>(&'a self, packet: &'a [u8]) -> Operation<'a, Result<(), ()>> {
+            Box::pin(async move {
+                let Frame::Desktop(Message::Fragment { offset, .. }) =
+                    decode_frame(packet).unwrap().frame
+                else {
+                    panic!("expected a datagram fragment");
+                };
+                self.entered.send(offset).unwrap();
+                if offset != 0 {
+                    self.release.notified().await;
+                }
+                Ok(())
+            })
+        }
+        fn max_payload(&self) -> Option<usize> {
+            Some(1200)
+        }
+    }
+
+    /// Supplies the held datagrams to the real source sender.
+    struct DatagramTestLane(Arc<HeldDatagrams>);
+
+    impl WireLane for DatagramTestLane {
+        fn stream_id(&self) -> u32 {
+            2
+        }
+        fn receive(&self) -> Operation<'_, Result<bytes::Bytes, ()>> {
+            Box::pin(std::future::pending())
+        }
+        fn send<'a>(&'a self, _: &'a [u8]) -> Operation<'a, Result<(), ()>> {
+            Box::pin(async { Err(()) })
+        }
+        fn retire(&self) {}
+        fn datagrams(&self) -> Option<Arc<dyn infraternal_plugin_api::streams::DatagramLane>> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// Cancels a partial picture even when the owner's private write is pending.
+    #[tokio::test(start_paused = true)]
+    async fn console_retirement_cancels_middle_fragment_during_a_held_control_write() {
+        let console = Arc::new(ConsoleWatch::new(false).unwrap());
+        let control_console = console.clone();
+        let control_entered = Arc::new(Notify::new());
+        let entered = control_entered.clone();
+        let control = tokio::spawn(async move {
+            control_console
+                .while_current(async {
+                    entered.notify_one();
+                    std::future::pending::<()>().await;
+                })
+                .await
+        });
+        control_entered.notified().await;
+        let (entered, mut packets) = mpsc::unbounded_channel();
+        let lane = Arc::new(DatagramTestLane(Arc::new(HeldDatagrams {
+            entered,
+            release: Notify::new(),
+        })));
+        let (repair, _repairs) = mpsc::channel(1);
+        let (publisher, receive) = pending_video(None);
+        let mut picture = frame(1);
+        picture.bytes = bytes::Bytes::from(vec![1; 3 * crate::datagram::FRAGMENT_BYTES]);
+        publisher.publish(picture);
+        let sending = tokio::spawn(send_video(
+            lane,
+            Delivery::Datagram,
+            Uuid::new_v4(),
+            [8; 16],
+            receive,
+            repair,
+            console.clone(),
+        ));
+        assert_eq!(packets.recv().await, Some(0));
+        assert_eq!(packets.recv().await, Some(1024));
+        console.revoke();
+        let result = tokio::time::timeout(std::time::Duration::from_millis(20), sending).await;
+        assert!(!control.is_finished());
+        control.abort();
+        let _ = control.await;
+        assert!(result.unwrap().unwrap().is_err());
+        assert!(packets.try_recv().is_err());
+    }
+
+    /// An early complete write counts even if the owner only checks at expiry.
+    #[tokio::test(start_paused = true)]
+    async fn early_source_completion_survives_late_owner_check() {
+        let delay = std::time::Duration::from_millis(10);
+        let boundary = DeliveryBoundary::new(Some(Instant::now() + delay));
+        boundary
+            .finish_write(std::future::ready(Ok(())))
+            .await
+            .unwrap();
+        tokio::time::advance(delay).await;
+        assert!(!boundary.expired());
+        assert!(boundary.delivered());
+    }
+
+    /// A pending source write leaves expiry free to close the attachment.
+    #[tokio::test(start_paused = true)]
+    async fn first_picture_tied_with_grace_expiry_loses() {
+        let delay = std::time::Duration::from_millis(10);
+        let boundary = DeliveryBoundary::new(Some(Instant::now() + delay));
+        let write = boundary.finish_write(async {
+            // sleep: paused time makes write completion tie the grace deadline.
+            tokio::time::sleep(delay).await;
+            Ok(())
+        });
+        let owner = async {
+            // sleep: observe owner expiry at the same paused instant as the write.
+            tokio::time::sleep(delay).await;
+            assert!(boundary.expired());
+        };
+        let (result, ()) = tokio::join!(write, owner);
+        assert_eq!(result, Err(()));
+        assert!(!boundary.delivered());
+    }
+
     // The admitted writer is paused after its first packet, so later frames
     // compete for exactly the production pending slot without scheduler sleeps.
     struct PausedLane {
@@ -725,13 +1327,15 @@ mod pacing_tests {
         });
         lane.release.notify_one();
         let (repair, _repairs) = mpsc::channel(1);
-        let (publisher, receive) = pending_video();
+        let (publisher, receive) = pending_video(None);
         let writing = tokio::spawn(send_video(
             lane,
             Delivery::Reliable,
             Uuid::new_v4(),
+            [8; 16],
             receive,
             repair,
+            Arc::new(ConsoleWatch::new(false).unwrap()),
         ));
         publisher.publish(frame(1));
         for sequence in 2..=6 {
@@ -762,13 +1366,15 @@ mod pacing_tests {
             release: tokio::sync::Notify::new(),
         });
         let (repair, _repairs) = mpsc::channel(1);
-        let (publisher, receive) = pending_video();
+        let (publisher, receive) = pending_video(None);
         let writing = tokio::spawn(send_video(
             lane.clone(),
             Delivery::Reliable,
             Uuid::new_v4(),
+            [8; 16],
             receive,
             repair,
+            Arc::new(ConsoleWatch::new(false).unwrap()),
         ));
         publisher.publish(frame(1));
         assert_eq!(packets.recv().await, Some(1));
@@ -791,13 +1397,15 @@ mod pacing_tests {
             release: tokio::sync::Notify::new(),
         });
         let (repair, mut repairs) = mpsc::channel(1);
-        let (publisher, receive) = pending_video();
+        let (publisher, receive) = pending_video(None);
         let writing = tokio::spawn(send_video(
             lane.clone(),
             Delivery::Reliable,
             Uuid::new_v4(),
+            [8; 16],
             receive,
             repair,
+            Arc::new(ConsoleWatch::new(false).unwrap()),
         ));
         publisher.publish(frame(1));
         assert_eq!(packets.recv().await, Some(1));
@@ -829,13 +1437,15 @@ mod pacing_tests {
             release: tokio::sync::Notify::new(),
         });
         let (repair, _repairs) = mpsc::channel(1);
-        let (publisher, receive) = pending_video();
+        let (publisher, receive) = pending_video(None);
         let writing = tokio::spawn(send_video(
             lane.clone(),
             Delivery::Reliable,
             Uuid::new_v4(),
+            [8; 16],
             receive,
             repair,
+            Arc::new(ConsoleWatch::new(false).unwrap()),
         ));
         publisher.publish(frame(1));
         assert_eq!(packets.recv().await, Some(1));

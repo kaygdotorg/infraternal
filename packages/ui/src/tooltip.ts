@@ -80,6 +80,12 @@ const STYLE = `
 .ui-confirm-tip-text { display: grid; gap: 0.1875rem; }
 .ui-confirm-tip-message { margin: 0; color: var(--fg); font: 500 var(--text-body)/1.45 var(--font-ui, "Geist Mono", ui-monospace, monospace); letter-spacing: 0; }
 .ui-confirm-tip-detail { margin: 0; white-space: pre-line; overflow-wrap: anywhere; color: var(--fg-2); font: 450 var(--text-secondary)/1.5 var(--font-ui, "Geist Mono", ui-monospace, monospace); letter-spacing: 0; }
+/* Keep the shell dimensions fixed before and after the first impact rows arrive. */
+.ui-confirm-tip[data-paged] { width: min(21.25rem, calc(100vw - 1.5rem)); }
+.ui-confirm-tip[data-paged] .ui-confirm-tip-detail { block-size: min(35dvh, 14rem); overflow: auto; overscroll-behavior: contain; }
+.ui-confirm-tip .ui-confirm-more { margin-inline-end: auto; width: auto; height: auto; min-height: var(--ui-hit-min, 2rem); padding-inline: 0.5rem;
+  font: inherit; }
+.ui-confirm-tip .ui-confirm-more[hidden] { display: none; }
 .ui-confirm-tip-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.375rem; }
 :is(.ui-confirm-tip, .ui-confirm-bar) button { display: inline-grid; width: 1.75rem; height: 1.75rem; place-items: center; padding: 0; border: 0; border-radius: var(--r-pill); background: transparent;
   color: var(--fg-2); cursor: pointer;
@@ -146,7 +152,14 @@ function build() {
   document.fonts?.addEventListener("loadingdone", () => { if (shown && current) place(current, false); });
 }
 
-/** What a trigger-anchored confirmation says and does: its title and effect lines, the two actions, and where focus goes afterwards. */
+/** One page of the impact a person reads before confirming. */
+export interface ConfirmTipPage {
+  summary?: string;
+  effect: string;
+  next?: () => Promise<ConfirmTipPage>;
+}
+
+/** Content, actions and focus behavior of a shared confirmation. */
 export interface ConfirmTipOptions {
   /**
    * The shape every confirmation uses (TASTE: messages say what happens, in plain words):
@@ -168,6 +181,8 @@ export interface ConfirmTipOptions {
   /** The same two lines with entity chips in them (`entityText`); they replace `title` and `effect` on screen, which stay the plain text. */
   titleNode?: Node;
   effectNode?: Node;
+  /** Impact details for an optional paged review. */
+  page?: ConfirmTipPage;
   confirmLabel: string;
   /**
    * Tone of the confirming button: omit for the default primary fill, or `"danger"` for a destructive removal
@@ -190,6 +205,8 @@ export interface ConfirmTipOptions {
   secondary?: { label: string; onSelect(): void };
   onConfirm(): void;
   onCancel?(): void;
+  /** Settle work tied to this card when another confirmation takes its place. */
+  onReplace?(): void;
   /**
    * Where focus goes when a centred card (no anchor) is dismissed with Escape or "Keep". An anchored card hands focus back to its
    * trigger; a centred one has none, so the caller that knows where the person was (the terminal the palette was opened from) says so.
@@ -207,7 +224,8 @@ const MAX_BUTTON_LABEL = 28;
 /** A button label as drawn: whole when short, cut with an ellipsis past `MAX_BUTTON_LABEL`. */
 function capLabel(label: string): string { return label.length > MAX_BUTTON_LABEL ? `${label.slice(0, MAX_BUTTON_LABEL - 1)}…` : label; }
 
-let activeConfirmTip: ConfirmTipController | undefined;
+/** Currently mounted confirmation tooltip and its replacement callback, if any. */
+let activeConfirmTip: { controller: ConfirmTipController; onReplace: (() => void) | undefined } | undefined;
 let confirmTipSerial = 0;
 
 /** Mounts a single reusable, trigger-anchored confirmation for a reversible choice. */
@@ -218,7 +236,9 @@ export function mountConfirmTip(anchorOrNull: HTMLElement | null, options: Confi
   // A centred question has no trigger to hand focus back to, so it returns to whatever held focus when it opened (the
   // terminal the palette was opened from): without this, Escape would drop focus to the page body.
   const previouslyFocused = centred && document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
-  activeConfirmTip?.close(false);
+  const replaced = activeConfirmTip;
+  replaced?.controller.close(false);
+  replaced?.onReplace?.();
   buildStyleOnly();
 
   const tip = document.createElement("div");
@@ -239,13 +259,16 @@ export function mountConfirmTip(anchorOrNull: HTMLElement | null, options: Confi
   tip.setAttribute("aria-labelledby", message.id);
   if (options.titleNode) message.append(options.titleNode); else message.textContent = options.title ?? options.message ?? "";
   text.append(message);
-  const effectText = options.effect ?? options.detail;
-  if (effectText || options.effectNode) {
-    const detail = document.createElement("p");
+  let page = options.page;
+  const deferRows = Boolean(page?.next);
+  const effectText = (deferRows ? page?.summary : page?.effect) ?? options.effect ?? options.detail;
+  const pageText = (value: ConfirmTipPage): string => value.summary ? `${value.summary}\n\n${value.effect}` : value.effect;
+  const detail = document.createElement("p");
+  if (page || effectText || options.effectNode) {
     detail.className = "ui-confirm-tip-detail";
     detail.id = `${tip.id}-effect`;
     tip.setAttribute("aria-describedby", detail.id);
-    if (options.effectNode) detail.append(options.effectNode); else detail.textContent = effectText!;
+    if (options.effectNode) detail.append(options.effectNode); else detail.textContent = effectText ?? "";
     text.append(detail);
   }
 
@@ -261,7 +284,7 @@ export function mountConfirmTip(anchorOrNull: HTMLElement | null, options: Confi
   if (options.named) { cancel.querySelector("span")!.textContent = capLabel(options.cancelLabel); tip.dataset.named = ""; }
   const confirm = document.createElement("button");
   confirm.type = "button";
-  confirm.disabled = options.confirmDisabled ?? false;
+  confirm.disabled = Boolean(options.confirmDisabled || deferRows);
   confirm.className = "ui-confirm-yes";
   if (options.tone === "danger") confirm.dataset.tone = "danger";
   confirm.setAttribute("aria-label", options.confirmLabel);
@@ -277,6 +300,43 @@ export function mountConfirmTip(anchorOrNull: HTMLElement | null, options: Confi
     alt.addEventListener("click", () => { instance.close(false); options.secondary!.onSelect(); });
     actions.append(alt);
   }
+  let pageButton: HTMLButtonElement | undefined;
+  if (page?.next) {
+    tip.dataset.paged = "";
+    detail.tabIndex = 0;
+    detail.setAttribute("aria-live", "polite");
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "ui-confirm-more";
+    more.disabled = deferRows;
+    pageButton = more;
+    more.textContent = "Show more";
+    more.addEventListener("click", async () => {
+      const next = page?.next;
+      if (!next || more.disabled) return;
+      more.disabled = true;
+      more.textContent = "Loading…";
+      try {
+        const loaded = await next();
+        if (closing) return;
+        page = loaded;
+        detail.textContent = pageText(loaded);
+        detail.scrollTop = 0;
+        more.hidden = !loaded.next;
+        more.textContent = "Show more";
+        confirm.disabled = Boolean(options.confirmDisabled);
+        place();
+        more.disabled = false;
+        (loaded.next ? more : confirm).focus({ preventScroll: true });
+      } catch {
+        if (closing) return;
+        more.textContent = "Try again";
+      } finally {
+        more.disabled = false;
+      }
+    });
+    actions.append(more);
+  }
   actions.append(cancel, confirm);
   tip.append(arrow, text, actions);
   document.body.append(tip);
@@ -286,6 +346,7 @@ export function mountConfirmTip(anchorOrNull: HTMLElement | null, options: Confi
   tip.hidden = false;
 
   let closing = false;
+  let lastAnchorRect: DOMRect | undefined;
   let controller: ConfirmTipController | undefined;
   const place = (): void => {
     if (tip.hidden) return;
@@ -325,7 +386,10 @@ export function mountConfirmTip(anchorOrNull: HTMLElement | null, options: Confi
       tip.dataset.side = "center";
       return;
     }
-    const anchorRect = anchor.getBoundingClientRect();
+    // A point trigger may be a short-lived element. Keep its position
+    // when a later page changes this dialog's height.
+    const anchorRect = anchor.isConnected || !lastAnchorRect ? anchor.getBoundingClientRect() : lastAnchorRect;
+    lastAnchorRect = anchorRect;
     const minX = box.left, maxX = box.right - width;
     const minY = box.top, maxY = box.bottom - height;
     const left = Math.max(minX, Math.min(maxX, anchorRect.left + anchorRect.width / 2 - width / 2));
@@ -351,11 +415,15 @@ export function mountConfirmTip(anchorOrNull: HTMLElement | null, options: Confi
     controller?.close(false);
     options.onCancel?.();
   };
+  const onScroll = (event: Event): void => {
+    if (event.target instanceof Node && tip.contains(event.target)) return;
+    place();
+  };
   const cleanup = (): void => {
     document.removeEventListener("keydown", onKeyDown, true);
     document.removeEventListener("pointerdown", onOutside, true);
     window.removeEventListener("resize", place);
-    window.removeEventListener("scroll", place, true);
+    window.removeEventListener("scroll", onScroll, true);
   };
   const instance: ConfirmTipController = {
     close(restoreFocus = true) {
@@ -370,26 +438,34 @@ export function mountConfirmTip(anchorOrNull: HTMLElement | null, options: Confi
         if (centred && options.returnFocus) options.returnFocus();
         else { const returnTo = centred ? previouslyFocused : anchor; if (returnTo?.isConnected) returnTo.focus({ preventScroll: true }); }
       }
-      if (activeConfirmTip === controller) activeConfirmTip = undefined;
+      if (activeConfirmTip?.controller === controller) activeConfirmTip = undefined;
       window.setTimeout(() => { tip.remove(); }, 190);
     },
   };
   controller = instance;
-  activeConfirmTip = instance;
+  activeConfirmTip = { controller: instance, onReplace: options.onReplace };
 
   cancel.addEventListener("click", () => { instance.close(true); options.onCancel?.(); });
   confirm.addEventListener("click", () => { instance.close(false); options.onConfirm(); });
   document.addEventListener("keydown", onKeyDown, true);
   document.addEventListener("pointerdown", onOutside, true);
   window.addEventListener("resize", place);
-  window.addEventListener("scroll", place, true);
-  place();
+  window.addEventListener("scroll", onScroll, true);
+  if (!deferRows) place();
   requestAnimationFrame(() => {
     if (closing || !tip.isConnected) return;
-    // Opened with a key (palette, then Enter on a row that asks): the question appears whole. Read here, where it flips (#427).
+    if (deferRows) place();
+    // Opened with a key (palette, then Enter on a row that asks): the question appears whole.
     markMotion(tip);
     tip.dataset.open = "true";
     cancel.focus({ preventScroll: true });
+    if (deferRows) requestAnimationFrame(() => {
+      if (closing || !tip.isConnected || !page) return;
+      detail.textContent = pageText(page);
+      if (pageButton) pageButton.disabled = false;
+      confirm.disabled = Boolean(options.confirmDisabled);
+      place();
+    });
   });
   return instance;
 }

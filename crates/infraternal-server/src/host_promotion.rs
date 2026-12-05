@@ -181,23 +181,18 @@ impl Promotions {
         })
     }
 
-    /// Whether the session is a host admin of a live rootless `host`, inside
-    /// its admin window. A read for probe and status only; every write
-    /// rechecks this in its own statement.
+    /// Check ownership on probe and status. The writer spends a tap for the exact try.
     async fn admin(&self, session_hash: &str, host: Uuid, now: i64) -> bool {
         sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM remote_hosts h JOIN sessions s ON s.user_id = h.owner_id \
              JOIN users u ON u.id = s.user_id WHERE h.id = ? AND h.revoked_at IS NULL \
              AND h.mode IN ('rootless', 'rootful') \
              AND s.token_hash = ? AND s.unlocked = 1 AND s.expires > ? AND u.owner = 1 \
-             AND s.fresh <= ? AND ? - s.fresh < ?)",
+             AND u.removed_at IS NULL)",
         )
         .bind(host.as_bytes().as_slice())
         .bind(session_hash)
         .bind(now)
-        .bind(now)
-        .bind(now)
-        .bind(infraternal_plugin_api::ADMIN_WINDOW_SECONDS)
         .fetch_one(&self.pool)
         .await
         .unwrap_or(false)
@@ -244,7 +239,7 @@ impl Promotions {
         host: Uuid,
         now: i64,
     ) -> Result<Value, Refused> {
-        // J569 P3-3: only a host admin inside the admin window gets past
+        // J569 P3-3: only a host admin with a live session gets past
         // here. Anyone else learns nothing about the host (not its terminals,
         // its way in or its 2-try wait), the host is not called, and no
         // activity row is written in their name. The insert rechecks this.
@@ -284,7 +279,7 @@ impl Promotions {
         let attempt = Uuid::new_v4();
         let begun = self
             .store
-            .begin_promotion(
+            .begin_live_promotion(
                 session_hash,
                 host,
                 attempt,
@@ -335,6 +330,35 @@ impl Promotions {
         }))
     }
 
+    /// Free the host after a cancelled passkey prompt, including its unused seal key.
+    pub(crate) async fn cancel(
+        &self,
+        session_hash: &str,
+        attempt: Uuid,
+        now: i64,
+    ) -> Result<(), Refused> {
+        let host = self
+            .store
+            .cancel_open_promotion(session_hash, attempt, now)
+            .await?;
+        self.drop_promotion_key(host, attempt).await;
+        Ok(())
+    }
+
+    /// Clean up an attempt created by this request if there was no ceremony to return.
+    pub(crate) async fn abort_begin(&self, host: Uuid, attempt: Uuid, now: i64) {
+        if matches!(self.store.abandon_promotion(attempt, now).await, Ok(true)) {
+            self.drop_promotion_key(host, attempt).await;
+        }
+    }
+
+    /// Ask the connected rootless infraternal agent to release only this attempt's key.
+    async fn drop_promotion_key(&self, host: Uuid, attempt: Uuid) {
+        if let Some((agent, ..)) = self.hosts.binding(host).await {
+            host_privilege::end(&agent, attempt).await;
+        }
+    }
+
     /// `finish`: forward the sealed password (none for passwordless sudo)
     /// and become root once. On success the install runs in the
     /// background; [`Self::status`] follows it.
@@ -344,12 +368,23 @@ impl Promotions {
         attempt: Uuid,
         sealed: Option<String>,
         now: i64,
+        approval: &crate::auth::PromotionApproval,
     ) -> Result<Value, Refused> {
-        // B2: the 2-try check and this try are one write.
         let reserved = self
             .store
-            .reserve_try(session_hash, attempt, sealed.is_some(), now)
+            .reserve_approved_try(session_hash, attempt, sealed.is_some(), now, approval)
             .await;
+        self.finish_claimed(reserved, attempt, sealed, now).await
+    }
+
+    /// Drive a reserved try even if the requesting HTTP connection goes away.
+    async fn finish_claimed(
+        &self,
+        reserved: Result<(Uuid, Method), PromotionError>,
+        attempt: Uuid,
+        sealed: Option<String>,
+        now: i64,
+    ) -> Result<Value, Refused> {
         let (host, method) = match reserved {
             Ok(reserved) => reserved,
             Err(PromotionError::Locked { retry_after }) => {
@@ -796,7 +831,13 @@ impl Promotions {
             mode: InstallMode::Root,
             root_consent: true,
         };
-        let install = Installation::new_pending(session.clone(), &target, host)
+        // The host checks the release signature before it runs the root program (#721).
+        let trust = self
+            .payload
+            .trust()
+            .await
+            .map_err(|_| untouched("payload"))?;
+        let install = Installation::new_pending(session.clone(), &target, host, trust)
             .map_err(|_| untouched("install"))?;
         // R4: before any step, the relay learns how to put the host back.
         if let Err(failure) = session
@@ -1117,6 +1158,15 @@ mod tests {
         /// A payload source with nothing to give; the harness never installs.
         struct NoPayload;
         impl PayloadSource for NoPayload {
+            /// This stub's programs are fixtures with no release signature.
+            fn trust(
+                &self,
+            ) -> infraternal_plugin_ssh::transport::Operation<
+                '_,
+                infraternal_plugin_ssh::release_check::HostTrust,
+            > {
+                Box::pin(async { Ok(infraternal_plugin_ssh::release_check::HostTrust::Unsigned) })
+            }
             fn get(
                 &self,
                 _architecture: Architecture,
@@ -1214,8 +1264,9 @@ mod tests {
         let request = tokio::spawn({
             let promotions = promotions.clone();
             async move {
+                let reserved = promotions.store.reserve_try("s", attempt, true, now).await;
                 promotions
-                    .finish("s", attempt, Some("sealed".into()), now)
+                    .finish_claimed(reserved, attempt, Some("sealed".into()), now)
                     .await
             }
         });

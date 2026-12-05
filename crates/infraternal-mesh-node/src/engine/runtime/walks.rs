@@ -40,7 +40,7 @@ pub async fn update_peers<H: HostNet>(
     admitted: &BTreeSet<PublicKey>,
     before: &BTreeMap<PublicKey, EngineEndpoint>,
     relayed: &BTreeMap<PublicKey, SocketAddr>,
-) -> io::Result<()> {
+) -> io::Result<BTreeSet<PublicKey>> {
     let previous = installed_by_key(applied);
     if previous.is_empty() {
         // A device without peers runs no connection: `GotaTun` opens its sockets and starts its
@@ -48,8 +48,10 @@ pub async fn update_peers<H: HostNet>(
         // first one. With no peer installed there is no session to keep, so the full re-install
         // (which resumes) is the right path here.
         let peers = peers_for_config(next, H::side_socket())?;
-        return super::replace_peers::<H>(device, peers).await;
+        super::replace_peers::<H>(device, peers).await?;
+        return Ok(BTreeSet::new());
     }
+    let mut kept = BTreeSet::new();
     let changed = changed_peers(&previous, next)
         .map(|policy| {
             let key = active_peer_key(&policy.peer);
@@ -64,16 +66,23 @@ pub async fn update_peers<H: HostNet>(
             {
                 if let Some(at) = kept_address(&policy.peer, engine, relay) {
                     active.endpoint = Some(at);
+                    kept.insert(key);
                 } else if relay.is_some() && engine.send.is_none() {
                     // Responder was reset by `prepare_handshake` while waiting for the initiator's
                     // relayed handshake; keep it endpoint-less instead of reverting to direct.
                     active.endpoint = None;
+                    kept.insert(key);
                 }
             }
             Ok(peers)
         })
         .collect::<io::Result<Vec<_>>>()?;
     let changed: Vec<WireGuardPeer> = changed.into_iter().flatten().collect();
+    let overwritten: BTreeSet<PublicKey> = changed
+        .iter()
+        .map(|peer| PublicKey(*peer.public_key.as_bytes()))
+        .filter(|key| !kept.contains(key))
+        .collect();
     let retired: Vec<X25519PublicKey> = match applied {
         Some(applied) => installed_keys(&peers_for_config(applied, H::side_socket())?)
             .difference(admitted)
@@ -82,7 +91,7 @@ pub async fn update_peers<H: HostNet>(
         None => Vec::new(),
     };
     if changed.is_empty() && retired.is_empty() {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
     device
         .write(async |device| {
@@ -92,7 +101,8 @@ pub async fn update_peers<H: HostNet>(
             }
         })
         .await
-        .map_err(|_| io::Error::other("WireGuard peers could not be updated."))
+        .map_err(|_| io::Error::other("WireGuard peers could not be updated."))?;
+    Ok(overwritten)
 }
 
 /// The installed peers of `next` that the device must rewrite: new ones, and those whose peer
@@ -158,6 +168,11 @@ fn observed(counters: &CounterMap) -> Observed {
         })
         .collect()
 }
+
+/// Initiations of one recovery round sent together.
+const ROUND_BATCH: usize = 128;
+/// The pause between two batches of a recovery round: 4,096 peers take 310 ms.
+const ROUND_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
 
 impl<H: HostNet> RuntimeState<H> {
     /// Bring the walks in line with what the device now runs, right after an apply was answered.
@@ -305,11 +320,14 @@ impl<H: HostNet> RuntimeState<H> {
     /// Reports an address inside the mesh, a peer the configuration does not install, or a
     /// device that rejected the update.
     pub(super) async fn set_endpoint(
-        &self,
+        &mut self,
         key: PublicKey,
         endpoint: SocketAddr,
         via_relay: bool,
     ) -> io::Result<()> {
+        // This write decides the peer's endpoint now; an earlier proof must not move it back.
+        #[cfg(feature = "relay")]
+        self.proofs.remove(&key);
         let address = endpoint.ip().to_canonical();
         if self.routes.contains(&address) {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -341,6 +359,63 @@ impl<H: HostNet> RuntimeState<H> {
             .write(async |device| device.add_or_update_peers(peers).await)
             .await
             .map_err(|_| io::Error::other("WireGuard peer endpoint could not be installed."))
+    }
+
+    /// Start new handshakes with the configured peers that may exchange packets, even over a
+    /// live or an expired session, after a wake or a network change (#580):
+    /// [`crate::recovery::RoundMemory::round`] picks them from `silent_since`, their last
+    /// handshakes and what `memory` holds. The initiations leave [`ROUND_BATCH`] at a time,
+    /// [`ROUND_PAUSE`] apart, so a large mesh is not one burst. Returns the number of peers
+    /// asked in this round.
+    pub(super) async fn rehandshake_configured(
+        &mut self,
+        number: u64,
+        silent_since: Option<std::time::SystemTime>,
+        memory: &mut crate::recovery::RoundMemory<PublicKey>,
+    ) -> usize {
+        let source = crate::recovery::default_source();
+        let moved = memory.moved_to(source);
+        let counters = self.counters().await.unwrap_or_default();
+        let peers = self
+            .config
+            .as_ref()
+            .into_iter()
+            .flat_map(installed_peers)
+            .map(|policy| crate::candidate_walks::active_peer_key(&policy.peer))
+            .map(|key| {
+                let last = counters
+                    .get(&key)
+                    .and_then(crate::peer_stats::Counters::handshake_at);
+                (key, last)
+            });
+        let keys: Vec<_> = memory
+            .round(
+                number,
+                silent_since,
+                moved,
+                std::time::SystemTime::now(),
+                peers,
+            )
+            .into_iter()
+            .map(|key| X25519PublicKey::from(key.0))
+            .collect();
+        let asked_count = keys.len();
+        let Some(device) = self.device.as_ref().map(Arc::clone) else {
+            return 0;
+        };
+        if keys.is_empty() {
+            return 0;
+        }
+        self.handshakes.spawn(async move {
+            for (batch, keys) in keys.chunks(ROUND_BATCH).enumerate() {
+                if batch > 0 {
+                    // sleep: spreads a large round over time.
+                    tokio::time::sleep(ROUND_PAUSE).await;
+                }
+                let _ = tokio::time::timeout(HANDSHAKE_WAIT, device.rehandshake_all(keys)).await;
+            }
+        });
+        asked_count
     }
 
     /// Send a new handshake initiation to each of `keys` at its current address now, even over a

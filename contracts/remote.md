@@ -450,26 +450,18 @@ The remote plugin declares `remote.host.remove` once. Its summary and instructio
 supply the UI label, CLI help and `infraternal skill remote.host.remove` output.
 `POST /remote/hosts/actions` returns that definition only to a live server owner.
 
-In the browser, removal is a dry run, then the removal, both inside the 15-minute
-admin window a sign-in tap opens (D333, D339). It has no passkey ceremony of its own.
-`POST /remote/hosts/remove/start` accepts `host_id` and optional `uninstall`
-(default true), under the exact same-origin session policy. It is the dry run: it
-changes nothing and returns `{review, review_expires_in: 120, action: {id, label,
-host_id, host, uninstall}}`. A bounded private registry binds the review to that
-host, uninstall choice, original session and owner, for 120 seconds. The finish
-body is `{host_id, review}`. The removal transaction rechecks the live session,
-owner, host and admin window. A foreign host UUID is refused without spending the
-review. A replay, an expired review, another session, logout, lost owner authority
-or a closed admin window is refused. Each removal is still recorded in
-`remote_host_removals`.
+Browser removal starts with a dry run and spends a passkey for the exact removal
+(D427). `POST /remote/hosts/remove/start` accepts `host_id` and optional
+`uninstall` (default true). The 120-second review binds the host, uninstall
+choice, original session and owner. The finish body is `{host_id, review}`.
+It starts the shared approval for that reviewed intent. The writer rechecks
+the live session, host, owner and proof before it commits. Each removal is
+recorded in `remote_host_removals`.
 
-With an API key (D333), `POST /v1/actions/remote.host.remove` takes `host_id` and a
-required `dry_run`. `dry_run: true` returns the review (host, label, and that the
-agent is uninstalled) and changes nothing. `dry_run: false` removes the host with no
-further passkey tap: inside one writer transaction the key is rechecked for
-`hosts:write` (J90, clock read in the transaction), its account must be the owner's
-and own the host, and the key's audit row is completed with the removal. The agent
-is always uninstalled (D334). Every call is audited.
+With an API key, `POST /v1/actions/remote.host.remove` first takes
+`dry_run: true`. The confirmed call issues the shared approval link. The
+writer rechecks the requesting key, owner and host, spends the approval,
+and completes the key's audit. Local uninstall on the machine uses D430.
 
 D28 ("dry run first") is enforced by the route for every `DryRun::Required` action.
 A successful dry run also returns `review_token` and `review_expires_in` (120 s).
@@ -499,11 +491,11 @@ transaction records the acceptance (`host_cleanup` `requested`; `retained`, the
 server-known kernel objects the host left in place), confirms the receipt,
 retires the host and deletes its bootstrap inventory. An answer that never
 arrives confirms nothing, and the next reconnect asks again. A refusal confirms
-nothing either (#715): `host_cleanup` becomes `unreachable`, the host stays
+nothing either (#715). The host stays
 listed as removal pending and is asked again until it accepts or the owner uses
 Forget (D369). A removal waiting at the click ends on a refusal too, and answers
-`pending` with `host_cleanup` `unreachable`. `requested` means the host accepted, not that its helper
-finished.
+`pending` with `host_cleanup` `refused` and the local uninstall command when
+available. `requested` means the host accepted and its helper may still be running.
 When the host was connected at the click, the removal waits up to five seconds,
 after its commit, for that transaction and then answers `removed` with the host's
 `host_cleanup` and `left` objects; otherwise it answers `pending` with the
@@ -516,11 +508,14 @@ SSH-installed service, a Mac install, or the root service `infraternal up`
 installed on Linux (#715). The `up` handler checks the committed install journal
 and the host id, and installs `infraternal-uninstall.service`: enabled at boot,
 restarted after every failure without a start limit, and run from a second link to
-the installed program (a private copy where a link cannot cross filesystems). After the reply is written the journal records the removal.
-The unit then runs the journaled removal of `infraternal uninstall --system` until
-it completes, across reboots, and removes itself last. That removal keeps nothing,
-so `infraternal uninstall --system --keep` stops and removes the unit before it
-records its own removal.
+the installed program (a private copy where a link cannot cross filesystems).
+The handler syncs the uninstall intent before returning acceptance. It keeps
+the journal locked during the reply. The unit can resume the durable request
+after the connection or the process ends.
+The unit then runs the journaled removal of `infraternal uninstall --system`
+across reboots and removes itself last. A local `--keep` records its intent under
+the journal lock before stopping the idle unit. The first recorded choice wins.
+A data-preserving removal can only be resumed with `--keep`.
 Its input contains the exact host identity and a dry-run flag; paths never come
 from the action. It revalidates the owned root, marker, launcher, unit, enable
 link and absence of an in-progress bootstrap. A generic `after_write` plugin
@@ -529,7 +524,7 @@ independent transient service. Failed or cancelled writes discard the effect.
 The helper retires owned shims and removes the installed service, launcher and
 data root. No task runs merely because the plugin is compiled in.
 
-The finish result distinguishes `requested`, `unreachable` and `retained` host
+The finish result distinguishes `pending`, `requested`, `refused`, `unreachable` and `retained` host
 cleanup. `requested` means acceptance was transmitted; it does not assert that
 host cleanup completed. An unreachable host still loses server access, and the
 response names the service, binary and data that may remain for local removal.

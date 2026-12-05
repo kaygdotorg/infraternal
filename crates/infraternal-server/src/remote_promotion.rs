@@ -214,10 +214,10 @@ const LOCKED: &str = "EXISTS(SELECT 1 FROM (SELECT count(*) AS n, MAX(COALESCE(f
 
 /// [`LOCKED`] with its placeholders replaced by SQL expressions.
 /// The `FROM ... WHERE` of a promotion begin, without the 2-try wait: who
-/// may begin (an unlocked owner session inside its admin window, for a live
+/// may begin (an unlocked owner session for a live
 /// rootless host) and what it binds to (an admissible active certificate of
 /// that host and uid). Parameters: `?4` rootless certificate, `?6` now,
-/// `?8` host, `?9` uid, `?10` session hash, `?11` admin window.
+/// `?8` host, `?9` uid, `?10` session hash.
 #[cfg(any(feature = "ssh", test))]
 const BEGIN_ALLOWED: &str = "FROM remote_hosts h JOIN sessions s ON s.user_id = h.owner_id \
      JOIN users u ON u.id = s.user_id \
@@ -225,7 +225,7 @@ const BEGIN_ALLOWED: &str = "FROM remote_hosts h JOIN sessions s ON s.user_id = 
      WHERE h.id = ?8 AND h.mode = 'rootless' AND h.execution_uid = ?9 AND h.revoked_at IS NULL \
      AND NOT EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id = h.id AND q.confirmed = 0) \
      AND s.token_hash = ?10 AND s.unlocked = 1 AND s.expires > ?6 AND u.owner = 1 \
-     AND s.fresh <= ?6 AND ?6 - s.fresh < ?11 \
+     AND u.removed_at IS NULL \
      AND c.role = 'active' AND c.execution_uid = h.execution_uid AND c.revoked_at IS NULL \
      AND c.not_before <= ?6 AND c.not_after > ?6";
 
@@ -269,12 +269,22 @@ fn unique_violation(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(db) if db.is_unique_violation())
 }
 
+/// Production deadlines use the live clock after a writer wait. Fixtures use explicit times.
+#[cfg(any(feature = "ssh", test))]
+fn promotion_now(now: i64, live_clock: bool) -> Result<i64, PromotionError> {
+    if live_clock {
+        Ok(now.max(crate::runtime::unix_seconds().map_err(|_| PromotionError::Denied)?))
+    } else {
+        Ok(now)
+    }
+}
+
 impl EnrollmentStore {
     /// Open a promotion of `host` for the session `session_hash`.
     ///
     /// SQL fragments are fixed, and every value from the caller is bound.
     /// The authority check and the insert are one statement (R7): the session
-    /// must be unlocked, inside its admin window, belong to the host's owner,
+    /// must be unlocked, belong to the host's owner,
     /// who must be the server owner (the only "host admin" until roles
     /// arrive); the host must be live and rootless; and `bound` must name an
     /// admissible active certificate of that host and uid. No message from an
@@ -285,7 +295,22 @@ impl EnrollmentStore {
     /// or an earlier one's uninstall is pending, [`PromotionError::Locked`]
     /// during the 2-try wait (told only to a caller who may begin),
     /// otherwise `Denied`.
-    #[cfg(any(feature = "ssh", test))]
+    #[cfg(feature = "ssh")]
+    pub(crate) async fn begin_live_promotion(
+        &self,
+        session_hash: &str,
+        host: Uuid,
+        attempt: Uuid,
+        method: Method,
+        bound: Bound,
+        now: i64,
+    ) -> Result<(), PromotionError> {
+        self.begin_promotion_at(session_hash, host, attempt, method, bound, now, true)
+            .await
+    }
+
+    /// Create a fixture attempt using the test's synthetic time.
+    #[cfg(test)]
     pub(crate) async fn begin_promotion(
         &self,
         session_hash: &str,
@@ -294,6 +319,22 @@ impl EnrollmentStore {
         method: Method,
         bound: Bound,
         now: i64,
+    ) -> Result<(), PromotionError> {
+        self.begin_promotion_at(session_hash, host, attempt, method, bound, now, false)
+            .await
+    }
+
+    /// Bind the attempt to the live certificate and sample time after SQLite admits the writer.
+    #[cfg(any(feature = "ssh", test))]
+    async fn begin_promotion_at(
+        &self,
+        session_hash: &str,
+        host: Uuid,
+        attempt: Uuid,
+        method: Method,
+        bound: Bound,
+        now: i64,
+        live_clock: bool,
     ) -> Result<(), PromotionError> {
         if now < 0 {
             return Err(PromotionError::Denied);
@@ -305,6 +346,8 @@ impl EnrollmentStore {
              {BEGIN_ALLOWED} AND NOT {} AND NOT {UNINSTALL_PENDING}",
             locked("h.id", "?3", "?6")
         );
+        let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.0).await?;
+        let now = promotion_now(now, live_clock)?;
         let inserted = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(attempt.as_bytes().as_slice())
             .bind(method.word())
@@ -316,9 +359,9 @@ impl EnrollmentStore {
             .bind(host.as_bytes().as_slice())
             .bind(i64::from(bound.from_uid))
             .bind(session_hash)
-            .bind(infraternal_plugin_api::ADMIN_WINDOW_SECONDS)
-            .execute(&self.0)
+            .execute(&mut *tx)
             .await;
+        tx.commit().await?;
         match inserted {
             Ok(done) if done.rows_affected() == 1 => Ok(()),
             Ok(_) => {
@@ -333,7 +376,7 @@ impl EnrollmentStore {
     /// Why [`Self::begin_promotion`]'s insert added no row, in this order:
     /// - a caller who may not begin at all is `Denied`, and learns nothing
     ///   about the host's state (J569 P3-3: before, a locked session, one
-    ///   outside its admin window or another owner was told the 2-try wait);
+    ///   expired or owned by another person was told the 2-try wait);
     /// - an earlier promotion's root install that may still be on the host
     ///   (its uninstall is pending) is `Busy` (J569 P2-2): a new handover
     ///   would revoke that successor's certificate, and its uninstall could
@@ -364,7 +407,6 @@ impl EnrollmentStore {
             .bind(host.as_bytes().as_slice())
             .bind(i64::from(bound.from_uid))
             .bind(session_hash)
-            .bind(infraternal_plugin_api::ADMIN_WINDOW_SECONDS)
             .fetch_optional(&self.0)
             .await?;
         match allowed {
@@ -406,19 +448,25 @@ impl EnrollmentStore {
         Ok(last)
     }
 
-    /// Reserve the try of `attempt` for the session that began it (B2),
-    /// still inside its admin window (J465 P3-3).
-    ///
-    /// One UPDATE moves the row from `open` to `elevating` only if the 2-try
-    /// wait doesn't apply, so a concurrent second finish of the same attempt,
-    /// or a try racing another, can't both pass. With `typed` (a password is
-    /// about to reach PAM) the try counts from this moment until
-    /// [`Self::settle_try`] says root was reached.
-    ///
-    /// # Errors
-    /// `Locked` during the wait; `Denied` for a foreign session, an expired
-    /// row, or one that isn't `open` (already used).
-    #[cfg(any(feature = "ssh", test))]
+    /// Reserve a try only for the approver of this exact attempt, before PAM accepts a password.
+    #[cfg(feature = "ssh")]
+    pub(crate) async fn reserve_approved_try(
+        &self,
+        session_hash: &str,
+        attempt: Uuid,
+        typed: bool,
+        now: i64,
+        approval: &crate::auth::PromotionApproval,
+    ) -> Result<(Uuid, Method), PromotionError> {
+        if approval.attempt() != attempt {
+            return Err(PromotionError::Denied);
+        }
+        self.reserve_try_at(session_hash, attempt, typed, now, Some(approval.passkey()))
+            .await
+    }
+
+    /// Reserve a lower-level fixture try using synthetic time.
+    #[cfg(test)]
     pub(crate) async fn reserve_try(
         &self,
         session_hash: &str,
@@ -426,12 +474,29 @@ impl EnrollmentStore {
         typed: bool,
         now: i64,
     ) -> Result<(Uuid, Method), PromotionError> {
+        self.reserve_try_at(session_hash, attempt, typed, now, None)
+            .await
+    }
+
+    /// Keep the attempt, live owner, certificate and two-try limit in the same writer.
+    #[cfg(any(feature = "ssh", test))]
+    async fn reserve_try_at(
+        &self,
+        session_hash: &str,
+        attempt: Uuid,
+        typed: bool,
+        now: i64,
+        approval: Option<&crate::auth::VerifiedPasskey>,
+    ) -> Result<(Uuid, Method), PromotionError> {
         let sql = format!(
             "UPDATE remote_host_promotions SET state = 'elevating', tried = ?1 \
              WHERE attempt = ?2 AND state = 'open' AND expires_at > ?3 \
-             AND EXISTS(SELECT 1 FROM sessions s WHERE s.token_hash = ?4 \
-                 AND s.user_id = remote_host_promotions.person AND s.unlocked = 1 AND s.expires > ?3 \
-                 AND s.fresh <= ?3 AND ?3 - s.fresh < ?5) \
+             AND EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
+                 WHERE s.token_hash = ?4 AND s.user_id = remote_host_promotions.person \
+                 AND s.unlocked = 1 AND s.expires > ?3 AND u.owner=1 AND u.removed_at IS NULL) \
+             AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.fingerprint=from_fingerprint \
+                 AND c.host_id=remote_host_promotions.host_id AND c.revoked_at IS NULL \
+                 AND c.role='active' AND c.not_before<=?3 AND c.not_after>?3) \
              AND NOT {} \
              RETURNING host_id, method",
             locked(
@@ -440,14 +505,44 @@ impl EnrollmentStore {
                 "?3"
             )
         );
+        let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.0).await?;
+        let now = promotion_now(now, approval.is_some())?;
+        if let Some(approval) = approval {
+            let can_spend: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM remote_host_promotions p
+                  JOIN passkeys k ON k.user_id=p.person
+                  WHERE p.attempt=? AND p.person=? AND k.id=?)",
+            )
+            .bind(attempt.as_bytes().as_slice())
+            .bind(approval.user())
+            .bind(approval.credential())
+            .fetch_one(&mut *tx)
+            .await?;
+            if !can_spend || approval.expires() <= now {
+                return Err(PromotionError::Denied);
+            }
+        }
         let row: Option<(Vec<u8>, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(i64::from(typed))
             .bind(attempt.as_bytes().as_slice())
             .bind(now)
             .bind(session_hash)
-            .bind(infraternal_plugin_api::ADMIN_WINDOW_SECONDS)
-            .fetch_optional(&self.0)
+            .fetch_optional(&mut *tx)
             .await?;
+        if row.is_some()
+            && let Some(approval) = approval
+        {
+            sqlx::query(
+                "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
+                VALUES (?,'privilege.promote',?,0,?,'{}')",
+            )
+            .bind(approval.user())
+            .bind(attempt.to_string())
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         if let Some((host, method)) = row {
             let host = Uuid::from_slice(&host).map_err(|_| PromotionError::Denied)?;
             return Ok((host, parse_method(&method)?));
@@ -781,6 +876,33 @@ impl EnrollmentStore {
         self.2.publish();
         self.publish_revoked_authority().await;
         Ok(HandedOver { host, from_uid })
+    }
+
+    /// End an unused attempt only while its owner still has an unlocked session.
+    /// A finish that already reserved the password try wins and cannot be cancelled here.
+    #[cfg(feature = "ssh")]
+    pub(crate) async fn cancel_open_promotion(
+        &self,
+        session_hash: &str,
+        attempt: Uuid,
+        now: i64,
+    ) -> Result<Uuid, PromotionError> {
+        let host: Vec<u8> = sqlx::query_scalar(
+            "UPDATE remote_host_promotions AS promotion
+             SET state='abandoned', ended_at=MAX(?1,unixepoch())
+             WHERE attempt=?2 AND state='open'
+             AND EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id
+                 WHERE s.token_hash=?3 AND s.user_id=promotion.person AND s.unlocked=1
+                 AND s.expires>MAX(?1,unixepoch()) AND u.owner=1 AND u.removed_at IS NULL)
+             RETURNING host_id",
+        )
+        .bind(now)
+        .bind(attempt.as_bytes().as_slice())
+        .bind(session_hash)
+        .fetch_optional(&self.0)
+        .await?
+        .ok_or(PromotionError::Denied)?;
+        Uuid::from_slice(&host).map_err(|_| PromotionError::Denied)
     }
 
     /// Give up on a live promotion: one write that bars its handover forever,

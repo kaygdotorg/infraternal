@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = ["server", "mesh-dns"]
 server = ["dep:uuid", "dep:tracing", "dep:url", "dep:nix", "dep:libc"]
-ee = ["infraternal-mesh-node/ee"]
+credential-proxy = ["infraternal-plugin-secrets/credential-proxy"]
 # Diagnostic stage logging is removable and never enabled by a shipping role.
 cutoff-measure = ["nix?/time"]
 agent = [
@@ -31,16 +31,19 @@ test-support = ["agent", "infraternal-plugin-relay?/test-support", "infraternal-
 mesh-dns = ["dep:hickory-proto", "dep:url", "infraternal-mesh-node/mesh-dns"]
 
 [dependencies]
+base64.workspace = true
 infraternal-mesh-node = { version = "0.1.0", path = "../../infraternal-mesh-node" }
-infraternal-plugin-api = { workspace = true, features = ["socket-host"] }
+infraternal-plugin-api = { workspace = true, features = ["socket-host", "native-wire"] }
 infraternal-protocol.workspace = true
 infraternal-mesh = { version = "0.1.0", path = "../../infraternal-mesh" }
 infraternal-linux-tun = { version = "0.1.0", path = "../../infraternal-linux-tun", optional = true }
+infraternal-plugin-secrets = { version = "0.1.0", path = "../secrets", optional = true }
 infraternal-plugin-relay = { version = "0.1.0", path = "../relay", optional = true }
 bytes.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 sqlx.workspace = true
 tracing = { workspace = true, optional = true }
@@ -167,3 +170,8 @@ required-features = ["relay", "test-support"]
 [[example]]
 name = "relay_echo"
 required-features = ["relay", "test-support"]
+
+# Run next to the old server before enabling additive rules. Opens SQLite read-only.
+[[example]]
+name = "narrowed_pairs"
+required-features = ["server"]

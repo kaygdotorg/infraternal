@@ -13,6 +13,8 @@ use infraternal_mesh_node::node_actions::{
 #[cfg(all(test, target_os = "linux"))]
 use infraternal_mesh_node::node_actions::{Cursor, parse};
 use infraternal_plugin_api::{ActionDef, AgentPlugin, PluginDescriptor, PluginError};
+#[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+use infraternal_plugin_secrets::proxy_policy::AssignmentTransfer;
 use serde_json::json;
 use std::sync::{
     Arc, Mutex,
@@ -22,6 +24,26 @@ use std::sync::{
 #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
 #[path = "node_relays.rs"]
 mod relays;
+/// Registers server host names that host split DNS must never capture (#580).
+#[cfg(all(feature = "mesh-dns", any(target_os = "linux", target_os = "macos")))]
+pub use crate::dns_integration::set_protected_server_hosts as set_protected_dns_server_hosts;
+
+/// Preloads saved relay host names from `path` into the host split-DNS protection set (#580).
+///
+/// Call this before `Node::restore` on startup (notably on macOS, where `Node::restore` brings
+/// up the tunnel and configures host DNS before `MeshNodePlugin::from_node_at` attaches the
+/// relay manager).
+#[cfg(all(
+    feature = "mesh-dns",
+    feature = "relay",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub fn load_protected_dns_relay_hosts(path: &std::path::Path) {
+    let saved = crate::relay_list::load(path);
+    crate::dns_integration::set_protected_relay_hosts(
+        saved.relays.iter().map(|relay| relay.name.as_str()),
+    );
+}
 /// Enrolled-origin carrier used by the relay client's TLS fallback.
 #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
 pub use infraternal_plugin_relay::stream::{
@@ -129,6 +151,15 @@ pub struct MeshNodePlugin {
     /// The relay role and relay paths (D402); enabled on Linux and macOS nodes built with relays.
     #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
     relays: Option<relays::RelayManager>,
+    /// The assigned credential proxy, withdrawn when mesh or control authority ends.
+    #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+    credential_proxy: Option<infraternal_plugin_secrets::proxy_node::NodeProxy>,
+    /// One bounded, incomplete proxy snapshot from the coordinator.
+    #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+    proxy_transfer: AssignmentTransfer,
+    /// Shared host network-change bus handed in by the infraternal agent for
+    /// relay recovery and macOS power-event publication (J1552 P2-5, #580).
+    network_changes: Option<infraternal_plugin_api::network_change::NetworkChanges>,
     // The kernel dump behind the first `mesh.peers` page, reused by the pages that follow it (see `peer_page`).
     dump: Option<(std::time::Instant, Counters)>,
 }
@@ -186,6 +217,19 @@ fn plugin_action_message(error: PluginError, fallback: &'static str) -> &'static
     }
 }
 
+/// Starts saved Linux relay intent only after refreshing DNS for the active node.
+#[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
+fn activate_restored_relays(manager: &relays::RelayManager, node: &mut Node) {
+    if node.active() && manager.activate_pending(|| node.refresh_dns()) {
+        let counters = node.counters().ok();
+        manager.configured(
+            node.config(),
+            std::time::SystemTime::now(),
+            counters.as_ref(),
+        );
+    }
+}
+
 impl MeshNodePlugin {
     /// Bind one process-owned component to its validated public-state directory.
     #[must_use]
@@ -210,6 +254,11 @@ impl MeshNodePlugin {
             server_link: infraternal_plugin_api::server_path::ServerLink::default(),
             configuration_observer: None,
             proxy_containment: None,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            credential_proxy: None,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            proxy_transfer: AssignmentTransfer::default(),
+            network_changes: None,
             dump: None,
         }
     }
@@ -231,15 +280,42 @@ impl MeshNodePlugin {
             proxy_containment: None,
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays: None,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            credential_proxy: None,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            proxy_transfer: AssignmentTransfer::default(),
+            network_changes: None,
             dump: None,
         }
     }
 
     /// Bind an already restored node with its state directory so it persists and loads the
     /// pushed relay list and runs the relay manager across restarts (D285, D402 Q2).
+    /// Attach the host bus before scheduling work for the restored peers.
     #[must_use]
-    pub fn from_node_at(node: Node, path: &std::path::Path) -> Self {
+    pub fn from_node_at(
+        node: Node,
+        path: &std::path::Path,
+        network_changes: Option<&infraternal_plugin_api::network_change::NetworkChanges>,
+    ) -> Self {
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+        let saved_relays = crate::relay_list::load(path);
+        #[cfg(all(feature = "mesh-dns", feature = "relay", target_os = "macos"))]
+        let mut node = node;
+        #[cfg(all(feature = "mesh-dns", feature = "relay", target_os = "macos"))]
+        {
+            crate::dns_integration::set_protected_relay_hosts(
+                saved_relays.relays.iter().map(|relay| relay.name.as_str()),
+            );
+            if !saved_relays.relays.is_empty() && node.active() {
+                node.refresh_dns();
+            }
+        }
+        #[cfg(all(
+            feature = "relay",
+            any(target_os = "linux", target_os = "macos"),
+            not(all(target_os = "linux", feature = "mesh-dns"))
+        ))]
         let restored = node
             .active()
             .then(|| (node.config().cloned(), node.counters().ok()));
@@ -250,7 +326,17 @@ impl MeshNodePlugin {
         }));
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         let relays = {
-            let manager = relays::RelayManager::new(owner.clone(), &crate::relay_list::load(path));
+            let manager = relays::RelayManager::new(owner.clone(), &saved_relays);
+            if let Some(changes) = network_changes {
+                manager.set_network_changes(changes.clone());
+            }
+            #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+            if let Ok(mut owner) = owner.lock()
+                && let Some(node) = owner.node.as_mut()
+            {
+                activate_restored_relays(&manager, node);
+            }
+            #[cfg(not(all(target_os = "linux", feature = "mesh-dns")))]
             if let Some((config, counters)) = restored
                 && manager.has_relays()
             {
@@ -272,8 +358,102 @@ impl MeshNodePlugin {
             proxy_containment: None,
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            credential_proxy: None,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            proxy_transfer: AssignmentTransfer::default(),
+            network_changes: network_changes.cloned(),
             dump: None,
         }
+    }
+
+    /// Apply the private coordinator snapshot using only the installed mesh identity.
+    #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+    fn assign_credential_proxy(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        use infraternal_plugin_api::mesh_view::{MeshPeer, MeshView};
+        use infraternal_plugin_secrets::proxy_node::NodeProxy;
+        let chunk = serde_json::from_slice(input).map_err(|_| PluginError::Rejected)?;
+        let Some(assignment) = self
+            .proxy_transfer
+            .receive(chunk)
+            .map_err(|_| PluginError::Rejected)?
+        else {
+            return serde_json::to_vec(&json!({"accepted": true, "complete": false}))
+                .map_err(|_| PluginError::Rejected);
+        };
+        let mut owner = self.owner.lock().map_err(|_| PluginError::Rejected)?;
+        let path = owner.path.clone().ok_or(PluginError::Rejected)?;
+        let node = owner.node()?;
+        let mesh = node
+            .config()
+            .filter(|_| node.active() && node.enabled())
+            .map(|config| MeshView {
+                node: config.node.0,
+                addresses: vec![config.addresses.ipv4.into(), config.addresses.ipv6.into()],
+                interface: crate::wireguard::INTERFACE.to_owned(),
+                userspace_filter: false,
+                peers: config
+                    .peers
+                    .iter()
+                    .map(|(id, peer)| {
+                        (
+                            id.0,
+                            MeshPeer {
+                                addresses: vec![
+                                    peer.peer.addresses.ipv4.into(),
+                                    peer.peer.addresses.ipv6.into(),
+                                ],
+                                ssh_allowed: false,
+                            },
+                        )
+                    })
+                    .collect(),
+            });
+        // Only local enrolled device keys may verify scopes. The coordinator carries proofs.
+        let accepted = NodeProxy::apply(
+            &mut self.credential_proxy,
+            &path,
+            mesh.as_ref(),
+            assignment,
+            None,
+        )
+        .is_ok();
+        let active = self.credential_proxy.as_ref().filter(|_| accepted);
+        serde_json::to_vec(&json!({
+            "accepted": accepted,
+            "complete": true,
+            "proxy_identity": active.map(NodeProxy::identity),
+            "active_grants": active.map_or_else(Vec::new, NodeProxy::active_grants),
+            "rejected_grants": active.map_or_else(Vec::new, NodeProxy::rejected_grants),
+        }))
+        .map_err(|_| PluginError::Rejected)
+    }
+
+    /// Attach the shared host [`infraternal_plugin_api::network_change::NetworkChanges`]
+    /// bus to this plugin, its relay manager, and the macOS power-event underlay
+    /// so relay recovery, direct recovery and the server link share one event stream (#580).
+    #[must_use]
+    pub fn with_network_changes(
+        mut self,
+        changes: &infraternal_plugin_api::network_change::NetworkChanges,
+    ) -> Self {
+        #[cfg(target_os = "macos")]
+        crate::macos_node::underlay::set_network_changes(changes.clone());
+        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+        if let Some(relays) = &self.relays {
+            relays.set_network_changes(changes.clone());
+        }
+        self.network_changes = Some(changes.clone());
+        self
+    }
+
+    /// Return the attached host network-change bus, if one was provided
+    /// (J1552 P2-5, #580).
+    #[must_use]
+    pub fn network_changes(
+        &self,
+    ) -> Option<&infraternal_plugin_api::network_change::NetworkChanges> {
+        self.network_changes.as_ref()
     }
 
     /// Notify a sibling component only after Mesh has accepted a complete configuration.
@@ -325,9 +505,22 @@ impl Default for MeshNodePlugin {
             proxy_containment: None,
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays: None,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            credential_proxy: None,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            proxy_transfer: AssignmentTransfer::default(),
+            network_changes: None,
             dump: None,
         }
     }
+}
+
+/// Install the shared [`infraternal_plugin_api::network_change::NetworkChanges`]
+/// bus for macOS power-event publication before restoring the Mac mesh node
+/// (J1552 P2-5, #580).
+#[cfg(target_os = "macos")]
+pub fn set_macos_network_changes(changes: infraternal_plugin_api::network_change::NetworkChanges) {
+    crate::macos_node::underlay::set_network_changes(changes);
 }
 /// A refusal reply the local CLI shows as a failed command with `message` (D303 error codes).
 fn refusal(code: &str, message: &str) -> serde_json::Value {
@@ -448,12 +641,40 @@ struct IdentityResponse {
     side_port: bool,
 }
 
+/// Extend the private mesh control registry when the proxy role is compiled in.
+#[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+static CREDENTIAL_PROXY_CONTROL_ACTIONS: std::sync::LazyLock<Vec<ActionDef>> =
+    std::sync::LazyLock::new(|| {
+        CONTROL_ACTIONS
+            .iter()
+            .copied()
+            .chain([ActionDef {
+                id: infraternal_plugin_secrets::proxy_policy::ASSIGNMENT_ACTION,
+                summary: "Apply credential proxy role and grants",
+                instructions: &["Apply this snapshot from the authenticated coordinator."],
+                input: infraternal_plugin_api::SchemaRef("MeshCredentialProxyAssignment"),
+                output: infraternal_plugin_api::SchemaRef("MeshAssignmentAccepted"),
+                permission: infraternal_plugin_api::Permission::One("mesh.configure"),
+                effect: infraternal_plugin_api::Effect::Write,
+                target: infraternal_plugin_api::Target::Node,
+                dry_run: infraternal_plugin_api::DryRun::Unsupported,
+                opens: None,
+                api_scope: None,
+                fresh_passkey: false,
+            }])
+            .collect()
+    });
+
 impl AgentPlugin for MeshNodePlugin {
     fn preferred_server(&self) -> Option<std::net::IpAddr> {
         let mut owner = self.owner.lock().ok()?;
         let node = owner.node().ok()?;
         if !node.enabled() || !node.active() {
             return None;
+        }
+        #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
+        if let Some(manager) = &self.relays {
+            activate_restored_relays(manager, node);
         }
         let config = node.config()?;
         let server = config.server?;
@@ -467,6 +688,11 @@ impl AgentPlugin for MeshNodePlugin {
     }
     fn set_server_link(&mut self, link: &infraternal_plugin_api::server_path::ServerLink) {
         self.server_link = link.clone();
+        #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+        if link.kind == infraternal_plugin_api::server_path::ServerLinkKind::Disconnected {
+            self.credential_proxy = None;
+            self.proxy_transfer = AssignmentTransfer::default();
+        }
     }
 
     fn descriptor(&self) -> &'static PluginDescriptor {
@@ -487,6 +713,11 @@ impl AgentPlugin for MeshNodePlugin {
         crate::node_presentation::present(action, output, width)
     }
     fn control_actions(&self) -> &'static [ActionDef] {
+        #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+        {
+            &CREDENTIAL_PROXY_CONTROL_ACTIONS
+        }
+        #[cfg(not(all(feature = "credential-proxy", target_os = "linux")))]
         CONTROL_ACTIONS
     }
     fn take_events(&mut self) -> Vec<(&'static str, Vec<u8>)> {
@@ -497,6 +728,10 @@ impl AgentPlugin for MeshNodePlugin {
         }
     }
     fn call(&mut self, action: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+        if action == infraternal_plugin_secrets::proxy_policy::ASSIGNMENT_ACTION {
+            return self.assign_credential_proxy(input);
+        }
         // Taken before a configuration chunk is applied: a handshake that completes while
         // the snapshot is applied is then newer than the time its peers were installed.
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
@@ -546,12 +781,10 @@ impl AgentPlugin for MeshNodePlugin {
                     let lan = match (&identity, candidates) {
                         (Some(identity), true) => {
                             // The node's own mesh addresses are never LAN candidates.
-                            let own: Vec<std::net::IpAddr> = node
-                                .config()
-                                .map(|config| {
+                            let own: Vec<std::net::IpAddr> =
+                                node.config().map_or_default(|config| {
                                     vec![config.addresses.ipv4.into(), config.addresses.ipv6.into()]
-                                })
-                                .unwrap_or_default();
+                                });
                             crate::candidates::lan_addresses(identity.port, &own)
                         }
                         _ => Vec::new(),
@@ -621,6 +854,11 @@ impl AgentPlugin for MeshNodePlugin {
                     value
                 }
                 Request::Down => {
+                    #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+                    {
+                        self.credential_proxy = None;
+                        self.proxy_transfer = AssignmentTransfer::default();
+                    }
                     node.down().map_err(|error| node_action_error(&error))?;
                     json!({"state":"Off","version":null})
                 }
@@ -654,6 +892,10 @@ impl AgentPlugin for MeshNodePlugin {
                         "enforcement": access_enforcement(node),
                         "kernel_guard": kernel_guard_status(node),
                     });
+                    #[cfg(target_os = "linux")]
+                    if !crate::host_firewall::owns_system_listener_policy() {
+                        status["host_firewall_skipped"] = json!(true);
+                    }
                     #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
                     if let Some(relays) = &self.relays {
                         let mut relay = relays.status();
@@ -676,6 +918,16 @@ impl AgentPlugin for MeshNodePlugin {
                         }
                         status["relay"] = relay;
                     }
+                    // How long the first peer took to answer after a start, wake or change (#580).
+                    #[cfg(target_os = "macos")]
+                    if let Some(report) = node.recovery_report() {
+                        status["recovery"] = json!(report);
+                    }
+                    // Where this process's start spent its time (#580).
+                    #[cfg(target_os = "macos")]
+                    if let Some(report) = infraternal_plugin_api::startup::report() {
+                        status["startup"] = report;
+                    }
                     // Public identity is useful for continuity checks; private key material never leaves the node.
                     if let Some(public_key) = node.interface_key() {
                         status["public_key"] = json!(public_key.0);
@@ -688,6 +940,11 @@ impl AgentPlugin for MeshNodePlugin {
                 }
                 Request::Configure(chunk) => {
                     let applied = configure_result(node.chunk(*chunk), &mut self.configure_failed)?;
+                    #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+                    if applied {
+                        self.credential_proxy = None;
+                        self.proxy_transfer = AssignmentTransfer::default();
+                    }
                     let mut reply =
                         json!({"applied":applied,"version":node.config().map(|c|c.version)});
                     // Told after every snapshot, because applying one is when the node reads its link:
@@ -720,10 +977,26 @@ impl AgentPlugin for MeshNodePlugin {
                         tracing::warn!(%error, "mesh: could not save the relay list");
                     }
                     #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+                    let outcome = self.relays.as_ref().map_or_else(
+                        relays::SetListOutcome::unchanged,
+                        |relays| {
+                            relays.set_list(&list, owner_path.as_deref(), || {
+                                #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+                                {
+                                    node.refresh_dns()
+                                }
+                                #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
+                                {
+                                    #[cfg(feature = "mesh-dns")]
+                                    node.refresh_dns();
+                                    Ok(true)
+                                }
+                            })
+                        },
+                    );
+                    #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
                     let (accepted, serving, websocket) =
-                        self.relays.as_ref().map_or((true, None, false), |relays| {
-                            relays.set_list(&list, owner_path.as_deref())
-                        });
+                        (outcome.accepted, outcome.serving, outcome.websocket);
                     #[cfg(not(all(
                         feature = "relay",
                         any(target_os = "linux", target_os = "macos")
@@ -768,9 +1041,41 @@ impl AgentPlugin for MeshNodePlugin {
                         self.dump = Some((std::time::Instant::now(), counters));
                     }
                     let (_, counters) = self.dump.as_ref().ok_or(PluginError::Rejected)?;
-                    peer_page(node.config(), counters, page.cursor.as_ref(), page.presence)?
+                    peer_page(
+                        node.config(),
+                        counters,
+                        page.cursor.as_ref(),
+                        page.presence,
+                        |node| {
+                            #[cfg(all(
+                                feature = "relay",
+                                any(target_os = "linux", target_os = "macos")
+                            ))]
+                            {
+                                self.relays.as_ref()?.active_relay(node)
+                            }
+                            #[cfg(not(all(
+                                feature = "relay",
+                                any(target_os = "linux", target_os = "macos")
+                            )))]
+                            {
+                                let _ = node;
+                                None
+                            }
+                        },
+                    )?
                 }
             };
+            #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
+            if let Some(manager) = &self.relays {
+                match action {
+                    "mesh.identity" | "mesh.up" => activate_restored_relays(manager, node),
+                    "mesh.configure" if node.active() => {
+                        manager.activate_pending(|| node.refresh_dns());
+                    }
+                    _ => {}
+                }
+            }
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             if action == "mesh.configure"
                 && self
@@ -846,8 +1151,7 @@ const fn understands_routes(_node: &Node) -> bool {
 #[cfg(target_os = "linux")]
 fn advertised_routes(node: &Node) -> Vec<crate::policy::networks::Network> {
     node.advertised_routes()
-        .map(|networks| networks.into_iter().collect())
-        .unwrap_or_default()
+        .map_or_default(|networks| networks.into_iter().collect())
 }
 
 /// A Mac is a client of subnet routes only; it advertises none.
@@ -1304,6 +1608,192 @@ mod tests {
         .unwrap();
         assert!(!renewed["accepted"].as_bool().unwrap());
         assert!(renewed["serving"].as_u64().is_some());
+    }
+
+    /// Serialises tests in this module that assert on the process-wide protected relay DNS list.
+    #[cfg(all(
+        feature = "mesh-dns",
+        feature = "relay",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    static RELAY_DNS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Pushing, changing, and clearing a non-empty relay list through `MeshNodePlugin::call`
+    /// must never deadlock on `self.owner` and must keep protected relay host names current (#580).
+    #[cfg(all(
+        feature = "mesh-dns",
+        feature = "relay",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[test]
+    fn mesh_relays_push_update_and_clear_does_not_deadlock_and_updates_protected_hosts() {
+        use crate::relay_list::{RelayEntry, RelayList};
+
+        let _guard = RELAY_DNS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let directory = crate::node_state::tests::Directory::new();
+        let mut plugin = MeshNodePlugin::new(&directory.0);
+        let push = |plugin: &mut MeshNodePlugin, names: &[&str]| -> serde_json::Value {
+            let list = RelayList {
+                relays: names
+                    .iter()
+                    .map(|name| RelayEntry {
+                        name: (*name).to_owned(),
+                        port: 4433,
+                        addresses: Vec::new(),
+                        websocket: false,
+                    })
+                    .collect(),
+                serve: None,
+            };
+            serde_json::from_slice(
+                &plugin
+                    .call("mesh.relays", &serde_json::to_vec(&list).unwrap())
+                    .expect("mesh.relays call must not deadlock"),
+            )
+            .unwrap()
+        };
+
+        let base_refresh_count = {
+            #[cfg(target_os = "linux")]
+            {
+                crate::dns_integration::linux_dns_refresh_count()
+            }
+            #[cfg(target_os = "macos")]
+            {
+                0usize
+            }
+        };
+        let refresh_count = |plugin: &MeshNodePlugin| -> usize {
+            #[cfg(target_os = "linux")]
+            {
+                let _ = plugin;
+                crate::dns_integration::linux_dns_refresh_count() - base_refresh_count
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = base_refresh_count;
+                plugin
+                    .owner
+                    .lock()
+                    .expect("owner lock")
+                    .node
+                    .as_ref()
+                    .expect("node initialized")
+                    .dns_refresh_count()
+            }
+        };
+        // A repeated push can retry intent that is still waiting for active Linux DNS.
+        #[cfg(target_os = "linux")]
+        let refreshes = [1, 2, 3, 4];
+        #[cfg(target_os = "macos")]
+        let refreshes = [1, 1, 2, 3];
+
+        assert!(
+            push(&mut plugin, &["relay-a.vpn.example"])["accepted"]
+                .as_bool()
+                .unwrap()
+        );
+        assert!(
+            crate::dns_integration::protected_dns_hosts()
+                .contains(&"relay-a.vpn.example".to_owned())
+        );
+        assert_eq!(refresh_count(&plugin), refreshes[0]);
+
+        // An installed list needs no repeat DNS refresh.
+        assert!(
+            push(&mut plugin, &["relay-a.vpn.example"])["accepted"]
+                .as_bool()
+                .unwrap()
+        );
+        assert_eq!(refresh_count(&plugin), refreshes[1]);
+
+        assert!(
+            push(&mut plugin, &["relay-b.vpn.example"])["accepted"]
+                .as_bool()
+                .unwrap()
+        );
+        let hosts = crate::dns_integration::protected_dns_hosts();
+        assert!(hosts.contains(&"relay-b.vpn.example".to_owned()));
+        assert!(!hosts.contains(&"relay-a.vpn.example".to_owned()));
+        assert_eq!(refresh_count(&plugin), refreshes[2]);
+
+        assert!(push(&mut plugin, &[])["accepted"].as_bool().unwrap());
+        let hosts = crate::dns_integration::protected_dns_hosts();
+        assert!(!hosts.contains(&"relay-b.vpn.example".to_owned()));
+        assert_eq!(refresh_count(&plugin), refreshes[3]);
+
+        // A lookup worker cannot see the new relay list until its DNS refresh succeeds.
+        let manager = plugin.relays.as_ref().expect("relay manager");
+        let list = RelayList {
+            relays: vec![RelayEntry {
+                name: "relay-c.vpn.example".to_owned(),
+                port: 4433,
+                addresses: Vec::new(),
+                websocket: false,
+            }],
+            serve: None,
+        };
+        let rejected = manager.set_list(&list, Some(&directory.0), || {
+            assert!(!manager.has_relays());
+            assert!(crate::dns_integration::protected_dns_hosts().contains(&list.relays[0].name));
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        assert!(!rejected.accepted);
+        assert!(!manager.has_relays());
+        assert!(!crate::dns_integration::protected_dns_hosts().contains(&list.relays[0].name));
+
+        #[cfg(target_os = "linux")]
+        {
+            crate::relay_list::save(&directory.0, &list).expect("persist the refused relay list");
+            let restarted = MeshNodePlugin::new(&directory.0);
+            let restored = restarted.relays.as_ref().expect("restored relay manager");
+            assert!(!restored.has_relays());
+            assert!(
+                !restored.activate_pending(|| Err(std::io::ErrorKind::PermissionDenied.into()))
+            );
+            assert!(!restored.has_relays());
+            assert!(restored.activate_pending(|| Ok(true)));
+            assert!(restored.has_relays());
+            restored.mesh_down();
+            assert!(!restored.has_relays());
+            assert!(restored.activate_pending(|| Ok(true)));
+            restored.set_list(&RelayList::default(), Some(&directory.0), || Ok(true));
+        }
+    }
+
+    /// Saved relay host names can be preloaded before `Node::restore` configures host DNS (#580).
+    #[cfg(all(
+        feature = "mesh-dns",
+        feature = "relay",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[test]
+    fn load_protected_dns_relay_hosts_preloads_saved_relays_before_restore() {
+        use crate::relay_list::{RelayEntry, RelayList};
+
+        let _guard = RELAY_DNS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let directory = crate::node_state::tests::Directory::new();
+        let list = RelayList {
+            relays: vec![RelayEntry {
+                name: "saved-relay.vpn.example".to_owned(),
+                port: 4433,
+                addresses: Vec::new(),
+                websocket: false,
+            }],
+            serve: None,
+        };
+        crate::relay_list::save(&directory.0, &list).expect("save relay list");
+        crate::dns_integration::set_protected_relay_hosts(std::iter::empty::<&str>());
+        load_protected_dns_relay_hosts(&directory.0);
+        assert!(
+            crate::dns_integration::protected_dns_hosts()
+                .contains(&"saved-relay.vpn.example".to_owned())
+        );
+        crate::dns_integration::set_protected_relay_hosts(std::iter::empty::<&str>());
     }
 
     /// An inactive rootless mesh can be read without kernel setup or persisted Mesh state.
@@ -2083,6 +2573,8 @@ mod identity_upgrade_tests {
 mod peer_page_tests {
     #![allow(clippy::expect_used)]
     use super::{Counters, Cursor, peer_page};
+    use infraternal_mesh_node::peer_stats::Counters as PeerCounters;
+    use serde_json::json;
     /// A configuration with `peers` peers, for paging tests.
     fn peer_config(peers: u64) -> crate::dataplane::Config {
         use crate::{
@@ -2144,6 +2636,7 @@ mod peer_page_tests {
             peer_names: std::collections::BTreeMap::new(),
         }
     }
+    /// Read every page and check each encoded reply against the action frame budget.
     fn page_through(
         config: &crate::dataplane::Config,
         counters: &Counters,
@@ -2152,7 +2645,8 @@ mod peer_page_tests {
         let mut pages = Vec::new();
         let mut cursor: Option<Cursor> = None;
         loop {
-            let page = peer_page(Some(config), counters, cursor.as_ref(), presence).expect("page");
+            let page = peer_page(Some(config), counters, cursor.as_ref(), presence, |_| None)
+                .expect("page");
             assert!(
                 serde_json::to_vec(&page).expect("encode").len()
                     <= infraternal_plugin_api::MAX_ACTION_BYTES
@@ -2203,6 +2697,35 @@ mod peer_page_tests {
             "page has {first} bytes and next row has {next} bytes for {budget}-byte budget"
         );
     }
+
+    /// The selected carrier takes precedence over the peer's handshake in a full page.
+    #[test]
+    fn peer_page_reports_the_selected_relay_and_keeps_presence_compact() {
+        let config = peer_config(1);
+        let (&id, policy) = config.peers.first_key_value().expect("fixture peer");
+        let counters = Counters::from([(
+            policy.peer.key,
+            PeerCounters {
+                handshake_secs: 42,
+                ..PeerCounters::default()
+            },
+        )]);
+        let carrier = |node| (node == id).then(|| ("relay.example".to_owned(), "websocket"));
+        let full = peer_page(Some(&config), &counters, None, false, carrier).expect("full page");
+        assert_eq!(full["peers"][0]["path"], "Relayed");
+        assert_eq!(
+            full["peers"][0]["relay"],
+            json!({
+                "name": "relay.example",
+                "transport": "websocket",
+            })
+        );
+        let presence = peer_page(Some(&config), &counters, None, true, |_| {
+            panic!("presence does not read relay state")
+        })
+        .expect("presence page");
+        assert_eq!(presence["peers"][0], json!([id, 42, 0, 0]));
+    }
     /// Poll cost at scale, userspace only: every `mesh.peers` page the server's node builds for one poll, its
     /// encoding and decoding across the action frame, and the server's `presence::read_peers` (#236). The kernel
     /// dump is one per poll and measured separately. Run with
@@ -2240,8 +2763,8 @@ mod peer_page_tests {
                 pages = 0;
                 loop {
                     pages += 1;
-                    let page =
-                        peer_page(Some(&config), &counters, cursor.as_ref(), true).expect("page");
+                    let page = peer_page(Some(&config), &counters, cursor.as_ref(), true, |_| None)
+                        .expect("page");
                     let wire = serde_json::to_vec(&page).expect("encode");
                     match crate::presence::read_peers(&wire, &mut rows).expect("decode") {
                         Some(next) => cursor = Some(serde_json::from_value(next).expect("cursor")),

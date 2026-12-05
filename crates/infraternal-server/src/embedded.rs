@@ -7,6 +7,7 @@ type RemoteLink = ();
 use crate::liveness::{Liveness, TICK};
 use crate::stream_close::{CloseWho, safe_agent_close_reason};
 use bytes::{Buf, Bytes, BytesMut};
+use infraternal_plugin_api::authority::{Admission, Challenge, Refusal};
 pub use infraternal_plugin_api::login_access::LoginGrant;
 use infraternal_protocol::{
     DecodeError, Frame, MAX_FRAME_LEN, decode_muxed_frame, encode_muxed_frame_into,
@@ -104,6 +105,9 @@ pub(crate) enum AgentError {
     /// The terminal action was rejected by the embedded infraternal agent.
     #[error("terminal action failed")]
     Rejected,
+    /// A live browser publication grant stopped being usable before dispatch.
+    #[error("publication removal was refused")]
+    Governed(Refusal),
     /// The link already carries the most terminal streams it may (#562). The
     /// browser's attach is refused at once, instead of waiting for a reply the
     /// host will never send.
@@ -383,19 +387,26 @@ impl EmbeddedAgent {
     }
 
     /// Start the on-demand agent supervisor for the server's own executable.
-    #[cfg(any(not(target_os = "linux"), test))]
+    #[cfg(test)]
     pub fn spawn(executable: PathBuf) -> Self {
-        Self::spawn_inner(executable, None)
+        Self::spawn_inner(executable, None, None)
     }
 
-    /// Start the embedded node with mesh files stored apart from volatile sessions.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn spawn_with_mesh_state(executable: PathBuf, mesh_state: PathBuf) -> Self {
-        Self::spawn_inner(executable, Some(mesh_state))
+    /// Give the embedded node its coordinator hostname before it restores DNS.
+    pub(crate) fn spawn_for_server(
+        executable: PathBuf,
+        mesh_state: Option<PathBuf>,
+        mesh_server_host: String,
+    ) -> Self {
+        Self::spawn_inner(executable, mesh_state, Some(mesh_server_host))
     }
 
     /// Build the on-demand supervisor with its optional Mesh-only state path.
-    fn spawn_inner(executable: PathBuf, mesh_state: Option<PathBuf>) -> Self {
+    fn spawn_inner(
+        executable: PathBuf,
+        mesh_state: Option<PathBuf>,
+        mesh_server_host: Option<String>,
+    ) -> Self {
         let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
         #[cfg(feature = "remote")]
         let (cleanup, cleanup_rx) = mpsc::unbounded_channel();
@@ -406,6 +417,7 @@ impl EmbeddedAgent {
             Source::Embedded {
                 executable,
                 mesh_state,
+                mesh_server_host,
                 initial: None,
                 slot: child_slot(),
             },
@@ -694,24 +706,72 @@ impl EmbeddedAgent {
         Ok(())
     }
 
+    /// Apply a passed enrollment's explicit login restore and require the host's durable receipt.
+    #[cfg(feature = "remote")]
+    pub(crate) async fn restore_login(&self, person: uuid::Uuid) -> Result<(), AgentError> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Restored {
+            restored: bool,
+        }
+        let input = serde_json::to_vec(&serde_json::json!({"person": person}))
+            .map_err(|_| AgentError::Rejected)?;
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.call("terminal.login.restore".into(), input),
+        )
+        .await
+        .map_err(|_| AgentError::Unavailable)??;
+        if reply.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')
+            && serde_json::from_slice::<Restored>(&reply).is_ok_and(|reply| reply.restored)
+        {
+            Ok(())
+        } else {
+            Err(AgentError::Unavailable)
+        }
+    }
+
     /// Calls one bounded action declared by the embedded agent's plugin registry.
     pub async fn call(
         &self,
         action_id: String,
         input_json: Vec<u8>,
     ) -> Result<Vec<u8>, AgentError> {
+        self.call_with_publication_admission(action_id, input_json, None)
+            .await
+    }
+
+    /// Preserve the caller-verified publication token until the actor is about to send the mutation.
+    pub(crate) async fn call_with_publication_admission(
+        &self,
+        action_id: String,
+        input_json: Vec<u8>,
+        publication: Option<CheckedPublication>,
+    ) -> Result<Vec<u8>, AgentError> {
         if action_id.len() > 128 || input_json.len() > infraternal_plugin_api::MAX_ACTION_BYTES {
+            if let Some(checked) = publication {
+                checked
+                    .admission
+                    .finish(Err("publish removal failed"))
+                    .await;
+            }
             return Err(AgentError::Rejected);
         }
         let (reply, result) = oneshot::channel();
-        self.commands
+        if let Err(error) = self
+            .commands
             .send(Command::Call {
                 action_id,
                 input_json,
-                reply,
+                reply: ActionReply { reply, publication },
             })
             .await
-            .map_err(|_| AgentError::Unavailable)?;
+        {
+            if let Command::Call { reply, .. } = error.0 {
+                reply.finish(Err(AgentError::Unavailable));
+            }
+            return Err(AgentError::Unavailable);
+        }
         result.await.map_err(|_| AgentError::Unavailable)?
     }
 
@@ -735,7 +795,10 @@ impl EmbeddedAgent {
             .send(Command::Call {
                 action_id: action_id.to_owned(),
                 input_json,
-                reply,
+                reply: ActionReply {
+                    reply,
+                    publication: None,
+                },
             })
             .await
             .map_err(|_| AgentError::Unavailable)?;
@@ -839,6 +902,27 @@ impl EmbeddedAgent {
         })
     }
 
+    /// Hold this fixture's dispatcher so callers can enqueue independently.
+    #[cfg(test)]
+    pub(crate) async fn pause_test_dispatch(&self) -> oneshot::Sender<()> {
+        let (entered, reached) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        assert!(
+            self.commands
+                .send(Command::TestDispatchBarrier { entered, resume })
+                .await
+                .is_ok()
+        );
+        assert!(reached.await.is_ok());
+        release
+    }
+
+    /// Observe queued work while the fixture's dispatcher is held.
+    #[cfg(test)]
+    pub(crate) fn has_queued_test_command(&self) -> bool {
+        self.commands.capacity() < self.commands.max_capacity()
+    }
+
     /// Build an embedded supervisor around an already-connected test socket.
     #[cfg(test)]
     pub(crate) fn from_test_socket(stream: UnixStream) -> Self {
@@ -852,6 +936,7 @@ impl EmbeddedAgent {
             Source::Embedded {
                 executable: PathBuf::new(),
                 mesh_state: None,
+                mesh_server_host: None,
                 initial: Some(stream),
                 slot: child_slot(),
             },
@@ -885,6 +970,12 @@ struct PersonLogin {
 
 /// A request to the embedded agent actor, answered on its own reply channel.
 enum Command {
+    /// Pause test dispatch inside the embedded actor so callers can enqueue work deterministically.
+    #[cfg(test)]
+    TestDispatchBarrier {
+        entered: oneshot::Sender<()>,
+        resume: oneshot::Receiver<()>,
+    },
     #[cfg(all(feature = "remote", feature = "ssh"))]
     InstalledRoute(oneshot::Sender<bool>),
     #[cfg(all(feature = "remote", feature = "ssh"))]
@@ -929,7 +1020,7 @@ enum Command {
     Call {
         action_id: String,
         input_json: Vec<u8>,
-        reply: oneshot::Sender<Result<Vec<u8>, AgentError>>,
+        reply: ActionReply,
     },
     Attach {
         id: u64,
@@ -996,6 +1087,8 @@ enum Source {
     Embedded {
         executable: PathBuf,
         mesh_state: Option<PathBuf>,
+        /// Coordinator hostname from the validated public origin.
+        mesh_server_host: Option<String>,
         initial: Option<UnixStream>,
         /// One permit: the embedded child that may run now (#562). See [`child_slot`].
         slot: Arc<Semaphore>,
@@ -1029,9 +1122,19 @@ impl Source {
             Self::Embedded {
                 executable,
                 mesh_state,
+                mesh_server_host,
                 initial,
                 slot,
-            } => connect_agent(executable, initial.take(), mesh_state.as_deref(), slot).await,
+            } => {
+                connect_agent(
+                    executable,
+                    initial.take(),
+                    mesh_state.as_deref(),
+                    mesh_server_host.as_deref(),
+                    slot,
+                )
+                .await
+            }
             #[cfg(feature = "remote")]
             Self::Remote {
                 incoming,
@@ -1280,17 +1383,128 @@ enum Incoming {
     Disconnected,
 }
 
+/// Caller-verified publication dispatch token checked purely in memory before `write_frame`.
+///
+/// The durable SQLite check runs in the caller's task before enqueueing. Inside the embedded
+/// transport actor, only memory checks run (no SQLite, no lock across await): caller liveness,
+/// account revocation generation, and the admin window deadline.
+pub(crate) struct CheckedPublication {
+    /// Admitted audit handle settled on node reply or any early refusal.
+    pub(crate) admission: Arc<dyn Admission>,
+    /// Account revocation subscription captured before durable admission.
+    pub(crate) revoked: crate::auth::AccountSubscription,
+    /// Last passkey tap from the admitted session, in Unix seconds.
+    pub(crate) fresh_at: i64,
+    /// Live duration so shortening the window can stop a queued write.
+    pub(crate) admin_window: infraternal_plugin_api::AdminWindow,
+    /// Admin-window deadline in Unix seconds from the durable check.
+    pub(crate) window_deadline: i64,
+    /// Monotonic deadline matching the remaining admin window at admission.
+    pub(crate) monotonic_deadline: tokio::time::Instant,
+}
+
+/// Keep the governed audit alive through the node result, even if the browser leaves after dispatch.
+struct ActionReply {
+    reply: oneshot::Sender<Result<Vec<u8>, AgentError>>,
+    publication: Option<CheckedPublication>,
+}
+
+impl ActionReply {
+    /// Check caller liveness, revocation, and window deadline in memory without touching SQLite.
+    fn check_publication(&self) -> Result<(), AgentError> {
+        let Some(checked) = &self.publication else {
+            return Ok(());
+        };
+        if self.reply.is_closed() {
+            return Err(AgentError::Unavailable);
+        }
+        if checked.revoked.has_changed().unwrap_or(true) {
+            return Err(AgentError::Governed(Refusal::NotPermitted));
+        }
+        if tokio::time::Instant::now() >= checked.monotonic_deadline {
+            return Err(AgentError::Governed(Refusal::Challenge(
+                Challenge::RENEW_ADMIN_WINDOW,
+            )));
+        }
+        let now = crate::runtime::unix_seconds().map_err(|_| AgentError::Unavailable)?;
+        if now >= checked.window_deadline
+            || now
+                >= checked
+                    .fresh_at
+                    .saturating_add(checked.admin_window.seconds())
+        {
+            return Err(AgentError::Governed(Refusal::Challenge(
+                Challenge::RENEW_ADMIN_WINDOW,
+            )));
+        }
+        Ok(())
+    }
+
+    /// Settle any governed publication audit and deliver the reply to the waiting caller.
+    fn finish(self, result: Result<Vec<u8>, AgentError>) {
+        let Self { reply, publication } = self;
+        let Some(checked) = publication else {
+            let _ = reply.send(result);
+            return;
+        };
+        let admission = checked.admission;
+        // Audit storage must not hold the embedded transport actor.
+        tokio::spawn(async move {
+            let outcome = match &result {
+                Err(AgentError::Governed(refusal)) => {
+                    admission.note_refusal(*refusal);
+                    Err("publish removal refused")
+                }
+                _ => name_removed_publication(admission.as_ref(), result.as_deref().ok()),
+            };
+            admission.finish(outcome).await;
+            let _ = reply.send(result);
+        });
+    }
+}
+
+/// Resolve the port selector to a trusted publication identity after the node returns it.
+fn name_removed_publication(
+    admission: &dyn Admission,
+    reply: Option<&[u8]>,
+) -> Result<(), &'static str> {
+    #[derive(Deserialize)]
+    struct Removed {
+        data: RemovedPublication,
+        error: Option<serde_json::Value>,
+    }
+    #[derive(Deserialize)]
+    struct RemovedPublication {
+        port: std::num::NonZeroU16,
+        hostname: String,
+    }
+    let Some(removed) = reply
+        .and_then(|json| serde_json::from_slice::<Removed>(json).ok())
+        .filter(|removed| removed.error.is_none())
+    else {
+        return Err("publish removal failed");
+    };
+    let target = if infraternal_plugin_api::publication::valid_selector(&removed.data.hostname) {
+        removed.data.hostname
+    } else {
+        removed.data.port.to_string()
+    };
+    admission.name_target(target);
+    Ok(())
+}
+
 /// A call sent to the infraternal agent and waiting for its result, by kind.
 enum PendingCall {
     #[cfg(feature = "remote")]
     Revoke(oneshot::Sender<Result<Revoked, AgentError>>),
     Preparation(oneshot::Sender<Result<Vec<u8>, AgentError>>),
-    Action(oneshot::Sender<Result<Vec<u8>, AgentError>>),
+    Action(ActionReply),
     Open(oneshot::Sender<Result<TerminalOpened, AgentError>>),
     #[cfg(feature = "remote")]
     Control(oneshot::Sender<Result<Vec<u8>, AgentError>>),
 }
 impl PendingCall {
+    /// Fail an in-flight call and settle any attached governed publication audit.
     fn refuse(self, error: AgentError) {
         match self {
             #[cfg(feature = "remote")]
@@ -1300,7 +1514,8 @@ impl PendingCall {
             Self::Open(reply) => {
                 let _ = reply.send(Err(error));
             }
-            Self::Action(reply) | Self::Preparation(reply) => {
+            Self::Action(reply) => reply.finish(Err(error)),
+            Self::Preparation(reply) => {
                 let _ = reply.send(Err(error));
             }
             #[cfg(feature = "remote")]
@@ -1782,6 +1997,7 @@ async fn connect_agent(
     executable: &Path,
     initial: Option<UnixStream>,
     mesh_state: Option<&Path>,
+    mesh_server_host: Option<&str>,
     slot: &Arc<Semaphore>,
 ) -> Result<AgentConnection, AgentError> {
     let child_slot = Arc::clone(slot)
@@ -1791,7 +2007,7 @@ async fn connect_agent(
     let (mut socket, pid) = if let Some(socket) = initial {
         (socket, None)
     } else {
-        spawn_socketpair_agent_with_mesh_state(executable, mesh_state)
+        spawn_socketpair_agent_with_mesh_state(executable, mesh_state, mesh_server_host)
             .map_err(|_| AgentError::Unavailable)?
     };
     let setup = async {
@@ -1910,6 +2126,7 @@ async fn next_command(
     }
 }
 
+/// Counts calls charged to the ordinary request budget. Remote revocations use a separate budget.
 fn ordinary_pending(pending: &HashMap<u32, PendingCall>) -> usize {
     #[cfg(not(feature = "remote"))]
     {
@@ -1920,10 +2137,7 @@ fn ordinary_pending(pending: &HashMap<u32, PendingCall>) -> usize {
         .values()
         .filter(|call| {
             #[cfg(feature = "remote")]
-            if matches!(call, PendingCall::Revoke(_)) {
-                return false;
-            }
-            true
+            !matches!(call, PendingCall::Revoke(_))
         })
         .count()
 }
@@ -2162,6 +2376,12 @@ async fn process_command(
     pending: &mut HashMap<u32, PendingCall>,
 ) -> bool {
     match command {
+        #[cfg(test)]
+        Command::TestDispatchBarrier { entered, resume } => {
+            let _ = entered.send(());
+            let _ = resume.await;
+            true
+        }
         // The actor consumes this command before entering ordinary dispatch.
         #[cfg(all(feature = "remote", feature = "ssh"))]
         Command::RetireSsh(_) => false,
@@ -2424,29 +2644,33 @@ async fn process_command(
         } => {
             prune_cancelled_preparations(pending);
             if ordinary_pending(pending) >= COMMAND_CAPACITY {
-                let _ = reply.send(Err(AgentError::Unavailable));
+                reply.finish(Err(AgentError::Unavailable));
                 return true;
             }
             let Some(call_id) = allocate_call_id(connection, pending, 0) else {
-                let _ = reply.send(Err(AgentError::Unavailable));
+                reply.finish(Err(AgentError::Unavailable));
                 return true;
             };
             if action_id == "terminal.startup" {
                 let Ok(mut input) = serde_json::from_slice::<serde_json::Value>(&input_json) else {
-                    let _ = reply.send(Err(AgentError::Rejected));
+                    reply.finish(Err(AgentError::Rejected));
                     return true;
                 };
                 let Some(object) = input.as_object_mut() else {
-                    let _ = reply.send(Err(AgentError::Rejected));
+                    reply.finish(Err(AgentError::Rejected));
                     return true;
                 };
                 // This identity is the actor's admitted host login, never browser JSON.
                 object.insert("uid".to_owned(), connection.execution_uid.into());
                 let Ok(json) = serde_json::to_vec(&input) else {
-                    let _ = reply.send(Err(AgentError::Rejected));
+                    reply.finish(Err(AgentError::Rejected));
                     return true;
                 };
                 input_json = json;
+            }
+            if let Err(error) = reply.check_publication() {
+                reply.finish(Err(error));
+                return true;
             }
             let frame = Frame::Call {
                 call_id,
@@ -2454,7 +2678,7 @@ async fn process_command(
                 input_json: &input_json,
             };
             if !write_frame(connection, CONTROL_STREAM, &frame).await {
-                let _ = reply.send(Err(AgentError::Unavailable));
+                reply.finish(Err(AgentError::Unavailable));
                 return false;
             }
             pending.insert(call_id, PendingCall::Action(reply));
@@ -2907,6 +3131,15 @@ where
         .map_err(<D::Error as serde::de::Error>::custom)
 }
 
+/// Enforce the maximum plugin action payload size on incoming node replies.
+fn bounded_action_result(json: Vec<u8>) -> Result<Vec<u8>, AgentError> {
+    if json.len() <= infraternal_plugin_api::MAX_ACTION_BYTES {
+        Ok(json)
+    } else {
+        Err(AgentError::Protocol)
+    }
+}
+
 // Incoming wire cases share actor-owned sequence accounting and bounded output senders.
 /// Applies one frame from the infraternal agent to this connection's state:
 /// attachments and routes, and the reply to the pending call it answers
@@ -2937,7 +3170,8 @@ async fn process_incoming(
                     PendingCall::Open(reply) => {
                         let _ = reply.send(Err(refused_open(&json)));
                     }
-                    PendingCall::Action(reply) | PendingCall::Preparation(reply) => {
+                    PendingCall::Action(reply) => reply.finish(Err(AgentError::Rejected)),
+                    PendingCall::Preparation(reply) => {
                         let _ = reply.send(Err(AgentError::Rejected));
                     }
                     #[cfg(feature = "remote")]
@@ -3017,13 +3251,9 @@ async fn process_incoming(
                 PendingCall::Control(reply) => {
                     let _ = reply.send(Ok(json));
                 }
-                PendingCall::Action(reply) | PendingCall::Preparation(reply) => {
-                    let result = if json.len() <= infraternal_plugin_api::MAX_ACTION_BYTES {
-                        Ok(json)
-                    } else {
-                        Err(AgentError::Protocol)
-                    };
-                    let _ = reply.send(result);
+                PendingCall::Action(reply) => reply.finish(bounded_action_result(json)),
+                PendingCall::Preparation(reply) => {
+                    let _ = reply.send(bounded_action_result(json));
                 }
             }
             true
@@ -3680,7 +3910,7 @@ fn decode_session_id(value: &str) -> Option<[u8; 16]> {
 fn spawn_socketpair_agent(
     executable: &std::path::Path,
 ) -> Result<(UnixStream, Option<nix::unistd::Pid>), AgentError> {
-    spawn_socketpair_agent_with_mesh_state(executable, None)
+    spawn_socketpair_agent_with_mesh_state(executable, None, None)
 }
 
 /// Spawn the embedded child with a private Mesh-only state override when present.
@@ -3693,80 +3923,41 @@ fn spawn_socketpair_agent(
 fn spawn_socketpair_agent_with_mesh_state(
     executable: &std::path::Path,
     mesh_state: Option<&std::path::Path>,
+    mesh_server_host: Option<&str>,
 ) -> Result<(UnixStream, Option<nix::unistd::Pid>), AgentError> {
-    use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, posix_spawn};
     use std::{
-        ffi::CString,
-        os::fd::AsRawFd,
-        os::unix::{ffi::OsStrExt, net::UnixStream as StdUnixStream},
+        os::unix::net::UnixStream as StdUnixStream,
+        process::{Command, Stdio},
     };
 
     let (parent, child) = StdUnixStream::pair().map_err(|_| AgentError::Unavailable)?;
-    let path =
-        CString::new(executable.as_os_str().as_bytes()).map_err(|_| AgentError::Unavailable)?;
-    let mut arguments = vec![
-        path.clone(),
-        CString::new("agent").map_err(|_| AgentError::Unavailable)?,
-        CString::new("--fd").map_err(|_| AgentError::Unavailable)?,
-        CString::new("3").map_err(|_| AgentError::Unavailable)?,
-    ];
-    if let Some(mesh_state) = mesh_state {
-        arguments.push(CString::new("--mesh-state").map_err(|_| AgentError::Unavailable)?);
-        arguments.push(
-            CString::new(mesh_state.as_os_str().as_bytes()).map_err(|_| AgentError::Unavailable)?,
-        );
-    }
-    let argv: Vec<_> = arguments.iter().map(CString::as_c_str).collect();
-    // posix_spawn can't change limits, so the child learns the soft open-file
-    // limit this server was started with, and gives it back to the shells it
-    // starts (#562). The server removed the variable from its own environment.
-    let handoff = infraternal_shim::open_files::launcher_soft_limit().map(|soft| {
-        (
-            std::ffi::OsString::from(infraternal_shim::open_files::HANDOFF_ENV),
-            std::ffi::OsString::from(soft.to_string()),
-        )
-    });
-    let environment = std::env::vars_os()
-        .chain(handoff)
-        .map(|(key, value)| {
-            let mut entry = key.as_os_str().as_bytes().to_vec();
-            entry.push(b'=');
-            entry.extend_from_slice(value.as_os_str().as_bytes());
-            CString::new(entry).map_err(|_| AgentError::Unavailable)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let envp: Vec<_> = environment.iter().collect();
-    let mut actions = PosixSpawnFileActions::init().map_err(|_| AgentError::Unavailable)?;
-    let child_fd = child.as_raw_fd();
-    actions
-        .add_dup2(child_fd, 3)
-        .map_err(|_| AgentError::Unavailable)?;
-    if child_fd != 3 {
-        actions
-            .add_close(child_fd)
-            .map_err(|_| AgentError::Unavailable)?;
-    }
-    // The parent may still be handling an inherited private input channel.
-    // Child stdin is always explicit, independent of startup import cleanup.
-    actions
-        .add_open(
-            0,
-            std::path::Path::new("/dev/null"),
-            nix::fcntl::OFlag::O_RDONLY,
-            nix::sys::stat::Mode::empty(),
-        )
-        .map_err(|_| AgentError::Unavailable)?;
-    let mut attributes = PosixSpawnAttr::init().map_err(|_| AgentError::Unavailable)?;
-    // Runtime workers inherit the server's early blocked reload mask. Child
-    // roles and PTY shells must start with their own normal signal policy.
-    infraternal_shim::prepare_spawn(&mut attributes).map_err(|_| AgentError::Unavailable)?;
-    let pid = posix_spawn(path.as_c_str(), &actions, &attributes, &argv, &envp)
-        .map_err(|_| AgentError::Unavailable)?;
-    drop(child);
     parent
         .set_nonblocking(true)
         .map_err(|_| AgentError::Unavailable)?;
     let stream = UnixStream::from_std(parent).map_err(|_| AgentError::Unavailable)?;
+    let mut command = Command::new(executable);
+    command.stdin(Stdio::null());
+    infraternal_shim::prepare_child(&mut command);
+    // Reserve a real, CLOEXEC slot in the parent. Only this handle is admitted
+    // after fork, without taking a fixed slot that might hold the exec error pipe.
+    let control = infraternal_shim::inherit_child_descriptor(&mut command, &child)
+        .map_err(|_| AgentError::Unavailable)?;
+    command.arg("agent").arg("--fd").arg(control.to_string());
+    if let Some(mesh_state) = mesh_state {
+        command.arg("--mesh-state").arg(mesh_state);
+    }
+    if let Some(host) = mesh_server_host {
+        command.arg("--mesh-server-host").arg(host);
+    }
+    if let Some(soft) = infraternal_shim::open_files::launcher_soft_limit() {
+        command.env(infraternal_shim::open_files::HANDOFF_ENV, soft.to_string());
+    }
+    let process = command.spawn().map_err(|_| AgentError::Unavailable)?;
+    let pid = nix::unistd::Pid::from_raw(process.id().cast_signed());
+    // Command holds the reserved descriptor until it is dropped. The caller
+    // owns process reaping through the existing PID-based shutdown path.
+    drop(command);
+    drop(child);
     tracing::debug!(
         pid = pid.as_raw(),
         "started embedded infraternal agent over inherited socketpair"
@@ -3781,6 +3972,7 @@ fn spawn_socketpair_agent_with_mesh_state(
 fn spawn_socketpair_agent_with_mesh_state(
     _executable: &std::path::Path,
     _mesh_state: Option<&std::path::Path>,
+    _mesh_server_host: Option<&str>,
 ) -> Result<(UnixStream, Option<nix::unistd::Pid>), AgentError> {
     Err(AgentError::Unavailable)
 }

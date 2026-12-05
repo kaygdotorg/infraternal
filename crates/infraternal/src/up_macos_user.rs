@@ -1997,8 +1997,7 @@ fn launchctl_checked(arguments: &[OsString]) -> io::Result<()> {
             "launchctl {} failed: {}",
             arguments
                 .first()
-                .map(|argument| argument.to_string_lossy())
-                .unwrap_or_default(),
+                .map_or_default(|argument| argument.to_string_lossy()),
             String::from_utf8_lossy(&output.stderr).trim()
         )))
     }

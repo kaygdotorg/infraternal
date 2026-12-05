@@ -18,9 +18,9 @@ remote = ["infraternal-plugin-api/native-wire", "infraternal-plugin-api/tls-root
 default = ["plugin-host-facts"]
 plugin-host-facts = ["dep:infraternal-plugin-host-facts"]
 
-ee = ["infraternal-plugin-mesh?/ee"]
 mesh = ["dep:infraternal-plugin-mesh", "infraternal-plugin-mesh/mesh-dns"]
 proxy = ["dep:infraternal-plugin-proxy", "dep:tracing"]
+credential-proxy = ["infraternal-plugin-mesh?/credential-proxy"]
 
 [dependencies]
 base16ct.workspace = true
@@ -35,7 +35,7 @@ infraternal-protocol.workspace = true
 infraternal-link.workspace = true
 infraternal-plugin-api = { path = "../infraternal-plugin-api", version = "0.1.0" }
 infraternal-shim = { workspace = true, features = ["async-fd"] }
-nix = { workspace = true, features = ["inotify", "event", "dir"] }
+nix = { workspace = true, features = ["inotify", "event", "dir", "net", "fs"] }
 tokio = { workspace = true, features = ["net", "io-util", "process", "time"] }
 uuid.workspace = true
 serde.workspace = true

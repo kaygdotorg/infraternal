@@ -46,14 +46,24 @@ Monotonic timestamps mark the owned-pixel capture request in the native host clo
 | 6 | daemon → helper | Status: `{}` |
 | 7 | daemon → helper | Keyframe: `{}`; request a fresh IDR only for an existing active capture |
 | 8 | daemon → helper | ReleaseInput: `{}`; release held remote input without stopping capture, including during local-input pause |
-| 10 | daemon → helper | Control: `{active:bool}`; server lease starts/stops the existing Mac indicator and clears held input |
 | 9 | daemon → helper | Congested: `{}` or `{kbit_s:u32}`; bounded network pressure feedback, lowers bitrate without lowering capture rate. `kbit_s` (at least 1) is the server's measurement of the viewer's link in kilobits per second: the encoder cuts straight to 85 percent of it and probes no higher for 60 s. Without it the encoder takes its fixed 70 percent step |
+| 10 | daemon → helper | Control: `{active:bool}`; the server lease controls the Mac indicator and clears held input |
+| 11 | daemon → helper | Viewer: `{active:bool}`; parks or resumes an existing Screen sharing capture. Replies with State `{"state":"on","viewer":bool}`. |
 | 65 | helper → daemon | Window inventory JSON |
 | 66 | helper → daemon | Geometry JSON: original/actual point frame, output pixel size, content rectangle, follow/letterbox reason |
 | 67 | helper → daemon | Input result JSON: accepted or local-input pause |
-| 68 | helper → daemon | Status/stop JSON; Status includes read-only `input:{pause_remaining_ms,control_visible}` |
+| 68 | helper → daemon | State JSON; Status includes read-only `input:{pause_remaining_ms,control_visible}`. Viewer includes `viewer:bool`. |
 | 69 | helper → daemon | Fixed public error JSON |
 | 70 | helper → daemon | Encoded frame (binary) |
+
+On relay detach, the node closes input and joins the old sender. It drains
+accepted commands, releases held input, then sends Viewer with
+`active:false`. The helper keeps capture warm. It replies only once the
+producer observes park, geometry and resize authority are withdrawn, old
+native output has drained, and the helper queue is sealed. Resume starts a
+fresh generation and replies before releasing its first eligible picture.
+The relay requests a new keyframe after its acceptance. Only a fresh viewer
+Size can grant native resize authority again.
 
 Scroll deltas `dx` and `dy` are signed 32-bit integers, matching the public
 wire and native event API. Coordinates and modifier bits retain their bounds.
@@ -137,6 +147,10 @@ The source remembers the result for that session and returns it with the
 session ID on re-preparation, so the server retires its viewers and capture.
 Changing the layer, minimizing the window or losing the transport does not
 count as confirmed closure.
+
+After an agent restart, a relay retry for a missing session receives
+`state:"gone"` with reason `session_lost`. The viewer receives Close 4412
+and can start a fresh Screen sharing session through normal admission.
 
 Bring the selected app forward before accepted remote input. Local physical
 mouse/keyboard activity pauses injection for 2 seconds; synthetic remote events

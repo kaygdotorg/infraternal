@@ -6,6 +6,7 @@ use infraternal_plugin_mesh::{api::MeshService, policy::model::PublicKey, store:
 use serde_json::json;
 use sqlx::sqlite::SqlitePoolOptions;
 
+/// Quoting the public key of an unbound row gives a host neither the row nor its grants.
 #[tokio::test]
 async fn unbound_enrollment_public_key_is_not_host_authority() {
     let pool = SqlitePoolOptions::new()
@@ -29,19 +30,12 @@ async fn unbound_enrollment_public_key_is_not_host_authority() {
         .await
         .unwrap();
     let service = MeshService::new(pool.clone());
-    let victim = service
-        .execute(
-            "owner",
-            "mesh.node.enroll",
-            &serde_json::to_vec(&json!({
-                "name": "intended-host", "public_key": PublicKey([3; 32])
-            }))
-            .unwrap(),
-            1_800_000_000,
-        )
+    // A row no host owns, as an earlier release could enrol it from a public key alone (#722).
+    let victim: u64 = 40;
+    sqlx::query("INSERT INTO mesh_nodes(id,name,public_key) VALUES(40,'intended-host',?)")
+        .bind([3_u8; 32].as_slice())
+        .execute(&pool)
         .await
-        .unwrap()["node_id"]
-        .as_u64()
         .unwrap();
     service
         .execute(

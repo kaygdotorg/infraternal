@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * What the product backs in the Settings rows (issue #304), and nothing else. A setting appears in the table (`catalog.ts`) before
- * the server can store it; it gets a control here only once something real stands behind it. Today that is one server setting,
- * how long an API key may go unused (`api_key_lifetime_days`, 1 to 365, owner only, changed with a fresh passkey), the server's
+ * the server can store it; it gets a control here only once something real stands behind it. That includes the API key inactivity limit and the browser admin window, which each need the owner's passkey. The server's
  * App Windows feature (`server-features.ts`, owner only, #146), plus the
  * client-side panels (Appearance, Window sizes, Shortcuts, ...), which the table reuses and which need no backing here.
  *
  * The settings that wait for a server setting, each to be an issue of its own: connection-keys, machine-identity, renewal-window,
  * name-suffix, browser-session, add-link, join-code, install-mode, sign-in-account, join-mesh, renew-early, scrollback-lines,
- * multiplexer-offer; and the lists behind Updates, Access, Connections, Published Services and the Devices window.
+ * multiplexer-offer; and the lists behind Access, Connections, Published Services and the Devices window. (The Updates window
+ * is filled by the live update source, `../updates/source.ts`, and appears with it.)
  */
 import type { SettingsSource } from "../views/settings-body.on-demand";
 import { onDemand } from "../../on-demand";
@@ -33,9 +33,21 @@ const keyLifetime: NonNullable<ReturnType<NonNullable<SettingsSource["backing"]>
   },
 };
 
-/** The licences are facts of the product itself, not of a server. */
+/** The new shell's admin-window row can read and write the server's whole-minute value. */
+const adminWindow: typeof keyLifetime = {
+  read: async () => (await auth()).readAdminWindow(),
+  write: async (value) => {
+    const minutes = Number(value);
+    if (!Number.isInteger(minutes) || minutes < 5 || minutes > 1440) return "Use a whole number from 5 to 1440 minutes.";
+    const { writeAdminWindow } = await auth();
+    const { deviceName } = await onDemand(() => import("../../onboarding"));
+    await writeAdminWindow(minutes, deviceName());
+  },
+};
+
+/** The open-source licence applies to the software. */
 const data: NonNullable<SettingsSource["data"]> = (component, group) => component === "about" && group === "licences"
-  ? { facts: [{ title: "infraternal", rows: [{ key: "Licence", value: "AGPL-3.0-only" }, { key: "Commercial Features", value: "separate licence" }] }] }
+  ? { facts: [{ title: "infraternal", rows: [{ key: "Licence", value: "AGPL-3.0-only" }] }] }
   : undefined;
 
 /** The "Browser mesh peer" developer switch (D163, #580): stored per browser, off by default. */
@@ -51,7 +63,7 @@ const browserMeshPeer: NonNullable<ReturnType<NonNullable<SettingsSource["backin
 export const createProductRows = (admin: () => boolean, features?: FeatureLink, people = false) => {
   const appWindows = features ? appWindowsBacking(features) : undefined;
   const backing: NonNullable<SettingsSource["backing"]> = (id) =>
-    id === "app-key" ? keyLifetime : id === "app-windows" ? appWindows : id === "browser-mesh-peer" ? browserMeshPeer : undefined;
+    id === "app-key" ? keyLifetime : id === "admin-window" ? adminWindow : id === "app-windows" ? appWindows : id === "browser-mesh-peer" ? browserMeshPeer : undefined;
   return createRowsSource({ admin, backing, data, ...(people ? { people: renderPeople } : {}) });
 };
 

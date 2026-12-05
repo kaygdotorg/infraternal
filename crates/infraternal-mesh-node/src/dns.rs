@@ -1,6 +1,9 @@
 //! Mesh name records and DNS replies for socket and tunnel clients.
 
-use crate::{dataplane::Config, policy::model::validate_dns};
+use crate::{
+    dataplane::Config,
+    policy::model::{MeshError, validate_dns},
+};
 use hickory_proto::{
     op::{Message, MessageType, OpCode, ResponseCode},
     rr::{DNSClass, Name, RData, Record, RecordType, rdata::SOA},
@@ -93,14 +96,26 @@ impl Records {
     /// Builds the name set from a node's configuration: the node's own name
     /// and the names of its peers.
     ///
+    /// A public suffix (`com`, `co.uk`; see [`crate::policy::model::is_public_suffix`]) is
+    /// left out, so this node never answers or routes public names (#723). The mesh itself
+    /// keeps working under `.internal`: refusing the whole snapshot would cut every peer off
+    /// over one naming setting.
+    ///
     /// # Errors
-    /// Returns `InvalidData` if the suffix is not valid, a name is not a valid
+    /// Returns `InvalidData` if the suffix is not a valid domain name, a name is not a valid
     /// label or would exceed 253 bytes with a suffix, two nodes share a name,
     /// or a name refers to a peer that is not in the configuration.
     pub fn from_config(config: &Config) -> io::Result<Self> {
-        validate_dns(&config.dns_suffix, false).map_err(|_| invalid_config())?;
-        let mut suffixes = vec![config.dns_suffix.clone()];
-        if config.dns_suffix != crate::dataplane::DEFAULT_DNS_SUFFIX {
+        let mut suffixes = Vec::with_capacity(2);
+        match validate_dns(&config.dns_suffix, false) {
+            Ok(()) => suffixes.push(config.dns_suffix.clone()),
+            Err(MeshError::PublicSuffix) => {}
+            Err(_) => return Err(invalid_config()),
+        }
+        if !suffixes
+            .iter()
+            .any(|suffix| suffix == crate::dataplane::DEFAULT_DNS_SUFFIX)
+        {
             suffixes.push(crate::dataplane::DEFAULT_DNS_SUFFIX.to_owned());
         }
         suffixes.sort_unstable_by_key(|suffix| std::cmp::Reverse(suffix.len()));
@@ -260,6 +275,127 @@ pub fn response_for_records(packet: &[u8], records: &Records) -> io::Result<Vec<
     })
 }
 
+/// How one validated DNS query should be handled by a mesh resolver (#580).
+#[derive(Debug, PartialEq, Eq)]
+pub enum QueryAction {
+    /// Answer immediately with this encoded DNS reply packet.
+    Local(Vec<u8>),
+    /// Forward the original query packet to the host's saved upstream resolvers
+    /// (used for protected exact server/relay names and unknown names under
+    /// non-private suffixes so public DNS records under the same domain keep
+    /// working).
+    Forward,
+}
+
+/// Plans how to handle `packet` received from `source`, consulting
+/// `protected_hosts` (lowercase host names without trailing dot) so protected
+/// server/relay names and unknown names under non-private suffixes forward to
+/// upstream DNS instead of being answered with mesh IPs or `NXDOMAIN` (#580).
+///
+/// # Errors
+/// Reports why the resolver must drop a packet when it cannot send a reply.
+pub fn plan_query(
+    packet: &[u8],
+    records: &Records,
+    source: IpAddr,
+    protected_hosts: &[String],
+) -> Result<QueryAction, DropReason> {
+    if packet.len() > MAX_PACKET {
+        return Err(DropReason::Oversized);
+    }
+    let request = Message::from_vec(packet).map_err(|_| DropReason::Malformed)?;
+    if request.metadata.message_type != MessageType::Query {
+        return Err(DropReason::NotAQuery);
+    }
+    if request.metadata.op_code != OpCode::Query {
+        return error_response(&request, ResponseCode::NotImp).map(QueryAction::Local);
+    }
+    if request.queries.len() != 1
+        || !request.answers.is_empty()
+        || !request.authorities.is_empty()
+        || !request.additionals.is_empty()
+        || request.signature.is_some()
+    {
+        return error_response(&request, ResponseCode::FormErr).map(QueryAction::Local);
+    }
+
+    let question = request.queries[0].clone();
+    let mut reply = Message::response(request.metadata.id, request.metadata.op_code);
+    reply.queries.push(question.clone());
+    reply.edns.clone_from(&request.edns);
+    // Responses copy RD, while the response constructor clears other query flags.
+    reply.metadata.recursion_desired = request.metadata.recursion_desired;
+
+    let qname = question
+        .name()
+        .to_ascii()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let Some((suffix, label)) = matching_zone(&qname, &records.suffixes) else {
+        // Not our zone, so not authoritative: the client should ask its other servers.
+        reply.metadata.response_code = ResponseCode::Refused;
+        return encode(&reply).map(QueryAction::Local);
+    };
+    reply.metadata.authoritative = true;
+
+    if question.query_class() != DNSClass::IN {
+        reply.metadata.response_code = ResponseCode::Refused;
+        return encode(&reply).map(QueryAction::Local);
+    }
+    if source != IpAddr::V4(records.local_address) {
+        // A peer asking this node directly sees no names from its broader local view. Treat every
+        // such in-zone query as missing, so the answer cannot reveal whether the name exists here.
+        return negative_response(reply, suffix).map(QueryAction::Local);
+    }
+
+    // A strict parent of the coordinator name may still be in the local record
+    // view. It must not become an upstream forwarding scope.
+    let may_forward = !crate::upstream_dns::is_private_suffix(suffix)
+        && !crate::upstream_dns::is_server_parent(suffix);
+    if protected_hosts
+        .iter()
+        .any(|host| host.trim_end_matches('.').eq_ignore_ascii_case(&qname))
+    {
+        // The upstream selector requires an explicit scope for private names.
+        return Ok(QueryAction::Forward);
+    }
+
+    let address = if label.contains('.') {
+        None
+    } else {
+        records.names.get(label).copied()
+    };
+    let Some(address) = address else {
+        if may_forward {
+            return Ok(QueryAction::Forward);
+        }
+        return negative_response(reply, suffix).map(QueryAction::Local);
+    };
+    let rdata = match question.query_type() {
+        RecordType::A => Some(RData::A(address.ipv4.into())),
+        RecordType::AAAA => address.ipv6.map(|ipv6| RData::AAAA(ipv6.into())),
+        _ => None,
+    };
+    if let Some(rdata) = rdata {
+        reply.answers.push(Record::from_rdata(
+            question.name().clone(),
+            POSITIVE_TTL,
+            rdata,
+        ));
+    } else {
+        // NODATA is negative cache data too; advertise the same bounded TTL as NXDOMAIN.
+        reply.authorities.push(negative_soa(suffix)?);
+    }
+    encode(&reply).map(QueryAction::Local)
+}
+
+/// Builds a `SERVFAIL` reply for `packet` when upstream forwarding fails (#580).
+#[must_use]
+pub fn servfail_response(packet: &[u8]) -> Option<Vec<u8>> {
+    let request = Message::from_vec(packet).ok()?;
+    error_response(&request, ResponseCode::ServFail).ok()
+}
+
 /// Builds the reply to `packet` received from `source`.
 ///
 /// The outcomes, in order:
@@ -285,78 +421,29 @@ pub fn response_for_source(
     records: &Records,
     source: IpAddr,
 ) -> Result<Vec<u8>, DropReason> {
-    if packet.len() > MAX_PACKET {
-        return Err(DropReason::Oversized);
+    match plan_query(packet, records, source, &[])? {
+        QueryAction::Local(reply) => Ok(reply),
+        QueryAction::Forward => {
+            // Standalone callers without an upstream forwarder keep the historical NXDOMAIN reply.
+            let request = Message::from_vec(packet).map_err(|_| DropReason::Malformed)?;
+            let question = request.queries[0].clone();
+            let mut reply = Message::response(request.metadata.id, request.metadata.op_code);
+            reply.queries.push(question.clone());
+            reply.edns.clone_from(&request.edns);
+            reply.metadata.recursion_desired = request.metadata.recursion_desired;
+            reply.metadata.authoritative = true;
+            let qname = question
+                .name()
+                .to_ascii()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            let Some((suffix, _)) = matching_zone(&qname, &records.suffixes) else {
+                reply.metadata.response_code = ResponseCode::Refused;
+                return encode(&reply);
+            };
+            negative_response(reply, suffix)
+        }
     }
-    let request = Message::from_vec(packet).map_err(|_| DropReason::Malformed)?;
-    if request.metadata.message_type != MessageType::Query {
-        return Err(DropReason::NotAQuery);
-    }
-    if request.metadata.op_code != OpCode::Query {
-        return error_response(&request, ResponseCode::NotImp);
-    }
-    if request.queries.len() != 1
-        || !request.answers.is_empty()
-        || !request.authorities.is_empty()
-        || !request.additionals.is_empty()
-        || request.signature.is_some()
-    {
-        return error_response(&request, ResponseCode::FormErr);
-    }
-
-    let question = request.queries[0].clone();
-    let mut reply = Message::response(request.metadata.id, request.metadata.op_code);
-    reply.queries.push(question.clone());
-    reply.edns.clone_from(&request.edns);
-    // Responses copy RD, while the response constructor clears other query flags.
-    reply.metadata.recursion_desired = request.metadata.recursion_desired;
-
-    let qname = question
-        .name()
-        .to_ascii()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    let Some((suffix, label)) = matching_zone(&qname, &records.suffixes) else {
-        // Not our zone, so not authoritative: the client should ask its other servers.
-        reply.metadata.response_code = ResponseCode::Refused;
-        return encode(&reply);
-    };
-    reply.metadata.authoritative = true;
-
-    if question.query_class() != DNSClass::IN {
-        reply.metadata.response_code = ResponseCode::Refused;
-        return encode(&reply);
-    }
-    if source != IpAddr::V4(records.local_address) {
-        // A peer asking this node directly sees no names from its broader local view. Treat every
-        // such in-zone query as missing, so the answer cannot reveal whether the name exists here.
-        return negative_response(reply, suffix);
-    }
-
-    let address = if label.contains('.') {
-        None
-    } else {
-        records.names.get(label).copied()
-    };
-    let Some(address) = address else {
-        return negative_response(reply, suffix);
-    };
-    let rdata = match question.query_type() {
-        RecordType::A => Some(RData::A(address.ipv4.into())),
-        RecordType::AAAA => address.ipv6.map(|ipv6| RData::AAAA(ipv6.into())),
-        _ => None,
-    };
-    if let Some(rdata) = rdata {
-        reply.answers.push(Record::from_rdata(
-            question.name().clone(),
-            POSITIVE_TTL,
-            rdata,
-        ));
-    } else {
-        // NODATA is negative cache data too; advertise the same bounded TTL as NXDOMAIN.
-        reply.authorities.push(negative_soa(suffix)?);
-    }
-    encode(&reply)
 }
 
 /// A bare error reply to a query this resolver cannot handle, with `code` and the query's id.
@@ -579,5 +666,144 @@ mod source_tests {
             response_for_source(&[0; MAX_PACKET + 1], &records, source),
             Err(DropReason::Oversized)
         );
+    }
+
+    /// Under the D165 default suffix (`test.ssh.kayg.org`), known mesh hosts answer locally,
+    /// while the exact server name, relay names under the suffix (even if a mesh host shares the
+    /// label), and unknown names under the public suffix forward to upstream DNS; unknown names
+    /// under `.internal` stay local `NXDOMAIN` (#580).
+    #[test]
+    fn plan_query_forwards_protected_and_unknown_public_names_and_answers_mesh_hosts() {
+        let own = Ipv4Addr::new(10, 254, 0, 2);
+        let mut records = Records {
+            local_address: own,
+            suffixes: vec!["test.ssh.kayg.org".to_owned(), "internal".to_owned()],
+            names: BTreeMap::new(),
+        };
+        records
+            .insert(
+                "laptop",
+                Addresses {
+                    ipv4: own,
+                    ipv6: None,
+                },
+            )
+            .unwrap();
+        records
+            .insert(
+                "relay1",
+                Addresses {
+                    ipv4: Ipv4Addr::new(10, 254, 0, 3),
+                    ipv6: None,
+                },
+            )
+            .unwrap();
+        let source = IpAddr::V4(own);
+        let protected = vec![
+            "test.ssh.kayg.org".to_owned(),
+            "relay1.test.ssh.kayg.org".to_owned(),
+            "relay1.internal".to_owned(),
+        ];
+
+        // Known mesh host under D165 suffix answers locally.
+        match plan_query(
+            &query_for("laptop.test.ssh.kayg.org"),
+            &records,
+            source,
+            &protected,
+        )
+        .unwrap()
+        {
+            QueryAction::Local(reply) => {
+                assert_eq!(outcome(&reply), (ResponseCode::NoError, 1, true));
+            }
+            QueryAction::Forward => panic!("mesh host must answer locally"),
+        }
+
+        // Exact server name (zone apex) must forward to upstream.
+        assert_eq!(
+            plan_query(
+                &query_for("test.ssh.kayg.org"),
+                &records,
+                source,
+                &protected
+            )
+            .unwrap(),
+            QueryAction::Forward
+        );
+
+        // Relay under the suffix must forward to upstream even though peer 2 has label `relay1`.
+        assert_eq!(
+            plan_query(
+                &query_for("relay1.test.ssh.kayg.org"),
+                &records,
+                source,
+                &protected
+            )
+            .unwrap(),
+            QueryAction::Forward
+        );
+
+        // An exact private relay can use an explicit host resolver scope.
+        assert_eq!(
+            plan_query(&query_for("relay1.internal"), &records, source, &protected).unwrap(),
+            QueryAction::Forward
+        );
+
+        // Unknown name under public suffix forwards so public records under the domain work.
+        assert_eq!(
+            plan_query(
+                &query_for("www.test.ssh.kayg.org"),
+                &records,
+                source,
+                &protected
+            )
+            .unwrap(),
+            QueryAction::Forward
+        );
+
+        // Unknown name under private `.internal` stays local NXDOMAIN.
+        match plan_query(&query_for("absent.internal"), &records, source, &protected).unwrap() {
+            QueryAction::Local(reply) => {
+                assert_eq!(outcome(&reply), (ResponseCode::NXDomain, 0, true));
+            }
+            QueryAction::Forward => panic!("absent .internal name must not forward"),
+        }
+    }
+}
+
+/// A node never answers for a public DNS suffix (#723, D165).
+#[cfg(test)]
+mod public_suffix_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// A snapshot that names this node `web` under `suffix`, with no peers.
+    fn config(suffix: &str) -> Config {
+        serde_json::from_value(serde_json::json!({
+            "node": 1, "version": 1, "name": "web", "dns_suffix": suffix,
+            "addresses": {"ipv4": "10.254.0.7", "ipv6": "fd00::7"},
+            "default_policy": "Deny", "peers": {}
+        }))
+        .unwrap()
+    }
+
+    /// `com`, `co.uk` and the reverse tree leave only `.internal`, and the snapshot is still accepted.
+    #[test]
+    fn a_public_suffix_is_not_routed_and_the_mesh_zone_keeps_working() {
+        for public in ["com", "co.uk", "in-addr.arpa"] {
+            let records = Records::from_config(&config(public)).unwrap();
+            assert_eq!(records.suffixes(), ["internal"], "{public}");
+        }
+    }
+
+    /// An owner's domain answers beside `.internal`; a malformed suffix still refuses the snapshot.
+    #[test]
+    fn an_own_domain_is_routed_beside_the_mesh_zone() {
+        let records = Records::from_config(&config("vpn.kayg.org")).unwrap();
+        assert_eq!(records.suffixes(), ["vpn.kayg.org", "internal"]);
+        let records = Records::from_config(&config("internal")).unwrap();
+        assert_eq!(records.suffixes(), ["internal"]);
+        assert!(Records::from_config(&config("Not A Name")).is_err());
     }
 }

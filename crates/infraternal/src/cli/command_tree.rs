@@ -357,6 +357,7 @@ fn long_about<'a>(
     about
 }
 
+/// Set the argument parser and help label from the declared input schema.
 fn input_argument(name: &str, schema: &JsonSchema, required: bool, visible: bool) -> Arg {
     let long_name = name.replace('_', "-");
     let mut argument = Arg::new(name.to_owned())
@@ -383,7 +384,7 @@ fn input_argument(name: &str, schema: &JsonSchema, required: bool, visible: bool
             .value_name("VALUE")
             .action(ArgAction::Append)
             .num_args(1),
-        JsonSchemaType::String | JsonSchemaType::Object => argument
+        JsonSchemaType::Any | JsonSchemaType::String | JsonSchemaType::Object => argument
             .value_name(name.to_ascii_uppercase())
             .action(ArgAction::Set),
     };
@@ -536,8 +537,12 @@ mod tests {
                     panic!("{} must carry its shared hosted definition", path.join(" "))
                 });
             assert_eq!(hosted.id, action_id);
-            // D333: inside its scope a key needs no further tap, removal included.
-            assert!(!hosted.fresh_passkey, "{action_id}");
+            // D427 binds host removal to an exact tap. Ordinary scoped calls keep D333.
+            assert_eq!(
+                hosted.fresh_passkey,
+                action_id == "remote.host.remove",
+                "{action_id}"
+            );
         }
 
         let matches = build(&registry)
@@ -640,6 +645,7 @@ mod tests {
         assert!(missing.is_empty(), "commands without --json: {missing:?}");
     }
 
+    /// Keeps internal implementation terms out of command help and examples.
     #[test]
     fn public_help_is_plain_words() {
         // D299: no "plugin actions", no empty group, no internal vocabulary, one style.
@@ -668,10 +674,7 @@ mod tests {
             if command.is_hide_set() {
                 return;
             }
-            let about = command
-                .get_about()
-                .map(ToString::to_string)
-                .unwrap_or_default();
+            let about = command.get_about().map_or_default(ToString::to_string);
             if about.is_empty() {
                 problems.push(format!("{path}: no description"));
             } else {
@@ -684,10 +687,7 @@ mod tests {
                 {
                     continue;
                 }
-                let help = argument
-                    .get_help()
-                    .map(ToString::to_string)
-                    .unwrap_or_default();
+                let help = argument.get_help().map_or_default(ToString::to_string);
                 words(&help, &format!("{path} --{}", argument.get_id()), problems);
             }
             for child in command.get_subcommands() {
@@ -1089,6 +1089,7 @@ mod backmerge_tests {
         );
     }
 
+    /// The removal route keeps its production bindings, and D334 rejects retain on both steps.
     #[test]
     fn removal_and_retention_inputs_keep_the_production_runtime_bindings() {
         let registry = registry().unwrap();
@@ -1100,7 +1101,6 @@ mod backmerge_tests {
                 "--server",
                 "https://localhost",
                 "--finish",
-                "--retain",
                 "--json",
             ])
             .unwrap();
@@ -1127,6 +1127,20 @@ mod backmerge_tests {
             missing_server.kind(),
             clap::error::ErrorKind::MissingRequiredArgument
         );
+        for step in [None, Some("--finish")] {
+            let args = [
+                "infraternal",
+                "remove-host",
+                "00000000-0000-0000-0000-000000000001",
+                "--server",
+                "https://localhost",
+                "--retain",
+            ];
+            let retain = build(&registry)
+                .try_get_matches_from(args.into_iter().chain(step))
+                .expect_err("removal does not offer to retain the installation");
+            assert_eq!(retain.kind(), clap::error::ErrorKind::UnknownArgument);
+        }
         let matches = build(&registry)
             .try_get_matches_from([
                 "infraternal",

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Role: assemble (and optionally sign) the macOS capture companion app bundle from the desktop crate's release build (#146, D203).
 #
-# The bundle's only executable is the Swift companion that crates/plugins/desktop/build.rs
-# compiles into OUT_DIR for the `desktop` feature. macOS attributes Screen Recording,
-# Accessibility and event posting to this bundle's designated requirement, so the bundle
-# ID and executable name are fixed. The script never requests or changes a privacy
+# The main executable is the Swift companion that crates/plugins/desktop/build.rs
+# compiles into OUT_DIR for the `desktop` feature. It ships with a power events helper.
+# macOS attributes Screen Recording, Accessibility and event posting to this bundle's
+# designated requirement, so the bundle ID and main executable name are fixed. The script never requests or changes a privacy
 # permission and never touches any keychain other than the one passed with --keychain.
 set -euo pipefail
 # The capture app's test build (unchecked stdin and --capture-still, #615) is never bundled:
@@ -56,6 +56,15 @@ minos="$(/usr/bin/vtool -show-build "$native" | /usr/bin/awk '$1 == "minos" { pr
 rm -rf -- "$bundle"
 mkdir -p -- "$bundle/Contents/MacOS"
 install -m 0755 "$native" "$bundle/Contents/MacOS/InfraternalCaptureHelper"
+# The power events helper the agent starts (#580). It lies inside this bundle, which
+# the installer copies whole, and needs no entitlement or permission.
+(
+    unset DEVELOPER_DIR TOOLCHAINS SDKROOT
+    /usr/bin/xcrun --sdk macosx swiftc -O -swift-version 5 -target "arm64-apple-macos$minos" \
+        -file-prefix-map "$root=/infraternal" -module-name PowerEvents \
+        -o "$bundle/Contents/MacOS/infraternal-power-events" "$root/apps/macos/PowerEvents/main.swift"
+)
+/usr/bin/strip -Sx "$bundle/Contents/MacOS/infraternal-power-events"
 # LSUIElement: a background companion with no Dock icon or menu bar of its own;
 # its only UI is the nonactivating control indicator panel.
 cat >"$bundle/Contents/Info.plist" <<PLIST
@@ -81,10 +90,13 @@ PLIST
 /usr/bin/plutil -lint -s "$bundle/Contents/Info.plist"
 
 if [[ -n "$identity" ]]; then
-    # One executable and no nested code: sign the bundle once, hardened runtime,
-    # no entitlements (the companion needs no runtime exceptions).
-    /usr/bin/codesign --force --options runtime --timestamp=none \
-        --keychain "$keychain" -s "$identity" "$bundle"
+    source "$root/scripts/release/macos-capture-signing"
+    # Sign one code item with the selected Developer ID and no entitlements.
+    sign_code() {
+        /usr/bin/codesign --force --options runtime --timestamp --keychain "$keychain" -s "$identity" "$1"
+    }
+    sign_capture_app "$bundle" sign_code
     /usr/bin/codesign --verify --deep --strict "$bundle"
+    /usr/bin/python3 -I "$root/scripts/release/macos-verify-bundle.py" "$bundle"
 fi
 printf '%s\n' "$bundle"

@@ -17,6 +17,16 @@ fn fields(frame: &Frame<'_>) -> Value {
                     session_id,
                     delivery,
                 } => json!({"kind":"attach","sessionId":session_id,"delivery":*delivery as u8}),
+                Message::NativeAttach {
+                    session_id,
+                    delivery,
+                    attachment_id,
+                } => {
+                    json!({"kind":"nativeAttach","sessionId":session_id,"delivery":*delivery as u8,"attachmentId":attachment_id})
+                }
+                Message::AttachAccepted { attachment_id } => {
+                    json!({"kind":"attachAccepted","attachmentId":attachment_id})
+                }
                 Message::Video {
                     sequence,
                     capture_ns,
@@ -73,6 +83,7 @@ fn fields(frame: &Frame<'_>) -> Value {
                 }
                 Message::Fragment {
                     session_id,
+                    attachment_id,
                     sequence,
                     capture_ns,
                     keyframe,
@@ -80,7 +91,11 @@ fn fields(frame: &Frame<'_>) -> Value {
                     offset,
                     bytes,
                 } => {
-                    json!({"kind":"fragment","sessionId":session_id,"sequence":sequence.to_string(),"captureNs":capture_ns.to_string(),"keyframe":keyframe,"total":total,"offset":offset,"bytes":bytes})
+                    let mut fragment = json!({"kind":"fragment","sessionId":session_id,"sequence":sequence.to_string(),"captureNs":capture_ns.to_string(),"keyframe":keyframe,"total":total,"offset":offset,"bytes":bytes});
+                    if let Some(id) = attachment_id {
+                        fragment["attachmentId"] = json!(id);
+                    }
+                    fragment
                 }
             };
             json!({"type":"Desktop","message":message})

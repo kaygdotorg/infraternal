@@ -27,6 +27,7 @@ use crate::{
     diagnostics::{storage_error, storage_sql_error},
     policy::networks::{Network, NetworkRefusal, check_routable},
 };
+use infraternal_plugin_api::AdminWindow;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{Row, SqlitePool};
@@ -49,7 +50,7 @@ pub enum Actor<'a> {
         /// The account id.
         id: &'a str,
         /// The token hash to recheck freshness with, when the adapter demanded it.
-        fresh: Option<&'a str>,
+        fresh: Option<(&'a str, &'a AdminWindow)>,
     },
     /// Root or the server's account on the server machine (D400): owner authority, no passkey.
     /// The audit row names the owner account, with `"via":"local"` in its detail.
@@ -179,6 +180,13 @@ pub(crate) struct Auditor {
     local: bool,
 }
 
+impl Auditor {
+    /// The account a call the authority check already admitted is recorded for.
+    pub(crate) fn admitted(user: String, local: bool) -> Self {
+        Self { user, local }
+    }
+}
+
 /// Check owner authority (and freshness, when the adapter demanded it) inside `tx`.
 pub(crate) async fn authorize(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -197,16 +205,10 @@ pub(crate) async fn authorize(
             if !owner {
                 return Err(MeshApiError::Denied);
             }
-            if let Some(hash) = fresh
-                && !infraternal_plugin_api::fresh_session_tx(
-                    tx,
-                    hash,
-                    id,
-                    now,
-                    infraternal_plugin_api::ADMIN_WINDOW_SECONDS,
-                )
-                .await
-                .map_err(|error| storage_sql_error(error))?
+            if let Some((hash, window)) = fresh
+                && !infraternal_plugin_api::fresh_session_tx(tx, hash, id, now, window.seconds())
+                    .await
+                    .map_err(|error| storage_sql_error(error))?
             {
                 return Err(MeshApiError::FreshRequired);
             }

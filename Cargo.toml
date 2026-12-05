@@ -10,6 +10,7 @@ members = [
     "crates/infraternal",
     "crates/infraternal-protocol",
     "crates/infraternal-canvas-model",
+    "crates/infraternal-search",
     "crates/infraternal-link",
     "crates/infraternal-plugin-api",
     "crates/infraternal-server",
@@ -21,6 +22,7 @@ members = [
     "crates/infraternal-status",
     "crates/infraternal-test-support",
     "crates/infraternal-sign-in",
+    "crates/infraternal-sig",
     "crates/infraternal-tunnel-ffi",
     "crates/infraternal-client-ffi",
     "crates/infraternal-browser-peer",
@@ -35,6 +37,8 @@ members = [
     "crates/plugins/release",
     "crates/plugins/desktop",
     "crates/plugins/secrets",
+    "crates/plugins/secrets/wasm",
+    "crates/plugins/vnc",
 ]
 
 [workspace.package]
@@ -47,6 +51,7 @@ infraternal-canvas-model = { version = "0.1.0", path = "crates/infraternal-canva
 infraternal-browser-peer = { version = "0.1.0", path = "crates/infraternal-browser-peer" }
 infraternal-link = { version = "0.1.0", path = "crates/infraternal-link" }
 infraternal-plugin-api = { version = "0.1.0", path = "crates/infraternal-plugin-api" }
+infraternal-sig = { version = "0.1.0", path = "crates/infraternal-sig" }
 argon2 = "0.6"
 # Retain the server's HTTP, JSON, WebSocket and tracing paths; the form, query,
 # matched-path and original-URI extractors are not used [#198].
@@ -74,10 +79,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 futures-util = "0.3"
 # Both mesh crates use the same pinned engine and ring backend (D289, D352).
-gotatun = { version = "0.10.3", git = "https://github.com/kaygdotorg/gotatun", rev = "e662387100ac49bced8561a4b283d5c40cb26bcf", default-features = false, features = ["device", "ring"] }
+gotatun = { version = "0.10.3", git = "https://github.com/kaygdotorg/gotatun", rev = "cfb799f3609bbe9611ce0c692b4eb653d2ca5652", default-features = false, features = ["device", "ring"] }
 # Secrets plugin KDBX 4.1 engine pinned to our hardened fork (D405, #609).
-keepass = { version = "=0.0.0-placeholder-version", git = "https://github.com/kaygdotorg/keepass-rs", rev = "3a1a0337ab1937ec894fc0088218147f2936a627", features = ["save_kdbx4"] }
-hickory-proto = { version = "=0.26.3", default-features = false, features = ["std"] }
+keepass = { version = "=0.0.0-placeholder-version", git = "https://github.com/kaygdotorg/keepass-rs", rev = "7f78e90a15651d4a6210b0f10f292557d33c9304", features = ["save_kdbx4"] }
+hickory-proto = { version = "=0.26.4", default-features = false, features = ["std"] }
 # One `getaddrinfo` call with hints, for lookups of one address family (#580). Pinned:
 # it is only glue around the system resolver, which stays in charge.
 dns-lookup = "=4.0.2"
@@ -239,5 +244,7 @@ opt-level = "z"
 
 # Keep the D289 SSH engine's transport fixes and optional algorithms reviewable.
 [patch.crates-io]
+# Clear temporary ML-DSA key material until a release includes the fix (#762).
+libcrux-ml-dsa = { git = "https://github.com/kaygdotorg/libcrux", rev = "18aae34b52c1b5abe5ce9d9eb216c81c9e9f54bd" }
 russh = { path = "vendor/russh" }
 russh-sftp = { path = "vendor/russh-sftp" }

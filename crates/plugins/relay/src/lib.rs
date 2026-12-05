@@ -13,6 +13,9 @@ pub mod browser_lease;
 pub mod client;
 #[cfg(feature = "client-runtime")]
 pub mod probe;
+/// The service stderr reporter for refusals.
+#[cfg(feature = "runtime")]
+mod refusals;
 #[cfg(feature = "runtime")]
 pub mod relay;
 /// The same relay protocol carried inside mutual TLS on a byte stream.

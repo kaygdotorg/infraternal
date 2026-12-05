@@ -119,10 +119,21 @@ async fn mesh_plugin_discovery_disable_and_restart_preserve_control_socket() {
         .find(|plugin| plugin["descriptor"]["id"] == "mesh")
         .expect("compiled mesh feature is missing")["descriptor"];
     assert_eq!(descriptor["id"], "mesh");
-    // 21 before subnet routes added list, approve and revoke (D197 M3), and decline (#580).
-    assert_eq!(descriptor["actions"].as_array().unwrap().len(), 25);
+    // Publish assignments and access reviews are all visible in discovery (#686).
+    let actions = descriptor["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 31);
+    for id in [
+        "mesh.publish.assignment.list",
+        "mesh.publish.assignment.mark",
+        "mesh.publish.assignment.unmark",
+        "mesh.rule.explain",
+        "mesh.rule.preview",
+        "mesh.rule.note.edit",
+    ] {
+        assert!(actions.iter().any(|action| action["id"] == id), "{id}");
+    }
     assert_eq!(descriptor["roles"][0]["requires"], json!(["server"]));
-    for action in descriptor["actions"].as_array().unwrap() {
+    for action in actions {
         assert_ne!(action["summary"].as_str().unwrap(), "");
         assert_ne!(
             action["instructions"].as_array().unwrap().as_slice(),
@@ -339,8 +350,8 @@ async fn disabling_mesh_joins_pending_writer_and_refuses_nonowner_switches() {
         0,
         &Frame::Call {
             call_id: 3,
-            action_id: "mesh.node.delete",
-            input_json: br#"{"node_id":1}"#,
+            action_id: "mesh.node.rename",
+            input_json: br#"{"node_id":1,"name":"renamed"}"#,
         },
     )
     .await;
@@ -457,6 +468,7 @@ async fn next_hosted(hub: &mut crate::plugins::SocketPlugins) -> bytes::Bytes {
     }
 }
 #[tokio::test]
+/// Withdrawing an old Mesh worker cannot end the replacement worker.
 async fn mesh_lifecycle_withdrawals_survive_calls_but_never_end_a_replacement() {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
@@ -476,7 +488,7 @@ async fn mesh_lifecycle_withdrawals_survive_calls_but_never_end_a_replacement() 
         .with_authority_read_timeout(Duration::from_secs(2)),
     );
     let runtime = state.plugins.clone();
-    let mut hub = state.plugin_socket(&owner, &f.session);
+    let mut hub = state.plugin_socket(&owner, &f.session, None);
     let subscription = Frame::Subscribe {
         sub_id: 77,
         filter_json: br#"{"topic":"mesh"}"#,
@@ -611,6 +623,39 @@ fn mesh_destructive_metadata_matches_frozen_confirmation_requirements() {
             "mesh.manage_tags",
             "mesh.manage_grants",
             "mesh.manage_roles"
+        ]
+    );
+}
+
+/// Keep the Mesh-local writes with no passkey policy on a closed list (#733).
+/// Governed Publish writes use their own proof policy, which the adapter tests cover (D410).
+#[test]
+fn mesh_writes_without_passkey_policy_are_a_closed_list() {
+    use infraternal_plugin_mesh::descriptor::{ACTIONS, PUBLISH_ACTIONS, needs_admin_window};
+
+    let mut open: Vec<_> = ACTIONS
+        .iter()
+        .filter(|action| {
+            action.effect != infraternal_plugin_api::Effect::Read
+                && !action.fresh_passkey
+                && !needs_admin_window(action)
+                && !PUBLISH_ACTIONS
+                    .iter()
+                    .any(|publish| publish.id == action.id)
+        })
+        .map(|action| action.id)
+        .collect();
+    open.sort_unstable();
+    assert_eq!(
+        open,
+        vec![
+            "mesh.node.enroll",
+            "mesh.node.observe",
+            "mesh.node.rename",
+            "mesh.route.decline",
+            "mesh.rule.note.edit",
+            "mesh.tag.create",
+            "mesh.tag.rename",
         ]
     );
 }

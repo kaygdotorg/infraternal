@@ -42,7 +42,7 @@ while True:
     request = read_frame()
     if request is None:
         break
-    kind, _ = request
+    kind, payload = request
     if kind == 2:
         send(66, {"capture_rect": {"x": 0, "y": 0, "width": 64, "height": 48}})
         video(1, False)
@@ -54,5 +54,12 @@ while True:
     elif kind == 5:
         send(68, {"restored": True})
         break
+    elif kind == 11:
+        active = json.loads(payload)["active"]
+        if not active:
+            video(2, True)
+        send(68, {"viewer": active})
+        if active:
+            video(3, True)
     else:
         send(68, {"state": "on"})

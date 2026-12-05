@@ -10,8 +10,12 @@
 //! sentence and reports nothing to roll back. The owner controls therefore ship without being
 //! able to change anything, which is the safe default.
 use crate::update::Confirmed;
-use infraternal_plugin_api::Operation;
-use serde::Serialize;
+use infraternal_plugin_api::{
+    Operation,
+    authority::{Admission, RestartAudit},
+};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Why apply and rollback refuse while S4 is not part of this build.
 pub const NOT_BUILT: &str = "applying updates is not available in this build yet";
@@ -26,6 +30,18 @@ pub struct RollbackPlan {
     pub to: String,
     /// When the pre-update database copy was taken, in Unix seconds. Data written after this is lost.
     pub copy_taken_at: i64,
+    /// Opaque identity of the reviewed database copy.
+    pub copy_id: String,
+}
+
+/// Exact rollback target the caller reviewed, when it supplied one.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollbackReview {
+    /// Version the caller expects to restore.
+    pub version: Option<String>,
+    /// Database copy the browser reviewed. A version alone can name a different copy later.
+    pub copy_id: Option<String>,
 }
 
 /// What was started, for the answer to the caller. The server restarts warm, so the
@@ -43,16 +59,26 @@ pub struct Started {
 pub trait UpdateApplier: Send + Sync {
     /// Switch to `release`, the release [`crate::update::Updater::confirm_staged`] just
     /// re-verified. The implementation holds `release` (and so the folder lock) until the switch
-    /// is done, and records `applied` or `failed` in the history.
+    /// is done. Returning acceptance transfers responsibility for the audit to the worker.
+    /// The worker settles a refusal itself. A successful restart settles the pending row.
     /// # Errors
     /// A fixed public sentence saying why nothing was started.
-    fn apply(&self, release: Confirmed) -> Operation<'_, Result<Started, &'static str>>;
+    fn apply(
+        &self,
+        release: Confirmed,
+        admission: Arc<dyn Admission>,
+        audit: Option<RestartAudit>,
+    ) -> Operation<'_, Result<Started, &'static str>>;
 
-    /// Go back to the previous version with the pre-update database copy (D295). It needs no
-    /// passkey: the CA frame travels with the warm restart.
+    /// Go back to the previous version with the pre-update database copy (D295).
+    /// Recheck `admission` and any named version after preparation, before changing rollback state.
     /// # Errors
     /// A fixed public sentence saying why nothing was started (for example, nothing to go back to).
-    fn rollback(&self) -> Operation<'_, Result<Started, &'static str>>;
+    fn rollback(
+        &self,
+        admission: Arc<dyn Admission>,
+        review: RollbackReview,
+    ) -> Operation<'_, Result<Started, &'static str>>;
 
     /// What [`UpdateApplier::rollback`] would do now, or `None` when there is nothing to go back to.
     fn rollback_plan(&self) -> Option<RollbackPlan>;
@@ -62,10 +88,19 @@ pub trait UpdateApplier: Send + Sync {
 pub struct Unavailable;
 
 impl UpdateApplier for Unavailable {
-    fn apply(&self, _release: Confirmed) -> Operation<'_, Result<Started, &'static str>> {
+    fn apply(
+        &self,
+        _release: Confirmed,
+        _admission: Arc<dyn Admission>,
+        _audit: Option<RestartAudit>,
+    ) -> Operation<'_, Result<Started, &'static str>> {
         Box::pin(async { Err(NOT_BUILT) })
     }
-    fn rollback(&self) -> Operation<'_, Result<Started, &'static str>> {
+    fn rollback(
+        &self,
+        _admission: Arc<dyn Admission>,
+        _review: RollbackReview,
+    ) -> Operation<'_, Result<Started, &'static str>> {
         Box::pin(async { Err(NOT_BUILT) })
     }
     fn rollback_plan(&self) -> Option<RollbackPlan> {

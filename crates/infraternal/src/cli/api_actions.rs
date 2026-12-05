@@ -1,25 +1,33 @@
 //! Sends registered CLI actions to their signed-in server over bearer-only HTTPS [16][202][303].
 
 use crate::{
-    cli::output::{CommandResult, CommandState, Exit, emit, print_progress},
+    cli::output::{CommandResult, CommandState, Exit, RenderOptions, emit},
     sign_in,
 };
 use clap::ArgMatches;
-use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Request, StatusCode,
     header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderValue},
 };
+use infraternal_plugin_api::authority::{SURFACE_HEADER, Surface};
 use serde_json::{Value, json};
-use std::{collections::HashSet, fmt::Write as _, pin::Pin, process::ExitCode, time::Duration};
+use std::{
+    collections::HashSet, fmt::Write as _, io::IsTerminal as _, pin::Pin, process::ExitCode,
+    time::Duration,
+};
 use tokio::net::TcpStream;
-use tokio_tungstenite::{client_async, tungstenite::Message};
 use url::Url;
 use zeroize::Zeroizing;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
-const ADD_HOST_TIMEOUT: Duration = Duration::from_secs(240);
+/// Local transport for the scoped add-host command.
+#[cfg(feature = "ssh")]
+#[path = "client_host_setup.rs"]
+mod client_host_setup;
+/// A governed action may download and verify a release; wait a little longer than the server does.
+#[cfg(feature = "release")]
+const GOVERNED_TIMEOUT: Duration = Duration::from_secs(160);
 const MAX_RESPONSE: usize = 256 * 1024;
 const MAX_DIAGNOSTIC: usize = 16 * 1024;
 const MAX_HOST_PAGES: usize = 24;
@@ -41,11 +49,40 @@ impl ActionFailure {
         }
     }
 
+    /// Attach the server's safe details for the command result.
     fn with_details(mut self, details: impl Into<String>, data: Value) -> Self {
         self.details = Some(details.into());
         self.data = data;
         self
     }
+}
+
+/// Display the shared explanation and the reviewed pairs in server order.
+fn access_points(data: &Value) -> String {
+    let detail = data["points"].as_array().into_iter().flatten();
+    let impact = data["pairs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|pair| pair["points"].as_array().into_iter().flatten());
+    let points = detail
+        .chain(impact)
+        .filter_map(|point| point["text"].as_str())
+        .map(|text| format!("• {text}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if points.is_empty() {
+        return serde_json::to_string_pretty(data).unwrap_or_default();
+    }
+    let mut body = points;
+    if data["complete"] == false {
+        body.push_str("\nThe preview is incomplete. Refresh the review.");
+    }
+    if data["next_cursor"].is_object() {
+        use std::fmt::Write as _;
+        let _ = write!(body, "\nContinue with cursor {}", data["next_cursor"]);
+    }
+    body
 }
 
 /// Run one hosted action with the key selected through the existing private credential store.
@@ -124,14 +161,7 @@ pub fn run(
     };
     let result = crate::block_on(
         &runtime,
-        dispatch(
-            &command,
-            definition,
-            &server,
-            &credential.api_key,
-            input,
-            json_output,
-        ),
+        dispatch(definition, &server, &credential.api_key, input, json_output),
     );
     match result {
         Ok(data) => {
@@ -140,19 +170,45 @@ pub fn run(
                 let link = data["link"].as_str().unwrap_or_default();
                 let qr = sign_in::terminal_qr(link).unwrap_or_default();
                 Some(format!("{link}\n\n{qr}"))
+            } else if definition.id == "keys.list" && !json_output {
+                Some(key_list_body(
+                    &data,
+                    RenderOptions::detect(std::io::stdout().is_terminal()),
+                ))
+            } else if !json_output
+                && matches!(definition.id, "mesh.rule.explain" | "mesh.rule.preview")
+            {
+                Some(access_points(&data))
             } else {
                 None
             };
-            let result = CommandResult::new(
-                &command,
-                CommandState::Ready,
-                if data["dry_run"] == true {
+            let message = match definition.id {
+                "keys.list" if data["keys"].as_array().is_some_and(Vec::is_empty) => {
+                    "No API keys.".to_owned()
+                }
+                "keys.revoke" if data["dry_run"] == true => "Key revocation reviewed.".to_owned(),
+                "keys.revoke" if data["revoked"] == true => format!(
+                    "Revoked {}.",
+                    terminal_safe(data["device"].as_str().unwrap_or("the key")),
+                ),
+                "keys.revoke" => "This key no longer works.".to_owned(),
+                _ if data["dry_run"] == true => {
                     "Dry run: nothing was changed. Run it again without --dry-run to apply."
-                } else {
-                    success_message(definition.id)
-                },
-                data,
-            );
+                        .to_owned()
+                }
+                _ => success_message(definition.id).to_owned(),
+            };
+            let next_cursor = data["next_cursor"].as_i64();
+            let result = CommandResult::new(&command, CommandState::Ready, message, data);
+            let result = if let ("keys.list", Some(cursor)) = (definition.id, next_cursor) {
+                let server_arg = server_override
+                    .map_or_else(String::new, |server| format!(" --server {server}"));
+                result.with_next_step(format!(
+                    "infraternal keys list --after {cursor}{server_arg}"
+                ))
+            } else {
+                result
+            };
             let result = if let Some(body) = body {
                 result.with_body(body)
             } else {
@@ -160,11 +216,17 @@ pub fn run(
             };
             emit(result, json_output, Exit::Ok)
         }
-        Err(failure) => emit_failure(
-            &command,
-            scrub_failure(failure, credential.api_key.as_str()),
-            json_output,
-        ),
+        Err(failure) => {
+            #[cfg(feature = "ssh")]
+            if failure.exit == Exit::Interrupted {
+                client_host_setup::interrupted(&command, json_output);
+            }
+            emit_failure(
+                &command,
+                scrub_failure(failure, credential.api_key.as_str()),
+                json_output,
+            )
+        }
     }
 }
 
@@ -195,11 +257,50 @@ fn command_input(
     matches: &ArgMatches,
 ) -> Result<Value, ActionFailure> {
     match action.id {
-        "server.status" | "sessions.list" | "people.list" => Ok(json!({})),
+        "server.status" | "sessions.list" | "people.list" | "security.admin-window.read" => {
+            Ok(json!({}))
+        }
+        "security.admin-window.update" => {
+            let minutes = matches
+                .get_one::<i64>("minutes")
+                .copied()
+                .filter(|&minutes| infraternal_plugin_api::valid_admin_window_minutes(minutes))
+                .ok_or_else(|| {
+                    ActionFailure::new(Exit::Usage, "Use a whole number of minutes from 5 to 1440.")
+                })?;
+            Ok(json!({"admin_window_minutes":minutes}))
+        }
+        "keys.list" => Ok(matches
+            .get_one::<i64>("after")
+            .map_or_else(|| json!({}), |after| json!({"after": after}))),
+        "keys.revoke" => {
+            let id = matches
+                .get_one::<String>("id")
+                .filter(|id| infraternal_plugin_api::is_api_key_id(id))
+                .ok_or_else(|| {
+                    ActionFailure::new(Exit::Usage, "Choose a key ID from `infraternal keys list`.")
+                })?;
+            Ok(json!({
+                "id": id,
+                "yes": matches.get_flag("yes"),
+                "dry_run": matches.get_flag("dry_run"),
+            }))
+        }
+        "mesh.rule.explain" | "mesh.rule.preview" => matches
+            .get_one::<String>("request")
+            .and_then(|input| serde_json::from_str(input).ok())
+            .ok_or_else(|| {
+                ActionFailure::new(Exit::Usage, "Enter the access action input as JSON.")
+            }),
         "people.invite.request"
         | "people.role.request"
         | "people.cancel.request"
         | "people.remove.request" => people_input(action.id, matches),
+        #[cfg(feature = "plugin-secrets")]
+        "secrets.proxy.grant.request"
+        | "secrets.proxy.grant.revoke"
+        | "secrets.proxy.mark"
+        | "secrets.proxy.unmark" => proxy_input(action.id, matches),
         "remote.host.list" => Ok(json!({
             "after": matches.get_one::<String>("after").cloned(),
         })),
@@ -235,13 +336,7 @@ fn command_input(
                     )
                 })?;
                 let root = matches.get_flag("root");
-                let target = json!({
-                    "id": uuid::Uuid::new_v4().to_string(),
-                    "address": {"kind":"manual","value":address},
-                    "mode": if root { "root" } else { "rootless" },
-                    "root_consent": root,
-                });
-                Ok(json!({"action":"start","targets":[target]}))
+                Ok(json!({"address":address,"root":root}))
             }
             #[cfg(not(feature = "ssh"))]
             {
@@ -285,9 +380,47 @@ fn people_input(action: &str, matches: &ArgMatches) -> Result<Value, ActionFailu
     Ok(value)
 }
 
+/// Load public grant scope metadata, or select the one grant or node to change.
+#[cfg(feature = "plugin-secrets")]
+fn proxy_input(action: &str, matches: &ArgMatches) -> Result<Value, ActionFailure> {
+    use std::io::Read as _;
+    let invalid = || {
+        ActionFailure::new(
+            Exit::Usage,
+            "Provide a valid proxy scope, grant, or mesh node ID.",
+        )
+    };
+    if action == "secrets.proxy.grant.request" {
+        let path = matches
+            .get_one::<String>("scope_file")
+            .ok_or_else(invalid)?;
+        let mut scope_json = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| file.take(16 * 1024 + 1).read_to_end(&mut scope_json))
+            .map_err(|_| invalid())?;
+        if scope_json.len() > 16 * 1024 {
+            return Err(invalid());
+        }
+        let mut scope: infraternal_plugin_secrets::proxy_policy::GrantScope =
+            serde_json::from_slice(&scope_json).map_err(|_| invalid())?;
+        scope.account.node_name.clear();
+        return serde_json::to_value(scope).map_err(|_| invalid());
+    }
+    if action == "secrets.proxy.grant.revoke" {
+        let id = matches.get_one::<String>("grant").ok_or_else(invalid)?;
+        let id = uuid::Uuid::parse_str(id).map_err(|_| invalid())?;
+        return Ok(json!({"id": id}));
+    }
+    let node = matches
+        .get_one::<String>("node")
+        .and_then(|node| node.parse::<u64>().ok())
+        .filter(|node| *node > 0 && i64::try_from(*node).is_ok())
+        .ok_or_else(invalid)?;
+    Ok(json!({"node": node, "assigned": action == "secrets.proxy.mark"}))
+}
+
 /// Send hosted actions through their existing review or progress adapter.
 async fn dispatch(
-    command: &str,
     action: infraternal_plugin_api::ActionDef,
     server: &Url,
     api_key: &str,
@@ -295,33 +428,139 @@ async fn dispatch(
     json_output: bool,
 ) -> Result<Value, ActionFailure> {
     match action.id {
-        "ssh.start" => add_host(command, server, api_key, input, json_output).await,
+        #[cfg(feature = "ssh")]
+        "ssh.start" => client_host_setup::run(server, api_key, &input, json_output).await,
         "remote.host.list" => list_hosts(server, api_key, input).await,
-        "remote.host.remove" | "remote.host.forget" => {
-            review_host_change(server, api_key, action.id, input, json_output).await
+        "remote.host.remove" | "remote.host.forget" | "keys.revoke" => {
+            review_change(server, api_key, action.id, input, json_output).await
         }
         "people.invite.request"
         | "people.role.request"
         | "people.cancel.request"
         | "people.remove.request" => approve_people_command(server, api_key, input).await,
+        #[cfg(feature = "plugin-secrets")]
+        "secrets.proxy.grant.request" => {
+            poll_app_approval(server, api_key, &input, &PROXY_APPROVAL).await
+        }
+        #[cfg(feature = "plugin-secrets")]
+        "secrets.proxy.grant.revoke" => {
+            let receipt = post_json(server, api_key, "/auth/proxy-grant-revoke", &input).await?;
+            if receipt["revoked"] == true && receipt["applied"] != true {
+                return Err(ActionFailure::new(
+                    Exit::Unreachable,
+                    "Revocation is saved. The proxy has not acknowledged it.",
+                ));
+            }
+            Ok(receipt)
+        }
+        #[cfg(feature = "plugin-secrets")]
+        "secrets.proxy.mark" | "secrets.proxy.unmark" => {
+            let receipt = post_json(server, api_key, "/auth/proxy-set-role", &input).await?;
+            if action.id == "secrets.proxy.unmark" && receipt["applied"] != true {
+                return Err(ActionFailure::new(
+                    Exit::Unreachable,
+                    "Role removal is saved. The proxy has not acknowledged it.",
+                ));
+            }
+            Ok(receipt)
+        }
+        "security.admin-window.read" => {
+            post_json(server, api_key, "/auth/admin-window-cli-read", &input).await
+        }
+        "security.admin-window.update" => {
+            let event = post_json(server, api_key, "/auth/admin-window-cli-update", &input).await?;
+            if event["action_id"] != infraternal_plugin_api::ADMIN_WINDOW_UPDATE.id
+                || print_action_approval(server, "action-approval", &event).is_none()
+            {
+                return Err(ActionFailure::new(
+                    Exit::Failed,
+                    "The server returned an invalid approval link.",
+                ));
+            }
+            wait_for_action_receipt(
+                server,
+                api_key,
+                &event,
+                "/auth/admin-window-cli-result",
+                "Admin window approval ended.",
+            )
+            .await
+        }
         _ => post_action(server, api_key, action.id, &input).await,
     }
 }
 
-/// Show the exact server's approval link and redeem the receipt with the same key.
+/// Paths and fragment type for a CLI request that the app approves.
+struct AppApproval {
+    /// Starts the draft at the signed-in origin.
+    start: &'static str,
+    /// Polls the receipt at that same origin.
+    result: &'static str,
+    /// Whether the receipt route waits for a change before replying.
+    wait_for_change: bool,
+    /// App review route carried only in the local fragment.
+    fragment: &'static str,
+}
+
+/// People commands use their existing passkey approval route.
+const PEOPLE_APPROVAL: AppApproval = AppApproval {
+    start: "/auth/people-command-start",
+    result: "/auth/people-command-result",
+    wait_for_change: true,
+    fragment: "people-request",
+};
+
+/// URL fragment for opening the credential proxy approval in the app.
+const PROXY_GRANT_FRAGMENT: &str = "proxy-grant";
+
+/// Credential proxy grants use the same browser handoff as People changes.
+#[cfg(feature = "plugin-secrets")]
+const PROXY_APPROVAL: AppApproval = AppApproval {
+    start: "/auth/proxy-grant-start",
+    result: "/auth/proxy-grant-result",
+    wait_for_change: false,
+    fragment: PROXY_GRANT_FRAGMENT,
+};
+
+/// Convert the shared passkey receipt to the People command's output format.
 async fn approve_people_command(
     server: &Url,
     api_key: &str,
     input: Value,
 ) -> Result<Value, ActionFailure> {
-    let start = post_json(server, api_key, "/auth/people-command-start", &input).await?;
+    let receipt = poll_app_approval(server, api_key, &input, &PEOPLE_APPROVAL).await?;
+    if let Some(value) = receipt.get("value") {
+        return people_receipt(server, &input, value.clone());
+    }
+    if input["kind"] == "invite" {
+        return Err(ActionFailure::new(
+            Exit::Failed,
+            "The invite was created. Read People to recover or replace its link.",
+        ));
+    }
+    Ok(receipt)
+}
+
+/// Show the exact server's approval link and poll with the same scoped key.
+async fn poll_app_approval(
+    server: &Url,
+    api_key: &str,
+    input: &Value,
+    flow: &AppApproval,
+) -> Result<Value, ActionFailure> {
+    let start = post_json(server, api_key, flow.start, input).await?;
     let invalid = || {
         ActionFailure::new(
             Exit::Failed,
-            "The server returned an invalid People request.",
+            "The server returned an invalid approval request.",
         )
     };
-    let request = start["request"]
+    let request_field = if flow.wait_for_change {
+        "request_id"
+    } else {
+        "request"
+    };
+    let request = start[request_field]
         .as_str()
         .filter(|text| {
             text.len() == 43
@@ -331,24 +570,35 @@ async fn approve_people_command(
         })
         .ok_or_else(invalid)?;
     let request = Zeroizing::new(request.to_owned());
-    let mut link = server.clone();
-    link.set_fragment(Some(&format!("people-request={}", request.as_str())));
-    eprintln!("Open this link and confirm with your passkey:\n{link}");
+    if flow.wait_for_change {
+        print_action_approval(server, flow.fragment, &start).ok_or_else(invalid)?;
+    } else {
+        let mut link = server.clone();
+        link.set_fragment(Some(&format!("{}={}", flow.fragment, request.as_str())));
+        eprintln!("Open this link and confirm with your passkey:\n{link}");
+    }
+    let poll = if flow.wait_for_change {
+        json!({"token":request.as_str(),"wait":true})
+    } else {
+        json!({"token":request.as_str()})
+    };
     let end = tokio::time::Instant::now() + Duration::from_secs(300);
     loop {
-        let reply = post_json(
-            server,
-            api_key,
-            "/auth/people-command-result",
-            &json!({"token":request.as_str()}),
-        )
-        .await?;
-        match reply["state"].as_str() {
+        let reply = post_json(server, api_key, flow.result, &poll).await?;
+        let state = reply["state"].as_str();
+        match state {
             Some("pending") => {}
-            Some("done") => return people_receipt(server, &input, reply["value"].clone()),
+            Some("pending_activation") if flow.fragment == PROXY_GRANT_FRAGMENT => {}
+            Some("done") => return Ok(reply),
+            Some("ask_again" | "expired") => {
+                return Err(ActionFailure::new(
+                    Exit::NotAllowed,
+                    "The approval is no longer available. Ask again.",
+                ));
+            }
             Some("refused") => {
                 let message = reply["message"].as_str().map_or_else(
-                    || "The server refused the People change.".to_owned(),
+                    || "The server refused the change.".to_owned(),
                     terminal_safe,
                 );
                 return Err(ActionFailure::new(Exit::NotAllowed, message));
@@ -358,11 +608,45 @@ async fn approve_people_command(
         if tokio::time::Instant::now() >= end {
             return Err(ActionFailure::new(
                 Exit::Failed,
-                "Passkey approval timed out. Run the command again.",
+                if state == Some("pending_activation") {
+                    "The app saved the grant. The proxy has not activated it."
+                } else {
+                    "Passkey approval timed out. Run the command again."
+                },
             ));
         }
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        if !flow.wait_for_change {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
     }
+}
+
+/// Show a link, short code and terminal QR using the saved server origin.
+pub(crate) fn print_action_approval(server: &Url, fragment: &str, reply: &Value) -> Option<()> {
+    let request = reply["request_id"]
+        .as_str()
+        .or_else(|| reply["request"].as_str())?;
+    if !infraternal_sign_in::server_capability_has_shape(request, 43) {
+        return None;
+    }
+    let code = reply["user_code"].as_str()?;
+    if request.get(..8) != Some(code) {
+        return None;
+    }
+    let mut link = server.clone();
+    link.set_fragment(Some(&format!("{fragment}={request}")));
+    if reply["approval_url"].as_str() != Some(link.as_str()) {
+        return None;
+    }
+    eprintln!(
+        "Approval needed. Open this link and confirm with your passkey:\n{link}\nCode {code}"
+    );
+    if std::io::IsTerminal::is_terminal(&std::io::stderr())
+        && let Some(qr) = sign_in::terminal_qr(link.as_str())
+    {
+        eprintln!("{qr}");
+    }
+    Some(())
 }
 
 /// Only print a server-local HTTPS invite with the expected fragment shape.
@@ -411,10 +695,10 @@ async fn post_action(
     post_json(server, api_key, &path, input).await
 }
 
-/// D28: removal and Forget show their own dry run before the person (or `--yes`) confirms.
+/// D28: show the named dry run before the person (or `--yes`) confirms.
 /// The mutation repeats the reviewed input with its single-use token, which is never printed.
 /// `--dry-run` stops after the review and changes nothing.
-async fn review_host_change(
+async fn review_change(
     server: &Url,
     api_key: &str,
     action_id: &str,
@@ -430,6 +714,21 @@ async fn review_host_change(
     input["dry_run"] = true.into();
     let mut review = post_action(server, api_key, action_id, &input).await?;
     let token = take_review_token(&mut review);
+    let review = scrub_value(review, api_key);
+    if action_id == "keys.revoke" {
+        if review["id"] != input["id"]
+            || !review["device"].is_string()
+            || !review["revocable"].is_boolean()
+        {
+            return Err(ActionFailure::new(
+                Exit::Failed,
+                "The server returned an invalid key review.",
+            ));
+        }
+        if !review_only && review["revocable"] == false {
+            return Ok(json!({"id": review["id"], "device": review["device"], "revoked": false}));
+        }
+    }
     if review_only {
         return Ok(review);
     }
@@ -442,20 +741,75 @@ async fn review_host_change(
     if !confirm_removal(&review, yes, json_output) {
         return Err(ActionFailure::new(
             Exit::NotAllowed,
-            "Nothing changed. Confirm in a terminal, or check the dry run with `--dry-run` and pass `--yes`.",
+            if action_id == "keys.revoke" {
+                "Nothing changed. Confirm in a terminal, or review with `--dry-run` and pass `--yes`."
+            } else {
+                "Nothing changed. Confirm in a terminal, or check the dry run with `--dry-run` and pass `--yes`."
+            },
         )
         .with_details(
             "The action needs a confirmation after its dry run.",
             review,
         ));
     }
-    post_action(
+    let result = post_action(
         server,
         api_key,
         action_id,
         &confirmed_removal(input, token.as_str()),
     )
+    .await?;
+    if result["code"] != "approval_needed" {
+        return Ok(result);
+    }
+    if result["action_id"] != action_id {
+        return Err(ActionFailure::new(
+            Exit::Failed,
+            "The server asked for approval of a different action.",
+        ));
+    }
+    print_action_approval(server, "action-approval", &result).ok_or_else(|| {
+        ActionFailure::new(
+            Exit::Failed,
+            "The server returned an invalid approval link.",
+        )
+    })?;
+    wait_for_action_receipt(
+        server,
+        api_key,
+        &result,
+        "/auth/action-approval-result",
+        "Host removal approval ended.",
+    )
     .await
+}
+
+/// Wait on the server's change notices using the same key that asked for approval.
+async fn wait_for_action_receipt(
+    server: &Url,
+    api_key: &str,
+    event: &Value,
+    path: &str,
+    ended: &'static str,
+) -> Result<Value, ActionFailure> {
+    let request = event["request_id"].as_str().ok_or_else(|| {
+        ActionFailure::new(
+            Exit::Failed,
+            "The server returned an invalid approval request.",
+        )
+    })?;
+    let end = tokio::time::Instant::now() + Duration::from_secs(300);
+    loop {
+        let receipt =
+            post_json(server, api_key, path, &json!({"token":request,"wait":true})).await?;
+        match receipt["state"].as_str() {
+            Some("done") => return Ok(receipt.get("value").cloned().unwrap_or(receipt)),
+            Some("pending") if tokio::time::Instant::now() < end => {}
+            _ => {
+                return Err(ActionFailure::new(Exit::NotAllowed, ended));
+            }
+        }
+    }
 }
 
 /// Take the review token out of a dry run's result so that it is never printed.
@@ -505,6 +859,54 @@ fn confirm_removal(review: &Value, yes: bool, json_output: bool) -> bool {
         && answer.trim() == "yes"
 }
 
+/// Render the inventory with the shared terminal table while keeping absolute timestamps in JSON.
+/// The final column preserves whole IDs even when the table falls back to labeled rows.
+fn key_list_body(data: &Value, options: RenderOptions) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let Some(keys) = data["keys"].as_array().filter(|keys| !keys.is_empty()) else {
+        return String::new();
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let rows: Vec<Vec<String>> = keys
+        .iter()
+        .map(|key| {
+            let scopes = key["scopes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(terminal_safe)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ttl = key["expires_at"].as_u64().unwrap_or(0).saturating_sub(now);
+            let expiry = if ttl >= 86_400 {
+                format!("{}d {}h", ttl / 86_400, ttl % 86_400 / 3_600)
+            } else if ttl >= 3_600 {
+                format!("{}h {}m", ttl / 3_600, ttl % 3_600 / 60)
+            } else {
+                format!("{}m {}s", ttl / 60, ttl % 60)
+            };
+            vec![
+                terminal_safe(key["device"].as_str().unwrap_or_default()),
+                scopes,
+                expiry,
+                terminal_safe(key["id"].as_str().unwrap_or_default()),
+            ]
+        })
+        .collect();
+    infraternal_plugin_api::present::styled_terminal_table(
+        &["Name", "Scopes", "Expires in", "ID"],
+        &rows,
+        0,
+        options.usable_width().max(47),
+        options.terminal,
+        options.color,
+    )
+}
+
 async fn list_hosts(server: &Url, api_key: &str, input: Value) -> Result<Value, ActionFailure> {
     let mut after = input
         .get("after")
@@ -543,140 +945,8 @@ async fn list_hosts(server: &Url, api_key: &str, input: Value) -> Result<Value, 
     ))
 }
 
-async fn add_host(
-    command: &str,
-    server: &Url,
-    api_key: &str,
-    input: Value,
-    json_output: bool,
-) -> Result<Value, ActionFailure> {
-    let result = tokio::time::timeout(
-        ADD_HOST_TIMEOUT,
-        add_host_stream(command, server, api_key, input, json_output),
-    )
-    .await
-    .map_err(|_| {
-        ActionFailure::new(
-            Exit::Partial,
-            "Host setup is still running, but the progress stream timed out.",
-        )
-    })??;
-    Ok(result)
-}
-
-// Keep progress, captured failure detail and stream closure handling in one loop.
-async fn add_host_stream(
-    command: &str,
-    server: &Url,
-    api_key: &str,
-    input: Value,
-    json_output: bool,
-) -> Result<Value, ActionFailure> {
-    let request = Request::builder()
-        .method("GET")
-        .uri(websocket_url(server))
-        .header(HOST, host_header(server))
-        .header(
-            AUTHORIZATION,
-            bearer_header(api_key).map_err(|()| {
-                ActionFailure::new(Exit::Failed, "The saved server key is invalid.")
-            })?,
-        );
-    let request = request.body(()).map_err(|_| {
-        ActionFailure::new(
-            Exit::Failed,
-            "The host setup request could not be prepared.",
-        )
-    })?;
-    let stream = tls_stream(server).await.map_err(|()| {
-        ActionFailure::new(
-            Exit::Unreachable,
-            "The server could not be reached securely.",
-        )
-    })?;
-    let (mut socket, _) = client_async(request, stream)
-        .await
-        .map_err(|error| match error {
-            tokio_tungstenite::tungstenite::Error::Http(response) => {
-                status_failure(response.status())
-            }
-            _ => ActionFailure::new(
-                Exit::Unreachable,
-                "The secure host setup stream could not be opened.",
-            ),
-        })?;
-    let request = serde_json::to_string(&input).map_err(|_| {
-        ActionFailure::new(Exit::Failed, "The host setup request could not be encoded.")
-    })?;
-    socket
-        .send(Message::Text(request.into()))
-        .await
-        .map_err(|_| {
-            ActionFailure::new(
-                Exit::Unreachable,
-                "The host setup request could not be sent.",
-            )
-        })?;
-    while let Some(message) = socket.next().await {
-        match message {
-            Ok(Message::Text(text)) => {
-                let mut event: Value = serde_json::from_str(text.as_str()).map_err(|_| {
-                    ActionFailure::new(
-                        Exit::Failed,
-                        "The server returned an invalid host setup event.",
-                    )
-                })?;
-                event = scrub_value(event, api_key);
-                let step = event["step"].as_str().unwrap_or_default();
-                let message = event["message"]
-                    .as_str()
-                    .unwrap_or("Host setup is continuing.")
-                    .to_owned();
-                let mut progress = CommandResult::new(
-                    command,
-                    CommandState::Running,
-                    terminal_safe(&message),
-                    event.clone(),
-                );
-                progress = progress.with_body(format!(
-                    "{}  {}",
-                    step_label(step),
-                    terminal_safe(&message)
-                ));
-                print_progress(&progress, json_output, false);
-                if step.eq_ignore_ascii_case("done") {
-                    return Ok(event);
-                }
-                if step.eq_ignore_ascii_case("failed") {
-                    return Err(host_setup_failure(event));
-                }
-                if event.get("error").is_some() {
-                    return Err(bootstrap_event_failure(event));
-                }
-            }
-            Ok(Message::Ping(bytes)) => {
-                socket.send(Message::Pong(bytes)).await.map_err(|_| {
-                    ActionFailure::new(
-                        Exit::Unreachable,
-                        "The host setup stream stopped responding.",
-                    )
-                })?;
-            }
-            Ok(Message::Close(_) | Message::Binary(_)) | Err(_) => {
-                return Err(ActionFailure::new(
-                    Exit::Partial,
-                    "The host setup stream ended before the server confirmed completion.",
-                ));
-            }
-            Ok(Message::Pong(_) | Message::Frame(_)) => {}
-        }
-    }
-    Err(ActionFailure::new(
-        Exit::Partial,
-        "The host setup stream ended before the server confirmed completion.",
-    ))
-}
-
+/// Convert a scoped host setup failure into the shared CLI envelope.
+#[cfg(any(feature = "ssh", test))]
 fn host_setup_failure(event: Value) -> ActionFailure {
     let failure = &event["failure"];
     let reason = failure["message"]
@@ -703,6 +973,8 @@ fn host_setup_failure(event: Value) -> ActionFailure {
     ActionFailure::new(exit, "Host setup failed.").with_details(details, event)
 }
 
+/// Present the bootstrap route’s refusal without choosing the required proof.
+#[cfg(any(feature = "ssh", test))]
 fn bootstrap_event_failure(event: Value) -> ActionFailure {
     let (exit, message) = match event["error"].as_str().unwrap_or_default() {
         "rate_limited" => (
@@ -715,10 +987,7 @@ fn bootstrap_event_failure(event: Value) -> ActionFailure {
         ),
         _ => (Exit::Failed, "The server refused the host setup request."),
     };
-    let details = event["error"]
-        .as_str()
-        .map(terminal_safe)
-        .unwrap_or_default();
+    let details = event["error"].as_str().map_or_default(terminal_safe);
     ActionFailure::new(exit, message).with_details(details, event)
 }
 
@@ -740,62 +1009,27 @@ async fn post_json_inner(
     path: &str,
     body: &Value,
 ) -> Result<Value, ActionFailure> {
-    let stream = tls_stream(server).await.map_err(|()| {
-        ActionFailure::new(
-            Exit::Unreachable,
-            "The server could not be reached securely.",
-        )
-    })?;
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
-            .await
-            .map_err(|_| {
-                ActionFailure::new(
-                    Exit::Unreachable,
-                    "The secure server request could not start.",
-                )
-            })?;
-    let task = Connection(tokio::spawn(async move {
-        let _ = connection.await;
-    }));
-    let body = serde_json::to_vec(body)
-        .map_err(|_| ActionFailure::new(Exit::Failed, "The action input could not be encoded."))?;
-    let request = Request::builder()
-        .method("POST")
-        .uri(path)
-        .header(HOST, host_header(server))
-        .header(
-            AUTHORIZATION,
-            bearer_header(api_key).map_err(|()| {
-                ActionFailure::new(Exit::Failed, "The saved server key is invalid.")
-            })?,
-        )
-        .header(CONTENT_TYPE, "application/json")
-        .body(Full::new(bytes::Bytes::from(body)))
-        .map_err(|_| {
-            ActionFailure::new(Exit::Failed, "The server request could not be prepared.")
-        })?;
-    let response = sender.send_request(request).await.map_err(|_| {
-        ActionFailure::new(
-            Exit::Unreachable,
-            "The server did not answer the action request.",
-        )
-    })?;
-    let status = response.status();
-    if !status.is_success() && status != StatusCode::BAD_REQUEST {
-        return Err(action_status_failure(path, status));
-    }
-    let bytes = Limited::new(response.into_body(), MAX_RESPONSE)
-        .collect()
+    let (status, bytes) = exchange(server, api_key, path, body, Surface::Cli)
         .await
-        .map_err(|_| {
-            ActionFailure::new(
+        .map_err(|failure| match failure {
+            Exchange::Connect => ActionFailure::new(
+                Exit::Unreachable,
+                "The server could not be reached securely.",
+            ),
+            Exchange::Start => ActionFailure::new(
+                Exit::Unreachable,
+                "The secure server request could not start.",
+            ),
+            Exchange::Prepare(message) => ActionFailure::new(Exit::Failed, message),
+            Exchange::NoAnswer => ActionFailure::new(
+                Exit::Unreachable,
+                "The server did not answer the action request.",
+            ),
+            Exchange::Oversized => ActionFailure::new(
                 Exit::Failed,
                 "The server returned an oversized action result.",
-            )
-        })?
-        .to_bytes();
-    drop(task);
+            ),
+        })?;
     if status == StatusCode::BAD_REQUEST {
         return Err(if path == "/auth/people-command-start" {
             people_request_failure(&bytes)
@@ -803,12 +1037,253 @@ async fn post_json_inner(
             bad_request_failure(&bytes)
         });
     }
+    if status == StatusCode::PRECONDITION_REQUIRED
+        && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+        && is_challenge(&value)
+    {
+        let value = scrub_value(value, api_key);
+        return if value["code"] == "approval_needed" && value["approval_url"].is_string() {
+            Ok(value)
+        } else {
+            Err(challenge_failure(value))
+        };
+    }
+    if !status.is_success() {
+        return Err(action_status_failure(path, status));
+    }
     serde_json::from_slice(&bytes).map_err(|_| {
         ActionFailure::new(
             Exit::Failed,
             "The server returned an invalid action result.",
         )
     })
+}
+
+/// A typed challenge is a route result. Error text alone never requests another sign-in.
+fn is_challenge(value: &Value) -> bool {
+    value["type"] == "challenge"
+        && value["action_id"].is_string()
+        && matches!(
+            value["code"].as_str(),
+            Some("proof_required" | "approval_needed")
+        )
+        && matches!(
+            value["challenge"]["kind"].as_str(),
+            Some("passkey" | "oidc")
+        )
+}
+
+/// Present a route challenge. Keep its fields for JSON output and show issued delivery in text.
+fn challenge_failure(event: Value) -> ActionFailure {
+    ActionFailure::new(Exit::NotAllowed, "Approval needed.")
+        .with_details(challenge_details(&event), event)
+}
+
+/// Render the issued URL and code for the person running the command.
+pub(crate) fn challenge_details(event: &Value) -> String {
+    if let (Some(url), Some(code)) = (event["approval_url"].as_str(), event["user_code"].as_str()) {
+        format!(
+            "Open {} and match code {}.",
+            terminal_safe(url),
+            terminal_safe(code)
+        )
+    } else {
+        "The server asked for approval before it can run this action.".to_owned()
+    }
+}
+
+/// How one request can fail before there is an answer to read.
+enum Exchange {
+    /// No secure connection: nothing was sent.
+    Connect,
+    /// The HTTP session did not start: nothing was sent.
+    Start,
+    /// The request could not be built; the sentence says why.
+    Prepare(&'static str),
+    /// The request was sent and no answer came: its effect is unknown.
+    NoAnswer,
+    /// The answer was larger than the CLI reads.
+    Oversized,
+}
+
+/// Post one action to `server` with the key, naming the client `surface` for the server's audit,
+/// and read the status and the bounded body.
+async fn exchange(
+    server: &Url,
+    api_key: &str,
+    path: &str,
+    body: &Value,
+    surface: Surface,
+) -> Result<(StatusCode, bytes::Bytes), Exchange> {
+    let stream = tls_stream(server).await.map_err(|()| Exchange::Connect)?;
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .map_err(|_| Exchange::Start)?;
+    let task = Connection(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
+    let body = serde_json::to_vec(body)
+        .map_err(|_| Exchange::Prepare("The action input could not be encoded."))?;
+    let request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header(HOST, host_header(server))
+        .header(
+            AUTHORIZATION,
+            bearer_header(api_key)
+                .map_err(|()| Exchange::Prepare("The saved server key is invalid."))?,
+        )
+        .header(CONTENT_TYPE, "application/json")
+        .header(SURFACE_HEADER, surface.label())
+        .body(Full::new(bytes::Bytes::from(body)))
+        .map_err(|_| Exchange::Prepare("The server request could not be prepared."))?;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|_| Exchange::NoAnswer)?;
+    let status = response.status();
+    let bytes = Limited::new(response.into_body(), MAX_RESPONSE)
+        .collect()
+        .await
+        .map_err(|_| Exchange::Oversized)?
+        .to_bytes();
+    drop(task);
+    Ok((status, bytes))
+}
+
+/// A signed-in server for the commands and the MCP server that run governed actions with this
+/// machine's saved key (#686). The key never leaves this struct except in the request header,
+/// and every answer is scrubbed of it and made safe for a terminal before it is returned.
+#[cfg(feature = "release")]
+pub(crate) struct Remote {
+    /// The server's origin.
+    server: Url,
+    /// The saved API key.
+    api_key: Zeroizing<String>,
+    /// The scopes the key was approved with.
+    scopes: Vec<String>,
+    /// How the server's audit names this client.
+    surface: Surface,
+}
+
+/// Why a remote governed call has no result.
+#[cfg(feature = "release")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RemoteFailure {
+    /// Nothing reached the server.
+    NotSent,
+    /// The request was sent and no usable answer came: it may have run.
+    NoAnswer,
+    /// The server refused, with its status and its own sentence when it sent one.
+    Refused(StatusCode, Option<String>),
+    /// The route asked the caller to complete this proof.
+    Challenge(Value),
+    /// The answer could not be read.
+    Unreadable,
+}
+
+#[cfg(feature = "release")]
+impl Remote {
+    /// Read the key saved for `server` (or the only one saved) from the private credential store.
+    ///
+    /// # Errors
+    /// The sentence and exit code saying how to sign in or choose a server.
+    pub(crate) fn signed_in(
+        server: Option<&str>,
+        surface: Surface,
+    ) -> Result<Self, (String, Exit)> {
+        let refusal = |failure: ActionFailure| (failure.message, failure.exit);
+        let credential = sign_in::load_api_credential(server)
+            .map_err(|error| refusal(credential_failure(error)))?;
+        let server = Url::parse(&credential.server).map_err(|_| {
+            (
+                "The saved server address is invalid. Run sign-in again with an HTTPS origin."
+                    .to_owned(),
+                Exit::Usage,
+            )
+        })?;
+        Ok(Self {
+            server,
+            api_key: credential.api_key,
+            scopes: credential.scopes,
+            surface,
+        })
+    }
+
+    /// The server's origin, for next steps.
+    pub(crate) fn server(&self) -> String {
+        self.server.origin().ascii_serialization()
+    }
+
+    /// Say how to get `scope` when the saved key was not approved with it.
+    ///
+    /// # Errors
+    /// The sentence naming the missing scope and the sign-in command.
+    pub(crate) fn require_scope(&self, scope: &str) -> Result<(), String> {
+        if self.scopes.iter().any(|granted| granted == scope) {
+            return Ok(());
+        }
+        Err(format!(
+            "This device key does not include {scope}. Run `infraternal sign-in {} --scope {scope}` and approve with your passkey.",
+            self.server()
+        ))
+    }
+
+    /// Run one governed action and return its result.
+    ///
+    /// # Errors
+    /// See [`RemoteFailure`].
+    pub(crate) async fn call(
+        &self,
+        action_id: &str,
+        input: &Value,
+    ) -> Result<Value, RemoteFailure> {
+        let mut body = input.clone();
+        let path = if let Some((kind, _)) = infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS
+            .iter()
+            .find(|(_, action)| action.id == action_id)
+        {
+            let fields = body.as_object_mut().ok_or(RemoteFailure::NotSent)?;
+            if fields.insert("kind".to_owned(), json!(kind)).is_some() {
+                return Err(RemoteFailure::NotSent);
+            }
+            "/auth/people-command-start".to_owned()
+        } else if action_id == infraternal_plugin_api::PEOPLE_APPROVAL_RESULT.id {
+            "/auth/people-command-result".to_owned()
+        } else if action_id == infraternal_plugin_api::HOST_APPROVAL_RESULT.id {
+            "/auth/action-approval-result".to_owned()
+        } else {
+            format!("/v1/actions/{action_id}")
+        };
+        let (status, bytes) = tokio::time::timeout(
+            GOVERNED_TIMEOUT,
+            exchange(&self.server, &self.api_key, &path, &body, self.surface),
+        )
+        .await
+        .map_err(|_| RemoteFailure::NoAnswer)?
+        .map_err(|failure| match failure {
+            Exchange::Connect | Exchange::Start | Exchange::Prepare(_) => RemoteFailure::NotSent,
+            Exchange::NoAnswer => RemoteFailure::NoAnswer,
+            Exchange::Oversized => RemoteFailure::Unreadable,
+        })?;
+        let value = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .map(|value| scrub_value(value, &self.api_key));
+        match (status.is_success(), value) {
+            (true, Some(value)) => Ok(value),
+            (true, None) => Err(RemoteFailure::Unreadable),
+            (false, Some(value))
+                if status == StatusCode::PRECONDITION_REQUIRED && is_challenge(&value) =>
+            {
+                Err(RemoteFailure::Challenge(value))
+            }
+            (false, value) => Err(RemoteFailure::Refused(
+                status,
+                value.and_then(|value| value["error"].as_str().map(str::to_owned)),
+            )),
+        }
+    }
 }
 
 /// Explain invalid People input using only fixed codes from the request route.
@@ -852,9 +1327,14 @@ fn bad_request_failure(body: &[u8]) -> ActionFailure {
     }
 }
 
-/// Explain Forget's state conflict; keep authentication and other actions' shared diagnostics.
+/// Explain key lookup and Forget state failures in the words used by those commands.
 fn action_status_failure(path: &str, status: StatusCode) -> ActionFailure {
-    if path == "/v1/actions/remote.host.forget" && status == StatusCode::CONFLICT {
+    if path == "/v1/actions/keys.revoke" && status == StatusCode::NOT_FOUND {
+        ActionFailure::new(
+            Exit::NotFound,
+            "Key not found. Check the ID in `infraternal keys list`.",
+        )
+    } else if path == "/v1/actions/remote.host.forget" && status == StatusCode::CONFLICT {
         ActionFailure::new(
             Exit::NotAllowed,
             "This host no longer has pending cleanup. Refresh the host list.",
@@ -917,24 +1397,9 @@ fn bearer_header(api_key: &str) -> Result<HeaderValue, ()> {
     HeaderValue::from_bytes(&bytes).map_err(|_| ())
 }
 
+/// Keep the signed-in server's host and port for its HTTPS and WebSocket requests.
 fn host_header(server: &Url) -> String {
     server[url::Position::BeforeHost..url::Position::AfterPort].to_owned()
-}
-
-fn websocket_url(server: &Url) -> String {
-    format!("wss://{}{}/v1/bootstrap/ws", host_header(server), "")
-}
-
-fn step_label(step: &str) -> &'static str {
-    match step.to_ascii_lowercase().as_str() {
-        "check" => "Check",
-        "install" => "Install",
-        "facts" => "Facts",
-        "connect" => "Connect",
-        "done" => "Done",
-        "failed" => "Failed",
-        _ => "Setup",
-    }
 }
 
 /// Describe the completed hosted action without implying machine cleanup after Forget.
@@ -944,13 +1409,22 @@ fn success_message(action_id: &str) -> &'static str {
         "remote.host.list" => "The server host list was read.",
         "sessions.list" => "The server session list was read.",
         "people.list" => "People and open invites.",
+        "security.admin-window.read" => "Browser admin window.",
+        "security.admin-window.update" => "Browser admin window changed.",
+        "keys.list" => "API keys.",
+        "mesh.rule.explain" => "Access rule details.",
+        "mesh.rule.preview" => "Access change preview.",
         "people.invite.request" => "Invite ready.",
         "people.role.request" => "Role changed.",
         "people.cancel.request" => "Invite cancelled.",
         "people.remove.request" => "Person removed.",
-        "remote.host.remove" => "The host was removed.",
+        "remote.host.remove" => "Access was revoked. Check the host list for cleanup.",
         "remote.host.forget" => "The host was forgotten here.",
         "ssh.start" => "Host setup completed.",
+        "secrets.proxy.grant.request" => "Credential proxy grant approved.",
+        "secrets.proxy.grant.revoke" => "Credential proxy revocation checked.",
+        "secrets.proxy.mark" => "Credential proxy role assigned.",
+        "secrets.proxy.unmark" => "Credential proxy role removed.",
         _ => "The hosted action completed.",
     }
 }
@@ -1080,6 +1554,43 @@ mod tests {
     use hyper::StatusCode;
     use serde_json::json;
 
+    /// The public command can preview a key revoke without sending confirmation.
+    #[test]
+    fn key_revoke_cli_accepts_a_review_only_request() {
+        use crate::cli::{actions::registry_for, command_tree};
+        let id = "A".repeat(43);
+        let registry = registry_for(Some("keys")).expect("key command registry");
+        let matches = command_tree::build(&registry)
+            .try_get_matches_from(["infraternal", "keys", "revoke", &id, "--dry-run"])
+            .expect("key review-only command");
+        let selected = command_tree::selected(&matches);
+        let input = super::command_input(infraternal_plugin_api::KEYS_REVOKE, selected.matches);
+        assert_eq!(
+            input.ok(),
+            Some(json!({"id":id,"yes":false,"dry_run":true}))
+        );
+    }
+
+    /// A narrow table keeps the exact key ID available for the revoke command.
+    #[test]
+    fn key_inventory_keeps_copyable_ids_in_narrow_tables() {
+        let id = "A".repeat(43);
+        let row = json!({
+            "id": id,
+            "device": "automation runner",
+            "scopes": ["hosts:read", "sessions:read", "status:read", "keys:read", "keys:write"],
+            "expires_at": 1_800_000_000,
+        });
+        let options = super::RenderOptions {
+            terminal: true,
+            color: infraternal_plugin_api::present::ColorDepth::None,
+            hyperlinks: false,
+            width: 40,
+        };
+        let text = super::key_list_body(&json!({"keys":[row, row]}), options);
+        assert_eq!(text.matches(&id).count(), 2);
+    }
+
     /// Keep expired and revoked key refusals consistent with the shared sign-in guidance.
     #[test]
     fn expired_or_revoked_key_uses_the_shared_d303_diagnostic() {
@@ -1096,6 +1607,45 @@ mod tests {
         let failure = super::people_request_failure(br#"{"code":"people_person_not_found"}"#);
         assert_eq!(failure.exit, Exit::NotFound);
         assert!(failure.message.starts_with("No person has that username."));
+    }
+
+    /// Every hosted People request retains the exact action and target through CLI parsing.
+    #[test]
+    #[cfg(feature = "plugin-server")]
+    fn every_people_command_encodes_the_registered_approval_request() {
+        use crate::cli::{actions::registry, command_tree};
+        use infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS;
+
+        let registry = registry().expect("action registry");
+        for (kind, definition) in PEOPLE_APPROVAL_ACTIONS {
+            let path = ["people", kind];
+            let mut args = vec!["infraternal", "people", kind, "fixture_person"];
+            let expected = match kind {
+                "invite" => {
+                    args.push("--admin");
+                    json!({"kind":kind,"username":"fixture_person","role":"admin"})
+                }
+                "role" => {
+                    args.push("member");
+                    json!({"kind":kind,"username":"fixture_person","role":"member"})
+                }
+                _ => json!({"kind":kind,"username":"fixture_person"}),
+            };
+            let matches = command_tree::build(&registry)
+                .try_get_matches_from(args)
+                .expect("People command");
+            let command = command_tree::selected(&matches);
+            assert_eq!(command.path, path);
+            let registered = registry.find(&path).expect("registered People command");
+            let hosted = registered.action.hosted.expect("hosted People command");
+            assert_eq!(hosted.id, definition.id);
+            assert!(hosted.fresh_passkey);
+            assert_eq!(
+                super::command_input(definition, command.matches)
+                    .unwrap_or_else(|failure| panic!("People payload: {}", failure.message)),
+                expected
+            );
+        }
     }
 
     /// Cleanup completing between review and commit gives a host-state refusal.

@@ -106,7 +106,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
   const accessScene = query.get("accessleft");
   const accessLater = query.get("accesslater") === "1";
   const accessLeft = accessScene ? createAccessReportInbox(core, mockAccessReports(accessScene, world.role === "operator", accessLater)) : undefined;
-  // The "arrives while the page is open" scene asks again soon, rather than waiting a minute.
+  // The mock shows a report arriving after the first read.
   if (accessLater) window.setTimeout(() => { void accessLeft?.refresh(); }, 3500);
   // `?waiting=1` (#580): two devices waiting to be approved, one with the longest name a device may have.
   const waiting = query.get("waiting") === "1" ? createDevicesWaitingInbox(core, mockDevicesWaiting(), () => undefined) : undefined;
@@ -141,6 +141,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
   }
 
   const phoneContext = options.phoneContext ? await options.phoneContext : undefined;
+  const sharing = createMockSharing(world);
   const canvas: CanvasController = createCanvas(core, {
     ...(phoneContext ? { phoneContext } : {}),
     float: true,
@@ -148,7 +149,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
     adapters: {
       teach: (hint) => teachOnce("mock", hint),
       ...(startupDemo ? { startupHints: startupDemo.hints } : {}),
-      sessions, inventory, details: () => onDemand(() => import("./details.on-demand")).then((m) => m.createMockDetails(world, inventory)), mesh, store: new MemoryCanvasStore(), sharing: createMockSharing(world), settings: mockSettings,
+      sessions, inventory, details: () => onDemand(() => import("./details.on-demand")).then((m) => m.createMockDetails(world, inventory)), mesh, store: new MemoryCanvasStore(), sharing, settings: mockSettings,
       docs: createRowsDocs(() => docs),
       containers: { host: "build-01", rows: () => (world.role === "operator" ? CONTAINERS : []) },
       // `?privilege=<scenario>`: the machine details offer the privileged-access consent (the product has no service for it yet).
@@ -189,6 +190,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
       return built;
     });
     cx.sharing?.reset();
+    sharing.refresh();
   };
 
   // ---- "Continue from <device>?": shown once when the app opens on a different device ---------------
@@ -234,7 +236,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
         const narrow = state.metrics.narrow;
         camera.flyTo(() => ({ cx: r.x + r.w / 2 + (narrow ? 0 : 180), cy: r.y + r.h / 2 + (narrow ? 120 : 200), z: 0.62 }), true);
       } },
-    { name: "Sharing", hint: `Share layout… (${shortcutLabel(PALETTE_KEYS)} or a view label's menu) sends views to a person or group. Then Mockup: view as asha: the copy arrives as a new view. Publish to team keeps followers linked and read-only.`,
+    { name: "Sharing", hint: `Share layout… (${shortcutLabel(PALETTE_KEYS)} or a view label's menu) sends a copy of the selected views. Open the preview as asha to see the new view.`,
       enter() { world.role = "operator"; world.omit = []; build(); cx.nav.flyView("incident", true); } },
   ];
   const mockupTag = el("button", "ui-pill cl-mockup", "mockup");
@@ -391,6 +393,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
     setCanvasLock: (on: boolean) => cx.nav.setCanvasLock(on),
     /** The fake Mesh server and what the Mesh view has on screen (specs drive and read these). */
     mesh: {
+      measureRemovalDialog: async () => (await import("./measure-removal-dialog")).measureRemovalDialog(mesh.server),
       server: () => mesh.server,
       status: () => mesh.status(),
       pins: () => mesh.pins(),

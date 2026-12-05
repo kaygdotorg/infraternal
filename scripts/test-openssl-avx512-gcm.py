@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run a known AES-GCM vector against the patched static x86_64 crypto archive [D264]."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -13,15 +14,33 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "scripts/test-openssl-avx512-gcm.c"
 
 
-def main() -> int:
+def openssl_install(messages: Path, target_root: Path) -> Path:
+    """Select the single x86-64 OpenSSL build-script output reported by Cargo."""
+    target_release = target_root / TARGET / "release"
+    outputs = []
+    with messages.open() as records:
+        for record in map(json.loads, records):
+            if record["reason"] != "build-script-executed":
+                continue
+            package = record["package_id"].rpartition("#")[2].partition("@")[0]
+            if package != "openssl-sys":
+                continue
+            out_dir = Path(record["out_dir"]).resolve()
+            if out_dir.is_relative_to(target_release):
+                outputs.append(out_dir)
+    if len(outputs) != 1:
+        raise SystemExit(f"expected one {TARGET} openssl-sys build-script output, found {len(outputs)}")
+    return outputs[0] / "openssl-build/install"
+
+
+def main(messages: Path) -> int:
     """Compile and run the AES-GCM known-vector check using the shipping archive."""
     target_root = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
-    build_root = target_root / TARGET / "release/build"
-    archives = list(build_root.glob("openssl-sys-*/out/openssl-build/install/lib/libcrypto.a"))
-    if not archives:
-        raise SystemExit(f"static OpenSSL archive is missing under {build_root}")
-    archive = max(archives, key=lambda path: path.stat().st_mtime_ns)
-    include = archive.parents[1] / "include"
+    install = openssl_install(messages, target_root)
+    archive = install / "lib/libcrypto.a"
+    include = install / "include"
+    if not archive.is_file() or not include.is_dir():
+        raise SystemExit(f"static OpenSSL archive or headers are missing under {install}")
     zig = target_root / "auth-tools/zig/zig"
     executable = target_root / "infraternal-openssl-avx512-gcm-test"
     environment = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=str(target_root / "auth-tools/cache"))
@@ -46,4 +65,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if len(sys.argv) != 2:
+        sys.exit(f"usage: {sys.argv[0]} CARGO_MESSAGES")
+    sys.exit(main(Path(sys.argv[1])))

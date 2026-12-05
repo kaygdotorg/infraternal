@@ -445,6 +445,7 @@ impl EnrollmentStore {
             .bind(person.to_string())
             .fetch_one(&mut *transaction)
             .await?;
+        let mut stored_report = false;
         if pending {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -474,6 +475,7 @@ impl EnrollmentStore {
                 let rootless = mode.as_deref() != Some("rootful");
                 let report = report.clone().decided(rootless);
                 crate::access_report::store(&mut transaction, host, person, &report, now).await?;
+                stored_report = true;
             }
         }
         if pending && answer.is_none() {
@@ -500,7 +502,7 @@ impl EnrollmentStore {
         sqlx::query("DELETE FROM remote_host_bootstrap WHERE host_id=? AND EXISTS(SELECT 1 FROM remote_host_removals r WHERE r.host_id=remote_host_bootstrap.host_id) AND EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=remote_host_bootstrap.host_id AND q.person_id=? AND q.confirmed=1)")
             .bind(host.as_bytes().as_slice()).bind(person.to_string())
             .execute(&mut *transaction).await?;
-        transaction.commit().await?;
+        self.3.commit(transaction, stored_report).await?;
         self.1.tombstoned(host);
         self.publish_revoked_authority().await;
         self.2.publish();
@@ -550,7 +552,8 @@ impl EnrollmentStore {
         Ok(())
     }
 
-    /// Persist owner-authorized denial, then wait for durable host acceptance.
+    /// Simulate owner-authorized denial in the isolated Mesh proof fixture.
+    #[cfg(any(test, feature = "mesh-transport-proof"))]
     /// # Errors
     /// Refuses wrong owner, unknown host, invalid time and storage failure.
     pub async fn revoke(&self, owner: &str, host: Uuid, now: i64) -> Result<(), EnrollmentError> {
@@ -574,7 +577,8 @@ impl EnrollmentStore {
         self.commit_revocation(transaction, host, now).await
     }
 
-    /// HTTP authority is rechecked in the serialized intent write, including logout or
+    #[cfg(test)]
+    /// Fixture-only authority is rechecked in the serialized intent write, including logout or
     /// role change racing a request. Cancellation follows authorization, before commit.
     pub(crate) async fn revoke_for_session(
         &self,
@@ -725,6 +729,7 @@ impl EnrollmentStore {
 
     /// Preserve the synchronous revocation contract for callers that require a
     /// durable host receipt. Only this request's watch is retained while offline.
+    #[cfg(any(feature = "ssh", feature = "mesh-transport-proof", test))]
     pub(crate) async fn commit_revocation(
         &self,
         transaction: sqlx::Transaction<'static, sqlx::Sqlite>,
@@ -783,6 +788,15 @@ impl EnrollmentStore {
                 .execute(&mut *transaction)
                 .await?;
         }
+        // D427: end every Console sign-in linked to this host in the same transaction.
+        let revoked_consoles =
+            crate::auth::Auth::revoke_host_console_sessions_tx(&mut transaction, host, now)
+                .await
+                .map_err(|_| {
+                    EnrollmentError::Storage(sqlx::Error::Protocol(
+                        "console session revocation failed".into(),
+                    ))
+                })?;
         let store = self.clone();
         // Ownership is detached only through COMMIT/publication, never through
         // an offline host wait. Request cancellation releases its watch promptly.
@@ -793,6 +807,7 @@ impl EnrollmentStore {
                 ))
             })?;
             transaction.commit().await?;
+            store.publish_console_revocations(revoked_consoles);
             if person.is_none() {
                 store.1.tombstoned(host);
             }
@@ -809,15 +824,24 @@ impl EnrollmentStore {
         Ok(person.is_some())
     }
 
-    /// Commit a `device`'s removal and publish its denial (#580). A device has no
-    /// agent link to cut and no cleanup receipt to wait for, so this only holds
-    /// the revocation fence across the commit, as [`Self::commit_revocation_intent`]
-    /// does, and then tombstones the host in memory and tells subscribers.
+    /// Commit a `device`'s removal and publish its denial (#580, D427). A device has no
+    /// agent link to cut and no cleanup receipt to wait for, so this ends any linked
+    /// Console sign-ins in the same transaction, holds the revocation fence across the
+    /// commit, tombstones the host in memory, and wakes Console and mesh subscribers.
     pub(crate) async fn commit_device_retirement(
         &self,
-        transaction: sqlx::Transaction<'static, sqlx::Sqlite>,
+        mut transaction: sqlx::Transaction<'static, sqlx::Sqlite>,
         host: Uuid,
+        now: i64,
     ) -> Result<(), EnrollmentError> {
+        let revoked_consoles =
+            crate::auth::Auth::revoke_host_console_sessions_tx(&mut transaction, host, now)
+                .await
+                .map_err(|_| {
+                    EnrollmentError::Storage(sqlx::Error::Protocol(
+                        "console session revocation failed".into(),
+                    ))
+                })?;
         let store = self.clone();
         tokio::spawn(async move {
             let _fence = store.1.quiesce(host).await.map_err(|_| {
@@ -826,6 +850,7 @@ impl EnrollmentStore {
                 ))
             })?;
             transaction.commit().await?;
+            store.publish_console_revocations(revoked_consoles);
             store.1.tombstoned(host);
             store.2.publish();
             store.publish_revoked_authority().await;
@@ -835,6 +860,32 @@ impl EnrollmentStore {
         .map_err(|_| {
             EnrollmentError::Storage(sqlx::Error::Protocol("revocation finalizer failed".into()))
         })?
+    }
+
+    /// Attach the server's auth authority so every host-revocation sink can wake live
+    /// Console links after committing session deletions (D427).
+    pub(crate) fn set_auth(&self, auth: crate::auth::Auth) {
+        *self
+            .1
+            .auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(auth);
+    }
+
+    /// Publish Console session revocations committed inside a host-revocation sink.
+    pub(crate) fn publish_console_revocations(&self, revoked: Vec<(String, String)>) {
+        if revoked.is_empty() {
+            return;
+        }
+        let auth = self
+            .1
+            .auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(auth) = auth {
+            auth.publish_console_revocations(revoked);
+        }
     }
 
     /// Subscribe before reading so a concurrent durable receipt cannot be lost.
@@ -1061,12 +1112,54 @@ pub(crate) mod tests {
             store.retire_from_installation(&request, 271).await,
             Err(EnrollmentError::Denied)
         ));
-        request.host_id = Uuid::from_u128(43);
+        let other = Uuid::from_u128(43);
+        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootless',1002,100)")
+            .bind(other.as_bytes().as_slice()).execute(&pool).await.unwrap();
+        let other_key = PKey::generate_ed25519().unwrap();
+        let other_public: [u8; 32] = other_key.raw_public_key().unwrap().try_into().unwrap();
+        let other_digest = openssl::sha::sha256(&other_public);
+        let mut other_certificate = certificate(2, 100);
+        other_certificate.public_key = crate::identity_key::IdentityKey::Ed25519(other_public);
+        let invite = store
+            .issue("owner", other, Mode::Rootless, 100, &other_digest)
+            .await
+            .unwrap();
+        store
+            .redeem(
+                invite.secret(),
+                other,
+                Mode::Rootless,
+                100,
+                &other_certificate,
+            )
+            .await
+            .unwrap();
+
+        let mut foreign = Request {
+            host_id: other,
+            fingerprint: request.fingerprint,
+            signed_at: request.signed_at,
+            signature: Vec::new(),
+            unfinished: false,
+        };
+        // The signature is valid for the changed target. The enrolled certificate
+        // still belongs to the first installation and cannot retire the second.
+        foreign.signature = Signer::new_without_digest(&key)
+            .unwrap()
+            .sign_oneshot_to_vec(&transcript(&foreign))
+            .unwrap();
         assert!(matches!(
-            store.retire_from_installation(&request, 150).await,
+            store.retire_from_installation(&foreign, 150).await,
             Err(EnrollmentError::Denied)
         ));
-        request.host_id = host;
+        assert!(store.admit(&[2; 32], 150).await.is_ok());
+        let foreign_intent: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM remote_host_removals WHERE host_id=?)")
+                .bind(other.as_bytes().as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!foreign_intent);
         assert!(store.admit(&[1; 32], 150).await.is_ok());
         store.retire_from_installation(&request, 150).await.unwrap();
         assert!(store.admit(&[1; 32], 150).await.is_err());

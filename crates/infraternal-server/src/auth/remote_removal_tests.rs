@@ -1,5 +1,5 @@
 //! SQLite regression for host removal binding and offline revocation (#87). In the browser a
-//! removal is a dry run, then the removal itself, inside the 15-minute admin window (D339).
+//! removal is a dry run, then the removal itself, inside the admin window (D339).
 use super::*;
 
 /// A host owned by the fixture's owner, installed by setup at `root@host.example`.
@@ -148,79 +148,63 @@ async fn reviewed_removal_revokes_offline_host_and_cannot_replay() {
     assert_eq!(recorded, (f.user.clone(), 1));
 }
 
-/// D339 (owner, 2026-11-04: "yes it should"): removing a host in the browser falls under the
-/// 15-minute admin window (D333), as removal through a key does. It asks for no passkey of its
-/// own, but it still needs a live dry run from the same session, inside the window.
+/// A live session may review managed removal on either side of the browser admin cutoff.
+/// Finishing a review only asks for the host's own tap (D425, D427).
 #[tokio::test]
-async fn browser_removal_runs_inside_the_admin_window_without_its_own_passkey() {
-    let window = infraternal_plugin_api::ADMIN_WINDOW_SECONDS;
-    // Late in the window, with no new tap: the dry run and the removal both run.
+async fn browser_removal_review_requires_an_exact_tap_at_any_window_age() {
+    use infraternal_plugin_api::authority::Surface;
     let f = fixture().await;
+    let window = f.auth.admin_window.seconds();
     let host = owned_host(&f).await;
     let service = removal(&f);
-    let start = service
-        .start(&f.session, host, true, NOW + window - 60)
-        .await
-        .unwrap();
-    service
-        .finish_host(
-            &f.session,
-            host,
-            str_field(&start, "review"),
-            NOW + window - 1,
-        )
-        .await
-        .expect("inside the admin window a reviewed removal needs no passkey");
-    assert!(live(&f, host).await);
-    let pending: bool =
-        sqlx::query_scalar("SELECT confirmed=0 FROM remote_login_cleanup WHERE host_id=?")
-            .bind(host.as_bytes().as_slice())
-            .fetch_one(&f.auth.pool)
+    for time in [NOW + window - 1, NOW + window] {
+        let start = service.start(&f.session, host, true, time).await.unwrap();
+        let event = service
+            .request_browser_removal(
+                &f.session,
+                host,
+                Some(str_field(&start, "review")),
+                Surface::Web,
+                None,
+                time,
+            )
             .await
             .unwrap();
-    assert!(pending);
+        let event = serde_json::to_value(event).unwrap();
+        assert_eq!(event["code"], "approval_needed");
+        assert_eq!(event["action_id"], "remote.host.remove");
+        assert!(live(&f, host).await);
+    }
 
-    // After the window, the dry run is refused.
-    let host = owned_host(&f).await;
-    assert!(
-        service
-            .start(&f.session, host, true, NOW + window)
-            .await
-            .is_err()
-    );
-
-    // The window closes between the dry run and the removal: refused, the host stays.
-    let start = service
-        .start(&f.session, host, true, NOW + window - 30)
-        .await
-        .unwrap();
-    assert!(
-        service
-            .finish_host(&f.session, host, str_field(&start, "review"), NOW + window)
-            .await
-            .is_err()
-    );
-    assert!(live(&f, host).await);
-
-    // A review expires 120 s after its dry run.
-    let f = fixture().await;
-    let host = owned_host(&f).await;
-    let service = removal(&f);
+    // A review expires 120 seconds after its dry run.
     let start = service.start(&f.session, host, true, NOW).await.unwrap();
     assert!(
         service
-            .finish_host(&f.session, host, str_field(&start, "review"), NOW + 120)
+            .request_browser_removal(
+                &f.session,
+                host,
+                Some(str_field(&start, "review")),
+                Surface::Web,
+                None,
+                NOW + 120,
+            )
             .await
             .is_err()
     );
-    assert!(live(&f, host).await);
 
     // Another session cannot finish this session's review.
     let start = service.start(&f.session, host, true, NOW).await.unwrap();
     let other = tapped_session(&f.auth, &f.user, json!({"kind":"passkey.add"}), NOW).await;
     assert!(
         service
-            .finish_host(&other, host, str_field(&start, "review"), NOW)
+            .request_browser_removal(
+                &other,
+                host,
+                Some(str_field(&start, "review")),
+                Surface::Web,
+                None,
+                NOW,
+            )
             .await
             .is_err()
     );
@@ -771,9 +755,17 @@ async fn a_host_removal_keeps_no_access_report() {
 async fn the_inbox_is_for_the_owner_and_needs_no_admin_window() {
     let f = fixture().await;
     let service = removal(&f);
-    assert!(service.access_reports(&f.session, NOW + 899).await.is_ok());
     assert!(
-        service.access_reports(&f.session, NOW + 900).await.is_ok(),
+        service
+            .access_reports(&f.session, NOW + f.auth.admin_window.seconds() - 1)
+            .await
+            .is_ok()
+    );
+    assert!(
+        service
+            .access_reports(&f.session, NOW + f.auth.admin_window.seconds())
+            .await
+            .is_ok(),
         "an expired admin window refused the Inbox"
     );
     sqlx::query("UPDATE users SET owner=0 WHERE id=?")
@@ -870,7 +862,7 @@ impl crate::ca::CaKeySource for RetirementLockedCa {
     }
 }
 
-/// A local uninstall signed by the approved Mac retires the row after its ordinary login receipt.
+/// D430 and D432: the approved Mac can retire itself without a browser session or a tap.
 #[tokio::test]
 async fn local_uninstall_retires_an_up_install_without_a_browser_remove() {
     use infraternal_plugin_remote::local_retirement::{self, Request, transcript};
@@ -892,7 +884,6 @@ async fn local_uninstall_retires_an_up_install_without_a_browser_remove() {
         .unwrap()
         .sign_oneshot_to_vec(&transcript(&request))
         .unwrap();
-    assert!(removal(&f).start(&f.session, host, true, now).await.is_ok());
     let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
     let app = crate::remote_http::router_with_store(
         f.auth.clone(),
@@ -959,12 +950,12 @@ async fn local_uninstall_retires_an_up_install_without_a_browser_remove() {
     );
 }
 
-/// A removed host with its original removal record and a 14-minute-old admin approval.
+/// A removed host with its original removal record and an admin approval about to age out.
 async fn forget_fixture(f: &Fixture, valid: bool) -> Uuid {
     let host = owned_host(f).await;
     let now = crate::runtime::unix_seconds().unwrap();
     sqlx::query("UPDATE sessions SET fresh=?,expires=? WHERE token_hash=?")
-        .bind(now - infraternal_plugin_api::ADMIN_WINDOW_SECONDS + 60)
+        .bind(now - f.auth.admin_window.seconds() + 60)
         .bind(now + 3600)
         .bind(hash(&f.session))
         .execute(&f.auth.pool)
@@ -1120,7 +1111,7 @@ async fn forget_passkey_renews_admin_window_for_pending_host() {
     let host = forget_fixture(&f, true).await;
     let now = crate::runtime::unix_seconds().unwrap();
     sqlx::query("UPDATE sessions SET fresh=? WHERE token_hash=?")
-        .bind(now - 901)
+        .bind(now - f.auth.admin_window.seconds() - 1)
         .bind(hash(&f.session))
         .execute(&f.auth.pool)
         .await
@@ -1294,79 +1285,47 @@ async fn removal_json(
     (status, value)
 }
 
-/// Repeating an offline browser removal returns its existing status and checked uninstall command (#483).
+/// The browser's live cookie cannot use any HTTP removal route as a writer.
 #[tokio::test]
-async fn repeated_pending_removal_returns_existing_browser_response() {
+async fn managed_delete_http_routes_return_typed_approval_without_writing() {
+    use axum::http::StatusCode;
     let f = fixture().await;
-    // The HTTP adapter uses wall time, so give the fixture session a live admin window.
-    let now = crate::runtime::unix_seconds().unwrap();
-    sqlx::query("UPDATE sessions SET unlocked=1,fresh=?,expires=? WHERE token_hash=?")
-        .bind(now)
-        .bind(now + 3600)
-        .bind(hash(&f.session))
-        .execute(&f.auth.pool)
-        .await
-        .unwrap();
     let host = owned_host(&f).await;
     let app = crate::remote_removal_http::router(f.auth.clone(), removal(&f));
-    let (status, first_review) = removal_json(
+    let (status, dry_run) = removal_json(
         &app,
         &f.session,
         "/remote/hosts/remove/start",
         json!({"host_id":host,"uninstall":true}),
     )
     .await;
-    assert_eq!(status, axum::http::StatusCode::OK);
-    let (status, first) = removal_json(
-        &app,
-        &f.session,
-        "/remote/hosts/remove/finish",
-        json!({"host_id":host,"review":str_field(&first_review, "review")}),
-    )
-    .await;
-    assert_eq!(status, axum::http::StatusCode::OK);
-    assert_eq!(first["state"], "pending");
+    assert_eq!(status, StatusCode::OK);
 
-    let (status, repeat_review) = removal_json(
-        &app,
-        &f.session,
-        "/remote/hosts/remove/start",
-        json!({"host_id":host,"uninstall":false}),
-    )
-    .await;
-    assert_eq!(status, axum::http::StatusCode::OK);
-    let (status, repeated) = removal_json(
-        &app,
-        &f.session,
-        "/remote/hosts/remove/finish",
-        json!({"host_id":host,"review":str_field(&repeat_review, "review")}),
-    )
-    .await;
+    for (route, input) in [
+        (
+            "/remote/hosts/remove/finish",
+            json!({"host_id":host,"review":dry_run["review"]}),
+        ),
+        ("/remote/revocations", json!({"host_id":host})),
+    ] {
+        let (status, event) = removal_json(&app, &f.session, route, input).await;
+        assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+        assert_eq!(event["action_id"], "remote.host.remove");
+        assert_eq!(event["challenge"]["purpose"], "approve_action");
+    }
+    assert!(live(&f, host).await);
     assert_eq!(
-        status,
-        axum::http::StatusCode::OK,
-        "a repeat must not become 503"
-    );
-    assert_eq!(repeated["host_id"], first["host_id"]);
-    assert_eq!(repeated["state"], first["state"]);
-    assert_eq!(repeated["host_cleanup"], first["host_cleanup"]);
-    assert_eq!(repeated["message"], first["message"]);
-    assert_eq!(repeated["manual"], first["manual"]);
-
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM remote_host_removals WHERE host_id=?")
-        .bind(host.as_bytes().as_slice())
-        .fetch_one(&f.auth.pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        rows, 1,
-        "the repeat must preserve the first cleanup request"
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM remote_host_removals")
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap(),
+        0,
     );
 }
 
-/// An expired admin window asks for a tap while the owner's browser session stays signed in (#498).
+/// The dry run uses a live session even after the admin window closes (D427).
 #[tokio::test]
-async fn expired_removal_window_requests_passkey_instead_of_sign_in() {
+async fn expired_admin_window_does_not_block_removal_dry_run() {
     let f = fixture().await;
     let host = owned_host(&f).await;
     sqlx::query("UPDATE sessions SET fresh=1")
@@ -1375,7 +1334,7 @@ async fn expired_removal_window_requests_passkey_instead_of_sign_in() {
         .unwrap();
     assert_eq!(
         removal_start_status(&f, host).await,
-        axum::http::StatusCode::PRECONDITION_REQUIRED
+        axum::http::StatusCode::OK
     );
     assert!(
         f.auth
@@ -1390,7 +1349,7 @@ async fn expired_removal_window_requests_passkey_instead_of_sign_in() {
         .unwrap();
     assert_eq!(
         removal_start_status(&f, host).await,
-        axum::http::StatusCode::PRECONDITION_REQUIRED,
+        axum::http::StatusCode::OK,
         "a Member can renew the passkey window to remove their own host"
     );
     sqlx::query("DELETE FROM sessions WHERE token_hash=?")
@@ -1412,7 +1371,8 @@ async fn removal_passkey_renews_same_session_and_cannot_replay() {
     let mut f = fixture().await;
     let host = owned_host(&f).await;
     let service = removal(&f);
-    let now = NOW + 901;
+    f.auth.admin_window.publish_minutes(5);
+    let now = NOW + f.auth.admin_window.seconds() + 1;
     bind_tap(&f.auth, &f.session, json!({"kind":"passkey.add"}), NOW).await;
     let before = f
         .auth
@@ -1501,7 +1461,7 @@ async fn removal_passkey_rechecks_authority_and_rejects_unrelated_ceremonies() {
         let mut f = fixture().await;
         let host = owned_host(&f).await;
         let service = removal(&f);
-        let now = NOW + 901;
+        let now = NOW + f.auth.admin_window.seconds() + 1;
         let start = if rule == "unrelated" {
             f.auth.login_start(&f.user, now).await.unwrap()
         } else {
@@ -1679,4 +1639,1149 @@ async fn removing_a_device_retires_it_at_once_with_nothing_to_uninstall() {
             .is_err(),
         "a review is single use"
     );
+}
+
+/// Every managed delete adapter stops before a write until the exact shared approval.
+#[tokio::test]
+async fn managed_host_removal_routes_cannot_start_a_writer_without_approval() {
+    use crate::auth::people_removal::PeopleRemoval;
+    use infraternal_plugin_api::authority::Surface;
+
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    let host = owned_host(&f).await;
+    let service = removal(&f);
+    let host_id = host.to_string();
+    let key = random();
+    let key_hash = hash(&key);
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'fixture','[\"hosts:write\"]',?,?,?)")
+        .bind(&key_hash).bind(&f.user).bind(NOW).bind(NOW+DAY).bind(NOW+DAY)
+        .execute(&f.auth.pool).await.unwrap();
+    let audit_id: i64 = sqlx::query_scalar(
+        "INSERT INTO api_action_audit(key_id,person_id,action_id,target_id,state,occurred_at)
+         VALUES(?,?,'remote.host.remove',?,'pending',?) RETURNING id",
+    )
+    .bind(&key_hash)
+    .bind(&f.user)
+    .bind(&host_id)
+    .bind(NOW)
+    .fetch_one(&f.auth.pool)
+    .await
+    .unwrap();
+    let key = crate::api_actions::AuthorizedKey {
+        key_id: key_hash,
+        person_id: f.user.clone(),
+        device: "fixture".to_owned(),
+    };
+
+    let revoke = serde_json::to_value(
+        service
+            .request_browser_removal(&f.session, host, None, Surface::Web, None, NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(revoke["action_id"], "remote.host.remove");
+    f.auth
+        .action_approvals
+        .refuse(&f.auth, &f.session, str_field(&revoke, "request_id"), NOW)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        service.review_with_key(&f.user, host).await.unwrap()["dry_run"],
+        true
+    );
+    let scoped = serde_json::to_value(
+        service
+            .request_key_removal(&key, host, audit_id, Surface::Mcp, None, NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(scoped["challenge"]["purpose"], "approve_action");
+    f.auth
+        .action_approvals
+        .refuse(&f.auth, &f.session, str_field(&scoped, "request_id"), NOW)
+        .await
+        .unwrap();
+    let dry_run = service.start(&f.session, host, true, NOW).await.unwrap();
+    let reviewed = serde_json::to_value(
+        service
+            .request_browser_removal(
+                &f.session,
+                host,
+                Some(str_field(&dry_run, "review")),
+                Surface::Web,
+                None,
+                NOW,
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reviewed["code"], "approval_needed");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM remote_host_removals")
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap(),
+        0,
+    );
+    let request = str_field(&reviewed, "request_id");
+    let live = f
+        .auth
+        .action_approvals
+        .browser_host_result(&f.auth, &f.session, request, NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        live["state"], "pending",
+        "a live browser request must not be lost"
+    );
+    let start = f
+        .auth
+        .action_approvals
+        .approval_start(&f.auth, &f.session, request, NOW)
+        .await
+        .unwrap();
+    let proof = f.software.login(&start, ORIGIN, true);
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let people = PeopleRemoval::new(
+        crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
+        EmbeddedAgent::from_test_socket(socket),
+        crate::remote_runtime::RemoteHosts::default(),
+    );
+    let result = f
+        .auth
+        .action_approvals
+        .approval_finish(
+            &f.auth,
+            &people,
+            Some(&service),
+            &f.session,
+            request,
+            str_field(&start, "ceremony"),
+            proof,
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["host_id"], host_id);
+    let first = f
+        .auth
+        .action_approvals
+        .browser_host_result(&f.auth, &f.session, request, NOW)
+        .await
+        .unwrap();
+    assert_eq!(first["target"], host_id);
+    assert!(first["audit_id"].is_i64());
+    let mut restarted = f.auth.clone();
+    restarted.action_approvals = crate::auth::people_command::PeopleCommands::default();
+    assert_eq!(
+        restarted
+            .action_approvals
+            .browser_host_result(&restarted, &f.session, request, NOW)
+            .await
+            .unwrap(),
+        first
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM remote_host_removals")
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap(),
+        1,
+    );
+}
+
+/// Finished host removals free live slots and keep their safe receipt after cache eviction.
+#[tokio::test]
+async fn completed_host_removals_leave_room_for_new_approvals() {
+    use crate::auth::people_removal::PeopleRemoval;
+    use infraternal_plugin_api::authority::Surface;
+
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    let service = removal(&f);
+    let bearer = random();
+    let key_hash = hash(&bearer);
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'fixture','[\"hosts:write\"]',?,?,?)")
+        .bind(&key_hash).bind(&f.user).bind(NOW).bind(NOW+DAY).bind(NOW+DAY)
+        .execute(&f.auth.pool).await.unwrap();
+    let key = crate::api_actions::AuthorizedKey {
+        key_id: key_hash,
+        person_id: f.user.clone(),
+        device: "fixture".to_owned(),
+    };
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let people = PeopleRemoval::new(
+        crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
+        EmbeddedAgent::from_test_socket(socket),
+        crate::remote_runtime::RemoteHosts::default(),
+    );
+
+    let mut first = None;
+    // The thirteenth removal displaces the oldest of the twelve cached details.
+    for offset in 0..13 {
+        let now = NOW + offset;
+        let host = owned_host(&f).await;
+        let host_id = host.to_string();
+        let audit_id: i64 = sqlx::query_scalar(
+            "INSERT INTO api_action_audit(key_id,person_id,action_id,target_id,state,occurred_at)
+             VALUES(?,?,'remote.host.remove',?,'pending',?) RETURNING id",
+        )
+        .bind(&key.key_id)
+        .bind(&f.user)
+        .bind(&host_id)
+        .bind(now)
+        .fetch_one(&f.auth.pool)
+        .await
+        .unwrap();
+        let challenge = serde_json::to_value(
+            service
+                .request_key_removal(&key, host, audit_id, Surface::Mcp, None, now)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let request = str_field(&challenge, "request_id");
+        let start = f
+            .auth
+            .action_approvals
+            .approval_start(&f.auth, &f.session, request, now)
+            .await
+            .unwrap();
+        let proof = f.software.login(&start, ORIGIN, true);
+        let result = f
+            .auth
+            .action_approvals
+            .approval_finish(
+                &f.auth,
+                &people,
+                Some(&service),
+                &f.session,
+                request,
+                str_field(&start, "ceremony"),
+                proof,
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["host_id"], host_id);
+        if offset == 0 {
+            let fresh = f
+                .auth
+                .action_approvals
+                .result_scoped(
+                    &f.auth,
+                    &bearer,
+                    request,
+                    crate::auth::people_command::ReceiptScope::Hosts,
+                    now,
+                )
+                .await
+                .unwrap();
+            first = Some((request.to_owned(), host_id, fresh));
+        }
+    }
+
+    let (request, target, fresh) = first.unwrap();
+    let first_receipt = f
+        .auth
+        .action_approvals
+        .result_scoped(
+            &f.auth,
+            &bearer,
+            &request,
+            crate::auth::people_command::ReceiptScope::Hosts,
+            NOW + 13,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_receipt["state"], "done");
+    assert_eq!(first_receipt["action"], "remote.host.remove");
+    assert_eq!(first_receipt["target"], target);
+    assert_eq!(first_receipt["outcome"], "success");
+    assert!(first_receipt["audit_id"].is_i64());
+    let retry = f
+        .auth
+        .action_approvals
+        .result_scoped(
+            &f.auth,
+            &bearer,
+            &request,
+            crate::auth::people_command::ReceiptScope::Hosts,
+            NOW + 14,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry, first_receipt);
+    assert_eq!(
+        fresh, first_receipt,
+        "receipt changed when its cached detail was evicted"
+    );
+    let mut restarted = f.auth.clone();
+    restarted.action_approvals = crate::auth::people_command::PeopleCommands::default();
+    let recovered = restarted
+        .action_approvals
+        .result_scoped(
+            &restarted,
+            &bearer,
+            &request,
+            crate::auth::people_command::ReceiptScope::Hosts,
+            NOW + 15,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh, recovered);
+}
+
+/// The requested change and the approval refusal settle together.
+#[tokio::test]
+async fn scoped_host_refusal_finishes_the_requested_action_audit() {
+    use infraternal_plugin_api::authority::Surface;
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let host = owned_host(&f).await;
+    let key_hash = hash(&random());
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'fixture','[\"hosts:write\"]',?,?,?)")
+        .bind(&key_hash).bind(&f.user).bind(NOW).bind(NOW+DAY).bind(NOW+DAY)
+        .execute(&f.auth.pool).await.unwrap();
+    let audit_id: i64 = sqlx::query_scalar(
+        "INSERT INTO api_action_audit(key_id,person_id,action_id,target_id,state,occurred_at)
+         VALUES(?,?,'remote.host.remove',?,'pending',?) RETURNING id",
+    )
+    .bind(&key_hash)
+    .bind(&f.user)
+    .bind(host.to_string())
+    .bind(NOW)
+    .fetch_one(&f.auth.pool)
+    .await
+    .unwrap();
+    let key = crate::api_actions::AuthorizedKey {
+        key_id: key_hash,
+        person_id: f.user.clone(),
+        device: "fixture".to_owned(),
+    };
+    let answer = serde_json::to_value(
+        removal(&f)
+            .request_key_removal(&key, host, audit_id, Surface::Mcp, None, NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    f.auth
+        .action_approvals
+        .refuse(&f.auth, &f.session, str_field(&answer, "request_id"), NOW)
+        .await
+        .unwrap();
+    for after_sweep in [false, true] {
+        if after_sweep {
+            crate::api_actions::prune_audit(&f.auth.pool, NOW + 7200)
+                .await
+                .unwrap();
+        }
+        let row: (String, Option<String>) =
+            sqlx::query_as("SELECT state,result FROM api_action_audit WHERE id=?")
+                .bind(audit_id)
+                .fetch_one(&f.auth.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            row,
+            ("denied".to_owned(), Some("approval_refused".to_owned()))
+        );
+    }
+}
+
+/// Revoking the requester session during a browser host wait wakes immediately and frees the permit.
+#[tokio::test]
+async fn browser_host_wait_wakes_on_revocation_and_frees_permit() {
+    use infraternal_plugin_api::authority::Surface;
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let host = owned_host(&f).await;
+    f.auth.set_test_http_time(NOW);
+    let service = removal(&f);
+    let dry_run = service.start(&f.session, host, true, NOW).await.unwrap();
+    let reviewed = serde_json::to_value(
+        service
+            .request_browser_removal(
+                &f.session,
+                host,
+                Some(str_field(&dry_run, "review")),
+                Surface::Web,
+                None,
+                NOW,
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let request = str_field(&reviewed, "request_id").to_owned();
+    let permits_before = f.auth.join_approval_waiters.available_permits();
+    let waiter = tokio::spawn({
+        let auth = f.auth.clone();
+        let session = f.session.clone();
+        async move {
+            auth.action_approvals
+                .wait_for_browser_host_result(&auth, &session, &request, NOW)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.auth.join_approval_waiters.available_permits() == permits_before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("browser wait should acquire a waiter permit");
+    f.auth.logout(&f.session).await.unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("revocation must wake the browser wait before the 15 s timeout")
+        .unwrap();
+    assert!(matches!(outcome, Err(crate::auth::Error::Denied)));
+    assert_eq!(
+        f.auth.join_approval_waiters.available_permits(),
+        permits_before
+    );
+}
+
+/// Under a paused clock, a browser host wait caps at 15 s and returns the final receipt past deadline.
+#[tokio::test]
+async fn browser_host_wait_returns_on_deadline_under_paused_clock() {
+    use infraternal_plugin_api::authority::Surface;
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let host = owned_host(&f).await;
+    f.auth.set_test_http_time(NOW);
+    let service = removal(&f);
+    let dry_run = service.start(&f.session, host, true, NOW).await.unwrap();
+    let reviewed = serde_json::to_value(
+        service
+            .request_browser_removal(
+                &f.session,
+                host,
+                Some(str_field(&dry_run, "review")),
+                Surface::Web,
+                None,
+                NOW,
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let request = str_field(&reviewed, "request_id").to_owned();
+    let permits_before = f.auth.join_approval_waiters.available_permits();
+    tokio::time::pause();
+    let waiter = tokio::spawn({
+        let auth = f.auth.clone();
+        let session = f.session.clone();
+        let request = request.clone();
+        async move {
+            auth.action_approvals
+                .wait_for_browser_host_result(&auth, &session, &request, NOW)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.auth.join_approval_waiters.available_permits() == permits_before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::time::resume();
+    let pending = waiter.await.unwrap().unwrap();
+    assert_eq!(pending["state"], "pending");
+    assert_eq!(
+        f.auth.join_approval_waiters.available_permits(),
+        permits_before
+    );
+    // Past the approval deadline, the wait returns the final non-pending receipt immediately.
+    let past_deadline = pending["expires"].as_i64().unwrap() + 1;
+    f.auth.set_test_http_time(past_deadline);
+    let expired = f
+        .auth
+        .action_approvals
+        .wait_for_browser_host_result(&f.auth, &f.session, &request, past_deadline)
+        .await
+        .unwrap();
+    assert_eq!(expired["state"], "expired");
+    assert_eq!(
+        f.auth.join_approval_waiters.available_permits(),
+        permits_before
+    );
+}
+
+/// Complete one native Console passkey handoff linked to an optional enrolled host/device.
+async fn redeem_native_console(
+    f: &mut Fixture,
+    host_id: Option<Uuid>,
+) -> Result<zeroize::Zeroizing<String>> {
+    use super::native_sign_in::{Authorize, Redeem};
+    let verifier = random();
+    let challenge = hash(&verifier);
+    let action = TapAction::NativeSignIn {
+        challenge: challenge.clone(),
+    };
+    let start = f
+        .auth
+        .discoverable_login_start_from(NOW, None, Some(&action))
+        .await
+        .unwrap();
+    let mut proof = f.software.login(&start, ORIGIN, true);
+    proof["response"]["userHandle"] =
+        json!(B64.encode(Uuid::parse_str(&f.user).unwrap().as_bytes()));
+    let browser = f
+        .auth
+        .pending_login_finish(str_field(&start, "ceremony"), proof, "Native app", NOW)
+        .await
+        .unwrap();
+    let code = f
+        .auth
+        .native_authorize(
+            &browser,
+            Authorize {
+                pending_transaction: super::sessions::pending_transaction(&browser),
+                challenge,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    f.auth
+        .native_redeem(
+            Redeem {
+                code: code.to_string(),
+                verifier,
+                host_id: host_id.map(|id| id.to_string()),
+            },
+            NOW,
+        )
+        .await
+}
+
+/// D427: removing an enrolled iPhone (`mode='device'`) ends both mesh access and its linked
+/// Console sign-in in one transaction, audits the revocation, and closes live links.
+#[tokio::test]
+async fn removing_enrolled_device_ends_mesh_and_linked_console_sign_in() {
+    let mut f = fixture().await;
+    let device = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved,hostname) \
+         VALUES(?,?,'device',NULL,1,1,'kayg-iphone')",
+    )
+    .bind(device.as_bytes().as_slice())
+    .bind(&f.user)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO mesh_nodes(id,name,public_key,dataplane_host) VALUES (1,'kayg-iphone',?,?)",
+    )
+    .bind([9_u8; 32].as_slice())
+    .bind(device.to_string())
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+
+    // Another person's host or a malformed host_id cannot be linked.
+    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('other','other',0,'unused','other','Other')")
+        .execute(&f.auth.pool).await.unwrap();
+    let other_host = Uuid::new_v4();
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'other','device',NULL,1)")
+        .bind(other_host.as_bytes().as_slice())
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    assert!(
+        redeem_native_console(&mut f, Some(other_host))
+            .await
+            .is_err()
+    );
+
+    let console_token = redeem_native_console(&mut f, Some(device)).await.unwrap();
+    assert_eq!(
+        f.auth.session(&console_token, NOW).await.unwrap().user_id,
+        f.user
+    );
+
+    let mut revocations = f.auth.revocation_events(&f.user);
+    let service = removal(&f);
+    let start = service.start(&f.session, device, true, NOW).await.unwrap();
+    let review = str_field(&start, "review");
+    let result = service
+        .finish_host(&f.session, device, review, NOW)
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "removed");
+    assert!(!live(&f, device).await);
+
+    // The linked Console sign-in is gone and live links receive its revocation event.
+    assert!(f.auth.session(&console_token, NOW).await.is_err());
+    assert!(f.auth.session(&f.session, NOW).await.is_ok());
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(*revocations.borrow_and_update(), Some(hash(&console_token)));
+
+    // D154 audit recorded the linked Console revocation in the same transaction.
+    let audit: Vec<(String, String)> = sqlx::query_as(
+        "SELECT user_id,detail_json FROM mesh_audit WHERE action='auth.native.revoke'",
+    )
+    .fetch_all(&f.auth.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].0, f.user);
+    let detail: serde_json::Value = serde_json::from_str(&audit[0].1).unwrap();
+    assert_eq!(detail["host_id"], device.to_string());
+    assert_eq!(detail["reason"], "device_removed");
+
+    // A removed device cannot mint a new linked Console sign-in.
+    assert!(redeem_native_console(&mut f, Some(device)).await.is_err());
+}
+
+/// D427: removing an enrolled Mac (`mode='rootful'`) immediately ends all linked Console
+/// sign-ins in the same transaction, even while host cleanup is still pending.
+#[tokio::test]
+async fn removing_enrolled_mac_ends_linked_console_sign_ins_immediately() {
+    let mut f = fixture().await;
+    let mac = owned_host(&f).await;
+    let first = redeem_native_console(&mut f, Some(mac)).await.unwrap();
+    let second = redeem_native_console(&mut f, Some(mac)).await.unwrap();
+    assert!(f.auth.session(&first, NOW).await.is_ok());
+    assert!(f.auth.session(&second, NOW).await.is_ok());
+
+    let mut revocations = f.auth.revocation_events(&f.user);
+    let service = removal(&f);
+    let start = service.start(&f.session, mac, true, NOW).await.unwrap();
+    let review = str_field(&start, "review");
+    let result = service
+        .finish_host(&f.session, mac, review, NOW)
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "pending");
+
+    // Both linked Console sessions ended immediately; the browser session survived.
+    assert!(f.auth.session(&first, NOW).await.is_err());
+    assert!(f.auth.session(&second, NOW).await.is_err());
+    assert!(f.auth.session(&f.session, NOW).await.is_ok());
+    // Multiple revoked sessions publish a broad account wake (None) so every live link checks SQL.
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(*revocations.borrow_and_update(), None);
+
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mesh_audit WHERE action='auth.native.revoke' AND user_id=?",
+    )
+    .bind(&f.user)
+    .fetch_one(&f.auth.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 2);
+
+    // A host with a pending removal cannot mint a new linked Console sign-in.
+    assert!(redeem_native_console(&mut f, Some(mac)).await.is_err());
+}
+
+/// P1-1: host self-uninstall (`commit_revocation_intent` via `EnrollmentStore`) ends linked
+/// Console sign-ins in the same transaction, audits them, and publishes revocations.
+#[tokio::test]
+async fn self_uninstall_ends_linked_console_sign_in() {
+    let mut f = fixture().await;
+    let host = owned_host(&f).await;
+    let console = redeem_native_console(&mut f, Some(host)).await.unwrap();
+    let unlinked = redeem_native_console(&mut f, None).await.unwrap();
+
+    let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
+    store.set_auth(f.auth.clone());
+    let mut revocations = f.auth.revocation_events(&f.user);
+
+    // Rollback atomicity (P3-4): a rolled-back transaction leaves the Console session alive.
+    {
+        let mut rolled = f.auth.pool.begin().await.unwrap();
+        let rows = Auth::revoke_host_console_sessions_tx(&mut rolled, host, NOW)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        rolled.rollback().await.unwrap();
+    }
+    assert!(f.auth.session(&console, NOW).await.is_ok());
+
+    // Self-uninstall commits via the common `commit_revocation_intent` sink.
+    let tx = f.auth.pool.begin().await.unwrap();
+    let pending = store.commit_revocation_intent(tx, host, NOW).await.unwrap();
+    assert!(pending);
+
+    assert!(f.auth.session(&console, NOW).await.is_err());
+    // Unlinked (NULL host_id) Console sign-in and browser session survive unrelated host removal.
+    assert!(f.auth.session(&unlinked, NOW).await.is_ok());
+    assert!(f.auth.session(&f.session, NOW).await.is_ok());
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(*revocations.borrow_and_update(), Some(hash(&console)));
+}
+
+/// P1-1: abandoned bootstrap retirement (`deny_abandoned_bootstrap`) and startup retirement
+/// (`retire_unfinished_bootstraps`) both end linked Console sign-ins in the same transaction.
+#[tokio::test]
+async fn bootstrap_retirement_ends_linked_console_sign_in() {
+    let mut f = fixture().await;
+    let abandoned = owned_host(&f).await;
+    let unfinished = owned_host(&f).await;
+    for host in [abandoned, unfinished] {
+        sqlx::query("INSERT INTO remote_bootstrap_retirement_intents(host_id) VALUES(?)")
+            .bind(host.as_bytes().as_slice())
+            .execute(&f.auth.pool)
+            .await
+            .unwrap();
+    }
+    let tok_abandoned = redeem_native_console(&mut f, Some(abandoned))
+        .await
+        .unwrap();
+    let tok_unfinished = redeem_native_console(&mut f, Some(unfinished))
+        .await
+        .unwrap();
+
+    let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
+    store.set_auth(f.auth.clone());
+
+    let mut revocations = f.auth.revocation_events(&f.user);
+    store
+        .deny_abandoned_bootstrap(&f.user, abandoned, NOW)
+        .await
+        .unwrap();
+    assert!(f.auth.session(&tok_abandoned, NOW).await.is_err());
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(*revocations.borrow_and_update(), Some(hash(&tok_abandoned)));
+
+    store.retire_unfinished_bootstraps().await.unwrap();
+    assert!(f.auth.session(&tok_unfinished, NOW).await.is_err());
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(
+        *revocations.borrow_and_update(),
+        Some(hash(&tok_unfinished))
+    );
+}
+
+/// P3-4: `forget_publish` ends any remaining linked Console sign-in in the same transaction
+/// and publishes its revocation event.
+#[tokio::test]
+async fn forget_unreachable_host_ends_linked_console_sign_in() {
+    let mut f = fixture().await;
+    let host = owned_host(&f).await;
+    let console = redeem_native_console(&mut f, Some(host)).await.unwrap();
+    // Seed a pending unreachable removal directly so forget_publish is the path that ends Console.
+    sqlx::query(
+        "INSERT INTO remote_host_removals(host_id,owner_id,requested_at,uninstall,host_cleanup) \
+         VALUES(?,?,1,1,'unreachable')",
+    )
+    .bind(host.as_bytes().as_slice())
+    .bind(&f.user)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO remote_certificates(fingerprint,host_id,issuer_fingerprint,public_key,execution_uid,not_before,not_after) \
+         VALUES(?,?,?,?,0,1,?)",
+    )
+    .bind([7_u8; 32].as_slice())
+    .bind(host.as_bytes().as_slice())
+    .bind([8_u8; 32].as_slice())
+    .bind([9_u8; 32].as_slice())
+    .bind(604_801_i64)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO remote_login_cleanup(host_id,person_id,confirmed) VALUES(?,?,0)")
+        .bind(host.as_bytes().as_slice())
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+
+    let mut revocations = f.auth.revocation_events(&f.user);
+    let service = removal(&f);
+    let result = service.forget_browser(&f.session, host, NOW).await.unwrap();
+    assert_eq!(result["state"], "forgotten");
+    assert!(f.auth.session(&console, NOW).await.is_err());
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(*revocations.borrow_and_update(), Some(hash(&console)));
+}
+
+/// P1-1: removing an account ends its linked Console sign-in in the same transaction
+/// and publishes an account-wide revocation wake.
+#[tokio::test]
+async fn removing_account_ends_linked_console_sign_in() {
+    let f = fixture().await;
+    let member = Uuid::new_v4();
+    let member_id = member.to_string();
+    sqlx::query(
+        "INSERT INTO users(id,name,owner,recovery_hash,username,display_name) \
+         VALUES(?,'Member',0,'unused','member','Member')",
+    )
+    .bind(&member_id)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    let host = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved) \
+         VALUES(?,?,'device',NULL,1,1)",
+    )
+    .bind(host.as_bytes().as_slice())
+    .bind(&member_id)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    let console = random();
+    sqlx::query(
+        "INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked,native_console,host_id,login_sequence) \
+         VALUES(?,?,'Native app',?,0,1,1,?,42)",
+    )
+    .bind(hash(&console))
+    .bind(&member_id)
+    .bind(NOW + 300)
+    .bind(host.as_bytes().as_slice())
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    assert!(f.auth.session(&console, NOW).await.is_ok());
+
+    let mut revocations = f.auth.revocation_events(&member_id);
+    let (socket, _peer) = tokio::net::UnixStream::pair().unwrap();
+    let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
+    store.set_auth(f.auth.clone());
+    let people = crate::auth::people_removal::PeopleRemoval::new(
+        store,
+        crate::embedded::EmbeddedAgent::from_test_socket(socket),
+        crate::remote_runtime::RemoteHosts::from_source(None),
+    );
+    let action: TapAction =
+        serde_json::from_value(json!({"kind":"people.remove","id":member_id})).unwrap();
+    sqlx::query("UPDATE sessions SET fresh=?,tap_action=? WHERE token_hash=?")
+        .bind(NOW)
+        .bind(super::action_tap::digest(&action))
+        .bind(hash(&f.session))
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    people
+        .remove(&f.auth, &f.session, member_id.clone(), NOW)
+        .await
+        .unwrap();
+
+    assert!(f.auth.session(&console, NOW).await.is_err());
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(*revocations.borrow_and_update(), None);
+}
+
+/// P3-A: Console session revocations are published only AFTER the SQLite transaction commits,
+/// never before commit (using `PublicationPause` and an uncommitted transaction check).
+#[tokio::test]
+async fn console_revocation_publishes_only_after_commit() {
+    let mut f = fixture().await;
+    let host = owned_host(&f).await;
+    let console = redeem_native_console(&mut f, Some(host)).await.unwrap();
+
+    let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
+    store.set_auth(f.auth.clone());
+    let mut revocations = f.auth.revocation_events(&f.user);
+
+    // Acquire the SQLite writer lock on a second connection so `commit_revocation_intent`'s
+    // transaction cannot commit until we release it, proving no wake fires before commit.
+    let mut blocker = f.auth.pool.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+
+    let store_task = store.clone();
+    let handle = tokio::spawn(async move {
+        let tx = store_task.0.begin().await.unwrap();
+        store_task
+            .commit_revocation_intent(tx, host, NOW)
+            .await
+            .unwrap()
+    });
+    tokio::task::yield_now().await;
+    // Before commit: no revocation event has been published yet.
+    assert!(
+        !revocations.has_changed().unwrap(),
+        "revocation must not publish before transaction commit"
+    );
+
+    sqlx::query("ROLLBACK")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    drop(blocker);
+
+    assert!(handle.await.unwrap());
+    // After commit: the revocation event is published AND SQLite already reflects deletion.
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(*revocations.borrow_and_update(), Some(hash(&console)));
+    assert!(f.auth.session(&console, NOW).await.is_err());
+}
+
+/// Approving a host removal ends the host's native Console session and closes its live WebSocket.
+#[tokio::test]
+async fn approved_host_removal_ends_native_console_session_and_socket() {
+    use crate::auth::people_removal::PeopleRemoval;
+    use futures_util::StreamExt as _;
+    use infraternal_plugin_api::authority::Surface;
+
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    let now = crate::runtime::unix_seconds().unwrap();
+    sqlx::query("UPDATE sessions SET expires=?, fresh=? WHERE user_id=?")
+        .bind(now + 3600)
+        .bind(now)
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let host = owned_host(&f).await;
+    let console = random();
+    sqlx::query(
+        "INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked,native_console,host_id,login_sequence) \
+         VALUES(?,?,'Native app',?,0,1,1,?,7)",
+    )
+    .bind(hash(&console))
+    .bind(&f.user)
+    .bind(now + 3600)
+    .bind(host.as_bytes().as_slice())
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    assert!(f.auth.session(&console, now).await.is_ok());
+
+    let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
+    store.set_auth(f.auth.clone());
+    let service = crate::remote_removal::Removal::new(
+        f.auth.clone(),
+        f.auth.pool.clone(),
+        store.clone(),
+        crate::remote_runtime::RemoteHosts::default(),
+        std::env::temp_dir(),
+    );
+    let people = PeopleRemoval::new(
+        store,
+        crate::embedded::EmbeddedAgent::unavailable(),
+        crate::remote_runtime::RemoteHosts::default(),
+    );
+
+    // Open a real WebSocket authenticated by the host's native Console session.
+    let state = crate::websocket::WebSocketState::new(
+        f.auth.clone(),
+        f.auth.pool.clone(),
+        crate::embedded::EmbeddedAgent::unavailable(),
+    )
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, crate::websocket::router(state))
+            .await
+            .unwrap();
+    });
+    let cookie = format!("__Host-infraternal={console}");
+    let (mut console_ws, _) = tokio_tungstenite::connect_async(test_ws_request(address, &cookie))
+        .await
+        .unwrap();
+    assert_server_hello(&mut console_ws).await;
+    let hello = infraternal_protocol::Frame::Hello {
+        version: 1,
+        caps: 0,
+        client_info: "console-removal-fixture",
+    };
+    client_ws_send(&mut console_ws, 0, &hello).await;
+    read_welcome(&mut console_ws).await;
+
+    let mut revocations = f.auth.revocation_events(&f.user);
+    let dry_run = service.start(&f.session, host, true, now).await.unwrap();
+    let reviewed = serde_json::to_value(
+        service
+            .request_browser_removal(
+                &f.session,
+                host,
+                Some(str_field(&dry_run, "review")),
+                Surface::Web,
+                None,
+                now,
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let request = str_field(&reviewed, "request_id");
+    let start = f
+        .auth
+        .action_approvals
+        .approval_start(&f.auth, &f.session, request, now)
+        .await
+        .unwrap();
+    let proof = f.software.login(&start, ORIGIN, true);
+    let _result = f
+        .auth
+        .action_approvals
+        .approval_finish(
+            &f.auth,
+            &people,
+            Some(&service),
+            &f.session,
+            request,
+            str_field(&start, "ceremony"),
+            proof,
+            now,
+        )
+        .await
+        .unwrap();
+
+    assert!(f.auth.session(&console, now).await.is_err());
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(*revocations.borrow_and_update(), Some(hash(&console)));
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = console_ws.next().await {
+            if matches!(
+                frame,
+                Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_)
+            ) {
+                return true;
+            }
+        }
+        true
+    })
+    .await
+    .expect("native Console WebSocket must close when its host removal is approved");
+    assert!(closed);
+    server.abort();
+}
+
+/// A closed notification source wakes a pending browser wait with a denial.
+#[tokio::test]
+async fn browser_host_wait_errors_on_closed_channel() {
+    use infraternal_plugin_api::authority::Surface;
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let host = owned_host(&f).await;
+    f.auth.set_test_http_time(NOW);
+    let service = removal(&f);
+    let dry_run = service.start(&f.session, host, true, NOW).await.unwrap();
+    let reviewed = serde_json::to_value(
+        service
+            .request_browser_removal(
+                &f.session,
+                host,
+                Some(str_field(&dry_run, "review")),
+                Surface::Web,
+                None,
+                NOW,
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let request = str_field(&reviewed, "request_id").to_owned();
+    let permits_before = f.auth.join_approval_waiters.available_permits();
+    let waiter = tokio::spawn({
+        let auth = f.auth.clone();
+        let session = f.session.clone();
+        async move {
+            auth.action_approvals
+                .wait_for_browser_host_result(&auth, &session, &request, NOW)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.auth.join_approval_waiters.available_permits() == permits_before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    f.auth.revocation_events(&f.user).close_source_for_test();
+    let outcome = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("closed channel must wake the wait immediately")
+        .unwrap();
+    assert!(matches!(outcome, Err(crate::auth::Error::Denied)));
+    assert_eq!(
+        f.auth.join_approval_waiters.available_permits(),
+        permits_before
+    );
+}
+
+/// A ready timeout and a buffered update cannot hide loss of either notification source.
+#[tokio::test]
+async fn browser_host_wait_denies_closure_with_ready_timeout_and_update() {
+    use infraternal_plugin_api::authority::Surface;
+
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let host = owned_host(&f).await;
+    f.auth.set_test_http_time(NOW);
+    let service = removal(&f);
+    let dry_run = service.start(&f.session, host, true, NOW).await.unwrap();
+    let reviewed = serde_json::to_value(
+        service
+            .request_browser_removal(
+                &f.session,
+                host,
+                Some(str_field(&dry_run, "review")),
+                Surface::Web,
+                None,
+                NOW,
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let request = str_field(&reviewed, "request_id");
+    let permits_before = f.auth.join_approval_waiters.available_permits();
+
+    for (events, key) in [
+        (&f.auth.join_approval_changes, hash(request)),
+        (&f.auth.revocations, f.user.clone()),
+    ] {
+        let source = events.subscribe(&key);
+        let waiter = f
+            .auth
+            .action_approvals
+            .wait_for_browser_host_result(&f.auth, &f.session, request, NOW);
+        tokio::pin!(waiter);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                outcome = &mut waiter => panic!("wait ended before source loss: {outcome:?}"),
+                () = async {
+                    while f.auth.join_approval_waiters.available_permits() == permits_before {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+        })
+        .await
+        .expect("browser wait should acquire a waiter permit");
+
+        // The waiter stays unpolled while both wake sources become ready. A watch can
+        // return its buffered update once even after its sender has closed.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(16)).await;
+        events.publish(&key, None);
+        source.close_source_for_test();
+        tokio::time::resume();
+        let outcome = (&mut waiter).await;
+
+        assert!(
+            matches!(outcome, Err(crate::auth::Error::Denied)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            f.auth.join_approval_waiters.available_permits(),
+            permits_before
+        );
+    }
 }

@@ -248,13 +248,13 @@ class Binary:
                                    f'exec {shlex.quote(launcher)} -p CPUWeight={weight} "$@"\n')
                 wrapper.chmod(0o700)
                 env['PATH'] = str(directory.resolve()) + os.pathsep + env['PATH']
-        # Shell duplication closes the original descriptor before exec; the
-        # binary's launch wrapper later closes fd 3 before every shim exec.
-        # Bash supports closing descriptor numbers above nine, which concurrent
-        # fixtures can allocate; POSIX sh redirection only guarantees 0..9.
-        self.child = subprocess.Popen([shutil.which('bash'), '-c', 'exec 3<&"$1"; eval "exec $1<&-"; shift; exec "$@"',
-            'leg-b', str(child_peer.fileno()), str(self.binary), 'agent', '--fd', '3', '--state', str(self.state)],
-            pass_fds=(child_peer.fileno(),), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        # Start the real receiver on the allocated socket rather than moving
+        # it to fd 3. Hello and Pong below prove that it accepted the number.
+        control = child_peer.fileno()
+        assert control > 3
+        self.child = subprocess.Popen(
+            [str(self.binary), 'agent', '--fd', str(control), '--state', str(self.state)],
+            pass_fds=(control,), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         child_peer.close()
         stream, kind, _ = self.read()
         assert (stream, kind) == (0, 0)

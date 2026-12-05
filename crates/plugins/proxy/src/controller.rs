@@ -325,8 +325,9 @@ impl ProxyController {
                 self.publish(request)
             }
             "proxy.unpublish" => {
-                let request: UnpublishRequest = serde_json::from_slice(input)
-                    .map_err(|_| infraternal_plugin_api::PluginError::Rejected)?;
+                let request: infraternal_plugin_api::publication::UnpublishRequest =
+                    serde_json::from_slice(input)
+                        .map_err(|_| infraternal_plugin_api::PluginError::Rejected)?;
                 self.unpublish(request)
             }
             _ => Err(infraternal_plugin_api::PluginError::UnknownAction),
@@ -412,12 +413,13 @@ impl ProxyController {
         Ok(reply)
     }
 
+    /// Remove a local published service by port or exact published DNS name.
     fn unpublish(
         &self,
-        request: UnpublishRequest,
+        request: infraternal_plugin_api::publication::UnpublishRequest,
     ) -> Result<Vec<u8>, infraternal_plugin_api::PluginError> {
-        let UnpublishRequest { target } = request;
-        if !valid_unpublish_target(&target) {
+        let target = request.target;
+        if !infraternal_plugin_api::publication::valid_selector(&target) {
             return error_reply("usage", "Give a local port or exact published DNS name.");
         }
         let mut state = self
@@ -634,6 +636,7 @@ impl ProxyController {
     }
 }
 
+/// Input payload for publishing a local port through the Proxy controller.
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PublishRequest {
@@ -645,12 +648,6 @@ struct PublishRequest {
     confirm_public: bool,
     #[serde(default)]
     flat_name: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UnpublishRequest {
-    target: String,
 }
 
 struct DownloadedTraefikFactory {
@@ -1093,6 +1090,7 @@ fn publication_list(
     .map_err(|_| infraternal_plugin_api::PluginError::Rejected)
 }
 
+/// Look up a published service's local port by numeric port or exact published hostname.
 fn find_publication(state: &ControllerState, target: &str) -> Option<u16> {
     if target.bytes().all(|byte| byte.is_ascii_digit()) {
         let port = target.parse::<u16>().ok()?;
@@ -1104,26 +1102,6 @@ fn find_publication(state: &ControllerState, target: &str) -> Option<u16> {
             .as_ref()
             .is_some_and(|route| route.hostname == target)
             .then_some(*port)
-    })
-}
-
-fn valid_unpublish_target(target: &str) -> bool {
-    if target.is_empty() || target.len() > 253 {
-        return false;
-    }
-    if target.bytes().all(|byte| byte.is_ascii_digit()) {
-        return target.parse::<u16>().is_ok_and(|port| port > 0);
-    }
-    target.split('.').all(|label| {
-        let bytes = label.as_bytes();
-        !bytes.is_empty()
-            && bytes.len() <= 63
-            && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-            && (bytes[bytes.len() - 1].is_ascii_lowercase()
-                || bytes[bytes.len() - 1].is_ascii_digit())
-            && bytes
-                .iter()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
     })
 }
 
@@ -1140,6 +1118,7 @@ fn https_url(hostname: &str, port: u16) -> String {
     }
 }
 
+/// Exercises publication changes with a proxy supervisor fixture.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1740,8 +1719,11 @@ mod tests {
         );
     }
 
+    /// The removed route and the result documented by the Unpublish skill agree.
     #[test]
     fn unpublish_by_port_removes_the_route_and_reports_what_is_unreachable() {
+        use infraternal_plugin_api::{AgentPlugin, JsonSchemaType};
+
         let (controller, snapshots) = controller();
         controller
             .set_mesh_context(Some(context(&[(3000, Ipv4Addr::new(10, 254, 0, 3))])))
@@ -1760,7 +1742,30 @@ mod tests {
                 && message.contains("open connections from Mesh peers are closed")
                 && !message.contains("10 seconds")
         }));
-        assert_eq!(value["data"]["port"], 3000);
+        let presented = crate::agent::ProxyAgentPlugin::default()
+            .present("proxy.unpublish", &output, 80)
+            .expect("unpublish presentation");
+        assert_eq!(
+            presented.data,
+            json!({"port": 3000, "hostname": "port-3000.web01.ssh.kayg.org", "public": false})
+        );
+        let actions = crate::cli::plugin();
+        let action = actions
+            .actions
+            .iter()
+            .find(|action| action.command == ["unpublish"])
+            .expect("Unpublish skill action");
+        let data = &action.output_schema.properties["data"];
+        assert_eq!(data.properties.len(), 3, "Unpublish result fields");
+        assert_eq!(data.properties["port"].schema_type, JsonSchemaType::Integer);
+        assert_eq!(
+            data.properties["hostname"].schema_type,
+            JsonSchemaType::String
+        );
+        assert_eq!(
+            data.properties["public"].schema_type,
+            JsonSchemaType::Boolean
+        );
         assert!(
             snapshots
                 .lock()

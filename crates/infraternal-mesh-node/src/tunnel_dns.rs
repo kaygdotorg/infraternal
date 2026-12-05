@@ -10,16 +10,16 @@
 //! agent's place, and nothing answers at all while the agent is not running (the J1027 F2
 //! squatting window is gone).
 //!
-//! Only plain UDP queries are answered. Every reply here is one short question with at most a
-//! couple of records, so it always fits a UDP datagram and the system resolver never needs TCP.
+//! Only plain UDP queries are answered. Large forwarded UDP replies may need IPv6 fragments.
 //! A packet read from the utun was written by this Mac's own network stack (only the host can
 //! write into it), so the query is answered with the node's own view, the same as a query from
 //! the node's mesh address.
 //!
 //! Everything here is pure byte work, so the Linux gate tests it.
 
-use crate::dns::{Records, response_for_records};
-use std::net::Ipv6Addr;
+use crate::dns::{QueryAction, Records, plan_query, response_for_records, servfail_response};
+use hickory_proto::op::Message;
+use std::net::{IpAddr, Ipv6Addr};
 
 /// The fixed IPv6 header length; queries with extension headers are not answered.
 const IPV6_HEADER: usize = 40;
@@ -46,6 +46,108 @@ pub fn looks_like_resolver_query(packet: &[u8]) -> bool {
         && packet[30..32] == infraternal_mesh::address::SERVICE_SUBNET.to_be_bytes()
         && packet[32..40] == infraternal_mesh::address::RESOLVER_INTERFACE_ID.to_be_bytes()
         && packet[42..44] == PORT.to_be_bytes()
+}
+
+/// Context needed to wrap an upstream DNS reply back into the IPv6/UDP tunnel packet (#580).
+#[derive(Debug, PartialEq, Eq)]
+pub struct TunnelForward {
+    /// The deployment's in-tunnel resolver address (`fd<id>:ffff::53`).
+    pub resolver: Ipv6Addr,
+    /// The client IPv6 address from the original query packet.
+    client: Ipv6Addr,
+    /// The client UDP source port from the original query packet.
+    client_port: [u8; 2],
+    /// Maximum tunnel frame payload length.
+    mtu: usize,
+    /// Raw DNS query payload to forward to the host's upstream resolvers.
+    pub query: Vec<u8>,
+}
+
+impl TunnelForward {
+    /// Wraps an upstream DNS reply `dns` in the matching IPv6/UDP packet for `utun`.
+    #[must_use]
+    pub fn build_reply(&self, dns: &[u8]) -> Option<Vec<u8>> {
+        build_reply(self.resolver, self.client, self.client_port, dns, self.mtu)
+    }
+
+    /// Delivers the bounded upstream answer within the client's advertised datagram size.
+    /// Larger answers get a temporary failure because this tunnel does not terminate TCP.
+    #[must_use]
+    pub fn transport_reply(&self, dns: &[u8]) -> Option<Vec<Vec<u8>>> {
+        let budget = usize::from(Message::from_vec(&self.query).ok()?.max_payload());
+        if dns.len() > budget {
+            return self
+                .build_reply(&servfail_response(&self.query)?)
+                .map(|packet| vec![packet]);
+        }
+        let packet = build_reply(
+            self.resolver,
+            self.client,
+            self.client_port,
+            dns,
+            usize::MAX,
+        )?;
+        if packet.len() <= self.mtu {
+            return Some(vec![packet]);
+        }
+        fragments(&packet, self.mtu)
+    }
+}
+
+/// Outcome of inspecting one in-tunnel DNS query packet (#580).
+#[derive(Debug, PartialEq, Eq)]
+pub enum TunnelAnswer {
+    /// Ready-to-write IPv6/UDP reply packet answered locally from `Records`.
+    Local(Vec<u8>),
+    /// Query that must be forwarded to the host's saved upstream resolvers.
+    Forward(TunnelForward),
+}
+
+/// Inspects one UDP DNS query packet addressed to `resolver` and either builds a
+/// local IPv6/UDP reply or returns [`TunnelAnswer::Forward`] for protected exact
+/// names and unknown names under non-private suffixes (#580).
+#[must_use]
+pub fn plan_answer(
+    packet: &[u8],
+    resolver: Ipv6Addr,
+    records: &Records,
+    mtu: usize,
+    protected_hosts: &[String],
+) -> Option<TunnelAnswer> {
+    if !looks_like_resolver_query(packet) || packet[24..40] != resolver.octets() {
+        return None;
+    }
+    let payload_length = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    let udp_length = usize::from(u16::from_be_bytes([packet[44], packet[45]]));
+    if packet.len() != IPV6_HEADER + payload_length
+        || udp_length != payload_length
+        || udp_length < UDP_HEADER
+    {
+        return None;
+    }
+    let query = &packet[IPV6_HEADER + UDP_HEADER..];
+    let source: [u8; 16] = packet[8..24].try_into().ok()?;
+    let client = Ipv6Addr::from(source);
+    let client_port = [packet[40], packet[41]];
+    match plan_query(
+        query,
+        records,
+        IpAddr::V4(records.local_address()),
+        protected_hosts,
+    )
+    .ok()?
+    {
+        QueryAction::Local(reply) => {
+            build_reply(resolver, client, client_port, &reply, mtu).map(TunnelAnswer::Local)
+        }
+        QueryAction::Forward => Some(TunnelAnswer::Forward(TunnelForward {
+            resolver,
+            client,
+            client_port,
+            mtu,
+            query: query.to_vec(),
+        })),
+    }
 }
 
 /// The reply packet for one query to `resolver`, or `None` when the packet is not a well-formed
@@ -102,6 +204,39 @@ fn build_reply(
     Some(packet)
 }
 
+/// Splits a locally generated UDP datagram into bounded IPv6 fragments with one checksum.
+fn fragments(packet: &[u8], mtu: usize) -> Option<Vec<Vec<u8>>> {
+    const FRAGMENT_HEADER: usize = 8;
+    const FRAGMENT: u8 = 44;
+    let capacity = (mtu.checked_sub(IPV6_HEADER + FRAGMENT_HEADER)? / 8) * 8;
+    if capacity < UDP_HEADER {
+        return None;
+    }
+    let id = ring::rand::generate::<[u8; 4]>(&ring::rand::SystemRandom::new())
+        .ok()?
+        .expose();
+    let payload = packet.get(IPV6_HEADER..)?;
+    let mut result = Vec::with_capacity(payload.len().div_ceil(capacity));
+    for (index, chunk) in payload.chunks(capacity).enumerate() {
+        let offset = index * capacity;
+        let more = u16::from(offset + chunk.len() < payload.len());
+        let flags = u16::try_from(offset).ok()? | more;
+        let mut frame = packet[..IPV6_HEADER].to_vec();
+        frame[4..6].copy_from_slice(
+            &u16::try_from(chunk.len() + FRAGMENT_HEADER)
+                .ok()?
+                .to_be_bytes(),
+        );
+        frame[6] = FRAGMENT;
+        frame.extend_from_slice(&[UDP, 0]);
+        frame.extend_from_slice(&flags.to_be_bytes());
+        frame.extend_from_slice(&id);
+        frame.extend_from_slice(chunk);
+        result.push(frame);
+    }
+    Some(result)
+}
+
 /// The UDP checksum over the IPv6 pseudo-header and `datagram` (whose checksum field is zero).
 ///
 /// RFC 8200 §8.1: the pseudo-header is source, destination, the upper-layer length as 32 bits,
@@ -148,6 +283,41 @@ mod tests {
     /// The deployment's resolver address.
     fn resolver() -> Ipv6Addr {
         infraternal_mesh::address::resolver_address(own())
+    }
+
+    /// A datagram larger than the tunnel MTU is delivered as reassemblable fragments.
+    #[test]
+    fn large_reply_within_edns_budget_is_fragmented() {
+        let mut request = Message::from_vec(&query("host")).unwrap();
+        let mut edns = hickory_proto::op::Edns::new();
+        edns.set_max_payload(4096);
+        request.edns = Some(edns);
+        let forward = TunnelForward {
+            resolver: resolver(),
+            client: own(),
+            client_port: [4, 8],
+            mtu: 1280,
+            query: request.to_vec().unwrap(),
+        };
+        let answer = vec![0x42; 3600];
+        let packets = forward.transport_reply(&answer).unwrap();
+        assert_eq!(packets.len(), 3);
+        let mut payload = Vec::new();
+        let fragment_id = &packets[0][44..48];
+        for (index, packet) in packets.iter().enumerate() {
+            assert!(packet.len() <= forward.mtu);
+            assert_eq!(packet[6], 44);
+            assert_eq!(&packet[44..48], fragment_id);
+            let field = u16::from_be_bytes([packet[42], packet[43]]);
+            assert_eq!(usize::from(field & !7), payload.len());
+            assert_eq!(field & 1 != 0, index + 1 != packets.len());
+            payload.extend_from_slice(&packet[48..]);
+        }
+        assert_eq!(payload[8..], answer);
+        assert_eq!(
+            payload,
+            build_reply(resolver(), own(), [4, 8], &answer, 4096).unwrap()[40..]
+        );
     }
 
     /// One `A` query for `<host>.internal`, built by hand.

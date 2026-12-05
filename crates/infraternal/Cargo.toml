@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 infraternal-plugin-desktop = { path = "../plugins/desktop", version = "0.1.0", default-features = false, optional = true }
 infraternal-plugin-release = { path = "../plugins/release", version = "0.1.0", optional = true, default-features = false, features = ["server"] }
-sqlx = { workspace = true, optional = true }
 clap = { workspace = true, features = ["string"] }
 tracing = { workspace = true, optional = true }
 infraternal-plugin-remote = { path = "../plugins/remote", version = "0.1.0", optional = true, default-features = false }
@@ -18,7 +17,8 @@ infraternal-sign-in = { path = "../infraternal-sign-in", version = "0.1.0", opti
 serde.workspace = true
 serde_json.workspace = true
 infraternal-server = { path = "../infraternal-server", version = "0.1.0", default-features = false, optional = true }
-tokio = { workspace = true, optional = true }
+# `infraternal mcp` speaks on standard input and output (#686).
+tokio = { workspace = true, optional = true, features = ["io-std"] }
 # Executable images use only the audited callback-free Rust VT boundary (D243).
 infraternal-shim = { workspace = true, features = ["session-image", "cli"] }
 infraternal-agent = { path = "../infraternal-agent", version = "0.1.0", default-features = false, optional = true }
@@ -70,7 +70,7 @@ staging-trust = ["plugin-server", "infraternal-server/staging-trust"]
 # test can verify its own throwaway server (#355, #483). Never in a shipped build: the static
 # gate refuses an image holding the variable name.
 test-trust-anchor = ["remote"]
-release = ["plugin-server", "infraternal-server/release", "dep:infraternal-plugin-release", "dep:sqlx"]
+release = ["plugin-server", "infraternal-server/release", "dep:infraternal-plugin-release"]
 remote = [
     "infraternal-shim/ca-handoff",
     "infraternal-shim/macos-refresh",
@@ -104,14 +104,13 @@ canvas = ["plugin-server", "infraternal-server/canvas"]
 default = ["canvas", "release", "remote", "ssh", "plugin-host-facts", "plugin-agent", "plugin-backup", "plugin-mesh", "plugin-proxy", "plugin-relay", "plugin-secrets", "plugin-server", "plugin-ssh"]
 plugin-agent = ["dep:infraternal-agent", "dep:tokio", "tokio/rt-multi-thread"]
 plugin-backup = ["dep:infraternal-plugin-backup"]
-plugin-secrets = ["dep:infraternal-plugin-secrets"]
+plugin-secrets = ["infraternal-plugin-secrets/credential-proxy", "dep:zeroize", "infraternal-server?/credential-proxy", "infraternal-agent?/credential-proxy", "infraternal-server?/secrets"]
 plugin-mesh = ["dep:infraternal-mesh", "dep:infraternal-plugin-mesh", "infraternal-plugin-mesh/mesh-dns", "infraternal-server?/mesh", "infraternal-status/mesh", "plugin-agent", "infraternal-agent/mesh", "dep:tokio"]
 plugin-proxy = ["dep:infraternal-plugin-proxy", "plugin-agent", "infraternal-agent/proxy", "infraternal-server?/proxy"]
 # Preserve the production feature name without enabling a server role.
 mesh = ["plugin-mesh"]
 # Enable the disposable public HTTPS origin used by the isolated NAT matrix.
 mesh-transport-proof = ["remote", "plugin-mesh", "infraternal-plugin-mesh/test-support"]
-ee = ["infraternal-server?/ee", "infraternal-agent?/ee"]
 plugin-host-facts = ["plugin-agent", "dep:infraternal-plugin-host-facts", "infraternal-agent/plugin-host-facts"]
 plugin-relay = ["dep:infraternal-plugin-relay"]
 plugin-server = ["dep:infraternal-server", "infraternal-server/cli-plugin", "infraternal-plugin-remote?/server", "dep:infraternal-plugin-mesh", "dep:tokio", "dep:openssl", "dep:rustix"]
@@ -128,5 +127,6 @@ infraternal-test-support.workspace = true
 # Names the join test makes up, so it can say which address family answers late.
 infraternal-plugin-api = { workspace = true, features = ["test-resolver"] }
 nix.workspace = true
+rusqlite.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 vt100.workspace = true

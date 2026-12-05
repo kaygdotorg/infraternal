@@ -6,6 +6,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 393, height: 852 
   test(`account summary rows and Settings at ${viewport.width} ${theme}`, async ({ page }) => {
     await page.setViewportSize(viewport);
     let userId = "", requests = 0, passkeys = 1;
+    let role = "member";
     await page.route("**/auth/session", async (route) => {
       const response = await route.fetch();
       const session = await response.json() as { user_id: string };
@@ -14,7 +15,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 393, height: 852 
     });
     await page.route("**/auth/account-summary", async (route) => {
       requests++;
-      await route.fulfill({ json: { user_id: userId, session_incarnation: "fixture", passkeys, recovery_set_up: true } });
+      await route.fulfill({ json: { user_id: userId, session_incarnation: "fixture", role, passkeys, recovery_set_up: true } });
     });
     await page.goto(`/?mock=1&proto=product&fresh=1&bg=none&theme=${theme}`);
     await expect(page.locator("#sidebar-toggle")).toBeVisible();
@@ -28,7 +29,8 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 393, height: 852 
     await expect(row("Passkeys").locator(".ui-kv-value")).toHaveText("Only one, add a second");
     await expect(row("Recovery key").locator(".ui-kv-value")).toHaveText("Set up");
     await expect(row("Recovery key").locator(".ui-kv-value")).toHaveAttribute("data-tip", /verification history unavailable/);
-    await expect(card.locator(".ui-kv-row")).toHaveCount(2);
+    await expect(row("Role").locator(".ui-kv-value")).toHaveText("Member");
+    await expect(card.locator(".ui-kv-row")).toHaveCount(3);
     await expect(page.locator(".ui-sidebar-user")).toHaveAttribute("data-attention", "passkey");
     await page.waitForTimeout(500);
     const geometry = await card.evaluate((root) => {
@@ -60,16 +62,18 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 393, height: 852 
     await expect(page.locator(".ui-toast").filter({ hasText: "Couldn't add this passkey" })).toBeVisible();
     expect(adds).toBe(1);
     passkeys = 2;
+    role = "admin";
     await page.locator("#sidebar-toggle").click();
     await page.locator(".ui-sidebar-user").click();
     await expect(row("Passkeys").locator(".ui-kv-value")).toHaveText("2");
+    await expect(row("Role").locator(".ui-kv-value")).toHaveText("Admin");
     await expect(page.locator(".ui-sidebar-user .ac-badge")).toHaveCount(0);
   });
 }
 
 test("unavailable summary never invents zero keys or never-verified recovery, and reopen retries", async ({ page }) => {
   let unavailable = true;
-  await page.route("**/auth/account-summary", (route) => route.fulfill(unavailable ? { status: 503, json: { error: "auth unavailable" } } : { json: { user_id: "different-account", session_incarnation: "different", passkeys: 0, recovery_set_up: false } }));
+  await page.route("**/auth/account-summary", (route) => route.fulfill(unavailable ? { status: 503, json: { error: "auth unavailable" } } : { json: { user_id: "different-account", session_incarnation: "different", role: "member", passkeys: 0, recovery_set_up: false } }));
   await page.goto("/?mock=1&proto=product&fresh=1&bg=none");
   await expect(page.locator(".ac")).toBeAttached({ timeout: 20_000 });
   await page.locator("#sidebar-toggle").click();

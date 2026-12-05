@@ -3,26 +3,22 @@
  * here and shown by the caller with the shared pill morph, in the shared overlay material.
  *
  * - Views are toggle chips (the shared chip look; "All views" selects every one).
- * - Recipients use the shared chip input: users and groups from the test double resolve to chips as you
- *   type; a bare name that is both does not exist here, so a token is unambiguous once it matches.
- * - Operators can also publish to the team: followers keep a linked, read-only copy that updates.
+ * - Recipients use the shared chip input. Each matching username resolves to a chip.
  * - One quiet line says what the recipient gets. Send is an icon button with the warm tooltip.
  */
 import { mountChipInput, type Chip, type ChipInputController } from "../../../../../packages/ui/src/chip-input";
-import { enhanceSwitch } from "../../../../../packages/ui/src/switch";
 
-/** What the person chose to send: which views, to whom, and whether to publish to the team. */
-export interface ShareChoice { views: string[]; to: string[]; publish: boolean }
-/** What the dialog needs: the views to offer and the ones preselected, the sender, who can receive, whether publishing is allowed, and the send callback. */
+/** What the person chose to send: which views and recipients. */
+export interface ShareChoice { views: string[]; to: string[] }
+/** What the dialog needs: the views to offer and the ones preselected, the sender, who can receive, and the send callback. */
 export interface ShareDialogOptions {
   /** Views that can be shared (not Settings). */
   views: Array<{ id: string; name: string }>;
   /** Pre-selected view ids. */
   selected: string[];
   sender: string;
-  /** Who can receive a layout: people and groups on this instance (the adapter supplies them). */
-  directory: { people: readonly string[]; groups: Readonly<Record<string, readonly string[]>> };
-  canPublish: boolean;
+  /** Usernames supplied by the adapter. */
+  directory: readonly string[];
   onSend(choice: ShareChoice): void;
 }
 /** The built dialog: its `panel` (shown by the caller), `focus`, and the `recipients` input. */
@@ -30,8 +26,6 @@ export interface ShareDialog { panel: HTMLElement; content: HTMLElement[]; focus
 
 /** Icon markup for a person recipient. */
 const USER = '<svg viewBox="0 0 24 24" class="is-line" aria-hidden="true"><circle cx="12" cy="8" r="3.5"/><path d="M5 20c1-4 4-5.5 7-5.5s6 1.5 7 5.5"/></svg>';
-/** Icon markup for a group recipient. */
-const GROUP = '<svg viewBox="0 0 24 24" class="is-line" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3 19c.8-3.4 3.2-5 6-5s5.2 1.6 6 5M16 5.5a3 3 0 0 1 0 5.5M18 14.5c1.7.6 2.7 2 3 4.5"/></svg>';
 /** Icon markup for the send button. */
 const SEND = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12 20 4l-4 16-4.5-6.5z"/><path d="m11.5 13.5 8.5-9.5"/></svg>';
 
@@ -45,7 +39,6 @@ export function buildShareDialog(options: ShareDialogOptions): ShareDialog {
     <div class="cl-share-body">
       <p class="cl-share-label">Views</p><div class="cl-share-views" role="group" aria-label="Views to share"></div>
       <p class="cl-share-label">To</p><div class="cl-share-to"></div>
-      <label class="cl-share-publish" hidden><span>Publish to team</span><input type="checkbox" aria-label="Publish to team"></label>
       <p class="cl-share-note">They get their own copy. Windows connect with their access.</p>
     </div>
     <footer class="cl-share-foot"><button type="button" class="ui-pill ui-pill-icon cl-share-send" aria-label="Send" data-tip="Send" disabled>${SEND}</button></footer>`;
@@ -65,10 +58,6 @@ export function buildShareDialog(options: ShareDialogOptions): ShareDialog {
   for (const v of options.views) { const b = make(v.name, v.id); chips.set(v.id, b); viewsEl.append(b); }
   void all;
   const send = panel.querySelector<HTMLButtonElement>(".cl-share-send")!;
-  const publishRow = panel.querySelector<HTMLElement>(".cl-share-publish")!;
-  const publishBox = publishRow.querySelector<HTMLInputElement>("input")!;
-  publishRow.hidden = !options.canPublish;
-  enhanceSwitch(publishBox);
 
   let recipients: ChipInputController;
   const paint = (): void => {
@@ -89,18 +78,17 @@ export function buildShareDialog(options: ShareDialogOptions): ShareDialog {
   const resolve = (token: string): Chip | undefined => {
     const t = token.trim().replace(/^@/, "").toLowerCase();
     if (!t) return undefined;
-    const user = options.directory.people.find((p) => p === t && p !== options.sender);
+    const user = options.directory.find((p) => p === t && p !== options.sender);
     if (user) return { id: `user:${user}`, label: user, icon: USER };
-    if (t in options.directory.groups) return { id: `group:${t}`, label: t, icon: GROUP };
     return undefined;
   };
   recipients = mountChipInput(panel.querySelector<HTMLElement>(".cl-share-to")!, {
-    label: "Recipients", placeholder: "A user or a group", resolve: (token) => resolve(token),
+    label: "Recipients", placeholder: "Username", resolve: (token) => resolve(token),
     onChange: paint, onSubmit: () => { if (!send.disabled) send.click(); },
   });
   send.addEventListener("click", () => {
     if (send.disabled) return;
-    options.onSend({ views: options.views.filter((v) => picked.has(v.id)).map((v) => v.id), to: recipients.chips().map((c) => c.id), publish: options.canPublish && publishBox.checked });
+    options.onSend({ views: options.views.filter((v) => picked.has(v.id)).map((v) => v.id), to: recipients.chips().map((c) => c.id) });
   });
   paint();
   return {

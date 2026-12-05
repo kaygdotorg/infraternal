@@ -90,6 +90,7 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
   { id: "you", title: "You", icon: "you", groups: [
     { id: "profile", title: "Profile", panel: "account", only: ["This device"] },
     { id: "passkeys", title: "Passkeys", docs: { page: "reference/keys", heading: "passkey" }, panel: "account", only: ["Passkeys"] },
+    { id: "admin-window", title: "Admin Window", admin: true, docs: { page: "reference/keys", heading: "browser-admin-window" }, settings: ["admin-window"], rowCard: true },
     { id: "recovery", title: "Recovery", docs: { page: "reference/keys", heading: "recovery-words" }, panel: "account", only: ["Recovery key"] },
     { id: "apps", title: "Apps", docs: { page: "reference/keys", heading: "keys-last" }, settings: ["app-key"], rowCard: true },
     { id: "devices", title: "Devices", docs: { page: "reference/keys", heading: "browser-session-length" }, panel: "devices", settings: ["browser-session"], rowCard: true },

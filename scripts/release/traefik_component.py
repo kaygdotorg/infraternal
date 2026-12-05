@@ -17,7 +17,7 @@ from pathlib import Path
 from tarfile import ReadError, open as open_tar
 from typing import BinaryIO
 
-TRAEFIK_VERSION = "3.7.17"
+TRAEFIK_VERSION = "3.8.0"
 MAX_CHECKSUM_BYTES = 64 * 1024
 MAX_COMPONENT_ARCHIVE_BYTES = 256 * 1024 * 1024
 MAX_COMPONENT_EXECUTABLE_BYTES = 512 * 1024 * 1024

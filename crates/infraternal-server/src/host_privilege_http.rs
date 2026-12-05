@@ -1,16 +1,17 @@
 //! The browser's endpoints for upgrading a host to the root infraternal agent (D274, D376, #399).
 //!
-//! Same-origin only, with the session cookie, inside the browser's admin
-//! window, for a host admin (the server owner who owns the host), in the
+//! Same-origin only, with the session cookie, for the server owner who owns the host.
+//! The privilege attempt carries its own passkey approval (D430), in the
 //! style of host removal's routes. Each body is at most 32 KiB, with unknown
 //! fields refused. The authority checks that grant anything are repeated in
 //! the promotion's own database writes (see `crate::enrollment::promotion`).
 //!
 //! - `POST /remote/hosts/privilege/probe {host}` → `{full, method, denied, retryAfter}`
 //! - `POST /remote/hosts/privilege/begin {host}` → `{attempt, method, sealKey, expires}`
-//!   or `{outcome:"locked", retryAfter}`
-//! - `POST /remote/hosts/privilege/finish {attempt, sealed?}` → `{outcome, method, retryAfter}`
+//!   plus `approval` for the exact attempt, or `{outcome:"locked", retryAfter}`
+//! - `POST /remote/hosts/privilege/finish {attempt, ceremony, proof, sealed?}` → `{outcome, method, retryAfter}`
 //!   (`sealed` is absent for passwordless sudo: consent only, D139)
+//! - `POST /remote/hosts/privilege/cancel {attempt}` releases an unused attempt.
 //! - `POST /remote/hosts/privilege/status {attempt}` → `{state, step}`
 //!
 //! `sealed` is the password sealed in the browser to the host's one-use key;
@@ -52,6 +53,8 @@ struct HostRequest {
 #[serde(deny_unknown_fields)]
 struct FinishRequest {
     attempt: Uuid,
+    ceremony: String,
+    proof: Value,
     #[serde(default)]
     sealed: Option<String>,
 }
@@ -69,6 +72,7 @@ pub(crate) fn router(auth: Auth, promotions: Promotions) -> Router {
         .route("/remote/hosts/privilege/probe", post(probe))
         .route("/remote/hosts/privilege/begin", post(begin))
         .route("/remote/hosts/privilege/finish", post(finish))
+        .route("/remote/hosts/privilege/cancel", post(cancel))
         .route("/remote/hosts/privilege/status", post(status))
         .layer(axum::extract::DefaultBodyLimit::max(32768))
         .layer(axum::middleware::from_fn(deadline))
@@ -95,7 +99,15 @@ async fn deadline(
 async fn admit(
     api: &Api,
     incoming: axum::extract::Request,
-) -> Result<(String, i64, Vec<u8>, tokio::sync::OwnedSemaphorePermit), StatusCode> {
+) -> Result<
+    (
+        zeroize::Zeroizing<String>,
+        i64,
+        Vec<u8>,
+        tokio::sync::OwnedSemaphorePermit,
+    ),
+    StatusCode,
+> {
     let (parts, body) = incoming.into_parts();
     let headers: &HeaderMap = &parts.headers;
     let mut origins = headers.get_all(header::ORIGIN).iter();
@@ -119,7 +131,12 @@ async fn admit(
     let bytes = axum::body::to_bytes(body, 32768)
         .await
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-    Ok((crate::auth::hash(token), now, bytes.to_vec(), permit))
+    Ok((
+        zeroize::Zeroizing::new(token.to_owned()),
+        now,
+        bytes.to_vec(),
+        permit,
+    ))
 }
 
 /// The status for a refusal.
@@ -136,11 +153,11 @@ async fn probe(
     State(api): State<Api>,
     incoming: axum::extract::Request,
 ) -> Result<Json<Value>, StatusCode> {
-    let (hash, now, bytes, _permit) = admit(&api, incoming).await?;
+    let (token, now, bytes, _permit) = admit(&api, incoming).await?;
     let request: HostRequest =
         serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
     api.promotions
-        .probe(&hash, request.host, now)
+        .probe(&crate::auth::hash(&token), request.host, now)
         .await
         .map(Json)
         .map_err(|refusal| refused(&refusal))
@@ -151,14 +168,29 @@ async fn begin(
     State(api): State<Api>,
     incoming: axum::extract::Request,
 ) -> Result<Json<Value>, StatusCode> {
-    let (hash, now, bytes, _permit) = admit(&api, incoming).await?;
+    let (token, now, bytes, _permit) = admit(&api, incoming).await?;
     let request: HostRequest =
         serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
-    api.promotions
-        .begin(&hash, request.host, now)
+    let mut result = api
+        .promotions
+        .begin(&crate::auth::hash(&token), request.host, now)
         .await
-        .map(Json)
-        .map_err(|refusal| refused(&refusal))
+        .map_err(|refusal| refused(&refusal))?;
+    if let Some(attempt) = result["attempt"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+    {
+        let Ok(approval) = api
+            .auth
+            .start_promotion_approval(&token, attempt, now)
+            .await
+        else {
+            api.promotions.abort_begin(request.host, attempt, now).await;
+            return Err(StatusCode::FORBIDDEN);
+        };
+        result["approval"] = approval;
+    }
+    Ok(Json(result))
 }
 
 /// `finish`.
@@ -166,7 +198,7 @@ async fn finish(
     State(api): State<Api>,
     incoming: axum::extract::Request,
 ) -> Result<Json<Value>, StatusCode> {
-    let (hash, now, mut bytes, _permit) = admit(&api, incoming).await?;
+    let (token, now, mut bytes, _permit) = admit(&api, incoming).await?;
     let request: Result<FinishRequest, _> = serde_json::from_slice(&bytes);
     zeroize::Zeroize::zeroize(&mut bytes);
     let request = request.map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -177,11 +209,43 @@ async fn finish(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let approval = api
+        .auth
+        .verify_promotion_approval(
+            &token,
+            request.attempt,
+            &request.ceremony,
+            request.proof,
+            now,
+        )
+        .await
+        .map_err(|_| StatusCode::FORBIDDEN)?;
     api.promotions
-        .finish(&hash, request.attempt, request.sealed, now)
+        .finish(
+            &crate::auth::hash(&token),
+            request.attempt,
+            request.sealed,
+            now,
+            &approval,
+        )
         .await
         .map(Json)
         .map_err(|refusal| refused(&refusal))
+}
+
+/// Retire an unused attempt before the UI retries after dismissing the passkey prompt.
+async fn cancel(
+    State(api): State<Api>,
+    incoming: axum::extract::Request,
+) -> Result<StatusCode, StatusCode> {
+    let (token, now, bytes, _permit) = admit(&api, incoming).await?;
+    let request: AttemptRequest =
+        serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    api.promotions
+        .cancel(&crate::auth::hash(&token), request.attempt, now)
+        .await
+        .map_err(|refusal| refused(&refusal))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `status`.
@@ -189,11 +253,11 @@ async fn status(
     State(api): State<Api>,
     incoming: axum::extract::Request,
 ) -> Result<Json<Value>, StatusCode> {
-    let (hash, now, bytes, _permit) = admit(&api, incoming).await?;
+    let (token, now, bytes, _permit) = admit(&api, incoming).await?;
     let request: AttemptRequest =
         serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
     api.promotions
-        .status(&hash, request.attempt, now)
+        .status(&crate::auth::hash(&token), request.attempt, now)
         .await
         .map(Json)
         .map_err(|refusal| refused(&refusal))

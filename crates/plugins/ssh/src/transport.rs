@@ -40,6 +40,8 @@ impl Drop for Secret {
 
 /// Network-only attempts exclude local identities; later material is requested lazily per attempt.
 pub enum Credentials {
+    /// Use the SSH agent already running on the person's CLI device.
+    LocalAgent,
     /// Authenticate with the mesh network identity only: no key, password or agent.
     Network,
     /// Try methods in order; the provider hands out each credential only when asked.
@@ -196,6 +198,22 @@ pub trait SshTransport: Send + Sync {
     }
 }
 
+/// Public local recovery identity of one authenticated SSH target.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectTarget {
+    /// Effective login after evaluating SSH config.
+    pub(crate) user: String,
+    /// Effective host after evaluating SSH config.
+    pub(crate) host: String,
+    /// TCP port used by the main SSH connection.
+    pub(crate) port: u16,
+    /// Numeric peer that the SSH client authenticated.
+    pub(crate) peer: std::net::IpAddr,
+    /// SHA-256 of the key used by the completed SSH exchange.
+    pub(crate) fingerprint: String,
+}
+
 /// A session owns ephemeral credentials and cleans them when its final owner drops it.
 pub trait SshSession: Send + Sync {
     /// True only after this adapter can bridge an authenticated session.
@@ -228,6 +246,10 @@ pub trait SshSession: Send + Sync {
     }
     /// Exact public host lookup used by this authenticated connection, when app-managed.
     fn trust_lookup(&self) -> Option<String> {
+        None
+    }
+    /// The actual key and peer of the authenticated direct connection, when available.
+    fn direct_target(&self) -> Option<DirectTarget> {
         None
     }
     /// Public method evidence becomes available only after trusted authentication.

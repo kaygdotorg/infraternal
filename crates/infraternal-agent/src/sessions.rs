@@ -396,6 +396,45 @@ pub async fn connect_writer(path: PathBuf, id: [u8; 16], writer: u32) -> io::Res
     Ok(session)
 }
 
+/// Read retained OSC 7501 records from the authenticated session shim.
+///
+/// # Errors
+/// Returns handshake, timeout or invalid response errors.
+pub async fn program_status(
+    path: PathBuf,
+    id: [u8; 16],
+) -> io::Result<Vec<infraternal_shim::program_status::Record>> {
+    timeout(HANDSHAKE, async {
+        let mut session = connect_with(path, id, infraternal_shim::frame::PROGRAM_STATUS).await?;
+        send(&mut session.peer, &Frame::ProgramStatusRequest).await?;
+        match Reader::default().read(&mut session.peer).await? {
+            Frame::ProgramStatus(records) => Ok(records),
+            _ => Err(invalid("unexpected shim status response")),
+        }
+    })
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+/// Subscribe to the current D236 label and changes prompted by live PTY output.
+///
+/// Read `Frame::SessionLabel` on the returned peer with `Reader`. This connection
+/// cannot affect terminal geometry, output credit or typing ownership.
+/// Only the session owner can receive these OS-derived labels. Callers must
+/// check ownership before subscribing on someone's behalf.
+///
+/// # Errors
+/// Returns authentication, handshake or write errors.
+pub async fn watch_session_label(path: PathBuf, id: [u8; 16]) -> io::Result<Session> {
+    timeout(HANDSHAKE, async {
+        let mut session = connect_with(path, id, infraternal_shim::frame::SESSION_LABEL).await?;
+        send(&mut session.peer, &Frame::SessionLabelRequest).await?;
+        Ok(session)
+    })
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
 /// Keep ownership independent of the replaceable, credit-funded data link.
 /// # Errors
 /// Returns authentication/handshake failures. Old shims select no owner capability.
@@ -493,9 +532,14 @@ async fn handshake(path: PathBuf, id: [u8; 16], requested: Option<u64>) -> io::R
             return Err(invalid("shim identity or ring range mismatch"));
         }
         let supports_owner = caps & infraternal_shim::frame::SESSION_OWNER != 0;
-        let caps = caps & requested.unwrap_or(0);
-        if requested.is_some() {
-            send(&mut peer, &Frame::Attach(caps)).await?;
+        let selected = caps & requested.unwrap_or(0);
+        if let Some(requested) = requested {
+            // A metadata role must never fall back to a writer role.
+            use infraternal_shim::frame::{PROGRAM_STATUS, SESSION_LABEL};
+            if matches!(requested, PROGRAM_STATUS | SESSION_LABEL) && selected != requested {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            send(&mut peer, &Frame::Attach(selected)).await?;
         }
         Ok(Session {
             id,
@@ -504,7 +548,7 @@ async fn handshake(path: PathBuf, id: [u8; 16], requested: Option<u64>) -> io::R
             head,
             size: (cols, rows),
             pid,
-            caps,
+            caps: selected,
             supports_owner,
         })
     })
@@ -872,14 +916,11 @@ fn on_path(name: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-// Exclude the trusted leg-B descriptor at direct exec. Anonymous images need
-// /proc/self/exe to resolve before any intermediate program replaces the image.
-// CLOEXEC also preserves Command's private exec-error pipe if it occupies fd3.
+/// Start helpers with standard handles only. Direct exec preserves anonymous images
+/// such as /proc/self/exe, and the allowlist keeps the private spawn-error pipe usable.
 pub(crate) fn isolated(program: &Path) -> Command {
-    // Exclude borrowed leg-B at fresh exec without an extra shell process.
-    // The audited helper preserves Command's error pipe and signal policy.
     let mut command = Command::new(program);
-    infraternal_shim::prepare_isolated_child(command.as_std_mut());
+    infraternal_shim::prepare_child(command.as_std_mut());
     command.stdin(Stdio::null());
     command
 }
@@ -1068,8 +1109,8 @@ pub(crate) async fn launch_rootless_person(
 }
 
 /// Launch one shim and return its first authenticated session. The ordered authentication, launch and
-/// handshake setup stays together; on Linux a failure or cancellation after the spawn hands the launch to
-/// its own cleanup (`Launch`).
+/// handshake setup stays together. A failure or cancellation after spawn leaves proof of the launch's
+/// lifetime with its cleanup.
 /// A rootless reservation retains its person fence through the readiness attempt.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn launch_configured(
@@ -1126,11 +1167,8 @@ async fn launch_configured(
             .arg(exe);
         command
     };
-    // The shim (and its launcher) inherit only the standard handles plus what
-    // the login handoff below admits by name; never a stray agent descriptor,
-    // such as a shim or plugin connection authenticated as root (#328 P1).
-    infraternal_shim::inherit_only_standard_descriptors(command.as_std_mut());
-    // ...and only the allow-listed environment: never the agent's DYLD_*,
+    // In addition to the descriptor allowlist installed by `isolated`, pass
+    // only the allow-listed environment: never the agent's DYLD_*,
     // LD_*, BASH_ENV, ENV, PATH or other inherited variables (#328 J215 P3-1).
     // Locale values are added again below from the host's locale files.
     command
@@ -1243,6 +1281,10 @@ async fn launch_configured(
     } else {
         None
     };
+    #[cfg(target_os = "macos")]
+    if let Some(reservation) = &reservation {
+        reservation.inherit_proof(command.as_std_mut())?;
+    }
     let child = command
         .stdin(if program.is_empty() {
             Stdio::null()
@@ -1260,8 +1302,8 @@ async fn launch_configured(
         .and_then(crate::rootless_sessions::Reservation::spawned);
     #[cfg(target_os = "macos")]
     {
-        // A detached Mac shim stays discoverable by its durable record.
-        drop(record);
+        // Only the launch lineage can keep the durable pre-PTY marker locked.
+        drop(command);
         let mut child = child;
         if !program.is_empty() {
             child
@@ -1271,8 +1313,14 @@ async fn launch_configured(
                 .write_all(&program_bytes)
                 .await?;
         }
-        drop(command);
         let session = await_launch(&path, id, &watch, &mut child, detached).await;
+        if session.is_err()
+            && let Some(record) = record
+        {
+            // A still-running launcher remains attributable. Revocation can
+            // check the same proof after the caller or this process goes away.
+            let _ = crate::rootless_sessions::retire_unstarted(state, id, &record);
+        }
         // Scope launchers and directly owned login shims live until terminal exit.
         // Reap independently; waiting here would hold terminal.open until close.
         tokio::spawn(async move {
@@ -1696,7 +1744,7 @@ async fn prove_detached_dead(parts: &Parts, retry: Duration) -> bool {
 fn new_lifeline(command: &mut Command) -> io::Result<std::os::fd::OwnedFd> {
     let (read, write) =
         nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).map_err(io::Error::from)?;
-    let number = infraternal_shim::inherit_lifeline(command.as_std_mut(), &write)?;
+    let number = infraternal_shim::inherit_child_descriptor(command.as_std_mut(), &write)?;
     command.arg("--lifeline-fd").arg(number.to_string());
     Ok(read)
 }
@@ -1978,6 +2026,55 @@ mod shim_environment_tests {
             on_path("no-such-launcher-j146"),
             PathBuf::from("no-such-launcher-j146")
         );
+    }
+
+    /// Metadata requests to an older shim that does not advertise `PROGRAM_STATUS`
+    /// or `SESSION_LABEL` must fail with `Unsupported` without sending `Attach(0)`.
+    #[tokio::test]
+    async fn j1710_metadata_roles_refuse_old_shim_without_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let path = std::env::temp_dir().join(format!("j1710-m10-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let id = [0x33; 16];
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let hello = Frame::Hello {
+                    version: 1,
+                    caps: 0,
+                    session: id,
+                    pid: std::process::id(),
+                    cols: 80,
+                    rows: 24,
+                    created: 0,
+                    head: 0,
+                    start: 0,
+                }
+                .encode()
+                .unwrap();
+                stream.write_all(&hello).await.unwrap();
+                let mut byte = [0u8; 1];
+                let read = stream.read(&mut byte).await.unwrap();
+                assert_eq!(
+                    read, 0,
+                    "client sent a fallback frame to an old shim without metadata caps"
+                );
+            }
+        });
+
+        let status_err = program_status(path.clone(), id).await.unwrap_err();
+        assert_eq!(status_err.kind(), io::ErrorKind::Unsupported);
+
+        let Err(label_err) = watch_session_label(path.clone(), id).await else {
+            panic!("old shim accepted SESSION_LABEL");
+        };
+        assert_eq!(label_err.kind(), io::ErrorKind::Unsupported);
+
+        server.await.unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }
 

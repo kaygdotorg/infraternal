@@ -220,8 +220,8 @@ fn start(index: usize) -> Start {
     }
 }
 
-/// Ten source workers through the real server relay each deliver a keyframe first, each on its own
-/// lane, with one Start and at least one keyframe request per stream at the synthetic companion.
+/// Ten source workers through the real server relay each deliver a keyframe
+/// in response to the startup repair on their own lane.
 #[tokio::test]
 async fn ten_concurrent_streams_deliver_their_first_keyframe_through_the_server_relay() {
     // The job target path is longer than Linux's AF_UNIX limit once the source UUID is appended.
@@ -231,6 +231,8 @@ async fn ten_concurrent_streams_deliver_their_first_keyframe_through_the_server_
     let runtime = target.join(format!("concurrent-source-{}", std::process::id()));
     let _ = fs::remove_dir_all(&runtime);
     fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
+    // Make first delivery prove that this lane's repair reached its helper.
+    fs::write(runtime.join("start-needs-repair"), []).unwrap();
     let executable =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/source-helper.py");
     let source = SourceBridge::new(runtime.clone(), executable, STREAMS);
@@ -305,10 +307,8 @@ async fn ten_concurrent_streams_deliver_their_first_keyframe_through_the_server_
     let mut delivery_failures = Vec::new();
     while let Some(result) = deliveries.join_next().await {
         match result {
-            // In fixture mode every unit is a keyframe: Start sends one and each
-            // repair request another. A newer keyframe that arrives before the
-            // viewer runs replaces older ones in the source and server backlogs
-            // (#146), so the first delivered unit is a keyframe, not always #1.
+            // Multiple repairs may race. A newer keyframe can replace the
+            // first in the backlog, so the sequence number can be above one.
             Ok(Ok(video)) if video.keyframe => delivered += 1,
             Ok(Ok(video)) => delivery_failures.push(format!(
                 "unexpected first access unit sequence={} keyframe={}",

@@ -57,6 +57,13 @@ verify_diff_docs() {
         python3 scripts/verify.d/diff-practices.py docs "${VERIFY_QUICK_BASE:-origin/dev}"
 }
 
+# The standalone mesh harnesses have their own workspaces and lockfiles (#748).
+verify_nightly_fuzz() {
+    cargo check --locked --manifest-path crates/plugins/mesh/fuzz/Cargo.toml &&
+        cargo check --locked --manifest-path crates/infraternal-mesh/fuzz/Cargo.toml &&
+        python3 scripts/test-nightly-fuzz.py
+}
+
 # Root-only paths complement browser/passkey coverage on the test server (D351).
 verify_privileged() {
     python3 scripts/test-verify-privileged.py || return
@@ -321,6 +328,7 @@ rust_check_macos_compile() {
         --features infraternal-plugin-mesh/agent --lib --tests -- -D warnings || failed=1
     "${clippy[@]}" --package infraternal-agent --features mesh,desktop --lib --tests -- -D warnings || failed=1
     "${clippy[@]}" --package infraternal-plugin-desktop --features desktop --lib --bins --tests -- -D warnings || failed=1
+    "${clippy[@]}" --package infraternal-plugin-vnc --lib --tests -- -D warnings || failed=1
     # Cargo defaults are a supported Mac build too. Keep this arm64 check here
     # because the shipping feature sets above do not compile that combination.
     default_check_started=$SECONDS
@@ -377,6 +385,24 @@ rust_check_ios_compile() {
     return "$failed"
 }
 
+# Check the shared Windows libraries (#70) with the pinned Rust standard
+# library. Cargo reuses the gate's target directory. This set needs no Windows
+# SDK or linker, so Linux can check it on every run. The host runtime and its
+# native dependencies need a separate toolchain until the port lands.
+rust_check_windows_compile() {
+    if [[ "$(uname -s)" != Linux ]]; then
+        printf 'SKIP Windows compile: Linux cross-check only\n'
+        return 77
+    fi
+    cargo check --locked --target x86_64-pc-windows-msvc --lib \
+        --package infraternal-protocol --features infraternal-protocol/desktop \
+        --package infraternal-canvas-model \
+        --package infraternal-sign-in \
+        --package infraternal-plugin-desktop || return
+    cargo check --locked --target x86_64-pc-windows-msvc \
+        --package infraternal-plugin-vnc --lib --tests
+}
+
 # The "iOS dependency guard" row (#580, T3). `cargo tree` for aarch64-apple-ios
 # resolves the iOS dependency graph without building anything, so it needs no
 # SDK and no linker. scripts/verify.d/ios-dependency-guard.py fails the row when
@@ -395,6 +421,13 @@ rust_check_ios_dependency_guard() {
     tree="$(cargo tree --locked --target aarch64-apple-ios -e normal,features --prefix none --package infraternal-mesh-node --features "$IOS_MESH_NODE_FEATURES")" || return 1
     printf '%s\n' "$tree" | python3 scripts/verify.d/ios-dependency-guard.py || failed=1
     return "$failed"
+}
+
+# The "browser core" row (#609). Lints and builds the Secrets unlock core for
+# WebAssembly and runs one unlock through the built module in Node, so a change
+# that breaks the build, the loader or the module fails here.
+rust_check_browser_core() {
+    scripts/build-secrets-wasm --check
 }
 
 # The shim's library tests under each shim feature set the product ships (#555).
@@ -440,7 +473,8 @@ rust_check_static_key_memory() {
     prlimit --memlock=8388608 -- "$binary" __key-memory-check
 }
 
-rust_static_build_check() {
+# Keep the current Cargo invocation's messages private until the vector consumes them.
+rust_static_build_check() (
     local target
     local targets=("x86_64-unknown-linux-musl" "aarch64-unknown-linux-musl")
     local target_dir="${CARGO_TARGET_DIR:-target}"
@@ -467,11 +501,18 @@ rust_static_build_check() {
     python3 scripts/test-path-remap-flags.py || return $?
     python3 scripts/release/production_trust_test.py || return $?
 
+    # One Cargo job pool can run work for either target while the other links.
+    # Both images must build successfully before the artifact probes below.
+    local cargo_messages
+    cargo_messages="$(mktemp)" || return 1
+    trap 'rm -f -- "$cargo_messages"' EXIT
+    scripts/static-cargo build --locked --release --package infraternal \
+        --target "${targets[0]}" --target "${targets[1]}" \
+        --message-format=json-render-diagnostics >"$cargo_messages" || return $?
     for target in "${targets[@]}"; do
-        scripts/static-cargo build --locked --release --package infraternal --target "$target" || return $?
         if [[ "$target" == x86_64-unknown-linux-musl ]]; then
             if [[ "$(uname -m)" == x86_64 ]]; then
-                CARGO_TARGET_DIR="$target_dir" python3 scripts/test-openssl-avx512-gcm.py || return $?
+                CARGO_TARGET_DIR="$target_dir" python3 scripts/test-openssl-avx512-gcm.py "$cargo_messages" || return $?
             else
                 printf 'SKIP x86 AES-GCM runtime vector: host %s; native x86_64 execution required\n' "$(uname -m)"
             fi
@@ -487,7 +528,7 @@ rust_static_build_check() {
     rust_check_cli_stub "$native_binary" "server" || failed=1
     rust_check_cli_group "$native_binary" "agent" || failed=1
     return "$failed"
-}
+)
 
 # Runs `cargo test <args>` with a hang bound around the TEST RUN only (#509, #596).
 # Usage: rust_bounded_cargo_test <seconds> <cargo test args>...
@@ -537,6 +578,19 @@ rust_test_workspace() {
     return "$status"
 }
 
+# Start separate test processes so the strict mask never affects other gate rows (#612).
+rust_test_strict_umask() (
+    umask 0077
+    cargo test --locked -p infraternal-plugin-desktop --lib cross_user::tests::base_folder_is_private_and_never_repaired -- --exact &&
+        cargo test --locked -p infraternal-plugin-release --lib latest::tests::startup_reclaims_only_owned_inactive_private_metadata -- --exact
+)
+
+# The reporter's fixtures must also work for a runner with a private default mask (#612).
+test_nightly_browser_reporter() (
+    umask 0077
+    python3 scripts/test-nightly-browser-suite.py
+)
+
 # Runs the Rust gate. Mode "final" (scripts/verify fast) is the full gate. Mode
 # "iterate" (scripts/verify iterate) runs every check except the static
 # release builds and what only they can check (linkage, D244 key heap, D243
@@ -563,9 +617,13 @@ rust_verify_fast() {
     # iPhone targets, type-checked from Linux, and what must stay out of their dependency graph (#580).
     rust_run_gate_skippable "iOS compile" rust_check_ios_compile
     rust_run_gate "iOS dependency guard" rust_check_ios_dependency_guard
+    rust_run_gate_skippable "Windows compile" rust_check_windows_compile
+    # The Secrets core as the web app runs it (#609).
+    rust_run_gate "browser core" rust_check_browser_core
     rust_run_gate "SSH runtime test helper" cargo build --locked -p infraternal-plugin-ssh --example recovery-helper
     rust_run_gate "real-binary fixture paths" python3 scripts/test-agent-fixture.py
     rust_run_gate "latency report (D375)" python3 scripts/test-latency-report.py
+    rust_run_gate "latency fixture (D375)" python3 scripts/test-verify-latency.py
     rust_run_gate "nightly latency run" python3 scripts/test-nightly-latency.py
     # The head-to-head kit is versioned here, so its own tests gate every change (#260); ~5 s.
     rust_run_gate "head-to-head kit tests" python3 -m unittest discover -s research/head-to-head/kit -p "test_*.py"
@@ -575,6 +633,8 @@ rust_verify_fast() {
     # The Mac signing script runs here against stand-ins for Apple's tools (D321, #580).
     rust_run_gate "staged Mac signing" python3 scripts/release/sign_staged_test.py
     rust_run_gate "test" rust_test_workspace
+    # This probe is opt-in and stays outside the release feature sets.
+    rust_run_gate "VNC Apple account probe" cargo test --locked --package infraternal-plugin-vnc --features apple-login
     rust_run_gate "tracer unit suite" ts_verify_units
     rust_run_gate "SSH inode reuse fixture" scripts/test-ssh-inode-reuse
     # The shared host (#205) patches the native engine and its allocator;
@@ -590,8 +650,9 @@ rust_verify_fast() {
     if [[ "$mode" == final ]]; then
         rust_run_gate_skippable "privileged integration" verify_privileged
         rust_run_gate "probe release exclusion" python3 scripts/test-runtime-probe-gating.py
-        rust_run_gate "nightly fuzz reporter" python3 scripts/test-nightly-fuzz.py
-        rust_run_gate "nightly browser suite reporter" python3 scripts/test-nightly-browser-suite.py
+        rust_run_gate "nightly fuzz reporter" verify_nightly_fuzz
+        rust_run_gate "strict umask fixtures" rust_test_strict_umask
+        rust_run_gate "nightly browser suite reporter" test_nightly_browser_reporter
         # The nightly `up` join proof on compute01 (#580): its decisions and root-script invariants, no host.
         rust_run_gate "nightly up-approval run" python3 scripts/test-nightly-up-approval.py
         rust_run_gate "static builds" rust_static_build_check

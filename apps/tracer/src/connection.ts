@@ -23,12 +23,34 @@ import { noteWsMessage } from "./perf-activity";
 import { CloseNotes, CONNECTION_LIMIT_REASON, plainCloseReason, TAKEN_OVER_REASON } from "./close-reasons";
 import {
   WebSocketFrameDecoder,
+  encodeMuxedFrame,
   encodeMuxedFrameInto,
   DESKTOP_VIDEO,
   type WireFrame,
 } from "../../../packages/protocol/src/codec";
 
 export const CONTROL_STREAM = 0;
+
+/** The server asks for a new passkey tap when the browser's admin window has closed. */
+export const CONFIRM_AGAIN = "confirm with your passkey again";
+
+/** The route's typed proof request, with delivery when it has issued a bound request. */
+export interface ActionChallenge {
+  /** Stable challenge code. */
+  code: "proof_required" | "approval_needed";
+  /** The governed action identified by the server. */
+  actionId: string;
+  /** Proof the route selected. */
+  proof: { kind: "passkey"; purpose: "renew_admin_window" | "approve_action" } | { kind: "oidc" };
+  /** Optional bound request details for a renderer. */
+  delivery?: { requestId: string; url: string; userCode: string; expires: number };
+}
+
+/** Whether the route asked to renew the current browser admin window. */
+export function isPasskeyRenewal(error: unknown): boolean {
+  const proof = error instanceof ActionRefused ? error.challenge?.proof : undefined;
+  return proof?.kind === "passkey" && proof.purpose === "renew_admin_window";
+}
 
 /**
  * The server answered an action with a refusal: it does not exist here, the person may not run it, or it could not
@@ -37,7 +59,7 @@ export const CONTROL_STREAM = 0;
  */
 export class ActionRefused extends Error {
   /** Keep optional typed details alongside the fixed reason. */
-  constructor(message = "the server refused the action", readonly reason?: string, readonly memory?: { availableMiB: number; sessionCount: number }, readonly executionUid?: number) { super(message); this.name = "ActionRefused"; }
+  constructor(message = "the server refused the action", readonly reason?: string, readonly memory?: { availableMiB: number; sessionCount: number }, readonly executionUid?: number, readonly challenge?: ActionChallenge) { super(message); this.name = "ActionRefused"; }
 }
 /**
  * Terminals one socket carries under the D214 browser pooling policy. This
@@ -81,10 +103,49 @@ const TERMINAL_QUERY_REPLIES = 8n;
 /** Hello caps bit 5: request the layout session-incarnation Welcome suffix (contracts/wire.md, D312). */
 export const LAYOUT_SESSION_INCARNATION = 1n << 5n;
 const SEND_BUFFER_SIZE = 32 * 1024;
+/** Workspace writes can exceed terminal scratch (contracts/wire.md). */
+const WORKSPACE_SAVE = "workspace.save";
+/** Bound allocations to the workspace plugin's wire limit. */
+const MAX_WORKSPACE_FRAME = 72 * 1024;
+/** 48 KiB of plaintext plus 60 bytes of seal overhead, encoded without padding. */
+const MAX_WORKSPACE_SEALED_CHARS = 65_616;
+/** Mux ID, three-byte body length, tag, call ID, action length and action name. */
+const WORKSPACE_CALL_HEADER = 1 + 3 + 1 + 4 + 1 + WORKSPACE_SAVE.length;
 const MAX_U64 = 0xffff_ffff_ffff_ffffn;
 const RECOVERY_SUBSCRIPTION = 45;
 /** Ids for subscriptions that features open through `subscribe` (the recovery notice keeps its own). */
 const FIRST_FEATURE_SUBSCRIPTION = 64;
+
+/** Validate a byte-array checkpoint before the workspace serializer allocates. */
+function workspaceParent(value: unknown): boolean {
+  if (value === null) return true;
+  if (!value || typeof value !== "object") return false;
+  const { revision, digest } = value as Record<string, unknown>;
+  return Number.isSafeInteger(revision) && Array.isArray(digest) && digest.length === 32
+    && Array.from(digest).every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255);
+}
+
+/** Bound all variable fields before allocating JSON or UTF-8 for a workspace save. */
+function encodeWorkspaceSave(input: Record<string, unknown>): Uint8Array {
+  const envelope = input.envelope as Record<string, unknown> | undefined;
+  const incarnation = input.session_incarnation;
+  const { sealed, revision, parent } = envelope ?? {};
+  if (typeof sealed === "string" && sealed.length > MAX_WORKSPACE_SEALED_CHARS) {
+    throw new ActionRefused("workspace data is too large", "workspace_too_large");
+  }
+  if (typeof incarnation !== "string" || !/^[\w-]{43}$/.test(incarnation)
+    || typeof sealed !== "string" || !/^[\w-]+$/.test(sealed)
+    || !Number.isSafeInteger(revision) || !workspaceParent(parent)) {
+    throw new ActionRefused("invalid workspace data", "workspace_invalid");
+  }
+  const checkpoint = parent as { revision: number; digest: number[] } | null;
+  return encoder.encode(JSON.stringify({
+    session_incarnation: incarnation,
+    envelope: { revision, parent: checkpoint === null ? null : {
+      revision: checkpoint.revision, digest: Array.from(checkpoint.digest),
+    }, sealed },
+  }));
+}
 
 /** A feature's live subscription: the server pushes `Event` frames for `filter`; resent on every welcome. */
 interface Subscription {
@@ -350,7 +411,12 @@ export class MuxConnection {
     const socket = this.socket;
     if (!socket || socket.readyState !== WebSocket.OPEN) return;
     try {
-      const length = encodeMuxedFrameInto(streamId, frame, this.sendScratch);
+      const largeWorkspace = streamId === CONTROL_STREAM && frame.type === "Call" && frame.actionId === WORKSPACE_SAVE
+        && frame.inputJson.byteLength + WORKSPACE_CALL_HEADER > this.sendScratch.byteLength;
+      if (largeWorkspace && frame.inputJson.byteLength + WORKSPACE_CALL_HEADER > MAX_WORKSPACE_FRAME) return;
+      const wire = largeWorkspace
+        ? encodeMuxedFrame(streamId, frame)
+        : this.sendScratch.subarray(0, encodeMuxedFrameInto(streamId, frame, this.sendScratch));
       // Even an attachment closed before replay completes retains a server writer row.
       if (frame.type === "AttachTerm") this.writersUsed.add(streamId);
       if (frame.type === "Input" && frame.replyTo === undefined && this.streams.has(streamId)) {
@@ -360,7 +426,7 @@ export class MuxConnection {
         this.unacknowledgedInput.set(streamId, end > previous ? end : previous);
       }
       onEncoded?.(performance.now());
-      socket.send(this.sendScratch.subarray(0, length));
+      socket.send(wire);
       if (frame.type === "Input" && frame.replyTo === undefined) this.probeForActivity();
       // Terminal and desktop viewer attachments both need a Close to retire their server-side route.
       if (frame.type === "AttachTerm" || (frame.type === "Desktop" && frame.message.kind === "attach")) this.attachedOnSocket.add(streamId);
@@ -373,9 +439,10 @@ export class MuxConnection {
   /** Runs a control-stream action. Rejects when the server refuses or the socket drops first. */
   call(actionId: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
     return new Promise((resolve, reject) => {
+      const inputJson = actionId === WORKSPACE_SAVE ? encodeWorkspaceSave(input) : encoder.encode(JSON.stringify(input));
       const callId = this.nextCall++;
       this.calls.set(callId, { resolve, reject });
-      this.send(CONTROL_STREAM, { type: "Call", callId, actionId, inputJson: encoder.encode(JSON.stringify(input)) });
+      this.send(CONTROL_STREAM, { type: "Call", callId, actionId, inputJson });
     });
   }
 
@@ -927,7 +994,7 @@ export class MuxConnection {
         const pending = this.calls.get(frame.callId);
         if (!pending) { this.fail("server returned an unexpected action result"); return; }
         this.calls.delete(frame.callId);
-        if (!frame.ok) { const refusal = refusalReason(frame.json); pending.reject(new ActionRefused(undefined, refusal.reason, refusal.memory, refusal.executionUid)); return; }
+        if (!frame.ok) { const refusal = refusalReason(frame.json); pending.reject(new ActionRefused(undefined, refusal.reason, refusal.memory, refusal.executionUid, refusal.challenge)); return; }
         try {
           pending.resolve(asRecord(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(frame.json)) as unknown));
         } catch { pending.reject(new Error("the server returned an unreadable result")); }
@@ -1042,8 +1109,25 @@ export class MuxConnection {
   }
 }
 
+/** Read a proof request without inferring it from a refusal sentence. */
+function actionChallenge(value: Record<string, unknown>): ActionChallenge | undefined {
+  if (value.type !== "challenge" || typeof value.action_id !== "string"
+    || (value.code !== "proof_required" && value.code !== "approval_needed")
+    || !value.challenge || typeof value.challenge !== "object") return undefined;
+  const { kind, purpose } = value.challenge as Record<string, unknown>;
+  const proof = kind === "oidc" ? { kind } as const
+    : kind === "passkey" && (purpose === "renew_admin_window" || purpose === "approve_action")
+      ? { kind, purpose } as const : undefined;
+  if (!proof) return undefined;
+  const { request_id, approval_url, user_code, expires } = value;
+  const delivery = typeof request_id === "string" && typeof approval_url === "string"
+    && typeof user_code === "string" && typeof expires === "number" && Number.isSafeInteger(expires)
+    ? { requestId: request_id, url: approval_url, userCode: user_code, expires } : undefined;
+  return { code: value.code, actionId: value.action_id, proof, ...(delivery ? { delivery } : {}) };
+}
+
 /** Fixed reason codes are additive to the legacy error word; only validated numbers reach product copy. */
-function refusalReason(body: Uint8Array): { reason?: string; memory?: { availableMiB: number; sessionCount: number }; executionUid?: number } {
+function refusalReason(body: Uint8Array): { reason?: string; memory?: { availableMiB: number; sessionCount: number }; executionUid?: number; challenge?: ActionChallenge } {
   if (body.byteLength > 32 * 1024) return {};
   try {
     const parsed = asRecord(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body)) as unknown);
@@ -1058,7 +1142,8 @@ function refusalReason(body: Uint8Array): { reason?: string; memory?: { availabl
     if (reason === "no_login" && typeof uid === "number" && Number.isInteger(uid) && uid > 0 && uid <= 0xffffffff) {
       return { reason, executionUid: uid };
     }
-    return { reason };
+    const challenge = actionChallenge(parsed);
+    return challenge ? { reason, challenge } : { reason };
   } catch { return {}; }
 }
 

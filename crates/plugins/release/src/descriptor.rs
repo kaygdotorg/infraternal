@@ -82,6 +82,8 @@ pub const LATEST_CANCEL: ActionDef = ActionDef {
     api_scope: None,
     fresh_passkey: false,
 };
+/// Who may change the server's updates, said the same way on every surface (D333, D400, D410).
+pub const UPDATE_WHO: &str = "Only the owner or an administrator may do this. The web app uses the server's browser admin window. A key needs the settings:write scope. On the server machine, root or the server's account can run it directly.";
 /// The topic that streams [`UPDATE_STATUS`]'s state whenever it changes (#211 S3).
 pub const UPDATE_TOPIC: &str = "release.update";
 /// Read the server's update state (#211 S3): running version, channel, newest verified release, staged release, last and next check, last error.
@@ -101,21 +103,22 @@ pub const UPDATE_STATUS: ActionDef = ActionDef {
     target: Target::Global,
     dry_run: DryRun::Unsupported,
     opens: None,
-    api_scope: None,
+    api_scope: Some("settings:read"),
     fresh_passkey: false,
 };
 /// Ask for an update check now, or stage one exact release (#211 S5). Without `version` it is the
-/// periodic check run on demand (owner). With `version` it is an explicit request: an older version
+/// periodic check run on demand (owner or administrator). With `version` it is an explicit request: an older version
 /// (a rollback target) or another channel's release may be staged, held until applied or cancelled,
-/// and it needs the owner with a fresh passkey session.
+/// and it needs the proof every change needs (D333).
 pub const UPDATE_CHECK: ActionDef = ActionDef {
     id: "release.update.check",
     summary: "Check for an update now, or stage one exact release.",
     instructions: &[
         "Without a version, check the channel now and stage a newer release if there is one.",
-        "With a version, stage exactly that release, even an older one or one from the other channel. This needs the owner with a recent passkey tap.",
+        "With a version, stage exactly that release, even an older one or one from the other channel.",
         "A release staged by version is held: periodic checks leave it until it is applied or cancelled.",
         "The release is verified before it is staged; staging never applies it.",
+        UPDATE_WHO,
     ],
     input: SchemaRef(
         r#"{"type":"object","properties":{"version":{"type":"string","maxLength":64}},"additionalProperties":false}"#,
@@ -126,7 +129,7 @@ pub const UPDATE_CHECK: ActionDef = ActionDef {
     target: Target::Global,
     dry_run: DryRun::Unsupported,
     opens: None,
-    api_scope: None,
+    api_scope: Some("settings:write"),
     fresh_passkey: false,
 };
 /// Apply the staged release (#211 S5, switch by S4).
@@ -137,7 +140,7 @@ pub const UPDATE_APPLY: ActionDef = ActionDef {
         "Re-verify the staged release against the channel, then switch the server to it.",
         "The server restarts warm: sessions and the unlocked authority stay. If the new version fails its health check the server goes back by itself and the Inbox says so.",
         "Pass version to be sure the release you saw is the one applied; it is refused if another is staged.",
-        "This needs the owner with a recent passkey tap.",
+        UPDATE_WHO,
     ],
     input: SchemaRef(
         r#"{"type":"object","properties":{"version":{"type":"string","maxLength":64}},"additionalProperties":false}"#,
@@ -149,7 +152,7 @@ pub const UPDATE_APPLY: ActionDef = ActionDef {
     target: Target::Global,
     dry_run: DryRun::Unsupported,
     opens: None,
-    api_scope: None,
+    api_scope: Some("settings:write"),
     fresh_passkey: false,
 };
 /// Go back to the previous version (#211 S5, D295 undo by S4).
@@ -160,17 +163,21 @@ pub const UPDATE_ROLLBACK: ActionDef = ActionDef {
         "Restore the previous binary and the database copy taken right before the last update (D295).",
         "Everything written after that copy was taken is lost; the answer says since when.",
         "release.update.status shows the plan (rollback) before you ask.",
-        "This needs the owner with a recent passkey tap, but no passkey is needed to unlock afterwards.",
+        "With an API key, send version: the one the plan names. It confirms what you go back to; the browser sends the reviewed version and copy_id. A named version or copy must match the plan.",
+        "No passkey is needed to unlock afterwards.",
+        UPDATE_WHO,
     ],
-    input: CHANNEL_GET.input,
+    input: SchemaRef(
+        r#"{"type":"object","properties":{"version":{"type":"string","maxLength":64},"copy_id":{"type":"string","maxLength":64}},"additionalProperties":false}"#,
+    ),
     output: SchemaRef("UpdateStarted"),
     permission: Permission::One("server.configure"),
-    // Write, not Destructive: a destructive action must offer a required dry run, and an update has none.
+    // D410 and D432 keep rollback in the admin window. Its plan still shows data loss.
     effect: Effect::Write,
     target: Target::Global,
     dry_run: DryRun::Unsupported,
     opens: None,
-    api_scope: None,
+    api_scope: Some("settings:write"),
     fresh_passkey: false,
 };
 /// Drop a release staged by version without applying it (#211 S5).
@@ -179,7 +186,7 @@ pub const UPDATE_CANCEL: ActionDef = ActionDef {
     summary: "Cancel a release that was staged by version.",
     instructions: &[
         "Remove the held release and let periodic checks run again.",
-        "This needs the owner with a recent passkey tap.",
+        UPDATE_WHO,
     ],
     input: CHANNEL_GET.input,
     output: SchemaRef("UpdateState"),
@@ -188,7 +195,7 @@ pub const UPDATE_CANCEL: ActionDef = ActionDef {
     target: Target::Global,
     dry_run: DryRun::Unsupported,
     opens: None,
-    api_scope: None,
+    api_scope: Some("settings:write"),
     fresh_passkey: false,
 };
 /// Read what the updater did, newest first (#211 S5).
@@ -206,7 +213,7 @@ pub const UPDATE_HISTORY: ActionDef = ActionDef {
     target: Target::Global,
     dry_run: DryRun::Unsupported,
     opens: None,
-    api_scope: None,
+    api_scope: Some("settings:read"),
     fresh_passkey: false,
 };
 /// Set the quiet window the apply step waits for (#211 S5).
@@ -217,7 +224,7 @@ pub const UPDATE_SETTINGS: ActionDef = ActionDef {
         "quiet_minutes is how long nobody may have typed or attached before an automatic update applies (default 5, 1 to 1440).",
         "automatic false turns automatic apply off: the server still checks and stages on schedule, so the state shows what is available, but it only switches when release.update.apply is called. The default is true. Send quiet_minutes, automatic or both.",
         "The channel is set with release.channel.set.",
-        "This needs the owner with a recent passkey tap.",
+        UPDATE_WHO,
     ],
     input: SchemaRef(
         r#"{"type":"object","properties":{"quiet_minutes":{"type":"integer","minimum":1,"maximum":1440},"automatic":{"type":"boolean"}},"minProperties":1,"additionalProperties":false}"#,
@@ -228,9 +235,25 @@ pub const UPDATE_SETTINGS: ActionDef = ActionDef {
     target: Target::Global,
     dry_run: DryRun::Unsupported,
     opens: None,
-    api_scope: None,
+    api_scope: Some("settings:write"),
     fresh_passkey: false,
 };
+/// The update actions every surface runs through the one authority check (D318, D410, #686):
+/// the local command, the remote command, the HTTP API, the web canvas and MCP are all built from
+/// these entries.
+pub const UPDATE_ACTIONS: [ActionDef; 7] = [
+    UPDATE_STATUS,
+    UPDATE_CHECK,
+    UPDATE_APPLY,
+    UPDATE_ROLLBACK,
+    UPDATE_CANCEL,
+    UPDATE_HISTORY,
+    UPDATE_SETTINGS,
+];
+/// Largest release frame on a plugin socket. The reply that decides it is the update history: the
+/// file it comes from is read up to 32 KiB, and the web canvas, the HTTP API and MCP must receive
+/// the whole of it as the local command does. A request is bounded far below this by the service.
+const MAX_FRAME: usize = 40 * 1024;
 /// The release plugin's declaration: channel actions, `release.latest`, the update status action and the `release.update` topic.
 pub const DESCRIPTOR: PluginDescriptor = PluginDescriptor {
     id: "release",
@@ -265,7 +288,7 @@ pub const DESCRIPTOR: PluginDescriptor = PluginDescriptor {
         requires: &["server"],
         default_enabled: true,
     }],
-    max_frame_len: 4096,
+    max_frame_len: MAX_FRAME,
     unavailable: br#"{"error":"release unavailable"}"#,
     unavailable_event: br#"{"type":"error","error":"release unavailable"}"#,
 };
@@ -414,7 +437,7 @@ fn adopt_cli_action() -> infraternal_plugin_api::ActionDefinition {
 }
 
 /// What every `infraternal server update` command says about who may run it (D400).
-pub const LOCAL_UPDATE_RULE: &str = "Run it on the server machine as root (or the account the server runs as). It talks to the running server over its private control socket, so no passkey is needed there; from any other device, use the web app, which asks the owner for a recent passkey tap.";
+pub const LOCAL_UPDATE_RULE: &str = "Run it on the server machine as root (or the account the server runs as): it talks to the running server over its private control socket and needs no passkey. From another machine, add --server and use a signed-in key with settings:read or settings:write, which needs no further tap.";
 
 /// How long `apply` and `rollback` wait for the outcome before they stop waiting.
 pub const UPDATE_WAIT_MINUTES: u64 = 5;
@@ -446,13 +469,13 @@ fn server_update_cli_actions() -> impl Iterator<Item = infraternal_plugin_api::A
         )];
         let required = Vec::new();
         let mut positionals = Vec::new();
-        if matches!(name, "check" | "apply") {
+        if matches!(name, "check" | "apply" | "rollback") {
             fields.push((
                 "version".to_owned(),
-                JsonSchema::string(if name == "check" {
-                    "Stage exactly this release (even an older one or another channel's). Leave it out to check the channel."
-                } else {
-                    "Apply only if this is the staged release."
+                JsonSchema::string(match name {
+                    "check" => "Stage exactly this release (even an older one or another channel's). Leave it out to check the channel.",
+                    "apply" => "Apply only if this is the staged release.",
+                    _ => "Go back only if this is the version that would be restored. Required with --server.",
                 }),
             ));
             positionals.push("version".to_owned());
@@ -483,7 +506,7 @@ fn server_update_cli_actions() -> impl Iterator<Item = infraternal_plugin_api::A
             .instructions
             .iter()
             .copied()
-            .filter(|line| !line.contains("passkey tap"))
+            .filter(|line| *line != UPDATE_WHO)
             .collect();
         if matches!(name, "apply" | "rollback") {
             instructions.push("It waits until the server has switched and passed its health check, or went back by itself, for up to 5 minutes; the exit code is non-zero when the update was undone.");

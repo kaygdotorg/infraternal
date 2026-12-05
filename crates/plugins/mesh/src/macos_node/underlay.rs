@@ -49,6 +49,8 @@
 //! the gateway ([`PeerToPeerLinks`]).
 
 use crate::underlay_announce::{AnnouncementWaiter, ChangeBook, UnderlayAnnounce};
+use infraternal_mesh_node::recovery::SleepWatch;
+use infraternal_plugin_api::network_change::{NetworkChangeKind, NetworkChanges};
 use nix::{
     fcntl::{FcntlArg, FdFlag, OFlag, fcntl},
     libc,
@@ -59,7 +61,7 @@ use std::{
     mem::{offset_of, size_of},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::fd::OwnedFd,
-    sync::Arc,
+    sync::{Arc, RwLock},
 };
 use tokio::io::unix::AsyncFd;
 
@@ -383,6 +385,8 @@ pub(super) struct UnderlayMonitor {
     books: UnderlayBooks,
     /// Woken for every change that can move our endpoint.
     announce: Arc<UnderlayAnnounce>,
+    /// Notices a sleep between two batches of messages.
+    sleep: SleepWatch,
 }
 
 impl UnderlayMonitor {
@@ -417,6 +421,7 @@ impl UnderlayMonitor {
             buffer: vec![0; MESSAGE_BYTES],
             books,
             announce,
+            sleep: SleepWatch::start(),
         })
     }
 
@@ -445,9 +450,8 @@ impl UnderlayMonitor {
                 Err(error) => return Err(error.into()),
             }
         }
-        if changed {
-            self.announce.changed();
-        }
+        let (wall, awake) = (std::time::SystemTime::now(), std::time::Instant::now());
+        announce_batch(changed, &mut self.sleep, (wall, awake), &self.announce);
         Ok(())
     }
 
@@ -468,14 +472,60 @@ impl UnderlayMonitor {
     }
 }
 
+/// Announce one batch of routing messages read at `now` (wall and awake clock): when one
+/// of them changed something, and also when the host slept since the last batch, even if
+/// they only repeat known facts. The same network can come back, and every session is old
+/// by then.
+fn announce_batch(
+    changed: bool,
+    sleep: &mut SleepWatch,
+    now: (std::time::SystemTime, std::time::Instant),
+    announce: &UnderlayAnnounce,
+) {
+    let woke = sleep.observe(now.0, now.1).is_some();
+    if changed || woke {
+        announce.changed();
+    }
+}
+
+/// The next power event, or never without the helper.
+async fn next_event(power: Option<&mut power::PowerEvents>) -> power::PowerEvent {
+    match power {
+        Some(power) => power.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Process-wide host network-change bus shared between the agent's server link,
+/// [`UnderlayAnnouncer`], and `RelayPaths` (#580).
+static NETWORK_CHANGES: RwLock<Option<NetworkChanges>> = RwLock::new(None);
+
+/// Attach the host [`NetworkChanges`] bus so macOS underlay and power events publish onto it
+/// (#580).
+pub(crate) fn set_network_changes(changes: NetworkChanges) {
+    let mut slot = NETWORK_CHANGES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = Some(changes);
+}
+
 /// The worker's whole announce path on macOS: the routing-socket listener (when it could open)
 /// and the shared coalescing. [`Self::due`] yields when live sessions should announce our
 /// endpoint; the caller then calls `request_keepalives` on its `GotaTun` device.
 pub struct UnderlayAnnouncer {
     /// The listener, or `None` when it could not open or has failed.
     monitor: Option<UnderlayMonitor>,
+    /// The system's sleep, wake and path events, when their helper is installed.
+    power: Option<power::PowerEvents>,
+    /// What the listener and the power events announce.
+    announce: Arc<UnderlayAnnounce>,
     /// The shared 25 ms / 250 ms coalescing over the listener's wakeups.
     waiter: AnnouncementWaiter,
+    /// Optional per-instance bus for tests; `None` publishes to [`NETWORK_CHANGES`].
+    network_changes: Option<NetworkChanges>,
+    /// Publish `NetworkChange` on the next coalesced wake only for power `Path` notices;
+    /// `PF_ROUTE` changes are already published by `infraternal_agent::network_watch` (#580).
+    publish_next_network_change: bool,
 }
 
 impl UnderlayAnnouncer {
@@ -492,7 +542,25 @@ impl UnderlayAnnouncer {
         };
         Self {
             monitor,
-            waiter: AnnouncementWaiter::new(announce),
+            power: power::PowerEvents::beside_agent(),
+            waiter: AnnouncementWaiter::new(Arc::clone(&announce)),
+            announce,
+            network_changes: None,
+            publish_next_network_change: false,
+        }
+    }
+
+    /// Publish one host network or power event onto the attached [`NetworkChanges`] bus.
+    fn publish_network_change(&self, kind: NetworkChangeKind) {
+        if let Some(bus) = self.network_changes.as_ref() {
+            bus.publish(kind);
+            return;
+        }
+        let slot = NETWORK_CHANGES
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(bus) = slot.as_ref() {
+            bus.publish(kind);
         }
     }
 
@@ -502,7 +570,33 @@ impl UnderlayAnnouncer {
     pub(super) async fn due(&mut self) {
         loop {
             tokio::select! {
-                () = self.waiter.next() => return,
+                () = self.waiter.next() => {
+                    if std::mem::take(&mut self.publish_next_network_change) {
+                        self.publish_network_change(NetworkChangeKind::NetworkChange {
+                            source_changed: true,
+                        });
+                    }
+                    return;
+                }
+                // A wake or a new path counts even with no routing message; the worker
+                // sees the sleep on its own clocks. Also publish onto the shared
+                // NetworkChanges bus so server links and relay paths see silent wakes.
+                event = next_event(self.power.as_mut()) => {
+                    match event {
+                        power::PowerEvent::Sleep => {
+                            self.publish_network_change(NetworkChangeKind::Sleep);
+                        }
+                        power::PowerEvent::Wake => {
+                            self.publish_network_change(NetworkChangeKind::Wake);
+                            self.publish_next_network_change = false;
+                            self.announce.changed();
+                        }
+                        power::PowerEvent::Path => {
+                            self.publish_next_network_change = true;
+                            self.announce.changed();
+                        }
+                    }
+                }
                 result = next_batch(self.monitor.as_mut()) => {
                     if let Err(error) = result {
                         tracing::warn!(%error, "mesh underlay listener stopped; peers follow an address change only on the next keepalive");
@@ -642,6 +736,9 @@ fn i32_at(bytes: &[u8], offset: usize) -> Option<i32> {
         .ok()
         .map(i32::from_ne_bytes)
 }
+
+/// The system's sleep, wake and network path events.
+mod power;
 
 /// Which routing messages count as an endpoint change, built byte for byte from the `libc`
 /// layouts, plus root tests against the real kernel and the real-change proof harness.

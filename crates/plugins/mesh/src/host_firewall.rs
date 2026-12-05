@@ -1831,10 +1831,15 @@ fn reload_systemd(systemctl: &Path, removed_unit: &Path) -> Result<(), PolicyErr
 /// neither. A missing pair of role files is normal on hosts without
 /// product-managed kernel policy; the mesh userspace filter remains active as
 /// D384 requires, and nothing is written.
+/// A non-root Linux node leaves the system role files and host table alone.
 ///
 /// # Errors
 /// Returns an error when the role files are unsafe or the merged nft update fails.
 pub fn set_mesh_listener(udp_port: Option<u16>) -> Result<Option<String>, PolicyError> {
+    #[cfg(target_os = "linux")]
+    if !owns_system_listener_policy() {
+        return Ok(None);
+    }
     #[cfg(any(test, feature = "test-support"))]
     {
         if let Some(paths) = TEST_POLICY_PATHS.with(|current| current.borrow().clone()) {
@@ -1859,6 +1864,12 @@ pub fn set_mesh_listener(udp_port: Option<u16>) -> Result<Option<String>, Policy
         return set_mesh_listener_at(&HostFirewallPaths::under(Path::new(&root)), None, udp_port);
     }
     set_mesh_listener_at(&HostFirewallPaths::system(), None, udp_port)
+}
+
+/// Only a root process can publish listener changes to the system install's policy.
+#[cfg(target_os = "linux")]
+pub(crate) fn owns_system_listener_policy() -> bool {
+    nix::unistd::Uid::effective().is_root()
 }
 
 /// The private policy layout shared with fixture subprocesses and worker threads.
@@ -2413,6 +2424,34 @@ mod tests {
         HOST_TABLE, MESH_UDP_DEFAULT_PORT, Policy, PolicyError, combine,
         host_table_removal_failure, render, update_mesh_listener,
     };
+
+    /// A user mesh node can start and stop even when the system policy directory is private.
+    #[cfg(all(target_os = "linux", feature = "agent"))]
+    #[test]
+    fn rootless_listener_skips_unreadable_system_policy() {
+        use std::{fs, io, os::unix::fs::PermissionsExt};
+
+        if nix::unistd::Uid::effective().is_root() {
+            return;
+        }
+        let directory = crate::node_state::tests::Directory::new();
+        let paths = super::HostFirewallPaths::under(&directory.0);
+        let folder = paths.server_policy_path().parent().expect("policy folder");
+        fs::create_dir_all(folder).expect("create private fixture");
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).expect("hide policy");
+        let direct_read = super::read_policy_file(paths.server_policy_path());
+        let _override = super::HostFirewallPathsTestOverride::install(&paths);
+        let start = super::set_mesh_listener(Some(32_001));
+        let stop = super::set_mesh_listener(None);
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).expect("restore fixture");
+
+        assert!(matches!(
+            direct_read,
+            Err(PolicyError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        assert!(start.expect("rootless start").is_none());
+        assert!(stop.expect("rootless stop").is_none());
+    }
 
     /// A missing policy folder is created 0700, so an agent-first host's `/var/lib/infraternal` is private (J755 P3-3).
     ///

@@ -7,6 +7,9 @@ use std::{io::Read, path::PathBuf, time::Instant};
 
 #[path = "bootstrap_browser_tests.rs"]
 mod browser;
+/// Exercise the CLI against the real enrollment and SSH fixture.
+#[path = "bootstrap_direct_walk.rs"]
+mod direct_walk;
 #[path = "bootstrap_instant_tests.rs"]
 mod instant;
 static FULLY_JOINED: Mutex<Option<Instant>> = Mutex::new(None);
@@ -96,6 +99,15 @@ struct FixturePayloads {
     session: Option<PathBuf>,
 }
 impl infraternal_plugin_ssh::install::PayloadSource for FixturePayloads {
+    /// This stub's programs are fixtures with no release signature.
+    fn trust(
+        &self,
+    ) -> infraternal_plugin_ssh::transport::Operation<
+        '_,
+        infraternal_plugin_ssh::release_check::HostTrust,
+    > {
+        Box::pin(async { Ok(infraternal_plugin_ssh::release_check::HostTrust::Unsigned) })
+    }
     fn get(
         &self,
         architecture: infraternal_plugin_ssh::probe::Architecture,
@@ -1485,6 +1497,29 @@ async fn breakit2_live_ssh_install_join_and_terminal() {
         },
     )
     .with_payload_source(fixture_payload_source(binaries, session_image));
+    if let Some(cli) = std::env::var_os("BREAKIT2_DIRECT_CLI") {
+        let port = 4930;
+        let app = http.merge(crate::bootstrap_api::router(&auth, runner));
+        let server = tokio::spawn(
+            axum_server::bind(std::net::SocketAddr::new(controller_ip, port))
+                .acceptor(enrollment_acceptor(http_tls))
+                .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>()),
+        );
+        let origin = format!("https://{server_name}:{port}");
+        direct_walk::run(
+            &f.pool,
+            &scratch,
+            &cli,
+            &origin,
+            &address,
+            test_https_root.path(),
+        )
+        .await;
+        server.abort();
+        let _ = server.await;
+        drop(listeners);
+        return;
+    }
     let prepared = Instant::now();
     runner.prepare_payloads().await;
     println!(

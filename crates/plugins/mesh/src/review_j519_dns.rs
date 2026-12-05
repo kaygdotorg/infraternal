@@ -38,7 +38,7 @@ fn review_j519_restart_cleanup_removes_owned_file() {
     install_nix_profile_tool("resolvectl");
     let mut integration = DnsIntegration::default();
     integration
-        .configure("infraternal0", &records(), 0)
+        .configure("infraternal0", &records(), 0, false)
         .expect("a fresh process should select its current resolver");
     assert!(
         !path.exists(),
@@ -75,7 +75,7 @@ fn review_j519_missing_tools_are_reported() {
     std::os::unix::fs::symlink("/nonexistent", HOSTS_PATH).expect("unsafe hosts file");
     let mut integration = DnsIntegration::default();
     let error = integration
-        .configure("infraternal0", &records(), 0)
+        .configure("infraternal0", &records(), 0, false)
         .expect_err("missing resolver tools must not silently disable host mesh DNS");
     let message = error.to_string();
     assert!(message.contains("resolvectl"));
@@ -87,13 +87,13 @@ fn review_j519_missing_tools_are_reported() {
         "a failed setup is not a cached install"
     );
     integration
-        .configure("infraternal0", &records(), 0)
+        .configure("infraternal0", &records(), 0, false)
         .expect_err("the next identical snapshot must retry and report missing tools");
 
     fs::remove_file(HOSTS_PATH).expect("remove the unsafe hosts file");
     install_nix_profile_tool("resolvectl");
     integration
-        .configure("infraternal0", &records(), 0)
+        .configure("infraternal0", &records(), 0, false)
         .expect("a later Nix-provided resolver must satisfy the same snapshot");
     assert!(
         matches!(
@@ -120,7 +120,7 @@ fn review_j1155_hosts_fallback_lists_and_clears_names() {
     fs::write(HOSTS_PATH, seed).expect("seed hosts");
     let mut integration = DnsIntegration::default();
     integration
-        .configure("infraternal0", &named, 0)
+        .configure("infraternal0", &named, 0, false)
         .expect("hosts fallback");
     let written = fs::read_to_string(HOSTS_PATH).expect("hosts");
     assert!(written.starts_with(seed), "{written}");
@@ -130,7 +130,7 @@ fn review_j1155_hosts_fallback_lists_and_clears_names() {
     );
     assert_eq!(integration.state().mode, "hosts");
     integration
-        .configure("infraternal0", &named, 0)
+        .configure("infraternal0", &named, 0, false)
         .expect("unchanged snapshot");
     assert_eq!(fs::read_to_string(HOSTS_PATH).expect("hosts"), written);
     // A new process finds the block without any in-memory record and still removes it.
@@ -168,7 +168,7 @@ fn review_j519_nix_profile_tool_is_discovered() {
 
     let mut integration = DnsIntegration::default();
     integration
-        .configure("infraternal0", &records(), 0)
+        .configure("infraternal0", &records(), 0, false)
         .expect("configure through the Nix profile resolver");
     assert_eq!(
         integration.linux.as_ref().map(|install| install.mode),
@@ -211,7 +211,7 @@ fn review_j529_failed_cleanup_does_not_cache_previous_success() {
         Records::from_config(&changed_config).expect("resolver fixture setup or inspection");
     let mut integration = DnsIntegration::default();
     integration
-        .configure("infraternal0", &original, 0)
+        .configure("infraternal0", &original, 0, false)
         .expect("resolver fixture setup or inspection");
     assert!(matches!(
         integration.linux.as_ref().map(|install| install.mode),
@@ -219,13 +219,13 @@ fn review_j529_failed_cleanup_does_not_cache_previous_success() {
     ));
     fs::write(&nmcli, "#!/bin/sh\nexit 1\n").expect("resolver fixture setup or inspection");
     integration
-        .configure("infraternal0", &changed, 0)
+        .configure("infraternal0", &changed, 0, false)
         .expect_err("the changed snapshot's cleanup reload fails");
     let path = Path::new(NETWORKMANAGER_DNSMASQ_DIRECTORY).join(NETWORKMANAGER_MESH_DNS_FILE);
     let contents = fs::read_to_string(&path).expect("resolver fixture setup or inspection");
     println!("J529_FILE_AFTER_FAILED_CLEANUP={contents:?}");
     assert_eq!(contents, format!("{NETWORKMANAGER_MESH_DNS_MARKER}\n"));
-    integration.configure("infraternal0", &original, 0).expect_err("returning to the old snapshot must retry the failed cleanup, not return cached success for the now-empty file");
+    integration.configure("infraternal0", &original, 0, false).expect_err("returning to the old snapshot must retry the failed cleanup, not return cached success for the now-empty file");
 }
 
 /// Changed or deleted forwarding files must be rebuilt even for an identical snapshot.
@@ -239,14 +239,14 @@ fn review_j485c_changed_file_invalidates_success() {
     let records = records();
     let mut integration = DnsIntegration::default();
     integration
-        .configure("infraternal0", &records, 0)
+        .configure("infraternal0", &records, 0, false)
         .expect("resolver fixture setup or inspection");
     let path = Path::new(NETWORKMANAGER_DNSMASQ_DIRECTORY).join(NETWORKMANAGER_MESH_DNS_FILE);
     let expected = fs::read_to_string(&path).expect("resolver fixture setup or inspection");
     fs::write(&path, format!("{NETWORKMANAGER_MESH_DNS_MARKER}\n"))
         .expect("resolver fixture setup or inspection");
     integration
-        .configure("infraternal0", &records, 0)
+        .configure("infraternal0", &records, 0, false)
         .expect("resolver fixture setup or inspection");
     assert_eq!(
         fs::read_to_string(&path).expect("resolver fixture setup or inspection"),
@@ -254,14 +254,18 @@ fn review_j485c_changed_file_invalidates_success() {
     );
     fs::remove_file(&path).expect("resolver fixture setup or inspection");
     integration
-        .configure("infraternal0", &records, 0)
+        .configure("infraternal0", &records, 0, false)
         .expect("resolver fixture setup or inspection");
     assert_eq!(
         fs::read_to_string(&path).expect("resolver fixture setup or inspection"),
         expected
     );
     fs::write(&path, "# unrelated\n").expect("resolver fixture setup or inspection");
-    assert!(integration.configure("infraternal0", &records, 0).is_err());
+    assert!(
+        integration
+            .configure("infraternal0", &records, 0, false)
+            .is_err()
+    );
     assert_eq!(
         fs::read_to_string(&path).expect("resolver fixture setup or inspection"),
         "# unrelated\n"

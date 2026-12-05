@@ -94,7 +94,16 @@ fn pending(phase: Phase) -> Pending {
         started: 1,
         reason: None,
         undo_attempts: 0,
+        forward_audit: None,
         sessions: Vec::new(),
+    }
+}
+
+/// One independent admission on a test audit row.
+fn test_audit(row: i64) -> RestartAudit {
+    RestartAudit {
+        row,
+        admission: uuid::Uuid::new_v4().simple().to_string(),
     }
 }
 
@@ -144,21 +153,382 @@ fn the_previous_release_is_kept_whole_with_its_digest() {
     let switch = install(Confirmed::for_test(B, &data.updates(), IMAGE), IMAGE).unwrap();
     let running = data.0.join("running");
     write_file(&running, &vec![7; 200_000]);
-    let sha = switch
-        .save_previous(&File::open(&running).unwrap(), IMAGE)
+    let prepared = switch
+        .prepare_previous(&File::open(&running).unwrap(), IMAGE, None)
         .unwrap();
-    assert_eq!(sha, apply_digest(&vec![7; 200_000]));
+    assert_eq!(prepared.sha256, apply_digest(&vec![7; 200_000]));
+    assert_eq!(std::fs::read(previous.join("stale")).unwrap(), b"old");
+    write_file(&prepared.database_copy(), b"database backup");
+    switch.publish_previous(prepared).unwrap();
     assert_eq!(
         std::fs::read(previous.join(IMAGE)).unwrap(),
         vec![7; 200_000]
     );
     assert!(!previous.join("stale").exists());
-    assert_eq!(switch.database_copy(), previous.join(DATABASE));
+    assert_eq!(
+        std::fs::read(previous.join(DATABASE)).unwrap(),
+        b"database backup"
+    );
     switch.begin(&pending(Phase::Switching)).unwrap();
     assert_eq!(
         read_pending(&data.updates()),
         Some(pending(Phase::Switching))
     );
+}
+
+/// A marker write failure, refused handoff, or process loss before exec keeps the old copy.
+#[test]
+fn an_unaccepted_forward_switch_keeps_the_last_rollback_copy() {
+    for boundary in [
+        "marker write",
+        "refused handoff",
+        "before marker",
+        "after marker",
+    ] {
+        let data = Data::new();
+        let updates = data.updates();
+        let previous = updates.join("previous");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&previous)
+            .unwrap();
+        write_file(&previous.join(IMAGE), b"old image");
+        write_file(&previous.join(DATABASE), b"old database");
+        {
+            let lock = Locked::open(&updates).unwrap();
+            write_from(&lock, "edge-20261114T000001Z", Path::new("/opt/old")).unwrap();
+        }
+        let old = rollback_plan(&data.0, A, IMAGE).unwrap();
+        data.stage(b"image-b");
+        let switch = install(Confirmed::for_test(B, &updates, IMAGE), IMAGE).unwrap();
+        let prepared = switch
+            .prepare_previous(&File::open(previous.join(IMAGE)).unwrap(), IMAGE, None)
+            .unwrap();
+        write_file(&prepared.database_copy(), b"new database");
+        switch.publish_previous(prepared).unwrap();
+        if boundary == "marker write" {
+            std::os::unix::fs::symlink(Path::new("releases").join(B), updates.join("current"))
+                .unwrap();
+            std::fs::create_dir(updates.join("pending.json.tmp")).unwrap();
+            assert!(switch.begin(&pending(Phase::Switching)).is_err());
+            switch.abandon(A, "failed marker").unwrap();
+        } else if boundary == "refused handoff" {
+            switch.begin(&pending(Phase::Switching)).unwrap();
+            switch.abandon(A, "refused").unwrap();
+        } else {
+            if boundary == "after marker" {
+                switch.begin(&pending(Phase::Switching)).unwrap();
+            }
+            drop(switch);
+            resume(&data.0, A, || Ok("aa".repeat(32))).unwrap();
+        }
+        Locked::open(&updates).unwrap().sweep().unwrap();
+        assert_eq!(rollback_plan(&data.0, A, IMAGE), Some(old), "{boundary}");
+        assert_eq!(
+            std::fs::read(previous.join(DATABASE)).unwrap(),
+            b"old database"
+        );
+    }
+}
+
+/// Simulate interruption between durable journal publication and each backup rename.
+#[test]
+fn unmarked_handoff_recovers_during_each_backup_rename() {
+    for had_previous in [true, false] {
+        for step in 0..=2 {
+            let data = Data::new();
+            let updates = data.updates();
+            let previous = updates.join("previous");
+            let held = updates.join(HELD_PREVIOUS);
+            {
+                let lock = Locked::open(&updates).unwrap();
+                if had_previous {
+                    std::fs::create_dir(&previous).unwrap();
+                    write_file(&previous.join(DATABASE), b"old copy");
+                }
+                write_private_marker(
+                    &lock,
+                    HANDOFF,
+                    &PreviousHandoff {
+                        to_version: B.into(),
+                        had_previous,
+                    },
+                    "fixture marker",
+                )
+                .unwrap();
+                if had_previous && step >= 1 {
+                    std::fs::rename(&previous, &held).unwrap();
+                    lock.sync().unwrap();
+                }
+                if step == 2 {
+                    std::fs::create_dir(&previous).unwrap();
+                    write_file(&previous.join(DATABASE), b"uncommitted copy");
+                    lock.sync().unwrap();
+                }
+            }
+            assert_eq!(
+                resume(&data.0, A, || panic!("no update marker")),
+                Ok(Resume::Idle)
+            );
+            assert_eq!(previous.exists(), had_previous, "step {step}");
+            if had_previous {
+                assert_eq!(std::fs::read(previous.join(DATABASE)).unwrap(), b"old copy");
+            }
+            assert!(!held.exists());
+            assert!(!updates.join(HANDOFF).exists());
+        }
+    }
+}
+
+/// A healthy commit can replay before the boot pointer, outcome, or backup cleanup is saved.
+#[test]
+fn committed_handoff_recovers_before_clearing_marker() {
+    for (pointer_saved, outcome_saved, already_recovered_copy) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let data = Data::new();
+        let updates = data.updates();
+        let previous = updates.join("previous");
+        std::fs::create_dir(&previous).unwrap();
+        write_file(&previous.join(IMAGE), b"old image");
+        data.stage(b"image-b");
+        let switch = install(Confirmed::for_test(B, &updates, IMAGE), IMAGE).unwrap();
+        let prepared = switch
+            .prepare_previous(&File::open(previous.join(IMAGE)).unwrap(), IMAGE, None)
+            .unwrap();
+        write_file(&prepared.database_copy(), b"new database");
+        switch.publish_previous(prepared).unwrap();
+        let mut trial = pending(Phase::Commit);
+        trial.forward_audit = Some(test_audit(41));
+        switch.begin(&trial).unwrap();
+        drop(switch);
+        {
+            let lock = Locked::open(&updates).unwrap();
+            if pointer_saved {
+                point_current(&lock, B).unwrap();
+            }
+            if outcome_saved {
+                let mut state = status_of(&updates, B);
+                state.applied = Some(record(B, APPLIED, None));
+                lock.write_state(&state).unwrap();
+            }
+            if already_recovered_copy {
+                recover_previous(&lock, Some(B)).unwrap();
+            }
+        }
+        assert_eq!(
+            resume(&data.0, B, || Ok("bb".repeat(32))),
+            Ok(Resume::ForwardSettled {
+                pending: trial,
+                outcome: APPLIED,
+            })
+        );
+        assert_eq!(
+            std::fs::read(previous.join(DATABASE)).unwrap(),
+            b"new database"
+        );
+        assert_eq!(
+            std::fs::read_link(updates.join("current")).unwrap(),
+            Path::new("releases").join(B)
+        );
+        assert_eq!(data.state().applied.unwrap().outcome, APPLIED);
+        assert!(!updates.join(HELD_PREVIOUS).exists());
+        let receipt = forward_receipts(&data.0).pop().unwrap();
+        assert_eq!(receipt.outcome, ForwardOutcome::Applied);
+        acknowledge_forward_receipt(&data.0, &receipt).unwrap();
+        assert!(!updates.join(PENDING).exists());
+    }
+}
+
+/// An interrupted audit write leaves the committed result available at the next start.
+#[test]
+fn a_manual_update_result_survives_a_second_restart() {
+    let data = Data::new();
+    let updates = data.updates();
+    std::fs::create_dir_all(updates.join("releases").join(B)).unwrap();
+    let mut trial = pending(Phase::Trial);
+    trial.forward_audit = Some(test_audit(41));
+    {
+        let lock = Locked::open(&updates).unwrap();
+        write_pending(&lock, &trial).unwrap();
+    }
+    commit(&data.0, &trial).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            resume(&data.0, B, || panic!("the switch already finished")),
+            Ok(Resume::Idle)
+        );
+        assert_eq!(
+            forward_receipts(&data.0).len(),
+            1,
+            "startup lost the audit result"
+        );
+    }
+    let receipt = forward_receipts(&data.0).pop().unwrap();
+    assert_eq!(receipt.audit.row, 41);
+    assert_eq!(receipt.version, B);
+    let other = ForwardReceipt {
+        audit: test_audit(42),
+        version: B.into(),
+        outcome: ForwardOutcome::Applied,
+    };
+    acknowledge_forward_receipt(&data.0, &other).unwrap();
+    assert_eq!(
+        forward_receipts(&data.0).as_slice(),
+        std::slice::from_ref(&receipt)
+    );
+    acknowledge_forward_receipt(&data.0, &receipt).unwrap();
+    assert_eq!(
+        resume(&data.0, B, || panic!("acknowledged")),
+        Ok(Resume::Idle)
+    );
+}
+
+/// An unacknowledged audit result never looks like a switch still in flight.
+#[test]
+fn a_terminal_receipt_allows_another_update_and_rollback() {
+    let data = Data::new();
+    let updates = data.updates();
+    let releases = updates.join("releases");
+    private_folder(&releases).unwrap();
+    private_folder(&releases.join(B)).unwrap();
+    let previous = updates.join("previous");
+    std::fs::create_dir(&previous).unwrap();
+    write_file(&previous.join(IMAGE), b"image-a");
+    write_file(&previous.join(DATABASE), b"the previous database");
+    let mut trial = pending(Phase::Trial);
+    trial.forward_audit = Some(test_audit(41));
+    {
+        let lock = Locked::open(&updates).unwrap();
+        write_from(&lock, A, &trial.from_path).unwrap();
+        write_pending(&lock, &trial).unwrap();
+    }
+    commit(&data.0, &trial).unwrap();
+    assert_eq!(
+        (
+            in_flight(&data.0),
+            rollback_plan(&data.0, B, IMAGE).map(|plan| plan.to_version)
+        ),
+        (false, Some(A.into())),
+        "the receipt must leave apply and rollback available before SQLite acknowledges it"
+    );
+    let undo = begin_manual_rollback(&data.0, IMAGE, B, &trial.to_sha256, |_, _| Ok(())).unwrap();
+    assert_eq!(undo.sha256, apply_digest(b"image-a"));
+    assert_eq!(forward_receipts(&data.0).len(), 1);
+}
+
+/// A completely separate switch can save its own receipt while the first awaits SQLite.
+#[test]
+fn a_later_switch_keeps_both_unacknowledged_receipts() {
+    let data = Data::new();
+    let updates = data.updates();
+    for (audit_id, version) in [(41, B), (42, "edge-20261115T000003Z")] {
+        std::fs::create_dir_all(updates.join("releases").join(version)).unwrap();
+        let mut trial = pending(Phase::Trial);
+        trial.to_version = version.into();
+        trial.forward_audit = Some(test_audit(audit_id));
+        {
+            let lock = Locked::open(&updates).unwrap();
+            write_pending(&lock, &trial).unwrap();
+        }
+        commit(&data.0, &trial).unwrap();
+    }
+    let mut receipts = forward_receipts(&data.0);
+    receipts.sort_by_key(|receipt| receipt.audit.row);
+    let identities: Vec<_> = receipts.iter().map(|receipt| receipt.audit.row).collect();
+    assert_eq!(identities, [41, 42]);
+    acknowledge_forward_receipt(&data.0, &receipts[0]).unwrap();
+    assert_eq!(forward_receipts(&data.0), [receipts.pop().unwrap()]);
+}
+
+/// A restored database may reuse an audit row ID for the same release.
+#[test]
+fn an_old_receipt_cannot_skip_a_new_trial_after_database_restore() {
+    let data = Data::new();
+    let updates = data.updates();
+    std::fs::create_dir_all(updates.join("releases").join(B)).unwrap();
+    let mut first = pending(Phase::Trial);
+    first.forward_audit = Some(test_audit(41));
+    {
+        let lock = Locked::open(&updates).unwrap();
+        write_pending(&lock, &first).unwrap();
+    }
+    commit(&data.0, &first).unwrap();
+    let mut second = pending(Phase::Switching);
+    second.forward_audit = Some(test_audit(41));
+    second.started += 1;
+    {
+        let lock = Locked::open(&updates).unwrap();
+        write_pending(&lock, &second).unwrap();
+    }
+    second.phase = Phase::Trial;
+    assert_eq!(
+        resume(&data.0, B, || Ok("bb".repeat(32))),
+        Ok(Resume::Trial(second))
+    );
+}
+
+/// Startup can finish removing the active marker after the terminal receipt is already safe.
+#[test]
+fn restart_finishes_cleanup_without_replaying_the_switch() {
+    for (phase, outcome, running) in [
+        (Phase::Commit, ForwardOutcome::Applied, B),
+        (Phase::Rollback, ForwardOutcome::Undone, A),
+    ] {
+        let data = Data::new();
+        let updates = data.updates();
+        let mut trial = pending(phase);
+        trial.forward_audit = Some(test_audit(41));
+        let receipt = ForwardReceipt {
+            audit: trial.forward_audit.clone().unwrap(),
+            version: B.into(),
+            outcome,
+        };
+        {
+            let lock = Locked::open(&updates).unwrap();
+            write_pending(&lock, &trial).unwrap();
+            point_current(&lock, running).unwrap();
+            let name = forward_receipt_name(&receipt.audit).unwrap();
+            write_private_marker(&lock, &name, &receipt, "test receipt").unwrap();
+        }
+        assert!(acknowledge_forward_receipt(&data.0, &receipt).is_err());
+        assert_eq!(
+            resume(&data.0, running, || panic!(
+                "the terminal receipt proves the switch finished"
+            )),
+            Ok(Resume::ForwardSettled {
+                pending: trial,
+                outcome: outcome.as_str(),
+            })
+        );
+        assert!(!in_flight(&data.0));
+        assert_eq!(
+            forward_receipts(&data.0).as_slice(),
+            std::slice::from_ref(&receipt)
+        );
+        acknowledge_forward_receipt(&data.0, &receipt).unwrap();
+    }
+}
+
+/// A failed restart also leaves a terminal result and never replays rollback after settlement.
+#[test]
+fn a_failed_manual_update_result_survives_a_second_restart() {
+    let data = Data::new();
+    let mut switching = pending(Phase::Switching);
+    switching.forward_audit = Some(test_audit(41));
+    {
+        let lock = Locked::open(&data.updates()).unwrap();
+        write_pending(&lock, &switching).unwrap();
+    }
+    resume(&data.0, A, || Ok("aa".repeat(32))).unwrap();
+    resume(&data.0, A, || panic!("already settled")).unwrap();
+    let receipt = forward_receipts(&data.0).pop().unwrap();
+    assert_eq!(receipt.outcome, ForwardOutcome::Undone);
+    acknowledge_forward_receipt(&data.0, &receipt).unwrap();
+    assert_eq!(forward_receipts(&data.0), []);
 }
 
 /// Without a marker a start is idle and never hashes its own image.
@@ -168,6 +538,43 @@ fn a_normal_start_is_idle_and_hashes_nothing() {
     assert_eq!(
         resume(&data.0, A, || panic!("no marker, no hashing")),
         Ok(Resume::Idle)
+    );
+}
+
+/// Startup waits for the updater to release the folder before repairing the CLI.
+#[tokio::test]
+async fn cli_repair_waits_for_the_startup_update_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let data = Data::new();
+    let updates = data.updates();
+    let release = updates.join("releases").join(B);
+    std::fs::create_dir_all(&release).unwrap();
+    let image = release.join(IMAGE);
+    write_file(&image, b"running release");
+    let lock = Locked::open(&updates).unwrap();
+    point_current(&lock, B).unwrap();
+    let published = std::sync::Arc::new(AtomicBool::new(false));
+    let publish = {
+        let published = published.clone();
+        move || published.store(true, Ordering::Relaxed)
+    };
+    let repair = with_running_boot_image(&data.0, B, IMAGE, &image, publish);
+    tokio::pin!(repair);
+    let completed_while_locked = tokio::select! {
+        biased;
+        result = &mut repair => {
+            result.unwrap();
+            true
+        },
+        () = tokio::task::yield_now() => false,
+    };
+    drop(lock);
+    if !completed_while_locked {
+        repair.await.unwrap();
+    }
+    assert_eq!(
+        (completed_while_locked, published.load(Ordering::Relaxed)),
+        (false, true)
     );
 }
 
@@ -383,8 +790,9 @@ fn a_marker_from_another_binary_is_dropped() {
     );
 }
 
-/// A commit points `current` at B, drops other installs, keeps `previous/`, removes
-/// the marker and unpauses B; a marker changed under it refuses the commit.
+/// A commit points `current` at B, retains recent releases and the undo target (#580),
+/// keeps `previous/`, removes the marker and unpauses B; a marker changed under it
+/// refuses the commit.
 #[test]
 fn commit_moves_the_boot_pointer_only_for_the_running_trial() {
     let data = Data::new();
@@ -415,7 +823,8 @@ fn commit_moves_the_boot_pointer_only_for_the_running_trial() {
         std::fs::read_link(data.updates().join("current")).unwrap(),
         Path::new("releases").join(B)
     );
-    assert!(!data.updates().join("releases").join(A).exists());
+    // A is both within the newest 3 releases and the D295 undo target, so it stays (#580).
+    assert!(data.updates().join("releases").join(A).exists());
     assert!(data.updates().join("previous").exists());
     assert!(!data.updates().join(PENDING).exists());
     let state = data.state();
@@ -696,7 +1105,7 @@ fn a_manual_rollback_goes_through_the_same_undo_as_a_failed_trial() {
         None,
         "the kept version is the running one"
     );
-    let undo = begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32)).unwrap();
+    let undo = begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32), |_, _| Ok(())).unwrap();
     assert_eq!(undo.path, Path::new("/opt/a/infraternal"));
     assert_eq!(undo.sha256, apply_digest(b"image-a"));
     assert!(in_flight(&data.0));
@@ -730,12 +1139,36 @@ fn a_manual_rollback_goes_through_the_same_undo_as_a_failed_trial() {
     );
 }
 
+/// Lost authority during rollback preparation leaves the boot pointer and marker alone.
+#[test]
+fn manual_rollback_rechecks_after_preparing_the_release() {
+    let data = Data::new();
+    committed(&data);
+    let mut checks = 0;
+    let undo = begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32), |previous, _| {
+        assert_eq!(previous, A);
+        checks += 1;
+        if checks == 1 {
+            Ok(())
+        } else {
+            Err("not permitted")
+        }
+    });
+    assert_eq!(undo, Err("not permitted"));
+    assert_eq!(checks, 2);
+    assert!(!in_flight(&data.0));
+    assert_eq!(
+        std::fs::read_link(data.updates().join("current")).unwrap(),
+        Path::new("releases").join(B)
+    );
+}
+
 /// A refused exec puts everything back: no marker, the boot pointer on the running version, the database untouched.
 #[test]
 fn a_refused_manual_rollback_leaves_the_running_release_in_place() {
     let data = Data::new();
     committed(&data);
-    begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32)).unwrap();
+    begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32), |_, _| Ok(())).unwrap();
     cancel_manual_rollback(&data.0, B).unwrap();
     assert!(!in_flight(&data.0));
     assert_eq!(
@@ -753,7 +1186,7 @@ fn a_refused_manual_rollback_leaves_the_running_release_in_place() {
 fn there_is_nothing_to_roll_back_to_without_a_kept_release() {
     let data = Data::new();
     assert_eq!(rollback_plan(&data.0, B, IMAGE), None);
-    assert!(begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32)).is_err());
+    assert!(begin_manual_rollback(&data.0, IMAGE, B, &"bb".repeat(32), |_, _| Ok(())).is_err());
     assert!(!in_flight(&data.0));
     committed(&data);
     std::fs::remove_file(data.updates().join("previous").join(FROM)).unwrap();

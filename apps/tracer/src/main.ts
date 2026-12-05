@@ -15,7 +15,7 @@ import { installAutoScrollbars } from "../../../packages/ui/src/scrollbars";
 import { applyFontVars, loadFont } from "../../../packages/ui/src/fonts";
 import { applyStoredUiSize } from "../../../packages/ui/src/ui-scale";
 import { initialFont } from "./font-preference";
-import { mountOnboarding } from "./onboarding";
+import { mountNativeSignIn, mountOnboarding } from "./onboarding";
 import { BRAND_MARK } from "./auth-marks";
 import { loading } from "../../../packages/ui/src/countup";
 import { releaseAuthScheme, useAuthScheme } from "./auth-scheme";
@@ -27,6 +27,12 @@ import { loadPhoneContext } from "./canvas/toolbar/phone-context-loader";
 // Ghostty and its WASM are fetched only once an authenticated user reaches the terminal.
 import type { TerminalClient } from "./terminal";
 import { predictiveEchoEnabled } from "./host-echo-signal";
+
+/** Scoped action links open a complete review document, including from an already open tab. */
+const ACTION_APPROVAL_LINK = /^#(?:action-approval|people-request)=([A-Za-z0-9_-]{43})$/;
+window.addEventListener("hashchange", () => {
+  if (ACTION_APPROVAL_LINK.test(location.hash)) location.reload();
+});
 
 declare global {
   interface Window {
@@ -185,6 +191,15 @@ async function start(): Promise<void> {
     loadFont(font),
     new Promise<void>((resolve) => window.setTimeout(resolve, 800)),
   ]).catch(() => undefined);
+  const nativeSignIn = /^#native-sign-in=([A-Za-z0-9_-]{43})$/.exec(location.hash);
+  if (nativeSignIn) {
+    await fontsReady;
+    installTooltips();
+    authLight();
+    mountNativeSignIn(app, nativeSignIn[1]!);
+    scheduleBackdrop();
+    return;
+  }
   if (location.hash.startsWith("#invite=")) {
     try {
       const { mountInvitedPerson } = await onDemand(() => import("./onboarding-invite.on-demand"));
@@ -203,14 +218,17 @@ async function start(): Promise<void> {
     }
     return;
   }
-  if (location.hash.startsWith("#people-request=")) {
+  const actionLink = ACTION_APPROVAL_LINK.exec(location.hash);
+  if (actionLink?.[1]) {
+    const request = actionLink[1];
+    history.replaceState(history.state, "", location.pathname + location.search);
     try {
-      const { mountPeopleCommand } = await onDemand(() => import("./people-command.on-demand"));
+      const { mountActionApproval } = await onDemand(() => import("./people-command.on-demand"));
       await fontsReady;
       installTooltips();
       authLight();
       scheduleBackdrop();
-      await mountPeopleCommand(app, location.hash.slice(16));
+      await mountActionApproval(app, request);
     } catch (error: unknown) {
       renderAuthFailure(error);
     }

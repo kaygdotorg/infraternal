@@ -13,25 +13,59 @@ pub mod auth;
 /// Opaque vault IDs, AES-256-GCM encrypted file envelopes, and client download verification.
 pub mod envelope;
 /// KDBX 4.1 vault encoding, item version history, external-change markers, and one-click restore.
+#[cfg(feature = "host")]
 pub mod kdbx;
+/// Operating-system random bytes for keys, salts and nonces.
+pub(crate) mod os_random;
 /// Static plugin descriptor, node-role agent implementation, and CLI action metadata.
+#[cfg(feature = "host")]
 pub mod plugin;
+/// Canonical device approval proof for credential proxy grants.
+#[cfg(feature = "credential-proxy")]
+pub mod proxy_approval;
+/// Reviewed HTTPS delivery and local acknowledgements for the credential proxy.
+#[cfg(feature = "credential-proxy")]
+pub mod proxy_http;
+/// Keeps the credential proxy bound to its assigned Linux mesh node.
+#[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+pub mod proxy_node;
+/// Live grant and short-lived program credential checks for the credential proxy.
+#[cfg(feature = "credential-proxy")]
+pub mod proxy_policy;
+/// Checked upstream reply buffering and credential echo detection.
+#[cfg(feature = "credential-proxy")]
+pub mod proxy_reply;
+/// Runs approved credential proxy requests and records their use.
+#[cfg(feature = "credential-proxy")]
+pub mod proxy_service;
+/// Authenticates the proxy TLS key pinned by the approved grant.
+#[cfg(feature = "credential-proxy")]
+pub mod proxy_tls;
+/// Private, local KDBX vault for keys used by the credential proxy.
+#[cfg(feature = "credential-proxy")]
+pub mod proxy_vault;
 /// Ciphertext-only persistent storage for explicit Secrets nodes, with conditional writes and backup/restore.
+#[cfg(feature = "host")]
 pub mod store;
 /// Snapshot-isolated 64 KiB binary stream transfers for Secrets vaults.
+#[cfg(feature = "host")]
 pub mod stream;
 /// Writers that skip the vault checks, for tests only.
 #[cfg(feature = "test-support")]
 pub mod test_support;
-/// Personal vault unlock via passkey PRF, recovery words, and trusted-device approval fallback.
+/// Personal vault unlock via passkey PRF, the recovery key and QR unlock.
 pub mod unlock;
+/// Account-encrypted workspace sync shared by clients and the coordinator.
+pub mod workspace;
 
 pub use auth::{TransferAction, TransferAuthError, TransferAuthority, TransferGrant};
 pub use envelope::{
     ENVELOPE_VERSION_V1, EnvelopeError, MAX_VAULT_CIPHERTEXT_BYTES, VaultEnvelope, VaultId,
     VaultKey, account_key_binding, validate_envelope_structure, verify_and_open_vault_envelope,
 };
+#[cfg(feature = "host")]
 pub use plugin::{DESCRIPTOR, ID, SecretsAgentPlugin, cli_plugin};
+#[cfg(feature = "host")]
 pub use store::{
     BackupBundle, RestoreReport, SecretsNodeStore, StorageError, VaultHead, WriteReceipt,
 };

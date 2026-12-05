@@ -37,14 +37,33 @@ pub use match_words::{MATCH_WORD_COUNT, device_match_words, match_words, stored_
 
 /// The scopes every sign-in asks for.
 pub const SCOPES: [&str; 3] = ["hosts:read", "sessions:read", "status:read"];
+/// A key may read the browser admin window and submit a passkey approval request for a change.
+pub const ADMIN_WINDOW_SCOPE: &str = "security:admin-window";
 /// Scopes a caller may add on top of [`SCOPES`] when it asks explicitly.
-pub const ADDITIONAL_SCOPES: [&str; 5] = [
+///
+/// `access:read` covers rule details and review.
+/// `settings:*` covers the server's update actions and `mesh:*` the publish node actions (D371,
+/// #686); `people:*` covers the People commands (#643); `keys:*` lists and revokes the caller's own
+/// API keys (#741). A passkey tap approves the exact list, and a key's person still needs the
+/// grant: a scope never gives anyone more than they hold.
+pub const ADDITIONAL_SCOPES: [&str; 14] = [
     "hosts:write",
+    "access:read",
     "terminal:connect",
     "actions:dry-run",
     "people:read",
     "people:write",
+    "keys:read",
+    "keys:write",
+    "settings:read",
+    "settings:write",
+    "mesh:read",
+    "mesh:write",
+    CREDENTIAL_PROXY_SCOPE,
+    ADMIN_WINDOW_SCOPE,
 ];
+/// Scope for requesting proxy management changes through a signed-in CLI.
+pub const CREDENTIAL_PROXY_SCOPE: &str = "secrets:proxy";
 /// How long the server keeps one approval, in seconds (the server's `APPROVAL_LIFETIME`).
 pub const APPROVAL_LIFETIME_SECONDS: u64 = 10 * 60;
 /// Length of a server-made poll token or API key (43 base64url characters, 256 bits).

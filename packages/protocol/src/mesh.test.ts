@@ -71,12 +71,15 @@ async function nextTurn(): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
 
+/** A made-up remote host identity; enrolling a mesh key always names one. */
+const HOST = "00000000-0000-4000-8000-000000000001";
+
 test("Mesh actions map to their typed action IDs and JSON inputs", async () => {
   const transport = new RecordingTransport();
   const client = new MeshClient(transport);
 
   await client.list({ tag: "prod" });
-  await client.enrollNode({ name: "db-1", public_key: new Array(32).fill(1) });
+  await client.enrollNode({ name: "db-1", public_key: new Array(32).fill(1), host_id: HOST });
   await client.observeNode({ node_id: 1, last_rtt_us: 1234 });
   await client.renameNode({ node_id: 1, name: "db-2" });
   await client.deleteNode(1);
@@ -92,14 +95,14 @@ test("Mesh actions map to their typed action IDs and JSON inputs", async () => {
     both_ways: false,
   });
   await client.moveGrant({ name: "web", side: "to", endpoint: { Tag: "frontend" } });
-  await client.deleteGrant("web");
+  await client.deleteGrant("web", "fixture-review");
   await client.renameGrant("web", "web-prod");
   await client.defineRole({ name: "prod-grants", actions: ["mesh.manage_grants"], scopes: ["prod"] });
   await client.assignRole({ user_id: "user-1", role: "prod-grants" });
 
   expect(transport.calls).toEqual([
     { action: "mesh.list", input: { tag: "prod" } },
-    { action: "mesh.node.enroll", input: { name: "db-1", public_key: new Array(32).fill(1) } },
+    { action: "mesh.node.enroll", input: { name: "db-1", public_key: new Array(32).fill(1), host_id: HOST } },
     { action: "mesh.node.observe", input: { node_id: 1, last_rtt_us: 1234 } },
     { action: "mesh.node.rename", input: { node_id: 1, name: "db-2" } },
     { action: "mesh.node.delete", input: { node_id: 1 } },
@@ -113,7 +116,7 @@ test("Mesh actions map to their typed action IDs and JSON inputs", async () => {
       input: { name: "web", from: { Tag: "prod" }, to: { Node: 1 }, both_ways: false },
     },
     { action: "mesh.grant.move", input: { name: "web", side: "to", endpoint: { Tag: "frontend" } } },
-    { action: "mesh.grant.delete", input: { name: "web" } },
+    { action: "mesh.grant.delete", input: { name: "web", review: "fixture-review" } },
     { action: "mesh.grant.rename", input: { name: "web", new_name: "web-prod" } },
     {
       action: "mesh.role.define",

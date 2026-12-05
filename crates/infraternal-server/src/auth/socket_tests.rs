@@ -1,5 +1,9 @@
 //! Real WebSocket regressions for upgrade reservation, revoked idle sockets and clean Close.
 use super::*;
+/// Inbox changes on the existing browser control stream.
+#[path = "socket_tests/inbox.rs"]
+mod inbox;
+
 /// A full host counts only the terminals of sockets that still answer (#562).
 #[path = "socket_tests/host_full.rs"]
 mod host_full;
@@ -74,6 +78,16 @@ async fn socket_fixture_from_fixture(
     f: Fixture,
     timeout: Option<Duration>,
 ) -> (Fixture, SocketAddr, tokio::task::JoinHandle<()>) {
+    socket_fixture_with_tcp(f, timeout, false).await
+}
+
+/// Select production `TCP_NODELAY` for measurements that also need a Nagle baseline.
+async fn socket_fixture_with_tcp(
+    f: Fixture,
+    timeout: Option<Duration>,
+    nodelay: bool,
+) -> (Fixture, SocketAddr, tokio::task::JoinHandle<()>) {
+    use axum::serve::ListenerExt as _;
     let (socket, _peer) = UnixStream::pair().unwrap();
     let state = crate::websocket::WebSocketState::new(
         f.auth.clone(),
@@ -91,7 +105,12 @@ async fn socket_fixture_from_fixture(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(
+            listener.tap_io(move |stream| stream.set_nodelay(nodelay).unwrap()),
+            app,
+        )
+        .await
+        .unwrap();
     });
     (f, address, server)
 }
@@ -586,7 +605,10 @@ async fn recovery_subscription_updates_every_signed_in_socket() {
     server.abort();
 }
 
+/// One socket subscribes to the Mesh, enrols a host's key and receives the scoped change.
 #[cfg(feature = "mesh")]
+/// A browser socket enrols a host, makes a tag and adds the host to it, and the watch on the Mesh
+/// sees each change. The tag member add runs inside a real admin window (#733).
 #[tokio::test(start_paused = true)]
 async fn mesh_calls_and_subscriptions_deliver_scoped_live_inventory() {
     let _guard = SERIAL.lock().await;
@@ -594,6 +616,12 @@ async fn mesh_calls_and_subscriptions_deliver_scoped_live_inventory() {
     // real I/O; dedicated expiry cases advance it and verify refusal (#118, #173).
     let clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
+    // Adding a tag member widens access, so it needs a tap inside the admin window (#733).
+    // The fixture's tap time is a fixed future instant, which no window accepts.
+    sqlx::query("UPDATE sessions SET fresh=unixepoch()")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
     let cookie = format!("__Host-infraternal={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
@@ -632,9 +660,17 @@ async fn mesh_calls_and_subscriptions_deliver_scoped_live_inventory() {
     assert_eq!(snapshot["snapshot"]["revision"], 0);
     assert_eq!(snapshot["snapshot"]["nodes"], json!([]));
 
+    // An enrolled key names the live host it belongs to (#722).
+    let host = uuid::Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0001);
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) SELECT ?,id,'rootful',0,1 FROM users WHERE owner=1 LIMIT 1")
+        .bind(host.as_bytes().as_slice())
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
     let node_input = serde_json::to_vec(&json!({
         "name":"db-1",
         "public_key":vec![1_u8; 32],
+        "host_id":host.to_string(),
     }))
     .unwrap();
     client_ws_send(
@@ -768,6 +804,11 @@ async fn mesh_calls_and_subscriptions_deliver_scoped_live_inventory() {
 #[cfg(feature = "mesh")]
 #[path = "socket_tests/fresh_delete.rs"]
 mod fresh_delete;
+
+/// Creating or widening access needs the browser's admin window [D333, D375 A4] (#733).
+#[cfg(feature = "mesh")]
+#[path = "socket_tests/access_window.rs"]
+mod access_window;
 
 #[cfg(feature = "mesh")]
 #[path = "socket_tests/scale.rs"]
@@ -907,6 +948,11 @@ async fn non_owner_without_host_configure_permission_is_refused_before_leg_b() {
         "host-wide configuration reached leg B without owner authority or a permission grant"
     );
 }
+/// D432 governed Publish removal window and dispatch tests.
+#[cfg(feature = "proxy")]
+#[path = "socket_tests/publish_window.rs"]
+mod publish_window;
+
 #[cfg(feature = "mesh")]
 #[path = "socket_tests/review_subscription_refusal.rs"]
 mod review_subscription_refusal;
@@ -1054,6 +1100,11 @@ mod stale_resume;
 #[cfg(all(feature = "canvas", feature = "mesh"))]
 #[path = "socket_tests/canvas.rs"]
 mod canvas;
+
+/// Encrypted workspace saves and restores over the real control link.
+#[cfg(all(feature = "mesh", feature = "secrets"))]
+#[path = "socket_tests/workspace.rs"]
+mod workspace;
 
 #[path = "socket_tests/review_authority_cap.rs"]
 mod review_authority_cap;

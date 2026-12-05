@@ -231,23 +231,60 @@ async fn only_the_owner_changes_settings() {
     let plugin = fixture().await;
     let input = br#"{"host":"server","enabled":true}"#;
     assert_eq!(
-        plugin.call("bob", "bob-token", "mesh-ssh.set", input).await,
+        plugin
+            .call(
+                "bob",
+                "bob-token",
+                &AdminWindow::default(),
+                "mesh-ssh.set",
+                input
+            )
+            .await,
         Err(REFUSED)
     );
     assert_eq!(
         plugin
-            .call("kayg", "wrong-token", "mesh-ssh.set", input)
+            .call(
+                "kayg",
+                "wrong-token",
+                &AdminWindow::default(),
+                "mesh-ssh.set",
+                input
+            )
             .await,
         Err(REFUSED)
     );
     let changes = plugin.changes.subscribe();
     plugin
-        .call("kayg", "kayg-token", "mesh-ssh.set", input)
+        .call(
+            "kayg",
+            "kayg-token",
+            &AdminWindow::default(),
+            "mesh-ssh.set",
+            input,
+        )
         .await
         .unwrap();
     assert!(changes.has_changed().unwrap());
     assert!(plugin.enabled("server").await);
     assert!(!plugin.enabled("00000000-0000-0000-0000-000000000001").await);
+}
+
+/// Read the selector's impact as the same browser session that will remove it.
+async fn login_removal_input(plugin: &MeshSshPlugin, id: &Value) -> Value {
+    let mesh = infraternal_plugin_mesh::api::MeshService::new(plugin.pool.clone())
+        .with_review_session("kayg-token".into());
+    let preview = mesh
+        .execute(
+            "kayg",
+            "mesh.rule.preview",
+            &serde_json::to_vec(&json!({"change":{"operation":"login_remove","id":id}})).unwrap(),
+            0,
+        )
+        .await
+        .unwrap();
+    assert!(preview["review"].is_string());
+    json!({"id":id,"review":preview["review"]})
 }
 
 /// Rules are listed added and removed.
@@ -258,13 +295,20 @@ async fn rules_are_listed_added_and_removed() {
         .call(
             "kayg",
             "kayg-token",
+            &AdminWindow::default(),
             "mesh-ssh.login-rule-add",
             br#"{"subject":"bob","account_kind":"named","account":"deploy","host":"server"}"#,
         )
         .await
         .unwrap();
     let listed = plugin
-        .call("kayg", "kayg-token", "mesh-ssh.login-rules", b"{}")
+        .call(
+            "kayg",
+            "kayg-token",
+            &AdminWindow::default(),
+            "mesh-ssh.login-rules",
+            b"{}",
+        )
         .await
         .unwrap();
     let rules = listed["rules"].as_array().unwrap();
@@ -282,8 +326,9 @@ async fn rules_are_listed_added_and_removed() {
         .call(
             "kayg",
             "kayg-token",
+            &AdminWindow::default(),
             "mesh-ssh.login-rule-remove",
-            serde_json::to_vec(&json!({ "id": added["id"] }))
+            serde_json::to_vec(&login_removal_input(&plugin, &added["id"]).await)
                 .unwrap()
                 .as_slice(),
         )
@@ -296,6 +341,7 @@ async fn rules_are_listed_added_and_removed() {
             .call(
                 "kayg",
                 "kayg-token",
+                &AdminWindow::default(),
                 "mesh-ssh.login-rule-add",
                 br#"{"subject":"bob","account_kind":"any","account":"root","host":null}"#,
             )
@@ -307,6 +353,7 @@ async fn rules_are_listed_added_and_removed() {
             .call(
                 "kayg",
                 "kayg-token",
+                &AdminWindow::default(),
                 "mesh-ssh.login-rule-add",
                 br#"{"subject":"bob","account_kind":"named","account":"x","host":"not-a-host"}"#,
             )
@@ -427,4 +474,158 @@ async fn every_issued_certificate_is_recorded_for_audit() {
         .await
         .unwrap();
     assert_eq!(row, ("host".into(), r#"["db-01"]"#.into()));
+}
+
+/// Move one person's passkey tap outside the browser's admin window.
+async fn close_window(plugin: &MeshSshPlugin, person: &str) {
+    sqlx::query("UPDATE sessions SET fresh=unixepoch()-? WHERE user_id=?")
+        .bind(AdminWindow::default().seconds() + 1)
+        .bind(person)
+        .execute(&plugin.pool)
+        .await
+        .unwrap();
+}
+
+/// The stale-tap answer is only for a person who may make the change: anyone else gets the one
+/// refusal that never says which check failed. Reading the rules needs no new tap (#733).
+#[tokio::test]
+async fn only_an_administrator_is_asked_to_tap_again() {
+    let plugin = fixture().await;
+    close_window(&plugin, "kayg").await;
+    close_window(&plugin, "bob").await;
+    let input = br#"{"host":"server","enabled":true}"#;
+    let changes = plugin.changes.subscribe();
+    assert_eq!(
+        plugin
+            .call(
+                "kayg",
+                "kayg-token",
+                &AdminWindow::default(),
+                "mesh-ssh.set",
+                input
+            )
+            .await,
+        Err("confirm with your passkey again")
+    );
+    assert!(
+        !changes.has_changed().unwrap(),
+        "a refusal pushes nothing to nodes"
+    );
+    assert!(!plugin.enabled("server").await);
+    assert_eq!(
+        plugin
+            .call(
+                "bob",
+                "bob-token",
+                &AdminWindow::default(),
+                "mesh-ssh.set",
+                input
+            )
+            .await,
+        Err(REFUSED)
+    );
+    plugin
+        .call(
+            "kayg",
+            "kayg-token",
+            &AdminWindow::default(),
+            "mesh-ssh.login-rules",
+            b"{}",
+        )
+        .await
+        .unwrap();
+}
+
+/// Each change records who changed what, in the same transaction as the change; a change that
+/// does nothing, or fails, records nothing (#733).
+#[tokio::test]
+async fn every_setting_change_is_audited_with_its_content() {
+    let plugin = fixture().await;
+    let call = |action: &'static str, input: Value| {
+        let plugin = plugin.clone();
+        async move {
+            plugin
+                .call(
+                    "kayg",
+                    "kayg-token",
+                    &AdminWindow::default(),
+                    action,
+                    &serde_json::to_vec(&input).unwrap(),
+                )
+                .await
+        }
+    };
+    let rule = json!({"subject":"bob","account_kind":"named","account":"deploy","host":"server"});
+    let id = call("mesh-ssh.login-rule-add", rule).await.unwrap()["id"].clone();
+    for (action, input) in [
+        (
+            "mesh-ssh.names-match",
+            json!({"host":"server","enabled":true}),
+        ),
+        ("mesh-ssh.set", json!({"host":"server","enabled":true})),
+    ] {
+        call(action, input).await.unwrap();
+    }
+    let reviewed = login_removal_input(&plugin, &id).await;
+    call("mesh-ssh.login-rule-remove", reviewed.clone())
+        .await
+        .unwrap();
+    // A used receipt cannot authorize another removal or generate a second audit.
+    assert!(call("mesh-ssh.login-rule-remove", reviewed).await.is_err());
+    assert!(
+        call(
+            "mesh-ssh.login-rule-add",
+            json!({"subject":"bob","account_kind":"any","account":"root","host":null}),
+        )
+        .await
+        .is_err()
+    );
+    let rows: Vec<(String, String, String, String)> =
+        sqlx::query_as("SELECT user_id,action,resource,detail_json FROM mesh_audit ORDER BY id")
+            .fetch_all(&plugin.pool)
+            .await
+            .unwrap();
+    let rows: Vec<(&str, &str, &str, Value)> = rows
+        .iter()
+        .map(|(user, action, resource, detail)| {
+            (
+                user.as_str(),
+                action.as_str(),
+                resource.as_str(),
+                serde_json::from_str(detail).unwrap(),
+            )
+        })
+        .collect();
+    let stored =
+        json!({"id":id,"subject":"bob","account_kind":"named","account":"deploy","host":"server"});
+    let resource = id.to_string();
+    assert_eq!(
+        rows,
+        [
+            (
+                "kayg",
+                "mesh-ssh.login-rule-add",
+                resource.as_str(),
+                stored.clone()
+            ),
+            (
+                "kayg",
+                "mesh-ssh.names-match",
+                "server",
+                json!({"host":"server","enabled":true})
+            ),
+            (
+                "kayg",
+                "mesh-ssh.set",
+                "server",
+                json!({"host":"server","enabled":true})
+            ),
+            (
+                "kayg",
+                "mesh-ssh.login-rule-remove",
+                resource.as_str(),
+                stored
+            ),
+        ]
+    );
 }

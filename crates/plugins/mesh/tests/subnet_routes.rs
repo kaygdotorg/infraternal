@@ -309,6 +309,12 @@ fn ip_forward(ns: &str) -> String {
     })
 }
 
+/// Advertise the test LAN from `node`, as `mesh routes advertise` does on a router. Without it
+/// the router serves nothing (#724).
+fn advertise(node: &mut Node) {
+    node.set_advertised_routes(&[lan()].into()).unwrap();
+}
+
 /// Bring up both nodes and apply the routed snapshots at `version`, masquerading unless
 /// `keep_source`. Node-to-node access stays `None`; [`routed_with_node_access`] sets it.
 fn routed(
@@ -434,8 +440,25 @@ fn a_peer_reaches_a_lan_behind_a_router_only_through_an_approved_route() {
         "the LAN is unreachable before approval"
     );
 
-    // Masquerade (the default): C sees the router's LAN address.
+    // A snapshot that asks the router to serve a network it never advertised is ignored: no
+    // forwarding, and the LAN stays closed (#724).
     routed(&mut node_a, &mut node_b, ids, endpoints, 2, false);
+    assert_eq!(
+        ip_forward(NS_B),
+        "0",
+        "an unadvertised network turned forwarding on"
+    );
+    let forwarding = in_ns(NS_B, || node_b.forwarding_state());
+    assert_eq!(forwarding["state"], "idle", "{forwarding}");
+    assert_eq!(
+        connect_from_a(GRANTED),
+        None,
+        "an unadvertised network carried traffic"
+    );
+    advertise(&mut node_b);
+
+    // Masquerade (the default): C sees the router's LAN address.
+    routed(&mut node_a, &mut node_b, ids, endpoints, 3, false);
     assert!(
         lan_route(NS_A).contains(LAN),
         "the client has no route to the LAN: {}",
@@ -478,7 +501,7 @@ fn a_peer_reaches_a_lan_behind_a_router_only_through_an_approved_route() {
     assert!(!into_mesh, "a LAN host opened a connection into the mesh");
 
     // Keep the source: C sees the client's mesh address (it has the route back from above).
-    routed(&mut node_a, &mut node_b, ids, endpoints, 3, true);
+    routed(&mut node_a, &mut node_b, ids, endpoints, 4, true);
     let seen = lan_server(GRANTED);
     assert_eq!(
         connect_from_a(GRANTED).as_deref(),
@@ -493,10 +516,10 @@ fn a_peer_reaches_a_lan_behind_a_router_only_through_an_approved_route() {
     // Revoked: the next snapshots carry no route.
     let none = PeerNetworks::default();
     let revoked_a = in_ns(NS_A, || {
-        node_a.chunk(snapshot(ids.0, ids.1, endpoints.1, 4, none.clone()))
+        node_a.chunk(snapshot(ids.0, ids.1, endpoints.1, 5, none.clone()))
     });
     let revoked_b = in_ns(NS_B, || {
-        node_b.chunk(snapshot(ids.1, ids.0, endpoints.0, 4, none))
+        node_b.chunk(snapshot(ids.1, ids.0, endpoints.0, 5, none))
     });
     assert!(revoked_a.is_ok_and(|applied| applied));
     assert!(revoked_b.is_ok_and(|applied| applied));
@@ -662,6 +685,7 @@ fn a_network_grant_never_reaches_the_routers_own_address_on_that_network() {
     let (state_a, state_b) = (state("j1179-f1-a"), state("j1179-f1-b"));
     let (mut node_a, id_a) = start(NS_A, &state_a);
     let (mut node_b, id_b) = start(NS_B, &state_b);
+    advertise(&mut node_b);
     let ids = ((2, id_a.public_key), (3, id_b.public_key));
     let endpoints = (
         SocketAddr::from(([192, 0, 2, 1], id_a.port)),
@@ -861,6 +885,7 @@ fn a_confirmed_roam_preserves_the_subnet_and_both_mesh_directions() {
     let (state_a, state_b) = (state("j1273-a"), state("j1273-b"));
     let (mut a, id_a) = start(NS_A, &state_a);
     let (mut b, id_b) = start(NS_B, &state_b);
+    advertise(&mut b);
     let home = Ipv4Addr::new(198, 51, 100, 253);
     let away = Ipv4Addr::new(192, 0, 2, 2);
     let other_away = Ipv4Addr::new(192, 0, 2, 3);

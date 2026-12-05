@@ -1186,10 +1186,17 @@ impl Store {
             if next.version < old.version && same_authority && full_snapshot_base != Some(old) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
+            // A restart drops served networks this machine no longer advertises from the
+            // saved revision (#724). That grants nothing, so the revision may be saved again.
+            #[cfg(target_os = "linux")]
+            let narrowed = crate::subnet_routes::only_stops_serving(old, next);
+            #[cfg(not(target_os = "linux"))]
+            let narrowed = false;
             if next.version == old.version
                 && same_authority
                 && !crate::dataplane::same_runtime_content(next, old)
                 && !authorized_reset_completion
+                && !narrowed
             {
                 // Equal-revision changes only normalize an enrollment binding or a journal-proven
                 // GotaTun key advance; the revision itself never authorizes new policy.

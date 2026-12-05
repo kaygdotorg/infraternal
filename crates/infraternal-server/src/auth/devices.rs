@@ -374,18 +374,10 @@ impl Auth {
         if !readable_label(device)
             || scopes.is_empty()
             || scopes.len() > 32
+            // The one list the clients request from, so the two sides cannot drift.
             || scopes.iter().any(|s| {
-                !matches!(
-                    s.as_str(),
-                    "hosts:read"
-                        | "hosts:write"
-                        | "sessions:read"
-                        | "status:read"
-                        | "terminal:connect"
-                        | "actions:dry-run"
-                        | "people:read"
-                        | "people:write"
-                )
+                !infraternal_sign_in::SCOPES.contains(&s.as_str())
+                    && !infraternal_sign_in::ADDITIONAL_SCOPES.contains(&s.as_str())
             })
         {
             return Err(Error::Invalid);
@@ -483,7 +475,11 @@ impl Auth {
         .bind(approval.lifetime)
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
+        let device_waiting = approval.kind == "join_machine"
+            && join_mode(approval.request).as_deref() == Some("device");
+        self.waiting_devices_events
+            .commit(tx, device_waiting)
+            .await?;
         for (network, _) in SOURCE_CAPS.networks(source) {
             sources.0.entry(network).or_default().push(expires);
         }
@@ -536,6 +532,78 @@ impl Auth {
         {
             return Err(Error::Denied);
         }
+        self.start_bound_approval(
+            session_token,
+            &session.user_id,
+            kind,
+            target.code_hash(),
+            target.via(),
+            now,
+        )
+        .await
+    }
+
+    /// Create a one-use ceremony for the specific host promotion attempt shown to the owner.
+    #[cfg(all(feature = "ssh", feature = "remote"))]
+    pub(crate) async fn start_promotion_approval(
+        &self,
+        token: &str,
+        attempt: Uuid,
+        now: i64,
+    ) -> Result<Value> {
+        let session = self.session(token, now).await?;
+        if !session.owner {
+            return Err(Error::Denied);
+        }
+        self.start_bound_approval(
+            token,
+            &session.user_id,
+            "privilege.promote".to_owned(),
+            attempt.to_string(),
+            "link",
+            now,
+        )
+        .await
+    }
+
+    /// Consume only the shared ceremony made for this attempt and session.
+    #[cfg(all(feature = "ssh", feature = "remote"))]
+    pub(crate) async fn verify_promotion_approval(
+        &self,
+        token: &str,
+        attempt: Uuid,
+        ceremony: &str,
+        proof: Value,
+        now: i64,
+    ) -> Result<super::PromotionApproval> {
+        let (_, verified) = self
+            .finish_bound_approval(
+                token,
+                &attempt.to_string(),
+                Some("privilege.promote"),
+                ceremony,
+                proof,
+                now,
+            )
+            .await?;
+        Ok(super::PromotionApproval {
+            attempt,
+            passkey: verified,
+        })
+    }
+
+    /// Start the shared passkey ceremony after the caller has checked who may
+    /// approve this request. The binding names immutable facts, not a parameter
+    /// the approving browser can replace.
+    pub(super) async fn start_bound_approval(
+        &self,
+        session_token: &str,
+        person: &str,
+        kind: String,
+        binding: String,
+        via: &'static str,
+        now: i64,
+    ) -> Result<Value> {
         let mut ceremonies = self.approval_ceremonies.lock().await;
         ceremonies.0.retain(|_, ceremony| ceremony.expires > now);
         // One person holds at most a few; their own oldest makes room, and
@@ -543,7 +611,7 @@ impl Auth {
         let mut mine: Vec<_> = ceremonies
             .0
             .iter()
-            .filter(|(_, ceremony)| ceremony.user_id == session.user_id)
+            .filter(|(_, ceremony)| ceremony.user_id == person)
             .map(|(id, ceremony)| (ceremony.order, id.clone()))
             .collect();
         if mine.len() >= super::webauthn::PER_PERSON_CEREMONIES {
@@ -558,7 +626,7 @@ impl Auth {
         if ceremonies.0.len() >= MAX_APPROVAL_CEREMONIES {
             return Err(Error::Throttled);
         }
-        let start = self.login_start(&session.user_id, now).await?;
+        let start = self.login_start(person, now).await?;
         let id = start["ceremony"].as_str().ok_or(Error::Denied)?.to_owned();
         ceremonies.1 += 1;
         let order = ceremonies.1;
@@ -567,9 +635,9 @@ impl Auth {
             ApprovalCeremony {
                 kind,
                 session_hash: hash(session_token),
-                user_id: session.user_id,
-                code_hash: target.code_hash(),
-                via: target.via(),
+                user_id: person.to_owned(),
+                code_hash: binding,
+                via,
                 expires: now + super::CEREMONY,
                 order,
             },
@@ -588,23 +656,16 @@ impl Auth {
         now: i64,
     ) -> Result<()> {
         let target = target.into();
-        let entry = {
-            let mut ceremonies = self.approval_ceremonies.lock().await;
-            let bound = ceremonies.0.get(ceremony).ok_or(Error::Denied)?;
-            // Another session or another request cannot spend this ceremony,
-            // and a mismatch leaves it for the page that started it.
-            if bound.session_hash != hash(session_token) || bound.code_hash != target.code_hash() {
-                return Err(Error::Denied);
-            }
-            ceremonies.0.remove(ceremony).ok_or(Error::Denied)?
-        };
-        if entry.expires <= now {
-            return Err(Error::Denied);
-        }
-        let verified = self.verify_passkey(ceremony, proof, now).await?;
-        if verified.user() != entry.user_id {
-            return Err(Error::Denied);
-        }
+        let (entry, verified) = self
+            .finish_bound_approval(
+                session_token,
+                &target.code_hash(),
+                None,
+                ceremony,
+                proof,
+                now,
+            )
+            .await?;
         self.approve_code(
             session_token,
             ApprovalGrant {
@@ -617,6 +678,44 @@ impl Auth {
             now,
         )
         .await
+    }
+
+    /// Verify and consume one request-bound ceremony. A device redemption
+    /// supplies no action kind and cannot claim an action approval ceremony.
+    pub(super) async fn finish_bound_approval(
+        &self,
+        session_token: &str,
+        binding: &str,
+        action_kind: Option<&str>,
+        ceremony: &str,
+        proof: Value,
+        now: i64,
+    ) -> Result<(ApprovalCeremony, super::VerifiedPasskey)> {
+        let entry = {
+            let mut ceremonies = self.approval_ceremonies.lock().await;
+            let bound = ceremonies.0.get(ceremony).ok_or(Error::Denied)?;
+            // Another session or another request cannot spend this ceremony,
+            // and a mismatch leaves it for the page that started it.
+            let kind_matches = action_kind.map_or_else(
+                || matches!(bound.kind.as_str(), "sign_in" | "join_machine"),
+                |action| bound.kind == action,
+            );
+            if bound.session_hash != hash(session_token)
+                || bound.code_hash != binding
+                || !kind_matches
+            {
+                return Err(Error::Denied);
+            }
+            ceremonies.0.remove(ceremony).ok_or(Error::Denied)?
+        };
+        if entry.expires <= now {
+            return Err(Error::Denied);
+        }
+        let verified = self.verify_passkey(ceremony, proof, now).await?;
+        if verified.user() != entry.user_id {
+            return Err(Error::Denied);
+        }
+        Ok((entry, verified))
     }
 
     /// Approve with no passkey, for tests of what happens after approval
@@ -726,7 +825,12 @@ impl Auth {
             now,
         )
         .await?;
-        tx.commit().await?;
+        self.waiting_devices_events
+            .commit(
+                tx,
+                kind == "join_machine" && mode.as_deref() == Some("device"),
+            )
+            .await?;
         if kind == "join_machine" {
             self.join_approval_changes.publish(&poll_hash, None);
         }
@@ -751,7 +855,7 @@ impl Auth {
         let code_hash = target.code_hash();
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT device,scopes,kind,request_json,lifetime FROM approvals \
+            "SELECT device,scopes,kind,request_json,lifetime,inspect_attempts FROM approvals \
              WHERE code_hash=? AND expires>? \
              AND (kind='sign_in' OR (kind='join_machine' AND user_id IS NULL \
              AND inspect_attempts<?))",
@@ -811,7 +915,12 @@ impl Auth {
             }
             _ => return Err(Error::Invalid),
         };
-        tx.commit().await?;
+        let removed_from_waiting = kind == "join_machine"
+            && join_mode(request_json.as_deref()).as_deref() == Some("device")
+            && row.get::<i64, _>("inspect_attempts") == JOIN_INSPECTIONS - 1;
+        self.waiting_devices_events
+            .commit(tx, removed_from_waiting)
+            .await?;
         Ok(value)
     }
 
@@ -820,7 +929,7 @@ impl Auth {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query("DELETE FROM approvals WHERE token_hash=? AND expires>? AND user_id IS NOT NULL AND kind='sign_in' RETURNING user_id,device,scopes,lifetime")
             .bind(hash(token)).bind(now).fetch_optional(&mut *tx).await?.ok_or(Error::Denied)?;
-        let now = api_key_time(&mut tx, now).await?;
+        let now = api_key_time(&mut tx, now, &self.key_clock_floor).await?;
         let hard_expires_at = now.saturating_add(row.get::<i64, _>("lifetime"));
         let key = random();
         sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES (?,?,?,?,?,MIN(?,?+(SELECT api_key_lifetime_days*86400 FROM server_settings WHERE id=1)),?)")
@@ -963,14 +1072,14 @@ impl Auth {
     ) -> Result<Option<String>> {
         // Serialize expiry, policy clamping, renewal and revocation. A dead row
         // remains dead even if the owner subsequently lengthens the policy.
-        let row = sqlx::query("SELECT user_id,scopes,renewed_at,expires_at,hard_expires_at,dead,api_key_lifetime_days FROM api_keys CROSS JOIN server_settings WHERE server_settings.id=1 AND token_hash=?")
+        let row = sqlx::query("SELECT user_id,scopes,renewed_at,expires_at,hard_expires_at,dead,api_key_lifetime_days FROM api_keys CROSS JOIN server_settings WHERE server_settings.id=1 AND token_hash=? AND EXISTS(SELECT 1 FROM users WHERE id=api_keys.user_id AND removed_at IS NULL)")
             .bind(token_hash).fetch_optional(&mut **tx).await?;
         // Sample only after the caller acquired the writer and the key was read.
         let wall_time = match wall_time {
             Some(time) => time,
             None => super::http::current_time(self)?,
         };
-        let now = api_key_time(tx, wall_time).await?;
+        let now = api_key_time(tx, wall_time, &self.key_clock_floor).await?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -1011,41 +1120,6 @@ impl Auth {
         }
         Ok(allowed.then(|| row.get("user_id")))
     }
-
-    /// Revoke an API key belonging to this user after a fresh tap.
-    /// Retaining its one-way id lets denied actions keep accurate audit attribution until the
-    /// audit retention bound; `expires_at` becomes the revocation time so that bound counts
-    /// from here. The owner's live streams are woken after commit so a key-driven add-host
-    /// stream rechecks the key and ends (J137 P3-4).
-    pub async fn api_revoke(&self, session_token: &str, key_hash: &str, now: i64) -> Result<()> {
-        let session = self.session(session_token, now).await?;
-        session.require_admin_window(now)?;
-        let revoked = sqlx::query(
-            "UPDATE api_keys SET dead=1,expires_at=MIN(expires_at,?) WHERE token_hash=? AND user_id=?",
-        )
-        .bind(now)
-        .bind(key_hash)
-        .bind(&session.user_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        if revoked == 1 {
-            self.revocations.publish(&session.user_id, None);
-        }
-        Ok(())
-    }
-
-    /// List revocable API key identifiers without returning any bearer secret.
-    pub async fn api_list(&self, token: &str, now: i64) -> Result<Value> {
-        let session = self.session(token, now).await?;
-        let rows =
-            sqlx::query("SELECT token_hash,device,scopes FROM api_keys WHERE user_id=? AND dead=0")
-                .bind(session.user_id)
-                .fetch_all(&self.pool)
-                .await?;
-        let keys: Vec<Value> = rows.iter().map(|r| Ok(json!({"id":r.get::<String,_>("token_hash"),"device":r.get::<String,_>("device"),"scopes":serde_json::from_str::<Value>(r.get("scopes"))?}))).collect::<Result<_>>()?;
-        Ok(json!(keys))
-    }
 }
 
 /// The writer transaction serializes the persisted high-water mark with expiry.
@@ -1053,7 +1127,10 @@ impl Auth {
 pub(super) async fn api_key_time(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     wall: i64,
+    floor: &std::sync::atomic::AtomicI64,
 ) -> Result<i64> {
+    // Include reads that raised the in-memory floor since the last write: this write persists it.
+    let wall = wall.max(floor.load(std::sync::atomic::Ordering::Relaxed));
     let recorded: i64 =
         sqlx::query_scalar("SELECT api_key_time_high_water FROM server_settings WHERE id=1")
             .fetch_one(&mut **tx)

@@ -1,5 +1,6 @@
 /** Implements the same-origin passkey ceremonies and browser-only key wrapping contract. */
 import { onDemand } from "./on-demand";
+import { announceSignedInAgain, retractSignedInAgain, type SignedInAgain } from "./session-lifetime";
 
 const KEY_CONTEXT = "infraternal/keywrap/v1";
 const encoder = new TextEncoder();
@@ -129,13 +130,29 @@ export function keyLifetimeLabel(seconds: number): string {
   return `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`;
 }
 
-const DEVICE_APPROVAL_SCOPES = new Set([
+/**
+ * The key scopes an approval page may show; a request naming any other is refused. The one list is
+ * `SCOPES` and `ADDITIONAL_SCOPES` of the sign-in crate, which the server and the command also use; `approval-scopes.test.ts`
+ * fails when this copy and that list differ in either direction.
+ */
+export const DEVICE_APPROVAL_SCOPES = new Set([
   "hosts:read",
   "hosts:write",
+  "access:read",
   "sessions:read",
   "status:read",
   "terminal:connect",
   "actions:dry-run",
+  "people:read",
+  "people:write",
+  "keys:read",
+  "keys:write",
+  "settings:read",
+  "settings:write",
+  "mesh:read",
+  "mesh:write",
+  "secrets:proxy",
+  "security:admin-window",
 ]);
 
 /**
@@ -306,21 +323,27 @@ export async function checkSetupToken(token: string): Promise<void> {
 }
 
 /** How long an API key may go unused before it stops working, in days. Owner only: anyone else gets `undefined`. */
-export async function readKeyLifetime(): Promise<number | undefined> {
+export function readKeyLifetime(): Promise<number | undefined> {
+  return readSecuritySetting("api_key_lifetime_days");
+}
+
+/** Read the live owner setting for the Settings source. */
+export function readAdminWindow(): Promise<number | undefined> {
+  return readSecuritySetting("admin_window_minutes");
+}
+
+/** A person without owner rights gets no server setting control. */
+async function readSecuritySetting(field: "api_key_lifetime_days" | "admin_window_minutes"): Promise<number | undefined> {
   try {
-    const days = (await post<{ api_key_lifetime_days?: unknown }>("security-settings", {})).api_key_lifetime_days;
-    return typeof days === "number" ? days : undefined;
+    const value = (await post<Partial<Record<typeof field, unknown>>>("security-settings", {}))[field];
+    return typeof value === "number" ? value : undefined;
   } catch (error: unknown) {
     if (error instanceof AuthError && (error.status === 401 || error.status === 403)) return undefined;
     throw error;
   }
 }
 
-/**
- * Sets that lifetime. The server wants a passkey tap bound to this exact value (D336): a plain sign-in authorizes no
- * security-settings change. So a refusal is answered once with a passkey confirmation that names the action and the new
- * value (a user action, as for a device approval), then the same request again; a second refusal is final.
- */
+/** Set the key lifetime after a tap for the exact number of days. */
 export async function writeKeyLifetime(days: number, device: string): Promise<void> {
   const body = { api_key_lifetime_days: days };
   try {
@@ -329,6 +352,16 @@ export async function writeKeyLifetime(days: number, device: string): Promise<vo
     if (!(error instanceof AuthError) || (error.status !== 401 && error.status !== 403)) throw error;
     await loginWithPasskey(device, { kind: "security.settings", api_key_lifetime_days: days });
     await post("security-settings-update", body);
+  }
+}
+
+/** Set the browser admin window after a tap for the exact number of minutes. */
+export async function writeAdminWindow(minutes: number, device: string): Promise<void> {
+  await loginWithPasskey(device, { kind: "security.admin-window", admin_window_minutes: minutes });
+  try {
+    await post("security-settings-update", { admin_window_minutes: minutes });
+  } catch (error: unknown) {
+    if (await readAdminWindow().catch(() => undefined) !== minutes) throw error;
   }
 }
 
@@ -342,18 +375,20 @@ export async function checkSession(): Promise<AuthSession | undefined> {
   }
 }
 
-/** Setup facts only. No verification timestamp exists yet, so none is inferred. */
+/** The account role and setup facts. The summary does not include recovery verification history. */
 export interface AccountSummary {
   user_id: string;
   session_incarnation: string;
+  role: import("./canvas/people/model").Role;
   passkeys: number;
   recovery_set_up: boolean;
 }
 
-/** Reads the signed-in account's passkey count and recovery setup state from the server. */
+/** Reads the signed-in account's role, passkey count and recovery setup state from the server. */
 export async function readAccountSummary(): Promise<AccountSummary> {
   const summary = await post<AccountSummary>("account-summary", {});
   if (typeof summary.user_id !== "string" || typeof summary.session_incarnation !== "string"
+    || (summary.role !== "owner" && summary.role !== "admin" && summary.role !== "member")
     || !Number.isSafeInteger(summary.passkeys) || summary.passkeys < 0 || typeof summary.recovery_set_up !== "boolean") {
     throw new AuthError("Couldn't load your account summary. Reload the page and try again.");
   }
@@ -477,10 +512,12 @@ export type TapAction =
   | { kind: "passkey.add" }
   | { kind: "recovery.rotate" }
   | { kind: "security.settings"; api_key_lifetime_days: number }
+  | { kind: "security.admin-window"; admin_window_minutes: number }
   | { kind: "people.invite"; username: string; role: "admin" | "member" }
   | { kind: "people.invite.rotate" | "people.invite.cancel"; id: string }
   | { kind: "people.remove"; id: string }
   | { kind: "people.command"; request: string }
+  | { kind: "native.sign-in"; challenge: string }
   | { kind: "people.role"; id: string; role: "admin" | "member" };
 
 /** A new link and the QR modules that encode it. The server returns these once. */
@@ -514,33 +551,92 @@ export async function changePeople<T>(user: string, device: string, action: Extr
   return result;
 }
 
-/** The immutable People request the server associated with a key. */
-export interface PeopleCommandReview {
+/** The immutable action and observed context supplied by the approval route. */
+export interface ActionApprovalReview {
   request: string;
   user_id: string;
+  requester: string;
   device: string;
+  reported_surface: string;
+  observed_source: string | null;
+  user_code: string;
+  expires: number;
   action: {
-    kind: "invite" | "role" | "cancel" | "remove";
-    username: string;
+    kind: "invite" | "role" | "cancel" | "remove" | "remote.host.remove" | "mesh.node.delete" | "security.admin-window.update";
+    username?: string;
     role?: "admin" | "member";
+    host?: string;
+    host_id?: string;
+    uninstall?: boolean;
+    admin_window_minutes?: number;
+    target?: string | { kind: "manual"; value: string };
+    effect?: string;
   };
 }
 
-/** Read a temporary CLI request using the signed-in browser identity. */
-export function reviewPeopleCommand(token: string): Promise<PeopleCommandReview> {
-  return post("people-command-review", { token });
+/** Read the exact server review using the signed-in browser identity. */
+export function reviewActionApproval(token: string): Promise<ActionApprovalReview> {
+  return post("action-approval-review", { token });
 }
 
-/** Approve just this request, with the passkey for the requesting key's account. */
-export async function approvePeopleCommand(token: string, review: PeopleCommandReview, device: string): Promise<void> {
-  await unlockWithPasskey(device, review.user_id, async () => {
-    await post("people-command-approve", { token });
-  }, { kind: "people.command", request: review.request });
+/** Prepare the one passkey request before the user presses Approve. */
+export function startActionApproval(token: string): Promise<AuthStart> {
+  return post("action-approve-start", { token });
+}
+
+/** Start WebAuthn directly from the click and spend only this request's ceremony. */
+export async function finishActionApproval<T>(token: string, start: AuthStart): Promise<T> {
+  let assertion: Credential | null;
+  try {
+    assertion = await navigator.credentials.get({ publicKey: requestOptions(start.options.publicKey) });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "NotAllowedError") {
+      return cancelActionApproval(token);
+    }
+    throw error;
+  }
+  if (!(assertion instanceof PublicKeyCredential)) return cancelActionApproval(token);
+  return post<T>("action-approve-finish", { token, ceremony: start.ceremony, proof: credentialProof(assertion) });
+}
+
+/** The platform ended the prompt and the server released the untouched approval. */
+export class ActionApprovalCancelled extends AuthError {}
+
+/** Refuse before submitting a proof. A failed finish reply can still refer to a committed action. */
+async function cancelActionApproval(token: string): Promise<never> {
+  await refuseActionApproval(token);
+  throw new ActionApprovalCancelled("Passkey confirmation was cancelled or timed out.");
+}
+
+/** End the pending request without spending a passkey or running its action. */
+export function refuseActionApproval(token: string): Promise<{ state: "refused" }> {
+  return post("action-approval-refuse", { token });
+}
+
+/** Wait for the safe receipt of a managed removal started by this browser session. */
+export function readHostApprovalReceipt(token: string): Promise<{
+  state: string;
+  action: string;
+  target: string;
+  audit_id: number;
+}> {
+  return post("action-approval-result", { token, wait: true });
 }
 
 /** Completes a UV-required passkey login and verifies its DEK envelope locally. */
 export async function loginWithPasskey(device: string, action?: TapAction): Promise<string> {
   return unlockWithPasskey(device, undefined, undefined, action);
+}
+
+/** Runs the same passkey and local key unwrap, then returns only a one-use code to the calling app. */
+export async function nativeSignIn(challenge: string): Promise<string> {
+  let code: string | undefined;
+  await unlockWithPasskey("Native app", undefined, undefined, { kind: "native.sign-in", challenge }, async (transaction) => {
+    const result = await post<{ code: string }>("native-authorize", { pending_transaction: transaction, challenge });
+    code = requiredString(result?.code, "app sign-in code");
+    if (!/^[A-Za-z0-9_-]{43}$/.test(code)) throw new AuthError("The server returned an invalid sign-in code.");
+  });
+  return `org.infraternal.auth://sign-in?state=${challenge}&code=${code}`;
 }
 
 /** Adding a key needs the same authenticated local unwrap, without retaining a DEK in the screen. */
@@ -568,6 +664,7 @@ async function unlockWithPasskey(
   expectedUser?: string,
   useKey?: (key: Uint8Array) => Promise<void>,
   action?: TapAction,
+  completeUnlock = finishUnlock,
 ): Promise<string> {
   const start = await post<AuthStart>("login-start", {
     ...(expectedUser ? { user_id: expectedUser } : {}),
@@ -590,10 +687,13 @@ async function unlockWithPasskey(
 
     // Keep completion in this page call; shared cookies cannot identify which tab unwrapped.
     const transaction = requiredString(pending?.pending_transaction, "pending login transaction");
+    let announced: SignedInAgain | undefined;
     try {
-      const session = await post<AuthSession>("unlock-session", {});
+      const session = await post<AuthSession>("unlock-session", { pending_transaction: transaction });
       userId = canonicalUuid(session?.user_id, "session user id");
       if (expectedUser && userId !== expectedUser) throw new AuthError("Choose a passkey for the account you are adding to.");
+      // Told before the new session is switched on, so a reconnect that lands in between already belongs to it (#706).
+      if (session.session_incarnation) announceSignedInAgain(announced = { userId, incarnation: session.session_incarnation });
       const stored = await post<StoredWrap[]>("wraps", {});
       const keyId = base64url(copyBytes(assertion.rawId, "rawId"));
       const entry = stored.find((entry) => entry.kind === "passkey" && entry.key_id === keyId);
@@ -612,10 +712,22 @@ async function unlockWithPasskey(
       unlockedKey = await unwrapDek(prf, envelope, userId, "passkey");
       if (unlockedKey.byteLength !== 32) throw new AuthError("Couldn't unlock your account key. Try your passkey again.");
       if (!useKey) { unlockedKey.fill(0); unlockedKey = undefined; }
-      await post("unlock-finish", { pending_transaction: transaction });
     } catch (error: unknown) {
+      // Local unwrap failed before activation, so this page can retract immediately.
+      if (announced) retractSignedInAgain(announced);
       try { await post("logout", { pending_transaction: transaction }); }
       catch { throw new AuthError("Your account key was not unlocked. Sign in again; this incomplete session cannot access the terminal."); }
+      throw error;
+    }
+    try {
+      await completeUnlock(transaction);
+    } catch (error) {
+      // An unresolved reply can still be followed by a Welcome for this exact
+      // incarnation. Keep the label until the connection sees the actual session.
+      if (definiteUnlockRefusal(error)) {
+        if (announced) retractSignedInAgain(announced);
+        await post("logout", { pending_transaction: transaction }).catch(() => undefined);
+      }
       throw error;
     }
     if (useKey && unlockedKey) await useKey(unlockedKey);
@@ -624,6 +736,22 @@ async function unlockWithPasskey(
     prf?.fill(0);
     unlockedKey?.fill(0);
   }
+}
+
+/** Resolve a lost reply by completing the same cookie-bound transaction once more. */
+async function finishUnlock(transaction: string): Promise<void> {
+  const payload = { pending_transaction: transaction };
+  try {
+    await post("unlock-finish", payload);
+  } catch (error) {
+    if (definiteUnlockRefusal(error)) throw error;
+    await post("unlock-finish", payload);
+  }
+}
+
+/** A rejected request had an HTTP reply that rules out activation by that request. */
+function definiteUnlockRefusal(error: unknown): boolean {
+  return error instanceof AuthError && error.status !== undefined && error.status < 500 && error.status !== 429;
 }
 
 declare global {
