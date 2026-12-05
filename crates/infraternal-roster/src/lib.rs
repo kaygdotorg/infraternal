@@ -25,6 +25,8 @@
 //! - [`setup`]: join key secrets and their roster commitment.
 //! - [`permit`]: the permit publisher role's grant subkeys (owner Q3 a).
 //! - [`cutover`]: the one-time genesis from a D168 inventory.
+//! - `keeper` (feature `keeper`): the roster keeper (owner Q1 a), with its
+//!   own SQLite database and key.
 //!
 //! # Example
 //!
@@ -50,6 +52,8 @@ pub mod error;
 mod fsutil;
 pub mod gossip;
 pub mod ids;
+#[cfg(feature = "keeper")]
+pub mod keeper;
 pub mod limits;
 pub mod object;
 pub mod permit;
