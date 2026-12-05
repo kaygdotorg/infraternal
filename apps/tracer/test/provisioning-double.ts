@@ -45,6 +45,7 @@ import type { WebSocket } from "ws";
 import type { FailureDetail, FailureKind } from "../src/provisioning-client";
 import type { AddHostFixture } from "../src/add-host-contract";
 import { publishSetup, runSetup } from "./setup-double";
+import { docsShellHosts } from "./docs-fixtures";
 import { addHostFixtures } from "./prototype-fixtures";
 
 const MAX_COMMAND_BYTES = 32 * 1024;
@@ -83,7 +84,7 @@ interface BootstrapEvent {
 /** A named fixture and the active attempt it owns, including any confirmation pause. */
 interface Target {
   id: string;
-  publication?: { host_id: string; session_id: string };
+  publication?: { host_id: string; session_id?: string };
   /** The host name the scripted patterns match: the fixture id or the typed host. */
   name: string;
   /** Kind of the one-connection credential this target was started with. */
@@ -290,6 +291,11 @@ export function serveProvisioning(socket: WebSocket, _request: IncomingMessage, 
         return;
       }
       if (phase >= PHASES.length) {
+        // The docs clip opens the enrolled host after the last setup step.
+        if (process.env.TRACER_DATASET === "docs") {
+          const host = docsShellHosts.find(({ name }) => name === target.name);
+          if (host) target.publication = { host_id: host.id };
+        }
         emit(target, "done", target.mode === "root" ? "Ready · root" : "Ready");
         target.state = "done";
         release();
