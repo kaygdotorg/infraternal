@@ -1432,6 +1432,7 @@ def stalled_relay(topology, members, pingers, targets, replacement, candidate_st
     candidate = candidate_stats()
     recovered = max(replies) if all(reply is not None for reply in replies) else None
     return {"old_alive": after["event"] == "stats", "dropped": after["dropped"] - before["dropped"],
+            "old_hosts": after["hosts"], "candidate_hosts": candidate["hosts"],
             "candidate_links": candidate["links"],
             "reply_ms": round(recovered * 1000, 3) if recovered is not None else None}
 
