@@ -2,7 +2,7 @@
 /** The key list sorts keys into D370's fixed groups and words them plainly. */
 import { expect, test } from "bun:test";
 import type { ApiKeyRow } from "../../auth";
-import { endsIn, filterChip, filterKeys, groupKeys, keyFacts, scopeWords } from "./keys";
+import { endsIn, filterChip, filterKeys, groupKeys, keyFacts, scopeChips, scopeWords } from "./keys";
 
 /** A fixed "now" in Unix seconds, so every wording below is exact. */
 const NOW = 1_800_000_000;
@@ -47,13 +47,19 @@ test("a key shows both its dates (D383): the hard end, and the unused end only w
   expect(keyFacts(idleFirst)).toBe("Access: see hosts\nEnds in 30 days\nStops if unused in 3 days");
 });
 
-test("the filter turns known words into chips and keeps matching rows only", () => {
-  expect(filterChip(" Sign-in Keys ")).toBe("sign-in keys");
-  expect(filterChip("laptop")).toBeUndefined();
-  const groups = groupKeys([key("a", ["hosts:read"], 86_400), key("j", ["hosts:join"], 86_400), { ...key("t", ["terminal:connect"], 86_400), device: "Claude Code" }], NOW);
-  expect(filterKeys(groups, [], "").flatMap((g) => g.rows.map((r) => r.id))).toEqual(["j", "a", "t"]);
-  expect(filterKeys(groups, ["open terminals"], "").flatMap((g) => g.rows.map((r) => r.id))).toEqual(["t"]);
-  expect(filterKeys(groups, ["join keys"], "").map((g) => g.id)).toEqual(["join"]);
-  expect(filterKeys(groups, [], "claude").flatMap((g) => g.rows.map((r) => r.id))).toEqual(["t"]);
+test("the filter offers one chip per scope held, and keeps the keys that hold every chosen scope", () => {
+  const groups = groupKeys([key("a", ["hosts:read"], 86_400), key("j", ["hosts:join", "hosts:read"], 86_400), { ...key("t", ["terminal:connect"], 86_400), device: "Claude Code" }], NOW);
+  const chips = scopeChips(groups);
+  expect(chips).toEqual(["hosts:join", "hosts:read", "terminal:connect"]);
+  expect(filterChip(" Hosts:Join ", chips)).toBe("hosts:join");
+  expect(filterChip("laptop", chips)).toBeUndefined();
+  expect(filterChip("keys:write", chips)).toBeUndefined();
+  const ids = (list: ReturnType<typeof filterKeys>): string[] => list.flatMap((g) => g.rows.map((r) => r.id));
+  expect(ids(filterKeys(groups, [], ""))).toEqual(["j", "a", "t"]);
+  expect(ids(filterKeys(groups, ["hosts:read"], ""))).toEqual(["j", "a"]);
+  expect(ids(filterKeys(groups, ["hosts:read", "hosts:join"], ""))).toEqual(["j"]);
+  expect(ids(filterKeys(groups, ["hosts:join", "terminal:connect"], ""))).toEqual([]);
+  expect(ids(filterKeys(groups, [], "claude"))).toEqual(["t"]);
+  expect(ids(filterKeys(groups, ["hosts:read"], "device a"))).toEqual(["a"]);
   expect(filterKeys(groups, [], "zzz")).toEqual([]);
 });

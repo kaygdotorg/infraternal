@@ -51,6 +51,31 @@ for (const size of sizes) {
       await expect(rows).toHaveCount(1);
       await live.locator(".ui-chip-text").fill("");
       await expect(rows).toHaveCount(3);
+      // One toggle chip per scope held (D370, owner Z9): a tap presses it, puts the scope in the filter field and keeps only
+      // the keys holding it; a second tap clears it. The toggles are the shared chip, one row, never clipped.
+      const scopes = live.locator(".cl-keys-scopes .ui-chip");
+      await expect(scopes).toHaveText(["hosts:read", "keys:read", "keys:write", "sessions:read", "status:read", "terminal:connect"]);
+      const terminal = live.locator('.cl-keys-scopes .ui-chip[data-scope="terminal:connect"]');
+      await terminal.click();
+      await expect(terminal).toHaveAttribute("aria-pressed", "true");
+      await expect(live.locator(".ui-chip-field .ui-chip")).toHaveText(["terminal:connect"]);
+      await expect(rows).toHaveCount(1);
+      await live.locator('.cl-keys-scopes .ui-chip[data-scope="hosts:read"]').click();
+      await expect(rows).toHaveCount(1);
+      await live.locator('.cl-keys-scopes .ui-chip[data-scope="status:read"]').click();
+      await expect(page.getByText("No key matches.")).toBeVisible();
+      await live.locator('.cl-keys-scopes .ui-chip[data-scope="status:read"]').click();
+      await terminal.click();
+      await expect(terminal).toHaveAttribute("aria-pressed", "false");
+      await live.locator('.cl-keys-scopes .ui-chip[data-scope="hosts:read"]').click();
+      await expect(live.locator(".ui-chip-field .ui-chip")).toHaveCount(0);
+      await expect(rows).toHaveCount(3);
+      // A scope id typed in the field and ended with a space becomes the same chip, and its toggle shows pressed.
+      await live.locator(".ui-chip-text").fill("keys:write ");
+      await expect(live.locator('.cl-keys-scopes .ui-chip[data-scope="keys:write"]')).toHaveAttribute("aria-pressed", "true");
+      await expect(rows).toHaveCount(1);
+      await live.locator('.cl-keys-scopes .ui-chip[data-scope="keys:write"]').click();
+      await expect(rows).toHaveCount(3);
       await page.screenshot({ path: resolve(captures, `list-${size.name}.png`) });
 
       // The first revoke is refused by the double: the row stays and a toast says why.

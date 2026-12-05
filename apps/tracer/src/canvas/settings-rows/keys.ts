@@ -34,6 +34,8 @@ export interface KeyRow {
   ends: string;
   /** When the key stops if it goes unused, in the same words. Absent when the hard end comes first (the two dates are then the same). */
   idleEnds?: string;
+  /** The scopes the key holds, as the server names them (`hosts:join`). The filter chips are these ids. */
+  scopes: readonly string[];
   /** True when the key holds the join scope. */
   join: boolean;
 }
@@ -88,6 +90,7 @@ export function groupKeys(keys: readonly ApiKeyRow[], now: number): KeyGroup[] {
     access: scopeWords(k.scopes),
     ends: k.hardEndsAt === undefined ? "never" : endsIn(k.hardEndsAt, now),
     ...(k.hardEndsAt === undefined || k.endsAt < k.hardEndsAt ? { idleEnds: endsIn(k.endsAt, now) } : {}),
+    scopes: k.scopes,
     join: k.scopes.includes(JOIN_SCOPE),
   }));
   const groups: KeyGroup[] = [
@@ -102,26 +105,29 @@ export function keyFacts(row: KeyRow): string {
   return `Access: ${row.access}\nEnds ${row.ends}${row.idleEnds ? `\nStops if unused ${row.idleEnds}` : ""}`;
 }
 
-/** Words the filter turns into chips: the group names and every scope's plain words (D370: "one filter field that turns words into chips"). */
-export const FILTER_WORDS: readonly string[] = ["join keys", "sign-in keys", ...Object.values(SCOPE_WORDS)];
+/** Every scope held by at least one listed key, sorted: the chips the filter offers. A scope nobody holds is never offered. */
+export function scopeChips(groups: readonly KeyGroup[]): string[] {
+  return [...new Set(groups.flatMap((g) => g.rows.flatMap((r) => r.scopes)))].sort();
+}
 
-/** The chip a finished word becomes, or `undefined` when it is not one of `FILTER_WORDS` (it then stays as text that filters names). */
-export function filterChip(word: string): string | undefined {
+/** The chip a finished word becomes: the scope id it spells (case and spaces ignored), or `undefined` so it stays as text that filters names. */
+export function filterChip(word: string, known: readonly string[]): string | undefined {
   const w = word.trim().toLowerCase();
-  return FILTER_WORDS.find((known) => known === w);
+  return known.find((id) => id.toLowerCase() === w);
 }
 
 /**
- * Keeps the rows that match every chip and the unfinished text. A chip matches a group title or an access word; the text matches
- * the name or the access words. Groups left with no row are dropped. Case and extra spaces do not matter.
+ * Keeps the rows that hold every chosen scope and match the unfinished text. A chip is a scope id (`hosts:join`) and a row
+ * must hold all of them. The text matches the group title, the name, the plain access words or a scope id. Groups left with no
+ * row are dropped. Case and extra spaces do not matter.
  */
 export function filterKeys(groups: readonly KeyGroup[], chips: readonly string[], text: string): KeyGroup[] {
   const t = text.trim().toLowerCase();
   return groups.map((g) => ({
     ...g,
     rows: g.rows.filter((r) => {
-      const hay = `${g.title} ${r.name} ${r.access}`.toLowerCase();
-      return chips.every((c) => hay.includes(c)) && (!t || hay.includes(t));
+      const hay = `${g.title} ${r.name} ${r.access} ${r.scopes.join(" ")}`.toLowerCase();
+      return chips.every((c) => r.scopes.includes(c)) && (!t || hay.includes(t));
     }),
   })).filter((g) => g.rows.length > 0);
 }

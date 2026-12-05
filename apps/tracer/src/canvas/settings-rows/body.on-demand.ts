@@ -19,7 +19,7 @@ import type { Ctx } from "../context";
 import { el } from "../dom";
 import type { GroupDef, PanelId } from "./catalog";
 import { SETTING_DEFS, type SettingDef } from "./definitions.on-demand";
-import { filterChip, filterKeys, keyFacts, type KeyGroup, type KeysSource } from "./keys";
+import { filterChip, filterKeys, keyFacts, scopeChips, type KeyGroup, type KeysSource } from "./keys";
 import type { Spot } from "./model";
 import { updatesSource } from "../updates/source";
 import { routesSource } from "../mesh/networks";
@@ -75,7 +75,7 @@ function keyItem(key: { id: string; name: string; sub: string }, revoke: (row: H
  * The person's real keys, in D370's fixed groups (`settings-rows/keys.ts`), each under a heading in its own card. It reads once
  * when the window draws and once after each revoke: no timer, no poll, nothing wakes while the window is idle. A failed read
  * leaves one plain line and a Try again button, like a setting that could not load. A revoke that fails keeps the row and says why
- * in a toast. A revoked row fades out in the short press time (skipped under reduced motion) before the list is read again.
+ * in a toast. Under the filter field sits one tap-to-toggle chip per scope held (owner Z9); a tap adds or removes that scope in the field. A revoked row fades out in the short press time (skipped under reduced motion) before the list is read again.
  */
 function renderLiveKeys(cx: Ctx, pane: HTMLElement, source: KeysSource): () => void {
   const root = el("div", "ui-sp cl-keys-live");
@@ -95,6 +95,8 @@ function renderLiveKeys(cx: Ctx, pane: HTMLElement, source: KeysSource): () => v
   let data: KeyGroup[] = [];
   let filter: ChipInputController | undefined;
   let lists: HTMLElement | undefined;
+  /** The tap-to-toggle chip of each scope, so a chip in the filter field and its toggle always agree. */
+  let toggles = new Map<string, HTMLButtonElement>();
   /** Draws the groups that match the filter; the filter field itself stays put while the person types. */
   const draw = (): void => {
     lists?.remove();
@@ -134,11 +136,30 @@ function renderLiveKeys(cx: Ctx, pane: HTMLElement, source: KeysSource): () => v
       if (!groups.length) { status("No keys. Make one from the command line."); return; }
       const field = el("div", "cl-keys-filter");
       root.append(field);
+      const scopes = scopeChips(groups);
+      /** Shows each toggle pressed exactly when its scope is a chip in the field. */
+      const sync = (): void => { for (const [id, toggle] of toggles) toggle.setAttribute("aria-pressed", String(filter?.has(id) ?? false)); };
       filter = mountChipInput(field, {
         placeholder: "Filter keys", label: "Filter keys",
-        resolve: (word, delimited) => { const id = delimited ? filterChip(word) : undefined; return id ? { id, label: id } : undefined; },
-        onChange: draw, onToken: draw,
+        resolve: (word, delimited) => { const id = delimited ? filterChip(word, scopes) : undefined; return id ? { id, label: id } : undefined; },
+        onChange: () => { sync(); draw(); }, onToken: draw,
       });
+      // One toggle chip per scope held (the shared `ui-chip`, pressed as in the sharing dialog): a tap adds or removes it in the field.
+      const row = el("div", "cl-keys-scopes");
+      row.setAttribute("role", "group");
+      row.setAttribute("aria-label", "Filter by access");
+      toggles = new Map();
+      for (const id of scopes) {
+        const toggle = el("button", "ui-chip");
+        toggle.type = "button";
+        toggle.dataset.scope = id;
+        toggle.setAttribute("aria-pressed", "false");
+        toggle.append(el("span", "ui-chip-label", id));
+        toggle.addEventListener("click", () => { if (filter?.has(id)) filter.remove(id); else filter?.add({ id, label: id }); });
+        toggles.set(id, toggle);
+        row.append(toggle);
+      }
+      if (scopes.length) field.after(row);
       draw();
     }, () => { if (!gone) status("Couldn't load your keys.", load); });
   };
