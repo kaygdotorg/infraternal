@@ -80,13 +80,13 @@ export function measure(page: Page): Promise<Measures> {
   });
 }
 
-/** Looks for targets under the size, unnamed controls, and text or boxes that do not fit, anywhere in the shell. */
-export function audit(page: Page, target: number): Promise<Fault[]> {
-  return page.evaluate((least) => {
+/** Checks visible targets, control names and overflow within the requested surface. */
+export function audit(page: Page, target: number, surface = ".sh-root"): Promise<Fault[]> {
+  return page.evaluate(({ least, selector }) => {
     const faults: Fault[] = [];
     type Fault = { kind: "target" | "name" | "overflow" | "clipped" | "tip"; what: string; detail: string };
-    const root = document.querySelector<HTMLElement>(".sh-root");
-    if (!root) return [{ kind: "overflow", what: "shell", detail: "not on screen" }] as Fault[];
+    const root = document.querySelector<HTMLElement>(selector);
+    if (!root) return [{ kind: "overflow", what: selector, detail: "not on screen" }] as Fault[];
     const seen = (el: Element): boolean => { const r = el.getBoundingClientRect(), s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && r.right > 0 && r.left < innerWidth && r.bottom > 0 && r.top < innerHeight && !el.closest("[inert]"); };
     const label = (el: Element): string => `${el.tagName.toLowerCase()}.${[...el.classList].slice(0, 3).join(".")} "${(el.getAttribute("aria-label") ?? el.textContent ?? "").trim().slice(0, 40)}"`;
     if (document.documentElement.scrollWidth > innerWidth + 1) faults.push({ kind: "overflow", what: "page", detail: `${document.documentElement.scrollWidth} > ${innerWidth}` });
@@ -106,13 +106,13 @@ export function audit(page: Page, target: number): Promise<Fault[]> {
       if (seen(el) && el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflowX !== "hidden") faults.push({ kind: "overflow", what: label(el), detail: `${el.scrollWidth} > ${el.clientWidth}` });
     }
     // A box that stands out of its window's side is cut there.
-    for (const el of root.querySelectorAll<HTMLElement>(".sh-content *, .ui-window-head > *, .sh-dock *, .sh-sidebar *")) {
+    for (const el of root.querySelectorAll<HTMLElement>(".sh-content *, .ui-window-head > *, .sh-dock *, .sh-sidebar *, .auth-card *")) {
       if (!seen(el) || el.closest("svg, .ui-theme-strip, .ui-edge, .bm-branches, .terminal-host, [aria-hidden=true], .ui-split, .sh-sidebar-edge")) continue;
-      const holder = el.closest(".ui-window, .sh-sidebar, .sh-dock")?.getBoundingClientRect();
+      const holder = el.closest(".ui-window, .sh-sidebar, .sh-dock, .auth-card")?.getBoundingClientRect();
       if (!holder) continue;
       const r = el.getBoundingClientRect();
       if (r.right > holder.right + 1 || r.left < holder.left - 1) { faults.push({ kind: "clipped", what: label(el), detail: `${r.left.toFixed(1)}..${r.right.toFixed(1)} outside ${holder.left.toFixed(1)}..${holder.right.toFixed(1)}` }); if (faults.length > 40) break; }
     }
     return faults;
-  }, target);
+  }, { least: target, selector: surface });
 }

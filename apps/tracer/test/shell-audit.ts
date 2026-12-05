@@ -318,7 +318,7 @@ function looks(page: Page): Promise<Looks> {
   return page.evaluate(() => {
     const PROPS = ["font-size", "line-height", "font-weight", "letter-spacing", "color", "background-color", "border-top-left-radius", "border-top-width", "border-top-color", "padding", "column-gap", "row-gap", "min-height", "box-shadow", "backdrop-filter", "opacity", "transition-property", "transition-duration", "transition-timing-function", "animation-name", "animation-duration", "cursor"];
     const out: Record<string, Record<string, Set<string>>> = {};
-    for (const el of document.querySelectorAll<HTMLElement>(".sh-root *, .palette, .palette *, .ui-follow-root *, [role=menu], [role=menu] *")) {
+    for (const el of document.querySelectorAll<HTMLElement>(".sh-root *, .auth-screen *, .palette, .palette *, .ui-follow-root *, [role=menu], [role=menu] *")) {
       if (!el.classList.length || el.closest("svg, .terminal-host, .sh-term, .doc, .perf-hud") || !el.getClientRects().length) continue;
       const state = ["aria-current", "aria-selected", "aria-checked", "aria-pressed", "aria-expanded", "data-active", "data-focused", "disabled", "data-danger"].filter((name) => el.hasAttribute(name) && el.getAttribute(name) !== "false");
       const key = `${el.tagName.toLowerCase()}.${[...el.classList].filter((name) => !/^(xterm|is-|torph)/.test(name)).sort().join(".")}${state.map((name) => `[${name}]`).join("")}${el.matches(":hover") ? ":hover" : ""}`;
@@ -376,7 +376,7 @@ for (const row of ROWS) {
     const mock = await open("mock"), port = await open("port");
     const deltas = compare(await measure(mock.page), await measure(port.page));
     const styles = compareLooks(await looks(mock.page), await looks(port.page));
-    const faults = await audit(port.page, row.phone ? 44 : 0).catch(() => []);
+    const faults = await audit(port.page, row.phone ? 44 : 0, row.hash === "approval" ? ".auth-screen" : undefined).catch(() => []);
     const shots = await Promise.all([mock.page.screenshot(), port.page.screenshot()]);
     await pair.setViewportSize({ width: 2 * width + 8, height });
     await pair.setContent(`<body style="margin:0;background:#c00;display:flex;gap:8px">${shots.map((png) => `<img style="width:${width}px" src="data:image/png;base64,${png.toString("base64")}">`).join("")}`);
