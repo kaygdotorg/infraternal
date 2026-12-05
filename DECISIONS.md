@@ -3752,6 +3752,14 @@ access (#341 B19).
      app windows bullet no longer exists. macOS builds and app-window tests run
      on `macos-01-std`.
      - *Later (owner, 2026-11-21, #557):* D375 A1 replaces the "permanent keys rejected" rule (every API key has an approved hard end), and D383 amends it again: API keys have two dates and both can be "forever".
+     - **Amendment (owner, 2026-12-05, #768):** an interactive terminal
+       client (TUI) is in scope, "yes with no limits, basically mimics the
+       web client where it makes sense". The automation-only rule above
+       stays for the plain CLI commands; the TUI is its own client mode
+       of the `infraternal` binary. Library: ratatui inside the binary
+       (owner "agreed"; J1852 measured 0 idle wakeups, 3.1 MiB, +385 KiB;
+       OpenTUI and vercel-labs/tui were rejected for size, runtime or idle
+       wakeups).
 312. **Layout edits live per tab; the server is the only saved copy
      (owner, 2026-10-30, #250; replaces the multi-tab layout journal):**
      - Each tab keeps its unconfirmed canvas layout edits in memory and
@@ -4230,6 +4238,13 @@ access (#341 B19).
      - Boot machines (#156) stay deferred, and their UI is grilled later:
        "I would like to grill the UI when we get close to defininig /
        building the architecture."
+     - **Amendment (owner, 2026-12-05, #691):** the cards are called
+       **Presets** again (Appearance → Presets: Solid, Tinted, Frosted and
+       the person's own); this reverses the rename to Themes above.
+       "Colour" keeps its name for colour schemes. Owner: "agreed" when
+       told a card bundles glass level, colours, fonts, background and UI
+       size. Also: "solid with liquid glass shouldn't be possible": with
+       Solid selected, the Liquid glass control is unavailable.
 342. **App windows on the canvas, and joining with keys (owner grill,
      2026-11-04, #146, D337):**
      - **The card:** an app window keeps the terminal's card, but has its own
