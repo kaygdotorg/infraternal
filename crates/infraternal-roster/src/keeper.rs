@@ -471,6 +471,7 @@ impl Keeper {
     /// The clock cannot establish a new offline window.
     pub fn begin_setup_presence(&mut self, clock: &dyn TrustedClock) -> Result<(), KeeperError> {
         let view = self.view();
+        self.offline.clear();
         for id in view.offline_admissions.keys() {
             self.observe_setup_offline(*id, clock)?;
         }

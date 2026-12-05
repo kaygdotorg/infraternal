@@ -211,6 +211,14 @@ fn ephemeral_removal_stays_with_its_policy_and_continuous_offline_window() {
             .remove_offline_setup_machine(other, other_id, &clock)
             .is_err()
     );
+    clock.wall.set(2_800);
+    clock.monotonic.set(start + Duration::from_secs(1_800));
+    keeper.begin_setup_presence(&clock).unwrap();
+    assert!(
+        keeper
+            .remove_offline_setup_machine(other, other_id, &clock)
+            .is_err()
+    );
 }
 
 /// A claim with a valid possession proof for a fresh machine.

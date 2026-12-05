@@ -124,7 +124,11 @@ impl Auth {
         if !keys.presence.ready() {
             return Err(Error::RemoteUnavailable);
         }
-        let clock = self.setup_presence_clock()?;
+        let clock = if online {
+            Clock(None)
+        } else {
+            self.setup_presence_clock()?
+        };
         keys.presence_keeper(move |keeper| {
             if online {
                 keeper.observe_setup_online(installation);
