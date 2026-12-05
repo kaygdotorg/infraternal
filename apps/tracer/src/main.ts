@@ -5,6 +5,7 @@ import { registerSignOut } from "./sign-out";
 import { warmOfflineShell } from "./offline-cache";
 import type { DrawingIdentity } from "./offline-drawing";
 import { forgetAccountWork, sessionNotifications } from "./account-lifetime";
+import { clearAccountStorage } from "./account-storage";
 import { recordSignIn } from "./hints";
 import type { FaultyTerminal } from "../../../packages/ui/src/faulty-terminal";
 import { glitchText } from "../../../packages/ui/src/glitch";
