@@ -1,8 +1,9 @@
-/// Real SSH bootstrap, automatic kernel mesh joining and a surviving terminal in owned containers (#201).
-/// Unrestricted Output callbacks are route diagnostics. A readiness PTY created
-/// after the ingress fence and a separate fresh post-join marker supply causal
-/// mesh-byte witnesses, separately labeled from unrestricted timings [263].
-/// Optional release cycles retain the same writer across repeated path moves.
+//! Real SSH bootstrap, automatic mesh joining and a surviving terminal in owned containers (#201).
+//! Unrestricted Output callbacks are route diagnostics. A readiness PTY created
+//! after the ingress fence and a separate fresh post-join marker supply causal
+//! mesh-byte witnesses, separately labeled from unrestricted timings [263].
+//! Optional release cycles retain the same writer across repeated path moves.
+
 use super::*;
 use crate::remote_runtime::tests::mesh_namespace::{
     Echo, local_daemon, namespace_pool, proof_routes, root_fixture_home, wait_link,
@@ -75,7 +76,9 @@ fn fence_rules(node: std::net::IpAddr, controller: std::net::IpAddr, name: &str)
 
 /// Hold only this fixture's encrypted outer path; enrolled control stays live.
 fn mesh_cut_rules(port: u16, name: &str) -> String {
-    format!("table inet {name} {{ chain input {{ type filter hook input priority -10; policy accept; udp dport {port} counter drop; }} chain output {{ type filter hook output priority -10; policy accept; udp sport {port} counter drop; }} }}")
+    format!(
+        "table inet {name} {{ chain input {{ type filter hook input priority -10; policy accept; udp dport {port} counter drop; }} chain output {{ type filter hook output priority -10; policy accept; udp sport {port} counter drop; }} }}"
+    )
 }
 
 fn save_canary_fence(
@@ -167,23 +170,25 @@ async fn mesh_acceptance_node_counters() {
 }
 
 /// Both fixture transports expose the identical bounded public counter query.
-async fn serve_peer_counter<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(mut socket: S) {
-        let mut key = [0_u8; 32];
-        if socket.read_exact(&mut key).await.is_err() {
-            return;
-        }
-        // These counters came from the kernel `WireGuard` device. `GotaTun`, now the only engine,
-        // keeps them inside the infraternal agent's process, so this sidecar reports none (null),
-        // as it already did once `GotaTun` became the default, until it queries the agent (#260
-        // follow-up).
-        let _ = PublicKey(key);
-        let report = serde_json::Value::Null;
-        // A bounded diagnostic requester may have timed out and closed its
-        // socket; that must not terminate this owned public-counter sidecar.
-        let _ = socket
-            .write_all(&serde_json::to_vec(&report).unwrap())
-            .await;
-        let _ = socket.shutdown().await;
+async fn serve_peer_counter<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut socket: S,
+) {
+    let mut key = [0_u8; 32];
+    if socket.read_exact(&mut key).await.is_err() {
+        return;
+    }
+    // These counters came from the kernel `WireGuard` device. `GotaTun`, now the only engine,
+    // keeps them inside the infraternal agent's process, so this sidecar reports none (null),
+    // as it already did once `GotaTun` became the default, until it queries the agent (#260
+    // follow-up).
+    let _ = PublicKey(key);
+    let report = serde_json::Value::Null;
+    // A bounded diagnostic requester may have timed out and closed its
+    // socket; that must not terminate this owned public-counter sidecar.
+    let _ = socket
+        .write_all(&serde_json::to_vec(&report).unwrap())
+        .await;
+    let _ = socket.shutdown().await;
 }
 
 /// One post-arrival query reads the node's exact public kernel timestamp without
@@ -193,15 +198,26 @@ async fn node_counters_observation(
     server_key: PublicKey,
 ) -> Option<serde_json::Value> {
     if let Some(path) = std::env::var_os("ACCEPTANCE_COUNTER_PIPE") {
-        return read_node_counter_stream(tokio::net::UnixStream::connect(path).await.ok()?, server_key).await;
+        return read_node_counter_stream(
+            tokio::net::UnixStream::connect(path).await.ok()?,
+            server_key,
+        )
+        .await;
     }
-    read_node_counter_stream(tokio::net::TcpStream::connect(SocketAddr::new(node, 4931))
-        .await
-        .ok()?, server_key).await
+    read_node_counter_stream(
+        tokio::net::TcpStream::connect(SocketAddr::new(node, 4931))
+            .await
+            .ok()?,
+        server_key,
+    )
+    .await
 }
 
 /// Read one bounded response; the private fixture pipe avoids emulated RTT.
-async fn read_node_counter_stream<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(mut socket: S, server_key: PublicKey) -> Option<serde_json::Value> {
+async fn read_node_counter_stream<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut socket: S,
+    server_key: PublicKey,
+) -> Option<serde_json::Value> {
     socket.write_all(&server_key.0).await.ok()?;
     let mut reply = Vec::new();
     socket.take(4096).read_to_end(&mut reply).await.ok()?;
@@ -572,7 +588,15 @@ async fn mesh_acceptance_real_addhost() {
             .unwrap();
     let host = Uuid::from_slice(&id).unwrap();
     let remote = hosts.actor(host).await.unwrap();
-    wait_link(&remote, if standing { ServerLinkKind::Fallback } else { ServerLinkKind::Mesh }).await;
+    wait_link(
+        &remote,
+        if standing {
+            ServerLinkKind::Fallback
+        } else {
+            ServerLinkKind::Mesh
+        },
+    )
+    .await;
     let session = remote
         .open(TerminalSize {
             cols: 80,
@@ -601,8 +625,10 @@ async fn mesh_acceptance_real_addhost() {
                     "phase":"after_initial_echo_before_mesh_release",
                     "done_wall_us":wall_us(done_wall),
                     "callbacks":observer_snapshot(&capture),
-                })).unwrap(),
-            ).unwrap();
+                }))
+                .unwrap(),
+            )
+            .unwrap();
         }
         assert!(tls_count >= 1, "bootstrap TLS handshake was not observed");
         assert_eq!(control_count, 1, "bootstrap activated multiple transports");
@@ -617,26 +643,43 @@ async fn mesh_acceptance_real_addhost() {
     let mut standing_peer = None;
     let mut release_wall = None;
     if standing {
-        assert!(std::env::var_os("ACCEPTANCE_COUNTER_PIPE").is_some(), "standing observer must bypass the emulated network");
+        assert!(
+            std::env::var_os("ACCEPTANCE_COUNTER_PIPE").is_some(),
+            "standing observer must bypass the emulated network"
+        );
         let prepared = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                if let Some(peer) = node_counters_observation(node, server_mesh.public_key).await { break peer; }
+                if let Some(peer) = node_counters_observation(node, server_mesh.public_key).await {
+                    break peer;
+                }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(prepared["handshake_secs"], 0, "held mesh already joined");
         release_wall = Some(SystemTime::now());
         nft("delete table inet acceptance_initial_hold");
         // Observe the exact node clock over the private fixture pipe. A TCP
         // counter RPC would add the emulated RTT before generating the marker.
         // Polling and firewall overhead remain in the result; subtract nothing.
-        standing_peer = Some(tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                if let Some(peer) = node_counters_observation(node, server_mesh.public_key).await
-                    && peer["handshake_secs"].as_u64().is_some_and(|seconds|seconds != 0) { break peer; }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        }).await.unwrap());
+        standing_peer = Some(
+            tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    if let Some(peer) =
+                        node_counters_observation(node, server_mesh.public_key).await
+                        && peer["handshake_secs"]
+                            .as_u64()
+                            .is_some_and(|seconds| seconds != 0)
+                    {
+                        break peer;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap(),
+        );
         let counter_finished = stage_observer.then(SystemTime::now);
         capture.clear_terminal_milestones();
         let fence_started = stage_observer.then(SystemTime::now);
@@ -650,7 +693,10 @@ async fn mesh_acceptance_real_addhost() {
         let send_finished = stage_observer.then(SystemTime::now);
         echo.wait(&expected).await;
         standing_first = capture.first_terminal_after(terminal_writer, boundary);
-        assert!(standing_first.is_some(), "fresh standing marker has no authenticated Output witness");
+        assert!(
+            standing_first.is_some(),
+            "fresh standing marker has no authenticated Output witness"
+        );
         if stage_observer {
             // Attribute fixture scheduling separately; no overhead is removed
             // from the causal handshake-to-Output acceptance boundary.
@@ -684,7 +730,10 @@ async fn mesh_acceptance_real_addhost() {
         );
     }
     if let Some(first) = &standing_first {
-        assert!(joined >= release_wall.unwrap() && joined <= first.wall, "standing witness is not after the fresh node handshake");
+        assert!(
+            joined >= release_wall.unwrap() && joined <= first.wall,
+            "standing witness is not after the fresh node handshake"
+        );
     }
     assert!(
         joined >= start_wall && joined <= SystemTime::now(),
@@ -773,8 +822,10 @@ async fn mesh_acceptance_real_addhost() {
         release_cycle_count <= 10,
         "release cycle count exceeds its lab bound"
     );
-    assert!(release_cycle_count == 0 || (standing && !baseline_transport),
-        "release cycles require a preserved standing terminal");
+    assert!(
+        release_cycle_count == 0 || (standing && !baseline_transport),
+        "release cycles require a preserved standing terminal"
+    );
     let mut release_path_cycles = Vec::new();
     if fallback_echo.is_ok() {
         for cycle in 1..=release_cycle_count {
@@ -915,7 +966,12 @@ async fn mesh_acceptance_real_addhost() {
         "natural_success_to_complete_post_fence_marker_us":natural_witness.then(||witness.duration_since(done).as_micros()),
         "natural_node_handshake_to_complete_post_fence_marker_us":natural_witness.then(||witness_wall.duration_since(joined).unwrap().as_micros()),
     });
-    for fields in [canary_report, session_report, standing_report, natural_report] {
+    for fields in [
+        canary_report,
+        session_report,
+        standing_report,
+        natural_report,
+    ] {
         report
             .as_object_mut()
             .unwrap()
@@ -931,7 +987,8 @@ async fn mesh_acceptance_real_addhost() {
     report["expected_terminal_bytes"] = serde_json::json!(expected.len());
     report["verified_terminal_bytes"] = serde_json::json!(byte_integrity.then_some(expected.len()));
     report["terminal_writer_id"] = serde_json::json!(terminal_writer);
-    report["standing_first_output_writer_id"] = serde_json::json!(standing_first.as_ref().map(|event|event.stream));
+    report["standing_first_output_writer_id"] =
+        serde_json::json!(standing_first.as_ref().map(|event| event.stream));
     std::fs::write(
         scratch.join("acceptance.json"),
         serde_json::to_vec_pretty(&report).unwrap(),
