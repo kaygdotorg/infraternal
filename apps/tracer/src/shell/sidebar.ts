@@ -209,15 +209,36 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
   };
   /** One tab stop in the whole sidebar: the row of what is on screen. */
   const roving = (at?: HTMLElement): void => {
-    const here = at ?? rowOf(active) ?? rows()[0];
+    // The tab stop goes on the row of what is on screen. Asking whether a row is laid out would force a layout right after a redraw, so
+    // here a row counts when its section is open: on the way to a first paint that is what "laid out" comes to.
+    const folded = (row: HTMLElement): boolean => Boolean(row.closest(".bm-sec:not([data-open]) .bm-fold"));
+    const current = [...blocks.querySelectorAll<HTMLElement>(ROWS)].find((row) => idOf(row) === active && !folded(row));
+    const here = at ?? current ?? rows()[0];
     for (const row of blocks.querySelectorAll<HTMLElement>(`${ROWS}, .bm-subhead[tabindex]`)) { const index = row === here ? 0 : -1; if (row.tabIndex !== index || !row.hasAttribute("tabindex")) row.tabIndex = index; }
   };
   const keys = (row: HTMLElement): void => { roving(row); row.focus({ preventScroll: true }); row.scrollIntoView({ block: "nearest" }); };
 
   const draw = (tree: Tree, sections: BranchSection[], label: string): void => {
     tree.block.hidden = !sections.length;
-    const signature = JSON.stringify(sections);
-    if (signature === tree.drawn && tree.menu) { tree.menu.select(active, true, false); return; }
+    // The fold state is the one thing a section switch changes in a tree that otherwise stays the same: it is two attributes on the section
+    // (the tree's own head press writes the same two), so it is applied in place. Rebuilding the whole tree for it cost a layout and a
+    // style pass over every row on each switch.
+    const signature = JSON.stringify(sections.map((section) => ({ ...section, open: undefined })));
+    if (signature === tree.drawn && tree.menu) {
+      const quiet = [...tree.root.querySelectorAll<HTMLElement>(".bm-sec")].filter((part) => {
+        const section = sections.find((candidate) => candidate.id === part.dataset.id);
+        const open = Boolean(section?.open && section.leaves.length);
+        if (!section || part.hasAttribute("data-open") === open) return false;
+        part.toggleAttribute("data-open", open);
+        part.setAttribute("aria-expanded", String(open));
+        return true;
+      });
+      // As a rebuilt tree would be, the changed sections are already in their shape: no fold plays.
+      for (const part of quiet) part.classList.add("no-motion");
+      if (quiet.length) requestAnimationFrame(() => { for (const part of quiet) part.classList.remove("no-motion"); });
+      tree.menu.select(active, true, false);
+      return;
+    }
     tree.drawn = signature;
     const focused = tree.root.contains(document.activeElement) ? idOf(document.activeElement!) : "";
     tree.menu?.dispose();
