@@ -49,6 +49,12 @@
 //! is caught only by [`Keeper::observe`]; there is no automatic failover and
 //! one writer per deployment.
 //!
+//! **One process.** The keeper holds an exclusive lock on `keeper.lock` in
+//! its directory for its whole life. A second keeper on the same directory,
+//! in this or another process, is refused with [`KeeperError::Busy`]
+//! (#763 F6), so the continuity record and its temporary file have one
+//! writer.
+//!
 //! The keeper is a library in slice 1: the server will open it once a
 //! genesis exists. It runs no timer and no background task.
 
@@ -145,6 +151,9 @@ pub enum KeeperError {
     /// A keeper file operation failed.
     #[error("roster keeper file failed: {0}")]
     Io(#[from] io::Error),
+    /// Another keeper holds this directory's lock.
+    #[error("another roster keeper has this directory open")]
+    Busy,
     /// The key file is missing, malformed or readable by others.
     #[error("roster keeper key refused: {0}")]
     Key(&'static str),
@@ -189,6 +198,8 @@ pub struct Keeper {
     verifier: Verifier,
     /// Whether writes are allowed.
     continuity: Continuity,
+    /// Open `keeper.lock`, holding the exclusive lock until drop.
+    _lock: File,
 }
 
 impl Keeper {
@@ -209,6 +220,7 @@ impl Keeper {
     ) -> Result<Self, KeeperError> {
         let dir = dir.into();
         create_private_dir(&dir)?;
+        let lock = lock_dir(&dir)?;
         if dir.join("keeper.db").exists() || dir.join("keeper.key").exists() {
             return Err(KeeperError::Key("keeper directory is already in use"));
         }
@@ -230,6 +242,7 @@ impl Keeper {
             public,
             verifier,
             continuity: Continuity::Proven,
+            _lock: lock,
         };
         keeper.write_continuity()?;
         Ok(keeper)
@@ -244,6 +257,10 @@ impl Keeper {
     /// open: the keeper opens read-only and [`Keeper::continuity`] says why.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, KeeperError> {
         let dir = dir.into();
+        if !dir.is_dir() {
+            return Err(KeeperError::Key("keeper directory is missing"));
+        }
+        let lock = lock_dir(&dir)?;
         let key = read_key(&dir)?;
         let db = open_db(&dir)?;
         let genesis: Vec<u8> =
@@ -275,6 +292,7 @@ impl Keeper {
             public,
             verifier,
             continuity: Continuity::Proven,
+            _lock: lock,
         };
         keeper.continuity = keeper.check_continuity()?;
         Ok(keeper)
@@ -638,6 +656,26 @@ impl Keeper {
             })
         })
         .transpose()
+    }
+}
+
+/// Open `keeper.lock` in `dir` and take its exclusive lock without
+/// waiting. The lock is released when the returned file is dropped, also
+/// when the process dies, so a crash never leaves the directory locked.
+fn lock_dir(dir: &Path) -> Result<File, KeeperError> {
+    let path = dir.join("keeper.lock");
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(KeeperError::Busy),
+        Err(fs::TryLockError::Error(e)) => Err(e.into()),
     }
 }
 

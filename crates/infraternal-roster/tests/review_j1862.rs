@@ -369,3 +369,53 @@ fn fork_at_head_detected_after_compaction() {
             .is_some()
     );
 }
+
+/// R6, R6b (F6): only one keeper opens a directory at a time. Racing
+/// opens from four threads admit exactly one; the others get `Busy`, so
+/// two keeper instances can never spend uses side by side. The directory
+/// opens again once the first keeper is dropped.
+#[test]
+fn second_keeper_instance_is_refused() {
+    let fx = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("k");
+    let mut first = new_keeper(&fx, &path);
+    let (policy_id, secret) = issue(&fx, &mut first, 1);
+    assert!(matches!(Keeper::open(&path), Err(KeeperError::Busy)));
+    assert!(matches!(
+        Keeper::create(&path, &fx.genesis, &fx.pin, copy_key(&fx.keeper)),
+        Err(KeeperError::Busy)
+    ));
+    drop(first);
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let barrier = std::sync::Arc::clone(&barrier);
+            let path = path.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                let opened = Keeper::open(&path);
+                let busy = matches!(opened, Err(KeeperError::Busy));
+                // Hold the winner until every thread has tried.
+                barrier.wait();
+                (opened.is_ok(), busy)
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(results.iter().filter(|(ok, _)| *ok).count(), 1);
+    assert_eq!(results.iter().filter(|(_, busy)| *busy).count(), 3);
+
+    let mut keeper = Keeper::open(&path).unwrap();
+    let clock = Clock(Cell::new(Some(100)));
+    keeper
+        .claim_setup_use(&claim(&fx, policy_id), &secret, &clock)
+        .unwrap();
+    assert!(
+        keeper
+            .claim_setup_use(&claim(&fx, policy_id), &secret, &clock)
+            .is_err()
+    );
+    assert_eq!(keeper.view().policy(&policy_id).unwrap().uses, 1);
+}
