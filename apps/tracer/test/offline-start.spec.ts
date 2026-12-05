@@ -9,8 +9,10 @@
  * - **lie-fi:** accepts every connection and never answers a byte (hotel Wi-Fi, a dead tunnel);
  * - **down:** the port is closed, so every connection is refused at once.
  *
- * It can also pretend to be the next release (`release = 2`): the worker then carries another version and the page
- * another title, which is all a browser needs to see an update.
+ * It can also pretend to be the next release (`release = 2`): the worker then carries another version, its list leaves
+ * out one chunk (as if the next build no longer had it), and the page has another title. That is all a browser needs to
+ * see an update, and it gives an "old" chunk only the earlier release's cache holds. The server records every path it
+ * is asked for, so a test can check what an update downloads.
  *
  * Each case is a cold start: a new tab in the same browser profile, after a first online visit installed the worker.
  * A tiny probe added before the page's own scripts records when the first card appears, measured from navigation
@@ -35,6 +37,20 @@ const origin = `http://localhost:${port}`;
 /** The shell version the pretend next release carries. */
 const NEXT_VERSION = "0123456789abcdef";
 
+/** The first chunk of the build's list: the pretend next release leaves it out, so only the earlier cache holds it. */
+async function droppedChunk(): Promise<string> {
+  const { paths } = JSON.parse(await readFile(join(dist, "precache.json"), "utf8")) as { paths: string[] };
+  const chunk = paths.find((path) => /^\/chunk-[A-Za-z0-9]{8}\.js$/.test(path));
+  if (!chunk) throw new Error("the build lists no chunk");
+  return chunk;
+}
+
+/** True for the content-hashed names an update must never download again (offline-shell-routes.ts `hashedName`). */
+const hashed = (path: string): boolean => /^\/chunk-[A-Za-z0-9]{8}\.js$|^\/ghostty-vt-[A-Za-z0-9]{8}\.wasm$|\.[0-9a-f]{10}\.(?:js|css|woff2)$/.test(path);
+
+/** The shell caches the page's origin holds, in the order they were made. */
+const shellCaches = (page: Page): Promise<string[]> => page.evaluate(async () => (await caches.keys()).filter((name) => name.startsWith("infraternal-shell-")));
+
 /** Content types for the files the build holds. */
 const types: Record<string, string> = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".wasm": "application/wasm",
@@ -49,6 +65,8 @@ type Mode = "online" | "lie-fi" | "down";
 class ShellServer {
   /** 2 serves the build as if it were the next release; see the file comment. */
   release: 1 | 2 = 1;
+  /** Every path asked for, in order. */
+  readonly asked: string[] = [];
   private mode: Mode = "online";
   private tcp: Server | undefined;
   /** Every open connection, answered or held; all are destroyed when the mode changes or the test ends. */
@@ -94,6 +112,7 @@ class ShellServer {
   /** Serves the build, a signed-out session and a set-up server. */
   private async answer(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const path = decodeURIComponent(new URL(request.url ?? "/", origin).pathname);
+    this.asked.push(path);
     if (path === "/auth/status") { response.writeHead(200, { "Content-Type": "application/json" }).end('{"setup_required":false}'); return; }
     if (path.startsWith("/auth/")) { response.writeHead(401, { "Content-Type": "application/json" }).end("{}"); return; }
     const last = path.slice(path.lastIndexOf("/") + 1);
@@ -102,7 +121,9 @@ class ShellServer {
     if (!full.startsWith(dist)) { response.writeHead(404).end(); return; }
     try {
       let body: Buffer | string = await readFile(full);
-      if (this.release === 2 && file === "/offline.worker.js") body = body.toString().replace(/"version":"[0-9a-f]{16}"/, `"version":"${NEXT_VERSION}"`);
+      if (this.release === 2 && file === "/offline.worker.js") {
+        body = body.toString().replace(/"version":"[0-9a-f]{16}"/, `"version":"${NEXT_VERSION}"`).replace(`"${await droppedChunk()}",`, "");
+      }
       if (this.release === 2 && file === "index.html") body = body.toString().replace("<title>infraternal</title>", "<title>infraternal next</title>");
       response.writeHead(200, { "Content-Type": types[extname(full)] ?? "application/octet-stream", "Cache-Control": "no-cache" }).end(body);
     } catch { response.writeHead(404).end(); }
@@ -213,25 +234,83 @@ test("online start-up shows no Connecting card when the server answers quickly",
   } finally { await context.close(); }
 });
 
-test("a new release installs in the background and takes over only when no other tab runs the old one", async ({ browser }) => {
+/** Lets the next release install and wait, asking for an update check so the wait is deterministic. */
+async function nextReleaseWaiting(page: Page): Promise<void> {
+  await expect.poll(() => page.evaluate(async () => {
+    const registration = await navigator.serviceWorker.getRegistration();
+    if (!registration?.waiting) await registration?.update().catch(() => undefined);
+    return Boolean(registration?.waiting);
+  }), { timeout: 30_000, message: "the next release installs and waits" }).toBe(true);
+}
+
+test("a new release installs without downloading hashed files again, waits for other tabs, and cleans up on a cold start", async ({ browser }) => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   try {
     await installShell(context);
-    server.release = 2;
     const [a, b] = [await context.newPage(), await context.newPage()];
     await a.goto(origin); await b.goto(origin);
-    // The navigations above already asked for the worker script; update() only makes the wait deterministic.
-    await expect.poll(() => a.evaluate(async () => {
-      const registration = await navigator.serviceWorker.getRegistration();
-      if (!registration?.waiting) await registration?.update().catch(() => undefined);
-      return Boolean(registration?.waiting);
-    }), { timeout: 30_000, message: "the next release installs and waits" }).toBe(true);
+    const first = await shellCaches(a);
+    server.release = 2;
+    const askedBefore = server.asked.length;
+    await nextReleaseWaiting(a);
+    // T1: the hashed files were copied from the earlier cache, not downloaded again.
+    expect(server.asked.slice(askedBefore).filter(hashed)).toEqual([]);
     // Another tab still runs the old release, so a reload keeps the old page.
     await a.reload(); await expect(a).toHaveTitle("infraternal");
     await b.close();
-    // Now the reload is the only window: the new release takes over and answers it, and only its cache is left.
+    // Now the reload is the only window: the new release takes over and answers it.
     await a.reload(); await expect(a).toHaveTitle("infraternal next");
-    await expect.poll(() => a.evaluate(async () => (await caches.keys()).filter((name) => name.startsWith("infraternal-shell-"))), { timeout: 10_000 })
-      .toEqual([`infraternal-shell-${NEXT_VERSION}`]);
+    // The earlier cache stays while a window exists (that window could still run the old release).
+    expect(await shellCaches(a)).toEqual([...first, `infraternal-shell-${NEXT_VERSION}`]);
+    // A cold start (no window left) clears it. A just-closed tab can still count as a window for a moment, so a start
+    // that still saw it is closed and tried again.
+    await a.close();
+    let left: string[] = [];
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const c = await context.newPage(); await c.goto(origin);
+      await expect.poll(() => shellCaches(c), { timeout: 3_000 }).toEqual([`infraternal-shell-${NEXT_VERSION}`]).catch(() => undefined);
+      left = await shellCaches(c);
+      await c.close();
+      if (left.length === 1) break;
+    }
+    expect(left).toEqual([`infraternal-shell-${NEXT_VERSION}`]);
+  } finally { await context.close(); }
+});
+
+test("J1875 R1: a tab that still runs the old release keeps its files, also offline, when a new tab takes the update", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await installShell(context);
+    const a = await context.newPage();
+    await a.goto(origin); await expect(a).toHaveTitle("infraternal");
+    const first = await shellCaches(a);
+    server.release = 2;
+    await nextReleaseWaiting(a);
+    // A navigation cannot tell this new tab from a reload, so the new release may take over here.
+    const b = await context.newPage();
+    await b.goto(origin); await expect(b).toHaveTitle("infraternal next");
+    // Tab A still runs release 1: its cache stays, and a chunk only release 1 has still loads with the server down.
+    await expect.poll(() => shellCaches(a)).toEqual([...first, `infraternal-shell-${NEXT_VERSION}`]);
+    await server.switch("down");
+    const chunk = await droppedChunk();
+    expect(await a.evaluate(async (path) => (await fetch(path)).status, chunk)).toBe(200);
+  } finally { await context.close(); }
+});
+
+test("J1875 R2: with a stale shell cache left over, the take-over answers with the waiting release, not the stale one", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await installShell(context);
+    const a = await context.newPage();
+    await a.goto(origin); await expect(a).toHaveTitle("infraternal");
+    // A left-over cache of an older release, made after the current one (Safari kept one past activate, J1864).
+    await a.evaluate(async () => {
+      const stale = await caches.open("infraternal-shell-aaaaaaaaaaaaaaaa");
+      await stale.put("/", new Response("<!doctype html><title>infraternal stale</title>", { headers: { "Content-Type": "text/html" } }));
+    });
+    server.release = 2;
+    await nextReleaseWaiting(a);
+    await a.reload();
+    await expect(a).toHaveTitle("infraternal next");
   } finally { await context.close(); }
 });
