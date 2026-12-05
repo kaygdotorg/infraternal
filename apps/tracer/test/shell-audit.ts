@@ -12,6 +12,8 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { chromium, firefox, type Page } from "playwright";
+import { expect } from "playwright/test";
+import { approvalFragment, approvalTitle, mockApprovalReview } from "./approval-review-fixture";
 import { audit, measure, type Measures } from "./shell-measure";
 
 /** The origin that serves the approved mockup. */
@@ -159,11 +161,11 @@ const ROWS: Row[] = [
   { name: "phone-winbar-c-open", query: "state=workspace&winbar=c", missing: "D427: a window bar study that the owner did not choose", phone: true },
   { name: "approval-pending", query: "state=approval-pending", hash: "approval" },
   { name: "approval-approved", query: "state=approval-approved", missing: NO_SERVER },
-  { name: "approval-refused", query: "state=approval-refused", hash: "approval", async port(page) { await page.getByRole("button", { name: "Refuse" }).click(); } },
+  { name: "approval-refused", query: "state=approval-refused", hash: "approval", port: refuseApproval },
   { name: "approval-expired", query: "state=approval-expired", missing: NO_SERVER },
   { name: "approval-revoked", query: "state=approval-revoked", missing: NO_SERVER },
   { name: "phone-approval-pending", query: "state=approval-pending", hash: "approval", phone: true },
-  { name: "phone-approval-refused", query: "state=approval-refused", hash: "approval", phone: true, async port(page) { await page.getByRole("button", { name: "Refuse" }).click(); } },
+  { name: "phone-approval-refused", query: "state=approval-refused", hash: "approval", phone: true, port: refuseApproval },
   { name: "phone-workspace", query: "state=workspace", missing: NO_WORKSPACES, phone: true },
   { name: "phone-bg-mesh", query: "state=console&flat=cards&bg=mesh", missing: "D427: measured apart, 70 pixel comparisons of every background", phone: true },
   { name: "phone-bg-silk", query: "state=console&flat=cards&bg=silk", missing: "D427: measured apart, 70 pixel comparisons of every background", phone: true },
@@ -260,8 +262,23 @@ async function openMock(page: Page, row: Row): Promise<void> {
   await page.waitForTimeout(500);
 }
 
+/** Opens the refused result through the standalone review's explicit decision button. */
+async function refuseApproval(page: Page): Promise<void> {
+  await page.getByRole("button", { name: "Refuse", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Refused", exact: true })).toBeVisible();
+}
+
 /** Opens the product on a row's page, with the Solid material that the mockup starts in. */
 async function openPort(page: Page, row: Row): Promise<void> {
+  const preview = `${PORT}/?mock=1&proto=product&fresh=1&theme=${THEME}`;
+  if (row.hash === "approval") {
+    await mockApprovalReview(page);
+    await page.goto(preview + approvalFragment);
+    await expect(page.getByRole("heading", { name: approvalTitle })).toBeVisible({ timeout: 20_000 });
+    await expect(page).toHaveURL(preview);
+    await row.port?.(page);
+    return;
+  }
   await page.request.post(`${PORT}/__mock/reset`);
   await page.request.post(`${PORT}/__mock/mesh`, { data: { grants: [{ id: "g1", from: "build-01", to: "nix-cache" }], rules: true } });
   const key = { id: "key_8f12", device: "Build runner", scopes: ["mesh:read"], expires_at: 2_000_000_000, active: true };
@@ -271,25 +288,19 @@ async function openPort(page: Page, row: Row): Promise<void> {
     { id: "u2", username: "morgan", display_name: "Morgan", owner: false, admin: true },
     { id: "u3", username: "sam", display_name: "Sam", owner: false, admin: false },
   ] } }));
-  await page.route("**/auth/action-approval-review", (route) => route.fulfill({ json: { user_id: "fixture-owner", requester: "owner", device: "Build runner", reported_surface: "CLI", observed_source: null, user_code: "AAAA-AAAA", expires: 2_000_000_000, action: { kind: "role", username: "operator", role: "admin", effect: "Can manage machines." } } }));
-  await page.route("**/auth/action-approve-start", (route) => route.fulfill({ json: { ceremony: "fixture", user_id: "fixture-owner", options: { publicKey: {} } } }));
-  await page.route(/\/auth\/action-approval-refuse$/, (route) => route.fulfill({ json: { state: "refused" } }));
-  if (row.hash === "approval") await page.route("**/auth/session", (route) => route.fulfill({ json: { user_id: "fixture-owner", hostname: "fixture", username: "owner" } }));
   await page.addInitScript(([size]) => {
     localStorage.setItem("tracer.app-shell", "on");
     localStorage.setItem("infraternal.quick-terminal", "1");
     if (size) document.documentElement.style.setProperty("--ui-scale", String(size / 100));
   }, [row.size ?? 0] as const);
-  await page.goto(`${PORT}/?mock=1&proto=product&fresh=1&theme=${THEME}${row.hash === "approval" ? APPROVAL : "#/settings/themes"}`);
+  await page.goto(preview + "#/settings/themes");
   await page.waitForSelector(".sh-root .sh-column > .ui-window", { timeout: 20_000 });
-  if (row.hash !== "approval") {
-    await page.locator(".ui-theme").first().waitFor();
-    await page.locator(`.ui-theme-pick[aria-label^="${row.material ?? "Solid"},"]`).first().evaluate((el) => (el as HTMLElement).click());
-    // A theme brings its own colours; the mockup's address names them apart.
-    if (THEME !== "ink") await page.locator(`.cl-colour-dot[data-id="${THEME}"]`).first().evaluate((el) => (el as HTMLElement).click());
-    const hash = row.hash!.replace(/\?.*/, "");
-    if (hash !== "#/settings/themes") await go(page, hash);
-  }
+  await page.locator(".ui-theme").first().waitFor();
+  await page.locator(`.ui-theme-pick[aria-label^="${row.material ?? "Solid"},"]`).first().evaluate((el) => (el as HTMLElement).click());
+  // A theme brings its own colours; the mockup's address names them apart.
+  if (THEME !== "ink") await page.locator(`.cl-colour-dot[data-id="${THEME}"]`).first().evaluate((el) => (el as HTMLElement).click());
+  const hash = row.hash!.replace(/\?.*/, "");
+  if (hash !== "#/settings/themes") await go(page, hash);
   // sleep: the initial shell placement settles before the audit action.
   await page.waitForTimeout(700);
   await row.port?.(page);
@@ -299,8 +310,6 @@ async function openPort(page: Page, row: Row): Promise<void> {
   // sleep: the changed UI scale is laid out before the screenshot.
   await page.waitForTimeout(200);
 }
-/** The address of an approval request, as the CLI prints it. */
-const APPROVAL = `#action-approval=${"A".repeat(43)}`;
 
 /** The design of every kind of element on screen: for each set of classes, every value that its elements have. */
 type Looks = Record<string, Record<string, string[]>>;

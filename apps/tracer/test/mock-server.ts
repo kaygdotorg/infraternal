@@ -13,6 +13,7 @@ import { serveSetup } from "./setup-double";
 import { DOUBLE_HOSTNAME } from "./double-hostname";
 import { addHostFixtures, prototypeHosts } from "./prototype-fixtures";
 import { sessionDevices, sessionHosts } from "./session-fixtures";
+import { docsStartupReply, docsTerminalOutput } from "./docs-fixtures";
 import { renameDataset } from "../docs-dataset";
 import { createPerfSink } from "./perf-sink";
 import { appwinCall, appwinEnabled, appwinFrame, appwinHosts, appwinHttp, appwinSocketClosed, appwinLayoutFrame, appwinLayoutHold, appwinLayoutRead, appwinLayoutReplace, appwinLayoutReset } from "./appwin-double";
@@ -23,6 +24,8 @@ import { FakeMeshServer, seedMesh, type FakeMeshState } from "../src/canvas/mock
  * hosts and sessions are the docs' own (docs-fixtures.ts). Off everywhere else; the capture's server is the only one that sets it.
  */
 const DOCS_DATASET = process.env.TRACER_DATASET === "docs";
+/** Only the multiplexer figure's clean run offers a startup switch. */
+let docsStartupDemo = false;
 
 // Loopback unless a preview must be reachable on a private address (`TRACER_BIND_HOST`, e.g. a VM's mesh IP).
 const HOST = process.env.TRACER_BIND_HOST ?? "localhost";
@@ -833,6 +836,7 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
   }
   if (request.method === "POST" && url.pathname === "/__mock/reset") {
     resetMockState();
+    docsStartupDemo = DOCS_DATASET && (await readJson(request))?.docsStartupDemo === true;
     return sendJson(response, 200, { setup_token: setupToken });
   }
   if (url.pathname.startsWith("/auth/")) {
@@ -892,6 +896,10 @@ async function authAction(
     case "unlock-session":
       if (!isAuthenticated(request) || !owner) return sendJson(response, 401, { error: "authorization failed" });
       return sendJson(response, 200, { user_id: owner.userId, username: owner.username, display_name: owner.displayName, device: "test-double", fresh: 1, hostname: DOCS_DATASET ? "home-server" : hostnameOverride ?? DOUBLE_HOSTNAME });
+    case "account-summary":
+      if (!DOCS_DATASET) return sendJson(response, 404, { error: "not found" });
+      if (!isAuthenticated(request) || !owner) return sendJson(response, 401, { error: "authorization failed" });
+      return sendJson(response, 200, { user_id: owner.userId, session_incarnation: "docs", role: "owner", passkeys: 2, recovery_set_up: true });
     case "setup-start": {
       const username = body.username;
       const suppliedDisplayName = body.display_name;
@@ -1086,6 +1094,12 @@ function handleControlFrame(connection: Connection, frame: WireFrame): void {
           .then((value) => answer(true, value), (error: unknown) => answer(false, { error: error instanceof Error ? error.message : "refused" }));
         return;
       }
+      if (docsStartupDemo && connection.welcomed && frame.callId > 0 && frame.actionId === "terminal.startup") {
+        const { op } = JSON.parse(new TextDecoder().decode(frame.inputJson)) as { op?: unknown };
+        const result = docsStartupReply(op);
+        sendFrame(connection.socket, 0, { type: "Result", callId: frame.callId, ok: result !== undefined, json: new TextEncoder().encode(JSON.stringify(result ?? { error: "unknown operation" })) });
+        return;
+      }
       // Refuse unsupported actions without retiring unrelated terminal streams.
       // The product canvas also requests host facts during its first attachment.
       if (connection.welcomed && frame.callId >= 1 && frame.actionId !== "ssh.session.open") {
@@ -1106,7 +1120,10 @@ function handleControlFrame(connection: Connection, frame: WireFrame): void {
         liveSessionIds.delete(unclaimedSessionId);
         unclaimedSessionId = undefined;
       }
-      connection.session = session = createSession(connection.session, selectedFixture);
+      const output = DOCS_DATASET
+        ? docsTerminalOutput((JSON.parse(new TextDecoder().decode(frame.inputJson)) as { host_id?: unknown }).host_id)
+        : selectedFixture;
+      connection.session = session = createSession(connection.session, output);
       connection.inputCursor = 0n;
       publishSessionInventory();
       sendFrame(connection.socket, 0, {

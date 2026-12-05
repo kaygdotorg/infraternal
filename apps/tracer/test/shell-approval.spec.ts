@@ -1,37 +1,50 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-/** Requests opened from a URL use the same scoped approval state and only explicit decisions can write. */
+/** Checks the standalone review reached from a CLI approval link. */
 import { expect, test } from "playwright/test";
+import { approvalFragment, approvalTitle, mockApprovalReview } from "./approval-review-fixture";
 
-/** A synthetic request fragment with the same shape as the service link. */
-const fragment = `#action-approval=${"A".repeat(43)}`;
+/** The approval link as opened in a fresh tab, even when the signed-in shell is enabled. */
+const reviewUrl = `/?mock=1&proto=product&fresh=1&theme=ink${approvalFragment}`;
 
-test("an approval link hides its token and Cancel leaves the review untouched", async ({ page }) => {
+test.beforeEach(async ({ page }) => {
   await page.setViewportSize({ width: 393, height: 620 });
-  await page.request.post("/__mock/reset");
   await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
-  await page.route("**/auth/session", (route) => route.fulfill({ json: { user_id: "fixture-owner", hostname: "fixture", username: "owner" } }));
-  await page.route("**/auth/action-approval-review", (route) => route.fulfill({ json: {
-    user_id: "fixture-owner", requester: "owner", device: "Build runner", reported_surface: "CLI", observed_source: null,
-    user_code: "AAAA-AAAA", expires: 2_000_000_000, action: { kind: "role", username: "operator", role: "admin", effect: "Can manage machines." },
-  } }));
-  await page.route("**/auth/action-approve-start", (route) => route.fulfill({ json: { ceremony: "fixture", user_id: "fixture-owner", options: { publicKey: {} } } }));
-  const writes: string[] = [];
-  await page.route(/\/auth\/action-(approval-refuse|approve-finish)$/, (route) => {
-    writes.push(new URL(route.request().url()).pathname);
-    return route.fulfill({ json: { state: "refused" } });
+});
+
+test("cancelling the passkey prompt refuses the request without approving it", async ({ page }) => {
+  const writes = await mockApprovalReview(page);
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator.credentials, "get", {
+      value: async () => { throw new DOMException("The test cancelled the passkey prompt.", "NotAllowedError"); },
+    });
   });
-
-  await page.goto(`/?mock=1&proto=product&fresh=1&theme=ink${fragment}`);
-  await expect(page.getByRole("button", { name: "Approve with passkey" })).toBeVisible({ timeout: 15_000 });
-  await expect(page).toHaveURL(/#\/settings\/approval$/);
-  await expect(page.getByText("Not available", { exact: true })).toBeVisible();
-  expect(writes).toEqual([]);
-  await page.getByRole("button", { name: "Cancel", exact: true }).click();
-  await expect(page).toHaveURL(/#\/console$/);
+  await page.goto(reviewUrl);
+  await expect(page.getByRole("heading", { name: approvalTitle })).toBeVisible({ timeout: 15_000 });
+  await expect(page).toHaveURL(reviewUrl.replace(approvalFragment, ""));
   expect(writes).toEqual([]);
 
-  await page.evaluate((hash) => { location.hash = hash; }, fragment);
-  await page.getByRole("button", { name: "Refuse", exact: true }).click();
-  await expect(page.getByText("You refused this request.")).toBeInViewport({ ratio: 0.9 });
+  await page.getByRole("button", { name: "Confirm with passkey" }).click();
+  await expect(page.getByRole("heading", { name: "Refused", exact: true })).toBeVisible();
   expect(writes).toEqual(["/auth/action-approval-refuse"]);
+});
+
+test("Refuse ends the review without presenting a passkey prompt", async ({ page }) => {
+  const writes = await mockApprovalReview(page);
+  let prompts = 0;
+  await page.exposeFunction("recordPasskeyPrompt", () => { prompts++; });
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator.credentials, "get", { value: async () => {
+      await (window as Window & { recordPasskeyPrompt(): Promise<void> }).recordPasskeyPrompt();
+      return null;
+    } });
+  });
+  await page.goto(reviewUrl);
+  await expect(page.getByRole("heading", { name: approvalTitle })).toBeVisible({ timeout: 15_000 });
+  expect(writes).toEqual([]);
+
+  await page.getByRole("button", { name: "Refuse", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Refused", exact: true })).toBeVisible();
+  await expect(page.getByText("Return to the terminal that asked for approval.")).toBeVisible();
+  expect(writes).toEqual(["/auth/action-approval-refuse"]);
+  expect(prompts).toBe(0);
 });

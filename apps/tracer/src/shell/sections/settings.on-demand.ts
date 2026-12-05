@@ -139,6 +139,7 @@ function mountPhoneTabs(body: HTMLElement, bar: NonNullable<SettingsDependencies
   const draw = (): void => {
     const shown = visible();
     const names = titles();
+    /** Builds a tab row with its current visibility and an accessible toggle label. */
     const item = (id: string) => ({ id, title: names.get(id) ?? id, toggle: { on: shown.includes(id), label: `Show ${names.get(id) ?? id} in the tab bar` } });
     const hidden = bar.choices.map(({ id }) => id).filter((id) => !shown.includes(id));
     list.set([

@@ -75,8 +75,10 @@ async function openContext(browser: Browser, size: SizeName, scheme: Scheme, vie
 }
 
 /** Opens `address` in a new page of `context` with the steady cursor and the fixed clock. */
-async function openPage(context: BrowserContext, address: string): Promise<Page> {
+async function openPage(context: BrowserContext, address: string, startupDemo = false): Promise<Page> {
   const page = await context.newPage();
+  await expect(await page.request.post("/__mock/reset", { data: { docsStartupDemo: startupDemo } })).toBeOK();
+  await expect(await page.request.post("/__mock/bootstrap/reset")).toBeOK();
   await page.addInitScript(STEADY_CURSOR);
   await page.clock.setFixedTime(new Date(FIXED_TIME));
   await page.goto(address);
@@ -150,7 +152,7 @@ for (const figure of FIGURES) {
         // ---- the still ----
         const stillContext = await openContext(browser, size, scheme, viewport, true);
         try {
-          const page = await openPage(stillContext, figure.address(scheme, size));
+          const page = await openPage(stillContext, figure.address(scheme, size), figure.startupDemo);
           await figure.prepare(page, size);
           await hideScaffolding(page);
           await assertClean(page, `${figure.name} ${size} ${scheme}`);
@@ -170,12 +172,17 @@ for (const figure of FIGURES) {
         if (figure.clip) {
           const clipContext = await openContext(browser, size, scheme, viewport, false);
           try {
-            const page = await openPage(clipContext, figure.address(scheme, size));
+            const page = await openPage(clipContext, figure.address(scheme, size), figure.startupDemo);
             await figure.prepare(page, size);
             await hideScaffolding(page);
             const temporary = resolve(OUT, `.${figureFile(figure.name, size, scheme, "webm")}`);
+            await assertClean(page, `${figure.name} ${size} ${scheme} (clip start)`);
             await page.screencast.start({ path: temporary, size: { width: viewport.width, height: viewport.height } });
-            await figure.clip(page, (ms) => page.waitForTimeout(ms));
+            await figure.clip(page, async (ms) => {
+              await assertClean(page, `${figure.name} ${size} ${scheme} (clip step)`);
+              // sleep: Each clip holds its current state long enough to read.
+              await page.waitForTimeout(ms);
+            });
             await page.screencast.stop();
             await assertClean(page, `${figure.name} ${size} ${scheme} (clip)`);
             expect(statSync(temporary).size, `${figure.name} ${size} ${scheme}: the clip stays under about 1 MB`).toBeLessThan(MAX_CLIP);

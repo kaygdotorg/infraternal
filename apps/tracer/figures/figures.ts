@@ -11,6 +11,7 @@
  * that way does not belong in a figure.
  */
 import { expect, type Locator, type Page } from "playwright/test";
+import { docsShellHosts } from "../test/docs-fixtures";
 
 /** The colour scheme of a picture: dark ("ink") or light ("paper"). */
 export type Scheme = "ink" | "paper";
@@ -36,6 +37,8 @@ export interface Figure {
   name: string;
   /** The page to open (the same address the product's own mockups use, plus the scheme). */
   address(scheme: Scheme, size: SizeName): string;
+  /** Requests the startup-switch fixture before opening the shell. */
+  startupDemo?: boolean;
   /** The window size for this figure at this size name; a clip's window is its picture, so a clip figure sets its own. */
   viewport?: Partial<Record<SizeName, { width: number; height: number }>>;
   /** Gets the product into the state the picture shows. */
@@ -49,19 +52,36 @@ export interface Figure {
 const QUESTION = "tmux started automatically. Would you like to switch to the Infraternal Multiplexer instead?";
 /** The answer button named `name` in the startup question toast. */
 const choice = (page: Page, name: string): Locator => page.locator(".ui-toast-icons").getByRole("button", { name, exact: true });
-/** The button named `name` inside the add-host wizard's floating card. */
-const inWizard = (page: Page, name: string): Locator => page.locator(".ah-float").getByRole("button", { name, exact: true });
+/** Opens Console over the signed-in docs test double. */
+const consoleAddress = (scheme: Scheme): string => `/?mock=1&proto=product&fresh=1&theme=${scheme}#/console`;
 
-/** Every figure of the user docs. Add an entry here to add a figure; `capture.ts` runs all of them. */
+/** The inventory group for one of the example machines. */
+const host = (page: Page, name: string): Locator => page.getByRole("group", { name, exact: true });
+
+/** Opens a live terminal from Console and waits for the shell to adopt its session address. */
+async function openTerminal(page: Page, name: string): Promise<void> {
+  await host(page, name).getByRole("option", { name: "New terminal", exact: true }).click();
+  await expect(page).toHaveURL(/#\/console\/terminal\//);
+  await expect(page.locator(".sh-root [data-interactive][aria-current] .terminal-host")).toBeVisible();
+}
+
+/** Opens Add hosts from the product command palette. */
+async function openAddHosts(page: Page): Promise<void> {
+  await page.getByRole("button", { name: "Search", exact: true }).filter({ visible: true }).first().click();
+  await page.getByRole("searchbox").fill("Add hosts");
+  await page.getByRole("option", { name: "Add hosts", exact: true }).click();
+}
+
+/** The wizard controls and terminal windows are reached through the shell on both sizes. */
 export const FIGURES: Figure[] = [
   {
-    // The startup question of the multiplexer page, and the clip of answering it. The window is the picture (a clip cannot be cropped).
     name: "multiplexer-switch",
-    address: (scheme) => `/?mock=1&proto=clusters&startup-demo=1&fixture=none&bg=none&fps=0&theme=${scheme}`,
-    viewport: { desktop: { width: 760, height: 480 } },
+    address: consoleAddress,
+    startupDemo: true,
+    viewport: { desktop: { width: 900, height: 520 } },
     async prepare(page) {
-      await expect(page.locator(".ui-toast-message")).toHaveText(QUESTION, { timeout: 60_000 });
-      await page.waitForTimeout(600);
+      await openTerminal(page, "home-server");
+      await expect(page.locator(".ui-toast-message")).toHaveText(QUESTION, { timeout: 20_000 });
     },
     crop: { whole: true },
     async clip(page, pause) {
@@ -78,54 +98,47 @@ export const FIGURES: Figure[] = [
     },
   },
   {
-    // Sessions are windows on the canvas: no prefix key, no status bar.
     name: "sessions-windows",
-    address: (scheme) => `/?mock=1&proto=clusters&scene=3&bg=none&fps=0&theme=${scheme}`,
-    viewport: { desktop: { width: 820, height: 520 } },
-    async prepare(page) {
-      await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
-      await page.waitForTimeout(1200);
+    address: consoleAddress,
+    async prepare(page, size) {
+      await expect(await page.request.post("/__mock/remote-hosts", { data: { hosts: docsShellHosts } })).toBeOK();
+      await expect(host(page, "home-server")).toBeVisible();
+      await expect(host(page, "raspberry-pi")).toBeVisible();
+      // A phone shows one window at a time. Keep the inventory visible so it shows the machine choices.
+      if (size === "phone") return;
+      for (const name of ["home-server", "media-server", "raspberry-pi"]) await openTerminal(page, name);
+      await expect(page.locator(".sh-root .sh-column .terminal-host")).toHaveCount(3);
     },
     crop: { whole: true },
   },
   {
-    // The person's card: passkeys and the recovery key, which the keys page explains.
     name: "account-card",
-    address: (scheme) => `/?mock=1&proto=clusters&scene=3&account=1&bg=none&fps=0&theme=${scheme}&data=demo`,
+    address: (scheme) => `/?mock=1&proto=product&fresh=1&theme=${scheme}#/settings/you/passkeys`,
     async prepare(page) {
-      await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
-      await page.waitForTimeout(1200);
-      await page.locator("#sidebar-toggle").click();
-      await page.locator(".ui-sidebar-user").click();
-      await expect(page.locator('.ac[data-open="true"]')).toBeVisible({ timeout: 8000 });
-      await page.waitForTimeout(700);
+      const settings = page.locator(".sh-root");
+      await expect(settings.getByRole("heading", { name: "Passkeys", exact: true })).toBeVisible();
+      await expect(settings.getByText("2 set up", { exact: true })).toBeVisible();
     },
-    crop: { around: (page) => page.locator(".ac[data-open='true']"), air: 12 },
+    crop: { around: (page) => page.locator(".sh-root [aria-current][data-window-id]"), air: 12 },
   },
   {
-    // Adding a machine: the join token the keys page describes is made by this flow.
     name: "add-machine",
-    address: (scheme) => `/?mock=1&proto=clusters&scene=3&bg=none&fps=0&theme=${scheme}`,
-    viewport: { desktop: { width: 760, height: 700 } },
+    address: consoleAddress,
+    viewport: { desktop: { width: 900, height: 700 } },
     async prepare(page) {
-      await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
-      await page.waitForTimeout(800);
-      await page.evaluate(() => window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action: "canvas:addhost", source: "keyboard" } })));
+      await openAddHosts(page);
       await expect(page.locator(".ah-page[data-page='discovery']")).toBeVisible();
       await expect(page.locator(".ah-row[data-host='raspberry-pi']")).toBeVisible();
-      await page.waitForTimeout(500);
     },
     crop: { whole: true },
     async clip(page, pause) {
       await pause(1400);
       await page.locator(".ah-row[data-host='raspberry-pi']").click();
       await pause(1200);
-      await inWizard(page, "Continue").click();
-      // A machine that can be added as root asks first; the clip chooses the safer answer, a user install.
-      await inWizard(page, "Install as user").click();
+      await page.getByRole("button", { name: "Continue", exact: true }).click();
+      await page.getByRole("button", { name: "Install as user", exact: true }).click();
       await expect(page.locator(".ah-stage-row").first()).toBeVisible({ timeout: 40_000 });
-      await pause(2600);
-      await page.locator(".ah-summary").waitFor({ timeout: 40_000 }).catch(() => undefined);
+      await expect(page.locator(".sh-root [data-interactive][aria-current] .terminal-host")).toBeVisible({ timeout: 40_000 });
       await pause(1800);
     },
   },

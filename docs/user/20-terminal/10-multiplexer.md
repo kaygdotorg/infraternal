@@ -15,9 +15,9 @@ Every terminal you open in Infraternal is a **session**. A session keeps your sh
 - **Sessions survive disconnects.** Close the tab, lose the connection, lock the phone or put the laptop to sleep. The shell and everything in it keep going on the host. Open the app again and the window shows the screen where you left it, then catches up with the live output.
 - **Sessions survive upgrades.** Each session has its own small process, separate from the Infraternal agent (the program that runs on each host). The agent can upgrade and restart without ending your shells.
 - **The same session on every device.** Start a build on the laptop, look at it from the phone.
-- **Windows, not prefix keys.** You arrange sessions as windows on the canvas. There is no prefix key to learn, and no status bar drawn inside the terminal.
+- **Windows, not prefix keys.** You open sessions as windows in Console. There is no prefix key to learn, and no status bar drawn inside the terminal.
 
-![Three terminals on the canvas, each its own window: a backup on the home server, a photo index on the media server, and updates on a Raspberry Pi.](figure:sessions-windows "Every session is a window on the canvas, so you move between them with the canvas, not with a prefix key.")
+![Console with sessions on the home server, media server and Raspberry Pi.](figure:sessions-windows "Open a session from Console to give it its own window.")
 
 ## Why you may want to switch
 
