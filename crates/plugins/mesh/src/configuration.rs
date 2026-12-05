@@ -12,6 +12,57 @@ use crate::{
 };
 use std::{collections::BTreeMap, net::SocketAddr};
 
+/// Cross-owner access is an instance-wide product default. The visible
+/// starter can only add reach between machines owned by the same person.
+const OTHER_MACHINES: DefaultPolicy = DefaultPolicy::Deny;
+
+/// Durable ownership labels, keyed by the authenticated mesh machine.
+pub(crate) type MeshOwners = BTreeMap<NodeId, String>;
+
+/// Whether both endpoints are enrolled to the same live person.
+pub(crate) fn same_owner(owners: &MeshOwners, from: NodeId, to: NodeId) -> bool {
+    owners
+        .get(&from)
+        .is_some_and(|owner| owners.get(&to) == Some(owner))
+}
+
+/// The starter decision applied before adding explicit rule access for a pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AccessPolicy {
+    pub(crate) default: DefaultPolicy,
+}
+
+impl AccessPolicy {
+    /// Start from the stored mesh-wide starter decision.
+    pub(crate) const fn new(default: DefaultPolicy) -> Self {
+        Self { default }
+    }
+
+    /// The caller supplies ownership for machine pairs. Routes match only
+    /// explicit rules and the default for destinations outside the starter.
+    pub(crate) fn for_pair(
+        self,
+        owners: Option<&MeshOwners>,
+        from: NodeId,
+        to: Option<NodeId>,
+    ) -> Self {
+        if to.is_some_and(|to| owners.is_none_or(|owners| same_owner(owners, from, to))) {
+            self
+        } else {
+            Self::new(OTHER_MACHINES)
+        }
+    }
+
+    /// Explicit grants only add to the applicable starter policy.
+    pub(crate) fn reach(self, explicit: Option<&TrafficPolicy>) -> TrafficPolicy {
+        if self.default == DefaultPolicy::Allow {
+            TrafficPolicy::All
+        } else {
+            explicit.cloned().unwrap_or_default()
+        }
+    }
+}
+
 /// Compile one node's Access view into the same directional peer policy `WireGuard` installs.
 ///
 /// The server runtime supplies the public-host-derived default suffix. The persisted mesh suffix
@@ -27,10 +78,11 @@ pub fn compile_with_dns_suffix(
     default_dns_suffix: &str,
     control_plane: &TrafficPolicy,
 ) -> Result<Config, MeshError> {
-    compile_inner(
+    compile_for_policy(
         coordinator,
         node,
-        default,
+        AccessPolicy::new(default),
+        None,
         endpoints,
         default_dns_suffix,
         control_plane,
@@ -49,10 +101,11 @@ pub fn compile_with_control_plane(
     endpoints: &BTreeMap<NodeId, SocketAddr>,
     control_plane: &TrafficPolicy,
 ) -> Result<Config, MeshError> {
-    compile_inner(
+    compile_for_policy(
         coordinator,
         node,
-        default,
+        AccessPolicy::new(default),
+        None,
         endpoints,
         "internal",
         control_plane,
@@ -69,22 +122,27 @@ pub fn compile(
     default: DefaultPolicy,
     endpoints: &BTreeMap<NodeId, SocketAddr>,
 ) -> Result<Config, MeshError> {
-    compile_inner(
+    compile_for_policy(
         coordinator,
         node,
-        default,
+        AccessPolicy::new(default),
+        None,
         endpoints,
         "internal",
         &TrafficPolicy::None,
     )
 }
 
-/// An explicit grant when there is one, else the default (`fallback`).
-fn granted_or(granted: Option<&TrafficPolicy>, fallback: &TrafficPolicy) -> TrafficPolicy {
-    granted
-        .filter(|policy| **policy != TrafficPolicy::None)
-        .unwrap_or(fallback)
-        .clone()
+/// The target's admitted traffic also includes its independent control-plane ports.
+#[cfg(feature = "server")]
+pub(crate) fn effective_reach(
+    explicit: Option<&TrafficPolicy>,
+    access_policy: AccessPolicy,
+    control_plane: &TrafficPolicy,
+) -> TrafficPolicy {
+    let mut effective = access_policy.reach(explicit);
+    effective.union(control_plane);
+    effective
 }
 
 /// The server's node's inbound from `other`, and mesh SSH's answer for it.
@@ -93,30 +151,32 @@ fn granted_or(granted: Option<&TrafficPolicy>, fallback: &TrafficPolicy) -> Traf
 /// exactly the `control_plane` ports the server listens on. SSH and every
 /// other service on the server's host follow Access like on any node (D352,
 /// J236 P2-1, #221): the explicit arrows toward the server decide, or the
-/// default (`fallback`) when there are none. The kernel enforces the union,
+/// open or closed policy selected for the mesh. The kernel enforces the union,
 /// so this holds whether or not mesh SSH is serving there.
 fn server_inbound(
     coordinator: &Coordinator,
     server: NodeId,
     other: NodeId,
-    fallback: &TrafficPolicy,
+    access_policy: AccessPolicy,
     control_plane: &TrafficPolicy,
 ) -> (TrafficPolicy, Option<bool>) {
     let ssh = crate::policy::rules::Port {
         protocol: crate::policy::rules::Protocol::Tcp,
         number: 22,
     };
-    let access = granted_or(Some(&coordinator.granted(other, server)), fallback);
-    let mut inbound = control_plane.clone();
-    inbound.union(&access);
-    (inbound, Some(access.allows(ssh)))
+    let access = access_policy.reach(Some(&coordinator.granted(other, server)));
+    let access_ssh = access.allows(ssh);
+    let mut inbound = access;
+    inbound.union(control_plane);
+    (inbound, Some(access_ssh))
 }
 
 /// Compile one node's view of the mesh: its own addresses and key, then every other member as a peer with directional policy.
-fn compile_inner(
+pub(crate) fn compile_for_policy(
     coordinator: &Coordinator,
     node: NodeId,
-    default: DefaultPolicy,
+    access_policy: AccessPolicy,
+    owners: Option<&MeshOwners>,
     endpoints: &BTreeMap<NodeId, SocketAddr>,
     default_dns_suffix: &str,
     control_plane: &TrafficPolicy,
@@ -144,11 +204,6 @@ fn compile_inner(
     let exposure_dns_suffix = dns_suffix.clone();
     #[cfg(not(feature = "mesh-dns"))]
     let exposure_dns_suffix = default_dns_suffix.to_owned();
-    let fallback = if default == DefaultPolicy::Allow {
-        TrafficPolicy::All
-    } else {
-        TrafficPolicy::None
-    };
     let mut peers = BTreeMap::new();
     #[cfg(feature = "mesh-dns")]
     let mut peer_names = BTreeMap::new();
@@ -159,16 +214,18 @@ fn compile_inner(
             continue;
         }
         let granted = view.peers.get(&other);
+        let outbound_policy = access_policy.for_pair(owners, node, Some(other));
+        let inbound_policy = access_policy.for_pair(owners, other, Some(node));
         let outbound = if other == checkpoint.server {
             TrafficPolicy::All
         } else {
-            granted_or(granted.map(|peer| &peer.outbound), &fallback)
+            outbound_policy.reach(granted.map(|peer| &peer.outbound))
         };
         let (inbound, access_ssh) = if node == checkpoint.server {
-            server_inbound(coordinator, node, other, &fallback, control_plane)
+            server_inbound(coordinator, node, other, inbound_policy, control_plane)
         } else {
             (
-                granted_or(granted.map(|peer| &peer.inbound), &fallback),
+                inbound_policy.reach(granted.map(|peer| &peer.inbound)),
                 None,
             )
         };
@@ -183,7 +240,12 @@ fn compile_inner(
         // could never use it, and it would learn where the node sits. A grant recompiles this
         // snapshot, so the address arrives with the access. A public address stays, so a later
         // grant still finds the peer without a fresh walk.
-        let networks = peer_networks(coordinator, node, other, &fallback);
+        let networks = peer_networks(
+            coordinator,
+            node,
+            other,
+            access_policy.for_pair(owners, node, None),
+        );
         let endpoint = endpoints.get(&other).copied().filter(|address| {
             !crate::candidates::is_private_scope(address.ip())
                 || has_access(&inbound)
@@ -226,7 +288,7 @@ fn compile_inner(
         dns_suffix,
         version: checkpoint.generation,
         addresses: local,
-        default_policy: default,
+        default_policy: access_policy.default,
         exposure: Some(ExposureIdentity {
             machine_name,
             dns_suffix: exposure_dns_suffix,
@@ -241,22 +303,19 @@ fn compile_inner(
 ///
 /// `through` lists `other`'s networks that `node` may start into; `served` lists `node`'s own
 /// networks that `other` may start into. Access to a network follows the same rule as access
-/// to a node (D216): explicit arrows to that network decide for the pair they cover, and the
-/// mesh default (`fallback`) decides for a pair no arrow covers. A pair whose access is `None`
+/// to a node under its stored evaluator. A pair whose access is `None`
 /// gets no entry, so a denied peer never learns that the network exists.
 fn peer_networks(
     coordinator: &Coordinator,
     node: NodeId,
     other: NodeId,
-    fallback: &TrafficPolicy,
+    access_policy: AccessPolicy,
 ) -> PeerNetworks {
     let mut networks = PeerNetworks::default();
     for approved in coordinator.networks().values() {
         if approved.router == other {
-            let outbound = granted_or(
-                Some(&coordinator.network_granted(node, approved.id)),
-                fallback,
-            );
+            let outbound =
+                access_policy.reach(Some(&coordinator.network_granted(node, approved.id)));
             if outbound != TrafficPolicy::None {
                 networks.through.push(ReachableNetwork {
                     network: approved.network,
@@ -264,10 +323,8 @@ fn peer_networks(
                 });
             }
         } else if approved.router == node {
-            let inbound = granted_or(
-                Some(&coordinator.network_granted(other, approved.id)),
-                fallback,
-            );
+            let inbound =
+                access_policy.reach(Some(&coordinator.network_granted(other, approved.id)));
             if inbound != TrafficPolicy::None {
                 networks.served.push(ServedNetwork {
                     network: approved.network,

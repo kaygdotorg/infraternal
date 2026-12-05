@@ -48,6 +48,12 @@ fn explicit_mesh_suffix_overrides_the_public_origin_default() {
 
     assert_eq!(config.dns_suffix, "mesh.kayg.org");
 }
+/// A new mesh enables the visible own-machines rule.
+#[test]
+fn own_machines_starter_begins_open() {
+    assert_eq!(DefaultPolicy::default(), DefaultPolicy::Allow);
+}
+
 #[test]
 fn compiled_mesh_snapshot_carries_stable_proxy_name_and_dns_suffix() {
     let config = configuration::compile(
@@ -82,8 +88,10 @@ fn exposure_name_changes_are_sent_even_when_peer_rules_are_unchanged() {
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0].exposure, next.exposure);
 }
+/// A narrow arrow adds reach under either starter. Only replacing the starter
+/// removes the rest of the open path.
 #[test]
-fn port_grant_narrows_allow_opens_deny_and_preserves_direction() {
+fn port_rule_adds_access_and_only_the_starter_replacement_narrows_it() {
     let mut coord = coordinator();
     let port = Port {
         protocol: Protocol::Tcp,
@@ -102,10 +110,13 @@ fn port_grant_narrows_allow_opens_deny_and_preserves_direction() {
         let view = configuration::compile(&coord, NodeId(2), default, &BTreeMap::new()).unwrap();
         let peer = &view.peers[&NodeId(3)];
         assert!(peer.outbound.allows(port));
-        assert!(!peer.outbound.allows(Port {
-            protocol: Protocol::Tcp,
-            number: 22
-        }));
+        assert_eq!(
+            peer.outbound.allows(Port {
+                protocol: Protocol::Tcp,
+                number: 22
+            }),
+            default == DefaultPolicy::Allow
+        );
         assert_eq!(
             peer.inbound,
             if default == DefaultPolicy::Allow {
@@ -118,7 +129,7 @@ fn port_grant_narrows_allow_opens_deny_and_preserves_direction() {
     }
     let lost = configuration::preview(&coord, DefaultPolicy::Allow, DefaultPolicy::Deny).unwrap();
     assert!(lost.contains(&(NodeId(3), NodeId(2))));
-    assert!(!lost.contains(&(NodeId(2), NodeId(3))));
+    assert!(lost.contains(&(NodeId(2), NodeId(3))));
     assert!(!lost.iter().any(|(_, to)| *to == NodeId(1)));
 }
 #[test]
@@ -654,8 +665,8 @@ fn a_changed_ssh_answer_is_sent_even_when_inbound_and_outbound_are_unchanged() {
 
 /// Access decides mesh SSH toward the server's own host like toward any
 /// other node (owner, #221 Q-A (b)): the implicit reach to the server covers
-/// only the infraternal control plane. An explicit arrow decides when one
-/// exists; otherwise the default does.
+/// only the infraternal control plane. The starter and explicit arrows add
+/// independent ways to open mesh SSH.
 #[test]
 fn ssh_toward_the_server_follows_explicit_arrows_and_the_default() {
     let mut coord = coordinator();
@@ -674,9 +685,15 @@ fn ssh_toward_the_server_follows_explicit_arrows_and_the_default() {
         .unwrap();
     for default in [DefaultPolicy::Allow, DefaultPolicy::Deny] {
         let server = configuration::compile(&coord, NodeId(1), default, &BTreeMap::new()).unwrap();
-        // A 443-only arrow narrows SSH away even under an open default.
-        assert_eq!(server.peers[&NodeId(2)].access_ssh, Some(false));
-        assert!(!server.admits_ssh(&server.peers[&NodeId(2)]));
+        // Adding a 443-only arrow preserves SSH while the starter is open.
+        assert_eq!(
+            server.peers[&NodeId(2)].access_ssh,
+            Some(default == DefaultPolicy::Allow)
+        );
+        assert_eq!(
+            server.admits_ssh(&server.peers[&NodeId(2)]),
+            default == DefaultPolicy::Allow
+        );
         // No arrow: the default decides.
         assert_eq!(
             server.peers[&NodeId(3)].access_ssh,
@@ -702,8 +719,8 @@ fn ssh_toward_the_server_follows_explicit_arrows_and_the_default() {
 
 /// D352 / J236 P2-1 (#221): on the server's own node the kernel admits every
 /// peer only to the infraternal control-plane ports; SSH and every other
-/// service on the server's host follow Access (an explicit arrow, or the
-/// default), the same as on any node.
+/// service on the server's host follow Access (an explicit arrow and the
+/// visible starter), the same as on any node.
 #[test]
 fn the_server_node_admits_the_control_plane_and_otherwise_follows_access() {
     let tcp = |number| Port {
@@ -742,9 +759,17 @@ fn the_server_node_admits_the_control_plane_and_otherwise_follows_access() {
         for peer in server.peers.values() {
             assert!(peer.inbound.allows(tcp(47_176)));
         }
-        // An explicit arrow narrows even an open default.
-        assert_eq!(server.peers[&NodeId(2)].inbound, with_arrow);
-        assert!(!server.peers[&NodeId(2)].inbound.allows(tcp(22)));
+        // Narrowing happens only when the starter is replaced.
+        let expected = if default == DefaultPolicy::Allow {
+            &TrafficPolicy::All
+        } else {
+            &with_arrow
+        };
+        assert_eq!(&server.peers[&NodeId(2)].inbound, expected);
+        assert_eq!(
+            server.peers[&NodeId(2)].inbound.allows(tcp(22)),
+            default == DefaultPolicy::Allow
+        );
         // Without an arrow the default decides.
         if default == DefaultPolicy::Allow {
             assert_eq!(server.peers[&NodeId(3)].inbound, TrafficPolicy::All);

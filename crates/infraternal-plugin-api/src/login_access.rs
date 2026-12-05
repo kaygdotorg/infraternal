@@ -114,6 +114,34 @@ pub struct Rule {
     pub hosts: Hosts,
 }
 
+impl Rule {
+    /// Decode the database's login selectors. An invalid row never allows anything.
+    #[must_use]
+    pub fn from_storage(
+        subject: Option<String>,
+        kind: &str,
+        account: Option<String>,
+        host: Option<&[u8]>,
+    ) -> Option<Self> {
+        let account = match (kind, account) {
+            ("own", None) => Account::OwnUsername,
+            ("any", None) => Account::Any,
+            ("named", Some(account)) => Account::Named(account),
+            _ => return None,
+        };
+        let hosts = match host {
+            None => Hosts::All,
+            Some([]) => Hosts::Host(HostRef::Embedded),
+            Some(key) => Hosts::Host(HostRef::Remote(key.try_into().ok()?)),
+        };
+        Some(Self {
+            subject: subject.map_or(Subject::Everyone, Subject::Person),
+            account,
+            hosts,
+        })
+    }
+}
+
 /// Server-verified facts about the target host for one person.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostFacts {

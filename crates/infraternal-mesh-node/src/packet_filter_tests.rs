@@ -2645,3 +2645,51 @@ fn ipv6_later_fragments_cannot_overlap_headers_behind_destination_options() {
 /// Subnet route cases of the packet filter (D197 M3).
 #[path = "packet_filter_route_tests.rs"]
 mod routes;
+
+/// Compare the existing userspace packet check with the policies a narrow
+/// arrow compiles to under D216 and D425. The fixture sends no packets.
+#[test]
+#[ignore = "explicit pinned packet-path benchmark"]
+fn starter_rule_packet_path() {
+    const PACKETS_PER_SAMPLE: usize = 50_000;
+    const SAMPLES: usize = 41;
+    let restricted = TrafficPolicy::Ports(BTreeSet::from([Port {
+        protocol: Protocol::Udp,
+        number: 443,
+    }]));
+    let paths = [
+        ("d216_narrow_open", restricted.clone()),
+        ("d425_add_to_open", TrafficPolicy::All),
+        ("d425_after_starter_replacement", restricted),
+    ];
+    for (label, policy) in paths {
+        let filter = PacketFilter::new(
+            &config(TrafficPolicy::None, policy),
+            MeshProxyIngress::default(),
+        )
+        .expect("compile packet policy");
+        let mut packet = udp4(LOCAL4, PEER4, 40000, 443);
+        assert!(filter.check(&mut packet, Direction::HostToMesh));
+        let mut samples = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            let start = Instant::now();
+            let mut admitted = 0;
+            for _ in 0..PACKETS_PER_SAMPLE {
+                admitted += usize::from(std::hint::black_box(
+                    filter.check(std::hint::black_box(&mut packet), Direction::HostToMesh),
+                ));
+            }
+            assert_eq!(admitted, PACKETS_PER_SAMPLE);
+            samples.push(
+                start.elapsed().as_nanos()
+                    / u128::try_from(PACKETS_PER_SAMPLE).expect("sample size fits"),
+            );
+        }
+        samples.sort_unstable();
+        println!(
+            "packet_path {label} samples={SAMPLES} packets_per_sample={PACKETS_PER_SAMPLE} p50_ns={} p99_ns={}",
+            samples[SAMPLES / 2],
+            samples[SAMPLES - 1]
+        );
+    }
+}

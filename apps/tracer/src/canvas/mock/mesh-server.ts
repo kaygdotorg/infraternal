@@ -134,6 +134,10 @@ export class FakeMeshServer implements MeshTransport {
   private ruleNote = { markdown: "Reads **dependencies** from the shared cache.", author_name: "owner", edited_at: 1_764_684_720, version: 1 };
   /** Whether the person is the server's owner, who alone may list and change subnet routes. */
   routeOwner = true;
+  /** Model a D216 open default under the fixture's TCP 443 rule. */
+  openDefaultUnderPortRule = false;
+  removalReviewPairs = 1;
+  firstRemovalPageAt = 0;
   private routes: FakeRoute[];
   private nextRoute: number;
   private nodes: Map<number, FakeNode>;
@@ -454,8 +458,40 @@ export class FakeMeshServer implements MeshTransport {
         node.name = next;
         return this.respond({});
       }
+      case ACTION.review: {
+        const cursor = input.cursor as { revision: number; offset: number } | undefined;
+        this.strict(input, cursor ? ["change", "cursor", "continuation"] : ["change"]);
+        const change = input.change as { operation?: string; name?: string } | undefined;
+        if (change?.operation !== "remove") throw new ActionRefused(undefined, "invalid input");
+        const rule = this.grants.find((g) => g.name === change.name);
+        if (!rule) throw new ActionRefused(undefined, "not found");
+        const pair = this.openDefaultUnderPortRule
+          ? { before: { Ports: [{ protocol: "Tcp", number: 443 }] }, after: "All", points: [{
+              kind: "impact", text: `${rule.from}'s access to ${rule.to} changes from TCP 443 to any protocol and port.`,
+            }] }
+          : { before: "All", after: "None", points: [{
+              kind: "impact", text: `${rule.from} loses access to ${rule.to} on any protocol and port.`,
+            }] };
+        const offset = cursor?.offset ?? 0;
+        const token = `fixture:${this.revision}:${change.name}`;
+        if (cursor && (cursor.revision !== this.revision || input.continuation !== `${token}:${offset}`)) {
+          throw new ActionRefused(undefined, "conflict");
+        }
+        const displayPairs = Math.min(1_000, this.removalReviewPairs);
+        const end = Math.min(offset + (cursor ? 32 : 8), displayPairs);
+        const pairs = this.removalReviewPairs === 1 ? [pair] : Array.from({ length: end - offset }, (_, i) => ({
+          before: "All", after: "None",
+          points: [{ kind: "impact", text: `Builder ${offset + i + 1} loses access to Cache on TCP 443.` }],
+        }));
+        if (!cursor) this.firstRemovalPageAt = performance.now();
+        return { pairs, total_pairs: displayPairs,
+          more_pairs: this.removalReviewPairs > displayPairs, ...(!cursor ? { review: token } : {}), ...(end < displayPairs
+          ? { next_cursor: { revision: this.revision, offset: end }, continuation: `${token}:${end}` }
+          : {}) };
+      }
       case ACTION.remove: {
-        this.strict(input, ["name"]);
+        this.strict(input, ["name", "review"]);
+        if (input.review !== `fixture:${this.revision}:${String(input.name)}`) throw new ActionRefused(undefined, "conflict");
         const g = this.grants.find((o) => o.name === input.name);
         if (!g) throw new ActionRefused(undefined, "not found");
         this.grants = this.grants.filter((o) => o !== g);
