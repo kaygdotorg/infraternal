@@ -949,6 +949,7 @@ pub fn write_output(output: Result<String, serde_json::Error>, to_stderr: bool) 
     write_rendered(output, to_stderr, true);
 }
 
+/// Write ordinary formatted output and mark the final output phase when needed.
 fn write_rendered(output: Result<String, serde_json::Error>, to_stderr: bool, final_output: bool) {
     let rendered = match output {
         Ok(output) => output,
