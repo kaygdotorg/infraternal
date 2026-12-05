@@ -201,7 +201,7 @@ fn idle_expiry_uses_only_signed_policy_and_committed_claim_times() {
         receipt
     );
     drop(keeper);
-    let mut keeper = Keeper::open(dir.path().join("keeper")).unwrap();
+    let mut keeper = Keeper::open(dir.path().join("k")).unwrap();
     let second = claim(&fx, policy_id, vec![]);
     let mut peer = fx.verifier();
     for bytes in keeper.changes_after(0).unwrap() {
