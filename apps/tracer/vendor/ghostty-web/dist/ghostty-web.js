@@ -101,13 +101,13 @@ class z {
     let o = 0, s = 0;
     try {
       if (this.exports.ghostty_key_event_set_action(g, A.action), this.exports.ghostty_key_event_set_key(g, A.key), this.exports.ghostty_key_event_set_mods(g, A.mods), A.utf8) {
-        const G = new TextEncoder().encode(A.utf8);
-        E = G.length, C = this.exports.ghostty_wasm_alloc_u8_array(E), new Uint8Array(this.exports.memory.buffer).set(G, C), i = this.exports.ghostty_wasm_alloc_u8_array(8);
+        const J = new TextEncoder().encode(A.utf8);
+        E = J.length, C = this.exports.ghostty_wasm_alloc_u8_array(E), new Uint8Array(this.exports.memory.buffer).set(J, C), i = this.exports.ghostty_wasm_alloc_u8_array(8);
         const N = new DataView(this.exports.memory.buffer);
         N.setUint32(i, C, !0), N.setUint32(i + 4, E, !0);
-        const J = this.exports.ghostty_key_event_set_utf8(g, i);
-        if (J !== 0)
-          throw new Error(`Failed to set key event utf8: ${J}`);
+        const k = this.exports.ghostty_key_event_set_utf8(g, i);
+        if (k !== 0)
+          throw new Error(`Failed to set key event utf8: ${k}`);
       }
       o = this.exports.ghostty_wasm_alloc_u8_array(w), s = this.exports.ghostty_wasm_alloc_usize();
       const M = this.exports.ghostty_key_encoder_encode(
@@ -119,8 +119,8 @@ class z {
       );
       if (M !== 0)
         throw new Error(`Failed to encode key: ${M}`);
-      const F = new DataView(this.exports.memory.buffer).getUint32(s, !0);
-      return new Uint8Array(this.exports.memory.buffer, o, F).slice();
+      const G = new DataView(this.exports.memory.buffer).getUint32(s, !0);
+      return new Uint8Array(this.exports.memory.buffer, o, G).slice();
     } finally {
       o && this.exports.ghostty_wasm_free_u8_array(o, w), s && this.exports.ghostty_wasm_free_usize(s), this.exports.ghostty_key_event_free(g), i && this.exports.ghostty_wasm_free_u8_array(i, 8), C && this.exports.ghostty_wasm_free_u8_array(C, E);
     }
@@ -1499,24 +1499,24 @@ class IA {
       const o = this.terminal.wasmTerm.getScrollbackLength(), s = A - o;
       let M;
       if (s < 0 ? M = this.terminal.wasmTerm.getScrollbackHyperlinkUri(A, E) : M = this.terminal.wasmTerm.getHyperlinkUri(s, E), M) {
-        let F = E;
-        for (let G = E + 1; G < C.length; G++) {
-          const N = C.getCell(G);
-          if (!N || N.getHyperlinkId() === 0 || (s < 0 ? this.terminal.wasmTerm.getScrollbackHyperlinkUri(A, G) : this.terminal.wasmTerm.getHyperlinkUri(s, G)) !== M)
+        let G = E;
+        for (let J = E + 1; J < C.length; J++) {
+          const N = C.getCell(J);
+          if (!N || N.getHyperlinkId() === 0 || (s < 0 ? this.terminal.wasmTerm.getScrollbackHyperlinkUri(A, J) : this.terminal.wasmTerm.getHyperlinkUri(s, J)) !== M)
             break;
-          F = G;
+          G = J;
         }
-        for (let G = E; G <= F; G++)
-          g.add(G);
-        const c = {
+        for (let J = E; J <= G; J++)
+          g.add(J);
+        const h = {
           start: { x: E, y: A },
-          end: { x: F, y: A }
+          end: { x: G, y: A }
         };
         Q.push({
           text: M,
-          range: c,
-          activate: (G) => {
-            (G.ctrlKey || G.metaKey) && window.open(M, "_blank", "noopener,noreferrer");
+          range: h,
+          activate: (J) => {
+            (J.ctrlKey || J.metaKey) && window.open(M, "_blank", "noopener,noreferrer");
           }
         });
       }
@@ -1545,14 +1545,14 @@ class IA {
         const M = g.getLine(s);
         if (!M || M.length === 0)
           break;
-        const F = M.getCell(M.length - 1);
-        if (!F || F.getHyperlinkId() !== A)
+        const G = M.getCell(M.length - 1);
+        if (!G || G.getHyperlinkId() !== A)
           break;
         C = s, E = 0;
-        for (let c = M.length - 1; c >= 0; c--) {
-          const G = M.getCell(c);
-          if (!G || G.getHyperlinkId() !== A) {
-            E = c + 1;
+        for (let h = M.length - 1; h >= 0; h--) {
+          const J = M.getCell(h);
+          if (!J || J.getHyperlinkId() !== A) {
+            E = h + 1;
             break;
           }
         }
@@ -1575,24 +1575,24 @@ class IA {
         let s = i + 1;
         const M = g.length;
         for (; s < M; ) {
-          const F = g.getLine(s);
-          if (!F || F.length === 0)
+          const G = g.getLine(s);
+          if (!G || G.length === 0)
             break;
-          const c = F.getCell(0);
-          if (!c || c.getHyperlinkId() !== A)
+          const h = G.getCell(0);
+          if (!h || h.getHyperlinkId() !== A)
             break;
           i = s, w = 0;
-          for (let G = 0; G < F.length; G++) {
-            const N = F.getCell(G);
+          for (let J = 0; J < G.length; J++) {
+            const N = G.getCell(J);
             if (!N)
               break;
             if (N.getHyperlinkId() !== A) {
-              w = G - 1;
+              w = J - 1;
               break;
             }
-            w = G;
+            w = J;
           }
-          if (w === F.length - 1)
+          if (w === G.length - 1)
             s++;
           else
             break;
@@ -1776,59 +1776,59 @@ class QA {
     this.currentBuffer = A;
     const E = A.getCursor(), i = A.getDimensions(), w = g ? g.getScrollbackLength() : 0;
     let o = null;
-    const s = (k) => {
+    const s = (F) => {
       if (A.getViewport)
-        return o ?? (o = A.getViewport()), { cells: o, offset: k * i.cols };
-      const h = A.getLine(k);
-      return h ? { cells: h, offset: 0 } : null;
-    }, M = (k) => {
-      const h = s(k);
-      return h ? h.cells.slice(h.offset, h.offset + i.cols) : null;
+        return o ?? (o = A.getViewport()), { cells: o, offset: F * i.cols };
+      const c = A.getLine(F);
+      return c ? { cells: c, offset: 0 } : null;
+    }, M = (F) => {
+      const c = s(F);
+      return c ? c.cells.slice(c.offset, c.offset + i.cols) : null;
     };
     (l = A.needsFullRedraw) != null && l.call(A) && (I = !0), (this.canvas.width !== Math.round(i.cols * this.metrics.width * this.devicePixelRatio) || this.canvas.height !== Math.round(i.rows * this.metrics.height * this.devicePixelRatio)) && (this.resize(i.cols, i.rows), I = !0), Q !== this.lastViewportY && (I = !0, this.lastViewportY = Q);
-    const c = E.x !== this.lastCursorPosition.x || E.y !== this.lastCursorPosition.y;
-    if (c || this.cursorBlink) {
+    const h = E.x !== this.lastCursorPosition.x || E.y !== this.lastCursorPosition.y;
+    if (h || this.cursorBlink) {
       if (!I && !A.isRowDirty(E.y)) {
-        const k = M(E.y);
-        k && this.renderLine(k, E.y, i.cols);
+        const F = M(E.y);
+        F && this.renderLine(F, E.y, i.cols);
       }
-      if (c && this.lastCursorPosition.y !== E.y && !I && !A.isRowDirty(this.lastCursorPosition.y)) {
-        const k = M(this.lastCursorPosition.y);
-        k && this.renderLine(k, this.lastCursorPosition.y, i.cols);
+      if (h && this.lastCursorPosition.y !== E.y && !I && !A.isRowDirty(this.lastCursorPosition.y)) {
+        const F = M(this.lastCursorPosition.y);
+        F && this.renderLine(F, this.lastCursorPosition.y, i.cols);
       }
     }
-    const G = this.selectionManager && this.selectionManager.hasSelection(), N = /* @__PURE__ */ new Set();
-    if (this.currentSelectionCoords = G ? this.selectionManager.getSelectionCoords() : null, this.currentSelectionCoords) {
-      const k = this.currentSelectionCoords;
-      for (let h = k.startRow; h <= k.endRow; h++)
-        N.add(h);
+    const J = this.selectionManager && this.selectionManager.hasSelection(), N = /* @__PURE__ */ new Set();
+    if (this.currentSelectionCoords = J ? this.selectionManager.getSelectionCoords() : null, this.currentSelectionCoords) {
+      const F = this.currentSelectionCoords;
+      for (let c = F.startRow; c <= F.endRow; c++)
+        N.add(c);
     }
     if (this.selectionManager) {
-      const k = this.selectionManager.getDirtySelectionRows();
-      if (k.size > 0) {
-        for (const h of k)
-          N.add(h);
+      const F = this.selectionManager.getDirtySelectionRows();
+      if (F.size > 0) {
+        for (const c of F)
+          N.add(c);
         this.selectionManager.clearDirtySelectionRows();
       }
     }
-    const J = /* @__PURE__ */ new Set(), R = this.hoveredHyperlinkId !== this.previousHoveredHyperlinkId, e = this.hoveredLinkRanges !== this.previousHoveredLinkRanges;
+    const k = /* @__PURE__ */ new Set(), R = this.hoveredHyperlinkId !== this.previousHoveredHyperlinkId, e = this.hoveredLinkRanges !== this.previousHoveredLinkRanges;
     if (R) {
-      for (let k = 0; k < i.rows; k++) {
-        let h = null;
+      for (let F = 0; F < i.rows; F++) {
+        let c = null;
         if (Q > 0)
-          if (k < Q && g) {
-            const t = w - Math.floor(Q) + k;
-            h = g.getScrollbackLine(t);
+          if (F < Q && g) {
+            const t = w - Math.floor(Q) + F;
+            c = g.getScrollbackLine(t);
           } else {
-            const t = k - Math.floor(Q);
-            h = M(t);
+            const t = F - Math.floor(Q);
+            c = M(t);
           }
         else
-          h = M(k);
-        if (h) {
-          for (const t of h)
+          c = M(F);
+        if (c) {
+          for (const t of c)
             if (t.hyperlink_id === this.hoveredHyperlinkId || t.hyperlink_id === this.previousHoveredHyperlinkId) {
-              J.add(k);
+              k.add(F);
               break;
             }
         }
@@ -1836,40 +1836,40 @@ class QA {
       this.previousHoveredHyperlinkId = this.hoveredHyperlinkId;
     }
     if (e) {
-      for (const k of this.previousHoveredLinkRanges ?? [])
-        for (let h = k.startY; h <= k.endY; h++)
-          J.add(h);
-      for (const k of this.hoveredLinkRanges ?? [])
-        for (let h = k.startY; h <= k.endY; h++)
-          J.add(h);
+      for (const F of this.previousHoveredLinkRanges ?? [])
+        for (let c = F.startY; c <= F.endY; c++)
+          k.add(c);
+      for (const F of this.hoveredLinkRanges ?? [])
+        for (let c = F.startY; c <= F.endY; c++)
+          k.add(c);
       this.previousHoveredLinkRanges = this.hoveredLinkRanges;
     }
     const Y = /* @__PURE__ */ new Set();
-    for (let k = 0; k < i.rows; k++)
-      (Q > 0 ? !0 : I || A.isRowDirty(k) || N.has(k) || J.has(k)) && (Y.add(k), k > 0 && Y.add(k - 1), k < i.rows - 1 && Y.add(k + 1));
+    for (let F = 0; F < i.rows; F++)
+      (Q > 0 ? !0 : I || A.isRowDirty(F) || N.has(F) || k.has(F)) && (Y.add(F), F > 0 && Y.add(F - 1), F < i.rows - 1 && Y.add(F + 1));
     const y = I && Q === 0 && A.getViewport !== void 0;
     y && (this.ctx.clearRect(0, 0, i.cols * this.metrics.width, i.rows * this.metrics.height), this.ctx.fillStyle = this.theme.background, this.ctx.fillRect(0, 0, i.cols * this.metrics.width, i.rows * this.metrics.height));
-    for (let k = 0; k < i.rows; k++) {
-      if (!Y.has(k))
+    for (let F = 0; F < i.rows; F++) {
+      if (!Y.has(F))
         continue;
-      let h = null, t = 0;
+      let c = null, t = 0;
       if (Q > 0)
-        if (k < Q && g) {
-          const L = w - Math.floor(Q) + k;
-          h = g.getScrollbackLine(L);
+        if (F < Q && g) {
+          const L = w - Math.floor(Q) + F;
+          c = g.getScrollbackLine(L);
         } else {
-          const L = Q > 0 ? k - Math.floor(Q) : k, n = s(L);
-          h = (n == null ? void 0 : n.cells) ?? null, t = (n == null ? void 0 : n.offset) ?? 0;
+          const L = Q > 0 ? F - Math.floor(Q) : F, n = s(L);
+          c = (n == null ? void 0 : n.cells) ?? null, t = (n == null ? void 0 : n.offset) ?? 0;
         }
       else {
-        const L = s(k);
-        h = (L == null ? void 0 : L.cells) ?? null, t = (L == null ? void 0 : L.offset) ?? 0;
+        const L = s(F);
+        c = (L == null ? void 0 : L.cells) ?? null, t = (L == null ? void 0 : L.offset) ?? 0;
       }
-      h && this.renderLine(h, k, i.cols, t, y);
+      c && this.renderLine(c, F, i.cols, t, y);
     }
     if (Q === 0 && E.visible && this.cursorVisible) {
-      const k = this.cursorStyle === "block" ? M(E.y) : null;
-      this.renderCursor(E.x, E.y, k);
+      const F = this.cursorStyle === "block" ? M(E.y) : null;
+      this.renderCursor(E.x, E.y, F);
     }
     g && C > 0 && this.renderScrollbar(Q, w, i.rows, C), this.lastCursorPosition = { x: E.x, y: E.y }, A.clearDirty();
   }
@@ -1909,31 +1909,31 @@ class QA {
         break;
       i -= 1;
     }
-    let w = 0, o = "", s = "", M = -1, F = -1, c = -1;
-    const G = () => {
+    let w = 0, o = "", s = "", M = -1, G = -1, h = -1;
+    const J = () => {
       if (s.length === 0)
         return;
       this.ctx.font = `${this.fontSize}px ${this.fontFamily}`, this.ctx.fillStyle = o;
       const N = this.ctx;
       if (typeof N.letterSpacing == "string") {
-        const J = N.letterSpacing;
-        N.letterSpacing = `${this.metrics.width - this.naturalCellWidth}px`, this.ctx.fillText(s, w * this.metrics.width, C), N.letterSpacing = J;
+        const k = N.letterSpacing;
+        N.letterSpacing = `${this.metrics.width - this.naturalCellWidth}px`, this.ctx.fillText(s, w * this.metrics.width, C), N.letterSpacing = k;
       } else
-        for (let J = 0; J < s.length; J++)
-          this.ctx.fillText(s[J], (w + J) * this.metrics.width, C);
+        for (let k = 0; k < s.length; k++)
+          this.ctx.fillText(s[k], (w + k) * this.metrics.width, C);
       s = "";
     };
     for (let N = 0; N <= i; N++) {
-      const J = A[g + N];
-      if (J.width === 0)
+      const k = A[g + N];
+      if (k.width === 0)
         continue;
-      if (!(J.width === 1 && J.flags === 0 && J.hyperlink_id === 0 && J.grapheme_len === 0 && (J.codepoint === 0 || J.codepoint >= 32 && J.codepoint <= 126) && (!E || !this.isInSelection(N, I)))) {
-        G(), this.renderCellText(J, N, I);
+      if (!(k.width === 1 && k.flags === 0 && k.hyperlink_id === 0 && k.grapheme_len === 0 && (k.codepoint === 0 || k.codepoint >= 32 && k.codepoint <= 126) && (!E || !this.isInSelection(N, I)))) {
+        J(), this.renderCellText(k, N, I);
         continue;
       }
-      s.length === 0 ? (w = N, M = J.fg_r, F = J.fg_g, c = J.fg_b, o = this.rgbToCSS(M, F, c)) : (J.fg_r !== M || J.fg_g !== F || J.fg_b !== c) && (G(), w = N, M = J.fg_r, F = J.fg_g, c = J.fg_b, o = this.rgbToCSS(M, F, c)), s += String.fromCharCode(J.codepoint || 32);
+      s.length === 0 ? (w = N, M = k.fg_r, G = k.fg_g, h = k.fg_b, o = this.rgbToCSS(M, G, h)) : (k.fg_r !== M || k.fg_g !== G || k.fg_b !== h) && (J(), w = N, M = k.fg_r, G = k.fg_g, h = k.fg_b, o = this.rgbToCSS(M, G, h)), s += String.fromCharCode(k.codepoint || 32);
     }
-    G();
+    J();
   }
   /**
    * Render a cell's background only (Pass 1 of two-pass rendering)
@@ -1950,11 +1950,44 @@ class QA {
     A.flags & U.INVERSE && (w = A.fg_r, o = A.fg_g, s = A.fg_b), w === this.themeBackgroundRgb[0] && o === this.themeBackgroundRgb[1] && s === this.themeBackgroundRgb[2] || (this.ctx.fillStyle = this.rgbToCSS(w, o, s), this.ctx.fillRect(g, C, E, this.metrics.height));
   }
   /**
+   * Draws a Block Elements character (U+2580 to U+259F: halves, eighths, shades, quadrants) as rectangles that
+   * fill the cell exactly, in the current fill colour. Every edge is snapped to a device pixel, and a shared edge
+   * snaps to the same pixel from both cells, so neighbouring cells meet with no seam. Returns false for any other
+   * character, which then takes the font path; the cost for ordinary text is one range test.
+   */
+  drawBlockElement(A, I, Q, g) {
+    if (A < 9600 || A > 9631)
+      return !1;
+    const C = this.ctx, E = this.devicePixelRatio, i = this.metrics.height, w = (G) => Math.round(G * E) / E, o = (G) => w(I + g * G), s = (G) => w(Q + i * G), M = (G, h, J, N) => {
+      C.fillRect(o(G), s(h), o(J) - o(G), s(N) - s(h));
+    };
+    if (A === 9600)
+      M(0, 0, 1, 0.5);
+    else if (A <= 9608)
+      M(0, (9608 - A) / 8, 1, 1);
+    else if (A <= 9615)
+      M(0, 0, (9615 - A + 1) / 8, 1);
+    else if (A === 9616)
+      M(0.5, 0, 1, 1);
+    else if (A <= 9619) {
+      const G = C.globalAlpha;
+      C.globalAlpha = G * (A - 9616) * 0.25, M(0, 0, 1, 1), C.globalAlpha = G;
+    } else if (A === 9620)
+      M(0, 0, 1, 1 / 8);
+    else if (A === 9621)
+      M(7 / 8, 0, 1, 1);
+    else {
+      const G = [2, 1, 8, 11, 9, 14, 13, 4, 6, 7][A - 9622];
+      G & 8 && M(0, 0, 0.5, 0.5), G & 4 && M(0.5, 0, 1, 0.5), G & 2 && M(0, 0.5, 0.5, 1), G & 1 && M(0.5, 0.5, 1, 1);
+    }
+    return !0;
+  }
+  /**
    * Render a cell's text and decorations (Pass 2 of two-pass rendering)
    * Selection foreground color is applied here to match the selection background.
    */
   renderCellText(A, I, Q, g) {
-    var c;
+    var h;
     const C = I * this.metrics.width, E = Q * this.metrics.height, i = this.metrics.width * A.width;
     if (A.flags & U.INVISIBLE)
       return;
@@ -1965,19 +1998,19 @@ class QA {
     else if (w)
       this.ctx.fillStyle = this.theme.selectionForeground;
     else {
-      let G = A.fg_r, N = A.fg_g, J = A.fg_b;
-      A.flags & U.INVERSE && (G = A.bg_r, N = A.bg_g, J = A.bg_b), this.ctx.fillStyle = this.rgbToCSS(G, N, J);
+      let J = A.fg_r, N = A.fg_g, k = A.fg_b;
+      A.flags & U.INVERSE && (J = A.bg_r, N = A.bg_g, k = A.bg_b), this.ctx.fillStyle = this.rgbToCSS(J, N, k);
     }
     A.flags & U.FAINT && (this.ctx.globalAlpha = 0.5);
     const s = C, M = E + this.metrics.baseline;
-    let F;
-    if (A.grapheme_len > 0 && ((c = this.currentBuffer) != null && c.getGraphemeString) ? F = this.currentBuffer.getGraphemeString(Q, I) : F = String.fromCodePoint(A.codepoint || 32), this.ctx.fillText(F, s, M), A.flags & U.FAINT && (this.ctx.globalAlpha = 1), A.flags & U.UNDERLINE) {
-      const G = E + this.metrics.baseline + 2;
-      this.ctx.strokeStyle = this.ctx.fillStyle, this.ctx.lineWidth = 1, this.ctx.beginPath(), this.ctx.moveTo(C, G), this.ctx.lineTo(C + i, G), this.ctx.stroke();
+    let G;
+    if (A.grapheme_len > 0 && ((h = this.currentBuffer) != null && h.getGraphemeString) ? G = this.currentBuffer.getGraphemeString(Q, I) : G = String.fromCodePoint(A.codepoint || 32), (A.grapheme_len > 0 || !this.drawBlockElement(A.codepoint, C, E, i)) && this.ctx.fillText(G, s, M), A.flags & U.FAINT && (this.ctx.globalAlpha = 1), A.flags & U.UNDERLINE) {
+      const J = E + this.metrics.baseline + 2;
+      this.ctx.strokeStyle = this.ctx.fillStyle, this.ctx.lineWidth = 1, this.ctx.beginPath(), this.ctx.moveTo(C, J), this.ctx.lineTo(C + i, J), this.ctx.stroke();
     }
     if (A.flags & U.STRIKETHROUGH) {
-      const G = E + this.metrics.height / 2;
-      this.ctx.strokeStyle = this.ctx.fillStyle, this.ctx.lineWidth = 1, this.ctx.beginPath(), this.ctx.moveTo(C, G), this.ctx.lineTo(C + i, G), this.ctx.stroke();
+      const J = E + this.metrics.height / 2;
+      this.ctx.strokeStyle = this.ctx.fillStyle, this.ctx.lineWidth = 1, this.ctx.beginPath(), this.ctx.moveTo(C, J), this.ctx.lineTo(C + i, J), this.ctx.stroke();
     }
     if (A.hyperlink_id > 0 && A.hyperlink_id === this.hoveredHyperlinkId) {
       const N = E + this.metrics.baseline + 2;
@@ -2081,10 +2114,10 @@ class QA {
     const C = this.ctx, E = this.canvas.height / this.devicePixelRatio, i = this.canvas.width / this.devicePixelRatio, w = 8, o = i - w - 4, s = 4, M = E - s * 2;
     if (C.clearRect(o - 2, 0, w + 6, E), C.fillStyle = this.theme.background, C.fillRect(o - 2, 0, w + 6, E), g <= 0 || I === 0)
       return;
-    const F = I + Q, c = Math.max(20, Q / F * M), G = A / I, N = s + (M - c) * (1 - G);
+    const G = I + Q, h = Math.max(20, Q / G * M), J = A / I, N = s + (M - h) * (1 - J);
     C.fillStyle = `rgba(128, 128, 128, ${0.1 * g})`, C.fillRect(o, s, w, M);
     const R = A > 0 ? 0.5 : 0.3;
-    C.fillStyle = `rgba(128, 128, 128, ${R * g})`, C.fillRect(o, N, w, c);
+    C.fillStyle = `rgba(128, 128, 128, ${R * g})`, C.fillRect(o, N, w, h);
   }
   getMetrics() {
     return { ...this.metrics };
@@ -2213,32 +2246,32 @@ const V = class O {
       if (i < C)
         w = this.wasmTerm.getScrollbackLine(i);
       else {
-        const c = i - C;
-        w = this.wasmTerm.getLine(c);
+        const h = i - C;
+        w = this.wasmTerm.getLine(h);
       }
       if (!w)
         continue;
       let o = -1;
       const s = i === I ? A : 0, M = i === g ? Q : w.length - 1;
-      let F = "";
-      for (let c = s; c <= M; c++) {
-        const G = w[c];
-        if (G && G.codepoint !== 0) {
+      let G = "";
+      for (let h = s; h <= M; h++) {
+        const J = w[h];
+        if (J && J.codepoint !== 0) {
           let N;
-          if (G.grapheme_len > 0)
+          if (J.grapheme_len > 0)
             if (i < C)
-              N = this.wasmTerm.getScrollbackGraphemeString(i, c);
+              N = this.wasmTerm.getScrollbackGraphemeString(i, h);
             else {
-              const J = i - C;
-              N = this.wasmTerm.getGraphemeString(J, c);
+              const k = i - C;
+              N = this.wasmTerm.getGraphemeString(k, h);
             }
           else
-            N = String.fromCodePoint(G.codepoint);
-          F += N, N.trim() && (o = F.length);
+            N = String.fromCodePoint(J.codepoint);
+          G += N, N.trim() && (o = G.length);
         } else
-          F += " ";
+          G += " ";
       }
-      o >= 0 ? F = F.substring(0, o) : F = "", E += F, i < g && (E += `
+      o >= 0 ? G = G.substring(0, o) : G = "", E += G, i < g && (E += `
 `);
     }
     return E;
@@ -2680,13 +2713,13 @@ class oA {
         if (i < M)
           o = w - M + i;
         else {
-          const c = i - M;
-          o = w + c;
+          const h = i - M;
+          o = w + h;
         }
       else
         o = w + i;
-      const F = await this.linkDetector.getLinkAt(C, o);
-      F && (F.activate(Q), (Q.ctrlKey || Q.metaKey) && Q.preventDefault());
+      const G = await this.linkDetector.getLinkAt(C, o);
+      G && (G.activate(Q), (Q.ctrlKey || Q.metaKey) && Q.preventDefault());
     }, this.handleWheel = (Q) => {
       var C, E, i;
       if (Q.preventDefault(), Q.stopPropagation(), this.customWheelEventHandler && this.customWheelEventHandler(Q))
@@ -2713,14 +2746,14 @@ class oA {
       const g = this.wasmTerm.getScrollbackLength();
       if (g === 0)
         return;
-      const C = this.canvas.getBoundingClientRect(), E = Q.clientX - C.left, i = Q.clientY - C.top, w = C.width, o = C.height, s = 8, M = w - s - 4, F = 4;
+      const C = this.canvas.getBoundingClientRect(), E = Q.clientX - C.left, i = Q.clientY - C.top, w = C.width, o = C.height, s = 8, M = w - s - 4, G = 4;
       if (E >= M && E <= M + s) {
         Q.preventDefault(), Q.stopPropagation(), Q.stopImmediatePropagation();
-        const c = o - F * 2, G = this.rows, N = g + G, J = Math.max(20, G / N * c), R = this.viewportY / g, e = F + (c - J) * (1 - R);
-        if (i >= e && i <= e + J)
+        const h = o - G * 2, J = this.rows, N = g + J, k = Math.max(20, J / N * h), R = this.viewportY / g, e = G + (h - k) * (1 - R);
+        if (i >= e && i <= e + k)
           this.isDraggingScrollbar = !0, this.scrollbarDragStart = i, this.scrollbarDragStartViewportY = this.viewportY, this.canvas && (this.canvas.style.userSelect = "none", this.canvas.style.webkitUserSelect = "none");
         else {
-          const y = 1 - (i - F) / c, l = Math.round(y * g);
+          const y = 1 - (i - G) / h, l = Math.round(y * g);
           this.scrollToLine(Math.max(0, Math.min(g, l)));
         }
       }
@@ -3275,11 +3308,11 @@ class oA {
     if (o > 0) {
       const N = this.wasmTerm.getScrollbackLength();
       if (C < o) {
-        const J = N - o + C;
-        i = this.wasmTerm.getScrollbackLine(J);
+        const k = N - o + C;
+        i = this.wasmTerm.getScrollbackLine(k);
       } else {
-        const J = C - o;
-        i = this.wasmTerm.getLine(J);
+        const k = C - o;
+        i = this.wasmTerm.getLine(k);
       }
     } else
       i = this.wasmTerm.getLine(C);
@@ -3287,25 +3320,25 @@ class oA {
     const s = this.renderer.hoveredHyperlinkId || 0;
     E !== s && this.renderer.setHoveredHyperlinkId(E);
     const M = this.wasmTerm.getScrollbackLength();
-    let F;
-    const c = this.getViewportY(), G = Math.max(0, Math.floor(c));
-    if (G > 0)
-      if (C < G)
-        F = M - G + C;
+    let G;
+    const h = this.getViewportY(), J = Math.max(0, Math.floor(h));
+    if (J > 0)
+      if (C < J)
+        G = M - J + C;
       else {
-        const N = C - G;
-        F = M + N;
+        const N = C - J;
+        G = M + N;
       }
     else
-      F = M + C;
-    this.linkDetector.getLinkAt(Q, F).then((N) => {
-      var J, R, e, Y;
+      G = M + C;
+    this.linkDetector.getLinkAt(Q, G).then((N) => {
+      var k, R, e, Y;
       if (N !== this.currentHoveredLink) {
-        (R = (J = this.currentHoveredLink) == null ? void 0 : J.hover) == null || R.call(J, !1), this.currentHoveredLink = N, (e = N == null ? void 0 : N.hover) == null || e.call(N, !0);
+        (R = (k = this.currentHoveredLink) == null ? void 0 : k.hover) == null || R.call(k, !1), this.currentHoveredLink = N, (e = N == null ? void 0 : N.hover) == null || e.call(N, !0);
         const y = N ? "pointer" : "text";
         if (this.element && (this.element.style.cursor = y), this.canvas && (this.canvas.style.cursor = y), this.renderer)
           if (N) {
-            const l = ((Y = this.wasmTerm) == null ? void 0 : Y.getScrollbackLength()) || 0, k = this.getViewportY(), h = Math.max(0, Math.floor(k)), t = N.range.start.y - l + h, L = N.range.end.y - l + h;
+            const l = ((Y = this.wasmTerm) == null ? void 0 : Y.getScrollbackLength()) || 0, F = this.getViewportY(), c = Math.max(0, Math.floor(F)), t = N.range.start.y - l + c, L = N.range.end.y - l + c;
             t < this.rows && L >= 0 ? this.renderer.setHoveredLinkRange({
               startX: N.range.start.x,
               startY: Math.max(0, t),
@@ -3328,8 +3361,8 @@ class oA {
     const I = this.wasmTerm.getScrollbackLength();
     if (I === 0)
       return;
-    const Q = this.canvas.getBoundingClientRect(), C = A.clientY - Q.top - this.scrollbarDragStart, w = Q.height - 4 * 2, o = this.rows, s = I + o, M = Math.max(20, o / s * w), F = -C / (w - M), c = Math.round(F * I), G = this.scrollbarDragStartViewportY + c;
-    this.scrollToLine(Math.max(0, Math.min(I, G)));
+    const Q = this.canvas.getBoundingClientRect(), C = A.clientY - Q.top - this.scrollbarDragStart, w = Q.height - 4 * 2, o = this.rows, s = I + o, M = Math.max(20, o / s * w), G = -C / (w - M), h = Math.round(G * I), J = this.scrollbarDragStartViewportY + h;
+    this.scrollToLine(Math.max(0, Math.min(I, J)));
   }
   /**
    * Show scrollbar with fade-in and schedule auto-hide
@@ -3486,8 +3519,8 @@ class sA {
    * @returns Proposed dimensions or undefined if cannot calculate
    */
   proposeDimensions() {
-    var J;
-    if (!((J = this._terminal) != null && J.element))
+    var k;
+    if (!((k = this._terminal) != null && k.element))
       return;
     const I = this._terminal.renderer;
     if (!I || typeof I.getMetrics != "function")
@@ -3501,8 +3534,8 @@ class sA {
     const C = window.getComputedStyle(g), E = Number.parseInt(C.getPropertyValue("padding-top")) || 0, i = Number.parseInt(C.getPropertyValue("padding-bottom")) || 0, w = Number.parseInt(C.getPropertyValue("padding-left")) || 0, o = Number.parseInt(C.getPropertyValue("padding-right")) || 0, s = g.clientWidth, M = g.clientHeight;
     if (s === 0 || M === 0)
       return;
-    const F = s - w - o - iA, c = M - E - i, G = Math.max(CA, Math.floor(F / Q.width)), N = Math.max(EA, Math.floor(c / Q.height));
-    return { cols: G, rows: N };
+    const G = s - w - o - iA, h = M - E - i, J = Math.max(CA, Math.floor(G / Q.width)), N = Math.max(EA, Math.floor(h / Q.height));
+    return { cols: J, rows: N };
   }
   /**
    * Observe the terminal's container for resize events
