@@ -60,7 +60,9 @@ async function removeOffline(
   await page.goto("/?mock=1&proto=product&fresh=1&bg=none");
   await (await metadata).finished();
   await expect.poll(() => Boolean(push)).toBe(true);
-  await page.keyboard.press("Control+Shift+KeyK");
+  // The palette's host rows belong to the shell, so it must be up (and the hosts listed in it) before the palette opens.
+  await expect(page.locator(".sh-root")).toBeVisible({ timeout: 20_000 });
+  await page.keyboard.press("Control+Shift+K");
   await page.locator("#palette-input").fill(`Remove host: ${name}`);
   await page.getByRole("option").filter({ hasText: `Remove host: ${name}` }).click();
   await page.getByRole("button", { name: "Remove", exact: true }).click();
@@ -70,7 +72,7 @@ async function removeOffline(
     await expect(pendingToast.first()).toBeVisible();
     await pendingToast.first().getByRole("button", { name: "Dismiss" }).click();
     await expect(pendingToast).toHaveCount(0);
-    await page.keyboard.press("Control+Shift+KeyK");
+    await page.keyboard.press("Control+Shift+K");
     await expect(page.locator("#palette-input")).toBeVisible();
     await page.locator("#palette-input").fill(`Remove host: ${name}`);
     await page.getByRole("option").filter({ hasText: `Remove host: ${name}` }).click();
@@ -201,7 +203,7 @@ for (const width of [1440, 393]) {
       // The confirmation follows the write promise; read only after that event.
       await expect(page.getByText("Command copied. Run it on offline-worker.")).toBeVisible();
       expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(manual);
-      await page.keyboard.press("Control+Shift+KeyK");
+      await page.keyboard.press("Control+Shift+K");
       await page.locator("#palette-input").fill("offline-worker");
       await expect(page.getByRole("option").filter({ hasText: "offline-worker" })).toContainText("removal pending");
     });
@@ -227,7 +229,7 @@ for (const width of [1440, 393]) {
       await repeated.getByRole("button", { name: "Copy command", exact: true }).click();
       await expect(page.getByText("Command copied. Run it on offline-worker.")).toBeVisible();
       expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(manual);
-      await page.keyboard.press("Control+Shift+KeyK");
+      await page.keyboard.press("Control+Shift+K");
       await page.locator("#palette-input").fill("offline-worker");
       await expect(page.getByRole("option").filter({ hasText: "offline-worker" })).toContainText("removal pending");
       expect(manual).toBe(`/usr/local/bin/infraternal --bootstrap-uninstall ${"11111111-2222-3333-4444-555555555555".replaceAll("-", "")}`);

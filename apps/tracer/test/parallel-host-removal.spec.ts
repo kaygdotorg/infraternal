@@ -69,20 +69,21 @@ async function open(page: Page, options: { held?: boolean; theme: string }): Pro
   await page.goto(`/?mock=1&proto=product&fresh=1&bg=none&theme=${options.theme}`);
   await (await metadata).finished();
   await expect.poll(() => Boolean(push)).toBe(true);
+  // The palette's host rows belong to the shell, so it must be up (and the hosts listed in it) before the palette opens.
+  await expect(page.locator(".sh-root")).toBeVisible({ timeout: 20_000 });
+  for (const host of HOSTS) await expect(page.locator(".sh-root").getByText(host.name).first()).toBeAttached();
   return { calls, release };
 }
 
 /** Picks "Remove host: <name>" in the palette. */
 async function pick(page: Page, name: string): Promise<void> {
-  page.on("console", (m) => { if (m.text().startsWith("DBGHOSTS")) console.log(m.text()); });
   // The previous card and palette must be fully gone first: a shortcut pressed while they are still closing is lost, and the
   // next card then never opens (seen once in sixteen runs). Wait for that real state, then for the palette to be open.
   await expect(page.getByRole("button", { name: "Remove", exact: true })).toHaveCount(0);
   await expect(page.locator("#palette-input")).toBeHidden();
-  await page.keyboard.press("Control+Shift+KeyK");
+  await page.keyboard.press("Control+Shift+K");
   await expect(page.locator("#palette-input")).toBeVisible();
   await page.locator("#palette-input").fill(`Remove host: ${name}`);
-  await page.locator("#palette-input").fill(""); await page.waitForTimeout(1500); console.log("DBGPAL", JSON.stringify(await page.evaluate(() => ({ ds: { ...document.body.dataset }, url: location.href, rows: [...document.querySelectorAll("#palette [role=option]")].map((n) => n.textContent) }))));
   await page.getByRole("option").filter({ hasText: `Remove host: ${name}` }).click();
 }
 
