@@ -1789,9 +1789,9 @@ mod tests {
             numeric.relays[0]
                 .addresses
                 .push(std::net::Ipv4Addr::LOCALHOST.into());
-            let outcome = manager.set_list(&numeric, Some(&directory.0), || {
-                panic!("a relay dial to its listed address needs no DNS refresh")
-            });
+            // The refused list left protected names behind, so the listed address still
+            // owes one refresh that retires them (J1798). Its dial needs no lookup.
+            let outcome = manager.set_list(&numeric, Some(&directory.0), || Ok(true));
             assert!(outcome.accepted);
             assert!(manager.has_relays());
             manager.set_list(&RelayList::default(), Some(&directory.0), || Ok(true));
