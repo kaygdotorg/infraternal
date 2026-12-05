@@ -891,7 +891,7 @@ fn stop_at_checkpoint(directory: &std::path::Path) -> ! {
     }
 }
 
-/// Drive the real proxy request and hold its background disk sync until SIGKILL.
+/// Drive a real proxy request up to the selected durable audit or network checkpoint.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn audit_crash_child() {
@@ -929,39 +929,22 @@ async fn audit_crash_child() {
         assert!(!proxy.recent_uses().unwrap().is_empty());
         return;
     };
-    let (sync_started, sync_wait) = std::sync::mpsc::sync_channel(1);
-    let (_hold_sync, sync_release) = std::sync::mpsc::sync_channel::<()>(0);
-    Arc::get_mut(&mut proxy.audit).unwrap().sync = AuditSync::start(move || {
-        sync_started.send(()).map_err(io::Error::other)?;
-        sync_release.recv().map_err(io::Error::other)
-    })
-    .unwrap();
     let request = || Use {
         caller: peer,
         credential: &credential,
         destination: &destination,
         body: Bytes::new(),
     };
-    // Leave a full earlier request in the log while the same disk barrier is blocked.
+    // Leave a completed earlier request in the durable prefix.
     assert_eq!(
         proxy.execute(&grant, request()).await.status(),
         StatusCode::NO_CONTENT
     );
-    let sync_wait = Mutex::new(sync_wait);
     let audit = Arc::clone(&proxy.audit);
     let checkpoint_directory = directory.clone();
     proxy.audit_checkpoint = Some(Box::new(move |reached| {
         let torn_final = phase == CrashPhase::TornFinal && reached == CrashPhase::UpstreamReply;
-        let returning = phase == CrashPhase::Replied && reached == CrashPhase::FinalRow;
-        if reached != phase && !torn_final && !returning {
-            return;
-        }
-        sync_wait
-            .lock()
-            .unwrap()
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap();
-        if returning {
+        if reached != phase && !torn_final {
             return;
         }
         if torn_final {
@@ -1155,6 +1138,57 @@ async fn audit_cancelled_final_waiter_keeps_both_results() {
     .unwrap();
 }
 
+/// An admitted request and its reply both wait for their own disk barrier.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn audit_admission_and_reply_wait_for_disk() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut audit = Audit::open(directory.path().join("audit")).unwrap();
+    let (entered, mut syncs) = tokio::sync::mpsc::unbounded_channel();
+    let (release, barrier) = std::sync::mpsc::channel::<()>();
+    audit.sync = AuditSync::start(move || {
+        entered.send(()).map_err(io::Error::other)?;
+        barrier.recv().map_err(io::Error::other)
+    })
+    .unwrap();
+    let audit = Arc::new(audit);
+    let mut begin = Box::pin(PendingUse::begin(
+        Arc::clone(&audit),
+        crash_row(1, UseResult::Started),
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut begin)
+            .await
+            .is_err(),
+        "admission completed before the disk barrier"
+    );
+    tokio::time::timeout(Duration::from_secs(2), syncs.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    release.send(()).unwrap();
+    let admitted = tokio::time::timeout(Duration::from_secs(2), begin)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut finish = Box::pin(admitted.finish(UseResult::Acknowledged));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut finish)
+            .await
+            .is_err(),
+        "reply completed before the final disk barrier"
+    );
+    tokio::time::timeout(Duration::from_secs(2), syncs.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), finish)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 /// A sync fault between admission and completion leaves both admitted outcomes in the log.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -1162,10 +1196,15 @@ async fn audit_sync_failure_finishes_admitted_uses_and_refuses_new_ones() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("audit");
     let mut audit = Audit::open(path.clone()).unwrap();
-    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let mut successful = 0;
     audit.sync = AuditSync::start(move || {
-        wait.recv().map_err(io::Error::other)?;
-        Err(io::Error::other("fixture disk error"))
+        // The two admissions complete before the final sync fails.
+        if successful < 2 {
+            successful += 1;
+            Ok(())
+        } else {
+            Err(io::Error::other("fixture disk error"))
+        }
     })
     .unwrap();
     let audit = Arc::new(audit);
@@ -1175,21 +1214,12 @@ async fn audit_sync_failure_finishes_admitted_uses_and_refuses_new_ones() {
     let second = PendingUse::begin(Arc::clone(&audit), crash_row(2, UseResult::Started))
         .await
         .unwrap();
-    release.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while audit.sync.check_admission().is_ok() {
-            // sleep: wait for the background worker to publish the disk error.
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .unwrap();
+    assert!(first.finish(UseResult::Acknowledged).await.is_err());
     assert!(
         PendingUse::begin(audit, crash_row(3, UseResult::Started))
             .await
             .is_err()
     );
-    first.finish(UseResult::Acknowledged).await.unwrap();
     drop(second);
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {

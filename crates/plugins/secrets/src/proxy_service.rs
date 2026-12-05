@@ -1,7 +1,8 @@
 //! Runs one request after checking the account grant and the key's host policy (D415).
 //!
-//! The audit worker syncs complete log rows in groups. On shutdown it tries to
-//! flush pending rows, but process exit can cut short this best-effort flush.
+//! The audit worker syncs complete rows in groups. A request waits for durable
+//! admission before key use and for a durable final row before reply delivery.
+//! Shutdown attempts to flush pending writes before the worker exits.
 
 use crate::{
     proxy_http::{Client, HttpsEndpoint, Outcome},
@@ -52,7 +53,7 @@ pub struct Use<'a> {
 pub enum UseResult {
     /// The request was refused before outreach.
     Refused,
-    /// Admission reached the kernel before key use. With no result, the outcome is unknown.
+    /// Admission was written before key use. With no result, the outcome is unknown.
     Started,
     /// Acknowledged by the upstream service.
     Acknowledged,
@@ -120,11 +121,15 @@ struct Audit {
     sync: AuditSync,
 }
 
-/// Pending disk barriers for one log. The queue needs only the oldest unsynced write.
+/// The group barrier tracks the oldest unsynced write and two high-water marks.
 #[derive(Default)]
 struct SyncState {
     /// First append in the next group, including appends that arrive during a sync.
     dirty_since: Option<Instant>,
+    /// Highest ticket assigned after a complete append.
+    written: u64,
+    /// Highest ticket covered by a successful disk barrier.
+    durable: u64,
     /// Stop accepting requests after a disk error. Reopening checks the file again.
     failed: bool,
     /// Ask the detached worker to flush pending writes and stop on close.
@@ -162,15 +167,20 @@ impl AuditSync {
                             .unwrap_or_else(PoisonError::into_inner);
                         continue;
                     }
-                    // Appends during this barrier schedule their own group.
+                    // Only acknowledge tickets assigned before this barrier began.
+                    // Later writes schedule their own group even if this sync covers them.
+                    let group = state.written;
                     state.dirty_since = None;
                     drop(state);
                     let synced = sync();
                     state = lock.lock().unwrap_or_else(PoisonError::into_inner);
                     if synced.is_err() {
                         state.failed = true;
+                        wake.notify_all();
                         return;
                     }
+                    state.durable = group;
+                    wake.notify_all();
                 }
             })?;
         Ok(Self { state })
@@ -189,13 +199,30 @@ impl AuditSync {
         Ok(())
     }
 
-    /// Schedule the newly appended bytes while the worker can still sync them.
-    fn written(&self) {
+    /// Wait until a shared disk barrier covers an append already handed to the kernel.
+    fn wait_for_written(&self) -> io::Result<()> {
         let mut state = self.state();
-        if !state.failed && state.dirty_since.is_none() {
-            state.dirty_since = Some(Instant::now());
-            self.state.1.notify_one();
+        if state.failed {
+            return Err(io::Error::other("proxy audit disk sync failed"));
         }
+        let ticket = state
+            .written
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("proxy audit tickets exhausted"))?;
+        state.written = ticket;
+        if state.dirty_since.is_none() {
+            state.dirty_since = Some(Instant::now());
+            self.state.1.notify_all();
+        }
+        let state = self
+            .state
+            .1
+            .wait_while(state, |state| state.durable < ticket && !state.failed)
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.durable < ticket {
+            return Err(io::Error::other("proxy audit disk sync failed"));
+        }
+        Ok(())
     }
 }
 
@@ -259,18 +286,16 @@ impl Audit {
         Ok(file)
     }
 
-    /// Hand a complete row to the kernel, checking sync health for new requests.
+    /// Check sync health for new requests and wait for the row to become durable.
     fn record(&self, row: &AuditRow) -> io::Result<()> {
         self.append(row, true)?;
-        self.sync.written();
-        Ok(())
+        self.sync.wait_for_written()
     }
 
-    /// Preserve the outcome of an admitted request even if disk sync failed.
+    /// Try the final append even after an earlier sync error. Require durability for delivery.
     fn record_admitted(&self, row: &AuditRow) -> io::Result<()> {
         self.append(row, false)?;
-        self.sync.written();
-        Ok(())
+        self.sync.wait_for_written()
     }
 
     /// Keep the stronger disk barrier for an operator's local vault policy change.
@@ -381,14 +406,14 @@ impl Audit {
 
 /// Schedule one terminal audit row even if the connection drops during an admitted use.
 struct PendingUse {
-    /// Shared writer, retained until the final row reaches the kernel.
+    /// Shared writer, retained through the final row and its sync.
     audit: Arc<Audit>,
     /// Admission facts copied before any external work.
     row: Option<AuditRow>,
 }
 
 impl PendingUse {
-    /// Commit admission and return responsibility for its terminal result.
+    /// Make admission durable before taking responsibility for its terminal result.
     async fn begin(audit: Arc<Audit>, row: AuditRow) -> io::Result<Self> {
         tokio::task::spawn_blocking(move || {
             audit.record(&row)?;
@@ -410,7 +435,7 @@ impl PendingUse {
             .map_err(io::Error::other)?
     }
 
-    /// Transfer responsibility to a write that survives cancellation of its waiter.
+    /// Wait for a durable final row in a task that survives cancellation of the waiter.
     async fn finish(mut self, result: UseResult) -> io::Result<()> {
         let mut row = self
             .row
@@ -659,7 +684,7 @@ impl CredentialProxy {
             self.checkpoint(tests::CrashPhase::FinalRow);
         }
         // The socket also checks revocation at every write. A direct caller
-        // must recheck here once the final row has reached the kernel.
+        // must recheck here after the final disk barrier.
         if *revoked.borrow() || tokio::time::Instant::now() >= deadline {
             return fixed_reply(StatusCode::FORBIDDEN);
         }
