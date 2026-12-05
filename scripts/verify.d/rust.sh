@@ -75,7 +75,9 @@ verify_privileged() {
 verify_mesh_carriers() (
     local base scratch engine case
     base="$(git merge-base HEAD "${VERIFY_QUICK_BASE:-origin/dev}")" || return
-    if [[ ${VERIFY_PRIVILEGED_ALL:-0} != 1 ]] && git diff --quiet "$base" -- +        crates/infraternal-mesh-node crates/plugins/mesh crates/plugins/relay +        scripts/mesh_nat_censorship_proof.py scripts/verify.d/rust.sh; then
+    if [[ ${VERIFY_PRIVILEGED_ALL:-0} != 1 ]] && git diff --quiet "$base" -- \
+        crates/infraternal-mesh-node crates/plugins/mesh crates/plugins/relay \
+        scripts/mesh_nat_censorship_proof.py scripts/verify.d/rust.sh; then
         return 77
     fi
     scratch="$(mktemp -d "${TMPDIR:-/tmp}/m.XXXX")" || return
