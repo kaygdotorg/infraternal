@@ -142,7 +142,9 @@ impl RelayPaths {
     pub fn prove_startup_replacement(&self) {
         let mut proved = super::write(&self.shared.proved_relays);
         proved.clear();
-        self.shared.proved_generation.fetch_add(1, Ordering::Release);
+        self.shared
+            .proved_generation
+            .fetch_add(1, Ordering::Release);
         drop(proved);
         self.shared.list_revision.send_replace(1);
     }
@@ -152,7 +154,9 @@ impl RelayPaths {
         let desired = read(&self.shared.desired);
         let mut proved = super::write(&self.shared.proved_relays);
         proved.clone_from(&desired);
-        self.shared.proved_generation.fetch_add(1, Ordering::Release);
+        self.shared
+            .proved_generation
+            .fetch_add(1, Ordering::Release);
     }
 
     /// Read an engine's authenticated endpoint only for a peer with a live pending source.
