@@ -4733,6 +4733,14 @@ access (#341 B19).
        allow" can widen it.
      - No per-key source-network limit now; an "Only from" list may come as
        a later slice.
+     - **Amendment (owner, 2026-12-05, #763, D449):** a join-key use is
+       never given back, also when a machine joined but never finished
+       setting up; this replaces "an expired unredeemed receipt gives the
+       use back" above. Reason: with D449 every machine recounts the uses
+       from the signed roster history, and a given-back use cannot be
+       checked by anyone but the server. A later join-UI slice (with its own
+       UI grill) shows an Inbox item "joined with key X but never came
+       online" with one-tap Remove. Owner: "agreed".
 
 371. **Scopes for every area, an admin scope, and approval links over MCP
      (owner, 2026-11-08; extends D333, D339):** the owner asked: "can't i
