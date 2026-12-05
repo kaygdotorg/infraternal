@@ -47,6 +47,10 @@ export interface RuleReview {
   readonly points: readonly string[];
   readonly effects: readonly string[];
   readonly next?: RuleCursor;
+  /** How many directed pairs the whole review covers, as the server counts them. Absent when the server sent no count. */
+  readonly total?: number;
+  /** The server stopped counting: there are more pairs than `total`. */
+  readonly morePairs?: boolean;
   /** The server's confirmation of exactly this removal (first page only). A write must send it back. */
   readonly receipt?: string;
   /** Proves the next page belongs to the same review. Send it with `next`. */
@@ -121,12 +125,14 @@ export async function previewRule(actions: AccessActions, change: RuleDraft | st
   if (reply.next_cursor !== undefined && (!next || !natural(next.revision) || !natural(next.offset))) {
     throw new Error("Couldn’t read more affected machines.");
   }
+  if (reply.total_pairs !== undefined && (!natural(reply.total_pairs) || reply.total_pairs < reply.pairs.length)) throw new Error("Couldn’t read how many machines are affected.");
   const effects = reply.pairs.flatMap((pair: unknown) => points(record(pair)?.points));
   if ((reply.review !== undefined && typeof reply.review !== "string") || (reply.continuation !== undefined && typeof reply.continuation !== "string")) {
     throw new Error("Couldn’t read the review receipt.");
   }
   return {
     revision: reply.revision, points: points(reply.points), effects,
+    ...(reply.total_pairs !== undefined ? { total: reply.total_pairs as number, morePairs: reply.more_pairs === true } : {}),
     ...(reply.review ? { receipt: reply.review as string } : {}),
     ...(reply.continuation ? { continuation: reply.continuation as string } : {}),
     ...(next ? { next: { revision: next.revision as number, offset: next.offset as number } } : {}),

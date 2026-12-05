@@ -101,10 +101,14 @@ export function mountRuleDetails(context: ViewContext, mesh: MeshSource, actions
           restartRemoval(name, version);
         }
       };
+      // The count comes first, so a rule that cuts a thousand paths never shows a few lines and a Remove button alone (same words as the canvas).
+      const total = page.total === undefined ? "" : page.morePairs
+        ? `More than ${page.total.toLocaleString()} directed pairs to review.`
+        : page.total > 1 ? `${page.total.toLocaleString()} directed pairs to review.` : "";
       review = createImpactReview({
         sections: [
           { title: "What this rule allows", points: page.points.map((text) => ({ text })) },
-          { title: "Who loses access", points: (page.effects.length ? page.effects : ["No affected machines on this page."]).map((text) => ({ text })) },
+          { title: "Who loses access", points: [...(total ? [total] : []), ...(page.effects.length ? page.effects : ["No affected machines on this page."])].map((text) => ({ text })) },
           { title: "Live connections", points: [{ text: "The server cannot report live connections for this rule." }] },
         ],
         actions: [
