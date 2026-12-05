@@ -7,8 +7,10 @@
  *
  * - **The list.** The build writes the release's file list and version as the first statement of this file
  *   (`precache.ts`). The cache is named after that version: `infraternal-shell-<version>`.
- * - **Install** fetches every listed file into a new cache, all or nothing. A file that fails leaves the install failed
- *   and the old worker in charge; the browser tries again on a later navigation.
+ * - **Install** fills a new cache with every listed file, all or nothing. A hashed file (its name carries a hash of its
+ *   bytes) is copied from an earlier shell cache when one has it, else fetched normally; every other file is
+ *   revalidated with the server. A file that fails, or that came through a redirect, fails the install and leaves the old
+ *   worker in charge; the browser tries again on a later navigation.
  * - **Updates** need no timer. The browser checks this script on every navigation; a new release has a new list, so a
  *   new worker installs in the background and then waits. It takes over at the next navigation that sees at most one
  *   window of the app (see {@link promoteWaiting}), or when the last window closes. That one window may be a tab that
@@ -26,7 +28,7 @@
  * There is no polling, no periodic or background sync and no timer (owner battery rule, 2026-12-02).
  */
 /// <reference lib="webworker" />
-import { olderReleaseKey, shellKey } from "./offline-shell-routes";
+import { hashedName, olderReleaseKey, shellKey } from "./offline-shell-routes";
 
 /** The worker's global, with the list the build put at the top of the file. */
 const worker = globalThis as unknown as ServiceWorkerGlobalScope & { __infraternalPrecache?: unknown };
@@ -49,18 +51,47 @@ const cacheName = `${cachePrefix}${precache.version}`;
 /** The listed paths, for routing. */
 const listed: ReadonlySet<string> = new Set(precache.paths);
 
+/** How many files install fetches at once: about what a browser opens to one server anyway. */
+const INSTALL_PARALLEL = 6;
+
 /** The other shell caches, newest first (`caches.keys()` lists caches in the order they were made). */
 async function otherShellCaches(): Promise<string[]> {
   return (await caches.keys()).filter((name) => name.startsWith(cachePrefix) && name !== cacheName).reverse();
 }
 
+/**
+ * The response to keep for `path`. A hashed file is copied from an earlier shell cache when one holds it (no download:
+ * the same name is the same bytes), else fetched with the browser's normal cache rules. Every other file is
+ * revalidated (`no-cache`), so a stale copy in the HTTP cache never enters this release. A failed, redirected or
+ * opaque answer throws: a redirected page would be refused for a navigation, and install must be all or nothing.
+ */
+async function shellFile(path: string, earlier: readonly string[]): Promise<Response> {
+  if (hashedName(path)) {
+    for (const name of earlier) {
+      const copy = await caches.match(path, { cacheName: name });
+      if (copy) return copy;
+    }
+  }
+  const response = await fetch(new Request(path, { cache: hashedName(path) ? "default" : "no-cache", credentials: "same-origin" }));
+  if (!response.ok || response.redirected || response.type !== "basic") throw new Error(`shell file ${path}: ${response.status}${response.redirected ? " (redirected)" : ""}`);
+  return response;
+}
+
 worker.addEventListener("install", (event) => {
   event.waitUntil((async () => {
     if (precache.paths.length === 0) return;
+    const earlier = await otherShellCaches();
+    const files: [string, Response][] = [];
+    let next = 0;
+    // A few fetches at a time; the first failure rejects, and nothing is written until every file has arrived.
+    await Promise.all(Array.from({ length: INSTALL_PARALLEL }, async () => {
+      while (next < precache.paths.length) {
+        const path = precache.paths[next++]!;
+        files.push([path, await shellFile(path, earlier)]);
+      }
+    }));
     const cache = await caches.open(cacheName);
-    // `no-cache` revalidates with the server, so a stale copy in the browser's HTTP cache never enters this release's
-    // cache. Content-hashed files answer from the HTTP cache anyway: their bytes can never differ.
-    await cache.addAll(precache.paths.map((path) => new Request(path, { cache: "no-cache", credentials: "same-origin" })));
+    await Promise.all(files.map(([path, response]) => cache.put(path, response)));
   })());
 });
 
