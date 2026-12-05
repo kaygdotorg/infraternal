@@ -140,7 +140,7 @@ impl Plugin for MeshPlugin {
     /// Runs one user's worker until the socket closes.
     ///
     /// The loop waits for the first of: a watch's liveness deadline, a request
-    /// frame, a presence change, or a mesh change notice. Every step runs under
+    /// frame, a presence change, an outside reachability result (#705), or a mesh change notice. Every step runs under
     /// the host's authorization check, and any failure ends the worker.
     fn run(
         &self,
@@ -154,6 +154,10 @@ impl Plugin for MeshPlugin {
         Box::pin(async move {
             let mut mesh_updates = worker_state.mesh.subscribe();
             let mut presence_updates = worker_state.mesh.subscribe_presence();
+            // Outside reachability results move without a revision too, and only after a listener
+            // event, so a change resends every watch's snapshot (#705, J1856).
+            let mut ingress_updates = worker_state.mesh.ingress().subscribe();
+            ingress_updates.borrow_and_update();
             // The view this worker last compared against; a transition is judged per watch against it.
             let mut seen_presence = presence_updates.borrow_and_update().clone();
             let mut mesh_subscriptions =
@@ -209,6 +213,17 @@ impl Plugin for MeshPlugin {
                             host.authorized(
                                 send_mesh_resync(&worker_state, &worker_user, &mut mesh_subscriptions,
                                     &mut sink, &mut encode, Resync::Presence(&previous, &next)).boxed()
+                            ).await
+                        }
+                    }
+                    changed = ingress_updates.changed(), if !mesh_subscriptions.is_empty() => {
+                        if changed.is_err() {
+                            Err(())
+                        } else {
+                            ingress_updates.borrow_and_update();
+                            host.authorized(
+                                send_mesh_resync(&worker_state, &worker_user, &mut mesh_subscriptions,
+                                    &mut sink, &mut encode, Resync::All).boxed()
                             ).await
                         }
                     }

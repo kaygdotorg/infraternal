@@ -236,3 +236,7 @@ mod rotation;
 
 #[cfg(feature = "server")]
 pub mod presence;
+
+/// The coordinator's one-shot outside reachability checks of infraternal's own listeners (#705).
+#[cfg(feature = "server")]
+pub mod ingress_check;

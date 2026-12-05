@@ -85,6 +85,11 @@ pub struct MeshNode {
     /// The operator assigned the Publish role to this node. Runtime readiness is reported separately.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub publish_assigned: bool,
+    /// Outside reachability of the node's own listeners (#705, J1856): one entry per checked
+    /// listener, with its port, protocol and what an outside machine saw. Absent when none of the
+    /// node's listeners is checked.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ingress: Vec<crate::ingress_check::Result>,
 }
 
 /// A tag and its stable node membership.
@@ -779,6 +784,8 @@ pub struct MeshService {
     /// Request-local socket session and shared admin window for actions that require a fresh tap.
     fresh_authority: Option<(String, infraternal_plugin_api::AdminWindow)>,
     store: crate::store::Store,
+    /// Outside reachability checks of infraternal's own listeners; runtime only (#705, J1856).
+    ingress: crate::ingress_check::IngressChecks,
     invalid_hosts: crate::diagnostics::InvalidHosts,
     list_diagnostics: StorageDiagnostics,
     action_diagnostics: ActionDiagnostics,
@@ -796,10 +803,12 @@ impl MeshService {
     /// Bind the API and coordinator snapshots to the server's configured public origin.
     #[must_use]
     pub fn with_public_origin(pool: SqlitePool, public_origin: &str) -> Self {
-        Self::with_store(
+        let mut service = Self::with_store(
             pool.clone(),
             crate::store::Store::with_public_origin(pool, public_origin),
-        )
+        );
+        service.ingress = crate::ingress_check::IngressChecks::new(public_origin);
+        service
     }
 
     /// Build a service with a different authority epoch to model another server process in tests.
@@ -820,6 +829,7 @@ impl MeshService {
             store,
             pool,
             updates,
+            ingress: crate::ingress_check::IngressChecks::default(),
             presence: std::sync::Arc::default(),
             server_configured: std::sync::Arc::new(tokio::sync::watch::Sender::new(false)),
             rotation_updates: tokio::sync::watch::Sender::new(0),
@@ -984,6 +994,13 @@ impl MeshService {
     #[must_use]
     pub fn subscribe_server_configured(&self) -> tokio::sync::watch::Receiver<bool> {
         self.server_configured.subscribe()
+    }
+
+    /// The coordinator's outside reachability checker (#705, J1856). Node workers report their
+    /// listeners to it; `mesh.list` shows its results.
+    #[must_use]
+    pub fn ingress(&self) -> &crate::ingress_check::IngressChecks {
+        &self.ingress
     }
 
     /// Watch presence transitions. They advance no revision; socket.rs resyncs only viewers who see a change.
@@ -1392,6 +1409,7 @@ impl MeshService {
                         node.live = true;
                         node.path = path;
                     }
+                    node.ingress = self.ingress.results_for(node.node.id);
                 }
                 Ok((page_snapshot(snapshot, filter.cursor)?, deadline))
             })
@@ -2711,6 +2729,7 @@ fn decode_host(
         ipv4_only: ipv6_supported && ipv4_only,
         device,
         publish_assigned: row.try_get("publish_assigned").ok()?,
+        ingress: Vec::new(),
     })
 }
 
