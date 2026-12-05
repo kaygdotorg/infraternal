@@ -20,6 +20,7 @@ import { applyStoredUiSize, bindUiSizePreference, readUiSize, UI_SIZE_EVENT } fr
 import { fontById } from "../../../../../packages/ui/src/fonts";
 import { DEFAULT_SIZES, SIZE_EVENT, type WindowSizes } from "../window-sizes";
 import { EXTENDED_INFO_EVENT } from "../windows/extended-info";
+import { setLigaturesEnabled } from "../../terminal-ligatures";
 import { DEFAULT_GRADIENT } from "./backgrounds";
 import { applyLook } from "./apply";
 import { createThemeStore, restore, type AppearanceTheme, type SavedThemes, type ThemeStore } from "./model";
@@ -48,6 +49,8 @@ const DESKTOP_SIZES: readonly string[] = ["comfortable", "wide", "full"];
 interface AppearanceDefaults {
   windowSizes: WindowSizes;
   extendedInfo: boolean;
+  /** Coding ligatures in the terminal (J1854, #691). On unless the account turned them off; the document stores only the off state. */
+  ligatures: boolean;
 }
 
 /** What the canvas needs: one complete look to save, a place to apply canonical look updates, and server-confirmation cleanup. */
@@ -67,6 +70,9 @@ export interface LookAdapter {
   setWindowSize<K extends keyof WindowSizes>(kind: K, value: WindowSizes[K]): void;
   extendedInfo(): boolean;
   setExtendedInfo(on: boolean): void;
+  /** Whether the terminal shows coding ligatures (on by default) and the way to change it for the account. */
+  ligatures(): boolean;
+  setLigatures(on: boolean): void;
   /** Calls `listener` after a local change, not after `apply`; returns its remover. */
   onChange(listener: () => void): () => void;
 }
@@ -172,7 +178,8 @@ function withSystemColors(saved: SavedThemes): SavedThemes {
 function sameLook(left: unknown, right: unknown): boolean {
   const canonicalLeft = parseLook(left), canonicalRight = parseLook(right);
   if (canonicalLeft === undefined || canonicalRight === undefined) return false;
-  const normal = (look: DocLook): string => JSON.stringify({ ...look, themeChosen: look.themeChosen === true });
+  // An absent field and `true` mean the same (ligatures are on by default), so neither makes a look differ.
+  const normal = (look: DocLook): string => JSON.stringify({ ...look, themeChosen: look.themeChosen === true, ligatures: look.ligatures !== false });
   return normal(canonicalLeft) === normal(canonicalRight);
 }
 
@@ -211,7 +218,9 @@ export function startThemes(core: CoreScreen, options: StartThemesOptions = {}):
       desktop: oldWindowSize(legacy).desktop ?? cachedLook?.windowSizes?.desktop ?? DEFAULT_SIZES.desktop,
     },
     extendedInfo: oldExtendedInfo(legacy) ?? cachedLook?.extendedInfo ?? false,
+    ligatures: cachedLook?.ligatures !== false,
   };
+  setLigaturesEnabled(defaults.ligatures);
   let applyingDocument = false;
   let applyingLook = false;
   // Once the canvas has supplied a valid account look, the OS scheme is no longer an appearance authority.
@@ -248,7 +257,7 @@ export function startThemes(core: CoreScreen, options: StartThemesOptions = {}):
 
   const listeners = new Set<() => void>();
   let cacheTimer = 0, announceTimer = 0;
-  const snapshot = (): DocLook => ({ ...store.snapshot(), uiFont, windowSizes: { ...defaults.windowSizes }, extendedInfo: defaults.extendedInfo, themeChosen });
+  const snapshot = (): DocLook => ({ ...store.snapshot(), uiFont, windowSizes: { ...defaults.windowSizes }, extendedInfo: defaults.extendedInfo, ...(defaults.ligatures ? {} : { ligatures: false }), themeChosen });
   const flushCache = (): void => { cacheTimer = 0; if (!previewing) writeCache(accountId, snapshot()); };
   const announce = (): void => { announceTimer = 0; for (const listener of [...listeners]) listener(); };
   const scheduleChange = (): void => {
@@ -309,6 +318,7 @@ export function startThemes(core: CoreScreen, options: StartThemesOptions = {}):
           desktop: canonical.windowSizes?.desktop ?? defaults.windowSizes.desktop,
         },
         extendedInfo: canonical.extendedInfo ?? defaults.extendedInfo,
+        ligatures: canonical.ligatures !== false,
       };
       const nextUiFont = canonical.uiFont ?? uiFont;
       const needsCompletion = canonical.windowSizes === undefined || canonical.extendedInfo === undefined || canonical.uiFont === undefined;
@@ -326,6 +336,8 @@ export function startThemes(core: CoreScreen, options: StartThemesOptions = {}):
       applyingDocument = true;
       defaults.windowSizes = { ...nextDefaults.windowSizes };
       defaults.extendedInfo = nextDefaults.extendedInfo;
+      defaults.ligatures = nextDefaults.ligatures;
+      setLigaturesEnabled(defaults.ligatures);
       uiFont = nextUiFont;
       themeChosen = chosenByAccount;
       try {
@@ -363,6 +375,13 @@ export function startThemes(core: CoreScreen, options: StartThemesOptions = {}):
     setExtendedInfo(on) {
       if (defaults.extendedInfo === on) return;
       defaults.extendedInfo = on;
+      scheduleChange();
+    },
+    ligatures: () => defaults.ligatures,
+    setLigatures(on) {
+      if (defaults.ligatures === on) return;
+      defaults.ligatures = on;
+      setLigaturesEnabled(on);
       scheduleChange();
     },
     onChange(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },

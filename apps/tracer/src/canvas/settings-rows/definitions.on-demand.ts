@@ -22,6 +22,7 @@ const minutes = (m: number, min: number, max: number): ValueSpec => ({ kind: "du
 
 /** Every setting the table names, by id: its title, help, allowed values and search words. */
 export const SETTING_DEFS: Readonly<Record<string, SettingDef>> = Object.fromEntries(([
+{ id: "ligatures", title: "Ligatures", explain: "Join symbols such as -> and != into one shape. Only fonts that have them show it; the font list marks those.", spec: { kind: "switch", default: true }, keywords: "ligatures font code arrows operators calt typography" },
 { id: "scrollback-lines", title: "Lines kept", explain: "How many lines each terminal keeps for you to scroll back through.", spec: { kind: "number", unit: "lines", default: 10000, min: 1000, max: 100000 }, keywords: "scrollback history buffer" },
 { id: "multiplexer-offer", title: "Offer to switch", explain: "Ask, in a new shell, whether to switch to the Infraternal Multiplexer.", spec: { kind: "switch", default: true }, keywords: "multiplexer tmux switch" },
 { id: "app-key", title: "Keys last", explain: "Resets on each use. Unused keys stop working after this time.", spec: days(30, 1, 365), keywords: "cli mcp api key token sliding" },

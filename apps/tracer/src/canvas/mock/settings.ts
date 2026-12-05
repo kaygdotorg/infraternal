@@ -10,6 +10,7 @@ import type { ViewId } from "../model/types";
 import { SETTINGS_MAP, type ComponentDef, type GroupData } from "../settings-rows/catalog";
 import { onDemand } from "../../on-demand";
 import { createRowsSource } from "../settings-rows/source";
+import { ligaturesBacking } from "../settings-rows/product-source";
 import type { MockWorld } from "./world";
 
 /** Every setting's value, kept for the session so a window that is rebuilt (a role change) keeps what was typed. */
@@ -56,7 +57,7 @@ export function createMockSettings(world: MockWorld): SettingsSource & { map(): 
   const rows = createRowsSource({
       admin: () => world.role === "operator",
       sections: ["devices"],
-      backing: (id) => emptied && SETTINGS_MAP.some((c) => c.groups.some((g) => `${c.id}.${g.id}` === emptied && g.settings?.includes(id))) ? undefined : ({
+      backing: (id) => emptied && SETTINGS_MAP.some((c) => c.groups.some((g) => `${c.id}.${g.id}` === emptied && g.settings?.includes(id))) ? undefined : id === "ligatures" ? ligaturesBacking : ({
         read: async () => {
           if (id === "app-key" && failFirstKeyRead && !keyReadRefused) { keyReadRefused = true; throw new Error("test double: the setting could not be read"); }
           const m = await defs(), def = m.SETTING_DEFS[id]; return def ? values.get(id) ?? m.defaultOf(def) : undefined;

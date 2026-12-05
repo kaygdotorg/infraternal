@@ -818,6 +818,7 @@ mod tests {
             bad(&|v| v["windowSizes"]["phone"] = json!("tablet")),
             bad(&|v| v["windowSizes"]["desktop"] = json!("compact")),
             bad(&|v| v["extendedInfo"] = json!("yes")),
+            bad(&|v| v["ligatures"] = json!("yes")),
             bad(&|v| v["themeChosen"] = json!("yes")),
             bad(&|v| v["windowSizes"]["extra"] = json!(true)),
             bad(&|v| {
