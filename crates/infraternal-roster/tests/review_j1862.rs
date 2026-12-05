@@ -1,0 +1,215 @@
+//! Regression tests for the J1862 review of roster slice 1 (#763).
+//!
+//! Each test started as a red probe in the review (R1 to R8) and states the
+//! safe behaviour the fix must keep. The finding number (F1 to F11) is in
+//! each test's doc comment.
+
+#![cfg(feature = "keeper")]
+#![allow(clippy::unwrap_used)]
+
+/// Shared fixtures: deployment, admin, keeper and signed genesis.
+mod common;
+
+use std::cell::Cell;
+
+use common::{Fixture, machine, order, plain_change};
+use infraternal_roster::keeper::{Keeper, SetupClaim, TrustedClock};
+use infraternal_roster::object::{RawSignature, claim_statement, contexts};
+use infraternal_roster::permit::GrantSubkey;
+use infraternal_roster::setup::{SetupSecret, commit};
+use infraternal_roster::{
+    AccountId, AdminRecord, AdminSigner, CompositeKey, LocalAdminKey, Operation, PolicyId,
+    RequestId, Role, RoleKey, SetupPolicy, propose, prove_possession,
+};
+
+/// A test clock the keeper trusts, set by hand.
+struct Clock(Cell<Option<u64>>);
+
+impl TrustedClock for Clock {
+    fn now(&self) -> Option<u64> {
+        self.0.get()
+    }
+}
+
+/// A second handle on the same role key (the keeper takes ownership).
+fn copy_key(k: &RoleKey) -> RoleKey {
+    RoleKey {
+        delegation_id: k.delegation_id,
+        secret: infraternal_sig::SecretKey::from_seed_bytes(zeroize::Zeroizing::new(
+            *k.secret.seed_bytes(),
+        )),
+    }
+}
+
+/// Create a keeper for the fixture's genesis in `dir`.
+fn new_keeper(fx: &Fixture, dir: &std::path::Path) -> Keeper {
+    Keeper::create(dir, &fx.genesis, &fx.pin, copy_key(&fx.keeper)).unwrap()
+}
+
+/// A signed setup claim for a fresh machine under `policy_id`.
+fn claim(fx: &Fixture, policy_id: PolicyId) -> SetupClaim {
+    let (record, secret) = machine(vec![]);
+    let request_id = RequestId::random().unwrap();
+    let st = claim_statement(&fx.deployment, &policy_id, &request_id, &record);
+    SetupClaim {
+        policy_id,
+        request_id,
+        record,
+        proof: RawSignature::from_sig(&secret.sign(contexts::CLAIM, &st.0).unwrap()),
+    }
+}
+
+/// Order a setup policy with `max_uses` and return its ID and secret.
+fn issue(fx: &Fixture, keeper: &mut Keeper, max_uses: u32) -> (PolicyId, SetupSecret) {
+    let policy_id = PolicyId::random().unwrap();
+    let secret = SetupSecret::generate().unwrap();
+    let policy = SetupPolicy {
+        policy_id,
+        issuer: fx.admin.admin_id(),
+        not_before: 0,
+        not_after: 10_000,
+        max_uses,
+        allowed_kinds: 1,
+        allowed_modes: 1,
+        tags: vec![],
+        secret_commitment: commit(&policy_id, &secret).0,
+    };
+    let p = propose(
+        &keeper.view(),
+        Operation::IssueSetupPolicy(policy),
+        &fx.admin,
+        None,
+    )
+    .unwrap();
+    keeper.order(&p.to_bytes()).unwrap();
+    (policy_id, secret)
+}
+
+/// R5a (F5): a removed admin key never returns, not even under a new
+/// admin ID.
+#[test]
+fn removed_admin_key_cannot_return() {
+    let fx = Fixture::new();
+    let mut v = fx.verifier();
+    let sk = infraternal_sig::SecretKey::generate().unwrap();
+    let copy =
+        infraternal_sig::SecretKey::from_seed_bytes(zeroize::Zeroizing::new(*sk.seed_bytes()));
+    let second = LocalAdminKey::new(
+        infraternal_roster::AdminId::random().unwrap(),
+        AccountId::random().unwrap(),
+        copy,
+    );
+    let op = Operation::AddAdmin(second.record());
+    let proof = prove_possession(&fx.deployment, &op, &sk).unwrap();
+    v.offer(&order(
+        propose(&v.view(), op, &fx.admin, Some(proof)).unwrap(),
+        &fx.keeper,
+    ))
+    .unwrap();
+    v.offer(&plain_change(
+        &fx,
+        &v.view(),
+        Operation::RemoveAdmin(second.admin_id()),
+    ))
+    .unwrap();
+    let back = AdminRecord {
+        admin_id: infraternal_roster::AdminId::random().unwrap(),
+        account_id: AccountId::random().unwrap(),
+        key: second.record().key,
+    };
+    let op = Operation::AddAdmin(back);
+    let proof = prove_possession(&fx.deployment, &op, &sk).unwrap();
+    assert!(propose(&v.view(), op, &fx.admin, Some(proof)).is_err());
+}
+
+/// R5b (F5): a withdrawn permit publisher cannot be set again with the same
+/// ID, epoch and key, so its old grant subkeys stay dead.
+#[test]
+fn withdrawn_publisher_subkeys_stay_dead() {
+    let fx = Fixture::new();
+    let mut v = fx.verifier();
+    let publisher = RoleKey::generate().unwrap();
+    let set_op = || Operation::SetDelegation(publisher.delegation(Role::PermitPublisher, 1));
+    let proof = prove_possession(&fx.deployment, &set_op(), &publisher.secret).unwrap();
+    v.offer(&order(
+        propose(&v.view(), set_op(), &fx.admin, Some(proof.clone())).unwrap(),
+        &fx.keeper,
+    ))
+    .unwrap();
+    let sub = infraternal_sig::SecretKey::generate().unwrap();
+    let grant = GrantSubkey::sign(
+        fx.deployment,
+        &publisher,
+        1,
+        CompositeKey::from_public(sub.public_key()),
+        1_000,
+        2_000,
+    )
+    .unwrap();
+    grant.verify(&v.view(), 1_500).unwrap();
+    v.offer(&plain_change(
+        &fx,
+        &v.view(),
+        Operation::WithdrawDelegation(publisher.delegation_id),
+    ))
+    .unwrap();
+    assert!(grant.verify(&v.view(), 1_500).is_err());
+    assert!(propose(&v.view(), set_op(), &fx.admin, Some(proof)).is_err());
+
+    // A fresh key under the withdrawn ID is refused too.
+    let other = RoleKey {
+        delegation_id: publisher.delegation_id,
+        secret: infraternal_sig::SecretKey::generate().unwrap(),
+    };
+    let op = Operation::SetDelegation(other.delegation(Role::PermitPublisher, 2));
+    let proof = prove_possession(&fx.deployment, &op, &other.secret).unwrap();
+    assert!(propose(&v.view(), op, &fx.admin, Some(proof)).is_err());
+}
+
+/// F5: a replaced keeper's key and ID are retired; the replaced key cannot
+/// come back as a permit publisher.
+#[test]
+fn replaced_keeper_key_is_retired() {
+    let fx = Fixture::new();
+    let mut v = fx.verifier();
+    let next = RoleKey::generate().unwrap();
+    let op = Operation::SetDelegation(next.delegation(Role::Keeper, 2));
+    let proof = prove_possession(&fx.deployment, &op, &next.secret).unwrap();
+    v.offer(&order(
+        propose(&v.view(), op, &fx.admin, Some(proof)).unwrap(),
+        &fx.keeper,
+    ))
+    .unwrap();
+    assert_eq!(v.view().keeper().delegation_id, next.delegation_id);
+    let reuse = RoleKey {
+        delegation_id: infraternal_roster::DelegationId::random().unwrap(),
+        secret: copy_key(&fx.keeper).secret,
+    };
+    let op = Operation::SetDelegation(reuse.delegation(Role::PermitPublisher, 1));
+    let proof = prove_possession(&fx.deployment, &op, &reuse.secret).unwrap();
+    assert!(propose(&v.view(), op, &fx.admin, Some(proof)).is_err());
+}
+
+/// R7: a claim retry after the key is spent and revoked returns the same
+/// receipt and spends nothing.
+#[test]
+fn retry_after_spent_and_revoked_returns_receipt() {
+    let fx = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let mut k = new_keeper(&fx, &dir.path().join("k"));
+    let (policy_id, secret) = issue(&fx, &mut k, 1);
+    let clock = Clock(Cell::new(Some(100)));
+    let c = claim(&fx, policy_id);
+    let first = k.claim_setup_use(&c, &secret, &clock).unwrap();
+    let p = propose(
+        &k.view(),
+        Operation::RevokeSetupPolicy(policy_id),
+        &fx.admin,
+        None,
+    )
+    .unwrap();
+    k.order(&p.to_bytes()).unwrap();
+    let head = k.head().generation;
+    assert_eq!(k.claim_setup_use(&c, &secret, &clock).unwrap(), first);
+    assert_eq!(k.head().generation, head);
+}

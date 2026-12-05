@@ -10,11 +10,14 @@
 //! for snapshots and kept by every operation):
 //!
 //! - at least one administrator key and exactly one keeper delegation;
-//! - every Ed25519 key half is used by at most one live admin, delegation or
-//!   machine, and never by a retired machine;
+//! - every key half (the Ed25519 half and the ML-DSA rho, see
+//!   [`CompositeKey::halves`]) is used by at most one live admin, delegation
+//!   or machine, and never by a retired machine, admin or delegation key;
 //! - every `WireGuard` key belongs to at most one live machine, never to a
 //!   retired one;
-//! - no live machine, admin or policy ID is also retired;
+//! - no live machine, admin, delegation or policy ID is also retired;
+//! - live plus retired items of each kind stay within the retired limits,
+//!   so a removal always fits and only adds are refused at the limit;
 //! - every setup policy's issuer is a live admin, and its use count is within
 //!   its limit;
 //! - every count is within [`crate::limits`].
@@ -24,7 +27,7 @@ use std::sync::Arc;
 
 use crate::codec::{Reader, Writer, check_ascending};
 use crate::error::{DecodeError, RosterError};
-use crate::ids::{AdminId, DeploymentId, Digest, InstallationId, PolicyId};
+use crate::ids::{AdminId, DelegationId, DeploymentId, Digest, InstallationId, PolicyId};
 use crate::limits;
 use crate::record::{
     AdminRecord, CompositeKey, Delegation, MachineRecord, Retirement, Role, SetupPolicy,
@@ -59,18 +62,28 @@ pub struct RosterState {
     pub(crate) machines: BTreeMap<InstallationId, Arc<MachineRecord>>,
     /// Reverse index: identity key's Ed25519 half to installation.
     pub(crate) by_identity: HashMap<[u8; 32], InstallationId>,
+    /// ML-DSA rhos of live machine identity keys, for reuse checks.
+    pub(crate) by_mldsa: HashSet<[u8; 32]>,
     /// Reverse index: `WireGuard` key to installation.
     pub(crate) by_wireguard: HashMap<[u8; 32], InstallationId>,
     /// Active setup policies.
     pub(crate) policies: BTreeMap<PolicyId, PolicyState>,
     /// Retired installations.
     pub(crate) retired_machines: BTreeMap<InstallationId, Retirement>,
-    /// Keys of retired installations (identity halves and `WireGuard` keys).
+    /// Lookup set of every retired key half: identity halves and
+    /// `WireGuard` keys of retired machines, and both halves of retired
+    /// admin and delegation keys. Derived from the lists, never encoded.
     pub(crate) retired_keys: HashSet<[u8; 32]>,
     /// Retired policy IDs.
     pub(crate) retired_policies: BTreeSet<PolicyId>,
     /// Retired admin key IDs.
     pub(crate) retired_admins: BTreeSet<AdminId>,
+    /// Retired delegation IDs: withdrawn delegations and replaced keepers.
+    /// A retired ID never returns, so subkeys signed under it stay dead.
+    pub(crate) retired_delegations: BTreeSet<DelegationId>,
+    /// Removed admin keys and withdrawn or replaced delegation keys, in
+    /// [`CompositeKey::retired_form`].
+    pub(crate) retired_signing_keys: BTreeSet<[u8; 64]>,
 }
 
 impl RosterState {
@@ -199,15 +212,36 @@ impl RosterState {
         self.policies.get(id)
     }
 
-    /// True when the Ed25519 half is used by any live or retired key.
-    pub(crate) fn key_in_use(&self, half: &[u8; 32]) -> bool {
-        self.by_identity.contains_key(half)
-            || self.retired_keys.contains(half)
-            || self.admins.values().any(|a| a.key.ed25519_half() == *half)
-            || self
-                .delegations
-                .values()
-                .any(|d| d.key.ed25519_half() == *half)
+    /// True when either half of `key` (Ed25519 half or ML-DSA rho) is used
+    /// by any live key or was ever retired.
+    pub(crate) fn key_in_use(&self, key: &CompositeKey) -> bool {
+        let [ed25519, rho] = key.halves();
+        let shares = |other: &CompositeKey| {
+            let [e, m] = other.halves();
+            e == ed25519 || m == rho
+        };
+        self.by_identity.contains_key(&ed25519)
+            || self.by_mldsa.contains(&rho)
+            || self.retired_keys.contains(&ed25519)
+            || self.retired_keys.contains(&rho)
+            || self.admins.values().any(|a| shares(&a.key))
+            || self.delegations.values().any(|d| shares(&d.key))
+    }
+
+    /// Move a removed admin or delegation key to the retired list, so
+    /// neither half can enter the roster again.
+    pub(crate) fn retire_signing_key(&mut self, key: &CompositeKey) {
+        for half in key.halves() {
+            self.retired_keys.insert(half);
+        }
+        self.retired_signing_keys.insert(key.retired_form());
+    }
+
+    /// True when one more admin or delegation key still leaves room to
+    /// retire every live one later.
+    pub(crate) fn signing_key_room(&self) -> bool {
+        self.retired_signing_keys.len() + self.admins.len() + self.delegations.len()
+            < limits::MAX_RETIRED_IDS
     }
 
     /// Build an empty state for genesis assembly. Callers fill it and then
@@ -222,12 +256,15 @@ impl RosterState {
             delegations: BTreeMap::new(),
             machines: BTreeMap::new(),
             by_identity: HashMap::new(),
+            by_mldsa: HashSet::new(),
             by_wireguard: HashMap::new(),
             policies: BTreeMap::new(),
             retired_machines: BTreeMap::new(),
             retired_keys: HashSet::new(),
             retired_policies: BTreeSet::new(),
             retired_admins: BTreeSet::new(),
+            retired_delegations: BTreeSet::new(),
+            retired_signing_keys: BTreeSet::new(),
         }
     }
 
@@ -237,6 +274,7 @@ impl RosterState {
         let id = record.installation_id;
         self.by_identity
             .insert(record.identity_key.ed25519_half(), id);
+        self.by_mldsa.insert(record.identity_key.mldsa_rho());
         if let Some(wg) = record.wireguard_key {
             self.by_wireguard.insert(wg, id);
         }
@@ -275,6 +313,14 @@ impl RosterState {
         for id in &self.retired_admins {
             w.raw(&id.0);
         }
+        w.u32(count32(self.retired_delegations.len()));
+        for id in &self.retired_delegations {
+            w.raw(&id.0);
+        }
+        w.u32(count32(self.retired_signing_keys.len()));
+        for key in &self.retired_signing_keys {
+            w.raw(key);
+        }
     }
 
     /// Bytes the body will take, for buffer sizing.
@@ -284,7 +330,11 @@ impl RosterState {
             + self.machines.len() * (limits::MACHINE_RECORD_MIN_BYTES + 64)
             + self.policies.len() * (limits::SETUP_POLICY_MIN_BYTES + 64)
             + self.retired_machines.len() * Retirement::BYTES
-            + (self.retired_policies.len() + self.retired_admins.len()) * 16
+            + (self.retired_policies.len()
+                + self.retired_admins.len()
+                + self.retired_delegations.len())
+                * 16
+            + self.retired_signing_keys.len() * 64
     }
 
     /// Read a canonical state body and check every invariant.
@@ -350,7 +400,9 @@ impl RosterState {
             }
             previous = Some(record.installation_id);
             let half = record.identity_key.ed25519_half();
-            if state.by_identity.contains_key(&half) {
+            if state.by_identity.contains_key(&half)
+                || state.by_mldsa.contains(&record.identity_key.mldsa_rho())
+            {
                 return Err(RosterError::Refused("duplicate machine identity key"));
             }
             if let Some(wg) = record.wireguard_key
@@ -401,6 +453,7 @@ impl RosterState {
         )?;
         for item in retired {
             state.retired_keys.insert(item.identity_ed25519);
+            state.retired_keys.insert(item.identity_mldsa);
             if item.wireguard_key != [0; 32] {
                 state.retired_keys.insert(item.wireguard_key);
             }
@@ -415,6 +468,28 @@ impl RosterState {
             .into_iter()
             .map(AdminId)
             .collect();
+        state.retired_delegations = read_ids(r, "retired delegations")?
+            .into_iter()
+            .map(DelegationId)
+            .collect();
+
+        let count =
+            usize::try_from(r.u32()?).map_err(|_| DecodeError::OverLimit("retired keys"))?;
+        r.check_count(count, limits::MAX_RETIRED_IDS, 64, "retired keys")?;
+        let mut keys = Vec::with_capacity(count);
+        for _ in 0..count {
+            keys.push(r.array::<64>()?);
+        }
+        check_ascending(keys.iter(), "retired keys")?;
+        for key in keys {
+            let (ed25519, rho) = key.split_at(32);
+            for half in [ed25519, rho] {
+                let mut bytes = [0; 32];
+                bytes.copy_from_slice(half);
+                state.retired_keys.insert(bytes);
+            }
+            state.retired_signing_keys.insert(key);
+        }
 
         state.check_invariants()?;
         Ok(state)
@@ -438,16 +513,27 @@ impl RosterState {
         {
             return Err(RosterError::Refused("roster needs exactly one keeper"));
         }
-        let mut halves = HashSet::with_capacity(self.admins.len() + self.delegations.len());
+        self.check_room()?;
+        let mut halves = HashSet::with_capacity(2 * (self.admins.len() + self.delegations.len()));
         for half in self
             .admins
             .values()
-            .map(|a| a.key.ed25519_half())
-            .chain(self.delegations.values().map(|d| d.key.ed25519_half()))
+            .map(|a| &a.key)
+            .chain(self.delegations.values().map(|d| &d.key))
+            .flat_map(CompositeKey::halves)
         {
-            if !halves.insert(half) || self.by_identity.contains_key(&half) {
+            if !halves.insert(half)
+                || self.by_identity.contains_key(&half)
+                || self.by_mldsa.contains(&half)
+            {
                 return Err(RosterError::Refused("a key is used twice"));
             }
+            if self.retired_keys.contains(&half) {
+                return Err(RosterError::Refused("a live key is retired"));
+            }
+        }
+        if self.by_mldsa.len() != self.machines.len() {
+            return Err(RosterError::Refused("duplicate machine identity key"));
         }
         for (half, id) in &self.by_identity {
             if self.retired_keys.contains(half) || self.retired_machines.contains_key(id) {
@@ -455,6 +541,16 @@ impl RosterState {
                     "a live machine uses a retired ID or key",
                 ));
             }
+        }
+        if self.by_mldsa.iter().any(|m| self.retired_keys.contains(m)) {
+            return Err(RosterError::Refused("a live machine uses a retired key"));
+        }
+        if self
+            .delegations
+            .keys()
+            .any(|d| self.retired_delegations.contains(d))
+        {
+            return Err(RosterError::Refused("a live delegation ID is retired"));
         }
         if self
             .by_wireguard
@@ -479,6 +575,23 @@ impl RosterState {
                 return Err(RosterError::Refused("setup policy over its use limit"));
             }
             crate::record::check_tags(&policy.policy.tags)?;
+        }
+        Ok(())
+    }
+}
+
+impl RosterState {
+    /// Check that live plus retired items of each kind fit the retired
+    /// limits, the invariant that lets every removal succeed.
+    fn check_room(&self) -> Result<(), RosterError> {
+        let ids = limits::MAX_RETIRED_IDS;
+        if self.machines.len() + self.retired_machines.len() > limits::MAX_RETIRED_MACHINES
+            || self.admins.len() + self.retired_admins.len() > ids
+            || self.policies.len() + self.retired_policies.len() > ids
+            || self.delegations.len() + self.retired_delegations.len() > ids
+            || self.admins.len() + self.delegations.len() + self.retired_signing_keys.len() > ids
+        {
+            return Err(RosterError::OverLimit("live plus retired items"));
         }
         Ok(())
     }

@@ -132,7 +132,9 @@ impl GenesisBuilder {
         }
         // The indexes collapse duplicates, so a count mismatch means two
         // records shared an installation ID, identity key or WireGuard key.
-        if self.state.by_identity.len() != self.state.machines.len() {
+        if self.state.by_identity.len() != self.state.machines.len()
+            || self.state.by_mldsa.len() != self.state.machines.len()
+        {
             return Err(RosterError::Refused("duplicate machine identity key"));
         }
         let with_wireguard = self

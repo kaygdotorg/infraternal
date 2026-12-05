@@ -16,10 +16,14 @@ pub const MAX_DELEGATIONS: usize = 16;
 pub const MAX_SETUP_POLICIES: usize = 1_024;
 /// Most tags on one machine record or setup policy.
 pub const MAX_TAGS: usize = 64;
-/// Most retired installations kept. At 80 bytes each this is 16 MB; a
-/// deployment that reaches it re-pairs with a fresh genesis.
+/// Most installations a roster ever holds, live plus retired. At 112 bytes
+/// per retirement the retired list stays under 23 MB. Adds are refused at
+/// the limit, never removals, so a stolen machine can always be removed; a
+/// deployment that reaches it re-pairs with a fresh genesis (#763 F8).
 pub const MAX_RETIRED_MACHINES: usize = 200_000;
-/// Most retired policy and admin IDs kept (16 bytes each).
+/// Most IDs or signing keys of one kind a roster ever holds, live plus
+/// retired: admin IDs, policy IDs, delegation IDs, and admin plus
+/// delegation keys. Like machines, only adds are refused at the limit.
 pub const MAX_RETIRED_IDS: usize = 65_536;
 /// Most deltas the verifier keeps in memory to serve suffixes and detect
 /// forks. A peer farther behind re-pairs through a trusted checkpoint.

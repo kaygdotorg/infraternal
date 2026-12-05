@@ -38,6 +38,38 @@ impl CompositeKey {
         out
     }
 
+    /// The ML-DSA-65 public seed rho: the first 32 bytes of the ML-DSA half
+    /// (FIPS 204 `pkEncode` writes rho first).
+    ///
+    /// Every copy of one ML-DSA public key has the same rho, so the roster
+    /// uses it to recognise a reused ML-DSA half without hashing 1,952
+    /// bytes per key at snapshot load. Two different keys share rho only
+    /// when one was built on purpose to do so; refusing that key costs its
+    /// maker nothing legitimate (#763 F9).
+    #[must_use]
+    pub fn mldsa_rho(&self) -> [u8; 32] {
+        let mut out = [0; 32];
+        out.copy_from_slice(&self.0[..32]);
+        out
+    }
+
+    /// Both identifying halves, `[Ed25519 half, ML-DSA rho]`. A key that
+    /// shares either one with a live or retired key is refused.
+    #[must_use]
+    pub fn halves(&self) -> [[u8; 32]; 2] {
+        [self.ed25519_half(), self.mldsa_rho()]
+    }
+
+    /// The 64-byte form kept in the retired signing-key list: the Ed25519
+    /// half, then the ML-DSA rho.
+    #[must_use]
+    pub fn retired_form(&self) -> [u8; 64] {
+        let mut out = [0; 64];
+        out[..32].copy_from_slice(&self.ed25519_half());
+        out[32..].copy_from_slice(&self.mldsa_rho());
+        out
+    }
+
     /// Parse the key for verification, which also enforces a canonical,
     /// non-weak Ed25519 half.
     ///
@@ -400,18 +432,21 @@ pub struct Retirement {
     pub installation_id: InstallationId,
     /// Ed25519 half of its identity key.
     pub identity_ed25519: [u8; 32],
+    /// ML-DSA rho of its identity key ([`CompositeKey::mldsa_rho`]).
+    pub identity_mldsa: [u8; 32],
     /// Its `WireGuard` key, or all zero when it had none.
     pub wireguard_key: [u8; 32],
 }
 
 impl Retirement {
     /// Encoded size in bytes.
-    pub const BYTES: usize = 16 + 32 + 32;
+    pub const BYTES: usize = 16 + 32 + 32 + 32;
 
     /// Append the canonical encoding.
     pub fn write(&self, w: &mut Writer) {
         w.raw(&self.installation_id.0);
         w.raw(&self.identity_ed25519);
+        w.raw(&self.identity_mldsa);
         w.raw(&self.wireguard_key);
     }
 
@@ -424,6 +459,7 @@ impl Retirement {
         Ok(Self {
             installation_id: InstallationId(r.array()?),
             identity_ed25519: r.array()?,
+            identity_mldsa: r.array()?,
             wireguard_key: r.array()?,
         })
     }

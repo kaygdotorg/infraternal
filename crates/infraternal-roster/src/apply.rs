@@ -112,11 +112,10 @@ fn check_operation(
     match op {
         Operation::AddMachine(record) => check_new_machine(state, record),
         Operation::RemoveMachine(id) => {
+            // Never refused for room: adds keep room for every removal, so a
+            // stolen machine can always be removed (#763 F8).
             if !state.machines.contains_key(id) {
                 return Err(RosterError::Refused("machine is not in the roster"));
-            }
-            if state.retired_machines.len() >= limits::MAX_RETIRED_MACHINES {
-                return Err(RosterError::OverLimit("retired machines"));
             }
             Ok(())
         }
@@ -129,9 +128,14 @@ fn check_operation(
             if state.admins.len() >= limits::MAX_ADMINS {
                 return Err(RosterError::OverLimit("admins"));
             }
+            if state.admins.len() + state.retired_admins.len() >= limits::MAX_RETIRED_IDS
+                || !state.signing_key_room()
+            {
+                return Err(RosterError::OverLimit("retired admin IDs or keys"));
+            }
             record.key.parse()?;
-            if state.key_in_use(&record.key.ed25519_half()) {
-                return Err(RosterError::Refused("admin key is already in use"));
+            if state.key_in_use(&record.key) {
+                return Err(RosterError::Refused("admin key is in use or retired"));
             }
             Ok(())
         }
@@ -172,36 +176,30 @@ fn check_operation(
             if state.policies.len() >= limits::MAX_SETUP_POLICIES {
                 return Err(RosterError::OverLimit("setup policies"));
             }
+            if state.policies.len() + state.retired_policies.len() >= limits::MAX_RETIRED_IDS {
+                return Err(RosterError::OverLimit("retired setup policy IDs"));
+            }
             crate::record::check_tags(&policy.tags)?;
             if policy.not_after <= policy.not_before {
                 return Err(RosterError::Refused("setup policy window is empty"));
             }
-            check_retired_ids(state)
+            Ok(())
         }
         Operation::RevokeSetupPolicy(id) => {
             if !state.policies.contains_key(id) {
                 return Err(RosterError::Refused("setup policy is not active"));
             }
-            check_retired_ids(state)
+            Ok(())
         }
         Operation::ClaimSetupUse(claim) => check_claim(state, claim),
     }
 }
 
-/// Refuse removing the last administrator keys in a normal change.
+/// Refuse removing the last administrator keys in a normal change. Room
+/// in the retired lists is never a reason: adds keep room for removals.
 fn check_admins_remain(state: &RosterState, removing: usize) -> Result<(), RosterError> {
     if state.admins.len() <= removing {
         return Err(RosterError::Refused("cannot remove the last administrator"));
-    }
-    check_retired_ids(state)
-}
-
-/// Refuse a change that would overflow the retired-ID lists.
-fn check_retired_ids(state: &RosterState) -> Result<(), RosterError> {
-    if state.retired_admins.len() + limits::MAX_ADMINS > limits::MAX_RETIRED_IDS
-        || state.retired_policies.len() + limits::MAX_SETUP_POLICIES > limits::MAX_RETIRED_IDS
-    {
-        return Err(RosterError::OverLimit("retired IDs"));
     }
     Ok(())
 }
@@ -221,7 +219,7 @@ fn check_new_machine(state: &RosterState, record: &MachineRecord) -> Result<(), 
             "installation ID was removed and cannot rejoin",
         ));
     }
-    if state.key_in_use(&record.identity_key.ed25519_half()) {
+    if state.key_in_use(&record.identity_key) {
         return Err(RosterError::Refused("identity key is in use or retired"));
     }
     if let Some(wg) = &record.wireguard_key
@@ -232,6 +230,12 @@ fn check_new_machine(state: &RosterState, record: &MachineRecord) -> Result<(), 
     if state.machines.len() >= limits::MAX_MACHINES {
         return Err(RosterError::OverLimit("machines"));
     }
+    // Keep room to retire every live machine later (#763 F8).
+    if state.machines.len() + state.retired_machines.len() >= limits::MAX_RETIRED_MACHINES {
+        return Err(RosterError::OverLimit(
+            "installations ever admitted; re-pair with a fresh genesis",
+        ));
+    }
     Ok(())
 }
 
@@ -241,7 +245,22 @@ fn check_delegation(
     delegation: &crate::record::Delegation,
 ) -> Result<(), RosterError> {
     delegation.key.parse()?;
-    let half = delegation.key.ed25519_half();
+    if state
+        .retired_delegations
+        .contains(&delegation.delegation_id)
+    {
+        return Err(RosterError::Refused(
+            "delegation ID was withdrawn or replaced and cannot return",
+        ));
+    }
+    // Every set brings a key no live or retired key shares a half with; a
+    // replacement retires the old key (#763 F5).
+    if state.key_in_use(&delegation.key) {
+        return Err(RosterError::Refused("delegation key is in use or retired"));
+    }
+    if !state.signing_key_room() {
+        return Err(RosterError::OverLimit("retired delegation keys"));
+    }
     if let Some(existing) = state.delegations.get(&delegation.delegation_id) {
         if existing.role != delegation.role {
             return Err(RosterError::Refused("a delegation keeps its role"));
@@ -251,21 +270,14 @@ fn check_delegation(
                 "a replaced delegation needs a higher epoch",
             ));
         }
-        if existing.key.ed25519_half() != half && state.key_in_use(&half) {
-            return Err(RosterError::Refused("delegation key is already in use"));
-        }
-        if existing.key == delegation.key {
-            return Err(RosterError::Refused(
-                "a replaced delegation needs a new key",
-            ));
-        }
         return Ok(());
     }
-    if state.key_in_use(&half) {
-        return Err(RosterError::Refused("delegation key is already in use"));
+    // A new ID either adds a delegation or retires the old keeper's ID.
+    if state.delegations.len() + state.retired_delegations.len() >= limits::MAX_RETIRED_IDS {
+        return Err(RosterError::OverLimit("retired delegation IDs"));
     }
     if delegation.role == Role::Keeper {
-        // A new keeper delegation replaces the current keeper in place.
+        // A new keeper delegation replaces the current keeper.
         if delegation.epoch <= state.keeper().epoch {
             return Err(RosterError::Refused("a new keeper needs a higher epoch"));
         }
@@ -343,15 +355,16 @@ pub(crate) fn commit_change(state: &mut RosterState, delta: &Delta, digest: Dige
                 && !state.delegations.contains_key(&delegation.delegation_id)
             {
                 let old = state.keeper().delegation_id;
-                state.delegations.remove(&old);
+                retire_delegation(state, &old);
             }
-            state
+            if let Some(replaced) = state
                 .delegations
-                .insert(delegation.delegation_id, delegation.clone());
+                .insert(delegation.delegation_id, delegation.clone())
+            {
+                state.retire_signing_key(&replaced.key);
+            }
         }
-        Operation::WithdrawDelegation(id) => {
-            state.delegations.remove(id);
-        }
+        Operation::WithdrawDelegation(id) => retire_delegation(state, id),
         Operation::IssueSetupPolicy(policy) => {
             state.policies.insert(
                 policy.policy_id,
@@ -381,8 +394,11 @@ pub(crate) fn commit_change(state: &mut RosterState, delta: &Delta, digest: Dige
 fn retire_machine(state: &mut RosterState, id: &crate::ids::InstallationId) {
     if let Some(record) = state.machines.remove(id) {
         let half = record.identity_key.ed25519_half();
+        let rho = record.identity_key.mldsa_rho();
         state.by_identity.remove(&half);
+        state.by_mldsa.remove(&rho);
         state.retired_keys.insert(half);
+        state.retired_keys.insert(rho);
         let mut wg_bytes = [0; 32];
         if let Some(wg) = record.wireguard_key {
             state.by_wireguard.remove(&wg);
@@ -394,16 +410,29 @@ fn retire_machine(state: &mut RosterState, id: &crate::ids::InstallationId) {
             Retirement {
                 installation_id: *id,
                 identity_ed25519: half,
+                identity_mldsa: rho,
                 wireguard_key: wg_bytes,
             },
         );
     }
 }
 
-/// Remove an admin key, retire its ID and cancel the policies it issued
-/// (design: "Removing an issuing signer cancels its unspent policies").
+/// Remove a delegation and retire its ID and key, so neither returns and
+/// subkeys it signed never verify again.
+fn retire_delegation(state: &mut RosterState, id: &crate::ids::DelegationId) {
+    if let Some(old) = state.delegations.remove(id) {
+        state.retire_signing_key(&old.key);
+        state.retired_delegations.insert(*id);
+    }
+}
+
+/// Remove an admin key, retire its ID and both key halves, and cancel the
+/// policies it issued (design: "Removing an issuing signer cancels its
+/// unspent policies").
 fn retire_admin(state: &mut RosterState, id: crate::ids::AdminId) {
-    state.admins.remove(&id);
+    if let Some(old) = state.admins.remove(&id) {
+        state.retire_signing_key(&old.key);
+    }
     state.retired_admins.insert(id);
     let cancelled: Vec<_> = state
         .policies
@@ -414,5 +443,104 @@ fn retire_admin(state: &mut RosterState, id: crate::ids::AdminId) {
     for policy in cancelled {
         state.policies.remove(&policy);
         state.retired_policies.insert(policy);
+    }
+}
+
+/// Retirement rules checked directly on a state (#763 F8, F9).
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::admin::LocalAdminKey;
+    use crate::build::RoleKey;
+    use crate::ids::{AccountId, DeploymentId, InstallationId};
+    use crate::record::{CompositeKey, InstallMode, MachineKind};
+
+    /// A state with one admin, one keeper and one live machine.
+    fn state_with_machine() -> (RosterState, MachineRecord) {
+        let mut state = RosterState::empty(DeploymentId::random().unwrap());
+        let admin = LocalAdminKey::generate(AccountId::random().unwrap()).unwrap();
+        state.admins.insert(admin.record().admin_id, admin.record());
+        let keeper = RoleKey::generate().unwrap().delegation(Role::Keeper, 1);
+        state.delegations.insert(keeper.delegation_id, keeper);
+        let record = machine(fresh_key());
+        state.insert_machine(record.clone());
+        state.check_invariants().unwrap();
+        (state, record)
+    }
+
+    /// A new, valid composite public key.
+    fn fresh_key() -> CompositeKey {
+        CompositeKey::from_public(infraternal_sig::SecretKey::generate().unwrap().public_key())
+    }
+
+    /// A host record with a fresh ID and no `WireGuard` key.
+    fn machine(identity_key: CompositeKey) -> MachineRecord {
+        MachineRecord {
+            installation_id: InstallationId::random().unwrap(),
+            identity_key,
+            wireguard_key: None,
+            kind: MachineKind::Host,
+            mode: InstallMode::System,
+            execution_uid: None,
+            mesh_v4: None,
+            mesh_v6: None,
+            tags: Vec::new(),
+        }
+    }
+
+    /// `old`'s ML-DSA half joined to a new Ed25519 half: a different
+    /// composite key that reuses one half.
+    fn reuse_mldsa_half(old: &CompositeKey) -> CompositeKey {
+        let mut key = fresh_key();
+        let split = crate::record::COMPOSITE_KEY_BYTES - 32;
+        key.0[..split].copy_from_slice(&old.0[..split]);
+        key.parse().unwrap();
+        key
+    }
+
+    /// F9: a key that reuses the ML-DSA half of a live or removed machine
+    /// key is refused.
+    #[test]
+    fn mldsa_half_of_a_live_or_removed_key_is_refused() {
+        let (mut state, record) = state_with_machine();
+        let reused = machine(reuse_mldsa_half(&record.identity_key));
+        assert!(check_new_machine(&state, &reused).is_err());
+        retire_machine(&mut state, &record.installation_id);
+        state.check_invariants().unwrap();
+        assert!(check_new_machine(&state, &reused).is_err());
+        assert!(check_new_machine(&state, &machine(fresh_key())).is_ok());
+    }
+
+    /// F8: when live plus retired machines reach the limit, a removal is
+    /// still accepted and an add is refused instead.
+    #[test]
+    fn full_retired_list_refuses_adds_never_removals() {
+        let (mut state, record) = state_with_machine();
+        for n in 0..limits::MAX_RETIRED_MACHINES - 1 {
+            let mut id = [0xff; 16];
+            id[..8].copy_from_slice(&u64::try_from(n).unwrap().to_be_bytes());
+            let id = InstallationId(id);
+            state.retired_machines.insert(
+                id,
+                Retirement {
+                    installation_id: id,
+                    identity_ed25519: [0; 32],
+                    identity_mldsa: [0; 32],
+                    wireguard_key: [0; 32],
+                },
+            );
+        }
+        state.check_invariants().unwrap();
+        let remove = Operation::RemoveMachine(record.installation_id);
+        assert!(check_operation(&state, &remove, None).is_ok());
+        let add = Operation::AddMachine(machine(fresh_key()));
+        assert!(matches!(
+            check_operation(&state, &add, None),
+            Err(RosterError::OverLimit(_))
+        ));
+        retire_machine(&mut state, &record.installation_id);
+        state.check_invariants().unwrap();
     }
 }
