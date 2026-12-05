@@ -3760,6 +3760,11 @@ access (#341 B19).
        (owner "agreed"; J1852 measured 0 idle wakeups, 3.1 MiB, +385 KiB;
        OpenTUI and vercel-labs/tui were rejected for size, runtime or idle
        wakeups).
+     - **Amendment (owner, 2026-12-05, #768, #564):** the TUI signs in like
+       the iPhone app: it shows a code or QR, the person approves with a
+       passkey tap on a signed-in device, and the TUI gets a person
+       session. Every signed-in app and terminal is listed in Settings
+       with Sign out (also for signing out other devices, #564).
 312. **Layout edits live per tab; the server is the only saved copy
      (owner, 2026-10-30, #250; replaces the multi-tab layout journal):**
      - Each tab keeps its unconfirmed canvas layout edits in memory and
@@ -4083,6 +4088,8 @@ access (#341 B19).
      name, `<os>-<first 6 characters of the id>`, used only when the reported
      hostname is empty or `localhost`. It is not the removed `unnamed-<id>`
      scheme.
+     - **Amendment (owner, 2026-12-05, #691):** add Paper Mono (SIL OFL
+       1.1, one variable upright face, no italic) to the curated fonts.
 330. **Rootless proxy may still publish publicly (owner, 2026-11-03,
      #281):** "can't userspace daemons bind to public IPs for ports >1024?
      I think we can still do --public but just alert the user that the
@@ -4786,6 +4793,12 @@ access (#341 B19).
      D339 does for root installs. `keys:write` revokes keys without a tap
      and requests new ones only through an approval link. Rejected: one
      `admin` scope on top of today's six.
+     - **Amendment (owner, 2026-12-05, #763, D449):** revoking a join key
+       takes one passkey tap, because the revocation is signed into the
+       roster (a RevokeSetupPolicy) so that neither the keeper nor any
+       machine accepts the policy afterwards. Without it, a compromised
+       server could still admit machines with a "revoked" key, which
+       D449 forbids. Other key revocations stay tap-free.
 
 372. **UI consistency answers (owner grill, 2026-11-08, #345):** the
      owner chose "Merge fixes, ask the 10": the 114 accidental fixes on
@@ -6521,3 +6534,13 @@ access (#341 B19).
        with a wrong clock could extend old rules); auditing every renewal
        (noise without new information); copying buffers out and wiping only
        our copies (the libraries' own buffers would keep plaintext).
+
+451. **Release train and first-owner setup wording (owner, 2026-12-05):**
+     - Production gets dev "as often as necessary after a test walk": each
+       release goes to the test deploy first, is walked on desktop and the
+       iPhone simulator, and the owner approves production.
+     - The first-owner setup screen (#765, amends D26/D201 wording) shows
+       the command first ("1. On the server, run: <command>"), then "2.
+       Paste the token", uses the one word "token" on the screen and in the
+       CLI, and says "Running it again replaces the old token." Owner:
+       "please make sure to maintain our app aesthetic with motion".
