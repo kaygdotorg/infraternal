@@ -118,7 +118,7 @@ export const FIGURES: Figure[] = [
     address: (scheme) => `/?mock=1&proto=product&fresh=1&theme=${scheme}#/mesh/add-host`,
     viewport: { desktop: { width: 900, height: 700 } },
     async prepare(page) {
-      await expect(page.locator(".ah-page[data-page='discovery']")).toBeVisible();
+      await expect(page.locator(".ah-page[data-page='discovery']")).toBeVisible({ timeout: 20_000 });
       await expect(page.locator(".ah-row[data-host='raspberry-pi']")).toBeVisible();
     },
     crop: { whole: true },
