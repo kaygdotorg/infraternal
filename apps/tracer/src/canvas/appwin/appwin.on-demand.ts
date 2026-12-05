@@ -17,7 +17,7 @@ import type { HostEntry } from "../sessions/adapter";
 import type { ViewId, WindowModel } from "../model/types";
 import type { AppWindowsAdapter } from "./adapter";
 import type { AppTarget, Entry } from "./inventory";
-import { Machines, STALE_MS } from "./machines";
+import { Machines, STALE_MS, hostPresence } from "./machines";
 import { Picker, paletteRows, type Choice } from "./picker";
 import { AppBinding } from "./window-body";
 
@@ -161,7 +161,7 @@ export function createAppWindowsPart(cx: Ctx, adapter: AppWindowsAdapter): AppWi
         : undefined;
       const icon = hash ? machines.icons.load(m.hostId, hash) : undefined;
       const hostId = m.hostId;
-      return new AppBinding(cx, rec, { connection: adapter.connection, hostId, target, machine: m.host, macos: () => machines.macosMajor(hostId), watch: (changed) => machines.onChange(changed), app: m.stream.appName, ...(icon ? { icon } : {}), ...(m.stream.aspect ? { aspect: m.stream.aspect } : {}) });
+      return new AppBinding(cx, rec, { connection: adapter.connection, hostId, target, machine: m.host, macos: () => machines.macosMajor(hostId), watch: (changed) => machines.onChange(changed), presence: (changed) => hostPresence(cx.adapters.sessions, hostId, changed), app: m.stream.appName, ...(icon ? { icon } : {}), ...(m.stream.aspect ? { aspect: m.stream.aspect } : {}) });
     },
     async report() {
       const out: Array<{ id: string; state: string; control: string; stats: unknown }> = [];

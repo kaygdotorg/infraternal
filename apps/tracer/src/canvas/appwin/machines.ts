@@ -46,6 +46,22 @@ const ASK_TIMEOUT_MS = 8000;
 export const canStream = (host: HostEntry): boolean => host.id !== "embedded" && host.os === "apple" && host.online !== false;
 
 /**
+ * Tells `changed` when machine `hostId` goes offline or comes back, as the server reports it through the host list (pushed on
+ * the page's own connection: this adds no request and no timer). It fires only when the answer differs from the last one it
+ * saw, and not at all while the host list does not carry the machine. Returns the stop function.
+ */
+export function hostPresence(sessions: { hosts(): HostEntry[]; onChange(listener: () => void): () => void }, hostId: string, changed: (online: boolean) => void): () => void {
+  const read = (): boolean | undefined => sessions.hosts().find((h) => h.id === hostId)?.online;
+  let last = read();
+  return sessions.onChange(() => {
+    const now = read();
+    if (now === undefined || now === last) return;
+    last = now;
+    changed(now);
+  });
+}
+
+/**
  * The cache of every streamable machine's window list. `refresh` asks one machine (concurrent asks share one call); `refreshAll(maxAge)` asks
  * those whose copy is older than `maxAge`; `poll()` keeps asking every `POLL_MS` while something is looking and returns the stop function.
  * `onChange` fires only when the visible answer changed, not on every poll. A machine that does not answer within 8 seconds is marked

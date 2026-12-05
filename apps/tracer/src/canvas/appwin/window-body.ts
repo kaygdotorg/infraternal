@@ -49,6 +49,11 @@ export interface AppBodyOptions {
   macos?: () => number | undefined;
   /** Calls `changed` when something about the machine becomes known; returns the stop function. */
   watch?: (changed: () => void) => () => void;
+  /**
+   * Calls `changed(online)` when the server reports the machine's infraternal agent connected or not, and only when that
+   * changes (pushed to the page; nothing polls). Returns the stop function. See `AppStream.hostPresence`.
+   */
+  presence?: (changed: (online: boolean) => void) => () => void;
   /** The listed app's real icon, once it is fetched (a `blob:` URL); the pill keeps its glyph until then. */
   icon?: Promise<string | undefined>;
   /** The machine's window shape (width / height) as listed: the window takes it before the stream starts. */
@@ -139,6 +144,8 @@ export class AppBinding implements SessionBinding {
     body.append(this.root);
     const unwatch = this.o.watch?.(() => this.rewordPermission());
     if (unwatch) this.removers.push(unwatch);
+    const unpresence = this.o.presence?.((online) => this.stream.hostPresence(online));
+    if (unpresence) this.removers.push(unpresence);
     this.paintPillIcon();
     this.wireInput();
     // The box the machine's window follows (A2): layout size, not the camera's zoom. The first size starts the stream.

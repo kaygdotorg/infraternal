@@ -61,6 +61,13 @@ const SHAPE_EVERY_MS = 1000;
 const POINTER_EVERY_MS = 120;
 /** How long after the last pointer event the faster poll (`POINTER_EVERY_MS`) continues. */
 const POINTER_WHILE_MS = 600;
+/**
+ * After the machine comes back online with a session held, the viewer attaches again. A session that survived answers with a
+ * keyframe at once; one that did not answers with a Close, or (when the server still holds a session whose source is gone) with
+ * nothing. This is how long the page waits for the first picture before it says the session ended. One timer, armed only while
+ * recovering, so an idle or healthy stream runs none.
+ */
+const RECOVER_MS = 6000;
 /** A shape change smaller than this (relative) is rounding, not a new shape. */
 const SHAPE_EPSILON = 0.005;
 
@@ -91,6 +98,8 @@ export interface StreamOptions {
   events: StreamEvents;
   /** Test seam: makes the decode worker. */
   makeWorker?: () => Worker;
+  /** Test seam: how long to wait for a first picture after the machine came back (default `RECOVER_MS`). */
+  recoverMs?: number;
 }
 
 /** What `desktop.session.clock` says, reduced. All fields are optional; absent means "nothing to report". */
@@ -168,6 +177,10 @@ export class AppStream {
   private hadPicture = false;
   private generation = 0;
   private releaseTimer = 0;
+  /** The one-shot wait for a first picture after the machine came back (`RECOVER_MS`); 0 when not recovering. */
+  private recoverTimer = 0;
+  /** The machine went offline while this stream held a session, so its next return needs a recovery. */
+  private hostWasOffline = false;
   private statusTimer = 0;
   private statusBusy = false;
   private controlRefusedAt = -Infinity;
@@ -375,6 +388,8 @@ export class AppStream {
       // Close retires this viewer; the server may still retain native capture.
       // Keep its identity for Retry/disposal without stopping sibling viewers
       // merely because this attachment ended. The local handler retires now.
+      window.clearTimeout(this.recoverTimer);
+      this.recoverTimer = 0;
       const retired = this.session?.id;
       this.detach();
       if (retired) (this.pendingStops ??= new Set()).add(retired);
@@ -465,6 +480,8 @@ export class AppStream {
         }
         return;
       case "first":
+        window.clearTimeout(this.recoverTimer);
+        this.recoverTimer = 0;
         this.hadPicture = true;
         this.o.events.picture({ width: m.width, height: m.height });
         if (this.visible) this.setState({ kind: "live" });
@@ -489,6 +506,52 @@ export class AppStream {
     return new Promise((resolve) => { this.statsWaiters.push(resolve); this.worker?.postMessage({ t: "stats" } satisfies ToWorker); });
   }
 
+  // ---- the machine coming and going -------------------------------------------------------------------------------
+
+  /**
+   * Tells the stream whether the machine's infraternal agent is connected to the server, as the server reports it (pushed to the
+   * page, never polled). A stream that sees its machine drop stops claiming a live picture: it says "reconnecting". When the
+   * machine returns, its agent may be a new process that lost every session, and the server may not have noticed (it keeps
+   * retrying the old session, so no Close ever reaches this viewer). So the viewer attaches again and waits `RECOVER_MS` for a
+   * picture; none means the session is gone and the window offers Reconnect, exactly as when the server says so itself.
+   */
+  hostPresence(online: boolean): void {
+    if (this.disposed || !this.started || !this.session) return;
+    if (!online) {
+      this.hostWasOffline = true;
+      if (this.state.kind === "live" && this.hadPicture) this.setState({ kind: "reconnecting" });
+      return;
+    }
+    // A hidden window asks for nothing; coming back into view attaches again and then recovers (`setVisible`).
+    if (!this.hostWasOffline || !this.visible) return;
+    this.hostWasOffline = false;
+    this.detach();
+    this.attach();
+    this.armRecover();
+  }
+
+  /** Starts the single wait for a first picture; a picture, a Close, hiding or disposal cancels it. */
+  private armRecover(): void {
+    window.clearTimeout(this.recoverTimer);
+    this.recoverTimer = window.setTimeout(() => {
+      this.recoverTimer = 0;
+      if (this.disposed || !this.session || (this.state.kind !== "reconnecting" && this.state.kind !== "connecting" && this.state.kind !== "paused")) return;
+      this.endSession("session-lost");
+    }, this.o.recoverMs ?? RECOVER_MS);
+  }
+
+  /** Drops the session the machine can no longer serve and says so; the session id is stopped on Retry or disposal, like any retired viewer. */
+  private endSession(why: "session-lost"): void {
+    const retired = this.session?.id;
+    this.detach();
+    if (retired) (this.pendingStops ??= new Set()).add(retired);
+    this.session = undefined;
+    this.keepControl = false;
+    this.setControl({ kind: "none" });
+    this.releaseSurface();
+    this.setState({ kind: "closed", why });
+  }
+
   // ---- visibility, size, input --------------------------------------------------------------------------------------
 
   /** The window is on screen and live (true), or off screen, in another view or the page is hidden (false). */
@@ -503,13 +566,19 @@ export class AppStream {
       this.keepControl = false;
       this.setControl({ kind: "none" });
       this.detach();
+      window.clearTimeout(this.recoverTimer);
+      this.recoverTimer = 0;
       window.clearTimeout(this.releaseTimer);
       if (this.o.coarse) this.releaseSurface();
       else this.releaseTimer = window.setTimeout(() => this.releaseSurface(), RELEASE_AFTER_MS);
       return;
     }
     window.clearTimeout(this.releaseTimer);
-    if (this.session && this.streamId === undefined && (this.state.kind === "paused" || this.state.kind === "connecting" || this.state.kind === "reconnecting")) this.attach();
+    if (this.session && this.streamId === undefined && (this.state.kind === "paused" || this.state.kind === "connecting" || this.state.kind === "reconnecting")) {
+      this.attach();
+      // The machine dropped and came back while this window was out of sight: wait for a picture, then say it ended.
+      if (this.hostWasOffline) { this.hostWasOffline = false; this.armRecover(); }
+    }
   }
 
   /**
@@ -787,6 +856,7 @@ export class AppStream {
     this.disposed = true;
     this.generation++;
     window.clearTimeout(this.releaseTimer);
+    window.clearTimeout(this.recoverTimer);
     window.clearTimeout(this.statusTimer);
     window.clearTimeout(this.pausedTimer);
     this.detach();

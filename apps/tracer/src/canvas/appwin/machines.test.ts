@@ -2,7 +2,7 @@
 import { expect, test } from "bun:test";
 import type { HostEntry } from "../sessions/adapter";
 import type { StreamConnection } from "./adapter";
-import { Machines } from "./machines";
+import { Machines, hostPresence } from "./machines";
 
 /** The online Mac fixture shared by the inventory refresh scenarios. */
 const host = { id: "mac", name: "Mac", os: "apple", online: true } as HostEntry;
@@ -104,4 +104,23 @@ test("a Mac's version is read from its facts once, and the list repaints when it
   }
   expect(calls).toEqual(["mac", "other", "away"].map((id) => ({ action: "remote.host.facts", body: { host_id: id } })));
   expect(changes).toBe(1);
+});
+
+test("hostPresence reports only a change of the machine's online state, and nothing while the host is not listed", () => {
+  const hosts: HostEntry[] = [{ id: "mac", name: "studio", online: true } as HostEntry];
+  const listeners = new Set<() => void>();
+  const sessions = { hosts: () => hosts, onChange: (l: () => void) => { listeners.add(l); return () => { listeners.delete(l); }; } };
+  const seen: boolean[] = [];
+  const stop = hostPresence(sessions, "mac", (online) => seen.push(online));
+  const tick = (): void => { for (const l of [...listeners]) l(); };
+  tick();
+  hosts[0] = { ...hosts[0]!, online: false };
+  tick(); tick();
+  hosts[0] = { ...hosts[0]!, online: true };
+  tick();
+  hosts.length = 0;
+  tick();
+  expect(seen).toEqual([false, true]);
+  stop();
+  expect(listeners.size).toBe(0);
 });
