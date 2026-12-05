@@ -960,7 +960,7 @@ impl DnsIntegration {
                 .suffixes
                 .iter()
                 .any(|suffix| suffix_is_strict_parent_of_host(suffix, fqdn));
-            if !stub_withdrawn(stub, old, recursion)? {
+            if !stub_withdrawn((stub, 53).into(), old, recursion)? {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "host resolver still has an old mesh address",
@@ -1531,7 +1531,13 @@ fn networkmanager_dns_is_loaded(suffixes: &[String]) -> bool {
     let Ok(name) = Name::from_ascii(format!("{NETWORKMANAGER_ROUTE_PROOF}.")) else {
         return false;
     };
-    let Ok(reply) = query_dns_stub(Ipv4Addr::LOCALHOST, &name, RecordType::TXT, false) else {
+    let Ok(reply) = query_dns_stub(
+        (Ipv4Addr::LOCALHOST, 53).into(),
+        StubTransport::Tcp,
+        &name,
+        RecordType::TXT,
+        false,
+    ) else {
         return false;
     };
     reply.answers.iter().any(|answer| {
@@ -1541,10 +1547,24 @@ fn networkmanager_dns_is_loaded(suffixes: &[String]) -> bool {
     })
 }
 
+/// How a probe reaches a local DNS stub. The stub may keep separate state per transport.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StubTransport {
+    /// One datagram each way, as most applications ask.
+    Udp,
+    /// A length-prefixed stream, used after truncation and by some resolvers.
+    Tcp,
+}
+
 /// Asks a local DNS stub to show its current view. Never follows referrals or redirects.
+///
+/// The reply must echo the question's ID and question section, so a late or stray reply to
+/// another probe cannot stand in for this one. Each call uses a fresh socket and an 80 ms bound.
 #[cfg(target_os = "linux")]
 fn query_dns_stub(
-    stub: Ipv4Addr,
+    stub: std::net::SocketAddr,
+    transport: StubTransport,
     name: &hickory_proto::rr::Name,
     kind: hickory_proto::rr::RecordType,
     recursion: bool,
@@ -1552,26 +1572,46 @@ fn query_dns_stub(
     use hickory_proto::op::{Message, MessageType, Query};
     use std::{
         io::{Read, Write},
-        net::TcpStream,
+        net::{TcpStream, UdpSocket},
         time::Duration,
     };
     let mut query = Message::query();
     query.metadata.recursion_desired = recursion;
     query.add_query(Query::query(name.clone(), kind));
     let body = query.to_vec().map_err(io::Error::other)?;
-    let size = u16::try_from(body.len())
-        .map_err(io::Error::other)?
-        .to_be_bytes();
     let timeout = Duration::from_millis(80);
-    let mut socket = TcpStream::connect_timeout(&(stub, 53).into(), timeout)?;
-    socket.set_read_timeout(Some(timeout))?;
-    socket.set_write_timeout(Some(timeout))?;
-    socket.write_all(&size)?;
-    socket.write_all(&body)?;
-    let mut size = [0; 2];
-    socket.read_exact(&mut size)?;
-    let mut bytes = vec![0; usize::from(u16::from_be_bytes(size))];
-    socket.read_exact(&mut bytes)?;
+    let bytes = match transport {
+        StubTransport::Udp => {
+            let local: std::net::SocketAddr = if stub.is_ipv4() {
+                (Ipv4Addr::UNSPECIFIED, 0).into()
+            } else {
+                (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+            };
+            let socket = UdpSocket::bind(local)?;
+            // A connected socket only accepts datagrams from the stub's own address and port.
+            socket.connect(stub)?;
+            socket.set_read_timeout(Some(timeout))?;
+            socket.send(&body)?;
+            let mut buffer = [0; 4096];
+            let length = socket.recv(&mut buffer)?;
+            buffer[..length].to_vec()
+        }
+        StubTransport::Tcp => {
+            let size = u16::try_from(body.len())
+                .map_err(io::Error::other)?
+                .to_be_bytes();
+            let mut socket = TcpStream::connect_timeout(&stub, timeout)?;
+            socket.set_read_timeout(Some(timeout))?;
+            socket.set_write_timeout(Some(timeout))?;
+            socket.write_all(&size)?;
+            socket.write_all(&body)?;
+            let mut size = [0; 2];
+            socket.read_exact(&mut size)?;
+            let mut bytes = vec![0; usize::from(u16::from_be_bytes(size))];
+            socket.read_exact(&mut bytes)?;
+            bytes
+        }
+    };
     let reply = Message::from_vec(&bytes).map_err(io::Error::other)?;
     if reply.id != query.id
         || reply.metadata.message_type != MessageType::Response
@@ -1583,9 +1623,16 @@ fn query_dns_stub(
 }
 
 /// Confirms both address families through the live stub, without forwarding retired suffixes.
+///
+/// Every family is asked over UDP and over TCP (#761, J1743b). A stub can answer the two
+/// transports from different state, for example while one listener still serves an old cache,
+/// and most applications ask over UDP only. Reuse waits until both transports stop returning an
+/// old address. A truncated UDP reply is judged by the answers it carries: a client that gets it
+/// asks again over TCP, which this check also covers. Any probe error ends the check with that
+/// error, so the caller's existing retry path tries again later; nothing here waits or polls.
 #[cfg(target_os = "linux")]
 fn stub_withdrawn(
-    stub: Ipv4Addr,
+    stub: std::net::SocketAddr,
     old: &crate::node_dns_reuse::Withdrawal,
     recursion: bool,
 ) -> io::Result<bool> {
@@ -1594,22 +1641,24 @@ fn stub_withdrawn(
         rr::{Name, RData, RecordType},
     };
     let name = Name::from_ascii(&old.name).map_err(io::Error::other)?;
-    for kind in [RecordType::A, RecordType::AAAA] {
-        let reply = query_dns_stub(stub, &name, kind, recursion)?;
-        if !(matches!(
-            reply.metadata.response_code,
-            ResponseCode::NXDomain | ResponseCode::NoError
-        ) || !recursion && reply.metadata.response_code == ResponseCode::Refused)
-            || reply.answers.iter().any(|answer| {
-                let ip = match &answer.data {
-                    RData::A(a) => a.0.into(),
-                    RData::AAAA(a) => a.0.into(),
-                    _ => return false,
-                };
-                old.addresses.contains(&ip)
-            })
-        {
-            return Ok(false);
+    for transport in [StubTransport::Udp, StubTransport::Tcp] {
+        for kind in [RecordType::A, RecordType::AAAA] {
+            let reply = query_dns_stub(stub, transport, &name, kind, recursion)?;
+            if !(matches!(
+                reply.metadata.response_code,
+                ResponseCode::NXDomain | ResponseCode::NoError
+            ) || !recursion && reply.metadata.response_code == ResponseCode::Refused)
+                || reply.answers.iter().any(|answer| {
+                    let ip = match &answer.data {
+                        RData::A(a) => a.0.into(),
+                        RData::AAAA(a) => a.0.into(),
+                        _ => return false,
+                    };
+                    old.addresses.contains(&ip)
+                })
+            {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
@@ -3772,6 +3821,140 @@ mod tests {
         assert_eq!(state.installed, None);
         assert_eq!(saw_force_refresh, Some(true));
         assert_eq!(removed_routes, vec![("utun4".to_owned(), resolver)]);
+    }
+
+    /// Answers that a fake stub returns for one transport: an IPv4 and an IPv6 address.
+    #[cfg(target_os = "linux")]
+    type FakeAnswers = std::sync::Arc<std::sync::Mutex<(Ipv4Addr, std::net::Ipv6Addr)>>;
+
+    /// Builds the fake stub's reply to one question from the answers for its transport.
+    #[cfg(target_os = "linux")]
+    fn fake_stub_reply(query: &[u8], answers: &FakeAnswers) -> Option<Vec<u8>> {
+        use hickory_proto::{
+            op::{Message, OpCode},
+            rr::{RData, Record, RecordType},
+        };
+        let query = Message::from_vec(query).ok()?;
+        let question = query.queries.first()?.clone();
+        let (ipv4, ipv6) = *answers.lock().expect("fake stub answers");
+        let mut reply = Message::response(query.metadata.id, OpCode::Query);
+        let data = match question.query_type() {
+            RecordType::A => RData::A(ipv4.into()),
+            RecordType::AAAA => RData::AAAA(ipv6.into()),
+            _ => return None,
+        };
+        reply
+            .answers
+            .push(Record::from_rdata(question.name().clone(), 60, data));
+        reply.queries = query.queries;
+        reply.to_vec().ok()
+    }
+
+    /// Serves A and AAAA questions on one loopback port, with separate answers for UDP and TCP.
+    ///
+    /// Returns the port and the two threads. A non-DNS datagram stops the UDP thread, and a
+    /// connection closed before its length prefix stops the TCP thread.
+    #[cfg(target_os = "linux")]
+    fn spawn_split_stub(
+        udp: FakeAnswers,
+        tcp: FakeAnswers,
+    ) -> (u16, [std::thread::JoinHandle<()>; 2]) {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, UdpSocket};
+        // The two listeners need one port. Another process can hold the TCP side of a
+        // free UDP port, so try a few ports instead of failing on the first collision.
+        let (datagrams, streams) = (0..16)
+            .find_map(|_| {
+                let datagrams = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+                let port = datagrams.local_addr().ok()?.port();
+                let streams = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok()?;
+                Some((datagrams, streams))
+            })
+            .expect("one loopback port for UDP and TCP");
+        let port = datagrams.local_addr().expect("fake stub port").port();
+        let udp_thread = std::thread::spawn(move || {
+            let mut bytes = [0; 4096];
+            while let Ok((length, source)) = datagrams.recv_from(&mut bytes) {
+                let Some(reply) = fake_stub_reply(&bytes[..length], &udp) else {
+                    break;
+                };
+                datagrams.send_to(&reply, source).expect("fake UDP reply");
+            }
+        });
+        let tcp_thread = std::thread::spawn(move || {
+            for stream in streams.incoming() {
+                let mut stream = stream.expect("fake TCP accept");
+                let mut size = [0; 2];
+                if stream.read_exact(&mut size).is_err() {
+                    break;
+                }
+                let mut query = vec![0; usize::from(u16::from_be_bytes(size))];
+                stream.read_exact(&mut query).expect("fake TCP question");
+                let reply = fake_stub_reply(&query, &tcp).expect("fake TCP reply");
+                let size = u16::try_from(reply.len())
+                    .expect("reply size")
+                    .to_be_bytes();
+                stream
+                    .write_all(&[size.as_slice(), &reply].concat())
+                    .expect("fake TCP write");
+            }
+        });
+        (port, [udp_thread, tcp_thread])
+    }
+
+    /// Reuse waits while UDP still returns an old address, even when TCP is already fresh (#761).
+    ///
+    /// Most applications ask over UDP, so a stale UDP answer after reuse would send their
+    /// traffic to the address's new owner. The check must hold for both families on both
+    /// transports, and it must pass once every transport is fresh.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn withdrawal_check_waits_for_fresh_udp_and_tcp_answers() {
+        use std::net::{Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+        use std::sync::{Arc, Mutex};
+        let old = (
+            Ipv4Addr::new(10, 254, 0, 4),
+            "fd01::4".parse::<Ipv6Addr>().expect("v6"),
+        );
+        let fresh = (
+            Ipv4Addr::new(10, 254, 0, 5),
+            "fd01::5".parse::<Ipv6Addr>().expect("v6"),
+        );
+        let udp = Arc::new(Mutex::new(old));
+        let tcp = Arc::new(Mutex::new(fresh));
+        let (port, threads) = spawn_split_stub(udp.clone(), tcp.clone());
+        let stub = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let withdrawal = crate::node_dns_reuse::Withdrawal {
+            name: "reenrolled.internal.".to_owned(),
+            addresses: vec![old.0.into(), old.1.into()],
+        };
+        let withdrawn = || super::stub_withdrawn(stub, &withdrawal, true).expect("stub probe");
+
+        assert!(
+            !withdrawn(),
+            "TCP is fresh, but UDP still returns both old addresses"
+        );
+        *udp.lock().expect("udp") = (fresh.0, old.1);
+        assert!(!withdrawn(), "UDP still returns the old IPv6 address");
+        *udp.lock().expect("udp") = (old.0, fresh.1);
+        assert!(!withdrawn(), "UDP still returns the old IPv4 address");
+        *udp.lock().expect("udp") = fresh;
+        *tcp.lock().expect("tcp") = old;
+        assert!(
+            !withdrawn(),
+            "UDP is fresh, but TCP still returns both old addresses"
+        );
+        *tcp.lock().expect("tcp") = fresh;
+        assert!(withdrawn(), "both transports are fresh for both families");
+
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("stop socket")
+            .send_to(b"stop", stub)
+            .expect("stop fake UDP stub");
+        drop(TcpStream::connect(stub).expect("stop fake TCP stub"));
+        for thread in threads {
+            thread.join().expect("fake stub thread");
+        }
     }
 }
 
