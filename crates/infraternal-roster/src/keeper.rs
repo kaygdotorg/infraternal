@@ -849,7 +849,12 @@ impl Keeper {
             "INSERT INTO changes (generation, digest, bytes) VALUES (?1, ?2, ?3)",
             params![generation, &digest.0[..], &bytes],
         )?;
-        if let Some((policy_id, request_id, record)) = claim {}
+        if let Some((policy_id, request_id, record)) = claim {
+            tx.execute(
+                "INSERT INTO claims (policy_id, request_id, record, generation) VALUES (?1, ?2, ?3, ?4)",
+                params![&policy_id.0[..], &request_id.0[..], record, generation],
+            )?;
+        }
         if let Operation::RemoveOfflineSetupMachine(removal) = &delta.op {
             tx.execute(
                 "INSERT INTO setup_removals (installation_id, policy_id, generation) VALUES (?1, ?2, ?3)",
@@ -862,10 +867,6 @@ impl Keeper {
             _ => None,
         };
         if let Some(now) = time {
-            tx.execute(
-                "INSERT INTO claims (policy_id, request_id, record, generation) VALUES (?1, ?2, ?3, ?4)",
-                params![&policy_id.0[..], &request_id.0[..], record, generation],
-            )?;
             tx.execute(
                 "INSERT INTO meta (name, value) VALUES ('time_high_water', ?1)
                  ON CONFLICT(name) DO UPDATE SET value = excluded.value",
