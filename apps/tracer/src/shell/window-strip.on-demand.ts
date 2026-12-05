@@ -203,8 +203,16 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     lastLayout = layout;
     const gap = host.gap();
     const minHeight = host.minHeight();
+    // A window's minimum width depends on what it shows (its section and kind), not on which window it is: read once per kind. Each read
+    // resolves a style property, and a row of same-kind windows asked for it once each, on every update.
     const minimums = new Map<string, number>();
-    for (const column of layout.columns) for (const item of column.windows) minimums.set(item.id, host.minWidth(item));
+    const byKind = new Map<string, number>();
+    for (const column of layout.columns) for (const item of column.windows) {
+      const kind = `${item.target.section}\u0000${item.target.kind}`;
+      let width = byKind.get(kind);
+      if (width === undefined) byKind.set(kind, width = host.minWidth(item));
+      minimums.set(item.id, width);
+    }
     const minWidth = (item: ShellWindow): number => minimums.get(item.id) ?? 0;
     frame = projectStrip(layout, {
       width: root.clientWidth, height: root.clientHeight, gap, inset: host.inset(),
