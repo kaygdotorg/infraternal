@@ -9,6 +9,9 @@
  * - **lie-fi:** accepts every connection and never answers a byte (hotel Wi-Fi, a dead tunnel);
  * - **down:** the port is closed, so every connection is refused at once.
  *
+ * It can also pretend to be the next release (`release = 2`): the worker then carries another version and the page
+ * another title, which is all a browser needs to see an update.
+ *
  * Each case is a cold start: a new tab in the same browser profile, after a first online visit installed the worker.
  * A tiny probe added before the page's own scripts records when the first card appears, measured from navigation
  * start, so the same spec can measure an older build (`TRACER_OFFLINE_DIST=<old dist>`), where it fails: the old
@@ -29,6 +32,9 @@ const port = Number(process.env.TRACER_OFFLINE_PORT ?? "4637");
 /** The origin the tabs open. `localhost` counts as secure, so the service worker registers. */
 const origin = `http://localhost:${port}`;
 
+/** The shell version the pretend next release carries. */
+const NEXT_VERSION = "0123456789abcdef";
+
 /** Content types for the files the build holds. */
 const types: Record<string, string> = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".wasm": "application/wasm",
@@ -41,6 +47,8 @@ type Mode = "online" | "lie-fi" | "down";
 
 /** The switchable server. */
 class ShellServer {
+  /** 2 serves the build as if it were the next release; see the file comment. */
+  release: 1 | 2 = 1;
   private mode: Mode = "online";
   private tcp: Server | undefined;
   /** Every open connection, answered or held; all are destroyed when the mode changes or the test ends. */
@@ -93,7 +101,9 @@ class ShellServer {
     const full = normalize(join(dist, file));
     if (!full.startsWith(dist)) { response.writeHead(404).end(); return; }
     try {
-      const body = await readFile(full);
+      let body: Buffer | string = await readFile(full);
+      if (this.release === 2 && file === "/offline.worker.js") body = body.toString().replace(/"version":"[0-9a-f]{16}"/, `"version":"${NEXT_VERSION}"`);
+      if (this.release === 2 && file === "index.html") body = body.toString().replace("<title>infraternal</title>", "<title>infraternal next</title>");
       response.writeHead(200, { "Content-Type": types[extname(full)] ?? "application/octet-stream", "Cache-Control": "no-cache" }).end(body);
     } catch { response.writeHead(404).end(); }
   }
@@ -199,5 +209,28 @@ test("online start-up shows no Connecting card when the server answers quickly",
     const seen = await cards(page);
     console.log(`offline-start online: sign-in ${Math.round(seen["signin-title"] ?? -1)} ms`);
     expect(seen["connecting-title"]).toBeUndefined();
+  } finally { await context.close(); }
+});
+
+test("a new release installs in the background and takes over only when no other tab runs the old one", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await installShell(context);
+    server.release = 2;
+    const [a, b] = [await context.newPage(), await context.newPage()];
+    await a.goto(origin); await b.goto(origin);
+    // The navigations above already asked for the worker script; update() only makes the wait deterministic.
+    await expect.poll(() => a.evaluate(async () => {
+      const registration = await navigator.serviceWorker.getRegistration();
+      if (!registration?.waiting) await registration?.update().catch(() => undefined);
+      return Boolean(registration?.waiting);
+    }), { timeout: 30_000, message: "the next release installs and waits" }).toBe(true);
+    // Another tab still runs the old release, so a reload keeps the old page.
+    await a.reload(); await expect(a).toHaveTitle("infraternal");
+    await b.close();
+    // Now the reload is the only window: the new release takes over and answers it, and only its cache is left.
+    await a.reload(); await expect(a).toHaveTitle("infraternal next");
+    await expect.poll(() => a.evaluate(async () => (await caches.keys()).filter((name) => name.startsWith("infraternal-shell-"))), { timeout: 10_000 })
+      .toEqual([`infraternal-shell-${NEXT_VERSION}`]);
   } finally { await context.close(); }
 });
