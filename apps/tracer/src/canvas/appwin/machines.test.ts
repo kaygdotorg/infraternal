@@ -106,23 +106,21 @@ test("a Mac's version is read from its facts once, and the list repaints when it
   expect(changes).toBe(1);
 });
 
-test("hostPresence reports a change of online state or last-seen stamp, and nothing while the host is not listed", () => {
-  const hosts: HostEntry[] = [{ id: "mac", name: "studio", online: true, lastSeen: 10 } as HostEntry];
+test("hostPresence reports a change of online state, and nothing while the host is not listed", () => {
+  const hosts: HostEntry[] = [{ id: "mac", name: "studio", online: true } as HostEntry];
   const listeners = new Set<() => void>();
   const sessions = { hosts: () => hosts, onChange: (l: () => void) => { listeners.add(l); return () => { listeners.delete(l); }; } };
-  const seen: Array<[boolean, number | undefined]> = [];
-  const stop = hostPresence(sessions, "mac", (h) => seen.push([h.online, h.seen]));
+  const seen: boolean[] = [];
+  const stop = hostPresence(sessions, "mac", (h) => seen.push(h.online));
   const tick = (): void => { for (const l of [...listeners]) l(); };
   tick();
   hosts[0] = { ...hosts[0]!, online: false };
   tick(); tick();
   hosts[0] = { ...hosts[0]!, online: true };
   tick();
-  hosts[0] = { ...hosts[0]!, lastSeen: 99 };
-  tick();
   hosts.length = 0;
   tick();
-  expect(seen).toEqual([[false, 10], [true, 10], [true, 99]]);
+  expect(seen).toEqual([false, true]);
   stop();
   expect(listeners.size).toBe(0);
 });

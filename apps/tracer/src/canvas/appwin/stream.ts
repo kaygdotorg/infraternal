@@ -179,11 +179,10 @@ export class AppStream {
   private releaseTimer = 0;
   /** The one-shot wait for a first picture after the machine came back (`RECOVER_MS`); 0 when not recovering. */
   private recoverTimer = 0;
-  /** The machine's agent went away or restarted while this stream held a session: no picture has arrived since. */
+  /** The machine's agent went offline while this stream held a session: no picture has arrived since it came back. */
   private recovering = false;
-  /** What the host list last said about the machine: connected, and the agent's last-seen stamp. */
+  /** What the host list last said about the machine: is its agent connected. */
   private hostOnline = true;
-  private hostSeen: number | undefined;
   private statusTimer = 0;
   private statusBusy = false;
   private controlRefusedAt = -Infinity;
@@ -515,19 +514,18 @@ export class AppStream {
   // ---- the machine coming and going -------------------------------------------------------------------------------
 
   /**
-   * Tells the stream what the server's host list says about its machine: `online`, and `seen` (the agent's last-seen stamp, which
-   * changes when the agent connects again). Pushed to the page, never polled.
+   * Tells the stream whether the machine's infraternal agent is connected, as the server's host list says (pushed to the page,
+   * never polled).
    *
    * A restarted agent loses every capture session, but the server keeps retrying the old one and may send this viewer no Close.
-   * A fast restart may even skip the offline snapshot, so a change of `seen` while online counts as a restart too. Either way
-   * the stream is `recovering` until its first new picture or a Close: the viewer attaches again (a surviving session answers
-   * with a keyframe at once) and `RECOVER_MS` after that attach with no picture the session is declared lost and the window
-   * offers Reconnect. `recovering` outlives hiding: a hidden window asks for nothing, and the wait starts when it attaches.
+   * When the host list shows the agent go offline the stream is `recovering` until its first new picture or a Close: the viewer
+   * attaches again once the agent is back (a surviving session answers with a keyframe at once) and `RECOVER_MS` after that
+   * attach with no picture the session is declared lost and the window offers Reconnect. `recovering` outlives hiding: a hidden
+   * window asks for nothing, and the wait starts when it attaches. Known gap: a restart faster than the host list's offline
+   * snapshot never shows offline, and the list carries no connection stamp to tell it apart (needs the server).
    */
-  hostChanged(host: { online: boolean; seen?: number | undefined }): void {
-    if (this.disposed || !this.started || !this.session) { this.hostSeen = host.seen; return; }
-    const restarted = host.online && this.hostSeen !== undefined && host.seen !== undefined && host.seen !== this.hostSeen;
-    this.hostSeen = host.seen ?? this.hostSeen;
+  hostChanged(host: { online: boolean }): void {
+    if (this.disposed || !this.started || !this.session) return;
     this.hostOnline = host.online;
     if (!host.online) {
       this.recovering = true;
@@ -536,9 +534,7 @@ export class AppStream {
       if (this.state.kind === "live" && this.hadPicture) this.setState({ kind: "reconnecting" });
       return;
     }
-    if (!this.recovering && !restarted) return;
-    this.recovering = true;
-    if (this.state.kind === "live" && this.hadPicture) this.setState({ kind: "reconnecting" });
+    if (!this.recovering) return;
     // A hidden window attaches when it is shown again (`setVisible`), and `attach` starts the wait.
     if (!this.visible) return;
     this.detach();

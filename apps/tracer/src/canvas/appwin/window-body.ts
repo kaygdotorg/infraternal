@@ -50,9 +50,9 @@ export interface AppBodyOptions {
   /** Calls `changed` when something about the machine becomes known; returns the stop function. */
   watch?: (changed: () => void) => () => void;
   /**
-   * Calls `changed(host)` when the server reports a change in the machine's infraternal agent connection (online, last seen) (pushed to the page; nothing polls). Returns the stop function. See `AppStream.hostChanged`.
+   * Calls `changed(host)` when the server reports a change in the machine's infraternal agent connection (online or offline) (pushed to the page; nothing polls). Returns the stop function. See `AppStream.hostChanged`.
    */
-  presence?: (changed: (host: { online: boolean; seen?: number | undefined }) => void) => () => void;
+  presence?: (changed: (host: { online: boolean }) => void) => () => void;
   /** The listed app's real icon, once it is fetched (a `blob:` URL); the pill keeps its glyph until then. */
   icon?: Promise<string | undefined>;
   /** The machine's window shape (width / height) as listed: the window takes it before the stream starts. */

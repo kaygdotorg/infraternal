@@ -627,22 +627,6 @@ test("the server's own Close during recovery wins and no later timer overwrites 
   } finally { f.stream.dispose(); }
 });
 
-/** J1824: a restart fast enough that the host list never showed "offline" still ends the session (the last-seen stamp moved). */
-test("a fast restart that skips the offline snapshot still ends a silent session", async () => {
-  const f = await fixture(false, () => undefined, 20);
-  try {
-    f.stream.hostChanged({ online: true, seen: 100 });
-    f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
-    expect(f.stream.current.kind).toBe("live");
-    f.stream.hostChanged({ online: true, seen: 100 });
-    expect(f.stream.current.kind).toBe("live");
-    f.stream.hostChanged({ online: true, seen: 205 });
-    expect(f.stream.current.kind).toBe("reconnecting");
-    await new Promise<void>(resolve => setTimeout(resolve, 60));
-    expect(f.stream.current).toEqual({ kind: "closed", why: "session-lost" });
-  } finally { f.stream.dispose(); }
-});
-
 /** J1824: hiding and showing the window during recovery must not lose the wait, and a hidden window arms nothing. */
 test("hide and show during recovery still ends the session after the wait that starts at the new attach", async () => {
   const f = await fixture(false, () => undefined, 40);
