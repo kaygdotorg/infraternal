@@ -84,15 +84,15 @@ The daily check, from an infraternal checkout at current `origin/dev`, is:
 scripts/gotatun-upstream-sync sync --fork ~/Developer/Worktrees/gotatun-sync --check
 ```
 
-On 2026-11-18 upstream still points to `e95ba9693c15c9063a8c0293d9cbc67aef15eb1d`
-(0.10.3), the same upstream base J741 fetched on 2026-11-15. The product's
-`72dc734` pin still uses 0.10.2. J875 reconstructs the full current series from
-J741's cleaned/adapted `bba3dcf` plus all 36 later commits `9d7c3ff..72dc734`:
-85 commits above upstream, including the ring-backend repair. This avoids
-replaying the old 108-commit WIP/revert history. The fork branch is
-`j875-upstream-20261118`; #260 records its exact tested head and receipts.
-J870's concurrent ECN series remains separate and must be carried onto the
-qualified sync in a new branch, then tested and measured again.
+On 2026-12-05 (J1860, #260) the fork was rebased onto upstream `main`
+`7e9383825f25` (0.11.0). The product pins `2b1325f4748e`, the tip of
+`j1860-upstream-20261205`: 147 linear commits, no merges. The branch
+`j1860-upstream-20261205-ordered` (`5498bba2170c`) holds the same tree with the
+commits reordered so upstream candidates come as early as their text allows.
+Each commit there carries a `Series-Group: Gnn` trailer and passed
+`cargo check --workspace --all-targets --all-features` on Linux. Start the next
+sync from the ordered branch.
+[docs/upstream/gotatun.md](../upstream/gotatun.md) §3.0 lists the groups.
 
 ## Syncing with upstream
 
