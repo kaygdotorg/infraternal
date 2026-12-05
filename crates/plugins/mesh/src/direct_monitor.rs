@@ -707,7 +707,7 @@ mod tests {
         assert_eq!(stalls.deadline(), Some(start + CHECK_TIME));
         stalls.received(NodeId(1), || Some(Carrier(1)));
         assert_eq!(stalls.deadline(), None);
-        assert!(stalls.expired(start + CHECK_TIME).is_empty());
+        assert_eq!(stalls.expired(start + CHECK_TIME), Vec::new());
     }
 
     /// Input from one pair proves the shared registration, so it clears other pairs on that
@@ -731,9 +731,9 @@ mod tests {
         let start = Instant::now();
         stalls.sent(NodeId(1), start, || Some(Carrier(1)));
         stalls.sent(NodeId(1), start + CHECK_TIME / 2, || Some(Carrier(1)));
-        assert!(stalls.expired(start + CHECK_TIME / 2).is_empty());
+        assert_eq!(stalls.expired(start + CHECK_TIME / 2), Vec::new());
         assert_eq!(stalls.expired(start + CHECK_TIME), vec![Carrier(1)]);
-        assert!(stalls.expired(start + CHECK_TIME * 2).is_empty());
+        assert_eq!(stalls.expired(start + CHECK_TIME * 2), Vec::new());
     }
 
     /// The deadline wins even when the socket branch sees the echo first.
