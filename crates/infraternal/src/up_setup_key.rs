@@ -86,7 +86,8 @@ impl SetupKey {
         {
             return Err(InputError::Credential);
         }
-        bytes.truncate(value.len());
+        let credential_len = value.len();
+        bytes.truncate(credential_len);
         Ok(Self { bytes })
     }
 
