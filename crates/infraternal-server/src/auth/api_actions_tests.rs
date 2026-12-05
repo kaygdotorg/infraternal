@@ -46,7 +46,7 @@ async fn revoked_api_key_action_keeps_history_but_cannot_reuse_its_verifier() {
     assert_eq!(action_audit_rows, 0);
 }
 
-/// Unknown bearers have no person to audit; stored keys keep a denied-action receipt.
+/// A first ended-key refusal archives terminal keys for the account; later uses are unknown.
 #[tokio::test]
 async fn missing_expired_revoked_and_out_of_scope_keys_fail_without_disclosing_tokens() {
     use axum::http::StatusCode;
@@ -72,6 +72,8 @@ async fn missing_expired_revoked_and_out_of_scope_keys_fail_without_disclosing_t
             .await
             .unwrap();
     }
+    let expired_id = fixture_key_id(&f.auth, &hash(expired)).await;
+    let revoked_id = fixture_key_id(&f.auth, &hash(revoked)).await;
 
     let guard = crate::api_actions::ActionGuard::new(f.auth.clone(), f.auth.pool.clone());
     assert_eq!(
@@ -117,24 +119,20 @@ async fn missing_expired_revoked_and_out_of_scope_keys_fail_without_disclosing_t
         .collect::<Vec<_>>();
     assert_eq!(
         rows.len(),
-        3,
-        "unknown credentials have no person to audit; stored-key denials were {action_states:?}"
+        2,
+        "the first ended key is known; keys archived in the same pass are unknown: {action_states:?}"
     );
     assert_eq!(
         rows.iter()
             .map(|(_, _, action, state)| (action.as_str(), state.as_str()))
             .collect::<Vec<_>>(),
-        [
-            ("server.status", "denied"),
-            ("server.status", "denied"),
-            ("remote.host.list", "denied")
-        ]
+        [("server.status", "denied"), ("remote.host.list", "denied")]
     );
     let mut actual_key_ids = rows
         .iter()
         .map(|(key_id, _, _, _)| key_id.clone())
         .collect::<Vec<_>>();
-    let mut expected_key_ids = [hash(live), hash(expired), hash(revoked)];
+    let mut expected_key_ids = [hash(live), hash(expired)];
     actual_key_ids.sort();
     expected_key_ids.sort();
     assert_eq!(actual_key_ids, expected_key_ids);
@@ -149,6 +147,22 @@ async fn missing_expired_revoked_and_out_of_scope_keys_fail_without_disclosing_t
         "fixture-missing-api-key-never-print",
     ] {
         assert!(!encoded.contains(token));
+    }
+    for id in [&expired_id, &revoked_id] {
+        let retained: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_key_ended WHERE id=?)")
+                .bind(id)
+                .fetch_one(&f.auth.pool)
+                .await
+                .unwrap();
+        assert!(retained, "terminal key metadata is retained");
+        let verifier_remains: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_keys WHERE id=?)")
+                .bind(id)
+                .fetch_one(&f.auth.pool)
+                .await
+                .unwrap();
+        assert!(!verifier_remains, "terminal key verifier is removed");
     }
 }
 
