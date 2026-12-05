@@ -125,6 +125,22 @@ pub(super) fn source(
     Some(socket)
 }
 
+/// The lock-free exit in [`source`] matches the full check while the active link is its
+/// slot's link: the full check then counts the carrier as an older one (J1870 N2). The
+/// slot can also be empty for a moment: an Unlinked notice clears it before `settle` moves
+/// `active`, and a datagram already in flight can arrive in between. There the full check
+/// could start a source on a carrier that just lost its link; `None` is the better answer.
+/// A different link in the slot is never valid. Only debug builds take the lock to check.
+fn active_link_fits(peer: &Peer) -> bool {
+    let state = lock(&peer.state);
+    state.active.is_none_or(|(slot, link)| {
+        state
+            .links
+            .get(slot)
+            .is_some_and(|current| current.is_none_or(|current| current == link))
+    })
+}
+
 /// Whether `carrier` is in the saved list. The answer is cached on the carrier and read
 /// again only after the saved list changes, so the usual packet takes no lock here.
 fn saved(shared: &Shared, carrier: &Live) -> bool {

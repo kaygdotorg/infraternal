@@ -632,7 +632,10 @@ async fn many_peers_fixture(
         let total = total.clone();
         let asked = asked.clone();
         let mut state = PeerState::new(1);
-        state.active = Some((0, LinkId(u32::try_from(i + 1).unwrap())));
+        // Production sets `active` only from an existing link (J1870 N2).
+        let link = LinkId(u32::try_from(i + 1).unwrap());
+        state.links[0] = Some(link);
+        state.active = Some((0, link));
         let peer = Arc::new(Peer {
             host,
             probe_registration: NEXT_PROBE_REGISTRATION.fetch_add(1, Ordering::Relaxed),
