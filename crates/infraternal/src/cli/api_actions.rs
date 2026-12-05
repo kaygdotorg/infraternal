@@ -1558,7 +1558,7 @@ mod tests {
     #[test]
     fn key_revoke_cli_accepts_a_review_only_request() {
         use crate::cli::{actions::registry_for, command_tree};
-        let id = "A".repeat(43);
+        let id = "a".repeat(64);
         let registry = registry_for(Some("keys")).expect("key command registry");
         let matches = command_tree::build(&registry)
             .try_get_matches_from(["infraternal", "keys", "revoke", &id, "--dry-run"])
@@ -1574,7 +1574,7 @@ mod tests {
     /// A narrow table keeps the exact key ID available for the revoke command.
     #[test]
     fn key_inventory_keeps_copyable_ids_in_narrow_tables() {
-        let id = "A".repeat(43);
+        let id = "a".repeat(64);
         let row = json!({
             "id": id,
             "device": "automation runner",

@@ -12,7 +12,9 @@
 use super::{
     Auth, B64, Engine, Error, Result, Row, Value,
     device_approval::{ApprovalTarget, Approved, can_approve_devices, join_mode, record_approval},
-    hash, json, random, require_live_session_tx,
+    hash, json,
+    keys::archive_terminal_keys,
+    random, require_live_session_tx,
 };
 use base64::engine::general_purpose::STANDARD_NO_PAD as FingerprintB64;
 use serde::{Deserialize, Serialize};
@@ -1070,8 +1072,8 @@ impl Auth {
         scope: &str,
         wall_time: Option<i64>,
     ) -> Result<Option<String>> {
-        // Serialize expiry, policy clamping, renewal and revocation. A dead row
-        // remains dead even if the owner subsequently lengthens the policy.
+        // Serialize expiry, policy clamping, renewal and revocation. An ended
+        // key cannot return to the verifier table after the owner changes policy.
         let row = sqlx::query("SELECT user_id,scopes,renewed_at,expires_at,hard_expires_at,dead,api_key_lifetime_days FROM api_keys CROSS JOIN server_settings WHERE server_settings.id=1 AND token_hash=? AND EXISTS(SELECT 1 FROM users WHERE id=api_keys.user_id AND removed_at IS NULL)")
             .bind(token_hash).fetch_optional(&mut **tx).await?;
         // Sample only after the caller acquired the writer and the key was read.
@@ -1092,11 +1094,15 @@ impl Auth {
             .min(renewed_at + lifetime)
             .min(hard_end.unwrap_or(i64::MAX));
         if row.get::<bool, _>("dead") || deadline <= now {
-            sqlx::query("UPDATE api_keys SET dead=1,expires_at=? WHERE token_hash=? AND dead=0")
-                .bind(deadline)
-                .bind(token_hash)
-                .execute(&mut **tx)
-                .await?;
+            let user_id: String = row.get("user_id");
+            // An expired bearer loses its verifier in the same transaction that denies it.
+            archive_terminal_keys(
+                tx,
+                &user_id,
+                now,
+                self.trusted_key_retention_time(wall_time),
+            )
+            .await?;
             return Ok(None);
         }
         let scopes: Vec<String> = serde_json::from_str(row.get("scopes"))?;

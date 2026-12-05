@@ -14,9 +14,9 @@ async fn insert_key(
     now: i64,
     hard_expires_at: i64,
 ) -> String {
-    let id = hash(token);
+    let token_hash = hash(token);
     sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,?,?,?,?,?)")
-        .bind(&id)
+        .bind(&token_hash)
         .bind(person)
         .bind(label)
         .bind(json!(scopes).to_string())
@@ -26,7 +26,11 @@ async fn insert_key(
         .execute(pool)
         .await
         .unwrap();
-    id
+    sqlx::query_scalar("SELECT id FROM api_keys WHERE token_hash=?")
+        .bind(token_hash)
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 /// A signed-in session with a closed admin window can revoke only its confirmed target.
@@ -53,7 +57,7 @@ async fn browser_key_revocation_needs_the_name_and_a_live_session() {
         NOW + 7200,
     )
     .await;
-    insert_key(
+    let expired = insert_key(
         &f.auth.pool,
         "expired",
         &f.user,
@@ -73,11 +77,25 @@ async fn browser_key_revocation_needs_the_name_and_a_live_session() {
     let (status, _, list) = http_post_json_with_cookie(&app, "api-list", json!({}), &cookie).await;
     assert_eq!(status, StatusCode::OK);
     let keys = list["keys"].as_array().unwrap();
-    assert_eq!(keys.len(), 2);
-    assert!(
-        keys.iter()
-            .all(|key| key["device"] == "runner" && key["expires_at"] == NOW + 3600)
+    assert_eq!(keys.len(), 3);
+    assert_eq!(
+        keys.iter().filter(|key| key["state"] == "active").count(),
+        2
     );
+    assert_eq!(keys.iter().filter(|key| key["state"] == "ended").count(), 1);
+    assert!(keys.iter().all(|key| key["name"] == key["device"]));
+    let ended = keys.iter().find(|key| key["id"] == expired).unwrap();
+    assert_eq!(ended["reason"], "expired");
+    assert_eq!(ended["ended_at"], NOW - 1);
+    assert_eq!(ended["ended_by"], "system");
+    let expired_hash = hash("expired");
+    let expired_verifier_remains: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_keys WHERE token_hash=?)")
+            .bind(expired_hash)
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert!(!expired_verifier_remains);
     let preview = async || {
         let (status, _, result) = http_post_json_with_cookie(
             &app,
@@ -140,10 +158,28 @@ async fn browser_key_revocation_needs_the_name_and_a_live_session() {
             .await
             .is_err()
     );
-    assert_eq!(
-        f.auth.api_list(&f.session, NOW).await.unwrap()[0]["id"],
-        other
+    let listed = f.auth.api_list(&f.session, NOW).await.unwrap();
+    let listed = listed.as_array().unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|key| key["id"] == other && key["state"] == "active")
     );
+    assert!(
+        listed
+            .iter()
+            .any(|key| key["id"] == id && key["reason"] == "revoked")
+    );
+    let revoked = listed.iter().find(|key| key["id"] == id).unwrap();
+    assert_eq!(revoked["ended_at"], NOW);
+    assert_eq!(revoked["ended_by"], f.user);
+    let target_hash_remains: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_keys WHERE token_hash=?)")
+            .bind(hash("target-a"))
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert!(!target_hash_remains);
     let success: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM mesh_audit WHERE action='keys.revoke' AND resource=?",
     )
@@ -154,9 +190,9 @@ async fn browser_key_revocation_needs_the_name_and_a_live_session() {
     assert_eq!(success, 1);
 }
 
-/// A closed inactivity window cannot undo a confirmed revoke after the policy increases.
+/// A key past the inactivity deadline expires and stays ended after the policy increases.
 #[tokio::test]
-async fn confirmed_revoke_tombstones_a_policy_inactive_key() {
+async fn policy_inactive_key_ends_without_revocation_and_cannot_be_resurrected() {
     let f = fixture().await;
     let id = insert_key(
         &f.auth.pool,
@@ -168,7 +204,7 @@ async fn confirmed_revoke_tombstones_a_policy_inactive_key() {
         NOW + 3600,
     )
     .await;
-    sqlx::query("UPDATE api_keys SET renewed_at=? WHERE token_hash=?")
+    sqlx::query("UPDATE api_keys SET renewed_at=? WHERE id=?")
         .bind(NOW - 3 * 86400)
         .bind(&id)
         .execute(&f.auth.pool)
@@ -186,7 +222,7 @@ async fn confirmed_revoke_tombstones_a_policy_inactive_key() {
             .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(review["active"], false);
-    assert_eq!(review["revocable"], true);
+    assert_eq!(review["revocable"], false);
     let (status, _, result) = http_post_json_with_cookie(
         &app,
         "api-revoke",
@@ -195,7 +231,14 @@ async fn confirmed_revoke_tombstones_a_policy_inactive_key() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(result["revoked"], true);
+    assert_eq!(result["revoked"], false);
+    let ended: (String, String) =
+        sqlx::query_as("SELECT reason,ended_by FROM api_key_ended WHERE id=?")
+            .bind(&id)
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert_eq!(ended, ("expired".into(), "system".into()));
     sqlx::query("UPDATE server_settings SET api_key_lifetime_days=365")
         .execute(&f.auth.pool)
         .await
@@ -208,7 +251,7 @@ async fn confirmed_revoke_tombstones_a_policy_inactive_key() {
     );
 }
 
-/// Keep a newly revoked key's retry receipt for 90 days, even when its old deadline lapsed earlier.
+/// Keep new ended metadata for 90 days even when the key's old deadline lapsed earlier.
 #[cfg(feature = "remote")]
 #[tokio::test]
 async fn recent_revocation_survives_pruning_of_the_original_expiry() {
@@ -223,7 +266,7 @@ async fn recent_revocation_survives_pruning_of_the_original_expiry() {
         NOW + 3600,
     )
     .await;
-    sqlx::query("UPDATE api_keys SET expires_at=? WHERE token_hash=?")
+    sqlx::query("UPDATE api_keys SET expires_at=? WHERE id=?")
         .bind(NOW - 91 * 86_400)
         .bind(&id)
         .execute(&f.auth.pool)
@@ -253,9 +296,97 @@ async fn recent_revocation_survives_pruning_of_the_original_expiry() {
         .unwrap();
     assert_eq!(retry["revoked"], false);
     let (stamp, count): (i64, i64) = sqlx::query_as(
-        "SELECT expires_at,(SELECT count(*) FROM mesh_audit WHERE action='keys.revoke' AND resource=?) FROM api_keys WHERE token_hash=?",
+        "SELECT ended_at,(SELECT count(*) FROM mesh_audit WHERE action='keys.revoke' AND resource=?) FROM api_key_ended WHERE id=?",
     ).bind(&id).bind(&id).fetch_one(&f.auth.pool).await.unwrap();
     assert_eq!((stamp, count), (NOW, 1));
+}
+
+/// Keep ended metadata for the same 90 days as its audit record, then remove it.
+#[tokio::test]
+async fn ended_key_metadata_uses_the_audit_retention_window() {
+    let f = fixture().await;
+    let old = insert_key(
+        &f.auth.pool,
+        "old-ended-key",
+        &f.user,
+        "old",
+        &["status:read"],
+        NOW,
+        NOW + 3600,
+    )
+    .await;
+    let recent = insert_key(
+        &f.auth.pool,
+        "recent-ended-key",
+        &f.user,
+        "recent",
+        &["status:read"],
+        NOW,
+        NOW + 3600,
+    )
+    .await;
+    revoke_fixture_key(&f.auth, &f.session, &old, NOW).await;
+    revoke_fixture_key(&f.auth, &f.session, &recent, NOW).await;
+    sqlx::query("UPDATE api_key_ended SET ended_at=? WHERE id=?")
+        .bind(NOW - 91 * 86_400)
+        .bind(&old)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE api_key_ended SET ended_at=? WHERE id=?")
+        .bind(NOW - 89 * 86_400)
+        .bind(&recent)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+
+    *f.auth.key_prune.anchor.lock().unwrap() = KeyPrune::anchored(NOW, Instant::now())
+        .anchor
+        .into_inner()
+        .unwrap();
+    f.auth.prune_key_activity(NOW, usize::MAX).await.unwrap();
+    let retained: Vec<String> = sqlx::query_scalar("SELECT id FROM api_key_ended ORDER BY id")
+        .fetch_all(&f.auth.pool)
+        .await
+        .unwrap();
+    assert_eq!(retained, [recent]);
+}
+
+/// A future key deadline does not use the future value to expire retained end metadata.
+#[tokio::test]
+async fn a_future_key_clock_does_not_drop_recent_end_metadata() {
+    let f = fixture().await;
+    *f.auth.key_prune.anchor.lock().unwrap() = KeyPrune::anchored(NOW, Instant::now())
+        .anchor
+        .into_inner()
+        .unwrap();
+    let id = insert_key(
+        &f.auth.pool,
+        "future-clock-expired-key",
+        &f.user,
+        "future",
+        &["status:read"],
+        NOW,
+        NOW + 3600,
+    )
+    .await;
+    let terminal_now = NOW + 200 * 86_400;
+    let retention_now = f.auth.trusted_key_retention_time(terminal_now);
+    let mut tx = infraternal_plugin_api::storage::begin_immediate(&f.auth.pool)
+        .await
+        .unwrap();
+    super::super::keys::archive_terminal_keys(&mut tx, &f.user, terminal_now, retention_now)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let ended: (String, i64) =
+        sqlx::query_as("SELECT reason,ended_at FROM api_key_ended WHERE id=?")
+            .bind(&id)
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert_eq!(ended, ("expired".into(), NOW + 3600));
 }
 
 /// The persisted high-water mark applies to key activity and leaves the browser session live.
@@ -278,7 +409,12 @@ async fn future_api_key_clock_does_not_expire_a_live_browser_session() {
         .await
         .unwrap();
     assert!(f.auth.session(&f.session, NOW).await.is_ok());
-    assert_eq!(f.auth.api_list(&f.session, NOW).await.unwrap(), json!([]));
+    let listed = f.auth.api_list(&f.session, NOW).await.unwrap();
+    let listed = listed.as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["id"], id);
+    assert_eq!(listed[0]["state"], "ended");
+    assert_eq!(listed[0]["reason"], "expired");
     let review = f
         .auth
         .api_revoke(&f.session, &id, true, None, NOW)
@@ -286,20 +422,21 @@ async fn future_api_key_clock_does_not_expire_a_live_browser_session() {
         .unwrap()
         .unwrap();
     assert_eq!(review["active"], false);
-    assert_eq!(review["revocable"], true);
+    assert_eq!(review["revocable"], false);
     let outcome = f
         .auth
         .api_revoke(&f.session, &id, false, review["review_token"].as_str(), NOW)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(outcome["revoked"], true);
-    let audit_time: i64 =
-        sqlx::query_scalar("SELECT occurred_at FROM mesh_audit WHERE action='keys.revoke'")
+    assert_eq!(outcome["revoked"], false);
+    let hash_remains: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_keys WHERE token_hash=?)")
+            .bind(hash("clock-fixture"))
             .fetch_one(&f.auth.pool)
             .await
             .unwrap();
-    assert_eq!(audit_time, NOW);
+    assert!(!hash_remains);
 }
 
 /// A caller clock that runs behind never revives an expired session or key.
@@ -316,7 +453,7 @@ async fn a_clock_moved_back_never_extends_a_session_or_key() {
         NOW + 3600,
     )
     .await;
-    sqlx::query("UPDATE api_keys SET expires_at=? WHERE token_hash=?")
+    sqlx::query("UPDATE api_keys SET expires_at=? WHERE id=?")
         .bind(NOW - 10)
         .bind(&lapsed)
         .execute(&f.auth.pool)
@@ -328,10 +465,11 @@ async fn a_clock_moved_back_never_extends_a_session_or_key() {
         .await
         .unwrap();
     // The caller's clock is a day behind: the persisted high-water mark still wins for keys.
-    assert_eq!(
-        f.auth.api_list(&f.session, NOW - 86_400).await.unwrap(),
-        json!([])
-    );
+    let listed = f.auth.api_list(&f.session, NOW - 86_400).await.unwrap();
+    let listed = listed.as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["id"], lapsed);
+    assert_eq!(listed[0]["state"], "ended");
     // A session whose expiry is already behind the real clock stays refused for an earlier `now`.
     sqlx::query("UPDATE sessions SET expires=?")
         .bind(1_000_000_000_i64)
@@ -454,7 +592,7 @@ async fn a_key_seen_expired_never_reappears_and_reads_do_not_write() {
         NOW + 90_000,
     )
     .await;
-    sqlx::query("UPDATE api_keys SET expires_at=? WHERE token_hash=?")
+    sqlx::query("UPDATE api_keys SET expires_at=? WHERE id=?")
         .bind(NOW + 90_000)
         .bind(&other)
         .execute(&f.auth.pool)
@@ -482,11 +620,23 @@ async fn a_key_seen_expired_never_reappears_and_reads_do_not_write() {
     assert_eq!(stored().await, NOW, "a review must not write the key floor");
     // The list writes its once-a-minute receipt, and the floor goes with that write.
     let listed = f.auth.api_list(&f.session, NOW + 7200).await.unwrap();
-    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let listed = listed.as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(
+        listed
+            .iter()
+            .any(|key| key["id"] == id && key["state"] == "ended")
+    );
     assert_eq!(stored().await, NOW + 7200);
     // The clock returns to the earlier time: the expired key is not active again.
     let listed = f.auth.api_list(&f.session, NOW).await.unwrap();
-    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let listed = listed.as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(
+        listed
+            .iter()
+            .any(|key| key["id"] == id && key["state"] == "ended")
+    );
     let review = f
         .auth
         .api_revoke(&f.session, &id, true, None, NOW)
@@ -973,9 +1123,11 @@ async fn key_inventory_pages_filter_retained_rows_and_prune_old_activity() {
     sqlx::query(
         r#"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
          INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead)
-         SELECT printf('fixture-%05d',i),?,'runner','["status:read"]',?,?,i<=9900 FROM n"#,
+         SELECT printf('fixture-%05d',i),?,'runner','["status:read"]',?,
+                CASE WHEN i<=9900 THEN ?-91*86400 ELSE ? END,i<=9900 FROM n"#,
     )
     .bind(&f.user)
+    .bind(NOW)
     .bind(NOW)
     .bind(NOW + 3600)
     .execute(&f.auth.pool)
@@ -1102,11 +1254,22 @@ async fn bearer_key_review_binds_actor_and_target_and_revocation_closes_authorit
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = call("reader", "keys.revoke", json!({"id":writer,"dry_run":true})).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let credential_shaped_id = "A".repeat(43);
-    for id in [&foreign, &credential_shaped_id] {
+    let unknown_public_id = "a".repeat(64);
+    for id in [&foreign, &unknown_public_id] {
         let (status, _) = call("writer", "keys.revoke", json!({"id":id,"dry_run":true})).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
+    let old_hash_shaped_id = "A".repeat(43);
+    assert_eq!(
+        call(
+            "writer",
+            "keys.revoke",
+            json!({"id":old_hash_shaped_id,"dry_run":true}),
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
     let (status, _) = call(
         "writer",
         "keys.revoke",

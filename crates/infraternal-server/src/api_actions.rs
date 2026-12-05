@@ -93,7 +93,7 @@ const PENDING_AUDIT_SECONDS: i64 = 3600;
 /// Retention runs at most this often, piggybacked on an audit write; there is no idle task.
 const PRUNE_INTERVAL_SECONDS: i64 = 3600;
 
-/// Apply the audit retention bound, expire never-finished rows, and drop long-dead keys.
+/// Apply the audit retention bound, expire never-finished rows, and drop old key records.
 pub(crate) async fn prune_audit(pool: &SqlitePool, now: i64) -> Result<(), sqlx::Error> {
     let cutoff = now.saturating_sub(AUDIT_RETENTION_SECONDS);
     let mut tx = infraternal_plugin_api::storage::begin_immediate(pool).await?;
@@ -115,8 +115,7 @@ pub(crate) async fn prune_audit(pool: &SqlitePool, now: i64) -> Result<(), sqlx:
         .bind(READ_AUDIT_MAX_ROWS)
         .execute(&mut *tx)
         .await?;
-    // A dead key's `expires_at` is its expiry or revocation time. Past the audit bound no
-    // row names it any more, and a later call with it is simply an unknown bearer.
+    // Legacy dead rows hold their revocation time in `expires_at`; old hashes can now go.
     sqlx::query("DELETE FROM api_keys WHERE dead=1 AND expires_at<?")
         .bind(cutoff)
         .execute(&mut *tx)

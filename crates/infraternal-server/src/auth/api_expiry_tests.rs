@@ -63,6 +63,41 @@ async fn api_key_expiry_boundary_and_unknown_have_the_same_error() {
     assert!(f.auth.api_authorize(&expired, "hosts:read").await.is_err());
 }
 
+/// Expiry first observed through a bearer call archives display facts and drops its verifier.
+#[tokio::test]
+async fn an_expired_bearer_keeps_only_its_ended_record() {
+    let f = fixture().await;
+    let key = key(&f).await;
+    let verifier = hash(&key);
+    let deadline = expiry(&f.auth, &key).await;
+    f.auth.set_test_http_time(deadline);
+
+    assert!(matches!(
+        f.auth.api_authorize(&key, "hosts:read").await,
+        Err(Error::Denied)
+    ));
+    let verifier_remains: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_keys WHERE token_hash=?)")
+            .bind(&verifier)
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert!(!verifier_remains);
+    let ended: (String, String, i64) =
+        sqlx::query_as("SELECT reason,ended_by,ended_at FROM api_key_ended WHERE name='cli'")
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert_eq!(ended, ("expired".into(), "system".into(), deadline));
+
+    // Keep the browser session's test clock at fixture time while reading the ended key.
+    let listed = f.auth.api_list(&f.session, NOW).await.unwrap();
+    let listed = listed.as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["state"], "ended");
+    assert_eq!(listed[0]["reason"], "expired");
+}
+
 #[tokio::test]
 async fn api_key_use_slides_expiry_only_once_per_hour() {
     let f = fixture().await;
