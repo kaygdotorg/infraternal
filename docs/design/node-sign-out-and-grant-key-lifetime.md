@@ -1,13 +1,13 @@
 # Sign-out on direct connections, and how long a grant key lives (design note)
 
-**Job:** J1527 · **Issue:** #580 · **Status:** design note for the owner. Part 1
-is a report: the certificate stays at 7 days. Part 2 is built provisionally
+**Jobs:** J1527 and J1812 · **Issue:** #580 · **Status:** the owner chose
+24 hours for the certificate on 2026-12-05. Part 2 is built provisionally
 (contract §7). It answers two review points of J1565 on
 `contracts/node-service.md`.
 
-## Part 1. A shorter grant key (report, no build)
+## Part 1. The 24-hour grant key
 
-### What the window is today
+### The previous window
 
 A grant key certificate is valid 7 days from `notBefore`, which is set up to one
 day early (clock differences), and it is renewed at half life (3.5 days of a 7 day certificate; in practice about 3 days after issue, because the
@@ -23,38 +23,30 @@ is the part a locked CA (D168) does not protect.
 
 ### A 24 hour certificate, renewed at half life (12 h)
 
-| What | 7 days (today) | 24 hours, renewal at 12 h |
+| What | Previous 7 days | 24 hours, renewal at about 12 h |
 |---|---|---|
 | Window after a theft | normally 6 days, 7 at most | up to 24 h, minus the backdate it keeps |
-| New direct sessions while the CA stays locked | about 3 days after the last renewal under the ordinary backdate (3.5 at most) | up to 12 h |
-| Admitted connections when the coordinator is away | unchanged: expiry limits admission only | unchanged |
-| Node code and wire format | none | none: the node already checks the embedded certificate at admission time |
-| Renewal work | one Ed25519 signature every 3.5 days | one every 12 h; negligible |
+| Time left to sign if the CA locks at a typical scheduled rotation | 3 days | 11 h 59 min |
+| Admitted connections when the coordinator is away | End by the signing certificate's deadline unless renewed | Same rule, with the shorter certificate deadline |
+| Renewal work | One key and durable certificate publication about every 3 days | One about every 12 h |
 
-The backdate must be computed from the lifetime. With 24 hours of validity and
-the present 24 hour backdate, `notAfter` would equal the issue time and the key
-would be expired at once. A 24 hour key needs a short backdate (the clock
-difference the nodes allow, 60 seconds, plus a margin), and then the window
-after a theft is about 24 hours.
+The new certificate includes a two-minute backdate. That covers one minute
+of node clock skew and leaves one minute of margin. The previous one-day backdate would
+have used the entire 24-hour validity window.
 
-The cost is the second row. When the server restarts and nobody unlocks the CA
-for more than 12 hours, `session.permit` has no valid key, and clients use the
-server path, which needs no grant key. Nothing that works stops: an admitted
-connection keeps running, and a client holding a current permission (at most 15
-minutes) still gets in. What stops is only the start of **new** direct sessions
-in that gap. That fits D416: the direct path is an addition, and the server path
-remains the fallback.
+If the CA stays locked or the coordinator cannot write the new certificate,
+the last published certificate serves until expiry. Then `session.permit`
+cannot sign, and clients can use the server path. Direct connections that
+receive no fresh renewal end at their existing deadline. D434 keeps the
+direct path disabled in shipping builds.
 
 The signer already caps a permission at the certificate's `notAfter`, so a
 permission never outlives the key that signed it.
 
-**Decision taken for now (J1590): keep 7 days.** The CA may stay locked for
-longer than 12 hours, and the gap then stops new direct sessions. The contract
-states the real window. **Recommendation to the owner:** a shorter certificate
-is the control for the theft window; if the owner wants it, take 24 hours with
-a backdate of two minutes and renewal at 12 hours. A revocation list is not an
-option: a node that cannot reach the coordinator could never learn of it, and a
-list that is only sometimes current is not a control.
+On the previous window, a private Build01 fixture measured 100 durable
+certificate renewals at 2.93 ms median and 3.56 ms p95. Local session renewal
+signing and verification took 0.37 ms median and 0.55 ms p95. These are
+test-build timings for local work. See #580 for the fixture and receipts.
 
 ## Part 2. Sign-out ends direct connections (smallest design)
 

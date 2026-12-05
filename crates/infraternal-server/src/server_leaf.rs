@@ -41,9 +41,9 @@
 //!
 //! The coordinator's **grant key** (D416, contracts/node-service.md §1) is the
 //! third leaf kept this way, in `active/grant-key.pem`: an Ed25519 leaf that
-//! signs node permissions, valid [`GRANT_LIFETIME`] and renewed at half-life
-//! while the CA is unlocked. It sits on disk for the same reason the leg-B key
-//! does: a locked CA must not stop what already works.
+//! signs node permissions. It lasts [`GRANT_LIFETIME`] with a short backdate
+//! and renews at half-life while the CA is unlocked. The retained key can
+//! still sign after a locked restart, up to its certificate's expiry.
 use crate::{
     ca::{CaError, CaKeySource, CaMaterial, CertificateAuthority},
     remote_startup::{private_directory, private_file},
@@ -85,10 +85,11 @@ const RELAY_FILE: &str = "relay-leaf.pem";
 pub(crate) const RELAY_LIFETIME: i64 = 7 * 86_400;
 /// The grant key file, beside the leg-B leaf in the CA's `active` directory.
 const GRANT_FILE: &str = "grant-key.pem";
-/// How long one grant key certificate is valid: 7 days from `notBefore`, renewed
-/// at half of it, the host leaf rule (D416, D168). A restart of a locked server
-/// leaves at least 3 days of permissions.
-pub(crate) const GRANT_LIFETIME: i64 = 7 * 86_400;
+/// How long one node-session signing certificate is valid from `notBefore` (#580).
+const GRANT_LIFETIME: i64 = 86_400;
+/// Cover the permission's one-minute skew allowance with a minute to spare.
+/// The shared one-day backdate would consume this certificate's whole lifetime.
+const GRANT_BACKDATE: i64 = 120;
 /// Certificate file written by servers bootstrapped before #559.
 const LEGACY_CERTIFICATE: &str = "remote.pem";
 /// Key file written by servers bootstrapped before #559.
@@ -140,7 +141,7 @@ fn issue_leaf(
     previous: Option<&X509>,
     now: i64,
 ) -> Result<Identity, CaError> {
-    let mut start = now.checked_sub(BACKDATE).ok_or(CaError)?.max(0);
+    let mut start = now.checked_sub(kind.backdate()).ok_or(CaError)?.max(0);
     if let Some(previous) = previous {
         let after = seconds(previous.not_before())?
             .checked_add(1)
@@ -171,12 +172,18 @@ fn issue_leaf(
     Ok(Identity { certificate, key })
 }
 
-/// When `leaf` should be replaced: half-way through its life, counted from
-/// the time it was issued (`notBefore + BACKDATE`).
+/// Estimate when the leaf was issued, using its kind's usual backdate.
+/// A later issuer or preceding leaf can raise `notBefore` and this estimate.
+fn issued_at(leaf: &X509, kind: Kind) -> Result<i64, CaError> {
+    Ok(seconds(leaf.not_before())?.saturating_add(kind.backdate()))
+}
+
+/// When `leaf` should be replaced: half-way from its estimated issue time
+/// to expiry. Use the grant key's shorter backdate to leave time for retries.
 /// # Errors
 /// Refuses unreadable validity times.
-pub(crate) fn renew_at(leaf: &X509) -> Result<i64, CaError> {
-    let issued = seconds(leaf.not_before())?.saturating_add(BACKDATE);
+fn renew_at(leaf: &X509, kind: Kind) -> Result<i64, CaError> {
+    let issued = issued_at(leaf, kind)?;
     let end = seconds(leaf.not_after())?;
     Ok(issued.saturating_add(end.saturating_sub(issued) / 2))
 }
@@ -350,6 +357,16 @@ pub(crate) enum Kind {
     Grant,
 }
 
+impl Kind {
+    /// Clock allowance counted inside this certificate's validity window.
+    const fn backdate(self) -> i64 {
+        match self {
+            Self::LegB | Self::Relay(_) => BACKDATE,
+            Self::Grant => GRANT_BACKDATE,
+        }
+    }
+}
+
 /// What the rotation task needs besides the listeners: the signer and where
 /// and for which name the leaf lives.
 #[derive(Clone)]
@@ -400,9 +417,8 @@ pub(crate) async fn run(
         let Ok(now) = crate::runtime::unix_seconds() else {
             return;
         };
-        let issued = seconds(current.not_before())
-            .map_or(i64::MIN, |not_before| not_before.saturating_add(BACKDATE));
-        let due = !renew_at(&current).is_ok_and(|at| now < at);
+        let issued = issued_at(&current, rotation.kind).unwrap_or(i64::MIN);
+        let due = !renew_at(&current, rotation.kind).is_ok_and(|at| now < at);
         let mut wait = None;
         if due || (unlocked_now && now.saturating_sub(issued) >= FRESH) {
             match rotate(&rotation, &current, now, &serve).await {
@@ -412,7 +428,7 @@ pub(crate) async fn run(
         }
         unlocked_now = false;
         let wait = wait.unwrap_or_else(|| {
-            let at = renew_at(&current).unwrap_or(now);
+            let at = renew_at(&current, rotation.kind).unwrap_or(now);
             Duration::from_secs(u64::try_from(at.saturating_sub(now)).unwrap_or(0))
                 .clamp(Duration::from_secs(1), LONGEST_SLEEP)
         });

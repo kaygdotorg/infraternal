@@ -38,19 +38,17 @@ Words: the **grant key** signs. A **permission** is the signed statement. A
   extended key usage `1.3.6.1.5.5.7.3.36` (document signing, RFC 9336) and
   nothing else, and exactly one subject alternative name:
   `URI:urn:infraternal:grant-key`.
-- Valid 7 days from `notBefore`, which is set up to one day early for clock
-  differences. The coordinator issues a new one at half life, and on every CA
-  unlock. It never signs a certificate while the CA is locked. So `notAfter` is
-  normally 6 days after issue and never more than 7 days after it: the
-  backdate is shortened where the issuing certificate or the previous grant
-  key starts later than a day ago. A stolen grant key therefore signs for up to
-  6 days normally, 7 days at most, plus the node's 60 seconds of clock
-  difference. There is no revocation list. A shorter certificate (24 hours)
-  was weighed and not chosen: the CA may stay locked for longer than 12 hours
-  after a server restart, and then no new direct session could start; see
-  `docs/design/node-sign-out-and-grant-key-lifetime.md`.
-- The coordinator keeps the key in a private file (mode 0600), so a locked CA
-  (D168) does not stop new permissions. A restart leaves at least 3 days.
+- Valid for up to 24 hours from `notBefore` (owner, 2026-12-05, #580).
+  The coordinator backdates it by up to two minutes so a slow node can
+  accept it at issue. The issuing CA's expiry can shorten it. The coordinator
+  renews it halfway from issue to expiry and on CA unlock if the key is due
+  or old enough to replace. It signs a replacement only while the CA is
+  unlocked and serves it only after the file is durable.
+- The coordinator keeps the key in a private file (mode 0600). If the CA
+  stays locked or the file cannot be replaced, the last published key can
+  sign until its certificate expires. At expiry, new direct permits and
+  renewals stop until a replacement is published. An open direct connection
+  without a newer renewal reaches its signed deadline (section 7).
 - No other certificate the CA signs carries this name. A node accepts a
   permission only from an Ed25519 certificate whose one name is this. Host,
   server and relay certificates never have it. The extended key usage keeps the
