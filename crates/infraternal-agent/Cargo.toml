@@ -18,7 +18,7 @@ remote = ["infraternal-plugin-api/native-wire", "infraternal-plugin-api/tls-root
 default = ["plugin-host-facts"]
 plugin-host-facts = ["dep:infraternal-plugin-host-facts"]
 
-mesh = ["dep:infraternal-plugin-mesh", "infraternal-plugin-mesh/mesh-dns"]
+mesh = ["dep:infraternal-plugin-mesh", "infraternal-plugin-mesh/mesh-dns", "infraternal-plugin-api/native-wire"]
 proxy = ["dep:infraternal-plugin-proxy", "dep:tracing"]
 credential-proxy = ["infraternal-plugin-mesh?/credential-proxy"]
 

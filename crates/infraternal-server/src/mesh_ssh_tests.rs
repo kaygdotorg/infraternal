@@ -270,6 +270,23 @@ async fn only_the_owner_changes_settings() {
     assert!(!plugin.enabled("00000000-0000-0000-0000-000000000001").await);
 }
 
+/// Read the selector's impact as the same browser session that will remove it.
+async fn login_removal_input(plugin: &MeshSshPlugin, id: &Value) -> Value {
+    let mesh = infraternal_plugin_mesh::api::MeshService::new(plugin.pool.clone())
+        .with_review_session("kayg-token".into());
+    let preview = mesh
+        .execute(
+            "kayg",
+            "mesh.rule.preview",
+            &serde_json::to_vec(&json!({"change":{"operation":"login_remove","id":id}})).unwrap(),
+            0,
+        )
+        .await
+        .unwrap();
+    assert!(preview["review"].is_string());
+    json!({"id":id,"review":preview["review"]})
+}
+
 /// Rules are listed added and removed.
 #[tokio::test]
 async fn rules_are_listed_added_and_removed() {
@@ -311,7 +328,7 @@ async fn rules_are_listed_added_and_removed() {
             "kayg-token",
             &AdminWindow::default(),
             "mesh-ssh.login-rule-remove",
-            serde_json::to_vec(&json!({ "id": added["id"] }))
+            serde_json::to_vec(&login_removal_input(&plugin, &added["id"]).await)
                 .unwrap()
                 .as_slice(),
         )
@@ -546,12 +563,15 @@ async fn every_setting_change_is_audited_with_its_content() {
             json!({"host":"server","enabled":true}),
         ),
         ("mesh-ssh.set", json!({"host":"server","enabled":true})),
-        ("mesh-ssh.login-rule-remove", json!({"id":id})),
-        // Nothing left to remove, and a rule the schema refuses: neither changes anything.
-        ("mesh-ssh.login-rule-remove", json!({"id":id})),
     ] {
         call(action, input).await.unwrap();
     }
+    let reviewed = login_removal_input(&plugin, &id).await;
+    call("mesh-ssh.login-rule-remove", reviewed.clone())
+        .await
+        .unwrap();
+    // A used receipt cannot authorize another removal or generate a second audit.
+    assert!(call("mesh-ssh.login-rule-remove", reviewed).await.is_err());
     assert!(
         call(
             "mesh-ssh.login-rule-add",
@@ -680,15 +700,14 @@ async fn removing_a_login_rule_ends_the_direct_sessions_it_allowed() {
         })
     });
     let task = tokio::spawn(ends.clone().run(send, grant_reader(plugin.pool.clone())));
+    let input = login_removal_input(&plugin, &added["id"]).await;
     plugin
         .call(
             "kayg",
             "kayg-token",
             &AdminWindow::default(),
             "mesh-ssh.login-rule-remove",
-            serde_json::to_vec(&json!({ "id": added["id"] }))
-                .unwrap()
-                .as_slice(),
+            serde_json::to_vec(&input).unwrap().as_slice(),
         )
         .await
         .unwrap();

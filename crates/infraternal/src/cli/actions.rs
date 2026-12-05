@@ -345,6 +345,16 @@ fn status_action() -> ActionDefinition {
 fn hosted_server_actions() -> Vec<ActionDefinition> {
     vec![
         hosted_action(
+            infraternal_plugin_mesh::descriptor::RULE_EXPLAIN,
+            &["access", "explain"],
+            access_request_schema(),
+        ).with_cli_positionals(["request"]),
+        hosted_action(
+            infraternal_plugin_mesh::descriptor::RULE_PREVIEW,
+            &["access", "preview"],
+            access_request_schema(),
+        ).with_cli_positionals(["request"]),
+        hosted_action(
             infraternal_plugin_remote::inventory::LIST,
             &["hosts", "list"],
             JsonSchema::object(
@@ -695,6 +705,18 @@ fn key_commands() -> [ActionDefinition; 2] {
         )
         .with_cli_positionals(["id"]),
     ]
+}
+
+/// Accept the action's JSON selector or proposed change verbatim.
+#[cfg(all(feature = "remote", feature = "plugin-server"))]
+fn access_request_schema() -> JsonSchema {
+    JsonSchema::object(
+        [(
+            "request".to_owned(),
+            JsonSchema::string("The access action input as JSON."),
+        )],
+        ["request".to_owned()],
+    )
 }
 
 /// Describe commands that ask the browser to approve a People change.

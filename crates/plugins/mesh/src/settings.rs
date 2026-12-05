@@ -1,6 +1,7 @@
 //! Stored Mesh policy, reach preview and revision-checked fresh-passkey updates [28,211,216,429].
 use crate::{
     api::MeshApiError,
+    configuration::AccessPolicy,
     dataplane::DefaultPolicy,
     diagnostics::{storage_error, storage_sql_error},
     store::Store,
@@ -14,10 +15,12 @@ use sqlx::{Row, SqlitePool};
 struct Empty {}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+/// Input for one reviewed page of a starter replacement.
 struct Preview {
     default_policy: DefaultPolicy,
     #[serde(default)]
     cursor: Option<crate::api::MeshCursor>,
+    continuation: Option<String>,
 }
 /// Request body for changing the default policy, checked against the revision the person saw.
 #[derive(Deserialize)]
@@ -25,6 +28,7 @@ struct Preview {
 struct Set {
     default_policy: DefaultPolicy,
     expected_revision: i64,
+    review: Option<String>,
 }
 /// Request body for changing the rotation interval, checked against the settings revision the person saw.
 #[derive(Deserialize)]
@@ -48,10 +52,12 @@ pub enum Request {
     Preview {
         default_policy: DefaultPolicy,
         cursor: Option<crate::api::MeshCursor>,
+        continuation: Option<String>,
     },
     Set {
         default_policy: DefaultPolicy,
         expected_revision: i64,
+        review: Option<String>,
     },
     RotationGet,
     RotationIntervalSet {
@@ -73,16 +79,23 @@ pub fn parse_action(action: &str, input: &[u8]) -> Result<Request, MeshApiError>
             Ok(Request::Preview {
                 default_policy: input.default_policy,
                 cursor: input.cursor,
+                continuation: input.continuation,
             })
         }
         "mesh.default.set" => {
             let input: Set = parse(input)?;
-            if input.expected_revision < 0 {
+            if input.expected_revision < 0
+                || input
+                    .review
+                    .as_ref()
+                    .is_some_and(|review| review.len() > 36)
+            {
                 return Err(MeshApiError::InvalidInput);
             }
             Ok(Request::Set {
                 default_policy: input.default_policy,
                 expected_revision: input.expected_revision,
+                review: input.review,
             })
         }
         "mesh.rotation.get" => {
@@ -116,6 +129,7 @@ pub async fn execute(
     input: &[u8],
     now: i64,
     fresh: Option<(&str, &AdminWindow)>,
+    session: Option<&str>,
 ) -> Result<Value, MeshApiError> {
     let request = parse_action(action, input)?;
     let owner: bool = sqlx::query_scalar(
@@ -130,29 +144,44 @@ pub async fn execute(
     }
     match request {
         Request::Get => {
-            let default: Option<String> = sqlx::query_scalar::<_, Option<String>>(
-                "SELECT default_policy FROM mesh_dataplane WHERE singleton=1",
-            )
-            .fetch_optional(pool)
-            .await
-            .map_err(|error| storage_sql_error(error))?
-            .flatten();
-            let default = match default.as_deref() {
-                Some("allow") => DefaultPolicy::Allow,
-                Some("deny") => DefaultPolicy::Deny,
-                None => DefaultPolicy::default(),
-                _ => return Err(storage_error("stored default invalid")),
-            };
-            Ok(json!({"default_policy":default}))
+            let mut conn = pool.acquire().await.map_err(storage_sql_error)?;
+            let policy = mesh_policy(&mut conn).await?;
+            Ok(json!({"default_policy":policy.default}))
         }
         Request::Preview {
             default_policy,
             cursor,
-        } => store.preview_page(default_policy, cursor).await,
+            continuation,
+        } => {
+            preview_starter(
+                pool,
+                store,
+                actor,
+                session,
+                default_policy,
+                cursor,
+                continuation.as_deref(),
+            )
+            .await
+        }
         Request::Set {
             default_policy,
             expected_revision,
-        } => set_default(pool, actor, default_policy, expected_revision, now, fresh).await,
+            review,
+        } => {
+            set_default(
+                pool,
+                store,
+                actor,
+                default_policy,
+                expected_revision,
+                review.as_deref(),
+                now,
+                fresh,
+                session,
+            )
+            .await
+        }
         Request::RotationGet => get_rotation(pool, actor).await,
         Request::RotationIntervalSet {
             rotation_period_secs,
@@ -169,6 +198,90 @@ pub async fn execute(
             .await
         }
     }
+}
+
+/// Interpret the saved starter state consistently in reads, preview and enforcement.
+pub(crate) fn starter_policy(stored: Option<&str>) -> Result<DefaultPolicy, MeshApiError> {
+    match stored {
+        Some("allow") => Ok(DefaultPolicy::Allow),
+        Some("deny") => Ok(DefaultPolicy::Deny),
+        None => Ok(DefaultPolicy::default()),
+        _ => Err(storage_error("stored starter rule invalid")),
+    }
+}
+
+/// Read the evaluator and its default from the same snapshot.
+pub(crate) async fn mesh_policy(
+    conn: &mut sqlx::SqliteConnection,
+) -> Result<AccessPolicy, MeshApiError> {
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT default_policy FROM mesh_dataplane WHERE singleton=1")
+            .fetch_one(conn)
+            .await
+            .map_err(storage_sql_error)?;
+    Ok(AccessPolicy::new(starter_policy(stored.as_deref())?))
+}
+
+/// Resolve active ownership with indexed UUID joins. A missing or revoked
+/// record never lets a node borrow another person's starter access.
+pub(crate) async fn machine_owners(
+    conn: &mut sqlx::SqliteConnection,
+) -> Result<crate::configuration::MeshOwners, MeshApiError> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT n.id,u.id FROM mesh_nodes n
+         LEFT JOIN remote_hosts h ON h.id=unhex(n.dataplane_host,'-') AND h.revoked_at IS NULL
+         JOIN users u ON u.id=h.owner_id OR (n.dataplane_host='server' AND u.owner=1)
+         WHERE u.removed_at IS NULL",
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(storage_sql_error)?;
+    rows.into_iter()
+        .map(|(node, owner)| {
+            Ok((
+                crate::policy::model::NodeId(
+                    u64::try_from(node).map_err(|_| MeshApiError::Storage)?,
+                ),
+                owner,
+            ))
+        })
+        .collect()
+}
+
+/// Review the starter replacement under the same administrator check as the write.
+pub(crate) async fn preview_starter(
+    pool: &SqlitePool,
+    store: &Store,
+    actor: &str,
+    session: Option<&str>,
+    next: DefaultPolicy,
+    cursor: Option<crate::api::MeshCursor>,
+    continuation: Option<&str>,
+) -> Result<Value, MeshApiError> {
+    let mut tx = pool.begin().await.map_err(storage_sql_error)?;
+    crate::api::require_starter_admin(&mut tx, actor).await?;
+    let control = store.current_control_plane();
+    let mut reply = store.preview_starter(&mut tx, next, cursor).await?;
+    if store.current_control_plane() != control {
+        return Err(MeshApiError::Conflict);
+    }
+    let revision = reply["revision"].as_u64().ok_or(MeshApiError::Storage)?;
+    let subject = crate::review_receipt::Subject::Starter {
+        next,
+        revision,
+        control,
+    };
+    crate::review_receipt::attach_page_receipt(
+        &mut tx,
+        actor,
+        session,
+        subject,
+        cursor,
+        continuation,
+        &mut reply,
+    )
+    .await?;
+    Ok(reply)
 }
 
 /// The owner's view of key rotation: the interval and each node's support, last rotation and current phase.
@@ -326,28 +439,27 @@ async fn set_rotation_interval(
 
 // Keep the writer transaction and its two authority checks together. Preview
 // pins the same revision; a concurrent membership/policy edit forces a new preview.
-/// Set route defaults under a live administrator session.
+/// Replace the starter under the existing administrator proof.
 async fn set_default(
     pool: &SqlitePool,
+    store: &Store,
     actor: &str,
     default_policy: DefaultPolicy,
     expected_revision: i64,
+    review: Option<&str>,
     now: i64,
     fresh: Option<(&str, &AdminWindow)>,
+    session: Option<&str>,
 ) -> Result<Value, MeshApiError> {
     let mut tx = infraternal_plugin_api::storage::begin_immediate(pool)
         .await
         .map_err(|error| storage_sql_error(error))?;
     // Recheck after the writer wait, where rollback still fences authority.
-    let owner: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
-    )
-    .bind(actor)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|error| storage_sql_error(error))?;
-    if !owner {
-        return Err(MeshApiError::Denied);
+    crate::api::require_starter_admin(&mut tx, actor).await?;
+    if let Some(session) = session
+        && fresh.map(|(hash, _)| hash) != Some(session)
+    {
+        return Err(MeshApiError::FreshRequired);
     }
     if let Some((hash, window)) = fresh
         && !infraternal_plugin_api::fresh_session_tx(&mut tx, hash, actor, now, window.seconds())
@@ -372,13 +484,26 @@ async fn set_default(
     } else {
         "deny"
     };
-    sqlx::query("INSERT INTO mesh_dataplane(singleton,default_policy) VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET default_policy=excluded.default_policy").bind(value).execute(&mut *tx).await.map_err(|error| storage_sql_error(error))?;
+    sqlx::query("UPDATE mesh_dataplane SET default_policy=? WHERE singleton=1")
+        .bind(value)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| storage_sql_error(error))?;
     sqlx::query("UPDATE mesh_state SET revision=? WHERE singleton=1")
         .bind(next)
         .execute(&mut *tx)
         .await
         .map_err(|error| storage_sql_error(error))?;
-    sqlx::query("INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json) VALUES(?,'mesh.default.set','mesh',?,?,?)").bind(actor).bind(next).bind(now).bind(serde_json::to_string(&default_policy).map_err(|_| storage_error("default serialization failed"))?).execute(&mut *tx).await.map_err(|error| storage_sql_error(error))?;
+    sqlx::query("INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json) VALUES(?,'mesh.default.set','mesh',?,?,?)").bind(actor).bind(next).bind(now).bind(json!({"default_policy":default_policy}).to_string()).execute(&mut *tx).await.map_err(|error| storage_sql_error(error))?;
+    if let Some(session) = session {
+        let subject = crate::review_receipt::Subject::Starter {
+            next: default_policy,
+            revision: u64::try_from(revision).map_err(|_| MeshApiError::Storage)?,
+            control: store.current_control_plane(),
+        };
+        crate::review_receipt::verify(&mut tx, actor, session, review, &subject).await?;
+    }
+    // Use SQLite's live clock again as the last check before persistence.
     if let Some((hash, window)) = fresh
         && !infraternal_plugin_api::fresh_session_tx(&mut tx, hash, actor, now, window.seconds())
             .await
@@ -433,7 +558,8 @@ mod tests {
             ),
             Ok(Request::Set {
                 default_policy: DefaultPolicy::Deny,
-                expected_revision: 0
+                expected_revision: 0,
+                review: None,
             })
         );
         for input in [

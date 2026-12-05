@@ -162,6 +162,12 @@ fn acme_fixture(state: &Path) -> PathBuf {
     path
 }
 
+/// Reports the PID over the supervisor's log before replacing the shell with a stand-in process.
+#[cfg(target_os = "linux")]
+const PID_REPORTING_CHILD: &[u8] =
+    b"#!/bin/sh\nprintf 'child-pid=%s\\n' \"$$\"\nexec /bin/sleep 60\n";
+
+/// In a subprocess, report the fake child's PID and exit without running its supervisor's cleanup.
 #[cfg(target_os = "linux")]
 #[test]
 fn abrupt_parent_helper_exits() {
@@ -172,10 +178,7 @@ fn abrupt_parent_helper_exits() {
     let executable = root.join("fake-traefik");
     let config = root.join("traefik.toml");
     // The child may run as the proxy identity, so it reports through its own output.
-    fake_traefik(
-        &executable,
-        b"#!/bin/sh\nprintf 'child-pid=%s\\n' \"$$\"\nexec /bin/sleep 60\n",
-    );
+    fake_traefik(&executable, PID_REPORTING_CHILD);
     crate::config::write_proxy_config_atomic(&config, b"{}").expect("write config fixture");
     let pid_file = root.join("child.pid");
     let (reported, received) = std::sync::mpsc::channel();
@@ -1174,42 +1177,36 @@ fn public_service() -> PublishedService {
     }
 }
 
-// The rootful gate is shared with the Mesh firewall through the ingress publisher. A crash
-// clears it; the restarted child must reopen it for the public route it already serves,
-// without the controller publishing anything new.
+/// A child crash clears the Mesh firewall gate. Its replacement must reopen the gate
+/// for the applied route without a new publish from the controller.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_crash_restart_reopens_the_public_gate_for_applied_routes() {
     use crate::ingress::IngressPublisher;
     use infraternal_mesh::proxy_ports::MeshProxyIngress;
 
-    const MARK: &str = "4273";
     let root = std::env::temp_dir().join(format!("proxy-gate-restart-{}", uuid::Uuid::new_v4()));
     let (state, lock_directory) = supervisor_fixture(&root);
     let executable = root.join("fake-traefik");
-    fake_traefik(
-        &executable,
-        format!("#!/bin/sh\nexec /bin/sleep {MARK}\n").as_bytes(),
-    );
+    fake_traefik(&executable, PID_REPORTING_CHILD);
     let probe = generation_probe_server(state.join(DYNAMIC_CONFIG_FILENAME), false);
     let publisher = std::sync::Arc::new(IngressPublisher::default());
-    let applied: std::sync::Arc<std::sync::Mutex<Vec<MeshProxyIngress>>> =
-        std::sync::Arc::default();
-    let recorded = std::sync::Arc::clone(&applied);
+    let (applied, changes) = mpsc::sync_channel(8);
     publisher
         .set_observer(std::sync::Arc::new(move |ingress, _confirmed| {
-            recorded
-                .lock()
-                .map_err(|_| std::io::Error::other("ingress log"))?
-                .push(ingress);
-            Ok(())
+            applied.try_send(ingress).map_err(std::io::Error::other)
         }))
         .expect("observe ingress");
     let mut settings =
         generation_probe_settings(&root, &state, &lock_directory, executable, probe.address);
     settings.public_gate = Some(publisher.public_gate());
-    let supervisor = TraefikSupervisor::start(settings, std::sync::Arc::new(|_: String| {}))
-        .expect("start idle supervisor");
+    let (reported, pids) = mpsc::sync_channel(2);
+    let log = std::sync::Arc::new(move |line: String| {
+        if let Some(pid) = line.strip_prefix("child-pid=") {
+            let _ = reported.try_send(pid.to_owned());
+        }
+    });
+    let supervisor = TraefikSupervisor::start(settings, log).expect("start idle supervisor");
     supervisor
         .replace(vec![public_service()])
         .expect("start the child for a public route");
@@ -1217,56 +1214,47 @@ fn a_crash_restart_reopens_the_public_gate_for_applied_routes() {
         ingress.public_route_active && ingress.public_listener_pair.is_some()
     };
     let open_before = publisher.current().is_ok_and(|ingress| live(&ingress));
+    // The replace reply fences the initial updates. Observe only crash and
+    // restart updates below, and let the probe answer the restart immediately.
+    changes.try_iter().for_each(drop);
+    probe
+        .release_pending
+        .send(())
+        .expect("let the restart confirm its configuration");
 
-    // Crash the child the way an OOM kill would.
-    let own = std::process::id().to_string();
-    let child = std::fs::read_dir("/proc")
-        .expect("list processes")
-        .flatten()
-        .find(|entry| {
-            let path = entry.path();
-            std::fs::read(path.join("cmdline")).is_ok_and(|cmdline| {
-                cmdline
-                    .split(|byte| *byte == 0)
-                    .any(|argument| argument == MARK.as_bytes())
-            }) && std::fs::read_to_string(path.join("status")).is_ok_and(|status| {
-                status
-                    .lines()
-                    .any(|line| line.strip_prefix("PPid:").map(str::trim) == Some(own.as_str()))
-            })
-        })
-        .and_then(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
-        .expect("find the fake Traefik child");
+    // The health double can answer before the shell has run. Wait for the
+    // child's own PID before sending SIGKILL, the way an OOM kill would.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let child = pids
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .expect("fake Traefik child reports its PID")
+        .parse::<i32>()
+        .expect("fake Traefik child PID is numeric");
     nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(child),
         nix::sys::signal::Signal::SIGKILL,
     )
     .expect("crash the child");
 
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let reopened = loop {
-        let history = applied.lock().expect("ingress log").clone();
-        let cleared = history
-            .iter()
-            .position(|ingress| ingress.public_listener_pair.is_none());
-        if let Some(cleared) = cleared
-            && history[cleared..].iter().any(live)
-        {
-            break true;
+    let mut cleared = false;
+    let mut reopened = false;
+    let mut history = Vec::new();
+    while let Ok(ingress) = changes.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        reopened = cleared && live(&ingress);
+        cleared |= ingress.public_listener_pair.is_none();
+        history.push(ingress);
+        if reopened {
+            break;
         }
-        if Instant::now() >= deadline {
-            break false;
-        }
-        thread::sleep(Duration::from_millis(50));
-    };
+    }
     drop(supervisor);
     drop(probe);
     std::fs::remove_dir_all(root).expect("remove gate fixture");
     assert!(open_before, "a confirmed public route opens the gate");
     assert!(
         reopened,
-        "after a crash restart the gate must open again for the routes already applied: {:?}",
-        applied.lock().expect("ingress log")
+        "after a crash restart the gate must open again for the routes already applied: {history:?}"
     );
 }
 

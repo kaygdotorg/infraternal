@@ -93,11 +93,7 @@ pub struct Started {
 /// because it is the device peer whose address a walk moves.
 #[must_use]
 pub fn active_peer_key(peer: &Peer) -> PublicKey {
-    if peer.previous_active {
-        peer.previous_key.unwrap_or(peer.key)
-    } else {
-        peer.key
-    }
+    peer.active_key()
 }
 
 /// The peers that walk, by device key: of the peers the engine `installed`, those with network

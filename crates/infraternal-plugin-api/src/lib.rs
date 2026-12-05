@@ -970,6 +970,9 @@ pub trait AgentPlugin: Send {
     }
     /// Receive the host's actual authenticated transport status.
     fn set_server_link(&mut self, _link: &server_path::ServerLink) {}
+    /// A private notice from the authenticated coordinator. There is no reply.
+    #[cfg(feature = "native-wire")]
+    fn receive_relay_wake(&mut self, _wake: infraternal_protocol::RelayWake) {}
     /// Static action and settings metadata.
     fn descriptor(&self) -> &'static PluginDescriptor;
     /// Machine-only control actions are omitted from human API/MCP/CLI discovery.
@@ -1202,6 +1205,14 @@ impl PluginRegistry {
     pub fn set_server_link(&mut self, link: &server_path::ServerLink) {
         for plugin in &mut self.plugins {
             plugin.set_server_link(link);
+        }
+    }
+
+    /// Deliver only from the coordinator transport, outside public action dispatch.
+    #[cfg(feature = "native-wire")]
+    pub fn receive_relay_wake(&mut self, wake: infraternal_protocol::RelayWake) {
+        for plugin in &mut self.plugins {
+            plugin.receive_relay_wake(wake);
         }
     }
     /// Registers one plugin whose descriptor is internally consistent.

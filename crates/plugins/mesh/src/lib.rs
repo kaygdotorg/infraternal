@@ -50,6 +50,12 @@ pub mod netlink;
 #[cfg(all(feature = "agent", target_os = "linux"))]
 pub mod wireguard;
 
+/// Linux packet notifications used to start link checks on outbound traffic.
+#[cfg(all(feature = "relay", target_os = "linux"))]
+mod direct_activity;
+/// Authenticated tunnel echoes for the Linux direct-path monitor.
+#[cfg(all(feature = "relay", target_os = "linux"))]
+mod direct_monitor_echo;
 #[cfg(all(feature = "relay", target_os = "linux"))]
 pub mod seam;
 
@@ -62,6 +68,15 @@ pub mod connection_state;
 #[cfg(all(feature = "agent", target_os = "linux"))]
 pub mod proxy_access;
 
+/// Bounded exact port policies used by access reviews.
+#[cfg(feature = "server")]
+mod review_ports;
+/// Session-bound confirmation receipts for completed access reviews.
+#[cfg(feature = "server")]
+mod review_receipt;
+/// Reports the effective changes when the mesh-wide starter is replaced.
+#[cfg(feature = "server")]
+mod starter_preview;
 #[cfg(feature = "server")]
 pub mod store;
 
@@ -220,6 +235,9 @@ mod test_caller;
 
 #[cfg(feature = "server")]
 pub mod node_coordination;
+/// Forwards path recovery notices between authorized hosts.
+#[cfg(feature = "server")]
+mod wake_coordinator;
 
 /// The coordinator's durable `WireGuard` key rotation driver (D166, #285).
 #[cfg(feature = "server")]

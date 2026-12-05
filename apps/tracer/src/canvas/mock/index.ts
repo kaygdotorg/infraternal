@@ -393,6 +393,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
     setCanvasLock: (on: boolean) => cx.nav.setCanvasLock(on),
     /** The fake Mesh server and what the Mesh view has on screen (specs drive and read these). */
     mesh: {
+      measureRemovalDialog: async () => (await import("./measure-removal-dialog")).measureRemovalDialog(mesh.server),
       server: () => mesh.server,
       status: () => mesh.status(),
       pins: () => mesh.pins(),

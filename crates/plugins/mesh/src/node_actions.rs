@@ -158,7 +158,7 @@ pub struct MeshNodePlugin {
     proxy_containment: Option<ProxyContainmentProbe>,
     /// The relay role and relay paths (D402); enabled on Linux and macOS nodes built with relays.
     #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
-    relays: Option<relays::RelayManager>,
+    relays: Option<Arc<relays::RelayManager>>,
     /// The assigned credential proxy, withdrawn when mesh or control authority ends.
     #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
     credential_proxy: Option<infraternal_plugin_secrets::proxy_node::NodeProxy>,
@@ -225,16 +225,32 @@ fn plugin_action_message(error: PluginError, fallback: &'static str) -> &'static
     }
 }
 
-/// Starts saved Linux relay intent only after refreshing DNS for the active node.
+/// Serialises relay tests that change the process-wide protected DNS list.
+#[cfg(all(
+    test,
+    feature = "mesh-dns",
+    feature = "relay",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(super) static RELAY_DNS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Make the saved list available before the restore schedule starts its path race. Named
+/// paths also need host DNS, which runs off the owner lock. The caller then runs
+/// `restore_schedule`, so the restored snapshot is applied once and in order.
 #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
-fn activate_restored_relays(manager: &relays::RelayManager, node: &mut Node) {
-    if node.active() && manager.activate_pending(|| node.refresh_dns()) {
-        let counters = node.counters().ok();
-        manager.configured(
-            node.config(),
-            std::time::SystemTime::now(),
-            counters.as_ref(),
-        );
+fn activate_restored_relays(manager: &Arc<relays::RelayManager>, node: &Node) {
+    if node.active() {
+        manager.activate_pending(|| relay_dns_refresh(node));
+    }
+}
+
+/// Capture only the DNS snapshot while the caller holds the mesh owner lock.
+#[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
+fn relay_dns_refresh(node: &Node) -> relays::DnsRefresh {
+    match node.relay_dns_refresh() {
+        Ok(Some(refresh)) => relays::DnsRefresh::Blocking(Box::new(refresh)),
+        Ok(None) => relays::DnsRefresh::Ready(Ok(false)),
+        Err(error) => relays::DnsRefresh::Ready(Err(error)),
     }
 }
 
@@ -325,14 +341,6 @@ impl MeshNodePlugin {
                 node.refresh_dns();
             }
         }
-        #[cfg(all(
-            feature = "relay",
-            any(target_os = "linux", target_os = "macos"),
-            not(all(target_os = "linux", feature = "mesh-dns"))
-        ))]
-        let restored = node
-            .active()
-            .then(|| (node.config().cloned(), node.counters().ok()));
         let owner = Arc::new(Mutex::new(Owner {
             node: Some(node),
             path: Some(path.to_owned()),
@@ -345,21 +353,12 @@ impl MeshNodePlugin {
                 manager.set_network_changes(changes.clone());
             }
             #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
-            if let Ok(mut owner) = owner.lock()
-                && let Some(node) = owner.node.as_mut()
+            if let Ok(owner) = owner.lock()
+                && let Some(node) = owner.node.as_ref()
             {
                 activate_restored_relays(&manager, node);
             }
-            #[cfg(not(all(target_os = "linux", feature = "mesh-dns")))]
-            if let Some((config, counters)) = restored
-                && manager.has_relays()
-            {
-                manager.configured(
-                    config.as_ref(),
-                    std::time::SystemTime::now(),
-                    counters.as_ref(),
-                );
-            }
+            manager.restore_schedule();
             Some(manager)
         };
         Self {
@@ -461,6 +460,19 @@ impl MeshNodePlugin {
             relays.set_network_changes(changes.clone());
         }
         self.network_changes = Some(changes.clone());
+        self
+    }
+
+    /// Put Linux direct-path notices on the existing coordinator transport.
+    #[cfg(all(feature = "relay", target_os = "linux"))]
+    #[must_use]
+    pub fn with_relay_wakes(
+        self,
+        sender: Option<tokio::sync::broadcast::Sender<infraternal_protocol::RelayWake>>,
+    ) -> Self {
+        if let Some(relays) = &self.relays {
+            relays.set_wake_sender(sender);
+        }
         self
     }
 
@@ -725,59 +737,74 @@ static CREDENTIAL_PROXY_CONTROL_ACTIONS: std::sync::LazyLock<Vec<ActionDef>> =
     });
 
 impl AgentPlugin for MeshNodePlugin {
+    #[cfg(feature = "relay")]
+    fn receive_relay_wake(&mut self, wake: infraternal_protocol::RelayWake) {
+        if let Some(relays) = &self.relays {
+            relays.receive_wake(wake);
+        }
+    }
+
     fn preferred_server(&self) -> Option<std::net::IpAddr> {
-        let mut owner = self.owner.lock().ok()?;
-        // The first call restores the node from its own saved state, with no
-        // coordinator involved: observers must learn what it restored, or a node
-        // that restarts while the coordinator is away serves nothing that follows
-        // the mesh (D416).
-        let restoring = owner.node.is_none();
-        let node = owner.node().ok()?;
-        let running = node.enabled() && node.active();
-        // Saved relay intent starts only after DNS is refreshed for the active node.
-        #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
-        if running && let Some(manager) = &self.relays {
-            activate_restored_relays(manager, node);
-        }
-        let restored = (restoring
-            && (self.configuration_observer.is_some() || self.configuration_follower.is_some()))
-        .then(|| {
-            (
-                running.then(|| node.config().cloned()).flatten(),
-                access_enforcement(node) == "userspace",
-            )
-        });
-        let server = running.then(|| node.config()).flatten().and_then(|config| {
-            let server = config.server?;
-            if server == config.node {
-                return None;
+        let preferred = (|| {
+            let mut owner = self.owner.lock().ok()?;
+            // The first call restores the node from its own saved state, with no
+            // coordinator involved: observers must learn what it restored, or a node
+            // that restarts while the coordinator is away serves nothing that follows
+            // the mesh (D416).
+            let restoring = owner.node.is_none();
+            let node = owner.node().ok()?;
+            let running = node.enabled() && node.active();
+            // Saved relay intent starts only after DNS is refreshed for the active node.
+            #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
+            if running && let Some(manager) = &self.relays {
+                activate_restored_relays(manager, node);
             }
-            config
-                .peers
-                .get(&server)
-                .map(|peer| std::net::IpAddr::from(peer.peer.addresses.ipv4))
-        });
-        // Published while the owner is still held: a concurrent `mesh.configure` or
-        // `mesh.down` waits for this, so its newer view is published after the
-        // restored one and never overwritten by it. The observer only hands the
-        // view to a watch channel and takes no plugin lock. Followers that may
-        // enter Mesh again (the proxy) run below, once the owner is released.
-        let generation = restored.as_ref().map(|_| self.publishing());
-        if let Some((config, userspace_filter)) = &restored
-            && let Some(observer) = &self.configuration_observer
-            && let Err(error) = observer(config.clone(), *userspace_filter)
-        {
-            eprintln!("Mesh node: the restored configuration could not be published ({error})");
+            let restored = (restoring
+                && (self.configuration_observer.is_some()
+                    || self.configuration_follower.is_some()))
+            .then(|| {
+                (
+                    running.then(|| node.config().cloned()).flatten(),
+                    access_enforcement(node) == "userspace",
+                )
+            });
+            let server = running.then(|| node.config()).flatten().and_then(|config| {
+                let server = config.server?;
+                if server == config.node {
+                    return None;
+                }
+                config
+                    .peers
+                    .get(&server)
+                    .map(|peer| std::net::IpAddr::from(peer.peer.addresses.ipv4))
+            });
+            // Published while the owner is still held: a concurrent `mesh.configure` or
+            // `mesh.down` waits for this, so its newer view is published after the
+            // restored one and never overwritten by it. The observer only hands the
+            // view to a watch channel and takes no plugin lock. Followers that may
+            // enter Mesh again (the proxy) run below, once the owner is released.
+            let generation = restored.as_ref().map(|_| self.publishing());
+            if let Some((config, userspace_filter)) = &restored
+                && let Some(observer) = &self.configuration_observer
+                && let Err(error) = observer(config.clone(), *userspace_filter)
+            {
+                eprintln!("Mesh node: the restored configuration could not be published ({error})");
+            }
+            drop(owner);
+            // The followers may enter Mesh again (the proxy asks for its ingress
+            // exception), so they run only once the owner is free.
+            if let (Some((config, userspace_filter)), Some(generation)) = (restored, generation)
+                && let Err(error) = self.follow(generation, config, userspace_filter)
+            {
+                eprintln!("Mesh node: the restored configuration could not be followed ({error})");
+            }
+            server
+        })();
+        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+        if let Some(relays) = &self.relays {
+            relays.restore_schedule();
         }
-        drop(owner);
-        // The followers may enter Mesh again (the proxy asks for its ingress
-        // exception), so they run only once the owner is free.
-        if let (Some((config, userspace_filter)), Some(generation)) = (restored, generation)
-            && let Err(error) = self.follow(generation, config, userspace_filter)
-        {
-            eprintln!("Mesh node: the restored configuration could not be followed ({error})");
-        }
-        server
+        preferred
     }
     fn set_server_link(&mut self, link: &infraternal_plugin_api::server_path::ServerLink) {
         self.server_link = link.clone();
@@ -1062,9 +1089,15 @@ impl AgentPlugin for MeshNodePlugin {
                     json!({"accepted": accepted})
                 }
                 Request::Relays(list) => {
-                    // The public part is saved first, so the node keeps its relays across a
-                    // restart even if starting them fails now (D285). The role's key is not.
-                    if let Some(path) = owner_path.as_deref()
+                    #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+                    let managed = self.relays.is_some();
+                    #[cfg(not(all(
+                        feature = "relay",
+                        any(target_os = "linux", target_os = "macos")
+                    )))]
+                    let managed = false;
+                    if !managed
+                        && let Some(path) = owner_path.as_deref()
                         && let Err(error) = crate::relay_list::save(path, &list)
                     {
                         tracing::warn!(%error, "mesh: could not save the relay list");
@@ -1076,7 +1109,7 @@ impl AgentPlugin for MeshNodePlugin {
                             relays.set_list(&list, owner_path.as_deref(), || {
                                 #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
                                 {
-                                    node.refresh_dns()
+                                    relay_dns_refresh(node)
                                 }
                                 #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
                                 {
@@ -1161,10 +1194,13 @@ impl AgentPlugin for MeshNodePlugin {
             };
             #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
             if let Some(manager) = &self.relays {
+                if relay_identity_changed {
+                    manager.recheck_named_paths(|| relay_dns_refresh(node));
+                }
                 match action {
                     "mesh.identity" | "mesh.up" => activate_restored_relays(manager, node),
                     "mesh.configure" if node.active() => {
-                        manager.activate_pending(|| node.refresh_dns());
+                        manager.activate_pending(|| relay_dns_refresh(node));
                     }
                     _ => {}
                 }
@@ -1174,7 +1210,7 @@ impl AgentPlugin for MeshNodePlugin {
                 && self
                     .relays
                     .as_ref()
-                    .is_some_and(relays::RelayManager::has_relays)
+                    .is_some_and(|manager| manager.has_relays())
             {
                 relay_counters = node.counters().ok();
             }
@@ -1212,6 +1248,18 @@ impl AgentPlugin for MeshNodePlugin {
             && let (Some(relays), Some((config, _))) = (&self.relays, &observed_config)
         {
             relays.configured(config.as_ref(), started, relay_counters.as_ref());
+        }
+        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+        if matches!(action, "mesh.up" | "mesh.status" | "mesh.identity")
+            && let Some(relays) = &self.relays
+        {
+            relays.restore_schedule();
+        }
+        #[cfg(all(feature = "relay", target_os = "linux"))]
+        if action == "mesh.relays"
+            && let Some(relays) = &self.relays
+        {
+            relays.refresh_direct();
         }
         if let Some((config, userspace_filter)) = observed_config {
             let generation = self.publishing();
@@ -1716,14 +1764,6 @@ mod tests {
         assert!(renewed["serving"].as_u64().is_some());
     }
 
-    /// Serialises tests in this module that assert on the process-wide protected relay DNS list.
-    #[cfg(all(
-        feature = "mesh-dns",
-        feature = "relay",
-        any(target_os = "linux", target_os = "macos")
-    ))]
-    static RELAY_DNS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// Pushing, changing, and clearing a non-empty relay list through `MeshNodePlugin::call`
     /// must never deadlock on `self.owner` and must keep protected relay host names current (#580).
     #[cfg(all(
@@ -1852,6 +1892,17 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
+            let mut numeric = list.clone();
+            numeric.relays[0]
+                .addresses
+                .push(std::net::Ipv4Addr::LOCALHOST.into());
+            // The refused list left protected names behind, so the listed address still
+            // owes one refresh that retires them (J1798). Its dial needs no lookup.
+            let outcome = manager.set_list(&numeric, Some(&directory.0), || Ok(true));
+            assert!(outcome.accepted);
+            assert!(manager.has_relays());
+            manager.set_list(&RelayList::default(), Some(&directory.0), || Ok(true));
+
             crate::relay_list::save(&directory.0, &list).expect("persist the refused relay list");
             let restarted = MeshNodePlugin::new(&directory.0);
             let restored = restarted.relays.as_ref().expect("restored relay manager");

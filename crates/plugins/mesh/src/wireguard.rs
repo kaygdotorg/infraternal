@@ -1172,8 +1172,8 @@ impl Device {
     pub(crate) fn identity_at(ifindex: u32) -> io::Result<(PublicKey, u16)> {
         identity_at(ifindex)
     }
-    /// Read the kernel device's private key, only to carry this node's identity to `GotaTun`
-    /// when it leaves kernel `WireGuard` (D346). The caller must have proven the link is ours.
+    /// Read the kernel device's private key to move its identity (D346), rotate
+    /// it, or derive a relay token. The caller must prove the link is ours.
     /// Every reply buffer is zeroized on drop, and so is the returned key.
     /// # Errors
     /// Refuses a device without a key, or a malformed dump.

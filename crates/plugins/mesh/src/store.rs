@@ -53,7 +53,8 @@ struct Loaded {
     side_port: std::sync::Arc<BTreeSet<NodeId>>,
     /// The reflexive addresses published for each node before its current one, oldest first (J585 F3).
     reflexive_history: std::sync::Arc<BTreeMap<NodeId, Vec<SocketAddr>>>,
-    default: DefaultPolicy,
+    access_policy: configuration::AccessPolicy,
+    owners: std::sync::Arc<configuration::MeshOwners>,
     revision: u64,
     /// The durable authenticated deployment authority for every compiled node snapshot.
     authority_epoch: String,
@@ -121,6 +122,22 @@ impl Snapshot {
     #[cfg(feature = "credential-proxy")]
     pub(crate) fn proxy_revision(&self) -> u64 {
         self.loaded.revision
+    }
+
+    /// Canonical access facts needed by the read-only rule preview.
+    pub(crate) fn rule_policy(
+        &self,
+    ) -> (&Coordinator, configuration::AccessPolicy, &TrafficPolicy) {
+        (
+            &self.loaded.coordinator,
+            self.loaded.access_policy,
+            &self.control_plane,
+        )
+    }
+
+    /// Ownership labels read in the same snapshot as the policy.
+    pub(crate) fn owners(&self) -> &configuration::MeshOwners {
+        &self.loaded.owners
     }
 
     /// Read the operator's Publish assignment from the same coordinated view as this node.
@@ -209,15 +226,16 @@ impl Snapshot {
         use crate::{api::MeshApiError, policy::model::MeshError};
         let coordinator = &self.loaded.coordinator;
         let endpoints = &self.loaded.endpoints;
-        let default = self.loaded.default;
+        let access_policy = self.loaded.access_policy;
         let revision = self.loaded.revision;
         let rotations = &self.loaded.rotations;
         #[cfg(feature = "cutoff-measure")]
         let _compile = crate::cutoff_measure::Stage::new(node, revision, "compile");
-        let compiled = configuration::compile_with_dns_suffix(
+        let compiled = configuration::compile_for_policy(
             coordinator,
             node,
-            default,
+            access_policy,
+            Some(self.owners()),
             endpoints,
             &self.default_dns_suffix,
             &self.control_plane,
@@ -2248,6 +2266,17 @@ impl Store {
         u64::try_from(id).ok().map(NodeId)
     }
 
+    /// Resolve a stable mesh node to its currently enrolled channel identity.
+    pub(crate) async fn host_for_node(&self, node: NodeId) -> Option<String> {
+        sqlx::query_scalar("SELECT dataplane_host FROM mesh_nodes WHERE id=?")
+            .bind(i64::try_from(node.0).ok()?)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()
+            .flatten()
+    }
+
     /// Check durable membership removal even if the host has no active mesh identity.
     pub(crate) async fn membership_removed(&self, host: &str) -> bool {
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mesh_dataplane_removed WHERE host=?)")
@@ -2297,113 +2326,72 @@ impl Store {
                 .map_or(TrafficPolicy::None, |control_plane| control_plane()),
         })
     }
-    /// Page directed reach losses at one revision without allocating the pair matrix.
+    /// Read a starter change for trusted diagnostics without recording user approval.
+    ///
     /// # Errors
-    /// Refuses stale cursors, invalid offsets, arithmetic exhaustion or storage errors.
+    /// Returns snapshot and paging errors.
     pub async fn preview_page(
         &self,
         next: DefaultPolicy,
         cursor: Option<crate::api::MeshCursor>,
     ) -> Result<serde_json::Value, crate::api::MeshApiError> {
-        self.preview_diagnostics.run(async {
-            use crate::api::{MAX_MESH_FRAME_LEN, MeshApiError, MeshCursor};
-            let loaded = self.load().await?;
-            let coordinator = &loaded.coordinator;
-            let default = loaded.default;
-            let revision = loaded.revision;
-            if cursor.is_some_and(|cursor| cursor.revision != revision) {
-                return Err(MeshApiError::Conflict);
-            }
-            let views = coordinator.views();
-            let losses = |view: &crate::policy::view::PeerView| {
-                views.len().saturating_sub(1).saturating_sub(
-                    view.peers
-                        .values()
-                        .filter(|peer| peer.outbound != TrafficPolicy::None)
-                        .count(),
-                )
-            };
-            let reducing = default == DefaultPolicy::Allow && next == DefaultPolicy::Deny;
-            let mut total = 0usize;
-            if reducing {
-                for view in views.values() {
-                    total = total
-                        .checked_add(losses(view))
-                        .ok_or_else(|| storage_error("reach count exhausted"))?;
-                }
-            }
-            let offset = cursor.map_or(0, |cursor| cursor.offset);
-            if offset > total {
-                return Err(MeshApiError::InvalidInput);
-            }
-            // SSH and every other service on the server's own host follow
-            // Access (owner, #221, D352): closing the default closes them for
-            // every node without its own arrow there. Control-plane reach to the server is never lost, so
-            // these are listed apart from `loses_reach`: on the first page
-            // only, at most one entry per node, within the same frame budget.
-            let server = coordinator.server();
-            let mut ssh_to_server = Vec::new();
-            let mut bytes = 2usize;
-            if reducing && offset == 0 {
-                for node in views.keys().filter(|node| **node != server) {
-                    if coordinator.granted(*node, server) == TrafficPolicy::None {
-                        let length = serde_json::to_vec(node)
-                            .map_err(|_| storage_error("node serialization failed"))?
-                            .len()
-                            + 1;
-                        if bytes + length > (MAX_MESH_FRAME_LEN - 1024) / 2 {
-                            break;
-                        }
-                        bytes += length;
-                        ssh_to_server.push(*node);
-                    }
-                }
-            }
-            let mut skip = offset;
-            let mut pairs = Vec::new();
-            'sources: for (node, view) in views.iter().filter(|_| reducing) {
-                let count = losses(view);
-                if skip >= count {
-                    skip -= count;
-                    continue;
-                }
-                for other in views.keys() {
-                    if other == node
-                        || view
-                            .peers
-                            .get(other)
-                            .is_some_and(|peer| peer.outbound != TrafficPolicy::None)
-                    {
-                        continue;
-                    }
-                    if skip > 0 {
-                        skip -= 1;
-                        continue;
-                    }
-                    let pair = (*node, *other);
-                    let length = serde_json::to_vec(&pair)
-                        .map_err(|_| storage_error("reach pair serialization failed"))?
-                        .len()
-                        + 1;
-                    if bytes + length > MAX_MESH_FRAME_LEN - 1024 {
-                        break 'sources;
-                    }
-                    bytes += length;
-                    pairs.push(pair);
-                }
-            }
-            let delivered = offset
-                .checked_add(pairs.len())
-                .ok_or_else(|| storage_error("reach count exhausted"))?;
-            let cursor = (delivered < total).then_some(MeshCursor {
-                revision,
-                offset: delivered,
-            });
-            Ok(
-                serde_json::json!({"default_policy":next,"revision":revision,"loses_reach":pairs,"total_pairs":total,"loses_ssh_to_server":ssh_to_server,"next_cursor":cursor}),
-            )
-        }).await
+        let mut tx = self.pool.begin().await.map_err(storage_sql_error)?;
+        self.preview_starter(&mut tx, next, cursor).await
     }
+
+    /// Review one page of a starter replacement inside the authorized read view.
+    pub(crate) async fn preview_starter(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        next: DefaultPolicy,
+        cursor: Option<crate::api::MeshCursor>,
+    ) -> Result<serde_json::Value, crate::api::MeshApiError> {
+        // This diagnostic adapter reads only. The action layer issues the
+        // receipt using its authorized transaction after the last page.
+        self.preview_diagnostics
+            .run(async {
+                let revision: i64 =
+                    sqlx::query_scalar("SELECT revision FROM mesh_state WHERE singleton=1")
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(storage_sql_error)?;
+                let snapshot = self
+                    .rule_snapshot(
+                        tx,
+                        u64::try_from(revision)
+                            .map_err(|_| storage_error("Mesh revision invalid."))?,
+                    )
+                    .await?;
+                let (coordinator, before, control_plane) = snapshot.rule_policy();
+                let observed: Vec<i64> = sqlx::query_scalar(
+                "SELECT id FROM mesh_nodes WHERE last_seen BETWEEN unixepoch()-30 AND unixepoch()",
+            ).fetch_all(&mut *tx).await.map_err(storage_sql_error)?;
+                let live = observed
+                    .into_iter()
+                    .filter_map(|id| u64::try_from(id).ok())
+                    .map(NodeId)
+                    .collect();
+                crate::starter_preview::starter_preview(
+                    coordinator,
+                    before,
+                    configuration::AccessPolicy::new(next),
+                    snapshot.owners(),
+                    control_plane,
+                    revision,
+                    cursor,
+                    &live,
+                )
+            })
+            .await
+    }
+
+    /// Read listeners from the same source used to compile the live node view.
+    pub(crate) fn current_control_plane(&self) -> TrafficPolicy {
+        self.control_plane
+            .get()
+            .map_or(TrafficPolicy::None, |read| read())
+    }
+
     /// Load mesh policy and refresh the cache when its revision or authority epoch changes.
     async fn load(&self) -> Result<Loaded, crate::api::MeshApiError> {
         self.load_diagnostics
@@ -2435,6 +2423,131 @@ impl Store {
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool)
             .await
             .map_err(|error| storage_sql_error(error))?;
+        let loaded = self.load_in(&mut tx, true, true).await?;
+        tx.commit().await.map_err(storage_sql_error)?;
+        Ok(loaded)
+    }
+
+    /// List explicit port-only pairs that narrow the old open D216 default.
+    /// This is a diagnostic for the owner to run against the pre-update database.
+    /// It uses the same membership, subnet validation and grant union as config
+    /// compilation. The snapshot never repairs allocation or changes a revision.
+    ///
+    /// # Errors
+    /// Returns a storage error if a consistent policy snapshot cannot be read.
+    pub async fn narrowed_pairs_before_update(
+        &self,
+    ) -> Result<Vec<serde_json::Value>, crate::api::MeshApiError> {
+        use crate::{api::MeshApiError, policy::rules::TrafficPolicy};
+        use serde_json::json;
+
+        let mut tx = self.pool.begin().await.map_err(storage_sql_error)?;
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT default_policy FROM mesh_dataplane WHERE singleton=1")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(storage_sql_error)?;
+        let bound_server: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM mesh_nodes WHERE dataplane_host='server')",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage_sql_error)?;
+        if !bound_server
+            || crate::settings::starter_policy(stored.as_deref())? != DefaultPolicy::Allow
+        {
+            return Ok(Vec::new());
+        }
+        let loaded = self.load_in(&mut tx, false, true).await?;
+        let model = &loaded.coordinator;
+        let checkpoint = model.checkpoint();
+        let names: BTreeMap<_, _> = checkpoint
+            .members
+            .iter()
+            .map(|member| (member.node.id, &member.node.host))
+            .collect();
+        let mut pairs = Vec::new();
+        for (&from, view) in model.views() {
+            let source = names.get(&from).ok_or(MeshApiError::Storage)?;
+            for &to in view.peers.keys() {
+                // A member always keeps the route to the server. The
+                // receiver's explicit grant still controls access there.
+                if let TrafficPolicy::Ports(ports) = model.granted(from, to)
+                    && !ports.is_empty()
+                {
+                    let target = names.get(&to).ok_or(MeshApiError::Storage)?;
+                    pairs.push(json!({"from":source,"from_id":from,"to":target,"to_id":to,
+                        "kind":"machine","ports":ports}));
+                }
+            }
+            for route in model.networks().values() {
+                if let TrafficPolicy::Ports(ports) = model.network_granted(from, route.id)
+                    && !ports.is_empty()
+                {
+                    pairs.push(
+                        json!({"from":source,"from_id":from,"to":route.network.to_string(),
+                        "to_id":route.id,"kind":"network","ports":ports}),
+                    );
+                }
+            }
+        }
+        Ok(pairs)
+    }
+
+    /// Obtain the canonical evaluator from the same read transaction as authorization.
+    /// A cold read builds the index without repairing allocation or publishing a revision.
+    pub(crate) async fn rule_snapshot(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        revision: u64,
+    ) -> Result<Snapshot, crate::api::MeshApiError> {
+        let epoch: Option<String> =
+            sqlx::query_scalar("SELECT authority_epoch FROM mesh_state WHERE singleton=1")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(storage_sql_error)?;
+        let cached = self.cache.try_lock().ok().and_then(|cache| {
+            cache
+                .as_ref()
+                .filter(|loaded| {
+                    loaded.revision == revision
+                        && Some(loaded.authority_epoch.as_str()) == epoch.as_deref()
+                })
+                .cloned()
+        });
+        let loaded = match cached {
+            Some(loaded) => loaded,
+            None => self.load_in(tx, false, true).await?,
+        };
+        Ok(Snapshot {
+            loaded,
+            default_dns_suffix: self.default_dns_suffix.clone(),
+            control_plane: self
+                .control_plane
+                .get()
+                .map_or(TrafficPolicy::None, |read| read()),
+        })
+    }
+
+    /// Use the canonical member and route loader without building its expanded grants index.
+    pub(crate) async fn removal_rule_snapshot(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+    ) -> Result<Snapshot, crate::api::MeshApiError> {
+        Ok(Snapshot {
+            loaded: self.load_in(tx, false, false).await?,
+            default_dns_suffix: self.default_dns_suffix.clone(),
+            control_plane: self.current_control_plane(),
+        })
+    }
+
+    /// Decode one SQLite view. Only the enforcement writer may persist repairs.
+    async fn load_in(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        repair: bool,
+        index_grants: bool,
+    ) -> Result<Loaded, crate::api::MeshApiError> {
         let stored_authority_epoch: Option<String> = sqlx::query_scalar::<_, Option<String>>(
             "SELECT authority_epoch FROM mesh_state WHERE singleton=1",
         )
@@ -2446,6 +2559,7 @@ impl Store {
                 return Err(storage_error("Mesh authority epoch invalid."));
             }
             Some(epoch) if epoch.as_str() == self.authority_epoch.as_ref() => epoch,
+            _ if !repair => self.authority_epoch.to_string(),
             _ => {
                 // Each server process gets a fresh authority. Commit it inside this writer
                 // transaction before compiling a snapshot, so a failed write publishes nothing.
@@ -2720,7 +2834,8 @@ impl Store {
                 );
             }
         }
-        for row in sqlx::query(
+        if index_grants {
+            for row in sqlx::query(
             "SELECT id,from_kind,from_value,to_kind,to_value,both_ways,ports_json FROM mesh_grants",
         )
         .fetch_all(&mut *tx)
@@ -2768,6 +2883,7 @@ impl Store {
             coordinator
                 .add_arrow(arrow)
                 .map_err(|_| storage_error("Mesh rule invalid."))?;
+        }
         }
         let mut rotations = BTreeMap::new();
         for row in sqlx::query(
@@ -2874,45 +2990,40 @@ impl Store {
                 },
             );
         }
-        let mut checkpoint = coordinator.checkpoint();
-        checkpoint.allocation = state.allocation.clone();
-        for member in &mut checkpoint.members {
-            if let Some(rotation) = rotations.get(&member.node.id)
-                && matches!(
-                    rotation.phase,
-                    RotationPhase::Overlap | RotationPhase::Retiring
-                )
-            {
-                member.keys.previous = rotation.previous_key;
-                let started_at = rotation
-                    .started_at
-                    .ok_or_else(|| storage_error("Mesh rotation timing invalid."))?;
-                let deadline = started_at
-                    .checked_add(120)
-                    .and_then(|deadline| u64::try_from(deadline).ok())
-                    .ok_or_else(|| storage_error("Mesh rotation deadline invalid."))?;
-                member.retire_after = Some(deadline);
+        // A review consumes only policy and membership. The second restore
+        // installs published addresses and key overlap for the node view.
+        if repair {
+            let mut checkpoint = coordinator.checkpoint();
+            checkpoint.allocation = state.allocation.clone();
+            for member in &mut checkpoint.members {
+                if let Some(rotation) = rotations.get(&member.node.id)
+                    && matches!(
+                        rotation.phase,
+                        RotationPhase::Overlap | RotationPhase::Retiring
+                    )
+                {
+                    member.keys.previous = rotation.previous_key;
+                    let started_at = rotation
+                        .started_at
+                        .ok_or_else(|| storage_error("Mesh rotation timing invalid."))?;
+                    let deadline = started_at
+                        .checked_add(120)
+                        .and_then(|deadline| u64::try_from(deadline).ok())
+                        .ok_or_else(|| storage_error("Mesh rotation deadline invalid."))?;
+                    member.retire_after = Some(deadline);
+                }
             }
+            coordinator = Coordinator::restore(checkpoint, &[])
+                .map_err(|_| storage_error("Mesh allocation invalid."))?;
         }
-        coordinator = Coordinator::restore(checkpoint, &[])
-            .map_err(|_| storage_error("Mesh allocation invalid."))?;
-        let policy: Option<String> = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT default_policy FROM mesh_dataplane WHERE singleton=1",
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|error| storage_sql_error(error))?
-        .flatten();
-        let default = match policy.as_deref() {
-            Some("allow") => DefaultPolicy::Allow,
-            Some("deny") => DefaultPolicy::Deny,
-            None => DefaultPolicy::default(),
-            _ => return Err(storage_error("Mesh default invalid.")),
-        };
-        // Save the initial policy on first use. Later allocation updates keep
-        // the policy written in Access settings.
-        sqlx::query("INSERT INTO mesh_dataplane(singleton,allocation_json,default_policy) VALUES(1,?,?) ON CONFLICT(singleton) DO UPDATE SET allocation_json=excluded.allocation_json,default_policy=COALESCE(mesh_dataplane.default_policy,excluded.default_policy)").bind(serde_json::to_string(&state).map_err(|_| storage_error("Mesh allocation invalid."))?).bind(if default==DefaultPolicy::Allow {"allow"} else {"deny"}).execute(&mut *tx).await.map_err(|error| storage_sql_error(error))?;
-        let revision: i64 = if origin_dns_suffix_changed {
+        let access_policy = crate::settings::mesh_policy(tx).await?;
+        let owners = std::sync::Arc::new(crate::settings::machine_owners(tx).await?);
+        let default = access_policy.default;
+        // Repair persists the starter on first use. Read-only reviews leave storage untouched.
+        if repair {
+            sqlx::query("INSERT INTO mesh_dataplane(singleton,allocation_json,default_policy) VALUES(1,?,?) ON CONFLICT(singleton) DO UPDATE SET allocation_json=excluded.allocation_json,default_policy=COALESCE(mesh_dataplane.default_policy,excluded.default_policy)").bind(serde_json::to_string(&state).map_err(|_| storage_error("Mesh allocation invalid."))?).bind(if default==DefaultPolicy::Allow {"allow"} else {"deny"}).execute(&mut *tx).await.map_err(|error| storage_sql_error(error))?;
+        }
+        let revision: i64 = if repair && origin_dns_suffix_changed {
             sqlx::query_scalar("UPDATE mesh_state SET revision=revision+1 WHERE singleton=1 AND revision<9223372036854775807 RETURNING revision")
                 .fetch_one(&mut *tx)
                 .await
@@ -2923,9 +3034,6 @@ impl Store {
                 .await
                 .map_err(|error| storage_sql_error(error))?
         };
-        tx.commit()
-            .await
-            .map_err(|error| storage_sql_error(error))?;
         Ok(Loaded {
             coordinator: std::sync::Arc::new(coordinator),
             publish_nodes: std::sync::Arc::new(publish_nodes),
@@ -2938,7 +3046,8 @@ impl Store {
             reports_side_port: std::sync::Arc::new(reports_side_port),
             side_port: std::sync::Arc::new(side_port),
             reflexive_history: std::sync::Arc::new(reflexive_history),
-            default,
+            access_policy,
+            owners,
             revision: u64::try_from(revision)
                 .map_err(|_| storage_error("Mesh revision invalid."))?,
             authority_epoch,
@@ -3058,7 +3167,9 @@ mod candidate_tests {
             .run(&pool)
             .await
             .unwrap();
-        let store = crate::api::MeshService::new(pool).dataplane();
+        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username) VALUES('owner','owner',1,'fixture','owner')")
+            .execute(&pool).await.unwrap();
+        let store = crate::api::MeshService::new(pool.clone()).dataplane();
         let mut ids = Vec::new();
         for (host, key, guess) in [
             ("server", 1, "198.51.100.10:10254"),
@@ -3066,9 +3177,16 @@ mod candidate_tests {
             ("b", 3, "198.51.100.21:10254"),
             ("c", 4, "203.0.113.9:10254"),
         ] {
+            let host_id = if host == "server" {
+                "server".to_owned()
+            } else {
+                sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,0)")
+                    .bind(vec![key; 16]).execute(&pool).await.unwrap();
+                format!("{key:02x}").repeat(16)
+            };
             let (id, _) = store
                 .attach(
-                    host,
+                    &host_id,
                     PublicKey([key; 32]),
                     Some(at(guess)),
                     host == "server",
@@ -3078,6 +3196,45 @@ mod candidate_tests {
             ids.push(id);
         }
         (store, ids.try_into().unwrap())
+    }
+
+    /// Read the old open rule through the same coordinator without touching policy.
+    #[tokio::test]
+    async fn narrowed_pairs_audit_reports_exact_direction_without_writing() {
+        let (store, [server, from, to, _]) = mesh().await;
+        let ports = TrafficPolicy::Ports(
+            [crate::policy::rules::Port {
+                protocol: crate::policy::rules::Protocol::Tcp,
+                number: 443,
+            }]
+            .into(),
+        );
+        sqlx::query("UPDATE mesh_dataplane SET default_policy='allow' WHERE singleton=1")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO mesh_grants(name,from_kind,from_value,to_kind,to_value,both_ways,ports_json) VALUES('narrow','node',?,'node',?,0,?)")
+            .bind(from.0.to_string()).bind(to.0.to_string())
+            .bind(serde_json::to_string(&ports).unwrap()).execute(&store.pool).await.unwrap();
+        sqlx::query("INSERT INTO mesh_grants(name,from_kind,from_value,to_kind,to_value,both_ways,ports_json) VALUES('server-narrow','node',?,'node',?,0,?)")
+            .bind(from.0.to_string()).bind(server.0.to_string())
+            .bind(serde_json::to_string(&ports).unwrap()).execute(&store.pool).await.unwrap();
+        let revision: i64 = sqlx::query_scalar("SELECT revision FROM mesh_state")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        let rows = store.narrowed_pairs_before_update().await.unwrap();
+        assert_eq!(rows.len(), 2);
+        for target in [to, server] {
+            assert!(rows.iter().any(|row| row["from_id"] == from.0
+                && row["to_id"] == target.0
+                && row["ports"][0]["number"] == 443));
+        }
+        let after: i64 = sqlx::query_scalar("SELECT revision FROM mesh_state")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(after, revision);
     }
 
     /// One reflexive observation of `node` at `address`.
@@ -3300,13 +3457,19 @@ mod candidate_tests {
 
     /// J699 P2-1's other half (#515): a homelab where the server and every node share one LAN
     /// has private guesses only, and the guess is the one address that works. A peer with
-    /// network access (the default Allow here) still gets it; only ungranted peers lose it.
+    /// network access through the own-machines starter rule still gets it.
     #[tokio::test]
     async fn a_granted_peer_still_learns_a_private_guess() {
         let (store, [_, _, _, c]) = mesh().await;
+        let owner_host = [5_u8; 16];
+        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,0)")
+            .bind(owner_host.as_slice())
+            .execute(&store.pool)
+            .await
+            .unwrap();
         let (d, _) = store
             .attach(
-                "d",
+                "05050505050505050505050505050505",
                 PublicKey([5; 32]),
                 Some(at("192.168.1.9:10254")),
                 false,
@@ -3316,7 +3479,7 @@ mod candidate_tests {
         let view = store.config(c).await.unwrap();
         assert!(
             view.peers[&d].has_network_access(),
-            "fixture: allow by default"
+            "fixture: both machines belong to the same owner"
         );
         assert_eq!(tries(&view, d), [at("192.168.1.9:10254")]);
     }

@@ -17,6 +17,11 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+/// Owns Linux DNS snapshots and prepares protected relay DNS refreshes.
+#[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+#[path = "node_dns.rs"]
+mod dns;
+
 /// The per-peer route state shared by config updates, authenticated live endpoints, route
 /// recovery, and relay callbacks (#381).
 ///
@@ -761,9 +766,12 @@ pub struct Node {
     pub(crate) gotatun: Option<Engine>,
     #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
     // Only a newly accepted full snapshot replaces DNS names; coordinator loss keeps D166 state.
-    dns_resolver: Option<crate::dns::Resolver>,
+    dns_resolver: Option<Arc<crate::dns::Resolver>>,
     #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-    dns_integration: crate::dns_integration::DnsIntegration,
+    dns_integration: Arc<Mutex<crate::dns_integration::DnsIntegration>>,
+    /// Rejects a queued refresh when the accepted node configuration moves on.
+    #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+    dns_epoch: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(feature = "cutoff-measure")]
     refusing_at_ns: Option<u64>,
     /// Subnet routes this node installs and forwards, rebuilt from the applied snapshot (D197 M3).
@@ -796,7 +804,9 @@ impl Default for Node {
             #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
             dns_resolver: None,
             #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-            dns_integration: crate::dns_integration::DnsIntegration::default(),
+            dns_integration: Arc::default(),
+            #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+            dns_epoch: Arc::default(),
             #[cfg(feature = "cutoff-measure")]
             refusing_at_ns: None,
             subnet: crate::subnet_routes::SubnetState::default(),
@@ -1509,14 +1519,28 @@ impl Node {
 
     /// This node's mesh key as a relay [`PairSecret`](crate::relay_path::PairSecret): the
     /// secret both ends of a relayed pair derive their opaque link tokens from (D402 Q8).
-    /// Read from the node's saved private key; the key itself never leaves the secret.
+    /// Read the userspace key file or the owned kernel link. The key remains in
+    /// zeroized storage while it is used to build the secret.
     /// # Errors
-    /// Fails when the node has no saved key yet (it has never been brought up).
+    /// Fails when the active identity cannot be proved.
     #[cfg(feature = "relay")]
     pub fn relay_pair_secret(&self) -> io::Result<crate::relay_path::PairSecret> {
-        let store = self.store.as_ref().ok_or(io::ErrorKind::NotFound)?;
-        let key = store.read_private_key()?.ok_or(io::ErrorKind::NotFound)?;
-        crate::relay_path::PairSecret::from_private(&key)
+        let secret = match self.engine_kind {
+            EngineKind::Kernel => {
+                let link = self.owned_kernel_link()?;
+                let key = Device::private_key_at(link.ifindex)?;
+                crate::relay_path::PairSecret::from_private(&key[..])?
+            }
+            EngineKind::GotaTun => {
+                let store = self.store.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+                let key = store.read_private_key()?.ok_or(io::ErrorKind::NotFound)?;
+                crate::relay_path::PairSecret::from_private(&key)?
+            }
+        };
+        if self.interface_key() != Some(secret.public()) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(secret)
     }
 
     /// Return a callback for learned endpoints reported by the `GotaTun` worker.
@@ -2461,7 +2485,12 @@ impl Node {
         self.enabled = false;
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
         {
-            self.dns_integration.remove()?;
+            self.dns_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.dns_integration
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove()?;
             self.dns_resolver = None;
         }
         self.route_repair.take();
@@ -3739,7 +3768,7 @@ impl Node {
                 }
                 self.config = Some(config);
                 #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-                self.publish_dns(dns_records, false)?;
+                self.publish_dns(dns_records)?;
                 return Ok(());
             }
         }
@@ -3885,7 +3914,7 @@ impl Node {
             let _retire = crate::cutoff_measure::Stage::new(config.node, config.version, "retire");
             self.config = Some(config);
             #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-            self.publish_dns(dns_records, false)?;
+            self.publish_dns(dns_records)?;
             self.connection_cleanup_pending = true;
             return self.finish_connection_cleanup();
         }
@@ -4103,7 +4132,7 @@ impl Node {
         }
         self.config = Some(config);
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-        self.publish_dns(dns_records, false)?;
+        self.publish_dns(dns_records)?;
         self.connection_cleanup_pending = true;
         self.finish_connection_cleanup()
     }
@@ -4167,7 +4196,15 @@ impl Node {
     pub fn dns_state(&self) -> serde_json::Value {
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
         {
-            serde_json::json!(self.dns_integration.state())
+            match self.dns_integration.try_lock() {
+                Ok(dns) => serde_json::json!(dns.state()),
+                Err(std::sync::TryLockError::Poisoned(dns)) => {
+                    serde_json::json!(dns.into_inner().state())
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    serde_json::json!({"mode": "refreshing", "detail": "updating host DNS", "suffixes": [], "search": false})
+                }
+            }
         }
         #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
         {
@@ -4175,71 +4212,6 @@ impl Node {
         }
     }
 
-    #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-    /// Binds the DNS sockets after the mesh address exists and before names are published.
-    fn ensure_dns_resolver(&mut self, address: std::net::Ipv4Addr) -> io::Result<()> {
-        match &self.dns_resolver {
-            Some(resolver) if resolver.address() == address => Ok(()),
-            Some(_) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "mesh DNS address changes require resolver replacement",
-            )),
-            None => {
-                let resolver = if let Some(config) = &self.config {
-                    crate::dns::Resolver::bind_for_node(config)?
-                } else {
-                    crate::dns::Resolver::bind_empty_for_node(address)?
-                };
-                if resolver.address() != address {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "mesh DNS address changes require resolver replacement",
-                    ));
-                }
-                self.dns_resolver = Some(resolver);
-                Ok(())
-            }
-        }
-    }
-
-    #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-    /// Routes the accepted suffixes through the host resolver, then swaps in their names.
-    /// Relay changes require the host to remove any stale exact mesh entries first.
-    fn publish_dns(
-        &mut self,
-        records: crate::dns::Records,
-        require_host_dns: bool,
-    ) -> io::Result<()> {
-        let resolver = self
-            .dns_resolver
-            .as_ref()
-            .ok_or(io::ErrorKind::NotConnected)?;
-        if let Err(error) = self.dns_integration.configure(
-            crate::wireguard::INTERFACE,
-            &records,
-            nix::unistd::Uid::effective().as_raw(),
-            require_host_dns,
-        ) {
-            if require_host_dns {
-                return Err(error);
-            }
-            tracing::warn!("mesh DNS host resolver integration could not be updated: {error}");
-        }
-        resolver.publish(records);
-        Ok(())
-    }
-
-    #[cfg(all(feature = "mesh-dns", feature = "relay", target_os = "linux"))]
-    /// Re-evaluates host split DNS for protected names. An inactive view is still pending (#580).
-    pub(crate) fn refresh_dns(&mut self) -> io::Result<bool> {
-        #[cfg(test)]
-        crate::dns_integration::note_dns_refresh();
-        let Some(config) = self.config.as_ref().filter(|_| self.active()) else {
-            return Ok(false);
-        };
-        self.publish_dns(crate::dns::Records::from_config(config)?, true)?;
-        Ok(true)
-    }
     fn finish_connection_cleanup(&mut self) -> io::Result<()> {
         if self.connection_cleanup_pending {
             // Public intent and the final rules have committed. Never roll
