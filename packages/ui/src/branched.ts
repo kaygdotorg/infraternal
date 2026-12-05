@@ -375,9 +375,13 @@ export function branchedMenu(
 
   const api: BranchedMenu = {
     select(id, instant = false, notify = true) {
-      active = id;
-      // A key moves the marker and draws the branch with no animation, whatever the caller passed (#427, TASTE).
-      layout(!(instant || triggeredByKeyboard()));
+      // Choosing what is already chosen moves nothing: the branch and the marker stand where they were drawn, and a fold that changed
+      // since is redrawn by the resize observer below. The shell asks on every redraw, and each ask read the geometry of every row.
+      if (id !== active) {
+        active = id;
+        // A key moves the marker and draws the branch with no animation, whatever the caller passed (#427, TASTE).
+        layout(!(instant || triggeredByKeyboard()));
+      }
       if (notify) opts.onSelect?.(id);
     },
     rename(id) {
