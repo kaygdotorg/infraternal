@@ -518,6 +518,10 @@ struct Live {
     next_mtu_check_ms: AtomicU64,
     /// Wakes [`watch_relay_mtu`] for a size check.
     mtu_check: tokio::sync::Notify,
+    /// Whether this carrier is in the saved list, tagged with the
+    /// [`Shared::proved_generation`] it was read under (`generation << 1 | saved`).
+    /// `u64::MAX` until first read. Lets the receive path skip locks ([`ingress::source`]).
+    saved: AtomicU64,
     /// Asks this carrier's driver to dial the newly listed address of its relay while the
     /// carrier keeps serving ([`AddressRotation::redial`]). The driver swaps carriers only
     /// after the new registration is up, so a dead new address never cuts working traffic.
@@ -537,6 +541,7 @@ impl Live {
             awaited: AtomicBool::new(false),
             next_mtu_check_ms: AtomicU64::new(0),
             mtu_check: tokio::sync::Notify::new(),
+            saved: AtomicU64::new(u64::MAX),
             rotate: tokio::sync::Notify::new(),
         }
     }
@@ -604,6 +609,9 @@ struct Peer {
     socket: Arc<ShimSocket>,
     /// Optional receive source for a candidate, distinct from the configured send endpoint.
     ingress: Mutex<ingress::Sources>,
+    /// The list revision of `ingress`'s current source, or 0 with none. Read without a lock
+    /// on every relayed packet, so a pair with no source skips the full check.
+    ingress_revision: AtomicU64,
     state: Mutex<PeerState>,
     /// Serializes MTU route writes and invalidates results from an older selected path.
     route_mtu_generation: Mutex<u64>,
@@ -691,6 +699,7 @@ impl Peer {
         // A settle task that still sleeps must not send into the closed loopback socket.
         *write(&self.active) = None;
         *lock(&self.ingress) = ingress::Sources::default();
+        self.ingress_revision.store(0, Ordering::Release);
         self.end_proof();
         self.writes.close().await;
         requested
@@ -1452,6 +1461,9 @@ struct Shared {
     proved_revision: Mutex<Option<u64>>,
     /// The last carrier specifications committed to the restart list.
     proved_relays: RwLock<Vec<RelaySpec>>,
+    /// Counts writes to `proved_relays`, bumped while its write lock is held, so a cached
+    /// [`Live::saved`] answer from an older list is never trusted.
+    proved_generation: AtomicU64,
     /// Newly listed relay addresses that failed a dial while the old address still worked.
     /// They are skipped until the list changes ([`rotation::Unreachable`]).
     unreachable: Mutex<rotation::Unreachable>,
@@ -1898,6 +1910,7 @@ impl RelayPaths {
             proved_revision: Mutex::new(None),
             proved_relays: RwLock::new(relays),
             unreachable: Mutex::default(),
+            proved_generation: AtomicU64::new(0),
             stage_traffic: connection::StageTraffic::default(),
             slot_changed: tokio::sync::Notify::new(),
             usage_changed: watch::channel(()).0,
@@ -2103,6 +2116,7 @@ impl RelayPaths {
             restore,
             socket,
             ingress: Mutex::default(),
+            ingress_revision: AtomicU64::new(0),
             route_mtu_generation: Mutex::new(0),
             state: Mutex::new(state),
             active: RwLock::new(None),

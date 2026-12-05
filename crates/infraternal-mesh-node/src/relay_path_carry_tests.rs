@@ -647,6 +647,7 @@ async fn many_peers_fixture(
             restore: Arc::new(|| Ok(())),
             socket: shared_socket.clone(),
             ingress: Mutex::default(),
+            ingress_revision: AtomicU64::new(0),
             route_mtu_generation: Mutex::new(0),
             state: Mutex::new(state),
             active: RwLock::new(None),
@@ -683,6 +684,7 @@ async fn many_peers_fixture(
         proved_revision: Mutex::new(None),
         proved_relays: RwLock::default(),
         unreachable: std::sync::Mutex::default(),
+        proved_generation: AtomicU64::new(0),
         stage_traffic: connection::StageTraffic::default(),
         slot_changed: tokio::sync::Notify::new(),
         usage_changed: tokio::sync::watch::channel(()).0,
@@ -1303,4 +1305,35 @@ async fn failed_replacement_address_is_skipped_until_the_list_changes() {
     rotation::mark_unreachable(&shared, 1, &current.name, new);
     shared.list_revision.send_replace(2);
     assert_eq!(rotation::newer_address(&shared, &current), Some(new));
+}
+
+/// A carrier in the saved list takes the lock-free exit and gets no receive source. The
+/// cached answer is read again once the saved list changes (#705 J1825).
+#[tokio::test]
+async fn saved_carrier_gets_no_receive_source_until_the_saved_list_changes() {
+    let (shared, live, relay, endpoint, _, _) = many_peers_fixture(1).await;
+    let paths = RelayPaths {
+        shared: shared.clone(),
+        drivers: Mutex::default(),
+        shims: Mutex::default(),
+        add_peer_lock: tokio::sync::Mutex::default(),
+        stopped: AtomicBool::new(false),
+    };
+    let (host, peer) = read(&shared.peers)
+        .iter()
+        .next()
+        .map(|(host, peer)| (*host, peer.clone()))
+        .unwrap();
+    let mut payload = [0; direct_probe::KEEPALIVE_LEN + 1];
+    payload[0] = 4;
+    paths.record_saved_list();
+    shared.list_revision.send_replace(1);
+    assert!(ingress::source(&shared, &peer, &live, LinkId(1), &payload).is_none());
+    assert!(!paths.awaits_replacement_input(host));
+    paths.prove_startup_replacement();
+    assert!(ingress::source(&shared, &peer, &live, LinkId(1), &payload).is_some());
+    assert!(paths.awaits_replacement_input(host));
+    drop(paths);
+    endpoint.close(0_u32.into(), b"done");
+    relay.close().await;
 }

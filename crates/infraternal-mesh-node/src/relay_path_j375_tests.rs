@@ -218,6 +218,7 @@ async fn stale_relay_callback_must_not_overwrite_direct_path_budget() {
         restore: Arc::new(|| Ok(())),
         socket: Arc::new(ShimSocket::bind(engine.local_addr().unwrap().port()).unwrap()),
         ingress: Mutex::default(),
+        ingress_revision: AtomicU64::new(0),
         route_mtu_generation: Mutex::new(0),
         state: Mutex::new(PeerState {
             active: Some((0, LinkId(1))),
@@ -255,6 +256,7 @@ async fn stale_relay_callback_must_not_overwrite_direct_path_budget() {
         proved_revision: Mutex::new(None),
         proved_relays: RwLock::default(),
         unreachable: std::sync::Mutex::default(),
+        proved_generation: AtomicU64::new(0),
         stage_traffic: connection::StageTraffic::default(),
         slot_changed: tokio::sync::Notify::new(),
         usage_changed: tokio::sync::watch::channel(()).0,
