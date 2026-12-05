@@ -10,12 +10,14 @@
  * - **Install** fetches every listed file into a new cache, all or nothing. A file that fails leaves the install failed
  *   and the old worker in charge; the browser tries again on a later navigation.
  * - **Updates** need no timer. The browser checks this script on every navigation; a new release has a new list, so a
- *   new worker installs in the background and then waits. It takes over at the next navigation when no other window
- *   of the app is open (see {@link promoteWaiting}), or when the last window closes. It never takes over under a page
- *   that is still running, so old and new chunks never mix.
- * - **Activate** deletes every older shell cache, and the cache of the earlier network-first worker. Each navigation
- *   repeats that clean-up when no newer worker is installing or waiting: in Safari an old cache can outlive the
- *   activate step (seen on desktop Safari 26, J1864), and a stale copy of every file must not stay on the device.
+ *   new worker installs in the background and then waits. It takes over at the next navigation that sees at most one
+ *   window of the app (see {@link promoteWaiting}), or when the last window closes. That one window may be a tab that
+ *   still runs the earlier release: a navigation cannot tell a reload from a new tab opened next to one old tab (J1875
+ *   R1). So the earlier caches stay, and a hashed file that is not in this release's list is looked up in them before
+ *   the network. A tab that runs an earlier release therefore keeps loading its own lazy chunks, also offline.
+ * - **Clean-up.** Earlier shell caches, and the cache of the first network-first worker, are deleted only when no
+ *   window of the app exists, the one moment no tab can still need them: at activate when there is none, and at a
+ *   navigation that finds none (a cold start) while no newer worker is installing or waiting.
  * - **Fetch** answers a listed file from the cache, opening an app page from the cached `/`, and only asks the network
  *   when the file is not there. Requests to the server's interfaces (`/auth`, `/v1`, `/remote`) are never touched, so
  *   no account data is ever stored here (D312).
@@ -24,7 +26,7 @@
  * There is no polling, no periodic or background sync and no timer (owner battery rule, 2026-12-02).
  */
 /// <reference lib="webworker" />
-import { shellKey } from "./offline-shell-routes";
+import { olderReleaseKey, shellKey } from "./offline-shell-routes";
 
 /** The worker's global, with the list the build put at the top of the file. */
 const worker = globalThis as unknown as ServiceWorkerGlobalScope & { __infraternalPrecache?: unknown };
@@ -47,6 +49,11 @@ const cacheName = `${cachePrefix}${precache.version}`;
 /** The listed paths, for routing. */
 const listed: ReadonlySet<string> = new Set(precache.paths);
 
+/** The other shell caches, newest first (`caches.keys()` lists caches in the order they were made). */
+async function otherShellCaches(): Promise<string[]> {
+  return (await caches.keys()).filter((name) => name.startsWith(cachePrefix) && name !== cacheName).reverse();
+}
+
 worker.addEventListener("install", (event) => {
   event.waitUntil((async () => {
     if (precache.paths.length === 0) return;
@@ -57,7 +64,12 @@ worker.addEventListener("install", (event) => {
   })());
 });
 
-/** Deletes every shell cache that is not this release's, and the earlier worker's cache. */
+/** True when no window of the app exists, so no tab can still use an earlier release's files. */
+async function noWindows(): Promise<boolean> {
+  return (await worker.clients.matchAll({ type: "window", includeUncontrolled: true })).length === 0;
+}
+
+/** Deletes every shell cache that is not this release's, and the earlier worker's cache. Call only when {@link noWindows}. */
 async function deleteOldCaches(): Promise<void> {
   for (const name of await caches.keys()) {
     if ((name.startsWith(cachePrefix) && name !== cacheName) || legacyCaches.includes(name)) await caches.delete(name);
@@ -66,7 +78,7 @@ async function deleteOldCaches(): Promise<void> {
 
 worker.addEventListener("activate", (event) => {
   event.waitUntil((async () => {
-    await deleteOldCaches();
+    if (await noWindows()) await deleteOldCaches();
     await worker.clients.claim();
   })());
 });
@@ -88,23 +100,23 @@ async function promoteWaiting(): Promise<string | undefined> {
   if (!waiting) return undefined;
   const windows = await worker.clients.matchAll({ type: "window" });
   if (windows.length > 1) return undefined;
-  const newer = (await caches.keys()).find((name) => name.startsWith(cachePrefix) && name !== cacheName);
+  // The newest other cache is the waiting release's: an older one left over must never answer the take-over (J1875 R2).
+  const [newer] = await otherShellCaches();
   if (!newer) return undefined;
   waiting.postMessage({ type: "take-over" });
   return newer;
 }
 
 /**
- * The cached answer for `key`: this release's cache first, then any other shell cache. The second look covers the
- * moment a newer worker is taking over: the new page's first requests can still reach this worker. Lookups go through
- * `caches.match` with a cache name, never `caches.open`, because opening a cache creates it again if a newer worker
- * has just deleted it.
+ * The cached answer for `key`: the `preferred` cache first, then the other shell caches, newest first. The second look
+ * covers the moment a newer worker is taking over (the new page's first requests can still reach this worker) and a
+ * tab that still runs an earlier release. Lookups go through `caches.match` with a cache name, never `caches.open`,
+ * because opening a cache creates it again if a newer worker has just deleted it.
  */
 async function cached(key: string, preferred: string): Promise<Response | undefined> {
   const own = await caches.match(key, { cacheName: preferred });
   if (own) return own;
-  for (const name of await caches.keys()) {
-    if (name === preferred || !name.startsWith(cachePrefix)) continue;
+  for (const name of (await caches.keys()).filter((other) => other.startsWith(cachePrefix) && other !== preferred).reverse()) {
     const hit = await caches.match(key, { cacheName: name });
     if (hit) return hit;
   }
@@ -112,9 +124,17 @@ async function cached(key: string, preferred: string): Promise<Response | undefi
 }
 
 worker.addEventListener("fetch", (event) => {
+  const older = olderReleaseKey(event.request, worker.location.origin, listed);
+  if (older !== undefined) {
+    // An earlier release's hashed file (a tab that still runs it): its cache, else the network.
+    event.respondWith(cached(older, cacheName).catch(() => undefined).then((hit) => hit ?? fetch(event.request)));
+    return;
+  }
   const key = shellKey(event.request, worker.location.origin, listed);
   if (key === undefined) return;
   const navigation = event.request.mode === "navigate";
+  // Asked now, before the new page exists as a window: afterwards it would count itself.
+  const coldStart = navigation ? noWindows().catch(() => false) : Promise.resolve(false);
   const answer = (async () => {
     const preferred = (navigation ? await promoteWaiting().catch(() => undefined) : undefined) ?? cacheName;
     const hit = await cached(key, preferred).catch(() => undefined);
@@ -122,12 +142,12 @@ worker.addEventListener("fetch", (event) => {
     return { response: hit ?? await fetch(event.request), promoted: preferred !== cacheName };
   })();
   event.respondWith(answer.then(({ response }) => response));
-  // After answering a navigation, and only while no newer worker is installing or waiting (its cache must stay), clear
-  // out older caches that survived their activate step.
+  // After answering a navigation that found no window (a cold start), and only while no newer worker is installing or
+  // waiting (its cache must stay), clear out earlier caches: no tab can need them any more.
   if (navigation) {
     event.waitUntil(answer.then(async ({ promoted }) => {
       const { installing, waiting } = worker.registration;
-      if (!promoted && !installing && !waiting) await deleteOldCaches();
+      if (!promoted && !installing && !waiting && await coldStart) await deleteOldCaches();
     }).catch(() => undefined));
   }
 });

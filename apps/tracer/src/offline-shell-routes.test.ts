@@ -1,6 +1,6 @@
 /** Which cached file answers a request in the offline shell worker (offline-shell-routes.ts, #769 F1). */
 import { expect, test } from "bun:test";
-import { shellKey } from "./offline-shell-routes";
+import { hashedName, olderReleaseKey, shellKey } from "./offline-shell-routes";
 
 /** The site the requests come from. */
 const origin = "https://infra.example";
@@ -32,4 +32,19 @@ test("the server's interfaces, other origins, writes, queries and unlisted files
   // A docs page that was not listed, or a docs address without its closing slash, is the server's to answer.
   expect(shellKey(req("/docs/other/", "navigate"), origin, listed)).toBeUndefined();
   expect(shellKey(req("/docs/start", "navigate"), origin, listed)).toBeUndefined();
+});
+
+test("hashed names are the three shapes the server caches for good", () => {
+  for (const path of ["/chunk-ab12CD34.js", "/ghostty-vt-q6298p4v.wasm", "/main.0123456789.js", "/fonts/maple/roman.0123abcdef.woff2", "/ui.3fa9c01b7e.css"]) expect(hashedName(path)).toBe(true);
+  for (const path of ["/account.css", "/offline.worker.js", "/chunk-short.js", "/main.0123456789.json", "/fonts/a.woff2", "/x/chunk-ab12CD34.js"]) expect(hashedName(path)).toBe(false);
+});
+
+test("an earlier release's hashed file is looked up in older caches; listed, unhashed and server paths are not", () => {
+  expect(olderReleaseKey(req("/chunk-oldold12.js"), origin, listed)).toBe("/chunk-oldold12.js");
+  expect(olderReleaseKey(req("/main.0123456789.js"), origin, listed)).toBeUndefined();
+  expect(olderReleaseKey(req("/account.css"), origin, listed)).toBeUndefined();
+  expect(olderReleaseKey(req("/chunk-oldold12.js?x=1"), origin, listed)).toBeUndefined();
+  expect(olderReleaseKey(req("/chunk-oldold12.js", "cors", "POST"), origin, listed)).toBeUndefined();
+  expect(olderReleaseKey(req("/chunk-oldold12.js", "cors", "GET", "https://other.example"), origin, listed)).toBeUndefined();
+  expect(olderReleaseKey(req("/v1/main.0123456789.js"), origin, listed)).toBeUndefined();
 });
