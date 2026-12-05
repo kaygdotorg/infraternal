@@ -855,8 +855,8 @@ fn mac_login_uses_the_account_exchange() {
 
     let mut input = b"RFB 003.889\n".to_vec();
     input.extend([2, 2, 30, 0, 2, 0, 128]);
-    let modulus_bytes = [255; 128];
-    input.extend(modulus_bytes);
+    let modulus_bytes = mac_test_modulus_bytes();
+    input.extend_from_slice(&modulus_bytes);
     input.extend([0; 127]);
     input.push(8);
     input.extend([0, 0, 0, 0, 0, 2, 0, 1]);
@@ -915,7 +915,7 @@ fn mac_login_uses_the_account_exchange() {
 fn mac_choice_peer(exchange: &[u8]) -> Peer {
     let mut input = b"RFB 003.889\n\x01\x1e".to_vec();
     input.extend([0, 2, 0, 128]);
-    input.extend([255; 128]);
+    input.extend_from_slice(&mac_test_modulus_bytes());
     input.extend([0; 127]);
     input.push(8);
     input.extend([0, 0, 0, 0, 0, 2, 0, 1]);
@@ -928,6 +928,30 @@ fn mac_choice_peer(exchange: &[u8]) -> Peer {
     let mut peer = peer(&[]);
     peer.input = Cursor::new(input);
     peer
+}
+
+/// The 1024-bit MODP Group 2 prime keeps the Apple login peers in a prime field.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+const MAC_TEST_MODULUS_HEX: &str = concat!(
+    "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1",
+    "29024E088A67CC74020BBEA63B139B22514A08798E3404DD",
+    "EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245",
+    "E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED",
+    "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE65381",
+    "FFFFFFFFFFFFFFFF",
+);
+
+/// Converts the fixed RFC 2409 Group 2 prime to the wire bytes used by login fixtures.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+fn mac_test_modulus_bytes() -> [u8; 128] {
+    use openssl::bn::BigNum;
+
+    BigNum::from_hex_str(MAC_TEST_MODULUS_HEX)
+        .unwrap()
+        .to_vec_padded(128)
+        .unwrap()
+        .try_into()
+        .expect("the 1024-bit group prime is exactly 128 bytes")
 }
 
 /// Supplies only throwaway credentials to the scripted session exchanges.
