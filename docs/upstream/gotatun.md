@@ -13,8 +13,8 @@ This page was written from the fork and upstream state on 2026-11-24.
 **Update, J1860 (2026-12-05).** The fork is synced onto upstream `main` `7e93838` (0.11.0: `x25519-dalek` 3, the new
 `gotatun-noise` crate, MTU padding as a closure, `rand` 0.10). The fork pin moved from `cfb799f3` (`24f2ac3` plus 146 linear
 commits) to `2b1325f` (`7e93838` plus 147 commits), then to `3f8bbc4`, which adds the five commits of J1410 experiment 3
-(G30, adopted after J1880), then to `1b63404`, which adds three socket rebind fixes (G31, adopted after J1894): `7e93838`
-plus **155 commits**, +37,443 / −1,020 lines in 84 files. G01 is upstream now (`d16adae`,
+(G30, adopted after J1880), then to `7eaa24f`, which adds five socket rebind and set-up fixes (G31, adopted after J1894 and
+J1898): `7e93838` plus **157 commits**, +37,522 / −1,026 lines in 84 files. G01 is upstream now (`d16adae`,
 2026-12-01). §3.0 has today's groups and sizes; the table after it is the J1141 description, kept for its evidence.
 
 ## 1. Summary
@@ -80,12 +80,13 @@ existing peer drops its live session, relevant to G04), #228 (preshared key in `
 
 ### 3.0 The series today (J1860, 2026-12-05)
 
-Counted on the reordered branch `j1860-upstream-20261205-ordered-uapi` at `4b9190b` (each commit carries a `Series-Group:` trailer;
-its tree is identical to the pin `1b63404`). The earlier `j1860-upstream-20261205-ordered-exp3` (`d827bda`, 152 commits, the tree
+Counted on the reordered branch `j1860-upstream-20261205-ordered-fatal` at `4d6d2dd` (each commit carries a `Series-Group:` trailer;
+its tree is identical to the pin `7eaa24f`). The earlier `j1860-upstream-20261205-ordered-uapi` (`4b9190b`, 155 commits, the tree
+of `1b63404`) lacks the last two G31 commits, `j1860-upstream-20261205-ordered-exp3` (`d827bda`, 152 commits, the tree
 of `3f8bbc4`) is the same series without G31, and `j1860-upstream-20261205-ordered` (`5498bba`, 147 commits, the tree of
-`2b1325f`) is also without G30. Positions 1–135 have the same trees in all three, and 1–140 in the last two. Size is insertions plus deletions summed over the group's commits, so a line that two
-commits touch counts twice (the sum is +40,811 / −4,388; the net diff against `7e93838` is +37,443 / −1,020). "Positions"
-is where the group's commits sit in the 155-commit series, oldest first.
+`2b1325f`) is also without G30. Positions 1–135 have the same trees in all four, 1–140 in the last three, and 1–143 in the last two. Size is insertions plus deletions summed over the group's commits, so a line that two
+commits touch counts twice (the sum is +40,908 / −4,412; the net diff against `7e93838` is +37,522 / −1,026). "Positions"
+is where the group's commits sit in the 157-commit series, oldest first.
 
 | Group | What | Commits | Size (+/−) | Positions | Change since J1141 |
 |---|---|---:|---|---|---|
@@ -102,25 +103,25 @@ is where the group's commits sit in the 155-commit series, oldest first.
 | G11 | receive worker bypass | 1 | +140/−115 | 2 | |
 | G12 | parallel crypto pipeline | 25 | +9,104/−1,188 | 15–126 | |
 | G13 | inline crypto policy | 5 | +107/−18 | 44–131 | |
-| G14 | receive-side CoDel/ECN | 11 | +3,689/−441 | 45–148 | |
+| G14 | receive-side CoDel/ECN | 11 | +3,689/−441 | 45–150 | |
 | G15 | handshake backlog | 1 | +510/−90 | 114 | |
 | G16 | per-peer timer deadlines | 5 | +1,910/−312 | 115–135 | Added idle wakeup removal (J1150, D81) and the #605 and #662 timer fixes. |
 | G17 | GRO zero-copy, merged TUN runs | 3 | +446/−92 | 68–82 | Added reclaim of full receive chunks (D331, J1150). |
 | G18 | reply priority | 8 | +812/−51 | 71–110 | Added replies-first on the send path by default (J1143). |
-| G19 | macOS queue bounds | 4 | +222/−10 | 40–152 | |
+| G19 | macOS queue bounds | 4 | +222/−10 | 40–154 | |
 | G20 | macOS connected sends | 22 | +4,075/−660 | 83–109 | |
 | G21 | macOS dual-stack bind | 3 | +420/−130 | 99–101 | |
 | G22 | macOS `sendmsg_x`/`recvmsg_x` | 2 | +2,036/−326 | 104–105 | |
 | G23 | bench and diagnostics | 6 | +5,249/−90 | 26–129 | |
-| G24 | CLI-only changes | 2 | +75/−1 | 153–154 | Added: drop the `cdylib` crate type (#580, J1173). |
+| G24 | CLI-only changes | 2 | +75/−1 | 155–156 | Added: drop the `cdylib` crate type (#580, J1173). |
 | **G25** | small datagrams leave from a second UDP socket, opt-in per peer (J1159) | 2 | +1,163/−67 | 111–112 | New. **LOCAL**: the side socket marks its datagrams in a way the WireGuard wire format does not define. |
 | **G26** | foldhash-seeded per-packet hash tables and route cache (J1226, J1266) | 2 | +176/−43 | 113–123 | New. **PERF** (small). |
-| **G27** | D81 idle and battery policy: handshake back-off for keepalive-only peers, endpoint change signal, parallel initiations, writability watch only while blocked, admission retry (J1253, J1265) | 8 | +966/−73 | 116–150 | New. **API/PERF**, product-driven; discussion only. |
+| **G27** | D81 idle and battery policy: handshake back-off for keepalive-only peers, endpoint change signal, parallel initiations, writability watch only while blocked, admission retry (J1253, J1265) | 8 | +966/−73 | 116–152 | New. **API/PERF**, product-driven; discussion only. |
 | **G28** | wipe cookie keys and UAPI preshared keys (#260) | 1 | +178/−46 | 12 | New. **BUG**-class hardening; a candidate after G02. |
-| **G29** | rustfmt what the `7e93838` rebase left unformatted (J1860) | 1 | +16/−23 | 155 | New. Formatting only. |
+| **G29** | rustfmt what the `7e93838` rebase left unformatted (J1860) | 1 | +16/−23 | 157 | New. Formatting only. |
 | **G30** | responder reuses the validated first half of a handshake initiation (J1410 experiment 3, J1880 review rounds 1–3) | 5 | +391/−91 | 136–140 | New. **PERF**, security-relevant (handshake state). −23% responder CPU per initiation (#260 comment 128373). Placed after G15 in the group order. |
-| **G31** | a failed socket rebind brings the device down visibly: close the old socket before a stopped connection returns, send API handshakes without a lasting socket clone, report a failed rebind as a fatal error (J1851, J1880 side finding, J1894) | 3 | +260/−19 | 141–143 | New. **BUG**, a candidate: before it, a key-only UAPI `set` whose bind failed left the device with no socket and no error. Changes `gotatun-cli` to exit when a `set` cannot bind (#260 comment 128406). |
-| | **Total** | **155** | +40,811/−4,388 | | |
+| **G31** | a failed socket rebind brings the device down visibly: close the old socket before a stopped connection returns, send API handshakes without a lasting socket clone, report a failed rebind, and then every set-up failure, as a fatal error with its own variant; two macOS test clippy fixes (J1851, J1880 side finding, J1894, J1898) | 5 | +357/−43 | 141–145 | New. **BUG**, a candidate: before it, a key-only UAPI `set` whose bind failed left the device with no socket and no error. Changes `gotatun-cli` to exit when a `set` cannot bind (#260 comment 128406). |
+| | **Total** | **157** | +40,908/−4,412 | | |
 
 **Order.** The series now starts with the candidates as early as their text allows, and ends with the local groups (G24, G29).
 It is not grouped end to end: G02's first commit edits code that G10, G11, G06 and G08 add, so those four go first; G03
@@ -170,7 +171,7 @@ comments included).
 | **G23** | Bench and diagnostics: the R4b overlay (4,719 lines), queue-depth sampler, bench knobs (`GOTATUN_BENCH_*`, `GOTATUN_DIAG_*`) | 6 | +5,249/−90 | **LOCAL-BENCH** | n/a | | | Keep local. Environment-variable knobs read at run time are not something to ask upstream for. |
 | **G24** | `gotatun-cli` disables transparent huge pages at start (`68a4a7c`) | 1 | +68/−0 | **LOCAL** | clean | none | Low. | RSS footprint of the product's CLI. Could be offered as an opt-in flag later; no evidence of value for upstream's users. |
 
-The appendix lists today's 155 commits with their groups. The J1141 list of 126 commits is in git history.
+The appendix lists today's 157 commits with their groups. The J1141 list of 126 commits is in git history.
 
 ### 3.1 Honest read of the evidence
 
@@ -414,8 +415,8 @@ State between runs is one file, `~/.cache/gotatun-watch/last.json` (last seen ti
 
 ### 7.3 Order the series so candidates come first
 
-**Done in part** (J1860, 2026-12-05): branch `j1860-upstream-20261205-ordered-uapi` (`4b9190b`, with G30 and G31; before it
-`j1860-upstream-20261205-ordered-exp3`, `d827bda`, and `j1860-upstream-20261205-ordered`, `5498bba`) has `Series-Group:` trailers, a tree
+**Done in part** (J1860, 2026-12-05): branch `j1860-upstream-20261205-ordered-fatal` (`4d6d2dd`, with G30 and G31; before it
+`j1860-upstream-20261205-ordered-uapi`, `4b9190b`, `j1860-upstream-20261205-ordered-exp3`, `d827bda`, and `j1860-upstream-20261205-ordered`, `5498bba`) has `Series-Group:` trailers, a tree
 identical to the pin, and a passing `cargo check --workspace --all-targets --all-features` on every commit (Linux only, so macOS-only code
 was not compiled per commit). The order was computed from text dependencies between commits (a commit that changes
 lines another commit added must come after it), plus one dependency the compiler found: the J1425 TUN headroom commit
@@ -596,8 +597,8 @@ Post in <https://github.com/mullvad/gotatun/discussions/new?category=ideas>.
 
 ## Appendix: every fork commit and its group
 
-The series on `j1860-upstream-20261205-ordered-uapi` (`4b9190b`), oldest first, on upstream `main` `7e93838`. 155 commits, no
-merges; the tree equals the pin `1b63404`. Subjects are cut at 110 characters. The J1141 list of 2026-11-24 (pin `e6efb96`) is
+The series on `j1860-upstream-20261205-ordered-fatal` (`4d6d2dd`), oldest first, on upstream `main` `7e93838`. 157 commits, no
+merges; the tree equals the pin `7eaa24f`. Subjects are cut at 110 characters. The J1141 list of 2026-11-24 (pin `e6efb96`) is
 in this file's git history.
 
 | # | Group | Commit | Subject |
@@ -745,15 +746,17 @@ in this file's git history.
 | 141 | G31 | `052fba0` | Close the UDP socket before a stopped connection returns (#260, J1880 side finding) |
 | 142 | G31 | `66a9711` | Send API handshake packets without keeping a socket clone (#260, J1894 F1) |
 | 143 | G31 | `a05128e` | Report a failed rebind as a fatal device error (#260, J1894 F3) |
-| 144 | G14 | `da57a24` | fix(aqm): expire deferred signals across a backward clock step (#260, D397) |
-| 145 | G14 | `8202430` | style(aqm): format the short-drain regression assertion (#260) |
-| 146 | G14 | `c4837a7` | fix(aqm): expire deferred signals across a forward clock step (#260, D397) |
-| 147 | G14 | `aea2d80` | test(aqm): retain the fixed-run-order fairness diagnostic (#260, D397) |
-| 148 | G14 | `6734139` | fix(aqm): spread bulk CE marks within ordered receive runs (#260, D397) |
-| 149 | G27 | `4a1a12a` | Retry an active handshake once in the next admission window (#260, J1265) |
-| 150 | G27 | `68524a1` | fix: withdraw endpoint confirmation when a tunnel loses its sessions (#260, J1265) |
-| 151 | G19 | `4b48e42` | test(macos): pin a utun max-pending-packets setter (red) (#260, J673) |
-| 152 | G19 | `33edbd9` | perf(macos): let a utun queue more than one packet for its reader (#260, J673) |
-| 153 | G24 | `b62c2e9` | perf: disable THP on Linux CLI startup (#260) |
-| 154 | G24 | `dbc7f69` | Drop the cdylib crate type: dependents no longer link a shared library (#580, J1173) |
-| 155 | G29 | `4b9190b` | style: rustfmt what the upstream 7e93838 rebase left unformatted (#260, J1860) |
+| 144 | G31 | `1dcd881` | Report every connection set-up failure as a fatal error, with its own variant (#260, J1894 follow-up) |
+| 145 | G31 | `c5597b3` | Fix the two macOS clippy errors in the gotatun tests (#260, J1894 follow-up) |
+| 146 | G14 | `7778189` | fix(aqm): expire deferred signals across a backward clock step (#260, D397) |
+| 147 | G14 | `46b8614` | style(aqm): format the short-drain regression assertion (#260) |
+| 148 | G14 | `b24a6d1` | fix(aqm): expire deferred signals across a forward clock step (#260, D397) |
+| 149 | G14 | `3ac6d6d` | test(aqm): retain the fixed-run-order fairness diagnostic (#260, D397) |
+| 150 | G14 | `4bb1e3c` | fix(aqm): spread bulk CE marks within ordered receive runs (#260, D397) |
+| 151 | G27 | `633c7d0` | Retry an active handshake once in the next admission window (#260, J1265) |
+| 152 | G27 | `3598e2f` | fix: withdraw endpoint confirmation when a tunnel loses its sessions (#260, J1265) |
+| 153 | G19 | `efb56eb` | test(macos): pin a utun max-pending-packets setter (red) (#260, J673) |
+| 154 | G19 | `0b859f1` | perf(macos): let a utun queue more than one packet for its reader (#260, J673) |
+| 155 | G24 | `5cf2d42` | perf: disable THP on Linux CLI startup (#260) |
+| 156 | G24 | `8f700f6` | Drop the cdylib crate type: dependents no longer link a shared library (#580, J1173) |
+| 157 | G29 | `4d6d2dd` | style: rustfmt what the upstream 7e93838 rebase left unformatted (#260, J1860) |

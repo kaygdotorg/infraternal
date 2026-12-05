@@ -87,10 +87,10 @@ scripts/gotatun-upstream-sync sync --fork ~/Developer/Worktrees/gotatun-sync --c
 On 2026-12-05 (J1860, #260) the fork was rebased onto upstream `main`
 `7e9383825f25` (0.11.0) as `j1860-upstream-20261205` (`2b1325f4748e`, 147
 linear commits). J1410 experiment 3 (five commits, adopted after J1880)
-follows on `j1851-exp3-responder-state` (`3f8bbc420b1e`), then the three
-socket rebind fixes adopted after J1894. The product pins
-`j1860-pin-20261205` (`1b6340431176`): 155 linear commits, no merges. The
-branch `j1860-upstream-20261205-ordered-uapi` (`4b9190b1038d`) holds the same
+follows on `j1851-exp3-responder-state` (`3f8bbc420b1e`), then the five
+socket rebind and set-up fixes adopted after J1894 and J1898. The product pins
+`j1860-pin-20261205` (`7eaa24f385f5`): 157 linear commits, no merges. The
+branch `j1860-upstream-20261205-ordered-fatal` (`4d6d2ddcbdb1`) holds the same
 tree with the commits reordered so upstream candidates come as early as their
 text allows. Each commit there carries a `Series-Group: Gnn` trailer and passed
 `cargo check --workspace --all-targets --all-features` on Linux. Start the
