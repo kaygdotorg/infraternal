@@ -64,6 +64,7 @@ export interface BranchedOptions {
   openRename?: (row: HTMLElement) => boolean;
 }
 
+/** What a host can ask of a drawn tree: choose a row, fold a section, rename a row, and let go of it. */
 export interface BranchedMenu {
   /** `notify` is false only when synchronizing a model update back into the tree. */
   select(id: string, instant?: boolean, notify?: boolean): void;

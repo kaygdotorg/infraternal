@@ -3,11 +3,13 @@
 import { expect, test } from "bun:test";
 import { FakeMeshServer, seedMesh } from "./mesh-server";
 
+/** A double with the rule pages on and one rule, build-01 to nix-cache. */
 const server = (): FakeMeshServer => {
   const fake = new FakeMeshServer(seedMesh([{ id: "g1", from: "build-01", to: "nix-cache" }]), "ready");
   fake.includeRules = true;
   return fake;
 };
+/** The name the double derives for that rule. */
 const NAME = "build-01-to-nix-cache";
 
 test("a delete without the receipt of its review is a conflict, and the receipt of another rule does not fit", async () => {

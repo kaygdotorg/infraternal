@@ -6,6 +6,7 @@
  */
 import { expect, test, type Page } from "playwright/test";
 
+/** One action the Mesh double received. */
 type Call = { action: string; input: Record<string, unknown> };
 
 /** Opens the removal page of the first rule, with the double answering as the options say. */

@@ -251,7 +251,8 @@ test("walking down the sidebar with the arrows never drops the focus", async ({ 
     document.addEventListener("focusout", () => requestAnimationFrame(() => { if (document.activeElement === document.body) drops.push(row); }));
   });
   for (let step = 0; step < 30; step++) await page.keyboard.press("ArrowDown");
-  await page.waitForTimeout(500);
+  // Two frames let a late redraw settle before the drops are read.
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
   expect(await page.evaluate(() => (window as unknown as { drops: string[] }).drops), "rows the focus left for the page body").toEqual([]);
 });
 
