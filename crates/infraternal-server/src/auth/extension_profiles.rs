@@ -188,7 +188,24 @@ async fn session_expiry(auth: &Auth, session: &WebSession, time: i64) -> HttpRes
         .map_err(|error| authority_error(&error))
 }
 
-/// Issue a short-lived ticket for a key named by a live product session.
+/// Linking a browser is an ordinary admin change (D333), so it needs the browser admin window: a passkey tap within
+/// the configured minutes. A session whose window has closed gets 428 and the product asks for the tap in place, then
+/// repeats the request. The check uses the same predicate as every governed action, so the two cannot disagree.
+async fn require_admin_window(auth: &Auth, session: &WebSession, time: i64) -> HttpResult<()> {
+    let fresh: bool = sqlx::query_scalar(infraternal_plugin_api::FRESH_SESSION_SQL)
+        .bind(&session.hash)
+        .bind(&session.user)
+        .bind(time)
+        .bind(time)
+        .bind(auth.admin_window.seconds())
+        .bind(time)
+        .fetch_one(&auth.pool)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if fresh { Ok(()) } else { Err(StatusCode::PRECONDITION_REQUIRED) }
+}
+
+/// Issue a short-lived ticket for a key named by a live product session. Needs the admin window (see above).
 async fn approve(
     State(auth): State<Auth>,
     headers: HeaderMap,
@@ -196,6 +213,7 @@ async fn approve(
 ) -> HttpResult<Json<Value>> {
     let time = now(&auth)?;
     let session = web_session(&auth, &headers, time).await?;
+    require_admin_window(&auth, &session, time).await?;
     let key = public_key(&body)?;
     PublicKey::from_bytes(&key).map_err(|_| StatusCode::BAD_REQUEST)?;
     let ticket = crypto::random();
@@ -569,6 +587,32 @@ mod tests {
             .unwrap(),
         );
         headers
+    }
+
+    /// Approving needs the admin window: a closed window answers 428 and a new tap lets the same request through.
+    #[tokio::test]
+    async fn approve_needs_the_admin_window_and_a_new_tap_reopens_it() {
+        let (auth, token, web, _) = fixture().await;
+        let app = crate::runtime::test_auth_admission_router(auth.clone());
+        let body = enrollment_body(&SecretKey::generate().unwrap());
+        let window = auth.admin_window.seconds();
+        sqlx::query("UPDATE sessions SET fresh=? WHERE token_hash=?")
+            .bind(NOW - window - 1)
+            .bind(crypto::hash(&token))
+            .execute(&auth.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            post(&app, "approve", &web, &body).await.status(),
+            StatusCode::PRECONDITION_REQUIRED
+        );
+        sqlx::query("UPDATE sessions SET fresh=? WHERE token_hash=?")
+            .bind(NOW)
+            .bind(crypto::hash(&token))
+            .execute(&auth.pool)
+            .await
+            .unwrap();
+        assert_eq!(post(&app, "approve", &web, &body).await.status(), StatusCode::OK);
     }
 
     /// Prove that a valid ticket redeems once and session changes remove its authority.
