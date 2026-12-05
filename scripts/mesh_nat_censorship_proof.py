@@ -1505,12 +1505,18 @@ def restart_linked_handoff(
     trace.append(restart_sample(topology, members, started))
     via = [next((pair.get("via") for pair in relay_status(member).get("relayed", [])), None)
            for member in members]
+    if stop_saved is not None and replies[0] is not None:
+        while time.monotonic() - started < 2 and saved_relays(members[0]) != replacement["relays"]:
+            # sleep: give the input observer time to commit the authenticated replacement.
+            time.sleep(0.02)
+    saved_after = saved_relays(members[0])
     return {
         "candidate_links": max(linked, candidate_stats()["links"]),
         "candidate_dropped_data": dropped,
         "kept_startup_list": saved == listed["relays"],
         "kept_list_after_startup_replay": after_replay == listed["relays"],
-        "kept_list_after_recovery": saved_relays(members[0]) == listed["relays"],
+        "kept_list_after_recovery": saved_after == listed["relays"],
+        "committed_replacement": saved_after == replacement["relays"],
         "restarted_on_previous_relay": via[0] == RELAY_NAME,
         "via": via,
         "ready_ms": round((ready - started) * 1000, 3),
@@ -2387,13 +2393,14 @@ def outer(args: argparse.Namespace) -> int:
                             and (args.direct_case != "restart-linked-handoff"
                                  or replacement.get("candidate_links", 0) > 0
                                  and replacement.get("kept_list_after_startup_replay")
+                                 and replacement.get("kept_list_after_recovery")
                                  and replacement["restart_reply_ms"] <= 2000)
                             for cut in cuts if (replacement := cut.get("replacement")))
             print(json.dumps({"trials": len(cuts), "previous_relay_restored": recovered}))
             return int(recovered != len(cuts))
         if args.direct_case == "restart-dead-saved-relay":
             recovered = sum(replacement.get("kept_list_after_startup_replay")
-                            and replacement.get("kept_list_after_recovery")
+                            and replacement.get("committed_replacement")
                             and replacement.get("via") == [replacement_relay_name] * 2
                             and replacement.get("restart_reply_ms") is not None
                             and replacement["restart_reply_ms"] <= 2000
