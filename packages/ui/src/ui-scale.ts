@@ -126,3 +126,22 @@ export function cssPx(el: Element, name: string, fallback: number): number {
   probe.remove();
   return Number.isFinite(px) && px > 0 ? px : fallback;
 }
+
+/**
+ * Resolves several custom-property lengths in one pass: every probe is put in the page first and read after, so the browser resolves
+ * styles once for all of them. `cssPx` called once per length costs one style recalculation each (it appends, then reads).
+ */
+export function cssPxAll(el: Element, lengths: readonly (readonly [name: string, fallback: number])[]): number[] {
+  const probes = lengths.map(([name, fallback]) => {
+    const probe = document.createElement("span");
+    probe.style.cssText = `position:absolute;visibility:hidden;pointer-events:none;width:var(${name}, ${fallback}px);height:0`;
+    return probe;
+  });
+  el.append(...probes);
+  const out = probes.map((probe, index) => {
+    const px = Number.parseFloat(getComputedStyle(probe).width);
+    return Number.isFinite(px) && px > 0 ? px : lengths[index]![1];
+  });
+  for (const probe of probes) probe.remove();
+  return out;
+}

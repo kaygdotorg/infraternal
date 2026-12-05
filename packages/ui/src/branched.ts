@@ -2,7 +2,7 @@
 import { ICON_DETACHED, icon } from "./icons";
 import { onDoubleActivate } from "./double-activate";
 
-import { cssPx, UI_SIZE_EVENT } from "./ui-scale";
+import { cssPxAll, UI_SIZE_EVENT } from "./ui-scale";
 import { triggeredByKeyboard } from "./input-source";
 import { EASE_OUT } from "./motion";
 /** One selectable leaf or group caption inside a branched sidebar section. */
@@ -263,7 +263,7 @@ export function branchedMenu(
     const sections = [...host.querySelectorAll<HTMLElement>(".bm-sec")].map((section) => {
       const list = section.querySelector<HTMLElement>("ul")!;
       const leaves = [...list.querySelectorAll<HTMLElement>(".bm-leaf")];
-      if (!lengths) { radius = cssPx(list, "--bm-radius", RADIUS); stub = cssPx(list, "--bm-stub", STUB); lengths = { x: cssPx(list, "--bm-x", 0) }; }
+      if (!lengths) { const [r, st, x] = cssPxAll(list, [["--bm-radius", RADIUS], ["--bm-stub", STUB], ["--bm-x", 0]]); radius = r!; stub = st!; lengths = { x: x! }; }
       const { x } = lengths;
       return {
         section, list, leaves, x, height: list.offsetHeight,
