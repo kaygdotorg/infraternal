@@ -98,7 +98,8 @@ mod tests {
         assert!(rate.source("127.0.0.2".parse().unwrap(), 10).is_ok());
         assert!(rate.source(mapped, 70).is_ok());
         for host in 1..=20 {
-            let address = IpAddr::V6((0x2001_0db8_0000_0001_0000_0000_0000_0000_u128 | host).into());
+            let address =
+                IpAddr::V6((0x2001_0db8_0000_0001_0000_0000_0000_0000_u128 | host).into());
             assert!(rate.source(address, 10).is_ok());
         }
         let address = IpAddr::V6(0x2001_0db8_0000_0001_0000_0000_0000_ffff_u128.into());

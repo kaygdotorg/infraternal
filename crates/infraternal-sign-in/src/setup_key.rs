@@ -21,7 +21,7 @@ const ENCODED_BYTES: usize = (BYTES * 8).div_ceil(6);
 pub struct ClaimRequest {
     /// An exact retry reuses this identifier.
     pub request_id: Uuid,
-    /// Canonical MachineRecord bytes, encoded as unpadded base64url.
+    /// Canonical `MachineRecord` bytes, encoded as unpadded base64url.
     pub record: String,
     /// Composite proof over the deployment, policy ID, request ID and record.
     pub proof: String,
@@ -103,7 +103,7 @@ impl SetupKey {
         bytes[177..].copy_from_slice(&checksum[..4]);
         let mut result = Zeroizing::new(String::with_capacity(PREFIX.len() + ENCODED_BYTES));
         result.push_str(PREFIX);
-        URL_SAFE_NO_PAD.encode_string(&*bytes, &mut result);
+        URL_SAFE_NO_PAD.encode_string(bytes.as_slice(), &mut result);
         result
     }
 
