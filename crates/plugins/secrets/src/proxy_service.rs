@@ -166,6 +166,11 @@ impl AuditSync {
                     if synced.is_err() {
                         state.failed = true;
                         wake.notify_all();
+                        drop(state);
+                        let _ = writeln!(
+                            io::stderr().lock(),
+                            "<3>infraternal credential proxy stopped accepting requests after an audit disk sync failed"
+                        );
                         return;
                     }
                     state.durable = group;
