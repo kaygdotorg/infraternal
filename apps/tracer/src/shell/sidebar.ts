@@ -198,9 +198,15 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
   }));
 
   let active = "";
-  const rows = (): HTMLElement[] => [...blocks.querySelectorAll<HTMLElement>(ROWS)].filter((row) => !row.closest(".bm-sec:not([data-open]) .bm-fold") && row.getClientRects().length > 0);
+  /** Whether a row is on screen: not inside a folded section, and laid out. The layout read is the expensive part, so ask it last. */
+  const listed = (row: HTMLElement): boolean => !row.closest(".bm-sec:not([data-open]) .bm-fold") && row.getClientRects().length > 0;
+  const rows = (): HTMLElement[] => [...blocks.querySelectorAll<HTMLElement>(ROWS)].filter(listed);
   const idOf = (row: Element): string => row.classList.contains("bm-head") ? row.parentElement?.dataset.id ?? "" : (row as HTMLElement).dataset.id ?? "";
-  const rowOf = (id: string): HTMLElement | undefined => rows().find((row) => idOf(row) === id);
+  /** The listed row of `id`. Only rows of that id are asked whether they are laid out: filtering them all first forced a layout read per row on every redraw. */
+  const rowOf = (id: string): HTMLElement | undefined => {
+    for (const row of blocks.querySelectorAll<HTMLElement>(ROWS)) if (idOf(row) === id && listed(row)) return row;
+    return undefined;
+  };
   /** One tab stop in the whole sidebar: the row of what is on screen. */
   const roving = (at?: HTMLElement): void => {
     const here = at ?? rowOf(active) ?? rows()[0];
