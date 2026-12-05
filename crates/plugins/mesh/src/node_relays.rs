@@ -2656,6 +2656,53 @@ mod tests {
         (RelayManager::new(owner, &RelayList::default()), list)
     }
 
+    /// A stale DNS result that finishes after a same-list retry cannot undo it. The retry
+    /// bumps the DNS epoch, so the older failure is ignored: the status stays Clean and the
+    /// full list stays published (#705 J1839 N1). Without the bump this test fails.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    #[test]
+    fn stale_dns_failure_after_same_list_retry_keeps_the_list_clean() {
+        let _guard = lock(&crate::node_actions::RELAY_DNS_TEST_LOCK);
+        let (manager, list) = dns_review_fixture();
+        let (started, running) = std::sync::mpsc::channel();
+        let (release, waiting) = std::sync::mpsc::channel::<()>();
+        assert!(
+            manager
+                .set_list(&list, None, || DnsRefresh::Blocking(Box::new(move || {
+                    started.send(()).expect("signal stale refresh");
+                    waiting.recv().expect("release stale refresh");
+                    Err(io::ErrorKind::NotConnected.into())
+                })))
+                .accepted
+        );
+        running
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first DNS refresh starts");
+        assert!(manager.activate_pending(|| Ok(true)));
+        {
+            let state = lock(&manager.state);
+            assert!(state.dns_status == DnsStatus::Clean);
+            assert_eq!(state.relays, list.relays);
+        }
+        release.send(()).expect("finish the stale DNS snapshot");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while lock(&manager.state).dns_worker {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the DNS worker must finish the stale job"
+            );
+            // sleep: poll the blocking worker, which has no completion signal of its own.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let state = lock(&manager.state);
+        assert!(
+            state.dns_status == DnsStatus::Clean,
+            "a stale failure must not defer the current list"
+        );
+        assert_eq!(state.relays, list.relays);
+        assert_eq!(state.pending_relays, None);
+    }
+
     /// A node connects to at most one home relay and three standbys even if more are listed (D402 Q9).
     #[tokio::test]
     async fn resolve_bounds_connected_relays_to_home_plus_three_standbys() {
