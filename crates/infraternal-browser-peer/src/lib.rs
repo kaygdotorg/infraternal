@@ -258,30 +258,35 @@ pub mod wasm {
 
     #[wasm_bindgen]
     impl PqHandshake {
-        /// Start an attempt bound to both `WireGuard` keys, the target host and the pair token,
-        /// trusting only `node_identity` (the node's raw composite public key, pinned from the
-        /// roster, never taken from the lease response).
+        /// Start an attempt bound to both `WireGuard` keys, the lease's target host and the pair
+        /// token, trusting only the caller's roster pin: `node_host_id` (the 16-byte host the
+        /// caller means to reach) and `node_identity` (that host's raw composite public key).
+        /// Neither pin value is ever taken from the lease response.
+        ///
+        /// The transcript binds `lease_target_host_id`, and the node proof only verifies when it
+        /// equals `node_host_id`, so a lease that names another host fails here.
         ///
         /// # Errors
         /// Returns a JavaScript error string if a key or identifier has the wrong length, the
         /// identity key does not parse, or the platform has no random source.
         #[wasm_bindgen(constructor)]
         pub fn new(
+            node_host_id: &[u8],
             node_identity: &[u8],
             browser_wg: &[u8],
             node_wg: &[u8],
-            target_host_id: &[u8],
+            lease_target_host_id: &[u8],
             pair_token: &[u8],
         ) -> Result<Self, JsValue> {
             let invalid = |_| JsValue::from_str("post-quantum binding has a wrong length");
             let binding = Binding {
                 browser_wg: browser_wg.try_into().map_err(invalid)?,
                 node_wg: node_wg.try_into().map_err(invalid)?,
-                target_host_id: target_host_id.try_into().map_err(invalid)?,
+                target_host_id: lease_target_host_id.try_into().map_err(invalid)?,
                 pair_token: pair_token.try_into().map_err(invalid)?,
             };
-            let pin =
-                PinnedNodeVerifier::new(binding.target_host_id, node_identity).map_err(to_js)?;
+            let pinned_host: [u8; 16] = node_host_id.try_into().map_err(invalid)?;
+            let pin = PinnedNodeVerifier::new(pinned_host, node_identity).map_err(to_js)?;
             let kem = MlKem1024Initiator::generate().map_err(to_js)?;
             Ok(Self {
                 binding,

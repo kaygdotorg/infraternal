@@ -62,6 +62,9 @@ const PQ_TAG = 0xf1;
 /** Raw length of a composite ML-DSA-65 + Ed25519 public key (`infraternal-sig`). */
 const NODE_IDENTITY_BYTES = 1_984;
 
+/** Length of a host identifier as the lease and the post-quantum transcript carry it. */
+const NODE_HOST_ID_BYTES = 16;
+
 /**
  * One-shot rekey check delay after outbound application traffic (matches WireGuard REKEY_AFTER_TIME).
  * When the open peer is idle, no timer is armed at all so idle open tabs incur zero peer wakeups.
@@ -154,6 +157,12 @@ export interface MeshPeerOptions {
    * node must prove this key over the post-quantum exchange. Without it the attempt refuses at once.
    */
   nodeIdentity?: Uint8Array;
+  /**
+   * The 16-byte host identifier that {@link nodeIdentity} belongs to, from the same roster entry.
+   * The lease must name this host, and the node proof must be for it. Without it the attempt
+   * refuses at once.
+   */
+  nodeHostId?: Uint8Array;
 }
 
 /**
@@ -712,6 +721,10 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
     // any network request so a browser without the roster pin costs nothing.
     throw new Error("Browser mesh needs the node's pinned roster identity key (#580)");
   }
+  const nodeHostId = options.nodeHostId;
+  if (nodeHostId?.length !== NODE_HOST_ID_BYTES) {
+    throw new Error("Browser mesh needs the pinned roster host ID with the identity key (#580)");
+  }
   const timeoutMs = options.timeoutMs ?? CONNECT_TIMEOUT_MS;
   const combinedController = new AbortController();
   const onExternalAbort = (): void => {
@@ -774,6 +787,11 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
     const targetHostId = fromBase64(leaseData.target_host_id);
     // The coordinator names the node key, but the PQ exchange only completes if the node proves
     // its pinned identity over a transcript that binds this key (J1689 P1, D427).
+    // The coordinator must not swap the host: the lease has to name the host the caller pinned.
+    // The WASM node proof check enforces this again against the pinned host (D427).
+    if (!bytesEqual(targetHostId, nodeHostId)) {
+      throw new Error("Browser mesh lease names a different host than the pinned one");
+    }
     const serverWgPub = fromBase64(leaseData.server_wg_public_key);
     const browserIpv4 = parseIpv4(leaseData.browser_ipv4);
     const serverIpv4 = parseIpv4(leaseData.server_ipv4);
@@ -792,7 +810,8 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
         signedLease,
         connectionSecret,
         pairToken,
-        startPq: () => new PqHandshake(nodeIdentity, wgPubRaw, serverWgPub, targetHostId, pairToken),
+        startPq: () =>
+          new PqHandshake(nodeHostId, nodeIdentity, wgPubRaw, serverWgPub, targetHostId, pairToken),
         makePeer: (handshake) => key.peer(handshake, browserIpv4, serverIpv4),
       },
       relayStart,

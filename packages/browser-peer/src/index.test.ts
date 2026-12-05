@@ -20,6 +20,9 @@ import {
 /** A correctly sized node identity pin; these tests stop before the exchange uses it. */
 const nodeIdentity = new Uint8Array(1984);
 
+/** The host ID that goes with {@link nodeIdentity} in a roster entry. */
+const nodeHostId = new Uint8Array(16);
+
 describe("browser-peer hardening (#580)", () => {
   test("MAX_MESSAGE_BYTES matches the 4 MiB protocol limit", () => {
     expect(MAX_MESSAGE_BYTES).toBe(4 * 1024 * 1024);
@@ -88,6 +91,25 @@ describe("browser-peer hardening (#580)", () => {
     expect(fetched).toBe(false);
   });
 
+  test("openMeshPeerSocket refuses before any request without the pinned roster host ID", async () => {
+    let fetched = false;
+    const countingFetch: typeof fetch = (() => {
+      fetched = true;
+      return Promise.reject(new Error("must not be called"));
+    }) as typeof fetch;
+    for (const badHostId of [undefined, new Uint8Array(15)]) {
+      await expect(
+        openMeshPeerSocket({
+          wasmUrl: "https://test.example/peer.wasm",
+          fetchImpl: countingFetch,
+          nodeIdentity,
+          nodeHostId: badHostId,
+        }),
+      ).rejects.toThrow(/pinned roster host ID/i);
+    }
+    expect(fetched).toBe(false);
+  });
+
   test("openMeshPeerSocket aborts a stalled WASM fetch under the shared timeoutMs deadline", async () => {
     let observedAbort = false;
     const stalledFetch: typeof fetch = ((_input: RequestInfo | URL, init?: RequestInit) =>
@@ -104,6 +126,7 @@ describe("browser-peer hardening (#580)", () => {
         fetchImpl: stalledFetch,
         timeoutMs: 25,
         nodeIdentity,
+        nodeHostId,
       }),
     ).rejects.toThrow(/timed out/i);
     expect(observedAbort).toBe(true);
@@ -128,6 +151,7 @@ describe("browser-peer hardening (#580)", () => {
         signal: controller.signal,
         timeoutMs: 5_000,
         nodeIdentity,
+        nodeHostId,
       }),
     ).rejects.toThrow(/hidden|aborted/i);
     expect(observedAbort).toBe(true);
