@@ -492,3 +492,38 @@ connection after a new generation separately.
    **Recommend (a)** if the existing provider and all first-party clients
    can implement it without a second round trip. Prototype before choosing
    or enabling either. Keep the public HTTPS trust choice independent.
+
+## Slice 1 implementation (J1828)
+
+Crate `crates/infraternal-roster` implements the roster with owner choices
+Q1 a (roster keeper) and Q3 a (permit publisher). Q2 stays open behind the
+`AdminKeyProvisioner` trait. Q4 (link proof) is prototyped separately in
+J1829. Nothing calls the crate yet. The server opens the keeper in a later
+slice, once a genesis exists.
+
+| Design item | Where | Notes |
+| --- | --- | --- |
+| Canonical format and limits | `codec.rs`, `limits.rs`, `record.rs` | Marker `IFR1`, big endian, sorted unique keys. Limits: 16,384 machines, 64 MiB snapshots, 64 KiB changes. |
+| Genesis, change, checkpoint | `object.rs` | Genesis is signed by every admin and the keeper. A checkpoint is authenticated only by its pin. |
+| Operation rules | `apply.rs` | One admin signature and the keeper countersignature. New keys prove possession. Retired IDs and keys never return. |
+| Verifier, forks | `verify.rs` | Two keeper-ordered children of one parent halt the verifier. It keeps serving its pin. |
+| Pins on disk | `store.rs` | Checkpoint, change log and an atomic pin. A log behind the pin fails closed. |
+| Gossip | `gossip.rs` | Head tuple of 108 bytes and the next step. No timers. |
+| Roster keeper | `keeper.rs` | Own SQLite file and own key. Compare-and-swap ordering. Setup use counter keyed by policy and request. Continuity record and `observe()` halt. |
+| Permit publisher | `permit.rs` | Grant subkeys capped at 24 hours plus 60 s skew. Refused after withdrawal or an epoch change. |
+| D168 cutover | `cutover.rs` | A genesis plan that admits only machines that prove their new keys. |
+
+Benchmark: `cargo run --release -p infraternal-roster --example roster_bench`.
+Results are on [#763](https://git.kayg.org/kayg/infraternal/issues/763#issuecomment-127705).
+At 10,000 machines, genesis verification took 16–19 ms on ARM build01 and
+49–50 ms on x86 compute02. The design target was 23 ms on ARM.
+
+Choices made inside the approved design:
+
+- A setup use is never given back. This follows this design, not the D370
+  line that returns the use of an expired, unredeemed receipt.
+- The keeper proves continuity locally (database head against its
+  continuity record) and through gossip evidence. It does not wait for
+  peer heads after a restart.
+- Snapshot keys are not parsed one by one. A key is parsed when it enters
+  through a change, or when the genesis builder or cutover checks it.
