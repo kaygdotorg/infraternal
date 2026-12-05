@@ -404,17 +404,13 @@ pub fn verify_terminal_query_sample(data: &[u8]) {
         split.output(session, index as u64, &[*byte], now);
     }
     let spans = |registry: &Registry| {
-        registry
-            .sessions
-            .get(&session)
-            .map(|state| {
-                state
-                    .output
-                    .iter()
-                    .map(|span| (span.start, span.end))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
+        registry.sessions.get(&session).map_or_default(|state| {
+            state
+                .output
+                .iter()
+                .map(|span| (span.start, span.end))
+                .collect::<Vec<_>>()
+        })
     };
     assert_eq!(spans(&whole), spans(&split));
     for registry in [&whole, &split] {
