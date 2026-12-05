@@ -27,8 +27,8 @@ interface HostRemovalFlow {
 
 /** Builds the rows for the hosts and devices the app lists now. */
 export function hostPaletteEntries({ sessions, removal, openShell }: HostPaletteServices): PaletteEntry[] {
-  console.log("DBGHOSTS0");
-  try { return hostPaletteEntries2({ sessions, removal, openShell }); } catch (e) { console.log("DBGHOSTSERR " + String(e) + (e as Error).stack); throw e; }
+  document.body.dataset.dbg = "called";
+  try { return hostPaletteEntries2({ sessions, removal, openShell }); } catch (e) { document.body.dataset.dbg = "ERR " + String(e) + (e as Error).stack; throw e; }
 }
 function hostPaletteEntries2({ sessions, removal, openShell }: HostPaletteServices): PaletteEntry[] {
   const out: PaletteEntry[] = [];
@@ -36,7 +36,7 @@ function hostPaletteEntries2({ sessions, removal, openShell }: HostPaletteServic
   const devices = sessions.devices?.() ?? [];
   const details = hostRowDetails([...hosts, ...devices]);
   const label = removal?.label();
-  console.log("DBGHOSTS", JSON.stringify({ hosts: hosts.map((h) => [h.id, h.name, h.state ?? null]), devices: devices.length, label }));
+  document.body.dataset.dbg = JSON.stringify({ hosts: hosts.map((h) => [h.id, h.name, h.state ?? null]), devices: devices.length, label });
   for (const host of hosts) {
     const info = details.get(host.id);
     if (!host.state) {
