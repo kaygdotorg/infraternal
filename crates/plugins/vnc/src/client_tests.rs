@@ -910,6 +910,138 @@ fn mac_login_uses_the_account_exchange() {
     assert_eq!(&fields[64..74], b"test-only\0");
 }
 
+/// Builds a Mac login offer with the given key group and server public value,
+/// followed by an accepted account and a two-by-one `ServerInit`.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+fn mac_group_peer(generator: u16, modulus: &[u8], public: &[u8]) -> Peer {
+    let mut input = b"RFB 003.889\n".to_vec();
+    input.extend([2, 2, 30]);
+    input.extend(generator.to_be_bytes());
+    input.extend(u16::try_from(modulus.len()).unwrap().to_be_bytes());
+    input.extend_from_slice(modulus);
+    input.extend_from_slice(public);
+    input.extend([0, 0, 0, 0, 0, 2, 0, 1]);
+    input.extend(crate::wire::PixelFormat::XRGB8888_LE.to_wire());
+    input.extend([0, 0, 0, 0]);
+    let mut peer = peer(&[]);
+    peer.input = Cursor::new(input);
+    peer
+}
+
+/// Runs the Mac login with throwaway credentials and no session choice.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+fn mac_group_login(peer: &mut Peer) -> io::Result<MacLogin> {
+    super::apple::login(
+        peer,
+        || Ok(fixture_mac_credentials()),
+        |_| panic!("no session choice was offered"),
+    )
+}
+
+/// A larger published group (RFC 3526, 2048 bits) completes the same exchange.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn mac_login_accepts_a_larger_standard_group() {
+    use openssl::bn::{BigNum, BigNumContext};
+    use openssl::hash::{MessageDigest, hash};
+    use openssl::symm::{Cipher, Crypter, Mode};
+
+    let modulus = BigNum::get_rfc3526_prime_2048().unwrap().to_vec();
+    assert_eq!(modulus.len(), 256);
+    let mut public = [0; 256];
+    public[255] = 8;
+    let mut peer = mac_group_peer(2, &modulus, &public);
+    assert_eq!(
+        mac_group_login(&mut peer).unwrap(),
+        MacLogin {
+            width: 2,
+            height: 1
+        }
+    );
+    assert_eq!(peer.output.len(), 13 + 128 + 256 + 1);
+
+    // The fixture's secret is 3 and its public value is 2^3, so the shared
+    // value is the client's public value cubed.
+    let client_public = BigNum::from_slice(&peer.output[141..397]).unwrap();
+    let mut shared = BigNum::new().unwrap();
+    shared
+        .mod_exp(
+            &client_public,
+            &BigNum::from_u32(3).unwrap(),
+            &BigNum::from_slice(&modulus).unwrap(),
+            &mut BigNumContext::new().unwrap(),
+        )
+        .unwrap();
+    let key = hash(MessageDigest::md5(), &shared.to_vec_padded(256).unwrap()).unwrap();
+    let mut unseal = Crypter::new(Cipher::aes_128_ecb(), Mode::Decrypt, &key, None).unwrap();
+    unseal.pad(false);
+    let mut fields = [0; 144];
+    unseal.update(&peer.output[13..141], &mut fields).unwrap();
+    assert_eq!(&fields[..8], b"fixture\0");
+    assert_eq!(&fields[64..74], b"test-only\0");
+}
+
+/// Groups outside the allow-list are refused before any account field is sent.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn mac_login_refuses_unlisted_key_groups() {
+    let prime = mac_test_modulus_bytes();
+    let mut padded = vec![0];
+    padded.extend_from_slice(&prime);
+    let mut eight = [0; 129];
+    eight[128] = 8;
+    let cases: [(&str, u16, &[u8], &[u8]); 4] = [
+        ("composite 2^1024 - 1", 2, &[255; 128], &eight[1..]),
+        ("generator 5", 5, &prime, &eight[1..]),
+        ("generator 0", 0, &prime, &eight[1..]),
+        ("zero-padded prime", 2, &padded, &eight),
+    ];
+    for (name, generator, modulus, public) in cases {
+        let mut peer = mac_group_peer(generator, modulus, public);
+        let error = mac_group_login(&mut peer).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{name}");
+        assert_eq!(
+            error.to_string(),
+            "The Mac offered an unsupported Screen Sharing key group",
+            "{name}"
+        );
+        assert_eq!(
+            peer.output, b"RFB 003.889\n\x1e",
+            "{name} sent account bytes"
+        );
+    }
+}
+
+/// Server public values outside 2..=p-2 are refused even in a listed group.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn mac_login_refuses_out_of_range_public_values() {
+    let prime = mac_test_modulus_bytes();
+    let mut minus_one = prime;
+    minus_one[127] -= 1;
+    let mut one = [0; 128];
+    one[127] = 1;
+    for (name, public) in [
+        ("zero", [0; 128]),
+        ("one", one),
+        ("p - 1", minus_one),
+        ("p", prime),
+    ] {
+        let mut peer = mac_group_peer(2, &prime, &public);
+        let error = mac_group_login(&mut peer).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{name}");
+        assert_eq!(
+            error.to_string(),
+            "Invalid Screen Sharing exchange parameters",
+            "{name}"
+        );
+        assert_eq!(
+            peer.output, b"RFB 003.889\n\x1e",
+            "{name} sent account bytes"
+        );
+    }
+}
+
 /// Adds a scripted session exchange after a valid Apple login and extended name.
 #[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
 fn mac_choice_peer(exchange: &[u8]) -> Peer {
