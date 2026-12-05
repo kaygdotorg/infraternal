@@ -85,7 +85,7 @@ is where the group's commits sit in the 147-commit series, oldest first.
 
 | Group | What | Commits | Size (+/−) | Positions | Change since J1141 |
 |---|---|---:|---|---|---|
-| G01 | ring-only build fix | 0 | | | **Upstream** as `d16adae` (another author, 2026-12-01). Our commit dropped out of the series. |
+| G01 | ring-only build fix | 0 | | | **Upstream** as `d16adae` (another author, 2026-12-01). J1739's sync onto `24f2ac3` dropped our commit. |
 | G02 | one bad frame does not stop a direction | 3 | +264/−15 | 4–11 | A fresh one-commit version on upstream `main` is ready (§4.1). |
 | G03 | confirmed endpoint | 1 | +138/−4 | 24 | |
 | G04 | network-change API | 11 | +551/−68 | 25–60 | The merge commit is gone. Added the key-only read of installed peers (J1267). |
