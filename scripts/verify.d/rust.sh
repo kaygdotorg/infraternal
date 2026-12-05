@@ -657,6 +657,7 @@ rust_verify_fast() {
     # This probe is opt-in and stays outside the release feature sets.
     rust_run_gate "VNC Apple account probe" cargo test --locked --package infraternal-plugin-vnc --features apple-login
     rust_run_gate "tracer unit suite" ts_verify_units
+    rust_run_gate "browser extension tests" extension_verify_units
     rust_run_gate "SSH inode reuse fixture" scripts/test-ssh-inode-reuse
     # The shared host (#205) patches the native engine and its allocator;
     # the workspace run builds neither. Its shim lib tests are the gate.

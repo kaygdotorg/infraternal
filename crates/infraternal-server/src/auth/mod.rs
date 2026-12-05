@@ -25,6 +25,8 @@ mod devices;
 pub(crate) use devices::ApprovedMachineJoin;
 #[cfg(all(feature = "remote", any(test, feature = "parser-checks")))]
 pub(crate) use devices::check_join_machine_sample;
+/// Browser extension enrollment and session-scoped profile revocation.
+mod extension_profiles;
 mod http;
 /// Same-account API key inventory and revocation.
 pub(crate) mod keys;
@@ -44,6 +46,7 @@ pub(crate) use people_command::{
 /// Account retirement and durable host login cleanup.
 #[cfg(feature = "remote")]
 mod people_removal;
+pub(crate) use extension_profiles::{ExtensionProfileRoute, extension_profile_route};
 pub(crate) use http::{AdmittedBrowserSession, refresh_api_cookie};
 mod recovery;
 mod recovery_rotation;
@@ -317,6 +320,8 @@ pub struct Auth {
     recovery_changes: Arc<account_events::AccountEvents>,
     recovery_clock: Arc<recovery::Clock>,
     revocations: Arc<account_events::AccountEvents>,
+    /// Profiles and one-use installation approvals shared by the auth router.
+    extension_profiles: Arc<extension_profiles::Profiles>,
     /// Browser receipts are bound to the session that requested the key review.
     key_reviews: Arc<Mutex<reviews::Reviews>>,
     /// Pace key audit pruning on session-only traffic without an idle worker.
@@ -478,6 +483,7 @@ impl Auth {
             recovery_changes: Arc::default(),
             recovery_clock,
             revocations: Arc::default(),
+            extension_profiles: Arc::default(),
             key_reviews: Arc::default(),
             key_audit_pruned_at: Arc::default(),
             session_clock_floor: Arc::default(),
