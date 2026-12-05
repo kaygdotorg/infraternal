@@ -30,11 +30,9 @@ test("cancelling the passkey prompt refuses the request without approving it", a
 
 test("Refuse ends the review without presenting a passkey prompt", async ({ page }) => {
   const writes = await mockApprovalReview(page);
-  let prompts = 0;
-  await page.exposeFunction("recordPasskeyPrompt", () => { prompts++; });
   await page.addInitScript(() => {
     Object.defineProperty(navigator.credentials, "get", { value: async () => {
-      await (window as Window & { recordPasskeyPrompt(): Promise<void> }).recordPasskeyPrompt();
+      document.documentElement.dataset.fixturePasskeyPrompt = "opened";
       return null;
     } });
   });
@@ -46,5 +44,5 @@ test("Refuse ends the review without presenting a passkey prompt", async ({ page
   await expect(page.getByRole("heading", { name: "Refused", exact: true })).toBeVisible();
   await expect(page.getByText("Return to the terminal that asked for approval.")).toBeVisible();
   expect(writes).toEqual(["/auth/action-approval-refuse"]);
-  expect(prompts).toBe(0);
+  expect(await page.locator("html").getAttribute("data-fixture-passkey-prompt")).toBeNull();
 });

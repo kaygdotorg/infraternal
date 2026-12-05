@@ -79,6 +79,7 @@ async function openPage(context: BrowserContext, address: string, startupDemo = 
   const page = await context.newPage();
   await expect(await page.request.post("/__mock/reset", { data: { docsStartupDemo: startupDemo } })).toBeOK();
   await expect(await page.request.post("/__mock/bootstrap/reset")).toBeOK();
+  await expect(await page.request.post("/__mock/mesh", { data: {} })).toBeOK();
   await page.addInitScript(STEADY_CURSOR);
   await page.clock.setFixedTime(new Date(FIXED_TIME));
   await page.goto(address);
