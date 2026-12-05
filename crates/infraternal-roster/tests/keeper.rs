@@ -140,21 +140,38 @@ fn issue_policy_with_window(
     tags: Vec<TagId>,
     offline_seconds: Option<std::num::NonZeroU32>,
 ) -> (PolicyId, SetupSecret) {
+    issue_configured_policy(fx, keeper, window, max_uses, tags, |policy| {
+        policy.offline_seconds = offline_seconds;
+    })
+}
+
+/// Order a policy after the test sets the fields it wants to exercise.
+fn issue_configured_policy(
+    fx: &Fixture,
+    keeper: &mut Keeper,
+    window: (u64, u64),
+    max_uses: u32,
+    tags: Vec<TagId>,
+    configure: impl FnOnce(&mut SetupPolicy),
+) -> (PolicyId, SetupSecret) {
     let policy_id = PolicyId::random().unwrap();
     let secret = SetupSecret::generate().unwrap();
-    let policy = SetupPolicy {
+    let mut policy = SetupPolicy {
         policy_id,
         issuer: infraternal_roster::AdminSigner::admin_id(&fx.admin),
         not_before: window.0,
         not_after: window.1,
+        inactivity_seconds: None,
+        initial_deadline: window.1,
         max_uses,
         allowed_kinds: 0b01,
         allowed_modes: 0b01,
         tags,
         settings_digest: [3; 32],
-        offline_seconds,
+        offline_seconds: None,
         secret_commitment: commit(&policy_id, &secret).0,
     };
+    configure(&mut policy);
     let proposal = propose(
         &keeper.view(),
         Operation::IssueSetupPolicy(policy),
@@ -164,6 +181,68 @@ fn issue_policy_with_window(
     .unwrap();
     keeper.order(&proposal.to_bytes()).unwrap();
     (policy_id, secret)
+}
+
+/// Committed uses renew a signed idle deadline. Retries never renew it.
+#[test]
+fn idle_expiry_uses_only_signed_policy_and_committed_claim_times() {
+    let (fx, mut keeper, dir) = keeper();
+    let (policy_id, secret) =
+        issue_configured_policy(&fx, &mut keeper, (1_000, 1_220), 0, vec![], |policy| {
+            policy.inactivity_seconds = std::num::NonZeroU32::new(100);
+            policy.initial_deadline = 1_100;
+        });
+    let clock = TestClock(Cell::new(Some(1_099)));
+    let first = claim(&fx, policy_id, vec![]);
+    let receipt = keeper.claim_setup_use(&first, &secret, &clock).unwrap();
+    clock.0.set(Some(1_150));
+    assert_eq!(
+        keeper.claim_setup_use(&first, &secret, &clock).unwrap(),
+        receipt
+    );
+    drop(keeper);
+    let mut keeper = Keeper::open(dir.path().join("keeper")).unwrap();
+    let second = claim(&fx, policy_id, vec![]);
+    let mut peer = fx.verifier();
+    for bytes in keeper.changes_after(0).unwrap() {
+        assert_eq!(peer.offer(&bytes).unwrap(), Offer::Applied);
+    }
+    let (checkpoint, pin) = peer.checkpoint();
+    let mut peer = Verifier::from_checkpoint(&checkpoint, &pin).unwrap();
+    let mut expired = Delta::from_bytes(&receipt.change).unwrap();
+    expired.header.generation += 1;
+    expired.header.parent = receipt.digest;
+    expired.op = Operation::ClaimSetupUse(SetupClaimOp {
+        policy_id,
+        request_id: second.request_id,
+        use_number: 2,
+        accepted_at: 1_199,
+        record: second.record.clone(),
+    });
+    expired.subject_sig = Some(second.proof.clone());
+    expired.keeper_sig = None;
+    assert!(matches!(
+        peer.offer(&common::order(expired, &fx.keeper)),
+        Err(RosterError::Refused(
+            "setup claim outside the policy window"
+        ))
+    ));
+    clock.0.set(Some(1_198));
+    let second_receipt = keeper.claim_setup_use(&second, &secret, &clock).unwrap();
+    assert_eq!(peer.offer(&second_receipt.change).unwrap(), Offer::Applied);
+    clock.0.set(Some(1_220));
+    assert!(matches!(
+        keeper.claim_setup_use(&claim(&fx, policy_id, vec![]), &secret, &clock),
+        Err(KeeperError::Refused(RosterError::Refused(
+            "setup claim outside the policy window"
+        )))
+    ));
+    clock.0.set(Some(1_219));
+    assert!(matches!(
+        keeper.claim_setup_use(&claim(&fx, policy_id, vec![]), &secret, &clock),
+        Err(KeeperError::ClockWentBack)
+    ));
+    assert_eq!(keeper.view().policy(&policy_id).unwrap().uses, 2);
 }
 
 /// Advance wall and monotonic clocks independently, without waiting in tests.

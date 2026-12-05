@@ -38,7 +38,8 @@ pub const ADMIN_RECORD_BYTES: usize = 16 + 16 + crate::record::COMPOSITE_KEY_BYT
 /// Smallest delegation encoding.
 pub const DELEGATION_BYTES: usize = 1 + 16 + 8 + crate::record::COMPOSITE_KEY_BYTES;
 /// Smallest setup policy encoding (no tags) plus its use counter.
-pub const SETUP_POLICY_MIN_BYTES: usize = 16 + 16 + 8 + 8 + 4 + 1 + 1 + 2 + 32 + 4 + 64 + 4;
+pub const SETUP_POLICY_MIN_BYTES: usize =
+    16 + 16 + 8 + 8 + 4 + 8 + 4 + 1 + 1 + 2 + 32 + 4 + 64 + 4 + 8;
 
 /// Each offline admission in a checkpoint carries an installation, policy, time and window.
 pub const OFFLINE_ADMISSION_BYTES: usize = 16 + 16 + 8 + 4;

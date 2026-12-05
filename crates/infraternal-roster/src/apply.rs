@@ -174,8 +174,8 @@ fn check_operation(
                 return Err(RosterError::OverLimit("retired setup policy IDs"));
             }
             crate::record::check_tags(&policy.tags)?;
-            if policy.not_after <= policy.not_before {
-                return Err(RosterError::Refused("setup policy window is empty"));
+            if !policy.valid_window() {
+                return Err(RosterError::Refused("invalid setup policy window"));
             }
             if policy
                 .offline_seconds
@@ -331,7 +331,7 @@ fn check_claim(state: &RosterState, claim: &SetupClaimOp) -> Result<(), RosterEr
         .get(&claim.policy_id)
         .ok_or(RosterError::Refused("setup policy is not active"))?;
     let policy = &entry.policy;
-    if claim.accepted_at < policy.not_before || claim.accepted_at >= policy.not_after {
+    if claim.accepted_at < policy.not_before || claim.accepted_at >= entry.deadline() {
         return Err(RosterError::Refused(
             "setup claim outside the policy window",
         ));
@@ -405,6 +405,7 @@ pub(crate) fn commit_change(state: &mut RosterState, delta: &Delta, digest: Dige
                 PolicyState {
                     policy: policy.clone(),
                     uses: 0,
+                    last_use_at: 0,
                 },
             );
         }
@@ -415,6 +416,7 @@ pub(crate) fn commit_change(state: &mut RosterState, delta: &Delta, digest: Dige
         Operation::ClaimSetupUse(claim) => {
             if let Some(entry) = state.policies.get_mut(&claim.policy_id) {
                 entry.uses = claim.use_number;
+                entry.last_use_at = claim.accepted_at;
                 if let Some(offline_seconds) = entry.policy.offline_seconds {
                     state.offline_admissions.insert(
                         claim.record.installation_id,

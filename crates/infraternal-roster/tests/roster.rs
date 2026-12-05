@@ -362,6 +362,8 @@ fn policy(
         issuer: infraternal_roster::AdminSigner::admin_id(issuer),
         not_before,
         not_after,
+        inactivity_seconds: None,
+        initial_deadline: not_after,
         max_uses,
         allowed_kinds: 0b01,
         allowed_modes: 0b11,

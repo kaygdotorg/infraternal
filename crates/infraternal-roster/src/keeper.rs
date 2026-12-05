@@ -88,7 +88,7 @@ use crate::verify::{Offer, Verifier};
 
 /// Schema version of the keeper database. There are no migrations (owner,
 /// 2026-12-02): a different version is refused.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// Upper bound on the private server projection attached to a setup claim.
 const MAX_SETUP_PROJECTION_BYTES: usize = 4 * 1024;
@@ -763,6 +763,14 @@ impl Keeper {
         if now < high_water || now < view.last_accepted_at() {
             return Err(KeeperError::ClockWentBack);
         }
+        let deadline = policy.deadline();
+        if now >= deadline {
+            // Remember the boundary once. A rollback must not revive an expired key.
+            if deadline > high_water {
+                set_time_high_water(&self.db, deadline)?;
+            }
+            return Err(RosterError::Refused("setup claim outside the policy window").into());
+        }
         let mut delta = Delta {
             header: Header {
                 deployment: view.deployment(),
@@ -1069,11 +1077,7 @@ impl Keeper {
             _ => None,
         };
         if let Some(now) = time {
-            tx.execute(
-                "INSERT INTO meta (name, value) VALUES ('time_high_water', ?1)
-                 ON CONFLICT(name) DO UPDATE SET value = excluded.value",
-                params![&now.to_be_bytes()[..]],
-            )?;
+            set_time_high_water(&tx, now)?;
         }
         tx.commit()?;
         if !matches!(self.verifier.offer(&bytes), Ok(Offer::Applied)) {
@@ -1269,7 +1273,7 @@ fn open_db(dir: &Path) -> Result<Connection, KeeperError> {
                  CREATE TABLE changes (generation INTEGER PRIMARY KEY, digest BLOB NOT NULL UNIQUE, bytes BLOB NOT NULL) STRICT;
                  CREATE TABLE claims (policy_id BLOB NOT NULL, request_id BLOB NOT NULL, record BLOB NOT NULL, generation INTEGER NOT NULL UNIQUE, projection BLOB, PRIMARY KEY (policy_id, request_id)) STRICT;
                  CREATE TABLE setup_removals (installation_id BLOB PRIMARY KEY, policy_id BLOB NOT NULL, generation INTEGER NOT NULL UNIQUE) STRICT;
-                 PRAGMA user_version = 3;
+                 PRAGMA user_version = 4;
                  COMMIT;",
             )?;
         }
@@ -1277,6 +1281,16 @@ fn open_db(dir: &Path) -> Result<Connection, KeeperError> {
         _ => return Err(KeeperError::UnsupportedSchema(version)),
     }
     Ok(db)
+}
+
+/// Save a trusted clock reading after the caller checks it against the previous floor.
+fn set_time_high_water(db: &Connection, now: u64) -> Result<(), KeeperError> {
+    db.execute(
+        "INSERT INTO meta (name, value) VALUES ('time_high_water', ?1)
+         ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+        params![&now.to_be_bytes()[..]],
+    )?;
+    Ok(())
 }
 
 /// Read one meta value.

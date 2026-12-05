@@ -249,10 +249,7 @@ fn validate_policy(
     tags: &[TagId],
     settings_digest: [u8; 32],
 ) -> Result<()> {
-    let not_after = settings
-        .expires_at
-        .map_or(Ok(u64::MAX), u64::try_from)
-        .map_err(|_| Error::Invalid)?;
+    let not_after = policy_hard_end(settings)?;
     let modes = match settings.mode {
         join_key_settings::InstallMode::System => InstallMode::System.mask_bit(),
         join_key_settings::InstallMode::User => InstallMode::User.mask_bit(),
@@ -261,6 +258,9 @@ fn validate_policy(
         }
     };
     if policy.not_after != not_after
+        || policy.inactivity_seconds != settings.inactivity_seconds
+        || policy.initial_deadline
+            != SetupPolicy::deadline_from(not_after, settings.inactivity_seconds, policy.not_before)
         || policy.max_uses != settings.max_uses.map_or(0, std::num::NonZeroU32::get)
         || policy.allowed_kinds != MachineKind::Host.mask_bit()
         || policy.allowed_modes != modes
@@ -271,6 +271,14 @@ fn validate_policy(
         return Err(Error::Denied);
     }
     Ok(())
+}
+
+/// Use the roster's maximum timestamp when the owner selects no hard expiry.
+fn policy_hard_end(settings: &JoinKeySettings) -> Result<u64> {
+    settings
+        .expires_at
+        .map_or(Ok(u64::MAX), u64::try_from)
+        .map_err(|_| Error::Invalid)
 }
 
 /// Give existing mesh tags stable IDs on the first review that uses them.
@@ -304,16 +312,23 @@ async fn resolve_tags(
     Ok(ids)
 }
 
-/// Review binds the public key ID, policy ID and immutable settings, including stable tags.
+/// Review binds the public key, policy ID, stable tags, immutable settings and start time.
 fn settings_binding(
     key_id: &str,
     policy_id: &PolicyId,
     settings: &JoinKeySettings,
     tags: &[TagId],
+    not_before: u64,
 ) -> Result<[u8; 32]> {
     let tags: Vec<_> = tags.iter().map(|id| Uuid::from_bytes(id.0)).collect();
     let settings = settings.tap_digest()?;
-    let binding = serde_json::to_vec(&(key_id, Uuid::from_bytes(policy_id.0), settings, tags))?;
+    let binding = serde_json::to_vec(&(
+        key_id,
+        Uuid::from_bytes(policy_id.0),
+        settings,
+        tags,
+        not_before,
+    ))?;
     Ok(Sha256::digest(binding).into())
 }
 
@@ -436,6 +451,19 @@ async fn project(
     let Some(key_id) = key.as_deref() else {
         return Ok(false);
     };
+    // Project the signed claim time, even during recovery. A replay of an older
+    // receipt and an ordinary API read both leave the window as it was.
+    sqlx::query(
+        "UPDATE api_keys
+         SET renewed_at=?,expires_at=MIN(COALESCE(hard_expires_at,9223372036854775807),?+inactivity_seconds)
+         WHERE token_hash=? AND dead=0 AND inactivity_seconds>0 AND renewed_at<?",
+    )
+    .bind(accepted_at)
+    .bind(accepted_at)
+    .bind(key_id)
+    .bind(accepted_at)
+    .execute(&mut **tx)
+    .await?;
     Ok(join_key_inbox::record(
         tx,
         &join_key_inbox::JoinActivity {
@@ -505,7 +533,7 @@ impl Auth {
         self.join_key_rate.lock().await.source(source, now)
     }
 
-    /// Authorize read-only review and return the data the creating device signs.
+    /// Return what the creating device signs, with exact decimal strings for the roster times.
     pub(super) async fn review_join_key(
         &self,
         token: &str,
@@ -521,16 +549,29 @@ impl Auth {
         let mut tx = begin_immediate(&self.pool).await?;
         require_live_session_tx(&mut tx, &hash(token), &session.user_id, now).await?;
         require_join_owner(&mut tx, &session.user_id).await?;
+        let not_before = Clock::sample(self).now().ok_or(Error::RemoteUnavailable)?;
+        let initial_deadline = SetupPolicy::deadline_from(
+            policy_hard_end(&review.settings)?,
+            review.settings.inactivity_seconds,
+            not_before,
+        );
+        if initial_deadline <= not_before {
+            return Err(Error::Invalid);
+        }
         let tags = resolve_tags(&mut tx, &review.settings.tags, true).await?;
         let digest = settings_binding(
             &review.key_id,
             &PolicyId(*review.policy_id.as_bytes()),
             &review.settings,
             &tags,
+            not_before,
         )?;
         tx.commit().await?;
         let tag_ids: Vec<_> = tags.iter().map(|tag| Uuid::from_bytes(tag.0)).collect();
-        Ok(json!({"settings_digest": B64.encode(digest), "tag_ids": tag_ids}))
+        Ok(
+            json!({"settings_digest": B64.encode(digest), "tag_ids": tag_ids,
+            "not_before": not_before.to_string(), "initial_deadline": initial_deadline.to_string()}),
+        )
     }
 
     /// Spend a settings-bound tap and publish the API key only after its admin-signed policy is ordered.
@@ -567,8 +608,13 @@ impl Auth {
         let now = super::http::current_time(self)?.max(now);
         require_join_owner(&mut tx, &session.user_id).await?;
         let tags = resolve_tags(&mut tx, &request.settings.tags, false).await?;
-        let settings_digest =
-            settings_binding(&request.key_id, &policy.policy_id, &request.settings, &tags)?;
+        let settings_digest = settings_binding(
+            &request.key_id,
+            &policy.policy_id,
+            &request.settings,
+            &tags,
+            policy.not_before,
+        )?;
         validate_policy(&policy, &request.settings, &tags, settings_digest)?;
         require_tap_tx(
             &mut tx,
@@ -716,26 +762,15 @@ impl Auth {
             .try_acquire_owned()
             .map_err(|_| ClaimRefusal::Throttled(Duration::from_secs(1)))?;
         let mut tx = begin_immediate(&self.pool).await?;
-        let clock = Clock::sample(self);
-        let wall = clock
-            .now()
-            .and_then(|now| i64::try_from(now).ok())
-            .ok_or(ClaimRefusal::Unavailable)?;
-        let now = super::devices::api_key_time(&mut tx, wall, &self.key_clock_floor)
-            .await
-            .map_err(|_| ClaimRefusal::Unavailable)?;
-        let row: Option<(String, String)> = sqlx::query_as(concat!(
+        let row: Option<(String, String)> = sqlx::query_as(
             "SELECT k.user_id,p.settings FROM api_keys k
              JOIN api_join_policies p ON p.key_id=k.token_hash
              JOIN users u ON u.id=k.user_id AND u.owner=1 AND u.removed_at IS NULL
-             CROSS JOIN server_settings s WHERE s.id=1 AND k.token_hash=? AND p.policy_id=?
-               AND k.dead=0 AND ",
-            super::keys::effective_deadline!(),
-            ">? AND EXISTS(SELECT 1 FROM json_each(k.scopes) WHERE value=?)",
-        ))
+             WHERE k.token_hash=? AND p.policy_id=? AND k.dead=0
+               AND EXISTS(SELECT 1 FROM json_each(k.scopes) WHERE value=?)",
+        )
         .bind(&key_id)
         .bind(&claim.policy_id.0[..])
-        .bind(now)
         .bind(JOIN_SCOPE)
         .fetch_optional(&mut *tx)
         .await?;
@@ -746,9 +781,6 @@ impl Auth {
         let settings: JoinKeySettings =
             serde_json::from_str(&settings).map_err(|_| ClaimRefusal::Unavailable)?;
         require_claim_tags(&mut tx, &key_id, &claim.record.tags).await?;
-        let settings_digest =
-            settings_binding(&key_id, &claim.policy_id, &settings, &claim.record.tags)
-                .map_err(|_| ClaimRefusal::Unavailable)?;
         let projection = serde_json::to_vec(&JoinProjection {
             key_id: key_id.clone(),
             creator: user.clone(),
@@ -761,39 +793,43 @@ impl Auth {
         .map_err(|_| ClaimRefusal::Unavailable)?;
 
         let keeper = authority.keeper.clone();
+        let clock_auth = self.clone();
         let deployment = key.pin.deployment;
         let secret = SetupSecret::from_bytes(key.into_secret());
-        let receipt = tokio::task::spawn_blocking(move || {
+        let (receipt, now) = tokio::task::spawn_blocking(move || {
             let mut keeper = keeper.lock().map_err(|_| ClaimRefusal::Unavailable)?;
             if keeper.head().deployment.0 != deployment {
                 return Err(ClaimRefusal::Denied);
             }
             // Check the projection before a claim can spend a use or apply host grants.
-            if keeper
-                .view()
+            let view = keeper.view();
+            let policy = &view
                 .policy(&claim.policy_id)
-                .is_none_or(|state| state.policy.settings_digest != settings_digest)
-            {
+                .ok_or(ClaimRefusal::Denied)?
+                .policy;
+            let settings_digest = settings_binding(
+                &key_id,
+                &claim.policy_id,
+                &settings,
+                &claim.record.tags,
+                policy.not_before,
+            )
+            .map_err(|_| ClaimRefusal::Unavailable)?;
+            if policy.settings_digest != settings_digest {
                 return Err(ClaimRefusal::Denied);
             }
-            keeper
+            drop(view);
+            let clock = Clock::sample(&clock_auth);
+            let receipt = keeper
                 .claim_setup_use_with_projection(&claim, &secret, &clock, projection)
-                .map_err(ClaimRefusal::from)
+                .map_err(ClaimRefusal::from)?;
+            Ok::<_, ClaimRefusal>((receipt, clock.now().and_then(|now| i64::try_from(now).ok())))
         })
         .await
         .map_err(|_| ClaimRefusal::Unavailable)??;
 
-        // Authorization failure paths never slide inactivity. Here the claim is already durable.
-        if self
-            .api_authorize_key_hash_tx(&mut tx, &key_id, JOIN_SCOPE, Some(now))
-            .await
-            .map_err(|_| ClaimRefusal::Unavailable)?
-            .as_deref()
-            != Some(&user)
-        {
-            return Err(ClaimRefusal::Unavailable);
-        }
-        let changed = project(&mut tx, &receipt, Some(now)).await?;
+        // The keeper owns expiry and renewal. The API row only projects ordered claims.
+        let changed = project(&mut tx, &receipt, now).await?;
         self.join_keys_events.commit(tx, changed).await?;
         drop(permit);
         Ok(ClaimReceipt {
@@ -852,16 +888,12 @@ async fn store_api_key(
     settings: &JoinKeySettings,
     now: i64,
 ) -> Result<()> {
-    let hard_end = settings.expires_at.unwrap_or(i64::MAX);
     let idle = settings
         .inactivity_seconds
         .map_or(0, |limit| i64::from(limit.get()));
-    let expiry = if idle == 0 {
-        hard_end
-    } else {
-        hard_end.min(now.saturating_add(idle))
-    };
-    if expiry <= now {
+    let start = i64::try_from(policy.not_before).map_err(|_| Error::Invalid)?;
+    let expiry = i64::try_from(policy.initial_deadline).unwrap_or(i64::MAX);
+    if now < start || expiry <= now {
         return Err(Error::Denied);
     }
     sqlx::query(
@@ -872,7 +904,7 @@ async fn store_api_key(
     .bind(user)
     .bind(&settings.name)
     .bind(serde_json::to_string(&settings.scopes())?)
-    .bind(now)
+    .bind(start)
     .bind(expiry)
     .bind(settings.expires_at)
     .bind(idle)
@@ -942,6 +974,15 @@ mod tests {
 
     /// Build a one-use fixture without replacing the actual keeper's signature or SQLite code.
     async fn fixture(offline_seconds: Option<u32>) -> Fixture {
+        signed_fixture(offline_seconds, None, Some(1)).await
+    }
+
+    /// Build a real signed policy with the expiry and use limits selected by the test.
+    async fn signed_fixture(
+        offline_seconds: Option<u32>,
+        inactivity_seconds: Option<u32>,
+        max_uses: Option<u32>,
+    ) -> Fixture {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -988,8 +1029,8 @@ mod tests {
         )
         .encode();
         let mut settings: JoinKeySettings = serde_json::from_value(json!({
-            "name": "one machine", "read_scopes": ["hosts:read"], "max_uses": 1,
-            "expires_at": null, "inactivity_seconds": null, "mode": "system",
+            "name": "test key", "read_scopes": ["hosts:read"], "max_uses": max_uses,
+            "expires_at": null, "inactivity_seconds": inactivity_seconds, "mode": "system",
             "tags": [], "owner": "creator", "offline_seconds": offline_seconds, "reach_all": false
         }))
         .unwrap();
@@ -997,13 +1038,26 @@ mod tests {
         let setup = SetupPolicy {
             policy_id: policy,
             issuer: signer.record().admin_id,
-            not_before: u64::try_from(now).unwrap() - 1,
+            not_before: u64::try_from(now).unwrap(),
             not_after: u64::MAX,
-            max_uses: 1,
+            inactivity_seconds: settings.inactivity_seconds,
+            initial_deadline: SetupPolicy::deadline_from(
+                u64::MAX,
+                settings.inactivity_seconds,
+                u64::try_from(now).unwrap(),
+            ),
+            max_uses: max_uses.unwrap_or(0),
             allowed_kinds: MachineKind::Host.mask_bit(),
             allowed_modes: InstallMode::System.mask_bit(),
             tags: vec![],
-            settings_digest: settings_binding(&hash(&bearer), &policy, &settings, &[]).unwrap(),
+            settings_digest: settings_binding(
+                &hash(&bearer),
+                &policy,
+                &settings,
+                &[],
+                u64::try_from(now).unwrap(),
+            )
+            .unwrap(),
             offline_seconds: offline_seconds.and_then(std::num::NonZeroU32::new),
             secret_commitment: commit(&policy, &SetupSecret::from_bytes(secret)).0,
         };
@@ -1054,6 +1108,81 @@ mod tests {
             proof: B64.encode(&proof.0[..]),
             hostname: format!("machine-{id}"),
         }
+    }
+
+    /// Read scopes can use the remaining signed window but cannot renew it.
+    #[tokio::test]
+    async fn idle_join_key_read_does_not_renew_its_policy() {
+        let f = Box::pin(signed_fixture(None, Some(100), None)).await;
+        let id = hash(&f.bearer);
+        f.auth.set_test_http_time(1_800_000_099);
+        assert!(
+            f.auth
+                .api_authorize_key_hash(&id, "hosts:read")
+                .await
+                .is_ok()
+        );
+        f.auth.set_test_http_time(1_800_000_100);
+        assert!(matches!(
+            f.auth.api_authorize_key_hash(&id, "hosts:read").await,
+            Err(Error::Denied)
+        ));
+        assert!(matches!(
+            f.auth
+                .join_with_api_key(&f.bearer, machine(&f, 1), "127.0.0.1".parse().unwrap())
+                .await,
+            Err(ClaimRefusal::Denied)
+        ));
+    }
+
+    /// Recover the signed acceptance time when the local expiry projection is lost.
+    #[tokio::test]
+    async fn join_key_recovery_projects_the_original_acceptance_time() {
+        let f = Box::pin(signed_fixture(None, Some(100), None)).await;
+        let id = hash(&f.bearer);
+        let source = "127.0.0.1".parse().unwrap();
+        f.auth.set_test_http_time(1_800_000_095);
+        assert!(
+            f.auth
+                .join_with_api_key(&f.bearer, machine(&f, 9), source)
+                .await
+                .is_ok()
+        );
+        sqlx::query(
+            "UPDATE api_keys SET renewed_at=1800000000,expires_at=1800000100 WHERE token_hash=?",
+        )
+        .bind(&id)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+        f.auth.set_test_http_time(1_800_000_110);
+        assert!(
+            f.auth
+                .api_authorize_key_hash(&id, "hosts:read")
+                .await
+                .is_err()
+        );
+        f.auth.replay_setup_claims().await.unwrap();
+        f.auth.set_test_http_time(1_800_000_194);
+        assert!(
+            f.auth
+                .api_authorize_key_hash(&id, "hosts:read")
+                .await
+                .is_ok()
+        );
+        f.auth.set_test_http_time(1_800_000_195);
+        assert!(
+            f.auth
+                .api_authorize_key_hash(&id, "hosts:read")
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            f.auth
+                .join_with_api_key(&f.bearer, machine(&f, 10), source)
+                .await,
+            Err(ClaimRefusal::Denied)
+        ));
     }
 
     /// The keeper's signed binding protects the reviewed settings even after creation.

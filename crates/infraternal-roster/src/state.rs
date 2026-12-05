@@ -34,7 +34,7 @@ use crate::record::{
     AdminRecord, CompositeKey, Delegation, MachineRecord, Retirement, Role, SetupPolicy,
 };
 
-/// One setup policy with the number of claims committed so far.
+/// One setup policy with its committed use count and last claim time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyState {
     /// The admin-signed policy.
@@ -42,6 +42,20 @@ pub struct PolicyState {
     /// Claims committed under it. Never decreases, even when an admitted
     /// machine is removed.
     pub uses: u32,
+    /// The latest acceptance time for this policy, or zero before its first use.
+    pub(crate) last_use_at: u64,
+}
+
+impl PolicyState {
+    /// The current exclusive deadline, derived from the policy and committed claims.
+    #[must_use]
+    pub fn deadline(&self) -> u64 {
+        if self.uses == 0 {
+            self.policy.initial_deadline
+        } else {
+            self.policy.deadline_after(self.last_use_at)
+        }
+    }
 }
 
 /// The signed removal permission copied from a policy when a machine is admitted.
@@ -315,6 +329,7 @@ impl RosterState {
         for policy in self.policies.values() {
             policy.policy.write(w);
             w.u32(policy.uses);
+            w.u64(policy.last_use_at);
         }
         w.u32(count32(self.offline_admissions.len()));
         for (id, admission) in &self.offline_admissions {
@@ -448,7 +463,12 @@ impl RosterState {
         for _ in 0..count {
             let policy = SetupPolicy::read(r)?;
             let uses = r.u32()?;
-            policies.push(PolicyState { policy, uses });
+            let last_use_at = r.u64()?;
+            policies.push(PolicyState {
+                policy,
+                uses,
+                last_use_at,
+            });
         }
         check_ascending(
             policies.iter().map(|p| p.policy.policy_id),
@@ -625,6 +645,14 @@ impl RosterState {
             }
             if policy.policy.max_uses != 0 && policy.uses > policy.policy.max_uses {
                 return Err(RosterError::Refused("setup policy over its use limit"));
+            }
+            if (policy.uses == 0 && policy.last_use_at != 0)
+                || (policy.uses != 0
+                    && (policy.last_use_at < policy.policy.not_before
+                        || policy.last_use_at >= policy.policy.not_after
+                        || policy.last_use_at > self.last_accepted_at))
+            {
+                return Err(RosterError::Refused("invalid setup policy last use"));
             }
             crate::record::check_tags(&policy.policy.tags)?;
         }

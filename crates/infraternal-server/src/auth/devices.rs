@@ -1096,7 +1096,8 @@ impl Auth {
             "SELECT k.user_id,k.scopes,k.renewed_at,k.expires_at,k.hard_expires_at,k.dead,
                  k.inactivity_seconds,s.api_key_lifetime_days,",
             super::keys::effective_deadline!(),
-            " AS deadline FROM api_keys k CROSS JOIN server_settings s WHERE s.id=1
+            " AS deadline, EXISTS(SELECT 1 FROM api_join_policies p WHERE p.key_id=k.token_hash) AS join_key
+                 FROM api_keys k CROSS JOIN server_settings s WHERE s.id=1
                  AND k.token_hash=? AND EXISTS(SELECT 1 FROM users WHERE id=k.user_id AND removed_at IS NULL)",
         ))
         .bind(token_hash)
@@ -1119,16 +1120,26 @@ impl Auth {
         // The approved lifetime (D333) is an absolute end; renewal slides only up to it.
         let hard_end: Option<i64> = row.get("hard_expires_at");
         let deadline: i64 = row.get("deadline");
+        let join_key: bool = row.get("join_key");
         if row.get::<bool, _>("dead") || deadline <= now {
-            sqlx::query("UPDATE api_keys SET dead=1,expires_at=? WHERE token_hash=? AND dead=0")
+            // A lagging join projection cannot permanently close a signed policy.
+            if !join_key {
+                sqlx::query(
+                    "UPDATE api_keys SET dead=1,expires_at=? WHERE token_hash=? AND dead=0",
+                )
                 .bind(deadline)
                 .bind(token_hash)
                 .execute(&mut **tx)
                 .await?;
+            }
             return Ok(None);
         }
         let scopes: Vec<String> = serde_json::from_str(row.get("scopes"))?;
         let allowed = scopes.iter().any(|s| s == scope);
+        if join_key {
+            // The keeper is the only writer of join-key renewals through its claim journal.
+            return Ok(allowed.then(|| row.get("user_id")));
+        }
         // Keep legacy device renewals batched. An explicit inactivity window may be short
         // enough that batching would end a key in active use.
         let renewal_interval = if inactivity.is_some() { 1 } else { 3600 };
