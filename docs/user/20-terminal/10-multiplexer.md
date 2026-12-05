@@ -17,7 +17,7 @@ Every terminal you open in Infraternal is a **session**. A session keeps your sh
 - **The same session on every device.** Start a build on the laptop, look at it from the phone.
 - **Windows, not prefix keys.** You open sessions as windows in Console. There is no prefix key to learn, and no status bar drawn inside the terminal.
 
-![Console with sessions on the home server, media server and Raspberry Pi.](figure:sessions-windows "Open a session from Console to give it its own window.")
+![Console showing the example machines, with a home-server terminal beside the list on desktop.](figure:sessions-windows "Open a session from Console to give it its own window.")
 
 ## Why you may want to switch
 

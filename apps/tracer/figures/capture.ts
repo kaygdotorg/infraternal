@@ -77,6 +77,7 @@ async function openContext(browser: Browser, size: SizeName, scheme: Scheme, vie
 /** Opens `address` in a new page of `context` with the steady cursor and the fixed clock. */
 async function openPage(context: BrowserContext, address: string, startupDemo = false): Promise<Page> {
   const page = await context.newPage();
+  page.setDefaultTimeout(15_000);
   await expect(await page.request.post("/__mock/reset", { data: { docsStartupDemo: startupDemo } })).toBeOK();
   await expect(await page.request.post("/__mock/bootstrap/reset")).toBeOK();
   await expect(await page.request.post("/__mock/mesh", { data: {} })).toBeOK();

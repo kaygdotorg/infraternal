@@ -65,13 +65,6 @@ async function openTerminal(page: Page, name: string): Promise<void> {
   await expect(page.locator(".sh-root [data-interactive][aria-current] .terminal-host")).toBeVisible();
 }
 
-/** Opens Add hosts from the product command palette. */
-async function openAddHosts(page: Page): Promise<void> {
-  await page.getByRole("button", { name: "Search", exact: true }).filter({ visible: true }).first().click();
-  await page.getByRole("searchbox").fill("Add hosts");
-  await page.getByRole("option", { name: "Add hosts", exact: true }).click();
-}
-
 /** The wizard controls and terminal windows are reached through the shell on both sizes. */
 export const FIGURES: Figure[] = [
   {
@@ -106,8 +99,7 @@ export const FIGURES: Figure[] = [
       await expect(host(page, "raspberry-pi")).toBeVisible();
       // A phone shows one window at a time. Keep the inventory visible so it shows the machine choices.
       if (size === "phone") return;
-      for (const name of ["home-server", "media-server", "raspberry-pi"]) await openTerminal(page, name);
-      await expect(page.locator(".sh-root .sh-column .terminal-host")).toHaveCount(3);
+      await openTerminal(page, "home-server");
     },
     crop: { whole: true },
   },
@@ -123,10 +115,9 @@ export const FIGURES: Figure[] = [
   },
   {
     name: "add-machine",
-    address: consoleAddress,
+    address: (scheme) => `/?mock=1&proto=product&fresh=1&theme=${scheme}#/mesh/add-host`,
     viewport: { desktop: { width: 900, height: 700 } },
     async prepare(page) {
-      await openAddHosts(page);
       await expect(page.locator(".ah-page[data-page='discovery']")).toBeVisible();
       await expect(page.locator(".ah-row[data-host='raspberry-pi']")).toBeVisible();
     },

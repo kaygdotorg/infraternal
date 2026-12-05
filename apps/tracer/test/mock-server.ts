@@ -14,7 +14,7 @@ import { DOUBLE_HOSTNAME } from "./double-hostname";
 import { addHostFixtures, prototypeHosts } from "./prototype-fixtures";
 import { sessionDevices, sessionHosts } from "./session-fixtures";
 import { docsStartupReply, docsTerminalOutput } from "./docs-fixtures";
-import { renameDataset } from "../docs-dataset";
+import { forDocs, renameDataset } from "../docs-dataset";
 import { createPerfSink } from "./perf-sink";
 import { appwinCall, appwinEnabled, appwinFrame, appwinHosts, appwinHttp, appwinSocketClosed, appwinLayoutFrame, appwinLayoutHold, appwinLayoutRead, appwinLayoutReplace, appwinLayoutReset } from "./appwin-double";
 import { FakeMeshServer, seedMesh, type FakeMeshState } from "../src/canvas/mock/mesh-server";
@@ -348,7 +348,8 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
   }
   if (url.pathname === "/__mock/mesh" && request.method === "POST") {
     const body = (await readJson(request)) ?? {};
-    meshDouble = new FakeMeshServer(seedMesh(Array.isArray(body.grants) ? body.grants as Parameters<typeof seedMesh>[0] : []), (body.state as FakeMeshState | undefined) ?? "ready");
+    const grants = Array.isArray(body.grants) ? body.grants as Parameters<typeof seedMesh>[0] : [];
+    meshDouble = new FakeMeshServer(forDocs(seedMesh(grants)), (body.state as FakeMeshState | undefined) ?? "ready");
     meshDouble.includeRules = body.rules === true;
     return sendJson(response, 200, { nodes: meshDouble.hostCount() });
   }
