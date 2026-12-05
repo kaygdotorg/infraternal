@@ -74,6 +74,7 @@ async function open(page: Page, options: { held?: boolean; theme: string }): Pro
 
 /** Picks "Remove host: <name>" in the palette. */
 async function pick(page: Page, name: string): Promise<void> {
+  page.on("console", (m) => { if (m.text().startsWith("DBGHOSTS")) console.log(m.text()); });
   // The previous card and palette must be fully gone first: a shortcut pressed while they are still closing is lost, and the
   // next card then never opens (seen once in sixteen runs). Wait for that real state, then for the palette to be open.
   await expect(page.getByRole("button", { name: "Remove", exact: true })).toHaveCount(0);

@@ -32,6 +32,7 @@ export function hostPaletteEntries({ sessions, removal, openShell }: HostPalette
   const devices = sessions.devices?.() ?? [];
   const details = hostRowDetails([...hosts, ...devices]);
   const label = removal?.label();
+  console.log("DBGHOSTS", JSON.stringify({ hosts: hosts.map((h) => [h.id, h.name, h.state ?? null]), devices: devices.length, label }));
   for (const host of hosts) {
     const info = details.get(host.id);
     if (!host.state) {
