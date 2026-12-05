@@ -2,6 +2,9 @@
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 
+/// Fixed user-visible note for a negotiated classical public HTTPS link.
+pub const NOT_POST_QUANTUM: &str = "Public HTTPS is not post-quantum.";
+
 /// How a host currently reaches its server. A component may propose a server destination only
 /// after applying its network configuration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +31,9 @@ pub struct ServerLink {
     /// A peer behind NAT may have a different enrolled source port.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_port: Option<u16>,
+    /// The observed outer HTTPS fallback note, when the carrier used a classical key exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https_notice: Option<String>,
     /// Why the link is in this state.
     pub reason: ServerLinkReason,
 }

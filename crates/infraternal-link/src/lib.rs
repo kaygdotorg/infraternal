@@ -40,6 +40,9 @@ pub mod identity;
 /// The join client: redeem an invitation for a checked certificate over HTTPS.
 #[cfg(feature = "join")]
 pub mod join;
+/// Public-origin HTTPS with an observed post-quantum fallback status.
+#[cfg(feature = "public-https")]
+pub mod public_https;
 /// The client's QUIC TLS config and the transport settings both ends share.
 #[cfg(feature = "quic")]
 pub mod quic;

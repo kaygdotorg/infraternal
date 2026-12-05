@@ -1,11 +1,10 @@
 //! Where to find the operating system's public TLS roots (#483).
 //!
 //! The binaries link a vendored OpenSSL, whose built-in default path names the
-//! build machine's prefix, which usually does not exist on the host. Each
-//! public-root TLS client enables the `tls-roots` feature and gets a fresh
-//! store from `public_root_store`. It loads only the first fixed bundle that
-//! exists and passes root ownership and permission checks, so OpenSSL's
-//! environment-selected defaults are not kept.
+//! build machine's prefix, which usually does not exist on the host.
+//! OpenSSL clients use `public_root_store` and rustls clients use `first_present`.
+//! Both load the first fixed bundle that passes root ownership and permission
+//! checks and ignore paths selected through the environment.
 //!
 //! The list is in order. The Linux distributions come first, then
 //! `/etc/ssl/cert.pem`, the bundle macOS ships (also on Alpine and the BSDs,

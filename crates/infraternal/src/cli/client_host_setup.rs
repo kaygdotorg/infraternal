@@ -36,7 +36,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::net::TcpStream;
 use tokio_tungstenite::{
     WebSocketStream, client_async_with_config,
     tungstenite::{Error, Message, client::IntoClientRequest, protocol::WebSocketConfig},
@@ -63,7 +62,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const PROOF_TIMEOUT: Duration = Duration::from_secs(240);
 
 /// Wire setup has one bounded coordinator connection per command.
-type SetupSocket = WebSocketStream<tokio_openssl::SslStream<TcpStream>>;
+type SetupSocket = WebSocketStream<infraternal_link::public_https::Stream>;
 
 /// Drive one setup and roll back the target journal before returning a failure.
 pub(super) async fn run(

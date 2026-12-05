@@ -429,6 +429,7 @@ fn report(
             use quinn::AsyncUdpSocket as _;
             path.local_addr().ok().map(|address| address.port())
         }),
+        https_notice: None,
         reason,
     });
 }
@@ -1372,6 +1373,7 @@ async fn https_once(
         kind: ServerLinkKind::Disconnected,
         endpoint: None,
         source_port: None,
+        https_notice: None,
         reason: ServerLinkReason::MeshUnavailable,
     };
     let credentials = match current_credentials(identity, renewal) {
@@ -1407,7 +1409,7 @@ async fn https_once(
         registry.set_server_link(disconnected);
         return Ok(HttpsOutcome::NetworkChanged);
     };
-    let (channel, probe) = match dial_result {
+    let (channel, probe, https_notice) = match dial_result {
         Ok(connected) => connected,
         Err(error) => {
             if let Some(line) = notes.note(started, || {
@@ -1436,6 +1438,7 @@ async fn https_once(
         kind: ServerLinkKind::Fallback,
         endpoint: None,
         source_port: None,
+        https_notice: https_notice.map(str::to_owned),
         reason: ServerLinkReason::MeshUnavailable,
     });
     connected.send_replace(true);

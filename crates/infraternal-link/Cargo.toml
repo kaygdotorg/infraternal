@@ -1,6 +1,6 @@
 # The client side of leg B, shared by the infraternal agent and later the
 # iPhone's packet tunnel extension (docs/design/client-core-split.md §2, #580).
-# No OpenSSL, file paths or process control, so it builds for iOS.
+# No OpenSSL or process control. The iOS join uses its invitation's own pin.
 [package]
 name = "infraternal-link"
 version.workspace = true
@@ -16,7 +16,10 @@ quic = ["infraternal-plugin-api/tls-hybrid", "dep:quinn", "dep:rustls", "dep:aws
 # The join client (#580, L3): PKCS#10 over the signer, POST /remote/join with
 # hyper over tokio-rustls and the invitation's pinned root, and the reply's
 # chain and key checks. No OpenSSL, so it builds for iOS.
-join = ["quic", "tokio/net", "tokio/io-util", "dep:base64", "dep:bytes", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:serde_json", "dep:tokio-rustls", "dep:url", "dep:zeroize"]
+join = ["quic", "public-https", "dep:base64", "dep:bytes", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:serde_json", "dep:url", "dep:zeroize"]
+# Verified HTTP and WebSocket clients for the public origin.
+public-https = ["dep:rustls", "dep:tokio-rustls", "tokio/net", "tokio/io-util"]
+public-https-tls12 = ["public-https", "tokio-rustls/tls12"]
 # Owned frame reads, plus QUIC datagram lanes for plugin media with `quic` (#146).
 native-streams = ["infraternal-plugin-api/native-streams", "dep:bytes"]
 # Test hooks (the offline-limit override, receiver inspection); dev-dependencies only.

@@ -1798,7 +1798,7 @@ async fn serve_link<C: crate::channel::Channel>(channel: &C, admitted: impl FnOn
 }
 
 /// An HTTPS session that carries the link is dropped when the direct dial answers, and
-/// the direct link takes over (#580).
+/// the direct link takes over (#580). Its classical public HTTPS note is cleared.
 #[tokio::test]
 async fn an_https_session_gives_way_to_the_direct_link() {
     let ca = root();
@@ -1809,6 +1809,7 @@ async fn an_https_session_gives_way_to_the_direct_link() {
     let mut outer =
         openssl::ssl::SslAcceptor::mozilla_intermediate_v5(openssl::ssl::SslMethod::tls_server())
             .unwrap();
+    outer.set_groups_list("X25519").unwrap();
     outer.set_private_key(&public.key).unwrap();
     outer.set_certificate(&public.certificate).unwrap();
     let outer = outer.build();
@@ -1848,6 +1849,10 @@ async fn an_https_session_gives_way_to_the_direct_link() {
         .await
         .expect("an HTTPS session starts while the direct dial waits")
         .unwrap();
+    assert_eq!(
+        status(&registry).await.https_notice.as_deref(),
+        Some(infraternal_plugin_api::server_path::NOT_POST_QUANTUM)
+    );
     answer.send(()).unwrap();
     tokio::time::timeout(soon, https_closed.recv())
         .await
@@ -1861,6 +1866,7 @@ async fn an_https_session_gives_way_to_the_direct_link() {
     })
     .await
     .expect("the direct link carries it");
+    assert_eq!(status(&registry).await.https_notice, None);
     supervisor.abort();
     let _ = supervisor.await;
     https.abort();

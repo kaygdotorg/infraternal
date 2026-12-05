@@ -228,6 +228,7 @@ impl Registry {
                 kind: infraternal_plugin_api::server_path::ServerLinkKind::Local,
                 endpoint: None,
                 source_port: None,
+                https_notice: None,
                 reason: infraternal_plugin_api::server_path::ServerLinkReason::Local,
             });
         }
@@ -1583,6 +1584,7 @@ mod tests {
             kind: ServerLinkKind::Fallback,
             endpoint: Some("127.0.0.1:7443".parse().unwrap()),
             source_port: None,
+            https_notice: None,
             reason: ServerLinkReason::MeshRefused,
         };
         registry.set_server_link(observed.clone());

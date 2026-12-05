@@ -264,6 +264,9 @@ pub fn status_with(
             ServerLinkReason::MeshDisabled => "the mesh path was withdrawn",
         };
         rows.push(("Server", format!("{kind} ({reason})")));
+        if let Some(note) = link.https_notice {
+            rows.push(("HTTPS", note));
+        }
         if let Some(endpoint) = link.endpoint {
             rows.push(("Link", endpoint.to_string()));
         }
@@ -621,6 +624,19 @@ mod tests {
     }
 
     /// Human mesh status distinguishes a publish node assignment from an ordinary node.
+    /// The agent's observed classical HTTPS note is visible in human status.
+    #[test]
+    fn shows_the_classical_public_https_notice() {
+        let note = infraternal_plugin_api::server_path::NOT_POST_QUANTUM;
+        let link = ServerLink {
+            kind: ServerLinkKind::Fallback,
+            https_notice: Some(note.to_owned()),
+            ..ServerLink::default()
+        };
+        let value = serde_json::json!({"state":"On","peer_count":1,"server_link":link});
+        assert!(status(value, 100).unwrap().body.contains(note));
+    }
+
     #[test]
     fn publish_node_assignment_appears_in_human_mesh_status() {
         let assigned = status(
@@ -671,6 +687,7 @@ mod tests {
                 reason,
                 endpoint: Some("10.254.0.1:7443".parse().expect("fixture address")),
                 source_port: None,
+                https_notice: None,
             };
             let value = serde_json::json!({"state":"On","peer_count":2,"server_link":link});
             let text = status(value, 100).expect("human status").body;

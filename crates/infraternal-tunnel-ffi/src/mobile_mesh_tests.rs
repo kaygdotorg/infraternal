@@ -182,6 +182,7 @@ impl FixtureAuthority {
             server_name: "localhost".to_owned(),
             public_origin: "https://localhost".to_owned(),
             endpoint: None,
+            https_notice: None,
         };
         (Arc::new(joined), TlsAcceptor::from(Arc::new(config)))
     }

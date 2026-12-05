@@ -14,7 +14,7 @@ parser-checks = []
 native-streams = ["infraternal-plugin-api/native-streams", "infraternal-link/native-streams", "remote", "infraternal-plugin-remote/native-streams"]
 # The root agent starts its helper through the shim's console-user entry (D203 C2).
 desktop = ["native-streams", "dep:infraternal-plugin-desktop", "infraternal-shim/desktop-user"]
-remote = ["infraternal-plugin-api/native-wire", "infraternal-plugin-api/tls-roots", "infraternal-plugin-api/name-lookup", "dep:infraternal-plugin-remote", "infraternal-plugin-remote/agent", "infraternal-link/quic", "dep:openssl", "dep:tokio-openssl", "dep:quinn", "dep:tokio-tungstenite", "dep:futures-util", "dep:base64", "dep:url", "dep:zeroize"]
+remote = ["infraternal-plugin-api/native-wire", "infraternal-plugin-api/tls-roots", "infraternal-plugin-api/name-lookup", "dep:infraternal-plugin-remote", "infraternal-plugin-remote/agent", "infraternal-link/quic", "infraternal-link/public-https-tls12", "dep:openssl", "dep:tokio-openssl", "dep:quinn", "dep:tokio-tungstenite", "dep:futures-util", "dep:base64", "dep:url", "dep:zeroize"]
 default = ["plugin-host-facts"]
 plugin-host-facts = ["dep:infraternal-plugin-host-facts"]
 

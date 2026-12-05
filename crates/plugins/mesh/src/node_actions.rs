@@ -2034,6 +2034,7 @@ mod tests {
             kind: infraternal_plugin_api::server_path::ServerLinkKind::Fallback,
             endpoint: Some("127.0.0.1:7443".parse().expect("endpoint")),
             source_port: None,
+            https_notice: None,
             reason: infraternal_plugin_api::server_path::ServerLinkReason::MeshRefused,
         };
         plugin.set_server_link(&observed);

@@ -30,6 +30,7 @@ infraternal-plugin-secrets = { path = "../plugins/secrets", version = "0.1.0", o
 thiserror.workspace = true
 base64 = { workspace = true, optional = true }
 bytes.workspace = true
+infraternal-link = { workspace = true, optional = true, features = ["public-https"] }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
@@ -80,6 +81,7 @@ remote = [
     "infraternal-agent/remote",
     "infraternal-server?/remote",
     "dep:infraternal-plugin-remote",
+    "dep:infraternal-link",
     "infraternal-plugin-remote/agent",
     "infraternal-plugin-api/tls-roots",
     "infraternal-plugin-api/name-lookup",
