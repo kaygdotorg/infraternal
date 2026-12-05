@@ -559,7 +559,10 @@ impl Auth {
             self.revoke_session(token, Some(&account), Some(extension_ids.clone()))
                 .await?;
         }
-        Ok(std::mem::take(&mut *extension_ids.lock().unwrap()))
+        let mut extension_ids = extension_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(std::mem::take(&mut *extension_ids))
     }
 
     /// The account a logout acts for, or `None` when its selected bearer is already gone; see
@@ -634,7 +637,7 @@ impl Auth {
             if let Some(user) = users.pop() {
                 let revoked = extension_profiles.revoke_session(&session_hash);
                 if let Some(extension_ids) = extension_ids {
-                    extension_ids.lock().unwrap().extend(revoked);
+                    extension_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(revoked);
                 }
                 revocations.publish(&user, Some(session_hash));
             }

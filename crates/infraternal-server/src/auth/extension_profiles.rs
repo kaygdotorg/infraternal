@@ -14,7 +14,7 @@ use infraternal_sig::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 const MAX_APPROVALS: usize = 64;
 const MAX_PROFILES: usize = 64;
@@ -71,9 +71,19 @@ struct Profile {
 }
 
 impl Profiles {
+    /// Recover from an interrupted registry update by dropping all grants, as after a restart.
+    fn grants(&self) -> MutexGuard<'_, Grants> {
+        self.0.lock().unwrap_or_else(|poisoned| {
+            let mut grants = poisoned.into_inner();
+            *grants = Grants::default();
+            self.0.clear_poison();
+            grants
+        })
+    }
+
     /// Remove pending and completed grants and return the profile IDs from this session.
     pub(super) fn revoke_session(&self, hash: &str) -> Vec<String> {
-        let mut grants = self.0.lock().unwrap();
+        let mut grants = self.grants();
         grants
             .approvals
             .retain(|_, grant| grant.session.hash != hash);
@@ -123,21 +133,25 @@ async fn web_session(auth: &Auth, headers: &HeaderMap, now: i64) -> HttpResult<W
         return Err(StatusCode::FORBIDDEN);
     }
     let cookie = http::cookie(headers).map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let session = auth.session(cookie, now).await.map_err(authority_error)?;
+    let session = auth
+        .session(cookie, now)
+        .await
+        .map_err(|error| authority_error(&error))?;
     Ok(WebSession {
         user: session.user_id,
         hash: crypto::hash(cookie),
     })
 }
 
-fn authority_error(error: super::Error) -> StatusCode {
+/// Match session denial separately from a database or clock failure.
+fn authority_error(error: &super::Error) -> StatusCode {
     match error {
         super::Error::Denied => StatusCode::UNAUTHORIZED,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
-/// Decode only fixed-size unpadded Base64URL fields.
+/// Decode only fixed-size unpadded `base64url` fields.
 fn decode_fixed<const N: usize>(encoded: &str) -> Option<[u8; N]> {
     if encoded.len() != (N * 8).div_ceil(6) {
         return None;
@@ -158,7 +172,7 @@ fn now(auth: &Auth) -> HttpResult<i64> {
 async fn session_expiry(auth: &Auth, session: &WebSession, time: i64) -> HttpResult<i64> {
     auth.live_expiry_for_hash(session.hash.clone(), &session.user, time, ())
         .await
-        .map_err(authority_error)
+        .map_err(|error| authority_error(&error))
 }
 
 async fn approve(
@@ -172,7 +186,7 @@ async fn approve(
     PublicKey::from_bytes(&key).map_err(|_| StatusCode::BAD_REQUEST)?;
     let ticket = crypto::random();
     {
-        let mut grants = auth.extension_profiles.0.lock().unwrap();
+        let mut grants = auth.extension_profiles.grants();
         grants.approvals.retain(|_, grant| grant.expires > time);
         if grants.approvals.len() == MAX_APPROVALS {
             return Err(StatusCode::TOO_MANY_REQUESTS);
@@ -230,9 +244,7 @@ async fn redeem(
     let ticket_hash = crypto::hash(ticket);
     let approval = auth
         .extension_profiles
-        .0
-        .lock()
-        .unwrap()
+        .grants()
         .approvals
         .get(&ticket_hash)
         .filter(|grant| grant.expires > time)
@@ -255,7 +267,7 @@ async fn redeem(
 
     let expires = session_expiry(&auth, &approval.session, now(&auth)?).await?;
     let time = now(&auth)?;
-    let mut grants = auth.extension_profiles.0.lock().unwrap();
+    let mut grants = auth.extension_profiles.grants();
     // Recheck under the same lock used by logout. Two redemptions can verify but only one commits.
     let approved = grants
         .approvals
@@ -298,9 +310,7 @@ async fn status(
     let caller = web_session(&auth, &headers, time).await?;
     let owner = auth
         .extension_profiles
-        .0
-        .lock()
-        .unwrap()
+        .grants()
         .profiles
         .get(&body.id)
         .filter(|profile| profile.session.user == caller.user)
@@ -310,7 +320,7 @@ async fn status(
         Err(StatusCode::UNAUTHORIZED) => return Err(StatusCode::NOT_FOUND),
         result => result?,
     };
-    let mut grants = auth.extension_profiles.0.lock().unwrap();
+    let mut grants = auth.extension_profiles.grants();
     let profile = grants
         .profiles
         .get_mut(&body.id)
@@ -326,7 +336,7 @@ async fn revoke(
     Json(body): Json<Id>,
 ) -> HttpResult<StatusCode> {
     let caller = web_session(&auth, &headers, now(&auth)?).await?;
-    let mut grants = auth.extension_profiles.0.lock().unwrap();
+    let mut grants = auth.extension_profiles.grants();
     let key = grants
         .profiles
         .get(&body.id)
@@ -363,6 +373,30 @@ mod tests {
     /// Produce a public key with the same wire encoding the extension sends.
     fn enrollment_body(key: &SecretKey) -> String {
         json!({"public_key": B64.encode(key.public_key().to_bytes())}).to_string()
+    }
+
+    /// An interrupted write must leave no approval available for later redemption.
+    #[test]
+    fn interrupted_registry_update_clears_authority() {
+        let registry = Profiles::default();
+        let interrupted = std::panic::catch_unwind(|| {
+            let mut grants = registry.grants();
+            grants.approvals.insert(
+                "ticket".to_owned(),
+                Approval {
+                    session: WebSession {
+                        user: "account".to_owned(),
+                        hash: "session".to_owned(),
+                    },
+                    key: [0; PUBLIC_KEY_BYTES],
+                    expires: NOW,
+                },
+            );
+            panic!("interrupted registry update");
+        });
+        assert!(interrupted.is_err());
+        assert!(registry.grants().approvals.is_empty());
+        assert!(!registry.0.is_poisoned());
     }
 
     /// Reject the old proof length and require both halves of the complete signature.
