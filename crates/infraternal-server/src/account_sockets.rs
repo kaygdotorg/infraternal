@@ -167,7 +167,7 @@ impl Viewer {
     }
 
     /// When the page went hidden, if it is hidden now.
-    fn hidden_since(&self) -> Option<Instant> {
+    pub(crate) fn hidden_since(&self) -> Option<Instant> {
         self.hidden_since.lock().ok().and_then(|since| *since)
     }
 

@@ -620,6 +620,35 @@ async fn a_revoked_persons_report_waits_in_the_owners_inbox() {
     );
     let person = revoke_pending(&f, host).await;
     let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
+    store.set_auth(f.auth.clone());
+    let mut events = f.auth.inbox_events(Some(&f.user));
+    let other = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'other',0,'unused','other','Other')")
+        .bind(&other)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let foreign_events = f.auth.inbox_events(Some(&other));
+    let foreign_host = owned_host(&f).await;
+    sqlx::query("UPDATE remote_hosts SET owner_id=? WHERE id=?")
+        .bind(&other)
+        .bind(foreign_host.as_bytes().as_slice())
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    revoke_pending(&f, foreign_host).await;
+    store
+        .confirm_login_cleanup_with_report(foreign_host, person, Some(&changed_report("private")))
+        .await
+        .unwrap();
+    assert!(
+        !events.has_changed().unwrap(),
+        "a filtered report woke the Owner"
+    );
+    assert!(
+        !foreign_events.has_changed().unwrap(),
+        "a non-Owner received a report hint"
+    );
     store
         .confirm_login_cleanup_with_report(host, Uuid::new_v4(), Some(&changed_report("foreign")))
         .await
@@ -629,6 +658,7 @@ async fn a_revoked_persons_report_waits_in_the_owners_inbox() {
         0,
         "a foreign receipt stored a report"
     );
+    assert!(!events.has_changed().unwrap());
     store
         .confirm_login_cleanup_with_report(
             host,
@@ -637,6 +667,9 @@ async fn a_revoked_persons_report_waits_in_the_owners_inbox() {
         )
         .await
         .unwrap();
+    assert!(events.has_changed().unwrap());
+    events.borrow_and_update();
+    assert!(!foreign_events.has_changed().unwrap());
     let value = service.access_reports(&f.session, NOW).await.unwrap();
     assert_eq!(value["more"], 0);
     let shown = &value["reports"][0];

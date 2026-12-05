@@ -630,6 +630,32 @@ pub(crate) async fn store(
     Ok(())
 }
 
+/// Resolve the sole active Owner inside the transaction that changes their report list.
+pub(crate) async fn inbox_owner(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM users WHERE owner=1 AND removed_at IS NULL")
+        .fetch_optional(&mut **tx)
+        .await
+}
+
+/// Commit with its account-scoped invalidation, even if the requester disconnects.
+pub(crate) async fn commit_inbox(
+    tx: sqlx::Transaction<'static, sqlx::Sqlite>,
+    recipient: Option<(crate::auth::Auth, String)>,
+) -> Result<(), sqlx::Error> {
+    let Some((auth, owner)) = recipient else {
+        return tx.commit().await;
+    };
+    crate::completion::DetachOnDrop::new(Box::pin(async move {
+        tx.commit().await?;
+        auth.publish_access_inbox(&owner);
+        Ok(())
+    }))
+    .on_runtime(tokio::runtime::Handle::current())
+    .await
+}
+
 /// The reports waiting for the owner (D398), including Community account removals.
 /// A stored report that no longer decodes reads as not checked.
 pub(crate) async fn inbox(pool: &SqlitePool, owner: &str) -> Result<Inbox, sqlx::Error> {
@@ -683,14 +709,13 @@ pub(crate) async fn inbox(pool: &SqlitePool, owner: &str) -> Result<Inbox, sqlx:
 /// there is no such waiting report on a host they own, so a foreign or
 /// repeated dismissal changes nothing.
 pub(crate) async fn dismiss(
-    pool: &SqlitePool,
-    events: &crate::inbox_events::InboxEvents,
+    auth: &crate::auth::Auth,
     owner: &str,
     host: Uuid,
     person: Uuid,
     now: i64,
 ) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = auth.pool().begin().await?;
     let remote = sqlx::query(
         "UPDATE remote_access_reports SET seen_at=? WHERE host_id=? AND person_id=? AND seen_at IS NULL AND (
             EXISTS(SELECT 1 FROM remote_hosts h WHERE h.id=remote_access_reports.host_id AND h.owner_id=?)
@@ -708,7 +733,7 @@ pub(crate) async fn dismiss(
         "UPDATE people_login_cleanup SET seen_at=? WHERE host=? AND person=? AND report IS NOT NULL AND seen_at IS NULL",
     ).bind(now).bind(key).bind(person.to_string()).execute(&mut *tx).await?.rows_affected();
     let changed = remote + shared > 0;
-    events.commit(tx, changed).await?;
+    commit_inbox(tx, changed.then(|| (auth.clone(), owner.to_owned()))).await?;
     Ok(changed)
 }
 

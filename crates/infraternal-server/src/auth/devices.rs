@@ -153,6 +153,7 @@ struct ApprovalGrant<'a> {
     via: &'static str,
 }
 
+/// Inputs to store a pending approval after the service has validated it.
 struct ApprovalDraft<'a> {
     token: &'a str,
     code: &'a str,
@@ -160,6 +161,8 @@ struct ApprovalDraft<'a> {
     scopes: &'a str,
     device: &'a str,
     request: Option<&'a str>,
+    /// Whether starting this request adds a waiting Inbox item.
+    waiting_device: bool,
     /// The key lifetime the approval page shows and the redeemed key keeps (D333).
     lifetime: i64,
     now: i64,
@@ -245,6 +248,14 @@ impl JoinMachineRequest {
     }
 }
 
+/// Whether the inspection spent one attempt and exhausted the budget.
+pub(super) struct Inspection {
+    /// Whether a waiting request spent an inspection.
+    pub(super) spent: bool,
+    /// Whether this spend makes the request disappear from the waiting list.
+    last: bool,
+}
+
 /// Count one look at a waiting join request. `false` means none is left to spend,
 /// or the request no longer waits: the write checks that itself, as the approval
 /// does, instead of trusting an earlier read.
@@ -255,19 +266,21 @@ pub(super) async fn spend_inspection(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     code_hash: &str,
     now: i64,
-) -> Result<bool> {
-    Ok(sqlx::query(
+) -> Result<Inspection> {
+    let attempts: Option<i64> = sqlx::query_scalar(
         "UPDATE approvals SET inspect_attempts=inspect_attempts+1 \
          WHERE code_hash=? AND expires>? AND kind='join_machine' AND user_id IS NULL \
-         AND inspect_attempts<?",
+         AND inspect_attempts<? RETURNING inspect_attempts",
     )
     .bind(code_hash)
     .bind(now)
     .bind(JOIN_INSPECTIONS)
-    .execute(&mut **transaction)
-    .await?
-    .rows_affected()
-        == 1)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    Ok(Inspection {
+        spent: attempts.is_some(),
+        last: attempts == Some(JOIN_INSPECTIONS),
+    })
 }
 
 /// Fuzz hook: a machine-join approval request either fails validation or
@@ -393,6 +406,7 @@ impl Auth {
                 scopes: &scopes,
                 device,
                 request: None,
+                waiting_device: false,
                 lifetime,
                 now,
             },
@@ -415,6 +429,7 @@ impl Auth {
         request.validate()?;
         let token = random();
         let code = B64.encode(rand::random::<[u8; 12]>());
+        let waiting_device = request.mode == "device";
         let request = serde_json::to_string(&request)?;
         self.insert_approval(
             ApprovalDraft {
@@ -424,6 +439,7 @@ impl Auth {
                 scopes: "[]",
                 device,
                 request: Some(&request),
+                waiting_device,
                 // A machine join issues no API key; the column keeps its default.
                 lifetime: DEFAULT_KEY_LIFETIME_SECONDS,
                 now,
@@ -475,10 +491,7 @@ impl Auth {
         .bind(approval.lifetime)
         .execute(&mut *tx)
         .await?;
-        let device_waiting = approval.kind == "join_machine"
-            && join_mode(approval.request).as_deref() == Some("device");
-        self.waiting_devices_events
-            .commit(tx, device_waiting)
+        self.commit_device_inbox(tx, approval.waiting_device, None)
             .await?;
         for (network, _) in SOURCE_CAPS.networks(source) {
             sources.0.entry(network).or_default().push(expires);
@@ -825,15 +838,12 @@ impl Auth {
             now,
         )
         .await?;
-        self.waiting_devices_events
-            .commit(
-                tx,
-                kind == "join_machine" && mode.as_deref() == Some("device"),
-            )
-            .await?;
-        if kind == "join_machine" {
-            self.join_approval_changes.publish(&poll_hash, None);
-        }
+        self.commit_device_inbox(
+            tx,
+            mode.as_deref() == Some("device"),
+            (kind == "join_machine").then_some(poll_hash),
+        )
+        .await?;
         Ok(())
     }
 
@@ -855,7 +865,7 @@ impl Auth {
         let code_hash = target.code_hash();
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT device,scopes,kind,request_json,lifetime,inspect_attempts FROM approvals \
+            "SELECT device,scopes,kind,request_json,lifetime FROM approvals \
              WHERE code_hash=? AND expires>? \
              AND (kind='sign_in' OR (kind='join_machine' AND user_id IS NULL \
              AND inspect_attempts<?))",
@@ -879,8 +889,14 @@ impl Auth {
         {
             return Err(Error::Denied);
         }
-        if kind == "join_machine" && !spend_inspection(&mut tx, &code_hash, now).await? {
-            return Err(Error::Denied);
+        let mut waiting_changed = false;
+        if kind == "join_machine" {
+            let inspection = spend_inspection(&mut tx, &code_hash, now).await?;
+            if !inspection.spent {
+                return Err(Error::Denied);
+            }
+            waiting_changed =
+                inspection.last && join_mode(request_json.as_deref()).as_deref() == Some("device");
         }
         let value = match kind.as_str() {
             // The approval page shows the exact lifetime next to the scopes (D333).
@@ -915,12 +931,7 @@ impl Auth {
             }
             _ => return Err(Error::Invalid),
         };
-        let removed_from_waiting = kind == "join_machine"
-            && join_mode(request_json.as_deref()).as_deref() == Some("device")
-            && row.get::<i64, _>("inspect_attempts") == JOIN_INSPECTIONS - 1;
-        self.waiting_devices_events
-            .commit(tx, removed_from_waiting)
-            .await?;
+        self.commit_device_inbox(tx, waiting_changed, None).await?;
         Ok(value)
     }
 
