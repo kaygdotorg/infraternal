@@ -2291,8 +2291,8 @@ fn server_data_directory(
 /// Keep the non-JSON permission diagnostic to one actionable line.
 #[cfg(feature = "plugin-server")]
 fn setup_token_permission_failure(matches: &ArgMatches, json_output: bool) -> ExitCode {
-    let explicit = matches.get_one::<String>("data");
-    let command = setup_token_sudo_command(explicit.map(String::as_str));
+    let explicit = matches.get_one::<String>("data").map(String::as_str);
+    let command = infraternal_server::cli::setup_token_command(true, explicit);
     if json_output {
         return report_failure(
             "server setup-token",
@@ -2303,33 +2303,6 @@ fn setup_token_permission_failure(matches: &ArgMatches, json_output: bool) -> Ex
     }
     eprintln!("The server data directory is not readable. Run: {command}");
     ExitCode::from(Exit::Failed.code())
-}
-
-/// Format the actual action command, preserving an explicit path as a shell-safe argument.
-#[cfg(feature = "plugin-server")]
-fn setup_token_sudo_command(explicit_data: Option<&str>) -> String {
-    let mut command = infraternal_server::cli::setup_token_command(true);
-    if let Some(data) = explicit_data {
-        command.push_str(" --data ");
-        command.push_str(&shell_quote(data));
-    }
-    command
-}
-
-/// Quote a value as one POSIX shell argument when a diagnostic is copied.
-#[cfg(any(
-    feature = "plugin-server",
-    all(feature = "plugin-agent", target_os = "linux")
-))]
-fn shell_quote(argument: &str) -> String {
-    if !argument.is_empty()
-        && argument
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_./-".contains(&byte))
-    {
-        return argument.to_owned();
-    }
-    format!("'{}'", argument.replace('\'', "'\\''"))
 }
 
 /// Share cold command startup through the existing reactor regardless of result type [243].

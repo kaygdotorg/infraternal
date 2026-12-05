@@ -26,10 +26,7 @@ async fn key_export_rechecks_role_session_and_cold_lock() {
             .as_secs(),
     )
     .unwrap();
-    let mut setup = String::new();
-    auth.bootstrap(now, |banner| setup = banner.lines().nth(1).unwrap().into())
-        .await
-        .unwrap();
+    let setup = auth.issue_setup_token(now).await.unwrap().to_string();
     let (owner, cookie) =
         crate::auth::tests::register_over_http(&crate::auth::router(auth.clone()), &setup).await;
     let token = cookie.split_once('=').unwrap().1.as_bytes().to_vec();
