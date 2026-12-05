@@ -67,14 +67,19 @@ pub(super) fn source(
     link: LinkId,
     payload: &[u8],
 ) -> Option<Arc<ShimSocket>> {
-    let revision = *shared.list_revision.borrow();
+    // Atomic reads only until the full check: this runs for every relayed data packet.
+    let revision = shared.list_revision_now.load(Ordering::Acquire);
     if revision == 0 || !direct_probe::is_traffic(payload) {
         return None;
     }
-    // Lock-free exit for the steady state after a list change (#705 J1825): with no source
-    // for this list, only a carrier missing from the saved list can need one. A saved
-    // carrier counts as an older carrier, so the full check would return `None` anyway.
+    // Lock-free exit for the steady state after a list change (#705 J1825, J1870 F1): with
+    // no source for this list, only a carrier missing from the saved list can need one. A
+    // saved carrier counts as an older carrier, so the full check would return `None` too.
     if peer.ingress_revision.load(Ordering::Acquire) != revision && saved(shared, carrier) {
+        debug_assert!(
+            active_link_fits(peer),
+            "active relay link differs from its slot's link"
+        );
         return None;
     }
     let desired = read(&shared.desired);
@@ -146,7 +151,7 @@ impl RelayPaths {
             .proved_generation
             .fetch_add(1, Ordering::Release);
         drop(proved);
-        self.shared.list_revision.send_replace(1);
+        self.shared.set_list_revision(1);
     }
 
     /// Remember the carrier specs that the manager has committed to its durable list.

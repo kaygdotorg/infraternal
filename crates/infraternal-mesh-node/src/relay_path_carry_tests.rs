@@ -683,6 +683,7 @@ async fn many_peers_fixture(
         relays: vec![watch::channel(Some(target)).0],
         desired: RwLock::new(vec![spec]),
         list_revision: watch::channel(0).0,
+        list_revision_now: AtomicU64::new(0),
         proved_revision: Mutex::new(None),
         proved_relays: RwLock::default(),
         unreachable: std::sync::Mutex::default(),
@@ -705,7 +706,7 @@ async fn many_peers_fixture(
 #[tokio::test]
 async fn parked_candidate_drops_with_relay_pool() {
     let (shared, live, relay, endpoint, _, _) = many_peers_fixture(1).await;
-    shared.list_revision.send_replace(1);
+    shared.set_list_revision(1);
     let mut payload = [0; direct_probe::KEEPALIVE_LEN + 1];
     payload[0] = 4;
     let socket = {
@@ -1298,7 +1299,7 @@ async fn failed_replacement_address_is_skipped_until_the_list_changes() {
         address: Some(new),
         ..current.clone()
     }];
-    shared.list_revision.send_replace(1);
+    shared.set_list_revision(1);
     assert_eq!(
         rotation::newer_address(&shared, &current.name, current.address),
         Some(new)
@@ -1314,7 +1315,7 @@ async fn failed_replacement_address_is_skipped_until_the_list_changes() {
         Some(new)
     );
     rotation::mark_unreachable(&shared, 1, &current.name, new);
-    shared.list_revision.send_replace(2);
+    shared.set_list_revision(2);
     assert_eq!(
         rotation::newer_address(&shared, &current.name, current.address),
         Some(new)
@@ -1348,7 +1349,7 @@ async fn saved_carrier_gets_no_receive_source_until_the_saved_list_changes() {
     let mut payload = [0; direct_probe::KEEPALIVE_LEN + 1];
     payload[0] = 4;
     paths.record_saved_list();
-    shared.list_revision.send_replace(1);
+    shared.set_list_revision(1);
     assert!(ingress::source(&shared, &peer, &live, LinkId(1), &payload).is_none());
     assert!(!paths.awaits_replacement_input(host));
     paths.prove_startup_replacement();
