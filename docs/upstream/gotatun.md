@@ -274,6 +274,17 @@ falls back to `sendto`" if upstream ever adds connected sockets (it has none).
 
 ## 6. The shared benchmark harness
 
+**Status (J1860, 2026-12-05): built and validated.** The harness is `research/gotatun-harness` here and `bench/` on the fork
+branch `j1860-bench-harness` (on upstream `main` `7e93838`, MPL-2.0 headers, nothing from infraternal). It ran on backup01
+(AMD, quiet, under the perf lock) and compute01 (Intel, busy, indicative). On backup01 it agrees in direction with the J1371 kit
+(J1851, same day, same VM) on every metric both measure. J1860 fixed one defect found on the way: a stopped run left the
+iperf3 and probe clients running, and cleanup could signal a reused PID. Results:
+[backup01](../../research/gotatun-harness/results/backup01-2026-12-05-summary.md),
+[compute01](../../research/gotatun-harness/results/compute01-2026-12-05-summary.md).
+
+**Step 0 is done** for `main`: on backup01, stock `7e93838` moves 2.2–2.5 Gbit/s at 1.56–1.70 s CPU per Gbit (both engines),
+the fork 5.7–6.3 Gbit/s at 0.53–0.55. Builds: glibc, system allocator, `ring`, the same recipe for both.
+
 ### 6.1 What upstream needs
 
 Upstream asked for it already (#170, 2026-09-01: "Is this test open source?"). Our J872 head-to-head kit (`research/head-to-head`,
