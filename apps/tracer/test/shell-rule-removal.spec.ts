@@ -15,7 +15,7 @@ async function openRemoval(page: Page, options: { removalReviewPairs?: number; o
   await page.request.post("/__mock/mesh", { data: { grants: [{ id: "g1", from: "build-01", to: "nix-cache" }], rules: true, ...options } });
   await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
   await page.goto("/?mock=1&proto=product&fresh=1&theme=ink#/mesh/access-rules/remove/g1");
-  await expect(page.getByRole("button", { name: "Remove rule" })).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByRole("button", { name: "Remove rule", exact: true })).toBeVisible({ timeout: 15_000 });
 }
 
 /** What the Mesh double received for one action, in order. */
@@ -28,7 +28,7 @@ test("the review shows who gains reach before the rule is removed, and the delet
   await openRemoval(page, { openDefaultUnderPortRule: true });
   await expect(page.locator(".ui-impact-review, .sh-content").first()).toContainText("changes from TCP 443 to any protocol and port.");
   expect(await called(page, "mesh.grant.delete")).toHaveLength(0);
-  await page.getByRole("button", { name: "Remove rule" }).click();
+  await page.getByRole("button", { name: "Remove rule", exact: true }).click();
   await expect.poll(() => called(page, "mesh.grant.delete")).toEqual([{ name: "build-01-to-nix-cache", review: expect.any(String) }]);
   await expect(page).toHaveURL(/#\/mesh\/access-rules$/);
 });
@@ -38,19 +38,19 @@ test("a large removal opens one page and confirms without asking for the rest", 
   await expect(page.locator(".sh-content").first()).toContainText("Builder 1 loses access");
   await expect(page.locator(".sh-content").first()).not.toContainText("Builder 9 loses access");
   expect(await called(page, "mesh.rule.preview")).toHaveLength(1);
-  await page.getByRole("button", { name: "Remove rule" }).click();
+  await page.getByRole("button", { name: "Remove rule", exact: true }).click();
   await expect.poll(() => called(page, "mesh.grant.delete")).toEqual([{ name: "build-01-to-nix-cache", review: expect.any(String) }]);
   expect(await called(page, "mesh.rule.preview"), "no second preview before the delete").toHaveLength(1);
 });
 
 test("optional impact pages keep the first receipt", async ({ page }) => {
   await openRemoval(page, { removalReviewPairs: 1_001 });
-  await page.getByRole("button", { name: "Review more machines" }).click();
+  await page.getByRole("button", { name: "Review more machines", exact: true }).click();
   await expect(page.locator(".sh-content").first()).toContainText("Builder 9 loses access");
   const previews = await called(page, "mesh.rule.preview");
   expect(previews).toHaveLength(2);
   const receipt = `fixture:1:build-01-to-nix-cache`;
   expect(previews[1]).toMatchObject({ continuation: receipt });
-  await page.getByRole("button", { name: "Remove rule" }).click();
+  await page.getByRole("button", { name: "Remove rule", exact: true }).click();
   await expect.poll(() => called(page, "mesh.grant.delete")).toEqual([{ name: "build-01-to-nix-cache", review: receipt }]);
 });

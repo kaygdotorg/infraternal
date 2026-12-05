@@ -52,7 +52,7 @@ test("an administrator sees every row; others only the personal ones, and no row
 
 test("a window's docs link points at a page, and only the windows the owner named have one", () => {
   const linked = spots(SETTINGS_MAP).filter((s) => s.group.docs).map((s) => `${s.comp.id}.${s.group.id}`);
-  expect(linked).toEqual(["terminal.multiplexer", "you.passkeys", "you.recovery", "you.apps", "you.devices", "machines.new-machines", "mesh.keys"]);
+  expect(linked).toEqual(["terminal.multiplexer", "you.passkeys", "you.admin-window", "you.recovery", "you.apps", "you.devices", "machines.new-machines", "mesh.keys"]);
   for (const { group } of spots(SETTINGS_MAP)) if (group.docs) expect(["reference/keys", "terminal/multiplexer"]).toContain(group.docs.page);
 });
 
@@ -96,7 +96,7 @@ test("the owner's map: rows, windows and their order", () => {
   expect(SETTINGS_MAP.map((c) => `${c.title}: ${c.groups.map((g) => g.title).join(", ")}`)).toEqual([
     "Appearance: Themes, Layout",
     "Terminal: Typing, Hosts, Scrollback, Multiplexer",
-    "You: Profile, Passkeys, Recovery, Apps, Devices",
+    "You: Profile, Passkeys, Admin Window, Recovery, Apps, Devices",
     "People: Everyone",
     // Screen sharing: the server switch for Mac app windows (#146, D349).
     "Machines: New Machines, Updates, Screen Sharing",
