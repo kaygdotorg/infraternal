@@ -358,6 +358,65 @@ pub(crate) const REQUEST_METHODS: &[Method] = &[
     Method::OPTIONS,
 ];
 
+/// A canonical origin held for vault decisions and private audit records.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
+#[serde(transparent)]
+pub struct PrivateOrigin(String);
+
+impl PrivateOrigin {
+    /// Format directly into an allocation sized for the hostname and any port.
+    pub(crate) fn https(host: &str, port: u16) -> Self {
+        let mut origin = Self(String::with_capacity(host.len() + 14));
+        origin.0.push_str("https://");
+        origin.0.push_str(host);
+        origin.0.push(':');
+        origin.0.push_str(&port.to_string());
+        origin
+    }
+}
+
+impl From<&str> for PrivateOrigin {
+    /// Copy directly from a borrowed host into its wiping owner.
+    fn from(origin: &str) -> Self {
+        Self(origin.to_owned())
+    }
+}
+
+impl std::ops::Deref for PrivateOrigin {
+    type Target = str;
+
+    /// Borrow text for host decisions, TLS, or authorized output.
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<str> for PrivateOrigin {
+    /// Look up a stored origin by its borrowed value.
+    fn borrow(&self) -> &str {
+        self
+    }
+}
+
+impl Drop for PrivateOrigin {
+    /// Clear origin text before releasing any copy.
+    fn drop(&mut self) {
+        self.0.as_mut_str().zeroize();
+        #[cfg(test)]
+        ORIGIN_ERASED.with(|probe| {
+            if probe.get().is_some() {
+                probe.set(Some(self.0.bytes().all(|byte| byte == 0)));
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Observe a released origin before its allocation is destroyed.
+    pub(crate) static ORIGIN_ERASED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// One requested method and canonical HTTPS URL.
 #[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]

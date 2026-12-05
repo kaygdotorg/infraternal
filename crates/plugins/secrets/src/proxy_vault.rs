@@ -6,14 +6,17 @@
 use crate::{
     SecretsNodeStore, StorageError, TransferAction, TransferAuthority, VaultId, VaultKey,
     kdbx::{self, EditableField},
-    proxy_policy::HostChoice,
+    proxy_policy::{HostChoice, PrivateOrigin},
     verify_and_open_vault_envelope,
 };
 use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit},
 };
-use keepass::{Database, db::fields};
+use keepass::{
+    Database,
+    db::{Value, fields},
+};
 use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -81,7 +84,7 @@ pub struct HostPolicy {
     pub hosts: BTreeMap<String, HostDecision>,
     /// Existing review requests, one per key and host while a decision is pending.
     #[serde(default, deserialize_with = "pending_reviews")]
-    pending: BTreeMap<String, i64>,
+    pending: BTreeMap<PrivateOrigin, i64>,
     /// A once approval is bound to its immutable grant ID.
     #[serde(default, with = "spent_choices")]
     spent: BTreeMap<[u8; 16], i64>,
@@ -137,11 +140,11 @@ mod spent_choices {
 /// Legacy reviews had no deadline. Let their callers ask again.
 fn pending_reviews<'de, D: serde::Deserializer<'de>>(
     input: D,
-) -> Result<BTreeMap<String, i64>, D::Error> {
+) -> Result<BTreeMap<PrivateOrigin, i64>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum ReviewTimes {
-        Deadlines(BTreeMap<String, i64>),
+        Deadlines(BTreeMap<PrivateOrigin, i64>),
         Legacy(Vec<serde::de::IgnoredAny>),
     }
     match ReviewTimes::deserialize(input)? {
@@ -395,10 +398,10 @@ impl ProxyVault {
         }
         let entry = kdbx::add_login_entry(&mut db, name, "", "", value)
             .map_err(|_| VaultFailure::Invalid)?;
-        let metadata = serde_json::to_string(&policy).map_err(|_| VaultFailure::Invalid)?;
+        let metadata = protected_policy(&policy).map_err(|_| VaultFailure::Invalid)?;
         db.entry_mut(entry)
             .ok_or(VaultFailure::Write)?
-            .set_unprotected(fields::NOTES, &metadata);
+            .set(fields::NOTES, metadata);
         self.save(&mut db, generation, now)
     }
 
@@ -454,7 +457,7 @@ impl ProxyVault {
                 generation: version,
             },
         );
-        policy.host_policy.pending.remove(&approval.origin);
+        policy.host_policy.pending.remove(approval.origin.as_str());
         self.save_policy(&mut db, generation, entry, &policy, now)
     }
 
@@ -506,10 +509,10 @@ impl ProxyVault {
             if policy.host_policy.pending.len() >= MAX_PENDING_ORIGINS {
                 return Err(VaultFailure::HostApprovalPending);
             }
-            policy
-                .host_policy
-                .pending
-                .insert(origin.to_owned(), now.saturating_add(PENDING_SECS));
+            policy.host_policy.pending.insert(
+                PrivateOrigin::from(origin),
+                now.saturating_add(PENDING_SECS),
+            );
             self.save_policy(&mut db, generation, entry, &policy, now)?;
             return Err(VaultFailure::HostApprovalRequired);
         }
@@ -553,10 +556,10 @@ impl ProxyVault {
         policy: &KeyPolicy,
         now: i64,
     ) -> Result<(), VaultFailure> {
-        let metadata = serde_json::to_string(policy).map_err(|_| VaultFailure::Write)?;
+        let metadata = protected_policy(policy).map_err(|_| VaultFailure::Write)?;
         db.entry_mut(entry)
             .ok_or(VaultFailure::Write)?
-            .set_unprotected(fields::NOTES, metadata);
+            .set(fields::NOTES, metadata);
         self.save(db, generation, now)
     }
 
@@ -719,6 +722,33 @@ impl ProxyVault {
             .map_err(|_| VaultFailure::Unavailable)?;
         kdbx::open_kdbx_bytes(&contents, &key).map_err(|_| VaultFailure::Unavailable)
     }
+}
+
+/// Serialize origins into one wiping allocation, then move it into a protected field.
+fn protected_policy(policy: &KeyPolicy) -> Result<Value<String>, VaultFailure> {
+    let injection_len = match &policy.injection {
+        Injection::Header { name } => name.len(),
+        Injection::Bearer => 0,
+        Injection::Basic { username } => username.len(),
+    };
+    let host_policy = &policy.host_policy;
+    let origins = host_policy
+        .hosts
+        .keys()
+        .map(String::as_str)
+        .chain(host_policy.pending.keys().map(|origin| &**origin));
+    // Bound JSON escaping and leave room for each decision or deadline.
+    let capacity = 512
+        + 6 * injection_len
+        + 128 * host_policy.spent.len()
+        + origins.map(|origin| 96 + 6 * origin.len()).sum::<usize>();
+    let mut json = Zeroizing::new(Vec::with_capacity(capacity));
+    serde_json::to_writer(&mut *json, policy).map_err(|_| VaultFailure::Write)?;
+    let text = String::from_utf8(std::mem::take(&mut *json)).map_err(|invalid| {
+        drop(Zeroizing::new(invalid.into_bytes()));
+        VaultFailure::Write
+    })?;
+    Ok(Value::protected(text))
 }
 
 impl KeyPolicy {

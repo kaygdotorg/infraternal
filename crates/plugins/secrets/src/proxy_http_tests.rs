@@ -26,7 +26,8 @@ fn bearer_headers_use_only_the_reviewed_destination() {
     );
     assert_eq!(request.uri().path(), "/");
     assert_eq!(target.path.as_ref(), b"/v1/status");
-    assert_eq!(request.headers()[header::HOST], "api.example.com");
+    assert!(!request.headers().contains_key(header::HOST));
+    assert_eq!(target.host_header.as_ref(), b"api.example.com");
 }
 
 /// The outbound path shares the target storage and reaches only the wiping writer.
@@ -55,21 +56,18 @@ async fn outbound_path_shares_the_validated_target_storage() {
             header::HeaderValue::from_static("synthetic"),
         ),
     )
-    .with_path(endpoint.path.clone());
+    .with_target(&endpoint);
     drop(endpoint);
     drop(outgoing);
     TARGET_ERASED.with(|probe| assert_eq!(probe.get(), Some(false)));
-    writer
-        .write_all(b"GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
-        .await
-        .unwrap();
+    writer.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
     TARGET_ERASED.with(|probe| assert_eq!(probe.replace(None), Some(true)));
     writer.shutdown().await.unwrap();
     let mut wire = Vec::new();
     peer.read_to_end(&mut wire).await.unwrap();
     assert_eq!(
         wire,
-        b"GET /synthetic-target HTTP/1.1\r\nHost: api.example.com\r\nauthorization: synthetic\r\n\r\n"
+        b"GET /synthetic-target HTTP/1.1\r\nhost: api.example.com\r\nauthorization: synthetic\r\n\r\n"
     );
 }
 
@@ -249,11 +247,8 @@ fn review_requires_a_canonical_https_target() {
             url: url.into(),
         })
         .unwrap();
-        assert_eq!(endpoint.origin(), origin);
-        assert_eq!(
-            request(&endpoint, Bytes::new()).unwrap().headers()[header::HOST],
-            wire_host
-        );
+        assert_eq!(&*endpoint.origin(), origin);
+        assert_eq!(endpoint.host_header.as_ref(), wire_host.as_bytes());
     }
 }
 
@@ -389,4 +384,25 @@ fn credential_header_keeps_one_wiping_owner() {
     let header = wiping_header(input).unwrap();
     assert_eq!(original, header.as_bytes().as_ptr());
     assert!(header.is_sensitive());
+}
+
+/// A hostname stays wipeable through the cloned audit and lookup values.
+#[test]
+fn private_origin_copies_are_erased_on_drop() {
+    crate::proxy_policy::ORIGIN_ERASED.with(|probe| {
+        let endpoint = HttpsEndpoint::new(&Destination {
+            method: "GET".into(),
+            url: "https://synthetic-host.example/probe".into(),
+        })
+        .unwrap();
+        let origin = endpoint.origin();
+        let audit_origin = origin.clone();
+        probe.set(Some(false));
+        drop(origin);
+        assert_eq!(probe.get(), Some(true));
+        assert_eq!(&*audit_origin, "https://synthetic-host.example:443");
+        probe.set(Some(false));
+        drop(audit_origin);
+        assert_eq!(probe.replace(None), Some(true));
+    });
 }

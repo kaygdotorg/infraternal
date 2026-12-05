@@ -6,7 +6,8 @@
 use crate::{
     proxy_http::{Client, HttpsEndpoint, Outcome},
     proxy_policy::{
-        Authority, Credential, Destination, Grant, HostChoice, MeshPeer, Refusal, RenewalKey,
+        Authority, Credential, Destination, Grant, HostChoice, MeshPeer, PrivateOrigin, Refusal,
+        RenewalKey,
     },
     proxy_reply::Reply,
     proxy_vault::{HostMode, ProxyVault, VaultFailure},
@@ -102,7 +103,7 @@ pub struct AuditRow {
     /// The key name approved in the app.
     pub key_name: String,
     /// Approved HTTPS origin, with its effective port and no path or request data.
-    pub host: Option<String>,
+    pub host: Option<PrivateOrigin>,
     /// Recording time in UTC seconds.
     pub time: i64,
     /// Local result, independent of upstream status text and data.
@@ -284,7 +285,13 @@ impl Audit {
 
     /// Append one row. Roll back a partial write before a later row can follow it.
     fn append(&self, row: &AuditRow, check_admission: bool) -> io::Result<()> {
-        let mut data = serde_json::to_vec(row)?;
+        let text_len = row.account_name.len()
+            + row.node_name.len()
+            + row.key_name.len()
+            + row.host.as_deref().map_or(0, str::len);
+        // Cover JSON escaping without growing the allocation after it holds an origin.
+        let mut data = zeroize::Zeroizing::new(Vec::with_capacity(512 + 6 * text_len));
+        serde_json::to_writer(&mut *data, row)?;
         data.push(b'\n');
         let mut file = self
             .file
@@ -316,15 +323,15 @@ impl Audit {
             return Ok(0);
         }
         // A newline commits the row. Scan the bounded tail only after a torn write.
-        let mut last = [0];
-        file.read_exact_at(&mut last, length - 1)?;
+        let mut last = zeroize::Zeroizing::new([0]);
+        file.read_exact_at(last.as_mut(), length - 1)?;
         if last[0] == b'\n' {
             return Ok(length);
         }
         let start = length.saturating_sub(4096);
         file.seek(SeekFrom::Start(start))?;
-        let mut tail = Vec::new();
-        file.read_to_end(&mut tail)?;
+        let mut tail = zeroize::Zeroizing::new(Vec::with_capacity(4097));
+        file.take(4096).read_to_end(&mut tail)?;
         let complete = match tail.iter().rposition(|byte| *byte == b'\n') {
             Some(index) => start + index as u64 + 1,
             None if start == 0 => 0,
@@ -341,7 +348,7 @@ impl Audit {
 
     /// Take a shared lock only while reading complete records from the tail.
     fn read_recent(path: &std::path::Path) -> io::Result<Vec<AuditRow>> {
-        let mut tail = Vec::new();
+        let mut tail = zeroize::Zeroizing::new(Vec::with_capacity(256 * 1024 + 1));
         let start = {
             let mut file = Self::open_file(path, false)?;
             let _disk_guard = Self::lock_disk(&file, FlockArg::LockShared)?;

@@ -4,7 +4,7 @@
 //! bytes reach the caller.
 
 use super::{
-    proxy_policy::{Destination, REQUEST_METHODS},
+    proxy_policy::{Destination, PrivateOrigin, REQUEST_METHODS},
     proxy_reply::Reply,
     proxy_vault::{Injection, StoredKey},
 };
@@ -19,7 +19,7 @@ use rustls::{
 };
 use std::{
     io::{self, Write as _},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs as _},
     pin::Pin,
     task::{Context, Poll, ready},
     time::Duration,
@@ -103,10 +103,8 @@ impl HttpsEndpoint {
     }
 
     /// The audit and vault use only the host and effective port, without the path.
-    pub(crate) fn origin(&self) -> String {
-        let host = self.authority.host();
-        let port = self.port;
-        format!("https://{host}:{port}")
+    pub(crate) fn origin(&self) -> PrivateOrigin {
+        PrivateOrigin::https(self.authority.host(), self.port)
     }
 
     /// DNS and TLS use the checked hostname without IPv6 brackets.
@@ -258,10 +256,16 @@ impl Client {
         body: Bytes,
         revocation: watch::Receiver<bool>,
     ) -> Option<Reply> {
-        let host = endpoint.host();
         let port = endpoint.port;
-        let name = ServerName::try_from(host).ok()?.to_owned();
-        let addresses = tokio::net::lookup_host((host, port)).await.ok()?;
+        // Move a sharing authority into the blocking resolver. Tokio's &str
+        // lookup adapter would duplicate the hostname into an ordinary String.
+        let authority = endpoint.authority.clone();
+        let addresses = tokio::task::spawn_blocking(move || {
+            (authority.host().trim_matches(['[', ']']), port).to_socket_addrs()
+        })
+        .await
+        .ok()?
+        .ok()?;
         let mut checked = Vec::new();
         for address in addresses {
             if !unicast_endpoint(address.ip()) || checked.len() == 32 {
@@ -270,6 +274,7 @@ impl Client {
             checked.push(address);
         }
         let socket = TcpStream::connect(checked.as_slice()).await.ok()?;
+        let name = ServerName::try_from(endpoint.host()).ok()?.to_owned();
         let stream = self
             .tls
             .connect_with(name, UpstreamSocket { socket, revocation }, |connection| {
@@ -283,7 +288,7 @@ impl Client {
             .negotiated_key_exchange_group()
             .is_some_and(|group| group.name() == rustls::NamedGroup::X25519MLKEM768);
         let header = authorization_header(&key)?;
-        let transport = SensitiveHeaderIo::new(stream, header).with_path(endpoint.path.clone());
+        let transport = SensitiveHeaderIo::new(stream, header).with_target(endpoint);
         let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
             .writev(false)
             .wipe_read_buffers(true)
@@ -401,8 +406,8 @@ pub struct SensitiveHeaderIo<S> {
     socket: S,
     /// Moved out exactly once when the complete request head arrives.
     header: Option<(header::HeaderName, header::HeaderValue)>,
-    /// Replace the placeholder path before TLS, avoiding a copy in Hyper's writer.
-    path: Option<Bytes>,
+    /// Keep the received path and host away from Hyper's ordinary write buffer.
+    target: Option<(Bytes, Bytes)>,
     /// The serialized head is wiped on completion, error or cancellation.
     pending: Option<Zeroizing<Vec<u8>>>,
     /// Bytes already accepted by the TLS writer.
@@ -416,15 +421,15 @@ impl<S: Unpin> SensitiveHeaderIo<S> {
         Self {
             socket,
             header: Some(header),
-            path: None,
+            target: None,
             pending: None,
             written: 0,
         }
     }
 
-    /// Send the validated origin-form path at the same wiping boundary as the key.
-    fn with_path(mut self, path: Bytes) -> Self {
-        self.path = Some(path);
+    /// Send the validated path and host at the same wiping boundary as the key.
+    fn with_target(mut self, endpoint: &HttpsEndpoint) -> Self {
+        self.target = Some((endpoint.path.clone(), endpoint.host_header.clone()));
         self
     }
 }
@@ -463,7 +468,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SensitiveHeaderIo<S> {
                 .filter(|end| *end < 8192)
                 .ok_or(io::ErrorKind::InvalidData)?
                 + 2;
-            let start = if self.path.is_some() {
+            let start = if self.target.is_some() {
                 Some(
                     memchr::memchr(b' ', &buf[..end])
                         .map(|space| space + 1)
@@ -474,14 +479,22 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SensitiveHeaderIo<S> {
                 None
             };
             let (name, value) = self.header.take().ok_or(io::ErrorKind::InvalidData)?;
-            let path = self.path.take();
+            let target = self.target.take();
             let mut head = Zeroizing::new(Vec::with_capacity(
-                end + name.as_str().len() + value.len() + 6 + path.as_ref().map_or(0, Bytes::len),
+                end + name.as_str().len()
+                    + value.len()
+                    + 6
+                    + target
+                        .as_ref()
+                        .map_or(0, |(path, host)| path.len() + host.len() + 8),
             ));
-            if let (Some(start), Some(path)) = (start, path) {
+            if let (Some(start), Some((path, host))) = (start, target) {
                 head.extend_from_slice(&buf[..start]);
                 head.extend_from_slice(&path);
                 head.extend_from_slice(&buf[start + 1..end]);
+                head.extend_from_slice(b"host: ");
+                head.extend_from_slice(&host);
+                head.extend_from_slice(b"\r\n");
             } else {
                 head.extend_from_slice(&buf[..end]);
             }
@@ -524,10 +537,6 @@ fn request(endpoint: &HttpsEndpoint, body: Bytes) -> Option<Request<Full<Bytes>>
     Request::builder()
         .method(endpoint.method.clone())
         .uri("/")
-        .header(
-            header::HOST,
-            header::HeaderValue::from_maybe_shared(endpoint.host_header.clone()).ok()?,
-        )
         .header(header::ACCEPT_ENCODING, "identity")
         .body(Full::new(body))
         .ok()

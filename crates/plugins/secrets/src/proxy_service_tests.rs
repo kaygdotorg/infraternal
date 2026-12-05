@@ -355,8 +355,8 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
     assert_eq!(rows[1].result, UseResult::Failed);
     assert_eq!(rows[0].request, rows[1].request);
     assert_eq!(
-        rows[0].host,
-        Some(format!("https://localhost:{}", address.port()))
+        rows[0].host.as_deref(),
+        Some(format!("https://localhost:{}", address.port()).as_str())
     );
     let data = std::fs::read_to_string(scratch.path().join("audit.jsonl")).unwrap();
     assert!(!data.contains(value.as_str()));
