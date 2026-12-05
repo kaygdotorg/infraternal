@@ -583,6 +583,43 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   const useShell = (!mockMode || productTestMode) && !probeMode;
   if (shellAccount && shellAccount !== identity.user_id) clearShellRoute();
   shellAccount = useShell ? identity.user_id : undefined;
+  const scrollbackLimit = mockMode ? testScrollbackLimit(query.get("scrollback")) : undefined;
+  let screen: import("./core-screen").CoreScreen | undefined;
+  // Start every signed-in module, the terminal engine and the deferred canvas styles in parallel instead of chaining them (#573).
+  const coreScreenPromise = import("./core-screen");
+  const productShellPromise = useShell ? import("./canvas/product") : undefined;
+  const terminalPromise = import("./terminal");
+  void terminalPromise.then(({ TerminalClient }) => TerminalClient.warmEngine()).catch(() => undefined);
+  const font = initialFont(activeUserId);
+  const fontPromise = loadFont(font);
+  const sansPromise = uiFont === "sans" ? document.fonts.load('450 14px "Geist Sans"') : Promise.resolve();
+  const stylesPromise = deferredStylesReady();
+  try {
+    const [{ mountCoreScreen }] = await Promise.all([coreScreenPromise, fontPromise, sansPromise, stylesPromise]);
+    // The screen mounts after both its terminal face and its page face are ready. They are separate account choices: a sans page must
+    // still load the selected terminal font, and a mono page must not make the terminal inherit a page-only font preview.
+    applyFontVars(font, document.documentElement);
+    if (generation !== sessionGeneration) return;
+    // The controller stores the account face in the canvas look; `?ui=` overrides this page only and never enters that look.
+    document.documentElement.dataset.uiFont = uiFont;
+    screen = mountCoreScreen(app, { hostName, mockMode, probeMode,
+      ...(activeUserId ? { accountId: activeUserId } : {}),
+      ...(useShell ? { canvas: "clusters" as const, settingsView: true } : {}),
+      ...(identity?.display_name ? { displayName: identity.display_name } : {}),
+      ...(identity?.username ? { username: identity.username } : {}),
+      ...(query.get("footer") === "b" ? { footerVariant: "b" as const } : {}),
+      ...(recoveryUiEnabled() ? {
+        onRecovery: () => { void showRecovery(); },
+        onCancelRecovery: async () => { await recoveryAuth.post("recovery-cancel", {}); await checkForegroundSession(); },
+      } : {}),
+    });
+  } catch (error: unknown) {
+    screen?.dispose();
+    // A font that fails after the person has signed out (here or in another tab) must not replace the sign-in screen.
+    if (generation !== sessionGeneration) return;
+    renderUnavailable(safeMessage(error));
+    return;
+  }
   coreScreen = screen;
   if (useShell) {
     screen.setRecoveryPending(identity?.recovery_pending?.ready_at);
