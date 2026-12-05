@@ -1336,8 +1336,14 @@ async fn failed_replacement_address_is_skipped_until_the_list_changes() {
     assert_eq!(rotation::newer_address(&shared, &current, Some(new)), None);
     assert_eq!(live.dialed, current.address);
     // A named relay reconnected at a fresh DNS answer that differs from the list's address:
-    // the carrier was selected with that list address, so it is not newer (J1870 N4).
+    // the carrier was selected with that list address, so it is not newer (J1870 N4). A new
+    // revision clears the skip list first, so only the selection rule can answer `None`.
+    shared.set_list_revision(3);
     let fresh = SocketAddr::from((old.ip(), old.port().wrapping_add(2)));
+    assert_eq!(
+        rotation::newer_address(&shared, &current, Some(fresh)),
+        Some(new)
+    );
     let selected = RelaySpec {
         address: Some(new),
         ..current.clone()
@@ -1352,7 +1358,7 @@ async fn failed_replacement_address_is_skipped_until_the_list_changes() {
         address: Some(moved),
         ..current.clone()
     }];
-    shared.set_list_revision(3);
+    shared.set_list_revision(4);
     assert_eq!(
         rotation::newer_address(&shared, &selected, Some(fresh)),
         Some(moved)
