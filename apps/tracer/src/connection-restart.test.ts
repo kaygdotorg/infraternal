@@ -358,7 +358,8 @@ test("online and foreground events cancel delays and preserve handshakes in prog
   const original = { window: globals.window, location: globals.location, WebSocket: globals.WebSocket, document: globals.document, random: Math.random, now: performance.now };
   // A frozen clock: the probe's deadline and the timer that waits for it read `performance.now()` a few real milliseconds apart, so with the
   // live clock the armed delay is 2000 minus that gap (1994 to 1998 seen) and an exact check is a flake. Frozen, the delay is the contract: 2000.
-  const frozen = performance.now();
+  // The frozen value is a whole number: `deadline - now` is then exact, where a fractional reading (123456.789) gives 1999.9999999999998.
+  const frozen = 1_000_000;
   performance.now = () => frozen;
   let nextTimerId = 1;
   const timers = new Map<number, { callback: () => void; delay: number }>();
