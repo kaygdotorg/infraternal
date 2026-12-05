@@ -1863,3 +1863,97 @@ async fn no_renewal_is_claimed_while_its_permission_can_still_be_presented() {
         1
     );
 }
+
+/// A row capped by the old grant key whose connection end has just passed,
+/// when the replacement key is published inside the 60 s
+/// retire window. The renewal wake lies in the past but no claim can succeed
+/// (`stream_until <= now`), so the engine must not run pass after pass.
+#[tokio::test]
+async fn a_key_published_after_the_connection_end_does_not_spin_the_engine() {
+    let world = World::new().await;
+    let now = unix_now();
+    let grant = accounts(&["a"]);
+    world
+        .sign_in("late", i64::try_from(now + 30 * 86_400).unwrap())
+        .await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world.permit("late", session, host, Some("a"), &grant).await;
+    // The connection ended 10 s ago at the old key's end; its renewal became
+    // possible 12 h before that but the old key could not extend it.
+    let ended = i64::try_from(now).unwrap() - 10;
+    sqlx::query(
+        "UPDATE node_authorizations SET stream_until=?1, renew_at=?1-43200, renewal_until=?1, created_at=?1-86000",
+    )
+    .bind(ended)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    // The replacement key was just published: its end is a day away.
+    world.ends.set_renewals(Renewals {
+        cap: Arc::new(move || now + 86_000),
+        send: Arc::new(|_| Box::pin(async { None })),
+    });
+    let wake = world.ends.next_wake(true).await.unwrap();
+    let claims = world
+        .ends
+        .claim_renewals(
+            now,
+            BATCH,
+            now + 86_000,
+            world.ends.revision().await.unwrap(),
+        )
+        .await
+        .unwrap();
+    eprintln!("next_wake={wake:?} now={now} claims={}", claims.len());
+    let send: Sender = Arc::new(|_, _, _, _| Box::pin(async { true }));
+    let task = tokio::spawn(world.ends.clone().run(send, reading(Some(grant))));
+    // sleep: give the engine half a second of real time to show a hot loop.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let passes = world.ends.passes();
+    task.abort();
+    eprintln!("passes in 500 ms: {passes}");
+    assert!(passes < 5, "the engine ran {passes} passes in 500 ms");
+}
+
+/// The restart variant of the test above: a renewal was claimed (its upper bound
+/// stored in `renewal_until`) and failed; the coordinator was down at the
+/// retry time and starts again after the connection's end. The row is kept
+/// until `renewal_until` + 60 s, and its renewal wake lies in the past.
+#[tokio::test]
+async fn a_restart_after_a_missed_retry_does_not_spin_the_engine() {
+    let world = World::new().await;
+    let now = unix_now();
+    let grant = accounts(&["a"]);
+    world
+        .sign_in("down", i64::try_from(now + 30 * 86_400).unwrap())
+        .await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world.permit("down", session, host, Some("a"), &grant).await;
+    let ended = i64::try_from(now).unwrap() - 10;
+    // Retry was due an hour before the end; the claim promised up to 20 h more.
+    sqlx::query(
+        "UPDATE node_authorizations SET stream_until=?1, renew_at=?1-3600, renewal_until=?1+72000, created_at=?1-86000",
+    )
+    .bind(ended)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    world.ends.set_renewals(Renewals {
+        cap: Arc::new(|| u64::MAX),
+        send: Arc::new(|_| Box::pin(async { None })),
+    });
+    eprintln!(
+        "restart next_wake={:?} now={now}",
+        world.ends.next_wake(true).await
+    );
+    let send: Sender = Arc::new(|_, _, _, _| Box::pin(async { true }));
+    let task = tokio::spawn(world.ends.clone().run(send, reading(Some(grant))));
+    // sleep: give the engine half a second of real time to show a hot loop.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let passes = world.ends.passes();
+    task.abort();
+    eprintln!("restart passes in 500 ms: {passes}");
+    assert!(passes < 5, "the engine ran {passes} passes in 500 ms");
+}

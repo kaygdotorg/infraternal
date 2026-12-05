@@ -969,7 +969,7 @@ impl NodeEnds {
                UNION ALL SELECT MIN(MAX(a.renew_at, a.created_at+?2, a.stream_until-?6)) FROM node_authorizations a \
                  JOIN sessions s ON s.token_hash=a.session_hash AND s.user_id=a.person AND s.unlocked=1 \
                  WHERE MAX(a.renew_at, a.created_at+?2, a.stream_until-?6)<MIN(a.stream_until, s.expires) \
-                   AND a.stream_until<=MIN(?4, s.expires-?5) \
+                   AND a.stream_until<=MIN(?4, s.expires-?5) AND MIN(a.stream_until, s.expires)>?7 \
                UNION ALL SELECT MIN(MAX(stream_until, renewal_until))+?3 FROM node_authorizations \
                UNION ALL SELECT MIN(a.created_at)+?1 FROM node_authorizations a \
                  WHERE NOT EXISTS(SELECT 1 FROM terminal_sessions t WHERE t.id=a.session))",
@@ -986,6 +986,9 @@ impl NodeEnds {
         .bind(extendable_through(cap))
         .bind(RENEW_GAIN.cast_signed())
         .bind((MAX_STREAM - RENEW_GAIN).cast_signed())
+        // A row whose end has passed can no longer be claimed; its past wake date
+        // would make the engine run pass after pass until the row retires.
+        .bind(i64::try_from(unix_now()).map_err(|_| ())?)
         .fetch_one(pool)
         .await
         .map_err(|_| ())?;
