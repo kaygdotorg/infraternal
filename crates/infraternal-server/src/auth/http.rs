@@ -1258,8 +1258,13 @@ async fn execute(
                 return Err(Error::Denied);
             }
             let mut tx = infraternal_plugin_api::storage::begin_immediate(&auth.pool).await?;
-            super::require_live_session_tx(&mut tx, &hash(cookie(headers)?), &session.user_id, now)
-                .await?;
+            super::require_live_session_tx(
+                &mut tx,
+                &super::hash(cookie(headers)?),
+                &session.user_id,
+                now,
+            )
+            .await?;
             let changed = super::join_key_inbox::dismiss(
                 &mut tx,
                 &session.user_id,

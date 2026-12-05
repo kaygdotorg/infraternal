@@ -31,7 +31,7 @@ use uuid::Uuid;
 use super::{
     Auth, B64, Engine as _, Error, Result, TapAction, hash, join_key_inbox,
     join_key_settings::{self, JOIN_SCOPE, JoinKeySettings},
-    require_tap_tx,
+    require_live_session_tx, require_tap_tx,
 };
 
 /// A single writer, opened only when this deployment has a provisioned roster keeper.
@@ -371,6 +371,7 @@ impl Auth {
         review.settings.validate(now)?;
         let mut tx = begin_immediate(&self.pool).await?;
         require_live_session_tx(&mut tx, &hash(token), &session.user_id, now).await?;
+        require_join_owner(&mut tx, &session.user_id).await?;
         let tags = resolve_tags(&mut tx, &review.settings.tags, true).await?;
         let digest = settings_binding(
             &review.key_id,
