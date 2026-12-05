@@ -239,6 +239,22 @@ test("folding a section under the focus leaves the tab stop on a visible row", a
   })).toBe(true);
 });
 
+test("walking down the sidebar with the arrows never drops the focus", async ({ page }) => {
+  await open(page, 1440, "#/console");
+  await page.locator('.sh-block-app .bm-sec[data-id="console"] > .bm-head').focus();
+  // Every moment the focus rests on the page body, with the row it left. The keys come back to back, as a held key's repeats do.
+  await page.evaluate(() => {
+    const drops: string[] = [];
+    (window as unknown as { drops: string[] }).drops = drops;
+    let row = "";
+    document.addEventListener("focusin", (event) => { row = (event.target as HTMLElement).textContent?.trim().slice(0, 30) ?? ""; });
+    document.addEventListener("focusout", () => requestAnimationFrame(() => { if (document.activeElement === document.body) drops.push(row); }));
+  });
+  for (let step = 0; step < 30; step++) await page.keyboard.press("ArrowDown");
+  await page.waitForTimeout(500);
+  expect(await page.evaluate(() => (window as unknown as { drops: string[] }).drops), "rows the focus left for the page body").toEqual([]);
+});
+
 test("Escape in a terminal goes to the terminal, not to the maximised window", async ({ page }) => {
   await open(page, 1440, "#/console");
   await page.locator(".sh-content:visible .ui-grouped-row", { hasText: "shell" }).first().click();
