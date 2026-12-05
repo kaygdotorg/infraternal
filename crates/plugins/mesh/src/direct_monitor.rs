@@ -39,6 +39,83 @@ const OUTSTANDING: usize = 64;
 /// Maximum number of challenges the monitor answers per second.
 const ANSWERS_PER_SECOND: u8 = 64;
 
+/// A registration the stall check can cut, compared by the relay carrier it rides on.
+trait Registration {
+    /// Whether both checks watch the same relay registration.
+    fn shares(&self, other: &Self) -> bool;
+}
+
+impl Registration for AddressRotation {
+    fn shares(&self, other: &Self) -> bool {
+        self.shares_registration(other)
+    }
+}
+
+/// Pairs that sent data on a relay whose list names a newer address, and have not yet seen a
+/// reply. Each entry is one deadline; nothing is scheduled while the map is empty.
+///
+/// Invariant: any authenticated inbound data for a pair clears its entry, and clears every
+/// other entry on the same registration, because that input proves the registration still
+/// delivers. Only a pair that keeps sending with no input at all reaches its deadline.
+struct Stalls<R> {
+    entries: BTreeMap<NodeId, (Instant, R)>,
+}
+
+impl<R: Registration> Stalls<R> {
+    /// No pair is waiting.
+    const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Outbound data from `node` starts one check, unless one already runs or the table is
+    /// full. `rotation` is read only when a check can start.
+    fn sent(&mut self, node: NodeId, now: Instant, rotation: impl FnOnce() -> Option<R>) {
+        if self.entries.len() < OUTSTANDING
+            && let std::collections::btree_map::Entry::Vacant(entry) = self.entries.entry(node)
+            && let Some(rotation) = rotation()
+        {
+            entry.insert((now + CHECK_TIME, rotation));
+        }
+    }
+
+    /// Inbound data from `node` proves its registration delivers. `carrying` names that
+    /// registration and is read only when other pairs still wait.
+    fn received(&mut self, node: NodeId, carrying: impl FnOnce() -> Option<R>) {
+        self.entries.remove(&node);
+        if !self.entries.is_empty()
+            && let Some(carrying) = carrying()
+        {
+            self.entries
+                .retain(|_, (_, waiting)| !waiting.shares(&carrying));
+        }
+    }
+
+    /// The earliest deadline, if any pair waits.
+    fn deadline(&self) -> Option<Instant> {
+        self.entries.values().map(|(until, _)| *until).min()
+    }
+
+    /// Remove and return every check whose deadline has passed.
+    fn expired(&mut self, now: Instant) -> Vec<R> {
+        let nodes: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|(node, (until, _))| (*until <= now).then_some(*node))
+            .collect();
+        nodes
+            .into_iter()
+            .filter_map(|node| self.entries.remove(&node).map(|(_, rotation)| rotation))
+            .collect()
+    }
+
+    /// Drop every check, for a new configuration.
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 /// One filtered kernel subscriber and its sleeping detector for the mesh lifetime.
 pub(super) struct Monitor {
     activity: Activity,
@@ -162,7 +239,7 @@ async fn watch(
     config_revision: Arc<AtomicU64>,
 ) {
     let mut pending = BTreeMap::<NodeId, Pending>::new();
-    let mut rotations = BTreeMap::<NodeId, (Instant, AddressRotation)>::new();
+    let mut rotations = Stalls::<AddressRotation>::new();
     let mut seen = BTreeMap::<NodeId, Seen>::new();
     let mut inbound = BTreeMap::<NodeId, Instant>::new();
     let mut revision = config_revision.load(Ordering::Acquire);
@@ -182,7 +259,7 @@ async fn watch(
         let deadline = pending
             .values()
             .map(|entry| entry.until)
-            .chain(rotations.values().map(|(until, _)| *until))
+            .chain(rotations.deadline())
             .min();
         tokio::select! {
             sample = direct_activity::next(&activity, &mut scratch), if sampling => {
@@ -202,12 +279,7 @@ async fn watch(
                     let node = match sample {
                         direct_activity::Sample::Sent(node) => node,
                         direct_activity::Sample::Received(node) => {
-                            rotations.remove(&node);
-                            if !rotations.is_empty()
-                                && let Some(carrying) = address_rotation(&state, node)
-                            {
-                                rotations.retain(|_, (_, candidate)| !candidate.shares_registration(&carrying));
-                            }
+                            rotations.received(node, || address_rotation(&state, node));
                             confirm_replacement_input(&owner, &state, node);
                             if lock(&state).schedule.pairs.get(&node)
                                 .is_some_and(|pair| pair.relayed.is_none()) {
@@ -216,12 +288,7 @@ async fn watch(
                             continue;
                         }
                     };
-                    if rotations.len() < OUTSTANDING
-                        && let std::collections::btree_map::Entry::Vacant(entry) = rotations.entry(node)
-                        && let Some(rotation) = address_rotation(&state, node)
-                    {
-                        entry.insert((Instant::now() + CHECK_TIME, rotation));
-                    }
+                    rotations.sent(node, Instant::now(), || address_rotation(&state, node));
                     if retry_on_traffic(&owner, &state, node) {
                         continue;
                     }
@@ -282,12 +349,8 @@ async fn watch(
                 }
             } => {
                 let now = Instant::now();
-                let expired: Vec<_> = rotations.iter().filter_map(|(node, (until, _))|
-                    (*until <= now).then_some(*node)).collect();
-                for node in expired {
-                    if let Some((_, rotation)) = rotations.remove(&node)
-                        && revision == config_revision.load(Ordering::Acquire)
-                    {
+                for rotation in rotations.expired(now) {
+                    if revision == config_revision.load(Ordering::Acquire) {
                         rotation.redial();
                     }
                 }
@@ -622,6 +685,55 @@ mod tests {
         assert!(!seen[&node].proved);
         answer_check(&mut pending, &mut seen, address, 8, 2, 2);
         assert!(seen[&node].proved);
+    }
+
+    /// A test registration: checks with the same number ride the same carrier.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Carrier(u8);
+
+    impl Registration for Carrier {
+        fn shares(&self, other: &Self) -> bool {
+            self == other
+        }
+    }
+
+    /// Inbound data clears the stall check of its own pair, so a two-way flow is never cut
+    /// (#705 J1825 N6). Without the reset this test sees a redial at the deadline.
+    #[test]
+    fn inbound_data_clears_its_stall_check() {
+        let mut stalls = Stalls::new();
+        let start = Instant::now();
+        stalls.sent(NodeId(1), start, || Some(Carrier(1)));
+        assert_eq!(stalls.deadline(), Some(start + CHECK_TIME));
+        stalls.received(NodeId(1), || Some(Carrier(1)));
+        assert_eq!(stalls.deadline(), None);
+        assert!(stalls.expired(start + CHECK_TIME).is_empty());
+    }
+
+    /// Input from one pair proves the shared registration, so it clears other pairs on that
+    /// carrier but not pairs on a different one.
+    #[test]
+    fn inbound_data_clears_stall_checks_on_the_same_registration() {
+        let mut stalls = Stalls::new();
+        let start = Instant::now();
+        stalls.sent(NodeId(1), start, || Some(Carrier(1)));
+        stalls.sent(NodeId(2), start, || Some(Carrier(1)));
+        stalls.sent(NodeId(3), start, || Some(Carrier(2)));
+        stalls.received(NodeId(4), || Some(Carrier(1)));
+        assert_eq!(stalls.expired(start + CHECK_TIME), vec![Carrier(2)]);
+    }
+
+    /// Outbound data with no input at all reaches its deadline once; later sends do not move
+    /// a running deadline.
+    #[test]
+    fn one_way_data_reaches_its_deadline_once() {
+        let mut stalls = Stalls::new();
+        let start = Instant::now();
+        stalls.sent(NodeId(1), start, || Some(Carrier(1)));
+        stalls.sent(NodeId(1), start + CHECK_TIME / 2, || Some(Carrier(1)));
+        assert!(stalls.expired(start + CHECK_TIME / 2).is_empty());
+        assert_eq!(stalls.expired(start + CHECK_TIME), vec![Carrier(1)]);
+        assert!(stalls.expired(start + CHECK_TIME * 2).is_empty());
     }
 
     /// The deadline wins even when the socket branch sees the echo first.
