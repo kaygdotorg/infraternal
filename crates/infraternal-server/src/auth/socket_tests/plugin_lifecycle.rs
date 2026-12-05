@@ -119,11 +119,21 @@ async fn mesh_plugin_discovery_disable_and_restart_preserve_control_socket() {
         .find(|plugin| plugin["descriptor"]["id"] == "mesh")
         .expect("compiled mesh feature is missing")["descriptor"];
     assert_eq!(descriptor["id"], "mesh");
-    // 21 before subnet routes added list, approve and revoke (D197 M3), and decline (#580);
-    // 25 before the publish node list, mark and unmark joined the registry (D410, #686).
-    assert_eq!(descriptor["actions"].as_array().unwrap().len(), 28);
+    // Publish assignments and access reviews are all visible in discovery (#686).
+    let actions = descriptor["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 31);
+    for id in [
+        "mesh.publish.assignment.list",
+        "mesh.publish.assignment.mark",
+        "mesh.publish.assignment.unmark",
+        "mesh.rule.explain",
+        "mesh.rule.preview",
+        "mesh.rule.note.edit",
+    ] {
+        assert!(actions.iter().any(|action| action["id"] == id), "{id}");
+    }
     assert_eq!(descriptor["roles"][0]["requires"], json!(["server"]));
-    for action in descriptor["actions"].as_array().unwrap() {
+    for action in actions {
         assert_ne!(action["summary"].as_str().unwrap(), "");
         assert_ne!(
             action["instructions"].as_array().unwrap().as_slice(),
@@ -643,6 +653,7 @@ fn mesh_writes_without_passkey_policy_are_a_closed_list() {
             "mesh.node.observe",
             "mesh.node.rename",
             "mesh.route.decline",
+            "mesh.rule.note.edit",
             "mesh.tag.create",
             "mesh.tag.rename",
         ]

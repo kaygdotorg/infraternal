@@ -7,7 +7,7 @@
  * Arrow geometry is the only per-frame geometry of the graph, and it is redrawn on the next animation frame after the
  * camera moves (`cull`, called by index.ts from the context's coalesced invalidate).
  */
-import { mountConfirmTip } from "../../../../../packages/ui/src/tooltip";
+import { mountConfirmTip, type ConfirmTipPage } from "../../../../../packages/ui/src/tooltip";
 import { createWindowCard } from "../../../../../packages/ui/src/window-card";
 import { renameHost, takePendingRename } from "./rename.on-demand";
 import { onDoubleActivate } from "../../../../../packages/ui/src/double-activate";
@@ -604,23 +604,51 @@ export function createGraphView(cx: Ctx, source: MeshSource): GraphViewModule {
         at.done();
         return;
       }
-      // Dropped on empty canvas: offer to remove the grant.
+      // The impact is read before the person confirms, using the existing shared tip.
       const stopIds = { from: g.from, to: g.to };
-      const stopTitle = say("Stop {from} reaching {to}?", stopIds), stopEffect = say("{from} will lose its connection to {to}. You can allow it again any time.", stopIds);
-      mountConfirmTip(at.anchor, {
-        title: stopTitle.plain, titleNode: stopTitle.node, effect: stopEffect.plain, effectNode: stopEffect.node,
-        confirmLabel: "Stop access", cancelLabel: "Keep it",
-        onConfirm: () => {
-          source.removeGrant(g);
-          live.dispose();
-          refreshGraph(c); // the arrow fades out; the grants listed in the graph are the source's
-          for (const cl of views.values()) cx.view.geometry(cl);
-          const gone = say("{from} can no longer reach {to}", stopIds);
-          cx.toast.show({ message: gone.plain, messageNode: gone.node });
-        },
-        onCancel: putBack,
+      source.reviewGrantRemoval(g).then((first) => {
+        let review = first;
+        const displayPage = (): ConfirmTipPage => {
+          const next = review.next;
+          const total = review.morePairs
+            ? `More than ${review.total.toLocaleString()} directed pairs to review.`
+            : review.total > 1 ? `${review.total.toLocaleString()} directed pairs to review.` : "";
+          const impact = review.effects.join("\n");
+          return {
+            summary: total,
+            effect: impact || (total ? "No reach changes on this page." : "Access stays the same."),
+            ...(next ? { next: async () => {
+              review = await next();
+              return displayPage();
+            } } : {}),
+          };
+        };
+        const losesAccess = first.total === 1 && review.effects.length === 1 && review.lost === 1 && !g.both
+          && !g.from.startsWith("tag:") && !g.to.startsWith("tag:");
+        const stopTitle = say(losesAccess ? "Stop {from} reaching {to}?" : "Remove the rule from {from} to {to}?", stopIds);
+        mountConfirmTip(at.anchor, {
+          title: stopTitle.plain, titleNode: stopTitle.node,
+          page: displayPage(),
+          confirmLabel: losesAccess ? "Stop access" : "Remove rule", cancelLabel: "Keep it",
+          onConfirm: () => {
+            source.removeGrant(g, review, () => {
+              const gone = losesAccess
+                ? say("{from} can no longer reach {to}", stopIds)
+                : say("Removed the rule from {from} to {to}", stopIds);
+              cx.toast.show({ message: gone.plain, messageNode: gone.node });
+            });
+            live.dispose();
+            refreshGraph(c);
+            for (const cl of views.values()) cx.view.geometry(cl);
+          },
+          onCancel: putBack,
+        });
+        at.done();
+      }, () => {
+        putBack();
+        at.done();
+        cx.toast.show({ message: "Could not review the rule. Try removing it again." });
       });
-      at.done();
     };
     // The handle can leave the document mid-drag (a refresh unmounts and pools its arrow): the drag ends as a cancel, and
     // the end goes home, instead of a live arrow left on the canvas waiting for a release that never comes.

@@ -22,6 +22,7 @@ members = [
     "crates/infraternal-status",
     "crates/infraternal-test-support",
     "crates/infraternal-sign-in",
+    "crates/infraternal-sig",
     "crates/infraternal-tunnel-ffi",
     "crates/infraternal-client-ffi",
     "crates/plugins/ssh",
@@ -48,6 +49,7 @@ license = "AGPL-3.0-only"
 infraternal-canvas-model = { version = "0.1.0", path = "crates/infraternal-canvas-model" }
 infraternal-link = { version = "0.1.0", path = "crates/infraternal-link" }
 infraternal-plugin-api = { version = "0.1.0", path = "crates/infraternal-plugin-api" }
+infraternal-sig = { version = "0.1.0", path = "crates/infraternal-sig" }
 argon2 = "0.6"
 # Retain the server's HTTP, JSON, WebSocket and tracing paths; the form, query,
 # matched-path and original-URI extractors are not used [#198].
@@ -242,5 +244,7 @@ opt-level = "z"
 
 # Keep the D289 SSH engine's transport fixes and optional algorithms reviewable.
 [patch.crates-io]
+# Clear temporary ML-DSA key material until a release includes the fix (#762).
+libcrux-ml-dsa = { git = "https://github.com/kaygdotorg/libcrux", rev = "18aae34b52c1b5abe5ce9d9eb216c81c9e9f54bd" }
 russh = { path = "vendor/russh" }
 russh-sftp = { path = "vendor/russh-sftp" }

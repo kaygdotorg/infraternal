@@ -4,11 +4,10 @@
 use infraternal_plugin_mesh::dataplane::DefaultPolicy;
 use infraternal_plugin_mesh::{
     api::{MeshApiError, MeshService},
-    policy::model::PublicKey,
+    policy::{model::PublicKey, rules::TrafficPolicy},
 };
 use serde_json::json;
-/// Verifies that switching the default mesh policy denies non-owners, requires
-/// a fresh passkey tap, and rejects stale preview revisions.
+/// Replacing the starter needs a current preview and a live administrator proof.
 #[tokio::test]
 async fn default_switch_requires_owner_freshness_and_the_preview_revision() {
     let (pool, service, store, now) = fixture().await;
@@ -31,8 +30,14 @@ async fn default_switch_requires_owner_freshness_and_the_preview_revision() {
         .await
         .unwrap();
     // Node-to-server initiation remains implicit; server-to-node initiation follows Access.
+    add_owned_machine(&pool, 3).await;
     store
-        .attach("other", PublicKey([3; 32]), None, false)
+        .attach(
+            "03030303030303030303030303030303",
+            PublicKey([3; 32]),
+            None,
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -46,7 +51,8 @@ async fn default_switch_requires_owner_freshness_and_the_preview_revision() {
             .await,
         Err(MeshApiError::Conflict)
     );
-    let preview = service
+    let reviewed = service.with_review_session("fixture-authority".into());
+    let preview = reviewed
         .execute(
             "owner",
             "mesh.default.preview",
@@ -55,12 +61,12 @@ async fn default_switch_requires_owner_freshness_and_the_preview_revision() {
         )
         .await
         .unwrap();
-    assert_eq!(preview["total_pairs"], 4);
-    let input = read(json!({"default_policy":desired,"expected_revision":preview["revision"]}));
-    let fresh = service.with_fresh_authority(
-        "fixture-authority".into(),
-        infraternal_plugin_api::AdminWindow::default(),
+    assert_eq!(preview["total_pairs"], 6);
+    let input = read(
+        json!({"default_policy":desired,"expected_revision":preview["revision"],"review":preview["review"]}),
     );
+    let window = infraternal_plugin_api::AdminWindow::default();
+    let fresh = reviewed.with_fresh_authority("fixture-authority".into(), window.clone());
     assert_eq!(
         fresh
             .execute("owner", "mesh.default.set", &input, now)
@@ -75,10 +81,29 @@ async fn default_switch_requires_owner_freshness_and_the_preview_revision() {
         json!(initial)
     );
     sqlx::query("UPDATE sessions SET fresh=?")
-        .bind(now)
+        .bind(now - 600)
         .execute(&pool)
         .await
         .unwrap();
+    // The scoped service reads the live window when it spends the preview.
+    window.publish_minutes(5);
+    assert_eq!(
+        fresh
+            .execute("owner", "mesh.default.set", &input, now)
+            .await,
+        Err(MeshApiError::FreshRequired)
+    );
+    window.publish_minutes(20);
+    // A fresh tap plus a valid revision cannot substitute for reviewing the
+    // specific replacement the writer submits.
+    let unreviewed =
+        read(json!({"default_policy":initial,"expected_revision":preview["revision"]}));
+    assert_eq!(
+        fresh
+            .execute("owner", "mesh.default.set", &unreviewed, now)
+            .await,
+        Err(MeshApiError::Conflict),
+    );
     let mut updates = service.subscribe();
     let applied = fresh
         .execute("owner", "mesh.default.set", &input, now)
@@ -109,6 +134,53 @@ async fn default_switch_requires_owner_freshness_and_the_preview_revision() {
             .await
             .unwrap()["default_policy"],
         json!(desired)
+    );
+}
+
+/// An owner's starter is independent of matching explicit rules and of other people.
+#[tokio::test]
+async fn own_machines_starter_is_the_same_in_config_and_preview() {
+    let (pool, service, store, now) = fixture().await;
+    let mine: i64 = sqlx::query_scalar("SELECT id FROM mesh_nodes WHERE dataplane_host LIKE '02%'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'member','rootful',0,0)")
+        .bind(vec![4u8;16]).execute(&pool).await.unwrap();
+    let (other, _) = store
+        .attach(
+            "04040404040404040404040404040404",
+            PublicKey([4; 32]),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let server: i64 = sqlx::query_scalar("SELECT id FROM mesh_nodes WHERE dataplane_host='server'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let server = infraternal_plugin_mesh::policy::model::NodeId(u64::try_from(server).unwrap());
+    let mine = infraternal_plugin_mesh::policy::model::NodeId(u64::try_from(mine).unwrap());
+    let config = store.config(server).await.unwrap();
+    assert_eq!(config.peers[&mine].outbound, TrafficPolicy::All);
+    assert_eq!(config.peers[&other].outbound, TrafficPolicy::None);
+
+    let preview = service
+        .execute(
+            "owner",
+            "mesh.default.preview",
+            br#"{"default_policy":"Deny"}"#,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview["scope"], "own_machines");
+    let rows = preview["pairs"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|row| row["from"] != other.0 && row["to"]["id"] != other.0)
     );
 }
 
@@ -198,7 +270,7 @@ async fn rotation_interval_change_requires_a_fresh_owner_confirmation() {
     assert_eq!(audit, 1);
 }
 
-/// Open the production schema and start with an owner whose admin window has closed.
+/// Open the production schema with an own-machines starter and an owner whose admin window has closed.
 async fn fixture() -> (
     sqlx::SqlitePool,
     MeshService,
@@ -225,11 +297,23 @@ async fn fixture() -> (
         .attach("server", PublicKey([1; 32]), None, true)
         .await
         .unwrap();
+    add_owned_machine(&pool, 2).await;
     store
-        .attach("node", PublicKey([2; 32]), None, false)
+        .attach(
+            "02020202020202020202020202020202",
+            PublicKey([2; 32]),
+            None,
+            false,
+        )
         .await
         .unwrap();
     (pool, service, store, now)
+}
+
+/// The starter uses enrolled ownership, not display names.
+async fn add_owned_machine(pool: &sqlx::SqlitePool, id: u8) {
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,0)")
+        .bind(vec![id;16]).execute(pool).await.unwrap();
 }
 
 // Check the committed policy, notification, audit and replay fence together.

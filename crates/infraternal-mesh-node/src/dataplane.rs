@@ -45,10 +45,10 @@ pub struct Identity {
     pub rotation_continuity: bool,
 }
 
-/// Explicit pair rules replace this fallback, so port grants also narrow an open mesh.
+/// The own-machines starter's saved state (D421/D425). Node snapshots
+/// contain the compiled result for each peer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DefaultPolicy {
-    /// A new mesh starts open [216,429].
     #[default]
     Allow,
     Deny,
