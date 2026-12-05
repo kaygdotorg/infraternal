@@ -152,6 +152,8 @@ export const FONTS: readonly MonoFont[] = [
   added("inconsolata", "Inconsolata", 500, uprightOnly("inconsolata")),
   added("0xproto", "0xProto", 400, staticFaces("0xproto", ["roman-400", "roman-700", "italic-400"])),
   added("lilex", "Lilex", 450, variable("lilex")),
+  // Paper Mono (#691): one upright variable face, no italic design upstream (the browser slants it). Its ligature set (ss01) is not shipped, so nothing in the UI changes.
+  added("paper-mono", "Paper Mono", 400, uprightOnly("paper-mono")),
   // The other four Monaspace faces share Neon's metrics, so they take its terminal weight and per-glyph placement (see `placeGlyphs`).
   ...["argon", "xenon", "radon", "krypton"].map((name) => added(`monaspace-${name}`, `Monaspace ${name[0]!.toUpperCase()}${name.slice(1)}`, 450, variable(`monaspace-${name}`), { terminal: 500, placeGlyphs: true })),
 ];
