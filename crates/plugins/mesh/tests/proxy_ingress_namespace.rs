@@ -425,3 +425,96 @@ fn nft_an_unconfirmed_update_does_not_move_the_flow_reference() {
 fn nf_tables_an_unconfirmed_update_does_not_move_the_flow_reference() {
     unconfirmed_update(Firewall::nf_tables());
 }
+
+/// A real client and a non-server Publish node enforce separate sides of the same rule.
+#[test]
+#[ignore = "Run alone inside unshare -Urn with a disposable network namespace."]
+fn cross_owner_publish_needs_listener_and_backend_access() {
+    struct Namespace(Option<Child>);
+    impl Drop for Namespace {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    let (namespace, listener) = namespace_with_listener();
+    let namespace_id = namespace.id();
+    let mut namespace = Namespace(Some(namespace));
+    let pid = namespace_id.to_string();
+    command(
+        "nsenter",
+        &["-t", &pid, "-n", "ip", "link", "set", "proxypeer", "down"],
+    );
+    command(
+        "nsenter",
+        &[
+            "-t",
+            &pid,
+            "-n",
+            "ip",
+            "link",
+            "set",
+            "proxypeer",
+            "name",
+            "infraternal0",
+        ],
+    );
+    command(
+        "nsenter",
+        &["-t", &pid, "-n", "ip", "link", "set", "infraternal0", "up"],
+    );
+
+    let apply_client = |ports: Vec<u16>| {
+        let path = format!("/proc/{pid}/ns/net");
+        thread::spawn(move || {
+            let fd = std::fs::File::open(path).unwrap();
+            nix::sched::setns(fd, nix::sched::CloneFlags::CLONE_NEWNET).unwrap();
+            let mut config = configuration(&[]);
+            let (node, mut publish) = peer(1, TrafficPolicy::None);
+            publish.outbound = tcp(&ports);
+            config.node = NodeId(3);
+            config.addresses = peer(3, TrafficPolicy::None).1.peer.addresses;
+            config.peers = BTreeMap::from([(node, publish)]);
+            Firewall::default().apply(&config).unwrap();
+        })
+        .join()
+        .unwrap();
+    };
+
+    let mut publish = Firewall::default();
+    let ingress = MeshProxyIngress {
+        listener_pair: Some(MIXED_LISTENER_PAIRS[1]),
+        backend_ports: BTreeSet::from([8080]),
+        ..MeshProxyIngress::default()
+    };
+    let original = configuration(&[8080]);
+    publish.apply(&original).unwrap();
+    publish
+        .apply_proxy_ingress(&original, &ingress, true)
+        .unwrap();
+
+    apply_client(vec![8080]);
+    let mut backend_only = Client::connect(namespace_id, "10.254.0.3", listener);
+    let refused = backend_only.line();
+    drop(backend_only);
+
+    // Deliver the same expanded Access policy to both nodes.
+    let both = configuration(&[8080, listener]);
+    publish.apply(&both).unwrap();
+    publish.apply_proxy_ingress(&both, &ingress, true).unwrap();
+    apply_client(vec![8080, listener]);
+    let mut granted = Client::connect(namespace_id, "10.254.0.3", listener);
+    let connected = granted.line();
+    let echo = granted.echo();
+    drop(granted);
+    teardown(publish, namespace.0.take().unwrap());
+
+    assert_eq!(refused, "BLOCKED");
+    assert_eq!(connected, "connected");
+    assert_eq!(echo, "echo");
+    println!(
+        "cross-owner TCP: backend 8080 alone={refused}; TCP 8080 + listener {listener}={connected}, {echo}"
+    );
+}

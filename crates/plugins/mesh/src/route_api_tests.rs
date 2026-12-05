@@ -1,6 +1,6 @@
 //! Subnet routes end to end through storage (D197 M3): a node's advertisement, the owner's approval,
 //! the snapshots that follow, and revocation. These pin the security rules that matter most: nothing
-//! is routed without approval, only the owner approves (with fresh authority when a session asks),
+//! is routed without approval and an explicit grant, only the owner approves (with fresh authority when a session asks),
 //! overlaps are refused with the reason, a withdrawn network stops at once, and a revoked approval
 //! takes its arrows with it.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -61,6 +61,17 @@ async fn owner(service: &MeshService, action: &str, input: Value) -> Value {
         .execute("owner", action, &serde_json::to_vec(&input).unwrap(), 1_000)
         .await
         .unwrap()
+}
+
+/// Approval registers a subnet. An explicit rule gives the client access to it.
+async fn grant_subnet(service: &MeshService, client: NodeId, route: &Value) {
+    let created = owner(
+        service,
+        "mesh.grant.create",
+        json!({"name": "client-lan", "from": {"Node": client.0}, "to": {"Network": route}, "both_ways": false}),
+    )
+    .await;
+    assert!(created["grant_id"].is_u64(), "{created}");
 }
 
 /// The networks `config`'s node reaches through `router`.
@@ -126,7 +137,8 @@ async fn an_advertised_network_is_routed_only_after_the_owner_approves_it() {
     .await;
     assert_eq!(approved["state"], "approved");
     let route = approved["route_id"].as_u64().unwrap();
-    // Allow by default (Community): the client may reach it; the router serves it to the client.
+    assert_eq!(through(&store.config(client).await.unwrap(), router), []);
+    grant_subnet(&service, client, &approved["route_id"]).await;
     let client_view = store.config(client).await.unwrap();
     assert_eq!(through(&client_view, router), [net("192.168.1.0/24")]);
     assert_eq!(
@@ -361,6 +373,8 @@ async fn the_local_operator_approves_without_a_session() {
         .await
         .unwrap();
     assert_eq!(approved["state"], "approved", "{approved}");
+    assert_eq!(through(&store.config(client).await.unwrap(), router), []);
+    grant_subnet(&service, client, &approved["route_id"]).await;
     assert_eq!(
         through(&store.config(client).await.unwrap(), router),
         [net("192.168.1.0/24")]
@@ -437,6 +451,8 @@ async fn a_declined_network_is_remembered_until_the_owner_approves_it() {
     )
     .await;
     assert_eq!(approved["state"], "approved");
+    assert_eq!(through(&store.config(client).await.unwrap(), router), []);
+    grant_subnet(&service, client, &approved["route_id"]).await;
     assert_eq!(
         through(&store.config(client).await.unwrap(), router),
         [net("192.168.1.0/24")]

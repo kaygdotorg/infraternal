@@ -189,8 +189,18 @@ async fn widening_login_access_needs_the_admin_window() {
         }
     }
     tapped(&f.auth.pool, f.auth.admin_window.seconds() + 1).await;
+    let (ok, preview) = call(
+        &mut socket,
+        "mesh.rule.preview",
+        &json!({"change":{"operation":"login_remove","id":rule}}),
+    )
+    .await;
+    assert!(ok && preview["review"].is_string(), "{preview}");
     for (action, input) in [
-        ("mesh-ssh.login-rule-remove", json!({"id":rule})),
+        (
+            "mesh-ssh.login-rule-remove",
+            json!({"id":rule,"review":preview["review"]}),
+        ),
         (
             "mesh-ssh.names-match",
             json!({"host":"server","enabled":false}),

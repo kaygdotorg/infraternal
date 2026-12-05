@@ -12,6 +12,7 @@ import { expect, test, type Browser, type CDPSession, type Page } from "playwrig
 
 type Stats = { level: string; cards: number; arrows: number; chips: number; clusterArrows: number; passes: number; passMs: number; mounted: number };
 type Grant = { id: string; name: string; from: string; to: string; via?: string };
+/** Controls the fake Mesh server used by the real canvas adapter. */
 type FakeServer = {
   calls: Array<{ action: string; input: Record<string, unknown> }>;
   rev: number;
@@ -23,6 +24,9 @@ type FakeServer = {
   removeNode(name: string): void;
   reconnect(lose?: () => void): void;
   resync(): void;
+  openDefaultUnderPortRule: boolean;
+  removalReviewPairs: number;
+  firstRemovalPageAt: number;
   pageSize: number;
   churn(hz: number, perTick?: number): () => void;
   muted: boolean;
@@ -31,6 +35,7 @@ type FakeServer = {
   state: string;
   hostCount(): number;
 };
+/** Reads the canvas state and drives camera operations in browser tests. */
 type Probe = {
   camera(): { cx: number; cy: number; z: number; lod: string; zoomBand: string };
   views(): Array<{ id: string; name: string; x: number; y: number; w: number; h: number; windows: string[] }>;
@@ -41,6 +46,7 @@ type Probe = {
   canvasLock(): { on: boolean; index: number; stops: number; view: string };
   setCanvasLock(on: boolean): void;
   mesh: {
+    measureRemovalDialog(): Promise<Record<string, number[][]>>;
     server(): FakeServer;
     status(): string;
     pins(): Record<string, { x: number; y: number }>;
@@ -331,7 +337,12 @@ test.describe("editing arrows", () => {
     await dragEnd(page, "g3", "head", undefined);
     await expect(page.locator(".ui-confirm-tip")).toContainText("Stop nix-cache reaching studio-mac?");
     await page.locator(".ui-confirm-yes").click();
-    await expect.poll(() => called(page, "mesh.grant.delete")).toEqual([{ name: "nix-cache-to-studio-mac" }]);
+    await expect.poll(() => called(page, "mesh.rule.preview")).toEqual([
+      { change: { operation: "remove", name: "nix-cache-to-studio-mac" } },
+    ]);
+    await expect.poll(() => called(page, "mesh.grant.delete")).toEqual([
+      { name: "nix-cache-to-studio-mac", review: expect.any(String) },
+    ]);
     await expect(page.locator('.cl-arrow[data-grant="g3"]')).toHaveCount(0);
     // A drag from the connector on a card onto another card allows access (the connector exists only in this view, D194).
     await page.locator('.ui-window[data-window-id="n-build-01"] .ui-window-pill').hover();
@@ -347,6 +358,82 @@ test.describe("editing arrows", () => {
     await expect.poll(async () => (await server(page, (s) => s.grantList())).some((g) => g.from === "build-01" && g.to === "studio-mac")).toBe(true);
     // The grant on screen is the server's (its id), not the placeholder the edit started with.
     await expect.poll(async () => (await probe(page, (p) => p.grants())).some((g) => g.id.startsWith("pending"))).toBe(false);
+  });
+
+  test("review shows the machines and ports that gain reach before deletion", async ({ page }, testInfo) => {
+    await open(page);
+    await intoMesh(page);
+    await server(page, (s) => { s.openDefaultUnderPortRule = true; });
+    await dragEnd(page, "g3", "head", undefined);
+    const confirm = page.locator(".ui-confirm-tip");
+    await expect(confirm).toContainText("nix-cache's access to studio-mac changes from TCP 443 to any protocol and port.");
+    expect(await called(page, "mesh.grant.delete")).toHaveLength(0);
+    await capture(page, "confirm-removal-gains", testInfo);
+    await confirm.getByRole("button", { name: "Remove rule" }).click();
+    await expect.poll(() => called(page, "mesh.grant.delete")).toEqual([
+      { name: "nix-cache-to-studio-mac", review: expect.any(String) },
+    ]);
+  });
+
+  test("large removal opens one page and can confirm without a continuation", async ({ page }) => {
+    await open(page);
+    await intoMesh(page);
+    await server(page, (s) => { s.removalReviewPairs = 1_000; });
+    // Measure the initial dialog mount after receipt of the first response.
+    // This excludes mouse movement and transport, and includes the dialog's synchronous layout.
+    await probe(page, (p) => {
+      const observer = new MutationObserver(() => {
+        const dialog = document.querySelector(".ui-confirm-tip");
+        if (!dialog) return;
+        const elapsed = performance.now() - p.mesh.server().firstRemovalPageAt;
+        dialog.setAttribute("data-first-page-ms", String(elapsed));
+        observer.disconnect();
+      });
+      observer.observe(document.body, { childList: true });
+    });
+    await dragEnd(page, "g7", "head", undefined);
+    const tip = page.getByRole("dialog");
+    await expect(tip).toContainText("1,000 directed pairs");
+    await expect(tip).toContainText("Builder 1 loses access");
+    await expect(tip).not.toContainText("Builder 9 loses access");
+    expect(await called(page, "mesh.rule.preview")).toHaveLength(1);
+    const elapsed = Number(await tip.getAttribute("data-first-page-ms"));
+    console.log(`1,000-pair first response to mounted dialog: ${elapsed.toFixed(2)} ms`);
+    const confirm = tip.getByRole("button", { name: "Remove rule" });
+    await expect(confirm).toBeEnabled();
+    await expect(tip.getByRole("button", { name: "Show more" })).toBeEnabled();
+    await confirm.click();
+    await expect.poll(() => called(page, "mesh.grant.delete")).toEqual([
+      { name: "ci-to-nix-cache", review: expect.any(String) },
+    ]);
+  });
+
+  test("optional impact pages keep the first receipt", async ({ page }) => {
+    await open(page);
+    await intoMesh(page);
+    await server(page, (s) => { s.removalReviewPairs = 1_001; });
+    await dragEnd(page, "g7", "head", undefined);
+    const tip = page.getByRole("dialog");
+    await expect(tip).toContainText("More than 1,000 directed pairs");
+    await tip.getByRole("button", { name: "Show more" }).click();
+    await expect(tip).toContainText("Builder 9 loses access");
+    expect(await called(page, "mesh.rule.preview")).toHaveLength(2);
+    await tip.getByRole("button", { name: "Remove rule" }).click();
+    await expect.poll(() => called(page, "mesh.grant.delete")).toHaveLength(1);
+  });
+
+  test("profile 100 impact dialogs against 100 no-row controls @perf", async ({ page }) => {
+    await open(page);
+    await intoMesh(page);
+    const samples = await probe(page, (p) => p.mesh.measureRemovalDialog());
+    for (const [variant, rows] of Object.entries(samples)) {
+      expect(rows).toHaveLength(100);
+      for (const [column, stage] of ["parse and copy", "synchronous mount", "first open frame", "next fill frame", "shell layout reads", "row layout reads", "CLS"].entries()) {
+        const times = rows.map((row) => row[column]!).sort((a, b) => a - b);
+        if (stage === "CLS") expect(times[99]).toBe(0);
+        console.log(`${variant} ${stage}: p50=${times[49]!.toFixed(2)} ms p95=${times[94]!.toFixed(2)} ms max=${times[99]!.toFixed(2)} ms`);
+      }
+    }
   });
 
   test("a grant is renamed through the adapter and shows its new name on hover", async ({ page }) => {
@@ -545,7 +632,7 @@ for (const [label, size] of [["1440x900", DESKTOP], ["393x852", PHONE]] as const
     await dragEnd(page, "g3", "head", undefined);
     const stop = page.locator(".ui-confirm-tip");
     await expect(stop).toContainText("Stop nix-cache reaching studio-mac?");
-    await expect(stop).toContainText("nix-cache will lose its connection to studio-mac. You can allow it again any time.");
+    await expect(stop).toContainText("nix-cache loses access to studio-mac on any protocol and port.");
     await expectIconButtons(stop, ["Keep it", "Stop access"]);
     expect(noHosts(await stop.innerText())).not.toMatch(TECHNICAL);
     await capture(page, `confirm-stop-ink-${label}`, testInfo);

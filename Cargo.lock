@@ -2477,6 +2477,7 @@ dependencies = [
 name = "infraternal-plugin-mesh"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "futures-util",
  "gotatun",
@@ -2498,6 +2499,7 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
+ "sha2",
  "socket2",
  "sqlx",
  "thiserror 2.0.21",

@@ -8,6 +8,8 @@ pub mod address;
 
 pub mod names;
 
+/// Shared access rule explanations and traffic labels (D424).
+pub mod rule_explanation;
 pub mod rules;
 
 /// Subnet routes: networks a node routes for the mesh once approved (D197 M3).
@@ -34,3 +36,7 @@ pub mod cli;
 
 /// Shared framing for offline Linux mesh status.
 pub mod public_journal;
+
+/// Tests the rule explanation examples supported by the current model.
+#[cfg(test)]
+mod rule_explanation_tests;
