@@ -908,7 +908,7 @@ impl Keeper {
         match &delta.op {
             Operation::RemoveMachine(id) => self.observe_setup_online(*id),
             Operation::RemoveOfflineSetupMachine(removal) => {
-                self.observe_setup_online(removal.installation_id)
+                self.observe_setup_online(removal.installation_id);
             }
             _ => {}
         }
