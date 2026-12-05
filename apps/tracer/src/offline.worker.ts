@@ -13,7 +13,9 @@
  *   new worker installs in the background and then waits. It takes over at the next navigation when no other window
  *   of the app is open (see {@link promoteWaiting}), or when the last window closes. It never takes over under a page
  *   that is still running, so old and new chunks never mix.
- * - **Activate** deletes every older shell cache, and the cache of the earlier network-first worker.
+ * - **Activate** deletes every older shell cache, and the cache of the earlier network-first worker. Each navigation
+ *   repeats that clean-up when no newer worker is installing or waiting: in Safari an old cache can outlive the
+ *   activate step (seen on desktop Safari 26, J1864), and a stale copy of every file must not stay on the device.
  * - **Fetch** answers a listed file from the cache, opening an app page from the cached `/`, and only asks the network
  *   when the file is not there. Requests to the server's interfaces (`/auth`, `/v1`, `/remote`) are never touched, so
  *   no account data is ever stored here (D312).
@@ -55,11 +57,16 @@ worker.addEventListener("install", (event) => {
   })());
 });
 
+/** Deletes every shell cache that is not this release's, and the earlier worker's cache. */
+async function deleteOldCaches(): Promise<void> {
+  for (const name of await caches.keys()) {
+    if ((name.startsWith(cachePrefix) && name !== cacheName) || legacyCaches.includes(name)) await caches.delete(name);
+  }
+}
+
 worker.addEventListener("activate", (event) => {
   event.waitUntil((async () => {
-    for (const name of await caches.keys()) {
-      if ((name.startsWith(cachePrefix) && name !== cacheName) || legacyCaches.includes(name)) await caches.delete(name);
-    }
+    await deleteOldCaches();
     await worker.clients.claim();
   })());
 });
@@ -78,7 +85,7 @@ worker.addEventListener("message", (event) => {
  */
 async function promoteWaiting(): Promise<string | undefined> {
   const waiting = worker.registration.waiting;
-  if (!waiting || waiting === worker.serviceWorker) return undefined;
+  if (!waiting) return undefined;
   const windows = await worker.clients.matchAll({ type: "window" });
   if (windows.length > 1) return undefined;
   const newer = (await caches.keys()).find((name) => name.startsWith(cachePrefix) && name !== cacheName);
@@ -89,14 +96,16 @@ async function promoteWaiting(): Promise<string | undefined> {
 
 /**
  * The cached answer for `key`: this release's cache first, then any other shell cache. The second look covers the
- * moment a newer worker is taking over: the new page's first requests can still reach this worker.
+ * moment a newer worker is taking over: the new page's first requests can still reach this worker. Lookups go through
+ * `caches.match` with a cache name, never `caches.open`, because opening a cache creates it again if a newer worker
+ * has just deleted it.
  */
 async function cached(key: string, preferred: string): Promise<Response | undefined> {
-  const own = await (await caches.open(preferred)).match(key);
+  const own = await caches.match(key, { cacheName: preferred });
   if (own) return own;
   for (const name of await caches.keys()) {
     if (name === preferred || !name.startsWith(cachePrefix)) continue;
-    const hit = await (await caches.open(name)).match(key);
+    const hit = await caches.match(key, { cacheName: name });
     if (hit) return hit;
   }
   return undefined;
@@ -106,10 +115,19 @@ worker.addEventListener("fetch", (event) => {
   const key = shellKey(event.request, worker.location.origin, listed);
   if (key === undefined) return;
   const navigation = event.request.mode === "navigate";
-  event.respondWith((async () => {
+  const answer = (async () => {
     const preferred = (navigation ? await promoteWaiting().catch(() => undefined) : undefined) ?? cacheName;
     const hit = await cached(key, preferred).catch(() => undefined);
     // Not cached yet (the install is still running, or failed): the network, exactly as without a worker.
-    return hit ?? fetch(event.request);
-  })());
+    return { response: hit ?? await fetch(event.request), promoted: preferred !== cacheName };
+  })();
+  event.respondWith(answer.then(({ response }) => response));
+  // After answering a navigation, and only while no newer worker is installing or waiting (its cache must stay), clear
+  // out older caches that survived their activate step.
+  if (navigation) {
+    event.waitUntil(answer.then(async ({ promoted }) => {
+      const { installing, waiting } = worker.registration;
+      if (!promoted && !installing && !waiting) await deleteOldCaches();
+    }).catch(() => undefined));
+  }
 });
