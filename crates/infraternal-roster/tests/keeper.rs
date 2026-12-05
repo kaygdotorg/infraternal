@@ -13,11 +13,13 @@ use std::time::{Duration, Instant};
 
 use common::{Fixture, machine};
 use infraternal_roster::keeper::{Continuity, Keeper, KeeperError, SetupClaim, TrustedClock};
-use infraternal_roster::object::{Delta, RawSignature, claim_statement, contexts};
+use infraternal_roster::object::{
+    Delta, Header, ObjectType, RawSignature, claim_statement, contexts,
+};
 use infraternal_roster::setup::{SetupSecret, commit};
 use infraternal_roster::{
-    MachineRecord, Offer, Operation, PolicyId, RequestId, RosterError, SetupPolicy, TagId,
-    Verifier, propose, prove_possession,
+    MachineRecord, Offer, Operation, PolicyId, RequestId, RosterError, SetupClaimOp, SetupPolicy,
+    TagId, Verifier, propose, prove_possession,
 };
 
 /// A clock the test sets by hand; `None` means untrusted.
@@ -28,6 +30,71 @@ impl TrustedClock for TestClock {
     fn now(&self) -> Option<u64> {
         self.0.get()
     }
+}
+
+/// A signed revoke blocks fresh claims at the keeper and at a peer replaying the roster.
+#[test]
+fn revoked_setup_policy_refuses_keeper_and_peer_claims() {
+    let (fx, mut keeper, _dir) = keeper();
+    let clock = TestClock(Cell::new(Some(1_000)));
+    let (policy, secret) = issue_policy(&fx, &mut keeper, (500, 2_000), 2, vec![]);
+    let previously_admitted = claim(&fx, policy, vec![]);
+    keeper
+        .claim_setup_use(&previously_admitted, &secret, &clock)
+        .unwrap();
+    let proposal = propose(
+        &keeper.view(),
+        Operation::RevokeSetupPolicy(policy),
+        &fx.admin,
+        None,
+    )
+    .unwrap();
+    let revoked = keeper.order(&proposal.to_bytes()).unwrap();
+    assert_eq!(keeper.order(&proposal.to_bytes()).unwrap(), revoked);
+    let next = claim(&fx, policy, vec![]);
+    assert!(matches!(
+        keeper.claim_setup_use(&next, &secret, &clock),
+        Err(KeeperError::UnknownPolicy)
+    ));
+    assert!(matches!(
+        keeper.claim_setup_use(&previously_admitted, &secret, &clock),
+        Err(KeeperError::UnknownPolicy)
+    ));
+
+    let mut peer = fx.verifier();
+    for bytes in keeper.changes_after(0).unwrap() {
+        assert_eq!(peer.offer(&bytes).unwrap(), Offer::Applied);
+    }
+    let admission = Delta {
+        header: Header {
+            deployment: fx.deployment,
+            generation: revoked.generation + 1,
+            parent: revoked.digest,
+            object_type: ObjectType::Delta,
+        },
+        op: Operation::ClaimSetupUse(SetupClaimOp {
+            policy_id: policy,
+            request_id: next.request_id,
+            use_number: 2,
+            accepted_at: 1_001,
+            record: next.record.clone(),
+        }),
+        admin_id: None,
+        keeper_id: fx.keeper.delegation_id,
+        subject_sig: Some(next.proof),
+        admin_sig: None,
+        keeper_sig: None,
+    };
+    assert!(matches!(
+        peer.offer(&common::order(admission, &fx.keeper)),
+        Err(RosterError::Refused("setup policy is not active"))
+    ));
+    assert!(peer.view().machine(&next.record.installation_id).is_none());
+    assert!(
+        peer.view()
+            .machine(&previously_admitted.record.installation_id)
+            .is_some()
+    );
 }
 
 /// A keeper in a temporary directory, its fixture and the directory.

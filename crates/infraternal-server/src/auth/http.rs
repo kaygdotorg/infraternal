@@ -1239,6 +1239,11 @@ async fn execute(
                 .await?
         }
         #[cfg(feature = "remote")]
+        "api-join-revoke" => {
+            auth.revoke_join_key(cookie(headers)?, body(value)?, now)
+                .await?
+        }
+        #[cfg(feature = "remote")]
         "api-join-inbox" => {
             let _: Empty = body(value)?;
             let session = auth.session(cookie(headers)?, now).await?;

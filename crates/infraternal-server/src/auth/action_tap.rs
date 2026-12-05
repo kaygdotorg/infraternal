@@ -77,6 +77,14 @@ pub(crate) enum TapAction {
         /// Canonical digest of the immutable join settings.
         settings_digest: String,
     },
+    /// Retire the exact API key and its signed setup policy together.
+    #[serde(rename = "keys.revoke-join")]
+    RevokeJoinKey {
+        /// Public ID from the key's revoke review.
+        key_id: String,
+        /// Roster policy named in that review.
+        policy_id: super::Uuid,
+    },
     /// Approve exactly the immutable scope named by this request.
     #[cfg(feature = "credential-proxy")]
     #[serde(rename = "secrets.proxy.grant")]
@@ -109,6 +117,11 @@ impl TapAction {
             }
             Self::PeopleCommand { request } => super::crypto::valid_secret(request),
             Self::CreateJoinKey { settings_digest } => super::crypto::valid_secret(settings_digest),
+            Self::RevokeJoinKey { key_id, policy_id }
+                if !infraternal_plugin_api::is_api_key_id(key_id) || policy_id.is_nil() =>
+            {
+                Err(Error::Invalid)
+            }
             #[cfg(feature = "credential-proxy")]
             Self::ProxyGrant {
                 request,
@@ -170,6 +183,9 @@ pub(crate) fn digest(action: &TapAction) -> String {
         }
         TapAction::CreateJoinKey { settings_digest } => {
             format!("infraternal/tap/v1|keys.create-join|{settings_digest}")
+        }
+        TapAction::RevokeJoinKey { key_id, policy_id } => {
+            format!("infraternal/tap/v1|keys.revoke-join|{key_id}|{policy_id}")
         }
         #[cfg(feature = "credential-proxy")]
         TapAction::ProxyGrant {

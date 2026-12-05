@@ -1629,6 +1629,7 @@ fn browser_admission_token<'a>(
         | "/auth/api-revoke"
         | "/auth/api-join-review"
         | "/auth/api-join-create"
+        | "/auth/api-join-revoke"
         | "/auth/api-join-inbox"
         | "/auth/api-join-dismiss"
         | "/auth/api-join-removal-dismiss"

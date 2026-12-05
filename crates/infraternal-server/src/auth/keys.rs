@@ -52,11 +52,16 @@ struct JoinSummary {
 }
 
 /// A target lookup also distinguishes recent policy inactivity from a permanent tombstone.
-struct KeyTarget {
-    id: String,
-    device: String,
+pub(super) struct KeyTarget {
+    /// Public digest that identifies this key.
+    pub(super) id: String,
+    /// Label given to the key when it was created.
+    pub(super) device: String,
     active: bool,
-    dead: bool,
+    /// Whether the key has a permanent tombstone.
+    pub(super) dead: bool,
+    /// The signed setup policy that requires the join-key revoke path.
+    pub(super) join_policy: Option<Vec<u8>>,
 }
 
 /// A key high-water mark can be ahead of the browser session and audit clock.
@@ -167,7 +172,7 @@ async fn persist_key_floor(tx: &mut Transaction<'_, Sqlite>, deadline: i64) -> R
 
 /// The key primary index finds at most one row. Resolve ownership before returning metadata
 /// or admitting any value as an audit target.
-async fn lookup_target(
+pub(super) async fn lookup_target(
     tx: &mut Transaction<'_, Sqlite>,
     person: &str,
     id: &str,
@@ -176,7 +181,8 @@ async fn lookup_target(
     let row = sqlx::query(concat!(
         "SELECT k.token_hash,k.device,k.dead,",
         effective_deadline!(),
-        " AS deadline FROM api_keys k CROSS JOIN server_settings s
+        " AS deadline,p.policy_id FROM api_keys k CROSS JOIN server_settings s
+         LEFT JOIN api_join_policies p ON p.key_id=k.token_hash
          WHERE s.id=1 AND k.token_hash=? AND k.user_id=?",
     ))
     .bind(id)
@@ -190,6 +196,7 @@ async fn lookup_target(
             device: row.get("device"),
             active: !dead && row.get::<i64, _>("deadline") > now,
             dead,
+            join_policy: row.get("policy_id"),
         }
     }))
 }
@@ -384,12 +391,20 @@ impl Auth {
         let key = lookup_target(&mut tx, person, id, clock.deadline).await?;
         tx.commit().await?;
         Ok(key.map(|key| {
-            json!({
+            let mut review = json!({
                 "id": key.id, "device": key.device, "active": key.active,
                 "revocable": !key.dead, "dry_run": true,
                 "label": format!("Revoke {}", key.device),
                 "effect": "Apps using this key lose access.",
-            })
+            });
+            if let Some(policy) = key
+                .join_policy
+                .and_then(|id| uuid::Uuid::from_slice(&id).ok())
+            {
+                review["join_policy_id"] = json!(policy);
+                review["tap_required"] = json!(true);
+            }
+            review
         }))
     }
 
@@ -416,19 +431,10 @@ impl Auth {
             let Some(key) = lookup_target(&mut tx, &person, &id, clock.deadline).await? else {
                 return Ok(None);
             };
-            let occurred_at = if key.dead {
-                clock.wall
-            } else {
-                // The dead row keeps the retry receipt for 90 days from the first revoke.
-                let revoked_at: i64 = sqlx::query_scalar("UPDATE api_keys SET dead=1,expires_at=MAX(?,unixepoch()) WHERE token_hash=? AND user_id=? RETURNING expires_at")
-                    .bind(clock.wall)
-                    .bind(&key.id)
-                    .bind(&person)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                audit_revocation(&mut tx, &actor, &person, &key.id, revoked_at).await?;
-                revoked_at
-            };
+            if key.join_policy.is_some() {
+                return Err(Error::FreshRequired);
+            }
+            let occurred_at = tombstone(&mut tx, &actor, &person, &key, clock.wall).await?;
             if let Some(audit_id) = audit_id {
                 let result = if key.dead { "already_inactive" } else { "revoked" };
                 let changed = sqlx::query("UPDATE api_action_audit SET state='complete',target_id=?,result=?,completed_at=? WHERE id=? AND key_id=? AND person_id=? AND action_id='keys.revoke' AND target_id IS NULL AND state='pending'")
@@ -488,7 +494,11 @@ impl Auth {
     /// transaction commits first and never holds the delete. The first batch runs inline,
     /// which finishes the usual hourly amount; a larger backlog continues in a task that ends
     /// with the backlog.
-    async fn finish_key_audit(&self, tx: Transaction<'_, Sqlite>, now: i64) -> Result<()> {
+    pub(super) async fn finish_key_audit(
+        &self,
+        tx: Transaction<'_, Sqlite>,
+        now: i64,
+    ) -> Result<()> {
         let due = self.key_audit_due(now);
         tx.commit().await?;
         // Retention is best effort: the caller's change is committed, so a prune error must
@@ -573,6 +583,30 @@ impl Auth {
         }
         Ok(true)
     }
+}
+
+/// Mark the owned key dead and add its Activity receipt inside the caller's writer transaction.
+pub(super) async fn tombstone(
+    tx: &mut Transaction<'_, Sqlite>,
+    actor: &KeyActor,
+    person: &str,
+    key: &KeyTarget,
+    now: i64,
+) -> Result<i64> {
+    if key.dead {
+        return Ok(now);
+    }
+    // The dead row keeps the retry receipt for 90 days from the first revoke.
+    let revoked_at: i64 = sqlx::query_scalar(
+        "UPDATE api_keys SET dead=1,expires_at=MAX(?,unixepoch()) WHERE token_hash=? AND user_id=? RETURNING expires_at",
+    )
+    .bind(now)
+    .bind(&key.id)
+    .bind(person)
+    .fetch_one(&mut **tx)
+    .await?;
+    audit_revocation(tx, actor, person, &key.id, revoked_at).await?;
+    Ok(revoked_at)
 }
 
 /// Clears the prune's `running` flag when dropped, so a cancelled request cannot stop pruning.

@@ -14,10 +14,10 @@ use axum::{
 };
 use infraternal_plugin_api::{is_api_key_id, storage::begin_immediate};
 use infraternal_roster::{
-    AccountId, Delta, InstallMode, MachineKind, MachineRecord, Operation, PolicyId, RequestId,
-    RosterError, SetupPolicy, TagId,
+    AccountId, AdminId, Delta, InstallMode, MachineKind, MachineRecord, Operation, PolicyId,
+    RequestId, RosterError, SetupPolicy, TagId,
     codec::Reader,
-    keeper::{Keeper, KeeperError, SetupClaim, SetupProjectionReceipt, TrustedClock},
+    keeper::{Keeper, KeeperError, Receipt, SetupClaim, SetupProjectionReceipt, TrustedClock},
     object::RawSignature,
     setup::SetupSecret,
 };
@@ -72,6 +72,16 @@ pub(super) struct CreateJoinKey {
     pub(super) settings: JoinKeySettings,
     /// The already admin-signed `IssueSetupPolicy` proposal, in canonical base64url.
     pub(super) proposal: String,
+}
+
+/// The owner-signed revoke for the join key named in the passkey tap.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RevokeJoinKey {
+    /// Public ID of the API key to revoke.
+    key_id: String,
+    /// Canonical base64url encoding of the admin-signed roster proposal.
+    proposal: String,
 }
 
 /// Browser draft input used to derive a stable binding before passkey approval.
@@ -203,6 +213,32 @@ impl JoinKeys {
             work: Arc::new(Semaphore::new(PENDING_KEEPER_REQUESTS)),
             presence: Arc::default(),
         }
+    }
+
+    /// Order a setup policy change from an admin device belonging to the tapped account.
+    async fn order_admin_policy_change(
+        &self,
+        account: Uuid,
+        admin: AdminId,
+        proposal: Vec<u8>,
+    ) -> Result<Receipt> {
+        let keeper = self.keeper.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut keeper = keeper.lock().map_err(|_| Error::RemoteUnavailable)?;
+            if keeper
+                .view()
+                .admin(&admin)
+                .is_none_or(|signer| signer.account_id != AccountId(*account.as_bytes()))
+            {
+                return Err(Error::Denied);
+            }
+            keeper.order(&proposal).map_err(|error| match error {
+                KeeperError::Refused(_) | KeeperError::Conflict { .. } => Error::Denied,
+                _ => Error::RemoteUnavailable,
+            })
+        })
+        .await
+        .map_err(|_| Error::RemoteUnavailable)?
     }
 }
 
@@ -555,26 +591,75 @@ impl Auth {
         .await?;
 
         let account = Uuid::parse_str(&session.user_id).map_err(|_| Error::Denied)?;
-        let keeper = authority.keeper.clone();
-        let receipt = tokio::task::spawn_blocking(move || {
-            let mut keeper = keeper.lock().map_err(|_| Error::RemoteUnavailable)?;
-            if keeper
-                .view()
-                .admin(&policy.issuer)
-                .is_none_or(|admin| admin.account_id != AccountId(*account.as_bytes()))
-            {
-                return Err(Error::Denied);
-            }
-            keeper.order(&proposal).map_err(|error| match error {
-                KeeperError::Refused(_) | KeeperError::Conflict { .. } => Error::Denied,
-                _ => Error::RemoteUnavailable,
-            })
-        })
-        .await
-        .map_err(|_| Error::RemoteUnavailable)??;
+        let receipt = authority
+            .order_admin_policy_change(account, policy.issuer, proposal)
+            .await?;
         tx.commit().await?;
         drop(permit);
         Ok(json!({"id": request.key_id, "generation": receipt.generation}))
+    }
+
+    /// Spend the revoke tap and order the signed policy withdrawal before closing the API key.
+    pub(super) async fn revoke_join_key(
+        &self,
+        token: &str,
+        request: RevokeJoinKey,
+        now: i64,
+    ) -> Result<Value> {
+        let authority = self.join_keeper.clone().ok_or(Error::RemoteUnavailable)?;
+        let session = self.session(token, now).await?;
+        if !session.owner || !is_api_key_id(&request.key_id) {
+            return Err(Error::Denied);
+        }
+        let proposal = B64.decode(request.proposal).map_err(|_| Error::Invalid)?;
+        let delta = Delta::from_bytes(&proposal).map_err(|_| Error::Invalid)?;
+        let (Operation::RevokeSetupPolicy(policy), Some(admin)) = (delta.op, delta.admin_id) else {
+            return Err(Error::Denied);
+        };
+        let account = Uuid::parse_str(&session.user_id).map_err(|_| Error::Denied)?;
+        let token_hash = hash(token);
+        let auth = self.clone();
+        crate::completion::DetachOnDrop::new(Box::pin(async move {
+            let _permit = authority
+                .work
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Error::Throttled)?;
+            let mut tx = begin_immediate(&auth.pool).await?;
+            let now = super::http::current_time(&auth)?.max(now);
+            require_join_owner(&mut tx, &session.user_id).await?;
+            let key = super::keys::lookup_target(&mut tx, &session.user_id, &request.key_id, now)
+                .await?
+                .filter(|key| key.join_policy.as_deref() == Some(policy.0.as_slice()))
+                .ok_or(Error::Denied)?;
+            require_tap_tx(
+                &mut tx,
+                &token_hash,
+                &session.user_id,
+                &TapAction::RevokeJoinKey {
+                    key_id: key.id.clone(),
+                    policy_id: Uuid::from_bytes(policy.0),
+                },
+                now,
+            )
+            .await?;
+            let actor = super::keys::KeyActor::Session(token_hash);
+            let occurred_at =
+                super::keys::tombstone(&mut tx, &actor, &session.user_id, &key, now).await?;
+            // The app writer serializes the tap and local key with claims. If it rolls
+            // back after ordering, the same admin proposal recovers its durable receipt.
+            let receipt = authority
+                .order_admin_policy_change(account, admin, proposal)
+                .await?;
+            auth.finish_key_audit(tx, occurred_at).await?;
+            if !key.dead {
+                auth.revocations.publish(&session.user_id, None);
+            }
+            Ok(json!({"id": key.id, "device": key.device, "active": false,
+                "revoked": !key.dead, "generation": receipt.generation}))
+        }))
+        .on_runtime(Handle::current())
+        .await
     }
 
     /// Join without a browser approval. Own the projection and commit if the HTTPS caller departs.
@@ -849,6 +934,8 @@ mod tests {
         policy: PolicyId,
         /// The signed roster deployment.
         deployment: DeploymentId,
+        /// The owner's admin key used to sign a revoke proposal in tests.
+        signer: LocalAdminKey,
         /// Keep the keeper's data alive for the test.
         _storage: infraternal_test_support::SocketTempDir,
     }
@@ -939,6 +1026,7 @@ mod tests {
             bearer,
             policy,
             deployment,
+            signer,
             _storage: storage,
         }
     }
@@ -1100,6 +1188,93 @@ mod tests {
             .ok()
             .unwrap();
         assert_eq!(receipt.generation, 2);
+    }
+
+    /// One exact tap and a valid admin proposal close a join key through both authorities.
+    #[tokio::test]
+    async fn join_key_revoke_requires_its_own_tap_and_orders_the_policy() {
+        let f = Box::pin(fixture(None)).await;
+        let owner = Uuid::from_u128(20).to_string();
+        let key_id = hash(&f.bearer);
+        let policy_id = Uuid::from_bytes(f.policy.0);
+        let now = 1_800_000_000;
+        let token = "join-policy-revoke-session-fixture";
+        let token_hash = hash(token);
+        let authority = f.auth.join_keeper.as_ref().unwrap();
+        let proposal = {
+            let keeper = authority.keeper.lock().unwrap();
+            propose(
+                &keeper.view(),
+                Operation::RevokeSetupPolicy(f.policy),
+                &f.signer,
+                None,
+            )
+            .unwrap()
+            .to_bytes()
+        };
+        sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,?,'fixture',?,?,1)")
+            .bind(&token_hash).bind(&owner).bind(now + 600).bind(now)
+            .execute(&f.auth.pool).await.unwrap();
+        let actor = || super::super::keys::KeyActor::Session(token_hash.clone());
+        let preview = f
+            .auth
+            .keys_review(&actor(), &owner, &key_id, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(preview["join_policy_id"], json!(policy_id));
+        assert!(matches!(
+            f.auth
+                .keys_revoke(actor(), owner.clone(), &key_id, None, now)
+                .await,
+            Err(Error::FreshRequired)
+        ));
+        let request = || RevokeJoinKey {
+            key_id: key_id.clone(),
+            proposal: B64.encode(&proposal),
+        };
+        assert!(matches!(
+            f.auth.revoke_join_key(token, request(), now).await,
+            Err(Error::Denied)
+        ));
+
+        let set_tap = |policy_id| {
+            sqlx::query("UPDATE sessions SET tap_action=? WHERE token_hash=?")
+                .bind(super::super::action_tap::digest(
+                    &TapAction::RevokeJoinKey {
+                        key_id: key_id.clone(),
+                        policy_id,
+                    },
+                ))
+                .bind(&token_hash)
+                .execute(&f.auth.pool)
+        };
+        set_tap(Uuid::from_u128(77)).await.unwrap();
+        assert!(matches!(
+            f.auth.revoke_join_key(token, request(), now).await,
+            Err(Error::Denied)
+        ));
+        set_tap(policy_id).await.unwrap();
+        let result = f.auth.revoke_join_key(token, request(), now).await.unwrap();
+        assert_eq!(result["generation"], json!(2));
+        assert!(
+            authority
+                .keeper
+                .lock()
+                .unwrap()
+                .view()
+                .policy(&f.policy)
+                .is_none()
+        );
+        let row: (bool, bool) = sqlx::query_as("SELECT k.dead,s.tap_spent FROM api_keys k,sessions s WHERE k.token_hash=? AND s.token_hash=?")
+            .bind(&key_id).bind(&token_hash).fetch_one(&f.auth.pool).await.unwrap();
+        assert_eq!(row, (true, true));
+        assert!(matches!(
+            f.auth
+                .join_with_api_key(&f.bearer, machine(&f, 69), "127.0.0.1".parse().unwrap())
+                .await,
+            Err(ClaimRefusal::Denied)
+        ));
     }
 
     /// A committed admission survives a failed app transaction and revocation before retry.
