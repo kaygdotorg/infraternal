@@ -11,14 +11,14 @@ use super::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use http_body_util::Full;
-use hyper::{Method, Request, Uri, header};
+use hyper::{Method, Request, Uri, header, http::uri::Authority};
 use hyper_util::rt::TokioIo;
 use rustls::{
     RootCertStore,
     pki_types::{CertificateDer, DnsName, ServerName},
 };
 use std::{
-    io,
+    io::{self, Write as _},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     pin::Pin,
     task::{Context, Poll, ready},
@@ -38,7 +38,7 @@ const OUTBOUND_TIMEOUT: Duration = Duration::from_secs(15);
 /// Checked HTTPS target. Its path and Host header share one wiping allocation.
 pub struct HttpsEndpoint {
     /// Parsed authority for the audit, vault policy, DNS and TLS.
-    url: Uri,
+    authority: Authority,
     /// The request line uses this slice at the TLS writer.
     path: Bytes,
     /// Wire authority omits the default port, even when the caller wrote it.
@@ -63,8 +63,10 @@ impl HttpsEndpoint {
             .find(|method| method.as_str() == destination.method.as_ref())?
             .clone();
         let bytes = Bytes::from_owner(TargetBytes(destination.url.as_bytes().to_vec()));
-        let url = Uri::from_maybe_shared(bytes.clone()).ok()?;
-        let authority = url.authority()?;
+        let authority = Uri::from_maybe_shared(bytes.clone())
+            .ok()?
+            .into_parts()
+            .authority?;
         let host = authority.host();
         let path_start = SCHEME.len() + authority.as_str().len();
         if !bytes.starts_with(SCHEME.as_bytes()) || !canonical_host(host) {
@@ -92,7 +94,7 @@ impl HttpsEndpoint {
             path_start
         };
         Some(Self {
-            url,
+            authority,
             path: bytes.slice(path_start..),
             host_header: bytes.slice(SCHEME.len()..host_end),
             port,
@@ -102,17 +104,14 @@ impl HttpsEndpoint {
 
     /// The audit and vault use only the host and effective port, without the path.
     pub(crate) fn origin(&self) -> String {
-        let host = self.url.host().expect("validated HTTPS authority");
+        let host = self.authority.host();
         let port = self.port;
         format!("https://{host}:{port}")
     }
 
     /// DNS and TLS use the checked hostname without IPv6 brackets.
     fn host(&self) -> &str {
-        self.url
-            .host()
-            .expect("validated HTTPS authority")
-            .trim_matches(['[', ']'])
+        self.authority.host().trim_matches(['[', ']'])
     }
 }
 
@@ -158,7 +157,6 @@ fn canonical_host(host: &str) -> bool {
         let Ok(ip) = ip.parse::<Ipv6Addr>() else {
             return false;
         };
-        use std::io::Write as _;
         let mut scratch = Zeroizing::new([0_u8; 41]);
         let mut remaining = scratch.as_mut_slice();
         // Host's formatter supplies the canonical URL spelling, including brackets.

@@ -42,7 +42,11 @@ async fn outbound_path_shares_the_validated_target_storage() {
     .unwrap();
     let outgoing = request(&endpoint, Bytes::new()).unwrap();
     assert_eq!(outgoing.uri().path(), "/");
-    assert_eq!(endpoint.path.as_ptr(), endpoint.url.path().as_ptr());
+    let authority = endpoint.authority.as_str();
+    assert_eq!(
+        endpoint.path.as_ptr(),
+        authority.as_ptr().wrapping_add(authority.len())
+    );
     let (socket, mut peer) = tokio::io::duplex(256);
     let mut writer = SensitiveHeaderIo::new(
         socket,
