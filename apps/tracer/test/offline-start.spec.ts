@@ -294,6 +294,15 @@ async function nextReleaseWaiting(page: Page): Promise<void> {
   }), { timeout: 30_000, message: "the next release installs and waits" }).toBe(true);
 }
 
+/** Waits until the take-over has ended: the active worker is activated and controls `page`, and nothing installs or waits. */
+async function takeOverDone(page: Page): Promise<void> {
+  await expect.poll(() => page.evaluate(async () => {
+    const registration = await navigator.serviceWorker.getRegistration();
+    const active = registration?.active;
+    return Boolean(registration && !registration.waiting && !registration.installing && active?.state === "activated" && navigator.serviceWorker.controller?.scriptURL === active.scriptURL);
+  }), { timeout: 10_000, message: "the new worker is active and controls the page" }).toBe(true);
+}
+
 test("a new release installs without downloading hashed files again, waits for other tabs, and cleans up on a cold start", async ({ browser }) => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   try {
@@ -340,8 +349,11 @@ test("J1875 R1: a tab that still runs the old release keeps its files, also offl
     // A navigation cannot tell this new tab from a reload, so the new release may take over here.
     const b = await context.newPage();
     await b.goto(origin); await expect(b).toHaveTitle("infraternal next");
+    // Only check once the take-over has ended: the new worker is active and controls tab A, and nothing installs or
+    // waits. Checked earlier, the old worker could still answer and hide the bug (J1885 X2).
+    await takeOverDone(a);
     // Tab A still runs release 1: its cache stays, and a chunk only release 1 has still loads with the server down.
-    await expect.poll(() => shellCaches(a)).toEqual([...first, `infraternal-shell-${NEXT_VERSION}`]);
+    expect(await shellCaches(a)).toEqual([...first, `infraternal-shell-${NEXT_VERSION}`]);
     await server.switch("down");
     const chunk = await droppedChunk();
     expect(await a.evaluate(async (path) => (await fetch(path)).status, chunk)).toBe(200);
