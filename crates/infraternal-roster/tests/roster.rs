@@ -582,8 +582,6 @@ fn cutover_sets_aside_unproven_machines() {
     let (good, good_secret) = machine(vec![]);
     let (silent, _) = machine(vec![]);
     let (liar, _) = machine(vec![]);
-    let mut duplicate = good.clone();
-    duplicate.installation_id = infraternal_roster::InstallationId::random().unwrap();
     let inventory = vec![
         cutover::InventoryEntry {
             proof: Some(cutover::prove_for_cutover(&fx.deployment, &good, &good_secret).unwrap()),
@@ -600,24 +598,13 @@ fn cutover_sets_aside_unproven_machines() {
             proof: Some(junk_signature()),
             legacy_fingerprint: None,
         },
-        cutover::InventoryEntry {
-            proof: Some(
-                cutover::prove_for_cutover(&fx.deployment, &duplicate, &good_secret).unwrap(),
-            ),
-            record: duplicate,
-            legacy_fingerprint: None,
-        },
     ];
     let plan = cutover::plan_genesis(fx.deployment, inventory);
     assert_eq!(plan.admitted, vec![good.clone()]);
     let reasons: Vec<_> = plan.set_aside.iter().map(|(_, r)| *r).collect();
     assert_eq!(
         reasons,
-        vec![
-            cutover::SetAside::NoProof,
-            cutover::SetAside::BadProof,
-            cutover::SetAside::InvalidRecord
-        ]
+        vec![cutover::SetAside::NoProof, cutover::SetAside::BadProof]
     );
     let builder = plan
         .builder

@@ -443,3 +443,61 @@ fn genesis_pin_is_checked_before_decoding() {
     let short = &fx.genesis[..infraternal_roster::object::HEADER_BYTES + 10];
     assert!(infraternal_roster::Verifier::from_genesis(short, &fx.pin).is_err());
 }
+
+/// F10: in the D168 cutover, two proven entries that claim the same
+/// installation ID or key are both set aside, whatever their order; an
+/// entry without a valid proof cannot push out a real machine.
+#[test]
+fn cutover_conflicts_never_let_the_first_entry_win() {
+    use infraternal_roster::cutover::{InventoryEntry, SetAside, plan_genesis, prove_for_cutover};
+    let fx = Fixture::new();
+    let entry = |record: &infraternal_roster::MachineRecord,
+                 secret: &infraternal_sig::SecretKey| {
+        InventoryEntry {
+            proof: Some(prove_for_cutover(&fx.deployment, record, secret).unwrap()),
+            record: record.clone(),
+            legacy_fingerprint: None,
+        }
+    };
+    let (real, real_secret) = machine(vec![]);
+    let (other, other_secret) = machine(vec![]);
+    // A hostile entry with its own key and a valid proof, claiming the
+    // real machine's installation ID.
+    let (mut hostile, hostile_secret) = machine(vec![]);
+    hostile.installation_id = real.installation_id;
+    // An entry with the real machine's key but no valid proof.
+    let (mut unproven, _) = machine(vec![]);
+    unproven.identity_key = real.identity_key.clone();
+    let unproven = InventoryEntry {
+        record: unproven,
+        proof: Some(common::junk_signature()),
+        legacy_fingerprint: None,
+    };
+    for hostile_first in [true, false] {
+        let mut inventory = vec![entry(&other, &other_secret), unproven.clone()];
+        if hostile_first {
+            inventory.insert(0, entry(&hostile, &hostile_secret));
+            inventory.push(entry(&real, &real_secret));
+        } else {
+            inventory.insert(0, entry(&real, &real_secret));
+            inventory.push(entry(&hostile, &hostile_secret));
+        }
+        let plan = plan_genesis(fx.deployment, inventory);
+        assert_eq!(plan.admitted, vec![other.clone()]);
+        let conflicts = plan
+            .set_aside
+            .iter()
+            .filter(|(_, why)| *why == SetAside::Conflict)
+            .count();
+        assert_eq!(conflicts, 2);
+    }
+
+    // Without the hostile entry, the bad-proof entry does not displace
+    // the real machine.
+    let plan = plan_genesis(
+        fx.deployment,
+        vec![unproven.clone(), entry(&real, &real_secret)],
+    );
+    assert_eq!(plan.admitted, vec![real.clone()]);
+    assert_eq!(plan.set_aside[0].1, SetAside::BadProof);
+}

@@ -15,6 +15,8 @@
 //! switch, the old CA has no authority (owner, 2026-12-02: no backward
 //! compatibility).
 
+use std::collections::HashMap;
+
 use crate::build::GenesisBuilder;
 use crate::ids::DeploymentId;
 use crate::object::{RawSignature, contexts, machine_statement, verify_with};
@@ -38,8 +40,13 @@ pub enum SetAside {
     NoProof,
     /// Its proof does not verify for this record and deployment.
     BadProof,
-    /// Its record breaks a field rule or reuses a key or ID already taken.
+    /// Its record breaks a field rule or has an invalid identity key.
     InvalidRecord,
+    /// Another entry with a valid proof claims the same installation ID,
+    /// identity key half or `WireGuard` key. Every entry in the conflict is
+    /// set aside, so no entry can push out another by coming first; the
+    /// owner resolves it by re-enrolling the real machine.
+    Conflict,
 }
 
 /// The reviewed outcome of an inventory.
@@ -55,28 +62,25 @@ pub struct GenesisPlan {
 
 /// Split an inventory into proven machines and machines set aside.
 ///
-/// Duplicate installation IDs, identity keys or `WireGuard` keys are set
-/// aside after the first, so one machine cannot shadow another.
+/// Entries are judged on their own first: a missing proof, a bad record or
+/// a proof that does not verify sets that entry aside. Among the entries
+/// that remain, any two that share an installation ID, either identity key
+/// half or a `WireGuard` key are all set aside as [`SetAside::Conflict`]:
+/// inventory order never decides which one is real (#763 F10). An entry
+/// without a valid proof cannot cause a conflict.
 #[must_use]
 pub fn plan_genesis(deployment: DeploymentId, inventory: Vec<InventoryEntry>) -> GenesisPlan {
     let mut builder = GenesisBuilder::new(deployment);
     let mut admitted = Vec::new();
     let mut set_aside = Vec::new();
-    let mut ids = std::collections::HashSet::new();
-    let mut keys = std::collections::HashSet::new();
+    let mut proven = Vec::new();
     for entry in inventory {
         let Some(proof) = &entry.proof else {
             set_aside.push((entry, SetAside::NoProof));
             continue;
         };
         let record = &entry.record;
-        let wg_unique = record.wireguard_key.is_none_or(|wg| !keys.contains(&wg));
-        if record.check_fields().is_err()
-            || record.identity_key.parse().is_err()
-            || ids.contains(&record.installation_id)
-            || keys.contains(&record.identity_key.ed25519_half())
-            || !wg_unique
-        {
+        if record.check_fields().is_err() || record.identity_key.parse().is_err() {
             set_aside.push((entry, SetAside::InvalidRecord));
             continue;
         }
@@ -93,12 +97,22 @@ pub fn plan_genesis(deployment: DeploymentId, inventory: Vec<InventoryEntry>) ->
             set_aside.push((entry, SetAside::BadProof));
             continue;
         }
-        ids.insert(record.installation_id);
-        keys.insert(record.identity_key.ed25519_half());
-        if let Some(wg) = record.wireguard_key {
-            keys.insert(wg);
+        proven.push(entry);
+    }
+    // Count every claimed value among proven entries; a value claimed twice
+    // puts every entry that claims it in conflict.
+    let mut claims: HashMap<Claim, usize> = HashMap::new();
+    for entry in &proven {
+        for claim in claims_of(&entry.record) {
+            *claims.entry(claim).or_default() += 1;
         }
-        builder = builder.machine(record.clone());
+    }
+    for entry in proven {
+        if claims_of(&entry.record).any(|c| claims.get(&c).copied().unwrap_or(0) > 1) {
+            set_aside.push((entry, SetAside::Conflict));
+            continue;
+        }
+        builder = builder.machine(entry.record.clone());
         admitted.push(entry.record);
     }
     GenesisPlan {
@@ -106,6 +120,24 @@ pub fn plan_genesis(deployment: DeploymentId, inventory: Vec<InventoryEntry>) ->
         admitted,
         set_aside,
     }
+}
+
+/// One value a machine record claims for itself alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Claim {
+    /// Its installation ID.
+    Installation([u8; 16]),
+    /// One half of its identity key (Ed25519 half or ML-DSA rho).
+    KeyHalf([u8; 32]),
+    /// Its `WireGuard` key.
+    WireGuard([u8; 32]),
+}
+
+/// Every value `record` claims for itself alone.
+fn claims_of(record: &MachineRecord) -> impl Iterator<Item = Claim> + '_ {
+    std::iter::once(Claim::Installation(record.installation_id.0))
+        .chain(record.identity_key.halves().into_iter().map(Claim::KeyHalf))
+        .chain(record.wireguard_key.map(Claim::WireGuard))
 }
 
 /// Sign a machine's cutover possession proof; runs on the machine itself.
