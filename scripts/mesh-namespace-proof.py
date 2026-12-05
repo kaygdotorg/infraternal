@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real Linux Mesh proof for both engines in two isolated network namespaces [167,169], #129.
+"""Real Linux Mesh proof for the GotaTun engine in two isolated network namespaces [167,169], #129.
 
 Run with unshare -Urn and an absolute kernel_node fixture path, in the high
 CPUWeight scope. Nothing touches the host's interfaces or firewall. Public
@@ -201,12 +201,6 @@ def main():
     parser.add_argument("--extra-members", type=int, default=0)
     parser.add_argument("--nf-tables", action="store_true")
     parser.add_argument(
-        "--engine",
-        choices=("gotatun", "kernel"),
-        default="gotatun",
-        help="Linux mesh engine to exercise (default: gotatun)",
-    )
-    parser.add_argument(
         "--underlay-mtu",
         type=int,
         default=1500,
@@ -243,7 +237,8 @@ def main():
     from pathlib import Path
     if Path("/proc/self/uid_map").read_text().split()[2:] != ["1"]:
         parser.error("run inside a disposable user/network namespace: unshare -Urn")
-    os.environ["INFRATERNAL_MESH_ENGINE"] = args.engine
+    # GotaTun is the only mesh engine (#260); the report keeps the field for old readers.
+    args.engine = "gotatun"
     frontend = ["--nf-tables"] if args.nf_tables else []
     coordinator = None
     child = subprocess.Popen(["unshare", "-n", "sleep", "600"])

@@ -878,7 +878,7 @@ def run_product_profile(scenario: Scenario, binary: str, coordinator_path: str, 
             nodes.append(BinaryNode(binary, scratch, topology.node_pid[side]))
         identities = [json.loads(node.stdout.readline()) for node in nodes]
         ports = {side: identity["port"] for side, identity in zip(members, identities)}
-        row["engine"] = (nodes[1].call("mesh.status", {}).get("engine_selection") or {}).get("engine")
+        row["engine"] = "gotatun"  # the only mesh engine (#260)
         row["listen_ports"] = ports
         topology.configure({"A": ports["A"], "B": ports["B"]})
         probes = [node.call("mesh.identity", {"candidates": True}) for node in nodes]
@@ -1084,7 +1084,7 @@ def run_relay_profile(
         members = nodes[1:]
         identities = [json.loads(node.stdout.readline()) for node in members]
         ports = {"A": identities[0]["port"], "B": identities[1]["port"]}
-        row["engine"] = (members[0].call("mesh.status", {}).get("engine_selection") or {}).get("engine")
+        row["engine"] = "gotatun"  # the only mesh engine (#260)
         row["listen_ports"] = ports
         topology.configure(ports)
         listed = {"relays": [{"name": RELAY_NAME, "port": served["serving"], "addresses": [SERVER_ADDRESS]}]}
@@ -1208,7 +1208,7 @@ def run_profile(
         identities = [json.loads(node.stdout.readline()) for node in nodes]
         ports = {"A": identities[0]["port"], "B": identities[1]["port"]}
         status = nodes[0].call("mesh.status", {})
-        row["engine"] = (status.get("engine_selection") or {}).get("engine")
+        row["engine"] = "gotatun"  # the only mesh engine (#260)
         row["listen_ports"] = ports
         topology.configure(ports)
         # Production: control-connection source address plus the node's own listen port.
