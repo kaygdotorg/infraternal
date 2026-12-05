@@ -695,6 +695,7 @@ async fn store_api_key(
 )]
 mod tests {
     use super::*;
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
     use infraternal_roster::{
         CompositeKey, DeploymentId, GenesisBuilder, InstallationId, LocalAdminKey, Role, RoleKey,
         object::{claim_statement, contexts},
@@ -703,6 +704,7 @@ mod tests {
     };
     use infraternal_sign_in::setup_key::EnrollmentPin;
     use sqlx::sqlite::SqlitePoolOptions;
+    use tower::ServiceExt as _;
     use zeroize::Zeroizing;
 
     /// A signed one-use policy and the original plaintext held by its installer.
@@ -868,5 +870,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reports, 1);
+    }
+
+    /// The real HTTP adapter uses the bearer and trusted peer without an approval or browser cookie.
+    #[tokio::test]
+    async fn signed_claim_uses_the_machine_join_route() {
+        let f = fixture().await;
+        let router = crate::runtime::test_auth_admission_router(f.auth.clone());
+        let request = Request::post("/auth/machine-join")
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", f.bearer.as_str()),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", "192.0.2.4")
+            .extension(ConnectInfo(
+                "127.0.0.1:8443".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .body(Body::from(serde_json::to_vec(&machine(&f, 40)).unwrap()))
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = axum::body::to_bytes(response.into_body(), 32 * 1024)
+            .await
+            .unwrap();
+        let receipt: ClaimReceipt = serde_json::from_slice(&response).unwrap();
+        assert_eq!(receipt.generation, 2);
+        let network: String = sqlx::query_scalar("SELECT network FROM api_join_networks")
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+        assert_eq!(network, "127.0.0.0/24");
     }
 }
