@@ -242,8 +242,10 @@ impl std::fmt::Debug for PairSecret {
 /// One relay in the shared, ordered list.
 #[derive(Clone, Debug)]
 pub struct RelaySpec {
-    /// The relay's QUIC endpoint, when this node can resolve a usable address.
+    /// The initial QUIC endpoint, used to select usable relays and estimate their route.
     pub address: Option<SocketAddr>,
+    /// Resolve the protected name on each QUIC dial when this port is present.
+    pub lookup_port: Option<u16>,
     /// The relay entrance on the enrolled HTTPS origin is available.
     pub websocket: bool,
     /// The DNS name in the relay's server-purpose certificate.
@@ -370,6 +372,14 @@ impl Session {
         match self {
             Self::Quic(_) => "quic",
             Self::Tcp(_) => "websocket",
+        }
+    }
+
+    /// The address used by a live QUIC connection, including a fresh DNS answer.
+    fn remote_address(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Quic(client) => Some(client.connection().remote_address()),
+            Self::Tcp(_) => None,
         }
     }
 
@@ -1231,6 +1241,8 @@ struct NetworkChange {
 /// What one carrier attempt was built on: if either differs later, the carrier is stale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Dialed {
+    /// The destination this connection used for the route check.
+    address: Option<SocketAddr>,
     /// The wakes seen when the attempt started.
     wakes: u64,
     /// The local address the operating system would send from toward the relay; `None`
@@ -1249,7 +1261,13 @@ impl Dialed {
             let primary = shared.standby_for.get(index).copied().flatten()?;
             shared.relays[primary].address
         });
+        Self::toward(shared, address)
+    }
+
+    /// Snapshot the source route to this particular dial's destination.
+    fn toward(shared: &Shared, address: Option<SocketAddr>) -> Self {
         Self {
+            address,
             wakes: shared.network.borrow().wakes,
             source: address.and_then(source_toward).or_else(default_source),
         }
@@ -1281,14 +1299,9 @@ pub fn default_source() -> Option<IpAddr> {
 /// Wait until a network change leaves the carrier built on `dialed` stale: the host slept, or
 /// packets to the relay would now leave from another address. A change that touches neither
 /// keeps the carrier, so churning routes do not cut a working relay.
-async fn stale(
-    shared: &Shared,
-    index: usize,
-    changes: &mut watch::Receiver<NetworkChange>,
-    dialed: Dialed,
-) {
+async fn stale(shared: &Shared, changes: &mut watch::Receiver<NetworkChange>, dialed: Dialed) {
     while changes.changed().await.is_ok() {
-        if Dialed::now(shared, index) != dialed {
+        if Dialed::toward(shared, dialed.address) != dialed {
             return;
         }
     }
@@ -1404,15 +1417,14 @@ pub async fn resolve_relays(relays: &[RelayEntry]) -> Vec<RelaySpec> {
         if specs.len() >= MAX_CONNECTED_RELAYS {
             break;
         }
-        let address = match relay.listed_ipv4() {
+        let listed = relay.listed_ipv4();
+        let address = match listed {
             Some(address) => Some(address),
-            None => infraternal_plugin_api::name_lookup::lookup_protected(&relay.name, relay.port)
-                .await
-                .ok()
-                .and_then(|found| found.into_iter().find(SocketAddr::is_ipv4)),
+            None => resolve_udp(&relay.name, relay.port).await,
         };
         if address.is_some() || relay.websocket {
             specs.push(RelaySpec {
+                lookup_port: (listed.is_none() && address.is_some()).then_some(relay.port),
                 address,
                 websocket: relay.websocket,
                 name: relay.name.clone(),
@@ -1420,6 +1432,15 @@ pub async fn resolve_relays(relays: &[RelayEntry]) -> Vec<RelaySpec> {
         }
     }
     specs
+}
+
+/// Find an IPv4 address through the protected resolver for this dial only.
+async fn resolve_udp(name: &str, port: u16) -> Option<SocketAddr> {
+    infraternal_plugin_api::name_lookup::lookup_protected_fresh(name, port)
+        .await
+        .ok()?
+        .into_iter()
+        .find(SocketAddr::is_ipv4)
 }
 
 /// Observes the public endpoint of the local `WireGuard` port through one relay.
@@ -1680,6 +1701,7 @@ impl RelayPaths {
         underlay: watch::Receiver<bool>,
     ) -> Self {
         let relays = vec![RelaySpec {
+            lookup_port: None,
             address: None,
             websocket: true,
             name,
@@ -1715,6 +1737,7 @@ impl RelayPaths {
                 if relays[index].websocket && relays[index].address.is_some() {
                     relays[index].websocket = false;
                     relays.push(RelaySpec {
+                        lookup_port: None,
                         address: None,
                         websocket: true,
                         name: relays[index].name.clone(),
@@ -2115,7 +2138,7 @@ impl RelayPaths {
             .get(index)
             .and_then(|slot| read(slot).clone())
             .ok_or(io::ErrorKind::NotConnected)?;
-        let Some(SocketAddr::V4(address)) = self.shared.relays[index].address else {
+        let Some(SocketAddr::V4(address)) = live.client.remote_address() else {
             return Err(io::ErrorKind::Unsupported.into());
         };
         let key = live.client.probe_key().ok_or(io::ErrorKind::Unsupported)?;
@@ -3272,6 +3295,7 @@ async fn drive(shared: Arc<Shared>, index: usize) {
     let mut udp_unreachable_until = None;
     let mut underlay = shared.underlay.clone();
     let mut changes = shared.network.subscribe();
+    let mut dialed_udp = false;
     loop {
         if let Some(underlay) = &mut underlay
             && (underlay.has_changed().is_err()
@@ -3288,6 +3312,10 @@ async fn drive(shared: Arc<Shared>, index: usize) {
             CONNECT
         };
         let try_udp = udp_unreachable_until.is_none_or(|until| Instant::now() >= until);
+        // Initial pool selection already resolved the name. Reconnects or a
+        // change between selection and this first dial need a current answer.
+        let refresh_address =
+            try_udp && (std::mem::replace(&mut dialed_udp, true) || changes.borrow().changes != 0);
         let dialed = Dialed::now(&shared, index);
         let connection = tokio::select! {
             biased;
@@ -3297,7 +3325,7 @@ async fn drive(shared: Arc<Shared>, index: usize) {
                 last_stale = None;
                 continue;
             }
-            () = stale(&shared, index, &mut changes, dialed) => {
+            () = stale(&shared, &mut changes, dialed) => {
                 // The new path may carry UDP again; retry soon while it comes up,
                 // backing off if stale replacements repeat rapidly (J1551 P1).
                 failures = 0;
@@ -3321,13 +3349,17 @@ async fn drive(shared: Arc<Shared>, index: usize) {
                 }
                 continue;
             }
-            connection = connect(&shared, spec, connect_deadline, try_udp) => connection,
+            connection = connect(&shared, spec, connect_deadline, try_udp, refresh_address) => connection,
         };
         if let Some((client, notices)) = connection {
             if matches!(client, Session::Tcp(_)) && try_udp {
                 udp_unreachable_until = Some(Instant::now() + RECENT_HEALTH);
             }
-            let replaced = stale(&shared, index, &mut changes, dialed);
+            let dialed = client.remote_address().map_or(dialed, |address| Dialed {
+                wakes: dialed.wakes,
+                ..Dialed::toward(&shared, Some(address))
+            });
+            let replaced = stale(&shared, &mut changes, dialed);
             if serve(&shared, index, client, notices, &mut underlay, replaced).await {
                 udp_unreachable_until = None;
                 stale_replaces = if last_stale.is_some_and(|at| at.elapsed() < STALE_WINDOW) {
@@ -3418,11 +3450,15 @@ async fn connect(
     spec: &RelaySpec,
     deadline: Duration,
     try_udp: bool,
+    refresh_address: bool,
 ) -> Option<(Session, SessionNotices)> {
     let fallback = shared.fallback.as_ref().filter(|_| spec.websocket);
     if try_udp
-        && let Some(address) = spec.address
         && let Some(quic) = &shared.quic
+        && let Some(address) = match spec.lookup_port.filter(|_| refresh_address) {
+            Some(port) => resolve_udp(&spec.name, port).await,
+            None => spec.address,
+        }
         && let Ok(config) = (quic.config)()
     {
         let deadline = if fallback.is_some() {
@@ -4336,6 +4372,7 @@ mod relay_identity_refresh_tests {
             PairSecret::from_private(&[5; 32]).unwrap(),
             9,
             vec![RelaySpec {
+                lookup_port: None,
                 address: Some(relay.local_addr().unwrap()),
                 websocket: false,
                 name: "relay.example.org".into(),
@@ -4551,6 +4588,7 @@ mod session_start_rule_tests {
                 PairSecret::from_private(&own).unwrap(),
                 9,
                 vec![RelaySpec {
+                    lookup_port: None,
                     address: Some(relay.local_addr().unwrap()),
                     websocket: false,
                     name: "relay.example.org".into(),
@@ -4640,6 +4678,7 @@ mod network_change_tests {
             PairSecret::from_private(&[21; 32]).unwrap(),
             9,
             vec![RelaySpec {
+                lookup_port: None,
                 address: Some(relay.local_addr().unwrap()),
                 websocket: false,
                 name: "relay.example.org".into(),
@@ -4663,6 +4702,74 @@ mod network_change_tests {
         assert_eq!(up, Some(Event::RelayUp { relay: 0 }));
         paths.shutdown(false).await;
         relay.close().await;
+    }
+
+    /// A wake redials the protected hostname even when its old address still answers QUIC.
+    #[tokio::test]
+    async fn j1804_named_udp_reconnect_looks_up_the_new_address() {
+        use infraternal_plugin_api::name_lookup::test_names::answer_for;
+
+        let mut authority = Authority::new();
+        let name = "relay-j1804-redial.example.org";
+        let first = Relay::start(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            authority.issue(Purpose::Relay(name)),
+            Limits::default(),
+            Arc::new(|_| true),
+        )
+        .unwrap();
+        let first_addr = first.local_addr().unwrap();
+        let second_addr = SocketAddr::from(([127, 0, 0, 2], first_addr.port()));
+        let second = Relay::start(
+            second_addr,
+            authority.issue(Purpose::Relay(name)),
+            Limits::default(),
+            Arc::new(|_| true),
+        )
+        .unwrap();
+        answer_for(name, &[first_addr.ip()], Duration::ZERO, Duration::ZERO);
+        let specs = resolve_relays(&[RelayEntry {
+            name: name.to_owned(),
+            port: first_addr.port(),
+            addresses: Vec::new(),
+            websocket: false,
+        }])
+        .await;
+        let (events, mut received) = mpsc::channel(16);
+        let paths = RelayPaths::start(
+            PairSecret::from_private(&[22; 32]).unwrap(),
+            9,
+            specs,
+            authority.issue(Purpose::Host(HostId([6; 16]))),
+            events,
+        )
+        .unwrap();
+        let limit = Duration::from_secs(5);
+        assert_eq!(
+            timeout(limit, received.recv()).await.unwrap(),
+            Some(Event::RelayUp { relay: 0 })
+        );
+
+        answer_for(name, &[second_addr.ip()], Duration::ZERO, Duration::ZERO);
+        paths.network_changed(true);
+        assert_eq!(
+            timeout(limit, received.recv()).await.unwrap(),
+            Some(Event::RelayDown { relay: 0 })
+        );
+        assert_eq!(
+            timeout(limit, received.recv()).await.unwrap(),
+            Some(Event::RelayUp { relay: 0 })
+        );
+        assert_eq!(
+            read(&paths.shared.live[0])
+                .as_ref()
+                .and_then(|live| live.client.remote_address()),
+            Some(second_addr),
+            "the new DNS answer must receive the authenticated reconnect"
+        );
+        paths.shutdown(false).await;
+        first.close().await;
+        second.close().await;
     }
 
     /// The source address of a connected socket is the one packets leave from; nothing is
