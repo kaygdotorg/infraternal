@@ -85,13 +85,15 @@ scripts/gotatun-upstream-sync sync --fork ~/Developer/Worktrees/gotatun-sync --c
 ```
 
 On 2026-12-05 (J1860, #260) the fork was rebased onto upstream `main`
-`7e9383825f25` (0.11.0). The product pins `2b1325f4748e`, the tip of
-`j1860-upstream-20261205`: 147 linear commits, no merges. The branch
-`j1860-upstream-20261205-ordered` (`5498bba2170c`) holds the same tree with the
-commits reordered so upstream candidates come as early as their text allows.
-Each commit there carries a `Series-Group: Gnn` trailer and passed
-`cargo check --workspace --all-targets --all-features` on Linux. Start the next
-sync from the ordered branch.
+`7e9383825f25` (0.11.0) as `j1860-upstream-20261205` (`2b1325f4748e`, 147
+linear commits). J1410 experiment 3 (five commits, adopted after J1880)
+follows on `j1851-exp3-responder-state`, and the product pins its tip
+`3f8bbc420b1e`: 152 linear commits, no merges. The branch
+`j1860-upstream-20261205-ordered-exp3` (`d827bdab902f`) holds the same tree
+with the commits reordered so upstream candidates come as early as their text
+allows. Each commit there carries a `Series-Group: Gnn` trailer and passed
+`cargo check --workspace --all-targets --all-features` on Linux. Start the
+next sync from that ordered branch.
 [docs/upstream/gotatun.md](../upstream/gotatun.md) §3.0 lists the groups.
 
 ## Syncing with upstream
