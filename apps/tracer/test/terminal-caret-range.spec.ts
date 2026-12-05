@@ -66,8 +66,9 @@ test("the clipboard selection survives: a dragged selection keeps its text and c
   expect(await page.evaluate(() => window.__tracerTestDouble!.selectionText())).toBe(chosen);
   await page.keyboard.press("ControlOrMeta+c");
   await page.evaluate(() => {
-    document.querySelector("#terminal-host textarea")!.addEventListener("paste", (event) => {
-      document.body.dataset.clipboard = event.clipboardData?.getData("text/plain") ?? "";
+    document.querySelector("#terminal-host textarea")!.addEventListener("paste", (event: Event) => {
+      const paste = event as ClipboardEvent;
+      document.body.dataset.clipboard = paste.clipboardData?.getData("text/plain") ?? "";
       document.body.dataset.clipboardTrusted = String(event.isTrusted);
     }, { capture: true, once: true });
   });
