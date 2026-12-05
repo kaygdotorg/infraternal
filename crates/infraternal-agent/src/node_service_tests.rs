@@ -1058,14 +1058,14 @@ async fn only_a_signed_renewal_for_the_same_stream_moves_its_end() {
             .with_stream_until(wall + 3600),
     );
     assert!(!accept(&as_permission));
-    // Another person, another generation, another sign-in: each verifies but names no
-    // open connection of this stream, so nothing moves.
-    assert!(accept(&renewal(&|p| Permission {
+    // These signatures verify but the node refuses them because they name no
+    // matching live connection. The coordinator must keep the original bound.
+    assert!(!accept(&renewal(&|p| Permission {
         subject: Subject::Person(Uuid::new_v4()),
         ..p
     })));
-    assert!(accept(&renewal(&|p| p.at_generation(4))));
-    assert!(accept(&renewal(&|p| p.under_sign_in(Uuid::new_v4()))));
+    assert!(!accept(&renewal(&|p| p.at_generation(4))));
+    assert!(!accept(&renewal(&|p| p.under_sign_in(Uuid::new_v4()))));
     assert_eq!(
         closed(&mut client).await,
         Some(infraternal_protocol::CLOSE_ACCESS_ENDED),
