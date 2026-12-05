@@ -179,8 +179,11 @@ export class AppStream {
   private releaseTimer = 0;
   /** The one-shot wait for a first picture after the machine came back (`RECOVER_MS`); 0 when not recovering. */
   private recoverTimer = 0;
-  /** The machine went offline while this stream held a session, so its next return needs a recovery. */
-  private hostWasOffline = false;
+  /** The machine's agent went away or restarted while this stream held a session: no picture has arrived since. */
+  private recovering = false;
+  /** What the host list last said about the machine: connected, and the agent's last-seen stamp. */
+  private hostOnline = true;
+  private hostSeen: number | undefined;
   private statusTimer = 0;
   private statusBusy = false;
   private controlRefusedAt = -Infinity;
@@ -353,6 +356,7 @@ export class AppStream {
         // until then; a window that never had a picture is still connecting.
         if (this.state.kind === "live" && this.hadPicture) this.setState({ kind: "reconnecting" });
         if (this.keepControl) void this.takeControl(false);
+        if (this.recovering && this.hostOnline) this.armRecover();
       },
       onFrame: (frame) => this.frame(frame),
       onDisconnected: () => {
@@ -390,6 +394,7 @@ export class AppStream {
       // merely because this attachment ended. The local handler retires now.
       window.clearTimeout(this.recoverTimer);
       this.recoverTimer = 0;
+      this.recovering = false;
       const retired = this.session?.id;
       this.detach();
       if (retired) (this.pendingStops ??= new Set()).add(retired);
@@ -482,6 +487,7 @@ export class AppStream {
       case "first":
         window.clearTimeout(this.recoverTimer);
         this.recoverTimer = 0;
+        this.recovering = false;
         this.hadPicture = true;
         this.o.events.picture({ width: m.width, height: m.height });
         if (this.visible) this.setState({ kind: "live" });
@@ -509,25 +515,34 @@ export class AppStream {
   // ---- the machine coming and going -------------------------------------------------------------------------------
 
   /**
-   * Tells the stream whether the machine's infraternal agent is connected to the server, as the server reports it (pushed to the
-   * page, never polled). A stream that sees its machine drop stops claiming a live picture: it says "reconnecting". When the
-   * machine returns, its agent may be a new process that lost every session, and the server may not have noticed (it keeps
-   * retrying the old session, so no Close ever reaches this viewer). So the viewer attaches again and waits `RECOVER_MS` for a
-   * picture; none means the session is gone and the window offers Reconnect, exactly as when the server says so itself.
+   * Tells the stream what the server's host list says about its machine: `online`, and `seen` (the agent's last-seen stamp, which
+   * changes when the agent connects again). Pushed to the page, never polled.
+   *
+   * A restarted agent loses every capture session, but the server keeps retrying the old one and may send this viewer no Close.
+   * A fast restart may even skip the offline snapshot, so a change of `seen` while online counts as a restart too. Either way
+   * the stream is `recovering` until its first new picture or a Close: the viewer attaches again (a surviving session answers
+   * with a keyframe at once) and `RECOVER_MS` after that attach with no picture the session is declared lost and the window
+   * offers Reconnect. `recovering` outlives hiding: a hidden window asks for nothing, and the wait starts when it attaches.
    */
-  hostPresence(online: boolean): void {
-    if (this.disposed || !this.started || !this.session) return;
-    if (!online) {
-      this.hostWasOffline = true;
+  hostChanged(host: { online: boolean; seen?: number | undefined }): void {
+    if (this.disposed || !this.started || !this.session) { this.hostSeen = host.seen; return; }
+    const restarted = host.online && this.hostSeen !== undefined && host.seen !== undefined && host.seen !== this.hostSeen;
+    this.hostSeen = host.seen ?? this.hostSeen;
+    this.hostOnline = host.online;
+    if (!host.online) {
+      this.recovering = true;
+      window.clearTimeout(this.recoverTimer);
+      this.recoverTimer = 0;
       if (this.state.kind === "live" && this.hadPicture) this.setState({ kind: "reconnecting" });
       return;
     }
-    // A hidden window asks for nothing; coming back into view attaches again and then recovers (`setVisible`).
-    if (!this.hostWasOffline || !this.visible) return;
-    this.hostWasOffline = false;
+    if (!this.recovering && !restarted) return;
+    this.recovering = true;
+    if (this.state.kind === "live" && this.hadPicture) this.setState({ kind: "reconnecting" });
+    // A hidden window attaches when it is shown again (`setVisible`), and `attach` starts the wait.
+    if (!this.visible) return;
     this.detach();
     this.attach();
-    this.armRecover();
   }
 
   /** Starts the single wait for a first picture; a picture, a Close, hiding or disposal cancels it. */
@@ -535,7 +550,7 @@ export class AppStream {
     window.clearTimeout(this.recoverTimer);
     this.recoverTimer = window.setTimeout(() => {
       this.recoverTimer = 0;
-      if (this.disposed || !this.session || (this.state.kind !== "reconnecting" && this.state.kind !== "connecting" && this.state.kind !== "paused")) return;
+      if (this.disposed || !this.session || !this.recovering || !this.hostOnline) return;
       this.endSession("session-lost");
     }, this.o.recoverMs ?? RECOVER_MS);
   }
@@ -546,6 +561,7 @@ export class AppStream {
     this.detach();
     if (retired) (this.pendingStops ??= new Set()).add(retired);
     this.session = undefined;
+    this.recovering = false;
     this.keepControl = false;
     this.setControl({ kind: "none" });
     this.releaseSurface();
@@ -576,8 +592,6 @@ export class AppStream {
     window.clearTimeout(this.releaseTimer);
     if (this.session && this.streamId === undefined && (this.state.kind === "paused" || this.state.kind === "connecting" || this.state.kind === "reconnecting")) {
       this.attach();
-      // The machine dropped and came back while this window was out of sight: wait for a picture, then say it ended.
-      if (this.hostWasOffline) { this.hostWasOffline = false; this.armRecover(); }
     }
   }
 

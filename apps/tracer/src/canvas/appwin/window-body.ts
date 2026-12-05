@@ -50,10 +50,9 @@ export interface AppBodyOptions {
   /** Calls `changed` when something about the machine becomes known; returns the stop function. */
   watch?: (changed: () => void) => () => void;
   /**
-   * Calls `changed(online)` when the server reports the machine's infraternal agent connected or not, and only when that
-   * changes (pushed to the page; nothing polls). Returns the stop function. See `AppStream.hostPresence`.
+   * Calls `changed(host)` when the server reports a change in the machine's infraternal agent connection (online, last seen) (pushed to the page; nothing polls). Returns the stop function. See `AppStream.hostChanged`.
    */
-  presence?: (changed: (online: boolean) => void) => () => void;
+  presence?: (changed: (host: { online: boolean; seen?: number | undefined }) => void) => () => void;
   /** The listed app's real icon, once it is fetched (a `blob:` URL); the pill keeps its glyph until then. */
   icon?: Promise<string | undefined>;
   /** The machine's window shape (width / height) as listed: the window takes it before the stream starts. */
@@ -144,7 +143,7 @@ export class AppBinding implements SessionBinding {
     body.append(this.root);
     const unwatch = this.o.watch?.(() => this.rewordPermission());
     if (unwatch) this.removers.push(unwatch);
-    const unpresence = this.o.presence?.((online) => this.stream.hostPresence(online));
+    const unpresence = this.o.presence?.((host) => this.stream.hostChanged(host));
     if (unpresence) this.removers.push(unpresence);
     this.paintPillIcon();
     this.wireInput();

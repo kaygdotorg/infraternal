@@ -582,11 +582,11 @@ test("a machine that comes back with no picture ends the session and offers Reco
     f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
     expect(f.stream.current.kind).toBe("live");
     // Dropping and healthy presence arm nothing: only the return of a machine that was seen offline does.
-    f.stream.hostPresence(true);
+    f.stream.hostChanged({ online: true });
     expect(f.stream.current.kind).toBe("live");
-    f.stream.hostPresence(false);
+    f.stream.hostChanged({ online: false });
     expect(f.stream.current.kind).toBe("reconnecting");
-    f.stream.hostPresence(true);
+    f.stream.hostChanged({ online: true });
     expect(f.handlers.size).toBe(1);
     expect(f.closed).toEqual([1]);
     await new Promise<void>(resolve => setTimeout(resolve, 60));
@@ -603,8 +603,8 @@ test("a machine that comes back and still serves the session returns to live wit
   const f = await fixture(false, () => undefined, 40);
   try {
     f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
-    f.stream.hostPresence(false);
-    f.stream.hostPresence(true);
+    f.stream.hostChanged({ online: false });
+    f.stream.hostChanged({ online: true });
     await Promise.resolve();
     f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
     await new Promise<void>(resolve => setTimeout(resolve, 80));
@@ -617,12 +617,64 @@ test("the server's own Close during recovery wins and no later timer overwrites 
   const f = await fixture(false, () => undefined, 20);
   try {
     f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
-    f.stream.hostPresence(false);
-    f.stream.hostPresence(true);
+    f.stream.hostChanged({ online: false });
+    f.stream.hostChanged({ online: true });
     await Promise.resolve();
     const viewer = [...f.handlers.values()][0]!;
     viewer.onFrame({ type: "Close", code: 4411, reason: "console user changed" }, new Uint8Array(), 0);
     await new Promise<void>(resolve => setTimeout(resolve, 60));
     expect(f.stream.current).toEqual({ kind: "closed", why: "console-user-changed" });
+  } finally { f.stream.dispose(); }
+});
+
+/** J1824: a restart fast enough that the host list never showed "offline" still ends the session (the last-seen stamp moved). */
+test("a fast restart that skips the offline snapshot still ends a silent session", async () => {
+  const f = await fixture(false, () => undefined, 20);
+  try {
+    f.stream.hostChanged({ online: true, seen: 100 });
+    f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
+    expect(f.stream.current.kind).toBe("live");
+    f.stream.hostChanged({ online: true, seen: 100 });
+    expect(f.stream.current.kind).toBe("live");
+    f.stream.hostChanged({ online: true, seen: 205 });
+    expect(f.stream.current.kind).toBe("reconnecting");
+    await new Promise<void>(resolve => setTimeout(resolve, 60));
+    expect(f.stream.current).toEqual({ kind: "closed", why: "session-lost" });
+  } finally { f.stream.dispose(); }
+});
+
+/** J1824: hiding and showing the window during recovery must not lose the wait, and a hidden window arms nothing. */
+test("hide and show during recovery still ends the session after the wait that starts at the new attach", async () => {
+  const f = await fixture(false, () => undefined, 40);
+  try {
+    f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
+    f.stream.hostChanged({ online: false });
+    f.stream.hostChanged({ online: true });
+    await Promise.resolve();
+    f.stream.setVisible(false);
+    await new Promise<void>(resolve => setTimeout(resolve, 80));
+    expect(f.stream.current.kind).not.toBe("closed");
+    f.stream.setVisible(true);
+    await Promise.resolve();
+    await new Promise<void>(resolve => setTimeout(resolve, 80));
+    expect(f.stream.current).toEqual({ kind: "closed", why: "session-lost" });
+  } finally { f.stream.dispose(); }
+});
+
+/** J1824: showing a window while the host is still offline arms no wait: nothing can answer yet. */
+test("showing a window while the machine is still offline waits for the machine, not a timer", async () => {
+  const f = await fixture(false, () => undefined, 20);
+  try {
+    f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
+    f.stream.setVisible(false);
+    f.stream.hostChanged({ online: false });
+    f.stream.setVisible(true);
+    await Promise.resolve();
+    await new Promise<void>(resolve => setTimeout(resolve, 60));
+    expect(f.stream.current.kind).not.toBe("closed");
+    f.stream.hostChanged({ online: true });
+    await Promise.resolve();
+    await new Promise<void>(resolve => setTimeout(resolve, 60));
+    expect(f.stream.current).toEqual({ kind: "closed", why: "session-lost" });
   } finally { f.stream.dispose(); }
 });

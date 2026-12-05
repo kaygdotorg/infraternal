@@ -46,16 +46,17 @@ const ASK_TIMEOUT_MS = 8000;
 export const canStream = (host: HostEntry): boolean => host.id !== "embedded" && host.os === "apple" && host.online !== false;
 
 /**
- * Tells `changed` when machine `hostId` goes offline or comes back, as the server reports it through the host list (pushed on
- * the page's own connection: this adds no request and no timer). It fires only when the answer differs from the last one it
- * saw, and not at all while the host list does not carry the machine. Returns the stop function.
+ * Tells `changed` what the host list says about machine `hostId` each time its connection facts change: whether its agent is
+ * online and its last-seen stamp (which moves when the agent connects again, even if the offline snapshot was skipped by a fast
+ * restart). Pushed on the page's own connection: no request, no timer. Fires only when one of the two differs from the last
+ * one seen, and not while the host list does not carry the machine. Returns the stop function.
  */
-export function hostPresence(sessions: { hosts(): HostEntry[]; onChange(listener: () => void): () => void }, hostId: string, changed: (online: boolean) => void): () => void {
-  const read = (): boolean | undefined => sessions.hosts().find((h) => h.id === hostId)?.online;
+export function hostPresence(sessions: { hosts(): HostEntry[]; onChange(listener: () => void): () => void }, hostId: string, changed: (host: { online: boolean; seen?: number | undefined }) => void): () => void {
+  const read = (): { online: boolean; seen: number | undefined } | undefined => { const h = sessions.hosts().find((x) => x.id === hostId); return h && { online: h.online !== false, seen: h.lastSeen }; };
   let last = read();
   return sessions.onChange(() => {
     const now = read();
-    if (now === undefined || now === last) return;
+    if (!now || (last && now.online === last.online && now.seen === last.seen)) return;
     last = now;
     changed(now);
   });
