@@ -97,12 +97,14 @@ infraternal-link = { workspace = true, optional = true }
 sha2.workspace = true
 
 [dev-dependencies]
-ring.workspace = true
 infraternal-test-support.workspace = true
 # The owner-run D379 checker snapshots live WAL data with SQLite's backup API.
 rusqlite = { workspace = true, features = ["backup"] }
 # A real mutual-TLS relay behind the HTTPS proxy fixture.
 infraternal-plugin-relay = { path = "../plugins/relay", version = "0.1.0", features = ["test-support"] }
+# A second P-256 implementation signs test requests, so the server's OpenSSL
+# verifier is checked against the encoding the client core produces (#580).
+ring.workspace = true
 # The iPhone's link client, with a software P-256 key in place of the Secure
 # Enclave, joins and links against the real server in tests (#580, L3).
 infraternal-link = { workspace = true, features = ["quic", "join", "test-support"] }

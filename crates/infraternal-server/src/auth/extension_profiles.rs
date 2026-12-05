@@ -16,9 +16,9 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
-/// Cap one-use approvals across all sessions on this server.
+/// Cap one-use approvals across all sessions of one account.
 const MAX_APPROVALS: usize = 64;
-/// Cap linked browser profiles across all sessions on this server.
+/// Cap linked browser profiles across all sessions of one account.
 const MAX_PROFILES: usize = 64;
 /// Leave only a short window to redeem a browser approval.
 const APPROVAL_SECONDS: i64 = 60;
@@ -199,14 +199,21 @@ async fn approve(
     let key = public_key(&body)?;
     PublicKey::from_bytes(&key).map_err(|_| StatusCode::BAD_REQUEST)?;
     let ticket = crypto::random();
+    let ticket_hash = crypto::hash(&ticket);
     {
         let mut grants = auth.extension_profiles.grants();
         grants.approvals.retain(|_, grant| grant.expires > time);
-        if grants.approvals.len() == MAX_APPROVALS {
+        if grants
+            .approvals
+            .values()
+            .filter(|grant| grant.session.user == session.user)
+            .nth(MAX_APPROVALS - 1)
+            .is_some()
+        {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
         grants.approvals.insert(
-            crypto::hash(&ticket),
+            ticket_hash.clone(),
             Approval {
                 session: session.clone(),
                 key,
@@ -215,7 +222,14 @@ async fn approve(
         );
     }
     // If logout committed before insertion, the database check also refuses the ticket.
-    session_expiry(&auth, &session, now(&auth)?).await?;
+    let live = async { session_expiry(&auth, &session, now(&auth)?).await }.await;
+    if let Err(status) = live {
+        auth.extension_profiles
+            .grants()
+            .approvals
+            .remove(&ticket_hash);
+        return Err(status);
+    }
     Ok(Json(json!({ "ticket": ticket })))
 }
 
@@ -299,7 +313,13 @@ async fn redeem(
         return Ok(Json(json!({ "id": id })));
     }
     grants.profiles.retain(|_, profile| profile.expires > time);
-    if grants.profiles.len() == MAX_PROFILES {
+    if grants
+        .profiles
+        .values()
+        .filter(|profile| profile.session.user == approved.session.user)
+        .nth(MAX_PROFILES - 1)
+        .is_some()
+    {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     let id = crypto::random();
@@ -523,6 +543,34 @@ mod tests {
         (auth, token, web, observer)
     }
 
+    /// Sign the exact transcript the extension sends to redeem an approval.
+    fn signed(key: &SecretKey, ticket: &str, signed_body: &str) -> HeaderMap {
+        let transcript = serde_json::to_vec(&[
+            BROWSER_EXTENSION_CONTEXT,
+            ORIGIN,
+            "redeem",
+            ticket,
+            signed_body,
+        ])
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Infraternal-Extension {ticket}").parse().unwrap(),
+        );
+        headers.insert(
+            "x-infraternal-proof",
+            B64.encode(
+                key.sign(BROWSER_EXTENSION_CONTEXT, &transcript)
+                    .unwrap()
+                    .as_bytes(),
+            )
+            .parse()
+            .unwrap(),
+        );
+        headers
+    }
+
     /// Prove that a valid ticket redeems once and session changes remove its authority.
     #[tokio::test]
     async fn profile_proof_is_one_use_and_sign_out_revokes_pending_and_active_profiles() {
@@ -530,32 +578,7 @@ mod tests {
         let app = crate::runtime::test_auth_admission_router(auth.clone());
         let key = SecretKey::generate().unwrap();
         let body = enrollment_body(&key);
-        let signed = |ticket: &str, signed_body: &str| {
-            let transcript = serde_json::to_vec(&[
-                BROWSER_EXTENSION_CONTEXT,
-                ORIGIN,
-                "redeem",
-                ticket,
-                signed_body,
-            ])
-            .unwrap();
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                header::AUTHORIZATION,
-                format!("Infraternal-Extension {ticket}").parse().unwrap(),
-            );
-            headers.insert(
-                "x-infraternal-proof",
-                B64.encode(
-                    key.sign(BROWSER_EXTENSION_CONTEXT, &transcript)
-                        .unwrap()
-                        .as_bytes(),
-                )
-                .parse()
-                .unwrap(),
-            );
-            headers
-        };
+        let signed = |ticket: &str, body: &str| signed(&key, ticket, body);
 
         let mut cross_site = web.clone();
         cross_site.insert(
@@ -652,6 +675,91 @@ mod tests {
         assert_eq!(
             post(&app, "status", &observer, &active_body).await.status(),
             StatusCode::NOT_FOUND
+        );
+    }
+
+    /// One account can fill its own limits without using another account's slots.
+    #[tokio::test]
+    async fn profile_limits_are_scoped_to_the_approving_account() {
+        let (auth, _, web, _) = fixture().await;
+        let app = crate::runtime::test_auth_admission_router(auth.clone());
+        let key = SecretKey::generate().unwrap();
+        let body = enrollment_body(&key);
+        let another = WebSession {
+            user: "another".to_owned(),
+            hash: "other-session".to_owned(),
+        };
+        {
+            let mut grants = auth.extension_profiles.grants();
+            for index in 0..MAX_APPROVALS {
+                grants.approvals.insert(
+                    format!("other-approval-{index}"),
+                    Approval {
+                        session: another.clone(),
+                        key: key.public_key().to_bytes(),
+                        expires: NOW + 60,
+                    },
+                );
+            }
+            for index in 0..MAX_PROFILES {
+                grants.profiles.insert(
+                    format!("other-profile-{index}"),
+                    Profile {
+                        session: another.clone(),
+                        key: key.public_key().to_bytes(),
+                        expires: NOW + 60,
+                    },
+                );
+            }
+        }
+        let ticket = field(post(&app, "approve", &web, &body).await, "ticket").await;
+        let id = field(
+            post(&app, "redeem", &signed(&key, &ticket, &body), &body).await,
+            "id",
+        )
+        .await;
+
+        let next_key = SecretKey::generate().unwrap();
+        let next_body = enrollment_body(&next_key);
+        let next_ticket = field(post(&app, "approve", &web, &next_body).await, "ticket").await;
+        {
+            let mut grants = auth.extension_profiles.grants();
+            let owner = grants.profiles[&id].session.clone();
+            for index in 1..MAX_PROFILES {
+                grants.profiles.insert(
+                    format!("owner-profile-{index}"),
+                    Profile {
+                        session: owner.clone(),
+                        key: key.public_key().to_bytes(),
+                        expires: NOW + 60,
+                    },
+                );
+            }
+            for index in 1..MAX_APPROVALS {
+                grants.approvals.insert(
+                    format!("owner-approval-{index}"),
+                    Approval {
+                        session: owner.clone(),
+                        key: key.public_key().to_bytes(),
+                        expires: NOW + 60,
+                    },
+                );
+            }
+        }
+        assert_eq!(
+            post(&app, "approve", &web, &next_body).await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            post(
+                &app,
+                "redeem",
+                &signed(&next_key, &next_ticket, &next_body),
+                &next_body
+            )
+            .await
+            .status(),
+            StatusCode::TOO_MANY_REQUESTS
         );
     }
 
