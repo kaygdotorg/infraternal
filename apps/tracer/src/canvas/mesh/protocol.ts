@@ -60,6 +60,47 @@ export interface WireNode {
   restoreSafe?: boolean;
   /** A phone or tablet: it joins the mesh but never runs the infraternal agent, so it has no terminal (#580). */
   device?: boolean;
+  /** Outside reachability of the node's own listeners (#705): absent when none is checked. */
+  ingress?: WireIngress[];
+}
+
+/** What an outside machine saw at one of a node's own listeners (#705, J1856). */
+export interface WireIngress {
+  /** `https` is the server's HTTPS port; `mesh` the node's mesh port. */
+  listener: "https" | "mesh";
+  protocol: "tcp" | "udp";
+  port: number;
+  /** The public address and port that was checked, when known. */
+  address: string | undefined;
+  state: "checking" | "reachable" | "blocked" | "refused" | "not_checked";
+  /** Why it was not checked (`no_outside_machine`, `kernel_engine`, ...), only for `not_checked`. */
+  reason: string | undefined;
+  /** The node id of the machine that sent the probe, when one was chosen. */
+  source: number | undefined;
+}
+
+/** The `status.state` values the server sends for an ingress result; any other value drops the entry. */
+const INGRESS_STATES: readonly WireIngress["state"][] = ["checking", "reachable", "blocked", "refused", "not_checked"];
+
+/** Reads the node's `ingress` list, keeping only well-formed entries (at most one per listener). */
+function parseIngress(v: unknown): WireIngress[] | undefined {
+  if (!Array.isArray(v) || v.length > 4) return undefined;
+  const out: WireIngress[] = [];
+  for (const entry of v) {
+    if (!isObject(entry) || !isObject(entry.status)) continue;
+    const listener = entry.listener, protocol = entry.protocol, state = entry.status.state;
+    if ((listener !== "https" && listener !== "mesh") || (protocol !== "tcp" && protocol !== "udp")) continue;
+    if (typeof state !== "string" || !INGRESS_STATES.includes(state as WireIngress["state"])) continue;
+    if (!count(entry.port) || entry.port > 65_535 || out.some((kept) => kept.listener === listener)) continue;
+    out.push({
+      listener, protocol, port: entry.port,
+      address: optText(entry.address),
+      state: state as WireIngress["state"],
+      reason: optText(entry.status.reason),
+      source: count(entry.source) ? entry.source : undefined,
+    });
+  }
+  return out.length ? out : undefined;
 }
 export interface WireGrant {
   /** The arrow's stable id, as a string. */
@@ -149,6 +190,7 @@ function parseNode(v: unknown): WireNode | undefined {
   const os = typeof v.os === "string" && PLATFORMS.includes(v.os) ? (v.os as HostPlatform) : undefined;
   const path = v.path === "direct" || v.path === "relay" ? v.path : undefined;
   const restoreSafe = typeof v.restore_safe === "boolean" ? v.restore_safe : undefined;
+  const ingress = parseIngress(v.ingress);
   return {
     id: core.id,
     name: core.host,
@@ -161,6 +203,7 @@ function parseNode(v: unknown): WireNode | undefined {
     via: optText(v.via),
     ...(restoreSafe === undefined ? {} : { restoreSafe }),
     ...(v.device === true ? { device: true } : {}),
+    ...(ingress ? { ingress } : {}),
   };
 }
 

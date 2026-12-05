@@ -306,6 +306,16 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   // Positions the person pinned in the Mesh graph come back from the canvas document (D180).
   const savedMesh = saved?.views.find((v) => v.id === "mesh");
   const mesh = createLazyMeshApi({ transport: connectionTransport(connection), pins: savedMesh?.layout.type === "graph" ? savedMesh.layout.pinned : {} });
+  // Listeners an outside machine could not reach become Inbox lines (#705); they ride on the mesh list, so no extra read.
+  // The source is its own chunk, loaded when the browser is idle, like the other Inbox sources above.
+  let stopIngressInbox: (() => void) | undefined;
+  let ingressInboxDisposed = false;
+  whenIdle(() => {
+    void onDemand(() => import("./mesh/ingress-inbox.on-demand")).then((module) => {
+      if (!ingressInboxDisposed) stopIngressInbox = module.createIngressInbox(core, mesh);
+    }).catch(() => undefined);
+  }, 1000);
+  const disposeIngressInbox = (): void => { ingressInboxDisposed = true; stopIngressInbox?.(); };
   // A saved layout with a group needs the grouped module before its views are built (D212). Any other canvas starts the
   // fetch in createCanvas and does not wait for it.
   if (saved && docHasGroups(saved)) await loadGroups();
@@ -540,6 +550,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
       addHost.dispose(); docs.dispose();
       canvas.dispose();
       appWindows.dispose();
+      disposeIngressInbox();
       mesh.dispose();
       inventory.dispose();
       sessions.dispose();
