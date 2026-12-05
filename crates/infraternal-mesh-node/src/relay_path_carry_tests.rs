@@ -682,6 +682,7 @@ async fn many_peers_fixture(
         list_revision: watch::channel(0).0,
         proved_revision: Mutex::new(None),
         proved_relays: RwLock::default(),
+        unreachable: std::sync::Mutex::default(),
         stage_traffic: connection::StageTraffic::default(),
         slot_changed: tokio::sync::Notify::new(),
         usage_changed: tokio::sync::watch::channel(()).0,
@@ -1279,4 +1280,27 @@ async fn measure_idle_relay_wakes() {
         measure(down, "quic-down", 0),
         measure(tcp, "tcp", idle)
     );
+}
+
+/// A newly listed address that failed is skipped only under the list that named it, and
+/// it comes back when the old address fails too (#705 J1825 F2).
+#[tokio::test]
+async fn failed_replacement_address_is_skipped_until_the_list_changes() {
+    let (shared, live, _relay, _endpoint, _, _) = many_peers_fixture(0).await;
+    let current = live.target.spec.clone();
+    let old = current.address.unwrap();
+    let new = SocketAddr::from((old.ip(), old.port().wrapping_add(1)));
+    *write(&shared.desired) = vec![RelaySpec {
+        address: Some(new),
+        ..current.clone()
+    }];
+    shared.list_revision.send_replace(1);
+    assert_eq!(rotation::newer_address(&shared, &current), Some(new));
+    rotation::mark_unreachable(&shared, 1, &current.name, new);
+    assert_eq!(rotation::newer_address(&shared, &current), None);
+    rotation::forget_unreachable(&shared, &current.name);
+    assert_eq!(rotation::newer_address(&shared, &current), Some(new));
+    rotation::mark_unreachable(&shared, 1, &current.name, new);
+    shared.list_revision.send_replace(2);
+    assert_eq!(rotation::newer_address(&shared, &current), Some(new));
 }

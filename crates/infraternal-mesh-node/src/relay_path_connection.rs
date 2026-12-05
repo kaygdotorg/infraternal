@@ -4,13 +4,14 @@ use super::{
     BACKOFF, BACKOFF_MAX, BACKOFF_RECENT_MAX, BACKOFF_WITH_STANDBY_MAX, CONNECT,
     CONNECT_BEFORE_TCP, CONNECT_RECENT, Dialed, Event, Live, MAX_CONNECTED_RELAYS,
     MOBILE_BACKOFF_MAX, Peer, RECENT_HEALTH, RelaySpec, STALE_WINDOW, Session, SessionNotices,
-    Shared, carry, emit, inbound, live, lock, millis, read, request_everywhere, settle, slots,
-    stale, stale_backoff, watch_relay_mtu, write,
+    Shared, carry, emit, inbound, live, lock, millis, read, request_everywhere, rotation, settle,
+    slots, stale, stale_backoff, watch_relay_mtu, write,
 };
 use infraternal_plugin_relay::{client::Client, stream, wire::Notice};
 use std::{
     collections::HashMap,
-    future::pending,
+    future::{Future, pending},
+    pin::Pin,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicU8, AtomicU64, Ordering},
@@ -198,35 +199,43 @@ pub(super) async fn drive(shared: Arc<Shared>, index: usize) {
             }
             connection = dial_target(&shared, &selected, connect_deadline, try_udp) => connection,
         };
-        if let Some((
-            Connected {
-                client,
-                notices,
-                https: _registration,
-            },
-            dialed_target,
-        )) = connection
-        {
-            if matches!(client, Session::Tcp(_)) && try_udp {
-                udp_unreachable_until = Some(Instant::now() + RECENT_HEALTH);
-            }
-            let dialed = Dialed::for_target(&shared, Some(&dialed_target));
-            let replaced = async {
-                tokio::select! {
-                    () = stale(&shared, index, &mut changes, dialed) => {}
-                    _ = target.wait_for(|next| next.as_ref().is_none_or(|next| next.spec != selected.spec)) => {}
+        if let Some(mut connection) = connection {
+            // A registered replacement address is served at once, with no dial or backoff.
+            let ended = loop {
+                let (
+                    Connected {
+                        client,
+                        notices,
+                        https: _registration,
+                    },
+                    dialed_target,
+                ) = connection;
+                if matches!(client, Session::Tcp(_)) && try_udp {
+                    udp_unreachable_until = Some(Instant::now() + RECENT_HEALTH);
+                }
+                let dialed = Dialed::for_target(&shared, Some(&dialed_target));
+                let replaced = async {
+                    tokio::select! {
+                        () = stale(&shared, index, &mut changes, dialed) => {}
+                        _ = target.wait_for(|next| next.as_ref().is_none_or(|next| next.spec != selected.spec)) => {}
+                    }
+                };
+                match serve(
+                    &shared,
+                    index,
+                    client,
+                    notices,
+                    dialed_target,
+                    &mut underlay,
+                    replaced,
+                )
+                .await
+                {
+                    Ended::Rotated(next) => connection = *next,
+                    ended => break ended,
                 }
             };
-            let stale_connection = serve(
-                &shared,
-                index,
-                client,
-                notices,
-                dialed_target,
-                &mut underlay,
-                replaced,
-            )
-            .await;
+            let stale_connection = matches!(ended, Ended::Moved);
             if stale_connection {
                 udp_unreachable_until = None;
                 stale_replaces = if last_stale.is_some_and(|at| at.elapsed() < STALE_WINDOW) {
@@ -285,13 +294,18 @@ pub(super) async fn drive(shared: Arc<Shared>, index: usize) {
 
 /// A retained carrier keeps its connection. On a later redial, try the newly listed
 /// address for that same relay first, with the previous working address as fallback.
+///
+/// When the new address fails and the old one works, the new one is skipped until the list
+/// changes. When both fail, the failure may be this node's own network, so the new address
+/// is allowed again: a relay that really moved must not stay stuck on its dead old address.
 async fn dial_target(
     shared: &Shared,
     target: &slots::Target,
     deadline: Duration,
     try_udp: bool,
 ) -> Option<(Connected, slots::Target)> {
-    let next = super::rotation::newer_address(shared, &target.spec);
+    let revision = *shared.list_revision.borrow();
+    let next = rotation::newer_address(shared, &target.spec);
     if let Some(address) = next {
         let mut preferred = target.clone();
         preferred.spec.address = Some(address);
@@ -299,7 +313,13 @@ async fn dial_target(
             return Some((connection, preferred));
         }
     }
-    let connection = connect(shared, &target.spec, deadline, try_udp).await?;
+    let Some(connection) = connect(shared, &target.spec, deadline, try_udp).await else {
+        rotation::forget_unreachable(shared, &target.spec.name);
+        return None;
+    };
+    if let Some(address) = next {
+        rotation::mark_unreachable(shared, revision, &target.spec.name, address);
+    }
     Some((connection, target.clone()))
 }
 
@@ -349,24 +369,14 @@ async fn connect(
     try_udp: bool,
 ) -> Option<Connected> {
     let fallback = shared.fallback.as_ref().filter(|_| spec.websocket);
-    if try_udp
-        && let Some(address) = spec.address
-        && let Some(quic) = &shared.quic
-        && let Ok(config) = (quic.config)()
-    {
+    if try_udp {
         let deadline = if fallback.is_some() {
             deadline.min(CONNECT_BEFORE_TCP)
         } else {
             deadline
         };
-        if let Ok((client, notices)) =
-            Client::connect(&quic.endpoint, config, address, &spec.name, deadline).await
-        {
-            return Some(Connected {
-                client: Session::Quic(Box::new(client)),
-                notices: SessionNotices::Quic(notices),
-                https: None,
-            });
+        if let Some(connection) = connect_quic(shared, spec, deadline).await {
+            return Some(connection);
         }
     }
     let fallback = fallback?;
@@ -381,6 +391,39 @@ async fn connect(
         notices: SessionNotices::Tcp(notices),
         https: Some(registration),
     })
+}
+
+/// Register over QUIC at the spec's UDP address, if it has one and this node can dial QUIC.
+async fn connect_quic(shared: &Shared, spec: &RelaySpec, deadline: Duration) -> Option<Connected> {
+    let address = spec.address?;
+    let quic = shared.quic.as_ref()?;
+    let config = (quic.config)().ok()?;
+    let (client, notices) = Client::connect(&quic.endpoint, config, address, &spec.name, deadline)
+        .await
+        .ok()?;
+    Some(Connected {
+        client: Session::Quic(Box::new(client)),
+        notices: SessionNotices::Quic(notices),
+        https: None,
+    })
+}
+
+/// Dial the address the list now names for this carrier's relay while the carrier keeps
+/// serving. A failed dial marks the address unreachable until the list changes, so the
+/// stall check cannot ask for it again and the working carrier stays (#705 J1825 F2).
+async fn dial_replacement(
+    shared: &Shared,
+    current: slots::Target,
+) -> Option<(Connected, slots::Target)> {
+    let address = rotation::newer_address(shared, &current.spec)?;
+    let revision = *shared.list_revision.borrow();
+    let mut next = current;
+    next.spec.address = Some(address);
+    if let Some(connection) = connect_quic(shared, &next.spec, CONNECT).await {
+        return Some((connection, next));
+    }
+    rotation::mark_unreachable(shared, revision, &next.spec.name, address);
+    None
 }
 
 /// Apply control notices until the stream ends or its underlay is replaced.
@@ -471,8 +514,25 @@ async fn wait_for_unused_stage(mut usage: watch::Receiver<()>, current: impl Fn(
     }
 }
 
+/// Why [`serve`] stopped serving a connection.
+enum Ended {
+    /// The control stream closed, or an unused candidate parked.
+    Closed,
+    /// `replaced` or an underlay change finished under the connection.
+    Moved,
+    /// A dial to the relay's newly listed address registered. The driver serves it next,
+    /// with no new dial and no backoff.
+    Rotated(Box<(Connected, slots::Target)>),
+}
+
+/// A replacement dial running next to the live carrier.
+type ReplacementDial<'a> = Pin<Box<dyn Future<Output = Option<(Connected, slots::Target)>> + Send + 'a>>;
+
 /// Serve one relay connection until its control stream closes, watching path MTU changes too.
-/// Returns whether it ended because `replaced` or an underlay change finished under it.
+///
+/// A [`Live::rotate`] request starts one dial to the relay's newly listed address while this
+/// connection keeps serving. The relay closes this registration as soon as the new one is up,
+/// so a control stream that ends during that dial waits for the dial before giving up.
 async fn serve(
     shared: &Arc<Shared>,
     index: usize,
@@ -480,8 +540,8 @@ async fn serve(
     notices: SessionNotices,
     target: slots::Target,
     underlay: &mut Option<watch::Receiver<bool>>,
-    replaced: impl std::future::Future<Output = ()>,
-) -> bool {
+    replaced: impl Future<Output = ()>,
+) -> Ended {
     let live = Arc::new(Live::new(index, client, target));
     *write(&shared.live[index]) = Some(live.clone());
     emit(shared, Event::RelayUp { relay: index });
@@ -490,15 +550,44 @@ async fn serve(
     for peer in &peers {
         request_everywhere(shared, peer).await;
     }
-    let moved = tokio::select! {
-        biased;
-        () = underlay_changed(underlay) => true,
-        () = replaced => true,
-        () = receive_notices(shared, &live, notices) => false,
-        () = unused_stage(shared, &live) => false,
-        // Never ends by itself. As part of this future it stops with the connection, also
-        // when the driver itself is aborted.
-        () = watch_relay_mtu(shared, &live) => false,
+    let notices = receive_notices(shared, &live, notices);
+    let stage = unused_stage(shared, &live);
+    // Never ends by itself. As part of this future it stops with the connection, also
+    // when the driver itself is aborted.
+    let mtu = watch_relay_mtu(shared, &live);
+    tokio::pin!(notices, stage, mtu, replaced);
+    let mut dial: Option<ReplacementDial<'_>> = None;
+    let mut closed = false;
+    let ended = loop {
+        tokio::select! {
+            biased;
+            () = underlay_changed(underlay) => break Ended::Moved,
+            () = &mut replaced => break Ended::Moved,
+            next = async {
+                match dial.as_mut() {
+                    Some(dial) => dial.await,
+                    None => pending().await,
+                }
+            } => {
+                dial = None;
+                match next {
+                    Some(next) => break Ended::Rotated(Box::new(next)),
+                    None if closed => break Ended::Closed,
+                    None => {}
+                }
+            }
+            () = live.rotate.notified(), if dial.is_none() && !closed => {
+                dial = Some(Box::pin(dial_replacement(shared, live.target.clone())));
+            }
+            () = &mut notices, if !closed => {
+                if dial.is_none() {
+                    break Ended::Closed;
+                }
+                closed = true;
+            }
+            () = &mut stage => break Ended::Closed,
+            () = &mut mtu => break Ended::Closed,
+        }
     };
     live.client.close();
     reader.abort();
@@ -523,7 +612,7 @@ async fn serve(
         // Settling also asks the remaining live relays for any link still missing.
         settle(shared, peer).await;
     }
-    moved
+    ended
 }
 
 #[cfg(test)]

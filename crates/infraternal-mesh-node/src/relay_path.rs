@@ -518,6 +518,10 @@ struct Live {
     next_mtu_check_ms: AtomicU64,
     /// Wakes [`watch_relay_mtu`] for a size check.
     mtu_check: tokio::sync::Notify,
+    /// Asks this carrier's driver to dial the newly listed address of its relay while the
+    /// carrier keeps serving ([`AddressRotation::redial`]). The driver swaps carriers only
+    /// after the new registration is up, so a dead new address never cuts working traffic.
+    rotate: tokio::sync::Notify,
 }
 
 impl Live {
@@ -533,6 +537,7 @@ impl Live {
             awaited: AtomicBool::new(false),
             next_mtu_check_ms: AtomicU64::new(0),
             mtu_check: tokio::sync::Notify::new(),
+            rotate: tokio::sync::Notify::new(),
         }
     }
 
@@ -1447,6 +1452,9 @@ struct Shared {
     proved_revision: Mutex<Option<u64>>,
     /// The last carrier specifications committed to the restart list.
     proved_relays: RwLock<Vec<RelaySpec>>,
+    /// Newly listed relay addresses that failed a dial while the old address still worked.
+    /// They are skipped until the list changes ([`rotation::Unreachable`]).
+    unreachable: Mutex<rotation::Unreachable>,
     /// Outbound data retries dead staged carriers without an idle timer.
     stage_traffic: connection::StageTraffic,
     /// Wakes after a peer starts carrying data or releases a slot.
@@ -1889,6 +1897,7 @@ impl RelayPaths {
             list_revision: watch::channel(0).0,
             proved_revision: Mutex::new(None),
             proved_relays: RwLock::new(relays),
+            unreachable: Mutex::default(),
             stage_traffic: connection::StageTraffic::default(),
             slot_changed: tokio::sync::Notify::new(),
             usage_changed: watch::channel(()).0,

@@ -254,6 +254,7 @@ async fn stale_relay_callback_must_not_overwrite_direct_path_budget() {
         list_revision: watch::channel(0).0,
         proved_revision: Mutex::new(None),
         proved_relays: RwLock::default(),
+        unreachable: std::sync::Mutex::default(),
         stage_traffic: connection::StageTraffic::default(),
         slot_changed: tokio::sync::Notify::new(),
         usage_changed: tokio::sync::watch::channel(()).0,

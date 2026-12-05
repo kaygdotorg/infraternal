@@ -1,4 +1,11 @@
 //! Bind a traffic timeout to one relay registration and one list revision.
+//!
+//! When the list names a new address for a relay that a live carrier already uses, the
+//! carrier stays on its working address. Only outbound traffic with no reply can ask its
+//! driver to try the new address ([`AddressRotation::redial`]). The driver dials the new
+//! address next to the working carrier and swaps only once the new registration is up.
+//! If the new address does not answer, it is remembered in [`Unreachable`] and not tried
+//! again until the list changes, so one-way traffic on a healthy carrier is never cut.
 
 use super::{HostId, Live, RelayPaths, RelaySpec, Shared, live, lock, read};
 use std::{
@@ -15,14 +22,60 @@ pub struct AddressRotation {
     revision: u64,
 }
 
-/// Find a different address advertised for this same QUIC registration.
+/// Newly listed relay addresses that did not answer a dial while the old address worked.
+///
+/// The entries belong to one list revision. A newer revision ignores them, so any list
+/// change (the only event that can fix a wrong address) allows one fresh attempt.
+#[derive(Default)]
+pub(super) struct Unreachable {
+    revision: u64,
+    addresses: Vec<(String, SocketAddr)>,
+}
+
+/// Find a different address advertised for this same QUIC registration. An address that
+/// already failed under the current list does not count.
 pub(super) fn newer_address(pool: &Shared, current: &RelaySpec) -> Option<SocketAddr> {
     let old = current.address?;
-    read(&pool.desired)
+    let address = read(&pool.desired)
         .iter()
         .find(|entry| entry.name == current.name)
         .and_then(|entry| entry.address)
-        .filter(|address| *address != old)
+        .filter(|address| *address != old)?;
+    // Read after the list: a revision newer than the list snapshot only drops old entries.
+    let revision = *pool.list_revision.borrow();
+    let failed = lock(&pool.unreachable);
+    let known_dead = failed.revision == revision
+        && failed
+            .addresses
+            .iter()
+            .any(|(name, dead)| *name == current.name && *dead == address);
+    (!known_dead).then_some(address)
+}
+
+/// Remember that `address` for relay `name` failed while the list had `revision`.
+pub(super) fn mark_unreachable(pool: &Shared, revision: u64, name: &str, address: SocketAddr) {
+    let mut failed = lock(&pool.unreachable);
+    if failed.revision != revision {
+        *failed = Unreachable {
+            revision,
+            addresses: Vec::new(),
+        };
+    }
+    if !failed
+        .addresses
+        .iter()
+        .any(|(known, dead)| known == name && *dead == address)
+    {
+        failed.addresses.push((name.to_owned(), address));
+    }
+}
+
+/// Allow the new address of relay `name` again. Used when the old address fails too: then
+/// the earlier failure may have been this node's own network, not the new address.
+pub(super) fn forget_unreachable(pool: &Shared, name: &str) {
+    lock(&pool.unreachable)
+        .addresses
+        .retain(|(known, _)| known != name);
 }
 
 impl RelayPaths {
@@ -47,8 +100,9 @@ impl AddressRotation {
         Weak::ptr_eq(&self.carrier, &other.carrier)
     }
 
-    /// Stop the stalled carrier only if this pair still uses it and the list still asks
-    /// for the same replacement. Its one driver closes it before dialing again.
+    /// Ask the carrier's driver to try the replacement address, only if this pair still uses
+    /// the carrier and the list still asks for the same replacement. The carrier keeps
+    /// serving while the driver dials; it closes only after the new registration is up.
     pub fn redial(self) {
         let (Some(pool), Some(carrier)) = (self.pool.upgrade(), self.carrier.upgrade()) else {
             return;
@@ -70,7 +124,7 @@ impl AddressRotation {
                     })
         });
         if still_waiting {
-            carrier.client.close();
+            carrier.rotate.notify_one();
         }
     }
 }
