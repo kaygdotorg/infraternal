@@ -68,6 +68,8 @@ const POINTER_WHILE_MS = 600;
  * recovering, so an idle or healthy stream runs none.
  */
 const RECOVER_MS = 6000;
+/** How long the machine's inventory may take when a Close gave no reason (`diagnose`) before the window says the machine can't be reached. */
+const DIAGNOSE_MS = 8000;
 /** A shape change smaller than this (relative) is rounding, not a new shape. */
 const SHAPE_EPSILON = 0.005;
 
@@ -100,6 +102,8 @@ export interface StreamOptions {
   makeWorker?: () => Worker;
   /** Test seam: how long to wait for a first picture after the machine came back (default `RECOVER_MS`). */
   recoverMs?: number;
+  /** Test seam: how long a diagnosis may wait for the machine's inventory (default `DIAGNOSE_MS`). */
+  diagnoseMs?: number;
 }
 
 /** What `desktop.session.clock` says, reduced. All fields are optional; absent means "nothing to report". */
@@ -326,8 +330,16 @@ export class AppStream {
   private async diagnose(generation: number, error: unknown): Promise<void> {
     if (error instanceof Error && error.message === "connection lost") { this.setState({ kind: "failed", reason: "unreachable" }); return; }
     try {
-      await this.welcomed();
-      const inventory = parseInventory(await this.o.connection.call("desktop.windows", { host_id: this.o.hostId }));
+      // The inventory goes through the machine itself. One that is restarting may never answer, and the window would keep saying
+      // "live" for as long as it is asked, so the wait is bounded and a silent machine counts as unreachable.
+      let timer = 0;
+      const silent = new Promise<never>((_, reject) => { timer = window.setTimeout(() => reject(new Error("silent")), this.o.diagnoseMs ?? DIAGNOSE_MS); });
+      let reply: unknown;
+      try {
+        await this.welcomed();
+        reply = await Promise.race([this.o.connection.call("desktop.windows", { host_id: this.o.hostId }), silent]);
+      } finally { window.clearTimeout(timer); }
+      const inventory = parseInventory(reply);
       if (generation !== this.generation || this.disposed) return;
       const t = this.o.target;
       if (inventory.permissions.screenRecording === false) { this.setState({ kind: "permission", what: "Screen Recording" }); return; }
@@ -405,6 +417,9 @@ export class AppStream {
         this.releaseSurface();
         this.setState(ended === "window-closed" ? { kind: "closed" } : { kind: "closed", why: ended });
       } else {
+        // The server ended this viewer without saying why (most often it lost the machine). The picture is stale from now on, so
+        // a live window stops saying "live" at once; the diagnosis only chooses the words that replace it.
+        if (this.state.kind === "live") this.setState({ kind: "reconnecting" });
         void this.diagnose(this.generation, new Error("closed"));
       }
       return;

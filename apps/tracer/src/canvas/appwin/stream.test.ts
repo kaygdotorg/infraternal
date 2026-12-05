@@ -28,7 +28,7 @@ afterAll(() => {
 });
 
 /** Makes a reattachable stream and records frames without running the worker. */
-async function fixture(deferControl = false, onControl: (control: ControlState) => void = () => undefined, recoverMs?: number) {
+async function fixture(deferControl = false, onControl: (control: ControlState) => void = () => undefined, recoverMs?: number, hooks: { inventory?: () => Promise<Record<string, unknown>>; diagnoseMs?: number } = {}) {
   const states: string[] = [];
   const shapes: number[] = [];
   const cursors: Array<string | undefined> = [];
@@ -56,6 +56,7 @@ async function fixture(deferControl = false, onControl: (control: ControlState) 
         if (deferControl) await new Promise<void>((resolve, reject) => { controlReply = allowed => allowed ? resolve() : reject(new Error("refused")); });
         controller = Number(input.stream_id); return {};
       }
+      if (action === "desktop.windows" && hooks.inventory) return hooks.inventory();
       if (action === "desktop.session.clock" || action === "desktop.session.status") return new Promise(resolve => { clockReply = resolve; });
       return {};
     },
@@ -65,7 +66,7 @@ async function fixture(deferControl = false, onControl: (control: ControlState) 
   };
   const stream = new AppStream({ connection, hostId: "host", target: { type: "screen", displayId: 1 }, coarse: false,
     events: { state(state) { states.push(state.kind); }, control: onControl, picture() {}, surface() {}, shape(aspect) { shapes.push(aspect); }, cursor(shape) { cursors.push(shape?.id); } },
-    makeWorker: () => worker as unknown as Worker, ...(recoverMs === undefined ? {} : { recoverMs }) });
+    makeWorker: () => worker as unknown as Worker, ...(recoverMs === undefined ? {} : { recoverMs }), ...(hooks.diagnoseMs === undefined ? {} : { diagnoseMs: hooks.diagnoseMs }) });
   await stream.open({ width: 800, height: 600, density: 1 });
   stream.setVisible(true);
   await Promise.resolve();
@@ -660,5 +661,32 @@ test("showing a window while the machine is still offline waits for the machine,
     await Promise.resolve();
     await new Promise<void>(resolve => setTimeout(resolve, 60));
     expect(f.stream.current).toEqual({ kind: "closed", why: "session-lost" });
+  } finally { f.stream.dispose(); }
+});
+
+/**
+ * A Close with no end reason (the server lost the machine and ended this viewer) must not leave a live window saying "live" while
+ * the machine's inventory is awaited: a restarting machine may never answer it (J1807, Chromium stayed live for 35 s). The window
+ * stops saying "live" at once, and a silent machine ends as unreachable with a Try again card.
+ */
+test("a Close without a reason leaves live at once, and a silent machine ends as unreachable", async () => {
+  const f = await fixture(false, () => undefined, undefined, { inventory: () => new Promise<Record<string, unknown>>(() => undefined), diagnoseMs: 30 });
+  try {
+    f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
+    expect(f.stream.current.kind).toBe("live");
+    f.handlers.get(1)!.onFrame({ type: "Close", code: 4404, reason: "viewer ended" }, new Uint8Array(), 0);
+    expect(f.stream.current.kind).toBe("reconnecting");
+    await new Promise<void>((resolve) => setTimeout(resolve, 80));
+    expect(f.stream.current).toEqual({ kind: "failed", reason: "unreachable" });
+    expect(describe(f.stream.current, { app: "Figma", machine: "studio-mac", screen: true }).card?.action).toEqual({ label: "Try again", id: "retry" });
+  } finally { f.stream.dispose(); }
+});
+
+test("a Close without a reason from a machine that answers still names the cause", async () => {
+  const f = await fixture(false, () => undefined, undefined, { inventory: async () => ({ windows: [], screens: [], permissions: {} }), diagnoseMs: 30 });
+  try {
+    f.handlers.get(1)!.onFrame({ type: "Close", code: 4404, reason: "viewer ended" }, new Uint8Array(), 0);
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    expect(f.stream.current.kind).toBe("closed");
   } finally { f.stream.dispose(); }
 });
