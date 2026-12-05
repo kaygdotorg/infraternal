@@ -43,8 +43,8 @@ type Mode = "online" | "lie-fi" | "down";
 class ShellServer {
   private mode: Mode = "online";
   private tcp: Server | undefined;
-  /** Connections held open in lie-fi mode; destroyed when the mode changes or the test ends. */
-  private readonly held = new Set<Socket>();
+  /** Every open connection, answered or held; all are destroyed when the mode changes or the test ends. */
+  private readonly open = new Set<Socket>();
   private readonly http = createServer((request, response) => { void this.answer(request, response); });
 
   /** Opens the port in `mode`. */
@@ -56,14 +56,14 @@ class ShellServer {
    */
   async switch(mode: Mode): Promise<void> {
     this.mode = mode;
-    for (const socket of this.held) socket.destroy();
-    this.held.clear();
-    this.http.closeAllConnections();
+    this.dropConnections();
     if (mode === "down") { await this.close(); return; }
     if (this.tcp) return;
     const tcp = createTcpServer((socket) => {
-      if (this.mode === "lie-fi") { this.held.add(socket); socket.on("close", () => this.held.delete(socket)); return; }
-      this.http.emit("connection", socket);
+      this.open.add(socket);
+      socket.on("close", () => this.open.delete(socket));
+      // Lie-fi: keep the connection and never write a byte.
+      if (this.mode !== "lie-fi") this.http.emit("connection", socket);
     });
     await new Promise<void>((done, fail) => { tcp.once("error", fail); tcp.listen(port, "127.0.0.1", () => done()); });
     this.tcp = tcp;
@@ -71,12 +71,16 @@ class ShellServer {
 
   /** Closes the port and every connection on it. */
   async close(): Promise<void> {
-    for (const socket of this.held) socket.destroy();
-    this.held.clear();
-    this.http.closeAllConnections();
+    this.dropConnections();
     const tcp = this.tcp;
     this.tcp = undefined;
     if (tcp) await new Promise<void>((done) => tcp.close(() => done()));
+  }
+
+  /** Destroys every open connection, so the next request opens a new one and meets the current mode. */
+  private dropConnections(): void {
+    for (const socket of this.open) socket.destroy();
+    this.open.clear();
   }
 
   /** Serves the build, a signed-out session and a set-up server. */
