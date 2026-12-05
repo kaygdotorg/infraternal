@@ -88,6 +88,9 @@ export function createCapsuleTabs(
   };
   const select = (id: string, instant = false): void => {
     if (id !== "" && !tabs.some((tab) => tab.id === id)) return;
+    // Already showing it: the capsule is placed and the resize observer keeps it so. Measuring again would force a
+    // layout for nothing (the shell re-selects the current tab on every navigation).
+    if (id === selected) return;
     selected = id;
     render(instant);
   };
