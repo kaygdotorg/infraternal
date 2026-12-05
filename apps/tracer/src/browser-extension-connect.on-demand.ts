@@ -37,7 +37,7 @@ export interface ConnectDeps {
   /** One operation on the extension (`tab.ts`). */
   bridge(request: ProfileRequest): Promise<unknown>;
   /** The page's own `fetch`; same-origin, with the session cookie. */
-  fetch: typeof fetch;
+  fetch(input: string, init: RequestInit): Promise<Response>;
   /** Asks for the passkey tap in place and returns when the fresh sign-in is in use. */
   confirm(): Promise<void>;
   storage: Pick<Storage, "getItem" | "setItem" | "removeItem">;

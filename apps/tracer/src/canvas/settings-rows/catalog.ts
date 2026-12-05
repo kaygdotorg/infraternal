@@ -95,7 +95,7 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
     { id: "admin-window", title: "Admin Window", admin: true, docs: { page: "reference/keys", heading: "browser-admin-window" }, settings: ["admin-window"], rowCard: true },
     { id: "recovery", title: "Recovery", docs: { page: "reference/keys", heading: "recovery-words" }, panel: "account", only: ["Recovery key"] },
     { id: "apps", title: "Apps", docs: { page: "reference/keys", heading: "keys-last" }, settings: ["app-key"], rowCard: true },
-    { id: "browser-extension", title: "Browser Extension", docs: { page: "you/browser-extension" }, browserExtension: true },
+    { id: "browser-extension", title: "Browser Extension", browserExtension: true },
     { id: "devices", title: "Devices", docs: { page: "reference/keys", heading: "browser-session-length" }, panel: "devices", settings: ["browser-session"], rowCard: true },
   ] },
   { id: "people", title: "People", icon: "people", admin: true, groups: [

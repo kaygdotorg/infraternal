@@ -70,6 +70,14 @@ async function openWindow(page: Page) {
   await page.locator('#palette-results [data-action="canvas:settings:you.browser-extension"]').click();
   const window = page.locator('[data-window-id="s-you-browser-extension"]');
   await expect(window).toBeVisible({ timeout: 10_000 });
+  // Opening a window flies the camera to it: wait until the window stops moving before anything is pressed.
+  let last = "";
+  await expect.poll(async () => {
+    const now = JSON.stringify(await window.boundingBox());
+    const still = now === last;
+    last = now;
+    return still;
+  }, { timeout: 10_000, intervals: [150] }).toBe(true);
   return window;
 }
 
@@ -88,6 +96,8 @@ test("Connect this browser with the real unpacked extension, inside and after th
   const evidence = tracerEvidencePath("extension-connect");
   try {
     const page = context.pages()[0] ?? await context.newPage();
+    page.on("console", (message) => { if (message.type() === "error" || message.type() === "warning") console.log(`page ${message.type()}: ${message.text().slice(0, 300)}`); });
+    page.on("response", (response) => { if (response.url().includes("/browser-extension/")) console.log(`${response.status()} ${response.url()}`); });
     const cdp = await context.newCDPSession(page);
     await cdp.send("WebAuthn.enable");
     const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf: true } });

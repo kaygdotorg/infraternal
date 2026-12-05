@@ -43,13 +43,13 @@ function page(script: { local?: { id?: string; paused?: boolean } | "unavailable
       if (request.type === "redeem") return script.redeem ?? { id: "p".repeat(43) };
       return {};
     },
-    fetch: (async (url: RequestInfo | URL) => {
+    fetch: (async (url: string) => {
       const action = String(url).split("/").pop()!;
       calls.push(`fetch:${action}`);
       if (action === "approve") { const status = approve.shift() ?? 200; return new Response(status === 200 ? JSON.stringify({ ticket: "t".repeat(43) }) : "{}", { status }); }
       if (action === "status") return new Response("{}", { status: script.status ?? 200 });
       return new Response(null, { status: script.revoke ?? 204 });
-    }) as typeof fetch,
+    }),
     async confirm() { calls.push("confirm"); if (script.confirmFails) throw new Error("cancelled"); },
     storage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => { store.set(k, v); }, removeItem: (k) => { store.delete(k); } },
     now: () => Date.UTC(2026, 11, 5),
