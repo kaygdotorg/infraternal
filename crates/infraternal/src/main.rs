@@ -2227,6 +2227,12 @@ struct SetupTokenOutput<'a> {
     token: &'a str,
 }
 
+/// Runs `infraternal server setup-token`: reads the one-time owner token from the
+/// server's local setup socket and prints it (or JSON with `--json`).
+///
+/// The data folder comes from `--data`, else from an installed system service, else `./data`.
+/// Running it again replaces the old token. When the folder is not readable it prints one
+/// `sudo` command line to run instead.
 #[cfg(feature = "plugin-server")]
 fn run_setup_token(matches: &ArgMatches, json_output: bool) -> ExitCode {
     let data_dir = server_data_directory(
