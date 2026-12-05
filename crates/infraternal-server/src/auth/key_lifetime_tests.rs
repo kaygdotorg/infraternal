@@ -105,12 +105,14 @@ async fn a_requested_lifetime_stays_between_one_hour_and_the_owner_policy() {
     }
 }
 
+/// Renewal stays within the lifetime approved for an API key.
 #[tokio::test]
 async fn renewal_never_carries_a_key_past_its_approved_lifetime() {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let key = approve(&f, Some(7_200)).await;
     let key_hash = hash(&key);
+    let id = fixture_key_id(&f.auth, &key_hash).await;
     // Used after an hour: J90 renews, but only up to the approved end.
     f.auth.set_test_http_time(NOW + 3_700);
     assert!(f.auth.api_authorize(&key, "status:read").await.is_ok());
@@ -120,15 +122,23 @@ async fn renewal_never_carries_a_key_past_its_approved_lifetime() {
         .await
         .unwrap();
     assert_eq!(expires_at, NOW + 7_200);
-    // Past the approved end the key is refused and tombstoned, though the owner policy is 30 days.
+    // Past the approved end the key is refused, though the owner policy is 30 days.
     f.auth.set_test_http_time(NOW + 7_200);
     assert!(f.auth.api_authorize(&key, "status:read").await.is_err());
-    let dead: bool = sqlx::query_scalar("SELECT dead FROM api_keys WHERE token_hash=?")
-        .bind(&key_hash)
-        .fetch_one(&f.auth.pool)
-        .await
-        .unwrap();
-    assert!(dead);
+    let ended: (String, String, i64) =
+        sqlx::query_as("SELECT reason,ended_by,expires_at FROM api_key_ended WHERE id=?")
+            .bind(&id)
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert_eq!(ended, ("expired".into(), "system".into(), NOW + 7_200));
+    let verifier_remains: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_keys WHERE token_hash=?)")
+            .bind(&key_hash)
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert!(!verifier_remains);
 }
 
 /// J154 P3-1: keys issued before D333 had no absolute end, so sliding renewal kept them alive

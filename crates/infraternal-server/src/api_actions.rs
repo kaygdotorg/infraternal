@@ -324,13 +324,11 @@ impl ActionGuard {
         action_id: &'static str,
     ) -> Result<AdmittedKey, StatusCode> {
         let ChargedKey { key, ended } = self.charge_token(token, action_id).await?;
-        if let Some(dead) = ended {
+        if ended.is_some() {
             let now =
                 crate::runtime::unix_seconds().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            if !dead {
-                // J90 tombstones a key whose stored expiry passed; the refusal is the point.
-                let _ = self.auth.api_authorize_key_hash(&key.key_id, "").await;
-            }
+            // Expired keys and legacy revoked rows both move to secret-free history on refusal.
+            let _ = self.auth.api_authorize_key_hash(&key.key_id, "").await;
             self.audit_denied(&key.key_id, &key.person_id, action_id, now)
                 .await;
             return Err(StatusCode::FORBIDDEN);
@@ -524,9 +522,9 @@ impl ActionGuard {
             .admit(now, KEY_CALLS_PER_WINDOW)
     }
 
-    /// Write this key's one `denied` row for the current window; later refusals in the same
-    /// window are counted by the limiter only. Scope denials and revoked or expired keys keep
-    /// their owner attribution.
+    /// Write one `denied` row for a stored key in the current window. The first expiry or
+    /// revocation refusal keeps owner attribution; later bearer uses are unknown after its verifier
+    /// has moved out of the key table.
     async fn audit_denied(&self, key_id: &str, person_id: &str, action_id: &str, now: i64) {
         let first = self
             .limits

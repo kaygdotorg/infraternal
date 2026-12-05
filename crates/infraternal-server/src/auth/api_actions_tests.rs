@@ -1,9 +1,9 @@
-//! Verifies API-key action attribution survives expiry and revocation boundaries.
+//! Verifies API-key action authorization and audit behavior at expiry and revocation boundaries.
 use super::*;
 
-/// A refused use still names the revoked key in the protected audit.
+/// Revocation keeps list metadata but removes the bearer verifier used for later action audits.
 #[tokio::test]
-async fn revoked_api_key_action_retains_its_key_and_person_audit_attribution() {
+async fn revoked_api_key_action_keeps_history_but_cannot_reuse_its_verifier() {
     let f = fixture().await;
     let token = "fixture-api-key-never-print";
     let token_hash = hash(token);
@@ -16,8 +16,13 @@ async fn revoked_api_key_action_retains_its_key_and_person_audit_attribution() {
         .await
         .unwrap();
 
-    revoke_fixture_key(&f.auth, &f.session, &token_hash, NOW).await;
-    assert_eq!(f.auth.api_list(&f.session, NOW).await.unwrap(), json!([]));
+    let id = fixture_key_id(&f.auth, &token_hash).await;
+    revoke_fixture_key(&f.auth, &f.session, &id, NOW).await;
+    let listed = f.auth.api_list(&f.session, NOW).await.unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["id"], id);
+    assert_eq!(listed[0]["state"], "ended");
+    assert_eq!(listed[0]["reason"], "revoked");
     let guard = crate::api_actions::ActionGuard::new(f.auth.clone(), f.auth.pool.clone());
     assert!(
         guard
@@ -25,24 +30,23 @@ async fn revoked_api_key_action_retains_its_key_and_person_audit_attribution() {
             .await
             .is_err()
     );
-
-    let row: (String, String, String, String) = sqlx::query_as(
-        "SELECT key_id,person_id,action_id,state FROM api_action_audit ORDER BY id DESC LIMIT 1",
-    )
-    .fetch_one(&f.auth.pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        row,
-        (
-            token_hash,
-            f.user,
-            "server.status".to_owned(),
-            "denied".to_owned()
-        )
-    );
+    let verifier_remains: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_keys WHERE token_hash=?)")
+            .bind(&token_hash)
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert!(!verifier_remains);
+    let action_audit_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM api_action_audit WHERE key_id=?")
+            .bind(&token_hash)
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert_eq!(action_audit_rows, 0);
 }
 
+/// Unknown bearers have no person to audit; stored keys keep a denied-action receipt.
 #[tokio::test]
 async fn missing_expired_revoked_and_out_of_scope_keys_fail_without_disclosing_tokens() {
     use axum::http::StatusCode;
@@ -107,7 +111,15 @@ async fn missing_expired_revoked_and_out_of_scope_keys_fail_without_disclosing_t
             .fetch_all(&f.auth.pool)
             .await
             .unwrap();
-    assert_eq!(rows.len(), 3, "unknown credentials have no person to audit");
+    let action_states = rows
+        .iter()
+        .map(|(_, _, action, state)| (action.as_str(), state.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows.len(),
+        3,
+        "unknown credentials have no person to audit; stored-key denials were {action_states:?}"
+    );
     assert_eq!(
         rows.iter()
             .map(|(_, _, action, state)| (action.as_str(), state.as_str()))
@@ -393,13 +405,22 @@ async fn revocation_stamps_the_key_end_of_life() {
         .execute(&f.auth.pool)
         .await
         .unwrap();
-    revoke_fixture_key(&f.auth, &f.session, &token_hash, NOW).await;
-    let expires_at: i64 = sqlx::query_scalar("SELECT expires_at FROM api_keys WHERE token_hash=?")
-        .bind(&token_hash)
-        .fetch_one(&f.auth.pool)
-        .await
-        .unwrap();
-    assert_eq!(expires_at, NOW);
+    let id = fixture_key_id(&f.auth, &token_hash).await;
+    revoke_fixture_key(&f.auth, &f.session, &id, NOW).await;
+    let ended: (String, String, i64) =
+        sqlx::query_as("SELECT reason,ended_by,ended_at FROM api_key_ended WHERE id=?")
+            .bind(&id)
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert_eq!(ended, ("revoked".into(), f.user, NOW));
+    let verifier_remains: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_keys WHERE token_hash=?)")
+            .bind(&token_hash)
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert!(!verifier_remains);
 }
 
 #[tokio::test]
@@ -453,8 +474,9 @@ async fn revoking_a_key_wakes_its_owner_streams() {
         .execute(&f.auth.pool)
         .await
         .unwrap();
+    let id = fixture_key_id(&f.auth, &token_hash).await;
     let events = f.auth.revocation_events(&f.user);
-    revoke_fixture_key(&f.auth, &f.session, &token_hash, NOW).await;
+    revoke_fixture_key(&f.auth, &f.session, &id, NOW).await;
     assert!(
         events.has_changed().unwrap(),
         "revocation published no event"

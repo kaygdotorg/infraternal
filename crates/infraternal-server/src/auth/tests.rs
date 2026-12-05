@@ -322,6 +322,15 @@ async fn revoke_fixture_key(auth: &Auth, session: &str, id: &str, now: i64) {
     assert_eq!(result["revoked"], true);
 }
 
+/// Read a fixture key's public ID while its verifier row still exists.
+async fn fixture_key_id(auth: &Auth, verifier: &str) -> String {
+    sqlx::query_scalar("SELECT id FROM api_keys WHERE token_hash=?")
+        .bind(verifier)
+        .fetch_one(&auth.pool)
+        .await
+        .unwrap()
+}
+
 /// Fixture shortcut: give `token`'s session an unspent tap made at `now` for `action` (D336).
 /// `action_tap_tests` runs the real ceremony that binds a tap; tests about something else use
 /// this, as they set `fresh` directly elsewhere.
@@ -915,7 +924,8 @@ async fn sessions_slide_but_fresh_tap_does_not_and_device_keys_are_scoped() {
             .await
             .is_err()
     );
-    revoke_fixture_key(&f.auth, &f.session, &hash(&key), NOW + 1).await;
+    let id = fixture_key_id(&f.auth, &hash(&key)).await;
+    revoke_fixture_key(&f.auth, &f.session, &id, NOW + 1).await;
     assert!(f.auth.api_authorize(&key, "hosts:read").await.is_err());
     assert!(
         f.auth

@@ -266,13 +266,13 @@ async fn recent_revocation_survives_pruning_of_the_original_expiry() {
         NOW + 3600,
     )
     .await;
-    sqlx::query("UPDATE api_keys SET expires_at=? WHERE id=?")
+    revoke_fixture_key(&f.auth, &f.session, &id, NOW).await;
+    sqlx::query("UPDATE api_key_ended SET expires_at=? WHERE id=?")
         .bind(NOW - 91 * 86_400)
         .bind(&id)
         .execute(&f.auth.pool)
         .await
         .unwrap();
-    revoke_fixture_key(&f.auth, &f.session, &id, NOW).await;
     crate::api_actions::prune_audit(&f.auth.pool, NOW + 1)
         .await
         .unwrap();

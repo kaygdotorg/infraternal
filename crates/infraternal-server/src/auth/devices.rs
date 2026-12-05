@@ -1029,7 +1029,7 @@ impl Auth {
     }
 
     /// Validate a previously hashed key for one action without recovering its bearer value.
-    /// Sliding expiry, policy clamping and dead-key tombstones still go through the J90 transaction.
+    /// Sliding expiry, policy clamping and ended-key archival still go through the J90 transaction.
     pub(crate) async fn api_authorize_key_hash(
         &self,
         token_hash: &str,
@@ -1064,7 +1064,7 @@ impl Auth {
     }
 
     /// Recheck a key by its one-way id inside an existing writer transaction.
-    /// The caller commits even when this returns `None`, preserving expiry tombstones.
+    /// The caller commits even when this returns `None`, preserving end metadata and the key clock.
     pub(crate) async fn api_authorize_key_hash_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
