@@ -1724,6 +1724,7 @@ pub(crate) async fn terminal_sessions_snapshot(
     Ok(event)
 }
 
+/// Write one host event to its viewer and advance that viewer's cursors.
 async fn handle_terminal_output<K>(
     state: &WebSocketState,
     user_id: &str,
@@ -3476,6 +3477,7 @@ async fn session_is_live(state: &WebSocketState, user_id: &str, token: &str) -> 
     authority_read(state, user_id, token).await == AuthorityRead::Live
 }
 
+/// A browser's attachment to one terminal, including its routing and cursors.
 struct ClientAttachment {
     handle: AttachmentHandle,
     /// The live input queue. Withdrawal drops it and cancels queued work while

@@ -129,6 +129,31 @@ impl Cut {
         .unwrap();
     }
 
+    /// Submit a browser terminal frame through the ordinary socket handler.
+    async fn input(&mut self, stream: u32, frame: &Frame<'_>) {
+        let mut sink = recording_sink(self.sent.clone());
+        let mut wire = Vec::new();
+        encode_muxed_frame_into(stream, frame, &mut wire).unwrap();
+        let (output, _events) = mpsc::channel(8);
+        handle_client_frame(
+            Bytes::from(wire),
+            &self.state,
+            &self.user,
+            "",
+            false,
+            &mut PluginCalls::new(),
+            &[0; 16],
+            false,
+            &mut self.attachments,
+            &mut self.ended,
+            &output,
+            &mut sink,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+    }
+
     /// The close codes written to the socket so far.
     fn closes(&self) -> Vec<u16> {
         self.sent
@@ -173,6 +198,18 @@ async fn a_failed_closed_row_read_stops_only_the_withdrawn_stream() {
         socket.attachments[&3].input.is_some(),
         "the sibling still takes input"
     );
+    socket
+        .input(
+            1,
+            &Frame::Input {
+                in_seq: 0,
+                bytes: b"input",
+            },
+        )
+        .await;
+    socket.input(1, &Frame::Credit { bytes: 64 }).await;
+    assert_eq!(socket.attachments[&1].input_sent_end, 0);
+    assert_eq!(socket.attachments[&1].credit, 8);
     socket.output(1).await;
     assert!(
         socket.sent.lock().unwrap().is_empty(),
