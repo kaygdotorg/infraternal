@@ -973,8 +973,8 @@ mod tests {
     }
 
     /// Build a one-use fixture without replacing the actual keeper's signature or SQLite code.
-    async fn fixture(offline_seconds: Option<u32>) -> Fixture {
-        signed_fixture(offline_seconds, None, Some(1)).await
+    fn fixture(offline_seconds: Option<u32>) -> impl Future<Output = Fixture> {
+        signed_fixture(offline_seconds, None, Some(1))
     }
 
     /// Build a real signed policy with the expiry and use limits selected by the test.
