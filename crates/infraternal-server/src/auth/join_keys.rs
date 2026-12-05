@@ -64,7 +64,7 @@ pub(super) struct CreateJoinKey {
     pub(super) key_id: String,
     /// Settings the administrator approved.
     pub(super) settings: JoinKeySettings,
-    /// The already admin-signed IssueSetupPolicy proposal, in canonical base64url.
+    /// The already admin-signed `IssueSetupPolicy` proposal, in canonical base64url.
     pub(super) proposal: String,
 }
 
@@ -854,7 +854,7 @@ mod tests {
     /// The keeper's signed binding protects the reviewed settings even after creation.
     #[tokio::test]
     async fn a_mismatched_settings_projection_cannot_spend_a_use() {
-        let f = fixture().await;
+        let f = Box::pin(fixture()).await;
         let key_id = hash(&f.bearer);
         let original: String =
             sqlx::query_scalar("SELECT settings FROM api_join_policies WHERE key_id=?")
@@ -892,7 +892,7 @@ mod tests {
     /// Retrying the winner is idempotent and the other machine cannot spend the last use.
     #[tokio::test]
     async fn two_machines_race_for_the_last_use() {
-        let f = fixture().await;
+        let f = Box::pin(fixture()).await;
         let source = "127.0.0.1".parse().unwrap();
         let first = machine(&f, 31);
         let second = machine(&f, 32);
@@ -930,7 +930,7 @@ mod tests {
     /// The real HTTP adapter uses the bearer and trusted peer without an approval or browser cookie.
     #[tokio::test]
     async fn signed_claim_uses_the_machine_join_route() {
-        let f = fixture().await;
+        let f = Box::pin(fixture()).await;
         let router = crate::runtime::test_auth_admission_router(f.auth.clone());
         let request = Request::post("/auth/machine-join")
             .header(

@@ -170,7 +170,8 @@ mod tests {
         assert!(decoded.pin == pin);
         assert!(decoded.pin.matches_origin(origin));
         assert!(!decoded.pin.matches_origin("https://test.example"));
-        assert!(*decoded.into_secret() == [3; 32]);
+        let secret_matches = *decoded.into_secret() == [3; 32];
+        assert!(secret_matches, "the fixture secret changed");
         let mut corrupt = encoded.as_bytes().to_vec();
         corrupt[10] = if corrupt[10] == b'A' { b'B' } else { b'A' };
         assert!(SetupKey::parse(std::str::from_utf8(&corrupt).unwrap()).is_none());
