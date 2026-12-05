@@ -1086,9 +1086,7 @@ impl Node {
         };
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
         if let Some(pending) = dns {
-            node.restoring_dns = pending.old;
-            node.pending_dns_handoff = Some(dns::PendingDnsHandoff);
-            node.dns_host.recover(pending.resolver, pending.reuse);
+            node.recover_dns_handoff(pending);
         }
         // Both links outlive their process (D332). A live one is this installation's only under
         // its engine's ownership proof; otherwise it is another node's, and so is the shared
@@ -4009,19 +4007,8 @@ impl Node {
             }
             #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
             {
-                self.restore_dns_alias(&dns_records)?;
-                next_dns = if dns_alias.is_some()
-                    && self
-                        .config
-                        .as_ref()
-                        .is_none_or(|old| old.addresses.ipv4 != config.addresses.ipv4)
-                {
-                    Some(crate::dns::Resolver::bind_snapshot_for_node(
-                        dns_records.clone().without_addresses(&retired_dns),
-                    )?)
-                } else {
-                    self.prepare_dns_resolver(config.addresses.ipv4)?
-                };
+                next_dns =
+                    self.stage_dns_listener(&dns_records, &config, dns_alias, &retired_dns)?;
             }
             let (ifindex, previous_mtu, requested_mtu) = mesh_mtu;
             // Keep the larger interface until per-peer route metrics are installed. The shared

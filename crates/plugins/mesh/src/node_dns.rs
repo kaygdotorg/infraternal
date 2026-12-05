@@ -183,6 +183,42 @@ impl Node {
             .transpose()
     }
 
+    /// Restores a journaled DNS switch found at startup: the old alias to reopen, the
+    /// pending confirmation, and the backend and reuse proof that owned the host route.
+    pub(super) fn recover_dns_handoff(&mut self, pending: crate::node_state::DnsHandoff) {
+        self.restoring_dns = pending.old;
+        self.pending_dns_handoff = Some(PendingDnsHandoff);
+        self.dns_host.recover(pending.resolver, pending.reuse);
+    }
+
+    /// Reopens a journaled old alias, then opens the listener an apply will publish on.
+    ///
+    /// When the local IPv4 address moves and the old one stays as an alias, the new
+    /// listener starts with the candidate names minus the addresses losing their owner,
+    /// so no queued reply can name them. Otherwise a listener is bound only for a new
+    /// address, and starts empty.
+    pub(super) fn stage_dns_listener(
+        &mut self,
+        records: &Records,
+        config: &Config,
+        alias: Option<crate::policy::model::Addresses>,
+        retired: &std::collections::BTreeSet<std::net::IpAddr>,
+    ) -> io::Result<Option<crate::dns::Resolver>> {
+        self.restore_dns_alias(records)?;
+        if alias.is_some()
+            && self
+                .config
+                .as_ref()
+                .is_none_or(|old| old.addresses.ipv4 != config.addresses.ipv4)
+        {
+            return crate::dns::Resolver::bind_snapshot_for_node(
+                records.clone().without_addresses(retired),
+            )
+            .map(Some);
+        }
+        self.prepare_dns_resolver(config.addresses.ipv4)
+    }
+
     /// Selects an unclaimed alias independently of whether the host resolver is reachable.
     pub(super) fn dns_alias_for_apply(
         &self,
