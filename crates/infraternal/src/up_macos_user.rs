@@ -403,7 +403,8 @@ pub(crate) async fn run(
         io::stderr().is_terminal(),
         json_output,
     );
-    let (fingerprint, short_key) = enroll_and_start(
+    // Keep the enrollment's TLS state out of the CLI command's own future.
+    let enrollment = enroll_and_start(
         &mut install,
         &server,
         &origin,
@@ -420,8 +421,8 @@ pub(crate) async fn run(
         },
         || {},
         cancelled,
-    )
-    .await?;
+    );
+    let (fingerprint, short_key) = Box::pin(enrollment).await?;
     // The live receipt now owns the managed cache and same-account helper.
     // Until commit, rollback only owns the resources created by this attempt.
     install.committed = true;
