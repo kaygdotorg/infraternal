@@ -9,13 +9,14 @@
 //! [`check_change`] on a proposal before it countersigns.
 
 use crate::error::RosterError;
-use crate::ids::Digest;
+use crate::ids::{Digest, InstallationId};
 use crate::limits;
 use crate::object::{
-    Delta, Operation, SetupClaimOp, contexts, possession_context, possession_statement, verify_with,
+    Delta, OfflineSetupRemoval, Operation, SetupClaimOp, contexts, possession_context,
+    possession_statement, verify_with,
 };
 use crate::record::{MachineRecord, Retirement, Role};
-use crate::state::{PolicyState, RosterState};
+use crate::state::{OfflineAdmission, PolicyState, RosterState};
 
 /// Verify everything about `delta` except the keeper countersignature.
 ///
@@ -111,14 +112,7 @@ fn check_operation(
 ) -> Result<(), RosterError> {
     match op {
         Operation::AddMachine(record) => check_new_machine(state, record),
-        Operation::RemoveMachine(id) => {
-            // Never refused for room: adds keep room for every removal, so a
-            // stolen machine can always be removed (#763 F8).
-            if !state.machines.contains_key(id) {
-                return Err(RosterError::Refused("machine is not in the roster"));
-            }
-            Ok(())
-        }
+        Operation::RemoveMachine(id) => check_machine_retirement(state, id),
         Operation::AddAdmin(record) => {
             if state.admins.contains_key(&record.admin_id)
                 || state.retired_admins.contains(&record.admin_id)
@@ -183,6 +177,12 @@ fn check_operation(
             if policy.not_after <= policy.not_before {
                 return Err(RosterError::Refused("setup policy window is empty"));
             }
+            if policy
+                .offline_seconds
+                .is_some_and(|window| !limits::setup_offline_window(window.get()))
+            {
+                return Err(RosterError::Refused("invalid setup offline window"));
+            }
             Ok(())
         }
         Operation::RevokeSetupPolicy(id) => {
@@ -192,7 +192,41 @@ fn check_operation(
             Ok(())
         }
         Operation::ClaimSetupUse(claim) => check_claim(state, claim),
+        Operation::RemoveOfflineSetupMachine(removal) => check_offline_removal(state, removal),
     }
+}
+
+/// Check that the machine is live. Admissions already reserve room for retirement.
+fn check_machine_retirement(state: &RosterState, id: &InstallationId) -> Result<(), RosterError> {
+    if !state.machines.contains_key(id) {
+        return Err(RosterError::Refused("machine is not in the roster"));
+    }
+    Ok(())
+}
+
+/// Verify the permission and time bounds in the keeper's signed removal record.
+fn check_offline_removal(
+    state: &RosterState,
+    removal: &OfflineSetupRemoval,
+) -> Result<(), RosterError> {
+    check_machine_retirement(state, &removal.installation_id)?;
+    let admission = state
+        .offline_admissions
+        .get(&removal.installation_id)
+        .filter(|admission| admission.policy_id == removal.policy_id)
+        .ok_or(RosterError::Refused(
+            "machine has no offline removal permission under this policy",
+        ))?;
+    if removal.offline_since < admission.admitted_at
+        || removal.removed_at < state.last_accepted_at
+        || removal
+            .offline_since
+            .checked_add(u64::from(admission.offline_seconds.get()))
+            .is_none_or(|deadline| deadline > removal.removed_at)
+    {
+        return Err(RosterError::Refused("setup offline window has not elapsed"));
+    }
+    Ok(())
 }
 
 /// Refuse removing the last administrator keys in a normal change. Room
@@ -381,9 +415,23 @@ pub(crate) fn commit_change(state: &mut RosterState, delta: &Delta, digest: Dige
         Operation::ClaimSetupUse(claim) => {
             if let Some(entry) = state.policies.get_mut(&claim.policy_id) {
                 entry.uses = claim.use_number;
+                if let Some(offline_seconds) = entry.policy.offline_seconds {
+                    state.offline_admissions.insert(
+                        claim.record.installation_id,
+                        OfflineAdmission {
+                            policy_id: claim.policy_id,
+                            admitted_at: claim.accepted_at,
+                            offline_seconds,
+                        },
+                    );
+                }
             }
             state.last_accepted_at = claim.accepted_at;
             state.insert_machine(claim.record.clone());
+        }
+        Operation::RemoveOfflineSetupMachine(removal) => {
+            retire_machine(state, &removal.installation_id);
+            state.last_accepted_at = removal.removed_at;
         }
     }
     state.generation = delta.header.generation;
@@ -391,8 +439,9 @@ pub(crate) fn commit_change(state: &mut RosterState, delta: &Delta, digest: Dige
 }
 
 /// Move a machine to the retired set with its keys.
-fn retire_machine(state: &mut RosterState, id: &crate::ids::InstallationId) {
+fn retire_machine(state: &mut RosterState, id: &InstallationId) {
     if let Some(record) = state.machines.remove(id) {
+        state.offline_admissions.remove(id);
         let half = record.identity_key.ed25519_half();
         let rho = record.identity_key.mldsa_rho();
         state.by_identity.remove(&half);

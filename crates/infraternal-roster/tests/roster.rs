@@ -367,6 +367,7 @@ fn policy(
         allowed_modes: 0b11,
         tags,
         settings_digest: [3; 32],
+        offline_seconds: None,
         secret_commitment: commit(&policy_id, &secret).0,
     }
 }

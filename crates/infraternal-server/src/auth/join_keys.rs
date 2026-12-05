@@ -194,6 +194,7 @@ fn validate_policy(
         || policy.allowed_modes != modes
         || policy.tags != tags
         || policy.settings_digest != settings_digest
+        || policy.offline_seconds.map(std::num::NonZeroU32::get) != settings.offline_seconds
     {
         return Err(Error::Denied);
     }
@@ -404,8 +405,7 @@ impl Auth {
             return Err(Error::Denied);
         }
         request.settings.validate(now)?;
-        // Ephemeral removal needs a scoped roster operation. Refuse it until
-        // the operation is available, so a selected policy cannot silently become permanent.
+        // Enable ephemeral draft creation only when roster presence can drive removal.
         if request.settings.offline_seconds.is_some() {
             return Err(Error::RemoteUnavailable);
         }
@@ -801,6 +801,7 @@ mod tests {
             allowed_modes: InstallMode::System.mask_bit(),
             tags: vec![],
             settings_digest: settings_binding(&hash(&bearer), &policy, &settings, &[]).unwrap(),
+            offline_seconds: None,
             secret_commitment: commit(&policy, &SetupSecret::from_bytes(secret)).0,
         };
         let proposal = propose(

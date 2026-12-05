@@ -60,9 +60,11 @@
 //! The keeper is a library in slice 1: the server will open it once a
 //! genesis exists. It runs no timer and no background task.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::fsutil::{create_private_dir, private_file, sync_dir, write_atomic};
 use std::sync::Arc;
@@ -74,10 +76,10 @@ use crate::apply::{check_change, check_order};
 use crate::build::RoleKey;
 use crate::error::RosterError;
 use crate::gossip::HeadTuple;
-use crate::ids::{DelegationId, Digest, PolicyId, RequestId};
+use crate::ids::{DelegationId, Digest, InstallationId, PolicyId, RequestId};
 use crate::object::{
-    Delta, GenesisPin, Header, ObjectType, Operation, RawSignature, SetupClaimOp, claim_statement,
-    contexts, verify_with,
+    Delta, GenesisPin, Header, ObjectType, OfflineSetupRemoval, Operation, RawSignature,
+    SetupClaimOp, claim_statement, contexts, verify_with,
 };
 use crate::record::MachineRecord;
 use crate::setup::SetupSecret;
@@ -86,13 +88,18 @@ use crate::verify::{Offer, Verifier};
 
 /// Schema version of the keeper database. There are no migrations (owner,
 /// 2026-12-02): a different version is refused.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
-/// The keeper's source of trustworthy wall time.
+/// The keeper's source of trustworthy wall time and uninterrupted elapsed time.
 pub trait TrustedClock {
     /// Current Unix time in seconds, or `None` when the time is not
     /// trustworthy (for example after a reboot without a time source).
     fn now(&self) -> Option<u64>;
+
+    /// Monotonic time used for offline intervals. Wall clock jumps cannot shorten an interval.
+    fn monotonic_now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 /// Whether the keeper may write.
@@ -258,6 +265,16 @@ pub struct Keeper {
     continuity: Continuity,
     /// Open `keeper.lock`, holding the exclusive lock until drop.
     _lock: File,
+    /// Offline observations live only until restart or authenticated reconnection.
+    offline: HashMap<InstallationId, OfflineObservation>,
+}
+
+/// One observation from the server's trusted roster link lifecycle.
+struct OfflineObservation {
+    /// Wall time for the signed audit record.
+    since: u64,
+    /// Earliest monotonic time at which removal may be attempted.
+    deadline: Instant,
 }
 
 impl Keeper {
@@ -301,6 +318,7 @@ impl Keeper {
             verifier,
             continuity: Continuity::Proven,
             _lock: lock,
+            offline: HashMap::new(),
         };
         keeper.write_continuity()?;
         Ok(keeper)
@@ -351,6 +369,7 @@ impl Keeper {
             verifier,
             continuity: Continuity::Proven,
             _lock: lock,
+            offline: HashMap::new(),
         };
         keeper.continuity = keeper.check_continuity()?;
         Ok(keeper)
@@ -390,8 +409,10 @@ impl Keeper {
     /// database or file error.
     pub fn order(&mut self, proposal: &[u8]) -> Result<Receipt, KeeperError> {
         let mut delta = Delta::from_bytes(proposal).map_err(RosterError::from)?;
-        if matches!(delta.op, Operation::ClaimSetupUse(_)) {
-            return Err(RosterError::Refused("setup claims use claim_setup_use").into());
+        if !delta.op.needs_admin() {
+            return Err(
+                RosterError::Refused("setup changes require their scoped keeper method").into(),
+            );
         }
         if delta.keeper_sig.is_some() {
             return Err(RosterError::Refused("proposal is already ordered").into());
@@ -405,6 +426,139 @@ impl Keeper {
             return Err(KeeperError::Conflict { head: self.head() });
         }
         check_change(&self.verifier.view(), &delta, &digest)?;
+        self.commit(&mut delta, digest, None)
+    }
+
+    /// Begin an offline window after the last verified link and watched terminal close.
+    /// A repeated close leaves an existing observation in place.
+    ///
+    /// # Errors
+    ///
+    /// The clock is untrusted or has moved behind the machine's admission.
+    pub fn observe_setup_offline(
+        &mut self,
+        installation: InstallationId,
+        clock: &dyn TrustedClock,
+    ) -> Result<(), KeeperError> {
+        let view = self.view();
+        let Some(admission) = view.offline_admissions.get(&installation) else {
+            return Ok(());
+        };
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.offline.entry(installation) {
+            let since = clock.now().ok_or(KeeperError::ClockUntrusted)?;
+            if since < admission.admitted_at {
+                return Err(KeeperError::ClockWentBack);
+            }
+            let window = Duration::from_secs(u64::from(admission.offline_seconds.get()));
+            let deadline = clock
+                .monotonic_now()
+                .checked_add(window)
+                .ok_or(KeeperError::ClockUntrusted)?;
+            entry.insert(OfflineObservation { since, deadline });
+        }
+        Ok(())
+    }
+
+    /// Cancel removal when a verified link opens or a terminal counts as online.
+    pub fn observe_setup_online(&mut self, installation: InstallationId) {
+        self.offline.remove(&installation);
+    }
+
+    /// Begin full offline windows once the server starts tracking roster links after a restart.
+    ///
+    /// # Errors
+    ///
+    /// The clock cannot establish a new offline window.
+    pub fn begin_setup_presence(&mut self, clock: &dyn TrustedClock) -> Result<(), KeeperError> {
+        let view = self.view();
+        for id in view.offline_admissions.keys() {
+            self.observe_setup_offline(*id, clock)?;
+        }
+        Ok(())
+    }
+
+    /// The next wakeup for the server, or none when every ephemeral machine is online.
+    #[must_use]
+    pub fn next_setup_removal(&self) -> Option<(Instant, PolicyId, InstallationId)> {
+        let view = self.view();
+        self.offline
+            .iter()
+            .filter_map(|(id, offline)| {
+                let admission = view.offline_admissions.get(id)?;
+                Some((offline.deadline, admission.policy_id, *id))
+            })
+            .min()
+    }
+
+    /// Order the offline removal and return its durable audit receipt.
+    /// Exact repeats return the same receipt for the server's Inbox projection.
+    ///
+    /// # Errors
+    ///
+    /// The installation is outside this policy, is online, or has been offline too briefly.
+    /// Clock, continuity, database and file errors can also refuse the write.
+    pub fn remove_offline_setup_machine(
+        &mut self,
+        policy_id: PolicyId,
+        installation_id: InstallationId,
+        clock: &dyn TrustedClock,
+    ) -> Result<Receipt, KeeperError> {
+        let committed: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT generation FROM setup_removals WHERE installation_id=?1 AND policy_id=?2",
+                params![installation_id.0.as_slice(), policy_id.0.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(generation) = committed {
+            return self
+                .receipt_by_generation(generation)?
+                .ok_or(KeeperError::Key("setup removal row without its change"));
+        }
+        self.check_writable()?;
+        let view = self.view();
+        if view
+            .offline_admissions
+            .get(&installation_id)
+            .is_none_or(|admission| admission.policy_id != policy_id)
+        {
+            return Err(RosterError::Refused(
+                "machine has no offline removal permission under this policy",
+            )
+            .into());
+        }
+        let offline = self
+            .offline
+            .get(&installation_id)
+            .filter(|observation| clock.monotonic_now() >= observation.deadline)
+            .ok_or(RosterError::Refused("setup offline window has not elapsed"))?;
+        let now = clock.now().ok_or(KeeperError::ClockUntrusted)?;
+        if now < self.time_high_water()? || now < view.last_accepted_at() {
+            return Err(KeeperError::ClockWentBack);
+        }
+        let mut delta = Delta {
+            header: Header {
+                deployment: view.deployment(),
+                generation: view.generation().saturating_add(1),
+                parent: view.head(),
+                object_type: ObjectType::Delta,
+            },
+            op: Operation::RemoveOfflineSetupMachine(OfflineSetupRemoval {
+                policy_id,
+                installation_id,
+                offline_since: offline.since,
+                removed_at: now,
+            }),
+            admin_id: None,
+            keeper_id: self.key.delegation_id,
+            subject_sig: None,
+            admin_sig: None,
+            keeper_sig: None,
+        };
+        let digest = delta.digest();
+        check_change(&view, &delta, &digest)?;
+        drop(view);
         self.commit(&mut delta, digest, None)
     }
 
@@ -496,7 +650,7 @@ impl Keeper {
         self.commit(
             &mut delta,
             digest,
-            Some(&(claim.policy_id, claim.request_id, record_bytes, now)),
+            Some(&(claim.policy_id, claim.request_id, record_bytes)),
         )
     }
 
@@ -679,7 +833,7 @@ impl Keeper {
         &mut self,
         delta: &mut Delta,
         digest: Digest,
-        claim: Option<&(PolicyId, RequestId, Vec<u8>, u64)>,
+        claim: Option<&(PolicyId, RequestId, Vec<u8>)>,
     ) -> Result<Receipt, KeeperError> {
         delta.keeper_sig = Some(
             self.key
@@ -695,7 +849,19 @@ impl Keeper {
             "INSERT INTO changes (generation, digest, bytes) VALUES (?1, ?2, ?3)",
             params![generation, &digest.0[..], &bytes],
         )?;
-        if let Some((policy_id, request_id, record, now)) = claim {
+        if let Some((policy_id, request_id, record)) = claim {}
+        if let Operation::RemoveOfflineSetupMachine(removal) = &delta.op {
+            tx.execute(
+                "INSERT INTO setup_removals (installation_id, policy_id, generation) VALUES (?1, ?2, ?3)",
+                params![removal.installation_id.0.as_slice(), removal.policy_id.0.as_slice(), generation],
+            )?;
+        }
+        let time = match &delta.op {
+            Operation::ClaimSetupUse(claim) => Some(claim.accepted_at),
+            Operation::RemoveOfflineSetupMachine(removal) => Some(removal.removed_at),
+            _ => None,
+        };
+        if let Some(now) = time {
             tx.execute(
                 "INSERT INTO claims (policy_id, request_id, record, generation) VALUES (?1, ?2, ?3, ?4)",
                 params![&policy_id.0[..], &request_id.0[..], record, generation],
@@ -712,6 +878,13 @@ impl Keeper {
             // than serve a head the database and memory disagree on.
             self.halt("committed change did not apply")?;
             return Err(KeeperError::Halted("committed change did not apply"));
+        }
+        match &delta.op {
+            Operation::RemoveMachine(id) => self.observe_setup_online(*id),
+            Operation::RemoveOfflineSetupMachine(removal) => {
+                self.observe_setup_online(removal.installation_id)
+            }
+            _ => {}
         }
         self.write_continuity()?;
         Ok(Receipt {
@@ -892,7 +1065,8 @@ fn open_db(dir: &Path) -> Result<Connection, KeeperError> {
                  CREATE TABLE meta (name TEXT PRIMARY KEY, value BLOB NOT NULL) STRICT;
                  CREATE TABLE changes (generation INTEGER PRIMARY KEY, digest BLOB NOT NULL UNIQUE, bytes BLOB NOT NULL) STRICT;
                  CREATE TABLE claims (policy_id BLOB NOT NULL, request_id BLOB NOT NULL, record BLOB NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY (policy_id, request_id)) STRICT;
-                 PRAGMA user_version = 1;
+                 CREATE TABLE setup_removals (installation_id BLOB PRIMARY KEY, policy_id BLOB NOT NULL, generation INTEGER NOT NULL UNIQUE) STRICT;
+                 PRAGMA user_version = 2;
                  COMMIT;",
             )?;
         }

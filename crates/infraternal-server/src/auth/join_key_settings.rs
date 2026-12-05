@@ -82,7 +82,7 @@ impl JoinKeySettings {
             || self.expires_at.is_some_and(|end| end <= now)
             || self
                 .offline_seconds
-                .is_some_and(|time| !matches!(time, 600 | 3_600 | 86_400 | 604_800))
+                .is_some_and(|time| !infraternal_roster::limits::setup_offline_window(time))
             || self.tags.len() > 64
             || self.tags.iter().any(|tag| tag.is_empty() || tag.len() > 63)
             || (self.shared() && self.tags.is_empty())

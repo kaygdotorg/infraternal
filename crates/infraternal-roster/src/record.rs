@@ -379,6 +379,8 @@ pub struct SetupPolicy {
     pub tags: Vec<TagId>,
     /// SHA-256 settings digest returned by join-key review, including the public API key ID.
     pub settings_digest: [u8; 32],
+    /// Signed minimum offline interval for machines admitted by this policy.
+    pub offline_seconds: Option<std::num::NonZeroU32>,
     /// Domain-separated SHA-512 commitment to the bearer secret.
     pub secret_commitment: [u8; 64],
 }
@@ -395,6 +397,7 @@ impl SetupPolicy {
         w.u8(self.allowed_modes);
         write_tags(w, &self.tags);
         w.raw(&self.settings_digest);
+        w.u32(self.offline_seconds.map_or(0, std::num::NonZeroU32::get));
         w.raw(&self.secret_commitment);
     }
 
@@ -414,6 +417,7 @@ impl SetupPolicy {
             allowed_modes: r.u8()?,
             tags: read_tags(r)?,
             settings_digest: r.array()?,
+            offline_seconds: std::num::NonZeroU32::new(r.u32()?),
             secret_commitment: r.array()?,
         };
         if policy.allowed_kinds == 0 || policy.allowed_kinds & !0b11 != 0 {

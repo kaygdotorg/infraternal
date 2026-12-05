@@ -23,6 +23,7 @@
 //! - every count is within [`crate::limits`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use crate::codec::{Reader, Writer, check_ascending};
@@ -43,6 +44,17 @@ pub struct PolicyState {
     pub uses: u32,
 }
 
+/// The signed removal permission copied from a policy when a machine is admitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OfflineAdmission {
+    /// The policy that admitted this installation.
+    pub(crate) policy_id: PolicyId,
+    /// The earliest possible start of its offline window.
+    pub(crate) admitted_at: u64,
+    /// The uninterrupted offline interval authorized by the policy.
+    pub(crate) offline_seconds: NonZeroU32,
+}
+
 /// The verified roster at one generation.
 #[derive(Debug, Clone)]
 pub struct RosterState {
@@ -52,7 +64,7 @@ pub struct RosterState {
     pub(crate) generation: u64,
     /// Digest of that head (the genesis digest at generation 0).
     pub(crate) head: Digest,
-    /// Highest keeper acceptance time recorded by a committed setup claim.
+    /// Highest keeper time recorded by a committed setup claim or offline removal.
     pub(crate) last_accepted_at: u64,
     /// Administrator device keys.
     pub(crate) admins: BTreeMap<AdminId, AdminRecord>,
@@ -68,6 +80,8 @@ pub struct RosterState {
     pub(crate) by_wireguard: HashMap<[u8; 32], InstallationId>,
     /// Active setup policies.
     pub(crate) policies: BTreeMap<PolicyId, PolicyState>,
+    /// Removal permissions of live ephemeral machines. A policy revocation stops new uses.
+    pub(crate) offline_admissions: BTreeMap<InstallationId, OfflineAdmission>,
     /// Retired installations.
     pub(crate) retired_machines: BTreeMap<InstallationId, Retirement>,
     /// Lookup set of every retired key half: identity halves and
@@ -259,6 +273,7 @@ impl RosterState {
             by_mldsa: HashSet::new(),
             by_wireguard: HashMap::new(),
             policies: BTreeMap::new(),
+            offline_admissions: BTreeMap::new(),
             retired_machines: BTreeMap::new(),
             retired_keys: HashSet::new(),
             retired_policies: BTreeSet::new(),
@@ -301,6 +316,13 @@ impl RosterState {
             policy.policy.write(w);
             w.u32(policy.uses);
         }
+        w.u32(count32(self.offline_admissions.len()));
+        for (id, admission) in &self.offline_admissions {
+            w.raw(&id.0);
+            w.raw(&admission.policy_id.0);
+            w.u64(admission.admitted_at);
+            w.u32(admission.offline_seconds.get());
+        }
         w.u32(count32(self.retired_machines.len()));
         for retired in self.retired_machines.values() {
             retired.write(w);
@@ -329,6 +351,7 @@ impl RosterState {
             + self.delegations.len() * limits::DELEGATION_BYTES
             + self.machines.len() * (limits::MACHINE_RECORD_MIN_BYTES + 64)
             + self.policies.len() * (limits::SETUP_POLICY_MIN_BYTES + 64)
+            + self.offline_admissions.len() * limits::OFFLINE_ADMISSION_BYTES
             + self.retired_machines.len() * Retirement::BYTES
             + (self.retired_policies.len()
                 + self.retired_admins.len()
@@ -435,6 +458,35 @@ impl RosterState {
             .into_iter()
             .map(|p| (p.policy.policy_id, p))
             .collect();
+
+        let count =
+            usize::try_from(r.u32()?).map_err(|_| DecodeError::OverLimit("offline admissions"))?;
+        r.check_count(
+            count,
+            state.machines.len(),
+            limits::OFFLINE_ADMISSION_BYTES,
+            "offline admissions",
+        )?;
+        let mut previous = None;
+        for _ in 0..count {
+            let id = InstallationId(r.array()?);
+            if previous.is_some_and(|last| last >= id) {
+                return Err(DecodeError::Unsorted("offline admissions").into());
+            }
+            previous = Some(id);
+            let policy_id = PolicyId(r.array()?);
+            let admitted_at = r.u64()?;
+            let offline_seconds = NonZeroU32::new(r.u32()?)
+                .ok_or(DecodeError::InvalidValue("zero offline window"))?;
+            state.offline_admissions.insert(
+                id,
+                OfflineAdmission {
+                    policy_id,
+                    admitted_at,
+                    offline_seconds,
+                },
+            );
+        }
 
         let count = usize::try_from(r.u32()?).map_err(|_| DecodeError::OverLimit("retired"))?;
         r.check_count(
@@ -575,6 +627,19 @@ impl RosterState {
                 return Err(RosterError::Refused("setup policy over its use limit"));
             }
             crate::record::check_tags(&policy.policy.tags)?;
+        }
+        for (id, admission) in &self.offline_admissions {
+            if !self.machines.contains_key(id)
+                || admission.admitted_at > self.last_accepted_at
+                || !limits::setup_offline_window(admission.offline_seconds.get())
+            {
+                return Err(RosterError::Refused("invalid offline admission"));
+            }
+            match self.policies.get(&admission.policy_id) {
+                Some(entry) if entry.policy.offline_seconds == Some(admission.offline_seconds) => {}
+                None if self.retired_policies.contains(&admission.policy_id) => {}
+                _ => return Err(RosterError::Refused("offline admission lacks its policy")),
+            }
         }
         Ok(())
     }

@@ -8,10 +8,11 @@
 mod common;
 
 use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 use common::{Fixture, machine};
 use infraternal_roster::keeper::{Continuity, Keeper, KeeperError, SetupClaim, TrustedClock};
-use infraternal_roster::object::{RawSignature, claim_statement, contexts};
+use infraternal_roster::object::{Delta, RawSignature, claim_statement, contexts};
 use infraternal_roster::setup::{SetupSecret, commit};
 use infraternal_roster::{
     MachineRecord, Offer, Operation, PolicyId, RequestId, RosterError, SetupPolicy, TagId,
@@ -59,6 +60,18 @@ fn issue_policy(
     max_uses: u32,
     tags: Vec<TagId>,
 ) -> (PolicyId, SetupSecret) {
+    issue_policy_with_window(fx, keeper, window, max_uses, tags, None)
+}
+
+/// Commit an optional offline window as part of the signed policy.
+fn issue_policy_with_window(
+    fx: &Fixture,
+    keeper: &mut Keeper,
+    window: (u64, u64),
+    max_uses: u32,
+    tags: Vec<TagId>,
+    offline_seconds: Option<std::num::NonZeroU32>,
+) -> (PolicyId, SetupSecret) {
     let policy_id = PolicyId::random().unwrap();
     let secret = SetupSecret::generate().unwrap();
     let policy = SetupPolicy {
@@ -71,6 +84,7 @@ fn issue_policy(
         allowed_modes: 0b01,
         tags,
         settings_digest: [3; 32],
+        offline_seconds,
         secret_commitment: commit(&policy_id, &secret).0,
     };
     let proposal = propose(
@@ -82,6 +96,121 @@ fn issue_policy(
     .unwrap();
     keeper.order(&proposal.to_bytes()).unwrap();
     (policy_id, secret)
+}
+
+/// Advance wall and monotonic clocks independently, without waiting in tests.
+struct PresenceClock {
+    /// Wall time for signed removal records.
+    wall: Cell<u64>,
+    /// Monotonic time for checking how long a host was offline.
+    monotonic: Cell<Instant>,
+}
+
+impl TrustedClock for PresenceClock {
+    fn now(&self) -> Option<u64> {
+        Some(self.wall.get())
+    }
+
+    fn monotonic_now(&self) -> Instant {
+        self.monotonic.get()
+    }
+}
+
+/// A removal cannot cross policy boundaries, benefit from a wall jump, or
+/// retire a machine that reconnected. Peers can replay a valid removal.
+#[test]
+fn ephemeral_removal_stays_with_its_policy_and_continuous_offline_window() {
+    let (fx, mut keeper, dir) = keeper();
+    let start = Instant::now();
+    let clock = PresenceClock {
+        wall: Cell::new(1_000),
+        monotonic: Cell::new(start),
+    };
+    let window = std::num::NonZeroU32::new(600);
+    let (policy, secret) =
+        issue_policy_with_window(&fx, &mut keeper, (500, 1_100), 1, vec![], window);
+    let (other, other_secret) =
+        issue_policy_with_window(&fx, &mut keeper, (500, 1_100), 1, vec![], window);
+    let first = claim(&fx, policy, vec![]);
+    let second = claim(&fx, other, vec![]);
+    let first_id = first.record.installation_id;
+    let other_id = second.record.installation_id;
+    keeper.claim_setup_use(&first, &secret, &clock).unwrap();
+    keeper
+        .claim_setup_use(&second, &other_secret, &clock)
+        .unwrap();
+    keeper.observe_setup_offline(first_id, &clock).unwrap();
+    keeper.observe_setup_offline(other_id, &clock).unwrap();
+
+    clock.wall.set(1_600);
+    clock.monotonic.set(start + Duration::from_secs(599));
+    assert!(
+        keeper
+            .remove_offline_setup_machine(policy, first_id, &clock)
+            .is_err()
+    );
+    clock.monotonic.set(start + Duration::from_secs(600));
+    assert!(
+        keeper
+            .remove_offline_setup_machine(policy, other_id, &clock)
+            .is_err()
+    );
+    keeper.observe_setup_online(first_id);
+    assert!(
+        keeper
+            .remove_offline_setup_machine(policy, first_id, &clock)
+            .is_err()
+    );
+    keeper.observe_setup_offline(first_id, &clock).unwrap();
+    assert!(
+        keeper
+            .remove_offline_setup_machine(policy, first_id, &clock)
+            .is_err()
+    );
+    clock.wall.set(2_200);
+    clock.monotonic.set(start + Duration::from_secs(1_200));
+    let receipt = keeper
+        .remove_offline_setup_machine(policy, first_id, &clock)
+        .unwrap();
+    assert_eq!(keeper.view().policy(&policy).unwrap().uses, 1);
+    assert!(keeper.view().machine(&other_id).is_some());
+    assert!(keeper.view().machine(&first_id).is_none());
+    let Operation::RemoveOfflineSetupMachine(removal) =
+        Delta::from_bytes(&receipt.change).unwrap().op
+    else {
+        panic!("expected an auditable offline removal");
+    };
+    assert_eq!(
+        (removal.policy_id, removal.installation_id),
+        (policy, first_id)
+    );
+    assert_eq!((removal.offline_since, removal.removed_at), (1_600, 2_200));
+    let mut peer = fx.verifier();
+    for bytes in keeper.changes_after(0).unwrap() {
+        assert_eq!(peer.offer(&bytes).unwrap(), Offer::Applied);
+    }
+    assert!(peer.view().machine(&first_id).is_none());
+    assert!(peer.view().machine(&other_id).is_some());
+    drop(keeper);
+    let mut keeper = Keeper::open(dir.path().join("k")).unwrap();
+    assert_eq!(
+        keeper
+            .remove_offline_setup_machine(policy, first_id, &clock)
+            .unwrap(),
+        receipt
+    );
+    assert!(keeper.next_setup_removal().is_none());
+    assert!(
+        keeper
+            .remove_offline_setup_machine(other, other_id, &clock)
+            .is_err()
+    );
+    keeper.begin_setup_presence(&clock).unwrap();
+    assert!(
+        keeper
+            .remove_offline_setup_machine(other, other_id, &clock)
+            .is_err()
+    );
 }
 
 /// A claim with a valid possession proof for a fresh machine.
