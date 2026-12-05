@@ -981,21 +981,28 @@ mod tests {
             let server = quinn::Endpoint::server(server_config, address).unwrap();
             let mut endpoint = quinn::Endpoint::client(address).unwrap();
             endpoint.set_default_client_config(client_config);
-            let dial = endpoint
-                .connect(server.local_addr().unwrap(), "localhost")
-                .unwrap();
+            let floor = infraternal_link::server_leaf_floor::ServerLeafFloor::default();
+            let dial = infraternal_link::quic::connect(
+                &endpoint,
+                server.local_addr().unwrap(),
+                "localhost",
+                &floor,
+            );
             let (dial, accept) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 tokio::join!(dial, async { server.accept().await.unwrap().await })
             })
             .await
             .unwrap();
-            assert!(
-                dial.is_err() && accept.is_err(),
-                "accepted a classical-only peer"
-            );
+            let error = dial.expect_err("accepted a classical-only peer");
+            assert!(accept.is_err(), "accepted a classical-only peer");
+            if !classical_client {
+                assert_eq!(error.kind(), io::ErrorKind::Other);
+                assert!(error.to_string().contains("requires X25519MLKEM768"));
+            }
         }
     }
 
+    /// An incorrect server name is refused without a misleading key exchange diagnosis.
     #[tokio::test]
     async fn wrong_server_name_never_yields_authenticated_connection() {
         let ca = root();
@@ -1009,12 +1016,18 @@ mod tests {
         let mut client_endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
         client_endpoint
             .set_default_client_config(client_config(&client, &[ca.certificate]).unwrap());
-        let connect = client_endpoint
-            .connect(server.local_addr().unwrap(), "wrong.example")
-            .unwrap();
+        let floor = infraternal_link::server_leaf_floor::ServerLeafFloor::default();
+        let connect = infraternal_link::quic::connect(
+            &client_endpoint,
+            server.local_addr().unwrap(),
+            "wrong.example",
+            &floor,
+        );
         let (dial, accepted) =
             tokio::join!(connect, async { server.accept().await.unwrap().await });
-        assert!(dial.is_err());
+        let error = dial.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "remote QUIC handshake refused");
         assert!(accepted.is_err());
         server.close(0u32.into(), b"");
         client_endpoint.close(0u32.into(), b"");

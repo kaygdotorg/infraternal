@@ -223,18 +223,37 @@ pub async fn connect(
     )
     .await
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
-    .map_err(|error| match error {
-        quinn::ConnectionError::TransportError(_) => io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "remote QUIC handshake refused (requires X25519MLKEM768)",
-        ),
-        error => io::Error::other(error),
-    })?;
+    .map_err(handshake_error)?;
     if let Err(error) = floor.admit_quic(&connection) {
         connection.close(0u32.into(), b"");
         return Err(error);
     }
     Ok(connection)
+}
+
+/// Keep the recovery error kind and diagnose the hybrid only on a specific TLS reason.
+fn handshake_error(error: quinn::ConnectionError) -> io::Error {
+    // Quinn carries the rustls error as text. TLS's handshake_failure alert also
+    // covers other failures, so the alert code alone cannot identify a group mismatch.
+    let no_common_group =
+        rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoKxGroupsInCommon).to_string();
+    let hybrid_required = "remote QUIC handshake refused (requires X25519MLKEM768)";
+    match error {
+        quinn::ConnectionError::TransportError(error) => {
+            let message = if error.reason == no_common_group {
+                hybrid_required
+            } else {
+                "remote QUIC handshake refused"
+            };
+            io::Error::new(io::ErrorKind::PermissionDenied, message)
+        }
+        quinn::ConnectionError::ConnectionClosed(error)
+            if error.reason.as_ref() == no_common_group.as_bytes() =>
+        {
+            io::Error::other(hybrid_required)
+        }
+        error => io::Error::other(error),
+    }
 }
 
 /// Tests for the transport policy and bounds this module applies before a handshake.
