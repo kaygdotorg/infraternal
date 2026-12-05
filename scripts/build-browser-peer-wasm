@@ -1,40 +1,18 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
-# Build crates/infraternal-browser-peer to WebAssembly using the pinned GotaTun revision
-# and its minimal wasm32 clock/entropy patch, then write the web loader and optimized WASM
-# into packages/browser-peer/vendor/.
+# Build crates/infraternal-browser-peer to WebAssembly with the workspace's pinned GotaTun
+# (which reads its clocks through web-time on wasm, so no source patch is needed), then write
+# the web loader and optimized WASM into packages/browser-peer/vendor/.
 set -euo pipefail
 umask 022
 
 repo_root=$(cd -- "$(dirname -- "$0")/.." && pwd)
-gotatun_rev="e662387100ac49bced8561a4b283d5c40cb26bcf"
 out_dir="$repo_root/packages/browser-peer/vendor"
 
 : "${CARGO_TARGET_DIR:?set a private CARGO_TARGET_DIR before building}"
 
 temp_dir=$(mktemp -d "${TMPDIR:-$HOME/.t}/bpw.XXXX")
-cp "$repo_root/Cargo.lock" "$temp_dir/Cargo.lock.orig"
-trap 'cp "$temp_dir/Cargo.lock.orig" "$repo_root/Cargo.lock" 2>/dev/null || true; rm -rf -- "$temp_dir"' EXIT
-
-# Locate the pinned GotaTun checkout in Cargo's git cache, or fetch it into temp_dir.
-gotatun_src=""
-cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-for candidate in "$cargo_home"/git/checkouts/gotatun-*/"$gotatun_rev" "$cargo_home"/git/checkouts/gotatun-*/"${gotatun_rev:0:7}"; do
-  if [ -d "$candidate/gotatun" ]; then
-    gotatun_src="$candidate"
-    break
-  fi
-done
-
-patched_gotatun="$temp_dir/gotatun"
-if [ -n "$gotatun_src" ]; then
-  cp -a "$gotatun_src" "$patched_gotatun"
-else
-  git clone --no-checkout --filter=blob:none https://github.com/kaygdotorg/gotatun.git "$patched_gotatun"
-  git -C "$patched_gotatun" checkout -q "$gotatun_rev"
-fi
-
-git -C "$patched_gotatun" apply "$repo_root/crates/infraternal-browser-peer/gotatun-wasm.patch"
+trap 'rm -rf -- "$temp_dir"' EXIT
 
 # Nix's wrapped clang injects x86/arm64 flags rejected on wasm32; prefer unwrapped clang when present.
 if [ -z "${CC_wasm32_unknown_unknown:-}" ]; then
@@ -55,11 +33,8 @@ cargo build \
   --lib \
   --release \
   --target wasm32-unknown-unknown \
-  --config "patch.\"https://github.com/kaygdotorg/gotatun\".gotatun.path=\"$patched_gotatun/gotatun\"" \
+  --locked \
   -j 3
-
-# Restore Cargo.lock immediately so the workspace lockfile never retains the temporary path patch.
-cp "$temp_dir/Cargo.lock.orig" "$repo_root/Cargo.lock"
 
 # Stage all wasm-bindgen and wasm-opt outputs in temp_dir before publishing atomically to out_dir.
 stage_dir="$temp_dir/stage"

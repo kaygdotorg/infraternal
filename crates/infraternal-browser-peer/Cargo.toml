@@ -11,12 +11,16 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 bytes.workspace = true
-gotatun = { version = "0.10.3", git = "https://github.com/kaygdotorg/gotatun", rev = "e662387100ac49bced8561a4b283d5c40cb26bcf", default-features = false, features = ["ring"] }
+gotatun = { version = "0.10.3", git = "https://github.com/kaygdotorg/gotatun", rev = "cfb799f3609bbe9611ce0c692b4eb653d2ca5652", default-features = false, features = ["ring"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 thiserror.workspace = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wasm-bindgen = "=0.2.130"
+# Browser entropy for the two rand_core families GotaTun and this crate pull in. The pinned GotaTun
+# already reads its clocks through web-time on wasm, so no source patch is needed any more.
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 ring = { version = "0.17.14", default-features = false, features = ["wasm32_unknown_unknown_js"] }
 
 [lints]
