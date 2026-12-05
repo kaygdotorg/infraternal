@@ -1445,14 +1445,12 @@ async fn a_key_limited_row_has_zero_wakes_between_publications() {
         }
         assert!(wakes < 24, "the next wake must advance");
         wakes += 1;
-        assert!(
-            world
-                .ends
-                .claim_renewals(at, BATCH, end, revision)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        let claims = world
+            .ends
+            .claim_renewals(at, BATCH, end, revision)
+            .await
+            .unwrap();
+        assert_eq!(claims, [] as [Renewal; 0]);
     }
     assert_eq!(wakes, 0);
     let replacement_end = end + rotation - issued;
