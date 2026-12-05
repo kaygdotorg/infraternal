@@ -9,7 +9,7 @@ use hyper::Method;
 use ring::hmac;
 use std::{borrow::Cow, io};
 use tokio::sync::watch;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// A account credential is valid for at most five minutes.
 pub const CREDENTIAL_TTL_SECS: i64 = 300;
@@ -278,7 +278,26 @@ pub struct MeshPeer {
 /// The passkey approval covers its verifier. This value can renew a short
 /// credential on that node while the grant is live. It cannot make an HTTP
 /// request by itself and is distinct from the upstream vault key.
-pub struct RenewalKey(Zeroizing<[u8; 32]>);
+pub struct RenewalKey([u8; 32]);
+
+impl Drop for RenewalKey {
+    /// Erase the proof before releasing its storage.
+    fn drop(&mut self) {
+        self.0.zeroize();
+        #[cfg(test)]
+        RENEWAL_ERASED.with(|probe| {
+            if probe.get().is_some() {
+                probe.set(Some(self.0.iter().all(|&byte| byte == 0)));
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Observe proof bytes after erasure while the owner is still live.
+    static RENEWAL_ERASED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 
 impl RenewalKey {
     /// Generate a fresh account enrollment proof.
@@ -286,15 +305,17 @@ impl RenewalKey {
     /// # Errors
     /// Returns an error if the operating system cannot supply random bytes.
     pub fn generate() -> io::Result<Self> {
-        let mut proof = Zeroizing::new([0; 32]);
-        crate::os_random::fill(proof.as_mut()).map_err(|_| io::ErrorKind::Other)?;
-        Ok(Self(proof))
+        let mut proof = Self([0; 32]);
+        crate::os_random::fill(&mut proof.0).map_err(|_| io::ErrorKind::Other)?;
+        Ok(proof)
     }
 
     /// Take the account's proof from private storage or an authenticated request.
     #[must_use]
-    pub fn from_bytes(proof: [u8; 32]) -> Self {
-        Self(Zeroizing::new(proof))
+    pub fn from_bytes(proof: &[u8; 32]) -> Self {
+        let mut key = Self([0; 32]);
+        key.0.copy_from_slice(proof);
+        key
     }
 
     /// Borrow the private proof for owner-only files and the authenticated renewal lane.

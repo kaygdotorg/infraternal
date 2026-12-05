@@ -172,7 +172,7 @@ async fn admission_audits_refusals_with_only_configured_metadata() {
         },
         key_name: "release".into(),
         expires_at: None,
-        renewal_verifier: RenewalKey::from_bytes([3; 32]).verifier(),
+        renewal_verifier: RenewalKey::from_bytes(&[3; 32]).verifier(),
         host_approval: None,
         host_decision: None,
         proxy_identity: None,
@@ -199,7 +199,7 @@ async fn admission_audits_refusals_with_only_configured_metadata() {
         credential_proxy: false,
     };
     let credential = proxy
-        .renew(&approved, caller, &RenewalKey::from_bytes([3; 32]))
+        .renew(&approved, caller, &RenewalKey::from_bytes(&[3; 32]))
         .unwrap();
     let request = Use {
         caller,

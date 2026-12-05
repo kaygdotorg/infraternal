@@ -133,7 +133,7 @@ fn read_proof(path: &Path) -> io::Result<RenewalKey> {
     }
     let mut proof = Zeroizing::new([0; 32]);
     file.read_exact(proof.as_mut())?;
-    Ok(RenewalKey::from_bytes(*proof))
+    Ok(RenewalKey::from_bytes(&proof))
 }
 
 /// Renew and call over the selected mesh address. Request bodies come from stdin.

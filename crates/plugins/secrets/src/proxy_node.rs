@@ -910,16 +910,14 @@ async fn dispatch(
             .strip_prefix("Renewal ")
             .filter(|value| value.len() == 43)?;
         let mut decoded = Zeroizing::new([0; 33]);
-        let mut key = Zeroizing::new([0; 32]);
         if URL_SAFE_NO_PAD
             .decode_slice(encoded, decoded.as_mut())
             .ok()?
-            != key.len()
+            != 32
         {
             return None;
         }
-        key.copy_from_slice(&decoded[..32]);
-        let proof = RenewalKey::from_bytes(*key);
+        let proof = RenewalKey::from_bytes(decoded[..32].try_into().ok()?);
         let credential = proxy.renew(&grant, peer, &proof).ok()?;
         delivery.limit(credential.expires_at());
         return Some(response(
