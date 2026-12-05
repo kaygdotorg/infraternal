@@ -141,6 +141,29 @@ pub const CONTROL_ACTIONS: &[ActionDef] = &[
         ],
     ),
     action(
+        crate::ingress_probe::PROBE_ACTION,
+        "Start or collect an outside reachability check",
+        r#"{"type":"object","properties":{"step":{"enum":["start","result"]},"id":{"type":"string","minLength":32,"maxLength":32},"checks":{"type":"array","maxItems":4}},"required":["step","id"],"additionalProperties":false}"#,
+        r#"{"type":"object","properties":{"accepted":{"type":"boolean"},"done":{"type":"boolean"},"outcomes":{"type":"array"}},"required":["accepted"],"additionalProperties":false}"#,
+        Effect::Read,
+        &[
+            "The authenticated coordinator asks this node to reach another node's own listener once (#705).",
+            "Start answers at once; the checks run on their own thread and are collected by ID.",
+            "Private, documentation and other non-public addresses are refused before anything is sent.",
+        ],
+    ),
+    action(
+        crate::ingress_probe::EXPECT_ACTION,
+        "Arm or take an outside reachability token",
+        r#"{"type":"object","properties":{"step":{"enum":["arm","take"]},"token":{"type":"string","minLength":32,"maxLength":32},"ttl_ms":{"type":"integer","minimum":0}},"required":["step","token"],"additionalProperties":false}"#,
+        r#"{"type":"object","properties":{"supported":{"type":"boolean"},"seen":{"type":"boolean"}},"required":["supported","seen"],"additionalProperties":false}"#,
+        Effect::Read,
+        &[
+            "The authenticated coordinator arms a random token, then asks whether it reached the mesh port (#705).",
+            "The token frame is never answered on the wire.",
+        ],
+    ),
+    action(
         "mesh.identity",
         "Read enabled Mesh identity",
         "MeshIdentityProbe",
@@ -373,6 +396,10 @@ pub enum Request {
     Relays(Box<crate::relay_list::RelayList>),
     /// Assignment metadata for status, separate from the mesh snapshot (D295).
     PublishAssignment(infraternal_plugin_api::mesh_publish::Assignment),
+    /// Start or collect an outside reachability check on this node as the source (#705).
+    IngressProbe(crate::ingress_probe::ProbeRequest),
+    /// Arm or take a mesh-port token on this node as the target (#705).
+    IngressExpect(crate::ingress_probe::ExpectRequest),
 }
 /// Parse the same bounded strict object accepted by the authenticated dispatcher.
 /// # Errors
@@ -425,6 +452,8 @@ pub fn parse_action(action: &str, input: &[u8]) -> Result<Request, PluginError> 
         infraternal_plugin_api::mesh_publish::ACTION => {
             Ok(Request::PublishAssignment(parse(input)?))
         }
+        crate::ingress_probe::PROBE_ACTION => Ok(Request::IngressProbe(parse(input)?)),
+        crate::ingress_probe::EXPECT_ACTION => Ok(Request::IngressExpect(parse(input)?)),
         "mesh.relays" => {
             let list: crate::relay_list::RelayList = parse(input)?;
             if !list.valid() {

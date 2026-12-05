@@ -759,6 +759,23 @@ impl AgentPlugin for MeshNodePlugin {
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         let mut relay_counters = None;
         let request = parse_action(action, input)?;
+        // Outside reachability checks (#705) touch no mesh state and must never wait on this
+        // thread: both answer at once, before the owner lock.
+        let request = match request {
+            Request::IngressProbe(probe) => {
+                return serde_json::to_vec(
+                    &infraternal_mesh_node::ingress_probe::probes().answer(probe),
+                )
+                .map_err(|_| PluginError::Rejected);
+            }
+            Request::IngressExpect(expect) => {
+                return serde_json::to_vec(
+                    &infraternal_mesh_node::ingress_probe::expectations().answer(&expect),
+                )
+                .map_err(|_| PluginError::Rejected);
+            }
+            request => request,
+        };
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         let mut relay_identity_changed = false;
         // Proxy callbacks update this node's firewall, so release the Mesh owner lock before
@@ -973,6 +990,9 @@ impl AgentPlugin for MeshNodePlugin {
                         reply["ipv4_only"] = json!(true);
                     }
                     reply
+                }
+                Request::IngressProbe(_) | Request::IngressExpect(_) => {
+                    return Err(PluginError::Rejected);
                 }
                 Request::PublishAssignment(assignment) => {
                     let path = owner_path.as_deref().ok_or(PluginError::Rejected)?;
