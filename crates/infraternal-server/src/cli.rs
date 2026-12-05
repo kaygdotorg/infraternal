@@ -497,7 +497,7 @@ fn server_setup_token_action() -> ActionDefinition {
     let token = JsonSchema::object(
         [(
             "token".to_owned(),
-            JsonSchema::string("One-time owner setup capability."),
+            JsonSchema::string("One-time owner setup token."),
         )],
         ["token".to_owned()],
     );
@@ -536,7 +536,7 @@ fn server_setup_token_action() -> ActionDefinition {
     .with_safety(SafetyNotes {
         destructive: false,
         dry_run_first: false,
-        notes: vec!["Treat the returned setup capability as a secret.".to_owned()],
+        notes: vec!["Treat the returned token as a secret. Running the command again replaces the old token.".to_owned()],
     })
 }
 

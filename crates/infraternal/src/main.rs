@@ -2236,7 +2236,7 @@ fn run_setup_token(matches: &ArgMatches, json_output: bool) -> ExitCode {
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return report_failure(
             "server setup-token",
-            "The setup capability could not be read.",
+            "The token could not be read.",
             "async runtime initialization failed".to_owned(),
             json_output,
         );
@@ -2246,7 +2246,7 @@ fn run_setup_token(matches: &ArgMatches, json_output: bool) -> ExitCode {
             let result = CommandResult::new(
                 "server setup-token",
                 CommandState::Ready,
-                "A one-time setup capability is available.",
+                "A one-time token is available.",
                 json!({"token": &token}),
             );
             if json_output {
@@ -2268,7 +2268,7 @@ fn run_setup_token(matches: &ArgMatches, json_output: bool) -> ExitCode {
         }
         Err(SetupTokenReadError::Unavailable(error)) => report_failure(
             "server setup-token",
-            "The setup capability is not available.",
+            "The token is not available.",
             error.to_owned(),
             json_output,
         ),
