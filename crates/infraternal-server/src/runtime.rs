@@ -604,11 +604,10 @@ async fn remote_router(
         .await
         .map_err(ServerError::Listener)?;
         if let Some(rotation) = rotation {
-            if let Some(task) = hosts.grant_keys().rotation_task(
-                infraternal_plugin_api::direct_lane_enabled(),
-                rotation.clone(),
-                remote.roots.clone(),
-            ) {
+            if let Some(task) = hosts
+                .grant_keys()
+                .rotation_task(rotation.clone(), remote.roots.clone())
+            {
                 listeners.keep_task(task);
             }
             listeners.rotate_server_leaf(rotation, identity.certificate);

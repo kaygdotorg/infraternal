@@ -131,6 +131,19 @@ impl GrantKeys {
     /// The check comes before loading the retained key or preparing a timer.
     pub(crate) fn rotation_task(
         &self,
+        rotation: server_leaf::Rotation,
+        roots: Vec<X509>,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static + use<>> {
+        self.rotation_task_if(
+            infraternal_plugin_api::direct_lane_enabled(),
+            rotation,
+            roots,
+        )
+    }
+
+    /// Prepare the task for the direct-lane setting selected by the build.
+    fn rotation_task_if(
+        &self,
         enabled: bool,
         rotation: server_leaf::Rotation,
         roots: Vec<X509>,

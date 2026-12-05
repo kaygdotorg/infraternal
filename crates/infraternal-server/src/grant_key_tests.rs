@@ -96,7 +96,7 @@ fn a_disabled_direct_lane_has_no_grant_key_rotation_task() {
     let material = crate::ca::tests::test_material();
     let keys = GrantKeys::default();
     assert!(
-        keys.rotation_task(
+        keys.rotation_task_if(
             false,
             rotation(unlocked(&material), &directory),
             vec![material.issuer().clone()],
@@ -116,7 +116,10 @@ async fn a_node_accepts_the_grant_key_also_after_a_locked_restart() {
 
     let keys = GrantKeys::default();
     assert!(keys.sign(permission(host)).is_none(), "no key yet");
-    let task = tokio::spawn(keys.keep(rotation(unlocked(&material), &directory), roots.clone()));
+    let task = tokio::spawn(
+        keys.rotation_task(rotation(unlocked(&material), &directory), roots.clone())
+            .unwrap(),
+    );
     let first = signed(&keys, host).await;
     task.abort();
     let accepted = node_permission::verify(&first.bytes, &roots, host, now()).unwrap();
@@ -126,7 +129,9 @@ async fn a_node_accepts_the_grant_key_also_after_a_locked_restart() {
 
     let locked = Arc::new(MemoryCaSource::cold_start(material.issuer().clone()));
     let restarted = GrantKeys::default();
-    let task = restarted.keep(rotation(locked, &directory), roots.clone());
+    let task = restarted
+        .rotation_task(rotation(locked, &directory), roots.clone())
+        .unwrap();
     // The retained key serves before the task is even polled.
     let after = restarted
         .sign(permission(host))

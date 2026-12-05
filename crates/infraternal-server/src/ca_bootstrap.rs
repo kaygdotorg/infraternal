@@ -100,9 +100,13 @@ impl BootstrapRuntime {
             name: self.config.name.clone(),
             kind: crate::server_leaf::Kind::LegB,
         };
-        // The grant key that signs node permissions rotates beside the leaf
-        // while the listeners live (D416).
-        started.keep_task(self.hosts.grant_keys().keep(rotation.clone(), vec![issuer]));
+        if let Some(task) = self
+            .hosts
+            .grant_keys()
+            .rotation_task(rotation.clone(), vec![issuer])
+        {
+            started.keep_task(task);
+        }
         started.rotate_server_leaf(rotation, identity.certificate);
         *listeners = Some(started);
         Ok(())
