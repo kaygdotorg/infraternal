@@ -1247,8 +1247,12 @@ impl NodeEnds {
                 {
                     Ok(batch) => {
                         for renewal in batch {
+                            // The claim asked for at most the free slots, so this
+                            // only fails if that count moved. A missing slot ends this
+                            // batch, never the engine: cuts must keep running. The
+                            // rows not sent come back when their claim lapses.
                             let Ok(slot) = renewal_slots.clone().try_acquire_owned() else {
-                                return;
+                                break;
                             };
                             let (engine, send) = (self.clone(), renewals.send.clone());
                             tokio::spawn(async move {
