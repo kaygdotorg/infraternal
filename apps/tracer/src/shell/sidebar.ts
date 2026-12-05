@@ -225,17 +225,8 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
     // style pass over every row on each switch.
     const signature = JSON.stringify(sections.map((section) => ({ ...section, open: undefined })));
     if (signature === tree.drawn && tree.menu) {
-      const quiet = [...tree.root.querySelectorAll<HTMLElement>(".bm-sec")].filter((part) => {
-        const section = sections.find((candidate) => candidate.id === part.dataset.id);
-        const open = Boolean(section?.open && section.leaves.length);
-        if (!section || part.hasAttribute("data-open") === open) return false;
-        part.toggleAttribute("data-open", open);
-        part.setAttribute("aria-expanded", String(open));
-        return true;
-      });
       // As a rebuilt tree would be, the changed sections are already in their shape: no fold plays.
-      for (const part of quiet) part.classList.add("no-motion");
-      if (quiet.length) requestAnimationFrame(() => { for (const part of quiet) part.classList.remove("no-motion"); });
+      for (const section of sections) tree.menu.setOpen(section.id, Boolean(section.open), true);
       tree.menu.select(active, true, false);
       return;
     }

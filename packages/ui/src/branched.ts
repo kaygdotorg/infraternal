@@ -69,6 +69,11 @@ export interface BranchedMenu {
   select(id: string, instant?: boolean, notify?: boolean): void;
   /** Opens the rename field on the renamable row with this id (F2 and the row menu; a double click does the same). False when there is none. */
   rename(id: string): boolean;
+  /**
+   * Folds or unfolds a section from the model, as a press of its head would. `instant` (the default) shows the new shape with no fold
+   * animation. Asking for the state it already has changes nothing. A section with no leaves stays shut.
+   */
+  setOpen(id: string, open: boolean, instant?: boolean): void;
   dispose(): void;
 }
 
@@ -325,6 +330,12 @@ export function branchedMenu(
     }
   }
 
+  /** The one place a section's fold is written: the two attributes, and whether the fold plays. */
+  const fold = (section: HTMLElement, open: boolean, instant: boolean): void => {
+    section.toggleAttribute("data-open", open);
+    section.setAttribute("aria-expanded", String(open));
+    section.classList.toggle("no-motion", instant);
+  };
   const onClick = (event: MouseEvent): void => {
     const target = event.target;
     if (!(target instanceof Element)) return;
@@ -336,10 +347,7 @@ export function branchedMenu(
     const head = target.closest<HTMLButtonElement>(".bm-head");
     if (!head || head.disabled) return;
     const section = head.parentElement!;
-    const open = !section.hasAttribute("data-open");
-    section.toggleAttribute("data-open", open);
-    section.setAttribute("aria-expanded", String(open));
-    section.classList.toggle("no-motion", event.detail === 0);
+    fold(section, !section.hasAttribute("data-open"), event.detail === 0);
   };
   host.addEventListener("click", onClick);
 
@@ -383,6 +391,16 @@ export function branchedMenu(
         layout(!(instant || triggeredByKeyboard()));
       }
       if (notify) opts.onSelect?.(id);
+    },
+    setOpen(id, open, instant = true) {
+      const section = [...host.querySelectorAll<HTMLElement>(".bm-sec")].find((part) => part.dataset.id === id);
+      if (!section) return;
+      const shape = open && Boolean(section.querySelector(".bm-leaf"));
+      if (section.hasAttribute("data-open") === shape) return;
+      fold(section, shape, instant);
+      // The resize observer redraws the branch for the new height. An instant fold ends its "no motion" with the frame, so a later
+      // press plays as usual.
+      if (instant) requestAnimationFrame(() => section.classList.remove("no-motion"));
     },
     rename(id) {
       const row = [...host.querySelectorAll<HTMLElement>("[data-renamable][data-id]")].find((n) => n.dataset.id === id);
