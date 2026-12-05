@@ -278,7 +278,10 @@ impl Operation {
     pub fn needs_subject_proof(&self) -> bool {
         matches!(
             self,
-            Self::AddMachine(_) | Self::AddAdmin(_) | Self::SetDelegation(_) | Self::ClaimSetupUse(_)
+            Self::AddMachine(_)
+                | Self::AddAdmin(_)
+                | Self::SetDelegation(_)
+                | Self::ClaimSetupUse(_)
         )
     }
 
@@ -346,7 +349,10 @@ pub fn possession_statement(deployment: &DeploymentId, op: &Operation) -> Option
         Operation::SetDelegation(delegation) => {
             let mut w = Writer::with_capacity(limits::DELEGATION_BYTES);
             delegation.write(&mut w);
-            Some(Digest::of(domains::DELEGATION, &[&deployment.0, w.as_slice()]))
+            Some(Digest::of(
+                domains::DELEGATION,
+                &[&deployment.0, w.as_slice()],
+            ))
         }
         Operation::ClaimSetupUse(claim) => Some(claim_statement(
             deployment,
@@ -387,7 +393,12 @@ pub fn claim_statement(
 ) -> Digest {
     Digest::of(
         domains::CLAIM,
-        &[&deployment.0, &policy_id.0, &request_id.0, &record.to_bytes()],
+        &[
+            &deployment.0,
+            &policy_id.0,
+            &request_id.0,
+            &record.to_bytes(),
+        ],
     )
 }
 
@@ -432,7 +443,9 @@ impl Delta {
     /// with a zero flag in place of it.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::with_capacity(HEADER_BYTES + limits::MACHINE_RECORD_MIN_BYTES + 3 * SIGNATURE_BYTES + 64);
+        let mut w = Writer::with_capacity(
+            HEADER_BYTES + limits::MACHINE_RECORD_MIN_BYTES + 3 * SIGNATURE_BYTES + 64,
+        );
         self.write_signed_part(&mut w);
         w.option(self.subject_sig.as_ref(), |w, s| s.write(w));
         w.option(self.admin_sig.as_ref(), |w, s| s.write(w));
@@ -525,7 +538,8 @@ impl Genesis {
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let (_, bytes) = Self::signed_part(&self.state);
-        let mut w = Writer::with_capacity(bytes.len() + (self.admin_sigs.len() + 1) * SIGNATURE_BYTES);
+        let mut w =
+            Writer::with_capacity(bytes.len() + (self.admin_sigs.len() + 1) * SIGNATURE_BYTES);
         w.raw(&bytes);
         for sig in &self.admin_sigs {
             sig.write(&mut w);
@@ -568,9 +582,21 @@ impl Genesis {
         let keeper_sig = RawSignature::read(&mut r)?;
         r.finish()?;
         for (admin, sig) in state.admins.values().zip(&admin_sigs) {
-            verify_with(&admin.key, contexts::GENESIS, &digest.0, sig, "genesis admin")?;
+            verify_with(
+                &admin.key,
+                contexts::GENESIS,
+                &digest.0,
+                sig,
+                "genesis admin",
+            )?;
         }
-        verify_with(&state.keeper().key, contexts::GENESIS, &digest.0, &keeper_sig, "genesis keeper")?;
+        verify_with(
+            &state.keeper().key,
+            contexts::GENESIS,
+            &digest.0,
+            &keeper_sig,
+            "genesis keeper",
+        )?;
         state.head = digest;
         Ok(state)
     }
@@ -684,7 +710,8 @@ impl Checkpoint {
         {
             return Err(RosterError::PinMismatch);
         }
-        let state = RosterState::read_body(&mut r, header.deployment, header.generation, header.parent)?;
+        let state =
+            RosterState::read_body(&mut r, header.deployment, header.generation, header.parent)?;
         r.finish()?;
         Ok(state)
     }

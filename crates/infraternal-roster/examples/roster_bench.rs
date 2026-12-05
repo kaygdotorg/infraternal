@@ -31,9 +31,9 @@ use std::time::Instant;
 
 use infraternal_roster::object::contexts;
 use infraternal_roster::{
-    AccountId, Checkpoint, CompositeKey, DeploymentId, GenesisBuilder, InstallMode,
-    InstallationId, LocalAdminKey, MachineKind, MachineRecord, Operation, Role, RoleKey,
-    Verifier, propose, prove_possession,
+    AccountId, Checkpoint, CompositeKey, DeploymentId, GenesisBuilder, InstallMode, InstallationId,
+    LocalAdminKey, MachineKind, MachineRecord, Operation, Role, RoleKey, Verifier, propose,
+    prove_possession,
 };
 
 /// Default machine counts, matching the J1789 table.
@@ -49,8 +49,14 @@ fn main() {
         .skip(1)
         .filter_map(|a| a.parse().ok())
         .collect();
-    let sizes = if sizes.is_empty() { SIZES.to_vec() } else { sizes };
-    println!("machines,snapshot_bytes,genesis_verify_ms_p50,genesis_verify_ms_p99,checkpoint_load_ms_p50,checkpoint_load_ms_p99,checkpoint_encode_ms_p50,add_bytes,add_us_p50,add_us_p99,lookup_ns,baseline_ns,added_lookup_ns,private_kib");
+    let sizes = if sizes.is_empty() {
+        SIZES.to_vec()
+    } else {
+        sizes
+    };
+    println!(
+        "machines,snapshot_bytes,genesis_verify_ms_p50,genesis_verify_ms_p99,checkpoint_load_ms_p50,checkpoint_load_ms_p99,checkpoint_encode_ms_p50,add_bytes,add_us_p50,add_us_p99,lookup_ns,baseline_ns,added_lookup_ns,private_kib"
+    );
     for size in sizes {
         run(size);
     }
@@ -158,7 +164,10 @@ fn run(size: usize) {
     }
     let lookup_ns = start.elapsed().as_secs_f64() * 1e9 / lookups as f64;
     assert_eq!(hits, lookups);
-    let records: Vec<_> = order.iter().map(|&i| state.machine(&ids[i].0).unwrap()).collect();
+    let records: Vec<_> = order
+        .iter()
+        .map(|&i| state.machine(&ids[i].0).unwrap())
+        .collect();
     let start = Instant::now();
     let mut same = 0usize;
     for i in 0..lookups {
@@ -218,7 +227,10 @@ fn memory_of(genesis: &[u8], pin: &infraternal_roster::GenesisPin) -> u64 {
         .output()
         .unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0)
 }
 
 /// A private scratch directory under the system temp directory.

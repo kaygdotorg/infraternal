@@ -236,9 +236,12 @@ impl Keeper {
         let dir = dir.into();
         let key = read_key(&dir)?;
         let db = open_db(&dir)?;
-        let genesis: Vec<u8> = meta(&db, "genesis")?.ok_or(KeeperError::Key("keeper has no genesis"))?;
-        let digest = meta(&db, "genesis_digest")?.ok_or(KeeperError::Key("keeper has no genesis digest"))?;
-        let deployment = meta(&db, "deployment")?.ok_or(KeeperError::Key("keeper has no deployment"))?;
+        let genesis: Vec<u8> =
+            meta(&db, "genesis")?.ok_or(KeeperError::Key("keeper has no genesis"))?;
+        let digest =
+            meta(&db, "genesis_digest")?.ok_or(KeeperError::Key("keeper has no genesis digest"))?;
+        let deployment =
+            meta(&db, "deployment")?.ok_or(KeeperError::Key("keeper has no deployment"))?;
         let pin = GenesisPin {
             deployment: crate::ids::DeploymentId(fixed(&deployment)?),
             digest: Digest(fixed(&digest)?),
@@ -350,7 +353,9 @@ impl Keeper {
         }
         self.check_writable()?;
         let view = self.verifier.view();
-        let policy = view.policy(&claim.policy_id).ok_or(KeeperError::UnknownPolicy)?;
+        let policy = view
+            .policy(&claim.policy_id)
+            .ok_or(KeeperError::UnknownPolicy)?;
         if !secret.matches(&claim.policy_id, &policy.policy.secret_commitment) {
             return Err(KeeperError::WrongSecret);
         }
@@ -413,7 +418,9 @@ impl Keeper {
         let mut stmt = self
             .db
             .prepare("SELECT bytes FROM changes WHERE generation > ?1 ORDER BY generation")?;
-        let rows = stmt.query_map([i64::try_from(generation).unwrap_or(i64::MAX)], |row| row.get(0))?;
+        let rows = stmt.query_map([i64::try_from(generation).unwrap_or(i64::MAX)], |row| {
+            row.get(0)
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -431,7 +438,8 @@ impl Keeper {
             return Ok(false);
         };
         let view = self.verifier.view();
-        if delta.header.deployment != view.deployment() || delta.keeper_id != self.key.delegation_id {
+        if delta.header.deployment != view.deployment() || delta.keeper_id != self.key.delegation_id
+        {
             return Ok(false);
         }
         let digest = delta.digest();
@@ -518,7 +526,9 @@ impl Keeper {
     /// Compare the database head with the continuity record.
     fn check_continuity(&self) -> Result<Continuity, KeeperError> {
         if meta(&self.db, "halted")?.is_some() {
-            return Ok(Continuity::Halted("a rollback or second writer was detected"));
+            return Ok(Continuity::Halted(
+                "a rollback or second writer was detected",
+            ));
         }
         let record = match fs::read(self.dir.join("keeper.head")) {
             Ok(bytes) => bytes,
@@ -532,7 +542,9 @@ impl Keeper {
         };
         let head = self.head();
         if recorded.deployment != head.deployment {
-            return Ok(Continuity::Unproven("continuity record names another deployment"));
+            return Ok(Continuity::Unproven(
+                "continuity record names another deployment",
+            ));
         }
         if recorded == head {
             return Ok(Continuity::Proven);
@@ -547,9 +559,13 @@ impl Keeper {
             return Ok(Continuity::Proven);
         }
         if recorded.generation > head.generation {
-            return Ok(Continuity::Unproven("database is behind its continuity record"));
+            return Ok(Continuity::Unproven(
+                "database is behind its continuity record",
+            ));
         }
-        Ok(Continuity::Unproven("database and continuity record disagree"))
+        Ok(Continuity::Unproven(
+            "database and continuity record disagree",
+        ))
     }
 
     /// Replace the continuity record with the current head.
@@ -634,7 +650,9 @@ fn open_db(dir: &Path) -> Result<Connection, KeeperError> {
 /// Read one meta value.
 fn meta(db: &Connection, name: &str) -> Result<Option<Vec<u8>>, KeeperError> {
     Ok(db
-        .query_row("SELECT value FROM meta WHERE name = ?1", [name], |row| row.get(0))
+        .query_row("SELECT value FROM meta WHERE name = ?1", [name], |row| {
+            row.get(0)
+        })
         .optional()?)
 }
 

@@ -440,7 +440,8 @@ pub fn check_tags(tags: &[TagId]) -> Result<(), RosterError> {
     if tags.len() > limits::MAX_TAGS {
         return Err(RosterError::OverLimit("tags per record"));
     }
-    check_ascending(tags.iter(), "tags").map_err(|_| RosterError::Refused("tags must be sorted and unique"))
+    check_ascending(tags.iter(), "tags")
+        .map_err(|_| RosterError::Refused("tags must be sorted and unique"))
 }
 
 /// Append a tag list: a 16-bit count, then strictly ascending IDs.

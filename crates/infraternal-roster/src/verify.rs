@@ -161,7 +161,10 @@ impl Verifier {
         let head = self.state.generation;
         let offered = delta.header.generation;
         if offered > head.saturating_add(1) {
-            return Ok(Offer::Gap { local: head, offered });
+            return Ok(Offer::Gap {
+                local: head,
+                offered,
+            });
         }
         let digest = delta.digest();
         if offered <= head {
@@ -204,11 +207,16 @@ impl Verifier {
             // unproven, so it authorizes nothing and proves nothing.
             return Err(RosterError::WrongParent);
         }
-        let sig = delta
-            .keeper_sig
-            .as_ref()
-            .ok_or(RosterError::Signature("change is not ordered by the keeper"))?;
-        verify_with(&ours.ordering_key, contexts::ORDER, &digest.0, sig, "keeper")?;
+        let sig = delta.keeper_sig.as_ref().ok_or(RosterError::Signature(
+            "change is not ordered by the keeper",
+        ))?;
+        verify_with(
+            &ours.ordering_key,
+            contexts::ORDER,
+            &digest.0,
+            sig,
+            "keeper",
+        )?;
         let evidence = ForkEvidence {
             generation,
             ours: Arc::clone(&ours.bytes),

@@ -71,8 +71,13 @@ fn issue_policy(
         tags,
         secret_commitment: commit(&policy_id, &secret).0,
     };
-    let proposal =
-        propose(&keeper.view(), Operation::IssueSetupPolicy(policy), &fx.admin, None).unwrap();
+    let proposal = propose(
+        &keeper.view(),
+        Operation::IssueSetupPolicy(policy),
+        &fx.admin,
+        None,
+    )
+    .unwrap();
     keeper.order(&proposal.to_bytes()).unwrap();
     (policy_id, secret)
 }
@@ -102,15 +107,25 @@ fn orders_one_child_per_parent() {
 
     let receipt = keeper.order(&first).unwrap();
     assert_eq!(receipt.generation, 1);
-    assert_eq!(keeper.order(&first).unwrap(), receipt, "retry returns the receipt");
+    assert_eq!(
+        keeper.order(&first).unwrap(),
+        receipt,
+        "retry returns the receipt"
+    );
     assert!(matches!(
         keeper.order(&sibling),
         Err(KeeperError::Conflict { head }) if head.generation == 1
     ));
 
     assert_eq!(peer.offer(&receipt.change).unwrap(), Offer::Applied);
-    assert!(peer.view().authorizes(&record.installation_id, &record.identity_key));
-    assert_eq!(keeper.changes_after(0).unwrap(), vec![receipt.change.clone()]);
+    assert!(
+        peer.view()
+            .authorizes(&record.installation_id, &record.identity_key)
+    );
+    assert_eq!(
+        keeper.changes_after(0).unwrap(),
+        vec![receipt.change.clone()]
+    );
 
     // A proposal the roster refuses is not ordered.
     let (again, _) = add_proposal(&fx, &keeper);
@@ -134,7 +149,10 @@ fn setup_claims_count_exactly() {
     let receipt = keeper.claim_setup_use(&first, &secret, &clock).unwrap();
     assert_eq!(keeper.view().policy(&policy_id).unwrap().uses, 1);
     // A retry with the same request and record spends nothing.
-    assert_eq!(keeper.claim_setup_use(&first, &secret, &clock).unwrap(), receipt);
+    assert_eq!(
+        keeper.claim_setup_use(&first, &secret, &clock).unwrap(),
+        receipt
+    );
     assert_eq!(keeper.view().policy(&policy_id).unwrap().uses, 1);
     // The same request with other keys is refused.
     let mut reused = claim(&fx, policy_id, vec![tag]);
@@ -161,7 +179,11 @@ fn setup_claims_count_exactly() {
         Err(KeeperError::Refused(_))
     ));
     assert!(matches!(
-        keeper.claim_setup_use(&claim(&fx, PolicyId::random().unwrap(), vec![tag]), &secret, &clock),
+        keeper.claim_setup_use(
+            &claim(&fx, PolicyId::random().unwrap(), vec![tag]),
+            &secret,
+            &clock
+        ),
         Err(KeeperError::UnknownPolicy)
     ));
 
@@ -193,7 +215,10 @@ fn setup_claims_count_exactly() {
         assert_eq!(peer.offer(&change).unwrap(), Offer::Applied);
     }
     assert_eq!(peer.view().policy(&policy_id).unwrap().uses, 2);
-    assert!(peer.view().authorizes(&first.record.installation_id, &first.record.identity_key));
+    assert!(
+        peer.view()
+            .authorizes(&first.record.installation_id, &first.record.identity_key)
+    );
 
     // Outside the window.
     let (late, late_secret) = issue_policy(&fx, &mut keeper, (5_000, 6_000), 0, vec![]);
@@ -236,7 +261,10 @@ fn reopen_and_continuity() {
     assert_eq!(restored.head().generation, 1);
     assert!(matches!(restored.continuity(), Continuity::Unproven(_)));
     let (proposal, _) = add_proposal(&fx, &restored);
-    assert!(matches!(restored.order(&proposal), Err(KeeperError::Unproven(_))));
+    assert!(matches!(
+        restored.order(&proposal),
+        Err(KeeperError::Unproven(_))
+    ));
 
     // A missing continuity record also blocks writes.
     drop(restored);
@@ -250,8 +278,11 @@ fn reopen_and_continuity() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path.join("keeper.key"), std::fs::Permissions::from_mode(0o644))
-            .unwrap();
+        std::fs::set_permissions(
+            path.join("keeper.key"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
         assert!(matches!(Keeper::open(&path), Err(KeeperError::Key(_))));
     }
 }

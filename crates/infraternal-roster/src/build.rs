@@ -175,7 +175,9 @@ impl GenesisBuilder {
             let signer = admins
                 .iter()
                 .find(|s| s.admin_id() == record.admin_id && s.public_key() == record.key)
-                .ok_or(RosterError::Signature("genesis needs every admin's signature"))?;
+                .ok_or(RosterError::Signature(
+                    "genesis needs every admin's signature",
+                ))?;
             admin_sigs.push(
                 signer
                     .sign(contexts::GENESIS, &digest.0)

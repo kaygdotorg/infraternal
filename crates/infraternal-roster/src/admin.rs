@@ -91,7 +91,11 @@ pub struct LocalAdminKey {
 impl LocalAdminKey {
     /// Wrap an existing composite key.
     #[must_use]
-    pub fn new(admin_id: AdminId, account_id: AccountId, secret: infraternal_sig::SecretKey) -> Self {
+    pub fn new(
+        admin_id: AdminId,
+        account_id: AccountId,
+        secret: infraternal_sig::SecretKey,
+    ) -> Self {
         Self {
             admin_id,
             account_id,

@@ -235,7 +235,8 @@ impl RosterState {
     /// first; this only keeps the indexes in step with the map.
     pub(crate) fn insert_machine(&mut self, record: MachineRecord) {
         let id = record.installation_id;
-        self.by_identity.insert(record.identity_key.ed25519_half(), id);
+        self.by_identity
+            .insert(record.identity_key.ed25519_half(), id);
         if let Some(wg) = record.wireguard_key {
             self.by_wireguard.insert(wg, id);
         }
@@ -304,7 +305,12 @@ impl RosterState {
         state.last_accepted_at = r.u64()?;
 
         let count = usize::from(r.u16()?);
-        r.check_count(count, limits::MAX_ADMINS, limits::ADMIN_RECORD_BYTES, "admins")?;
+        r.check_count(
+            count,
+            limits::MAX_ADMINS,
+            limits::ADMIN_RECORD_BYTES,
+            "admins",
+        )?;
         let mut admins = Vec::with_capacity(count);
         for _ in 0..count {
             admins.push(AdminRecord::read(r)?);
@@ -313,7 +319,12 @@ impl RosterState {
         state.admins = admins.into_iter().map(|a| (a.admin_id, a)).collect();
 
         let count = usize::from(r.u16()?);
-        r.check_count(count, limits::MAX_DELEGATIONS, limits::DELEGATION_BYTES, "delegations")?;
+        r.check_count(
+            count,
+            limits::MAX_DELEGATIONS,
+            limits::DELEGATION_BYTES,
+            "delegations",
+        )?;
         let mut delegations = Vec::with_capacity(count);
         for _ in 0..count {
             delegations.push(Delegation::read(r)?);
@@ -325,7 +336,12 @@ impl RosterState {
             .collect();
 
         let count = usize::try_from(r.u32()?).map_err(|_| DecodeError::OverLimit("machines"))?;
-        r.check_count(count, limits::MAX_MACHINES, limits::MACHINE_RECORD_MIN_BYTES, "machines")?;
+        r.check_count(
+            count,
+            limits::MAX_MACHINES,
+            limits::MACHINE_RECORD_MIN_BYTES,
+            "machines",
+        )?;
         let mut previous: Option<InstallationId> = None;
         for _ in 0..count {
             let record = MachineRecord::read(r)?;
@@ -347,26 +363,42 @@ impl RosterState {
         }
 
         let count = usize::from(r.u16()?);
-        r.check_count(count, limits::MAX_SETUP_POLICIES, limits::SETUP_POLICY_MIN_BYTES, "setup policies")?;
+        r.check_count(
+            count,
+            limits::MAX_SETUP_POLICIES,
+            limits::SETUP_POLICY_MIN_BYTES,
+            "setup policies",
+        )?;
         let mut policies = Vec::with_capacity(count);
         for _ in 0..count {
             let policy = SetupPolicy::read(r)?;
             let uses = r.u32()?;
             policies.push(PolicyState { policy, uses });
         }
-        check_ascending(policies.iter().map(|p| p.policy.policy_id), "setup policies")?;
+        check_ascending(
+            policies.iter().map(|p| p.policy.policy_id),
+            "setup policies",
+        )?;
         state.policies = policies
             .into_iter()
             .map(|p| (p.policy.policy_id, p))
             .collect();
 
         let count = usize::try_from(r.u32()?).map_err(|_| DecodeError::OverLimit("retired"))?;
-        r.check_count(count, limits::MAX_RETIRED_MACHINES, Retirement::BYTES, "retired machines")?;
+        r.check_count(
+            count,
+            limits::MAX_RETIRED_MACHINES,
+            Retirement::BYTES,
+            "retired machines",
+        )?;
         let mut retired = Vec::with_capacity(count);
         for _ in 0..count {
             retired.push(Retirement::read(r)?);
         }
-        check_ascending(retired.iter().map(|x| x.installation_id), "retired machines")?;
+        check_ascending(
+            retired.iter().map(|x| x.installation_id),
+            "retired machines",
+        )?;
         for item in retired {
             state.retired_keys.insert(item.identity_ed25519);
             if item.wireguard_key != [0; 32] {
@@ -419,11 +451,19 @@ impl RosterState {
         }
         for (half, id) in &self.by_identity {
             if self.retired_keys.contains(half) || self.retired_machines.contains_key(id) {
-                return Err(RosterError::Refused("a live machine uses a retired ID or key"));
+                return Err(RosterError::Refused(
+                    "a live machine uses a retired ID or key",
+                ));
             }
         }
-        if self.by_wireguard.keys().any(|k| self.retired_keys.contains(k)) {
-            return Err(RosterError::Refused("a live machine uses a retired WireGuard key"));
+        if self
+            .by_wireguard
+            .keys()
+            .any(|k| self.retired_keys.contains(k))
+        {
+            return Err(RosterError::Refused(
+                "a live machine uses a retired WireGuard key",
+            ));
         }
         if self.admins.keys().any(|a| self.retired_admins.contains(a)) {
             return Err(RosterError::Refused("a live admin key is retired"));

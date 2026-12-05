@@ -126,7 +126,9 @@ impl GrantSubkey {
         }
         let delegation = state
             .delegation(&self.publisher)
-            .ok_or(RosterError::Refused("permit publisher is not in the roster"))?;
+            .ok_or(RosterError::Refused(
+                "permit publisher is not in the roster",
+            ))?;
         if delegation.role != Role::PermitPublisher {
             return Err(RosterError::Refused("delegation is not a permit publisher"));
         }
@@ -159,7 +161,9 @@ impl GrantSubkey {
     /// Encode the delegation for transport.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::with_capacity(32 + 16 + 8 + COMPOSITE_KEY_BYTES + 16 + crate::record::SIGNATURE_BYTES);
+        let mut w = Writer::with_capacity(
+            32 + 16 + 8 + COMPOSITE_KEY_BYTES + 16 + crate::record::SIGNATURE_BYTES,
+        );
         w.raw(&self.deployment.0);
         w.raw(&self.publisher.0);
         w.u64(self.epoch);

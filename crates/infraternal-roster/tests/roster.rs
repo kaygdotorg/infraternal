@@ -86,7 +86,10 @@ fn add_lookup_remove_and_retire() {
             .installation_id,
         record.installation_id
     );
-    assert!(view.machine_by_wireguard(&record.wireguard_key.unwrap()).is_some());
+    assert!(
+        view.machine_by_wireguard(&record.wireguard_key.unwrap())
+            .is_some()
+    );
     // Offering the same change again changes nothing.
     assert_eq!(verifier.offer(&change).unwrap(), Offer::Known);
 
@@ -165,15 +168,25 @@ fn signatures_are_required_and_role_bound() {
     // A keeper signature made for genesis does not order a change.
     let mut wrong_context = proposal.clone();
     let digest = wrong_context.digest();
-    wrong_context.keeper_sig = Some(fx.keeper.sign("infraternal/roster/genesis/v1", &digest.0).unwrap());
+    wrong_context.keeper_sig = Some(
+        fx.keeper
+            .sign("infraternal/roster/genesis/v1", &digest.0)
+            .unwrap(),
+    );
     assert!(matches!(
         verifier.offer(&wrong_context.to_bytes()),
         Err(RosterError::Signature(_))
     ));
     // The correct change still applies.
-    assert_eq!(verifier.offer(&order(proposal, &fx.keeper)).unwrap(), Offer::Applied);
     assert_eq!(
-        possession_statement(&fx.deployment, &Operation::RemoveMachine(record.installation_id)),
+        verifier.offer(&order(proposal, &fx.keeper)).unwrap(),
+        Offer::Applied
+    );
+    assert_eq!(
+        possession_statement(
+            &fx.deployment,
+            &Operation::RemoveMachine(record.installation_id)
+        ),
         None
     );
 }
@@ -193,7 +206,10 @@ fn ordering_gaps_and_foreign_deployments() {
     }
     assert_eq!(
         behind.offer(&changes[2]).unwrap(),
-        Offer::Gap { local: 0, offered: 3 }
+        Offer::Gap {
+            local: 0,
+            offered: 3
+        }
     );
     let suffix = ahead.suffix_after(behind.head().generation).unwrap();
     assert_eq!(suffix.len(), 3);
@@ -225,7 +241,11 @@ fn a_keeper_fork_halts_the_verifier() {
     let evidence = verifier.halted().unwrap();
     assert_eq!(evidence.generation, 1);
     // The pinned state keeps serving existing members.
-    assert!(verifier.view().authorizes(&a.installation_id, &a.identity_key));
+    assert!(
+        verifier
+            .view()
+            .authorizes(&a.installation_id, &a.identity_key)
+    );
     let (c, c_secret) = machine(vec![]);
     let next = add_machine_change(&fx, &verifier.view(), &c, &c_secret);
     assert_eq!(verifier.offer(&next).unwrap_err(), RosterError::Halted);
@@ -240,7 +260,9 @@ fn an_unsigned_sibling_is_not_a_fork() {
     let (a, a_secret) = machine(vec![]);
     let (b, b_secret) = machine(vec![]);
     assert_eq!(
-        verifier.offer(&add_machine_change(&fx, &base, &a, &a_secret)).unwrap(),
+        verifier
+            .offer(&add_machine_change(&fx, &base, &a, &a_secret))
+            .unwrap(),
         Offer::Applied
     );
     let op = Operation::AddMachine(b.clone());
@@ -260,7 +282,12 @@ fn admin_rules() {
     let mut verifier = fx.verifier();
     let admin_id = infraternal_roster::AdminSigner::admin_id(&fx.admin);
     assert!(matches!(
-        propose(&verifier.view(), Operation::RemoveAdmin(admin_id), &fx.admin, None),
+        propose(
+            &verifier.view(),
+            Operation::RemoveAdmin(admin_id),
+            &fx.admin,
+            None
+        ),
         Err(RosterError::Refused(_))
     ));
 
@@ -285,7 +312,13 @@ fn admin_rules() {
     let policy = policy(&second, 0, u64::MAX, 0, vec![]);
     let policy_id = policy.policy_id;
     let change = order(
-        propose(&verifier.view(), Operation::IssueSetupPolicy(policy), &second, None).unwrap(),
+        propose(
+            &verifier.view(),
+            Operation::IssueSetupPolicy(policy),
+            &second,
+            None,
+        )
+        .unwrap(),
         &fx.keeper,
     );
     assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
@@ -301,7 +334,12 @@ fn admin_rules() {
     // A policy must be signed by its issuer.
     let foreign = self::policy(&second, 0, 10, 1, vec![]);
     assert!(matches!(
-        propose(&verifier.view(), Operation::IssueSetupPolicy(foreign), &fx.admin, None),
+        propose(
+            &verifier.view(),
+            Operation::IssueSetupPolicy(foreign),
+            &fx.admin,
+            None
+        ),
         Err(RosterError::Refused(_))
     ));
 }
@@ -350,8 +388,15 @@ fn keeper_replacement() {
     let op = Operation::AddMachine(record);
     let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
     let proposal = propose(&verifier.view(), op, &fx.admin, Some(proof)).unwrap();
-    assert!(verifier.offer(&order(proposal.clone(), &fx.keeper)).is_err());
-    assert_eq!(verifier.offer(&order(proposal, &next)).unwrap(), Offer::Applied);
+    assert!(
+        verifier
+            .offer(&order(proposal.clone(), &fx.keeper))
+            .is_err()
+    );
+    assert_eq!(
+        verifier.offer(&order(proposal, &next)).unwrap(),
+        Offer::Applied
+    );
 }
 
 /// The permit publisher delegates bounded subkeys; withdrawal and epoch
@@ -369,15 +414,35 @@ fn permit_publisher_subkeys() {
     );
     assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
 
-    let subkey = CompositeKey::from_public(infraternal_sig::SecretKey::generate().unwrap().public_key());
+    let subkey =
+        CompositeKey::from_public(infraternal_sig::SecretKey::generate().unwrap().public_key());
     let now = 1_800_000_000;
-    let grant = GrantSubkey::sign(fx.deployment, &publisher, 1, subkey.clone(), now, now + 3600).unwrap();
+    let grant = GrantSubkey::sign(
+        fx.deployment,
+        &publisher,
+        1,
+        subkey.clone(),
+        now,
+        now + 3600,
+    )
+    .unwrap();
     let decoded = GrantSubkey::from_bytes(&grant.to_bytes()).unwrap();
     decoded.verify(&verifier.view(), now + 10).unwrap();
     assert!(decoded.verify(&verifier.view(), now + 3600 + 61).is_err());
-    assert!(GrantSubkey::sign(fx.deployment, &publisher, 1, subkey.clone(), now, now + 86_401).is_err());
+    assert!(
+        GrantSubkey::sign(
+            fx.deployment,
+            &publisher,
+            1,
+            subkey.clone(),
+            now,
+            now + 86_401
+        )
+        .is_err()
+    );
     // Signed for an epoch the roster does not hold.
-    let stale = GrantSubkey::sign(fx.deployment, &publisher, 0, subkey.clone(), now, now + 60).unwrap();
+    let stale =
+        GrantSubkey::sign(fx.deployment, &publisher, 0, subkey.clone(), now, now + 60).unwrap();
     assert!(stale.verify(&verifier.view(), now).is_err());
     // The keeper's key cannot act as a publisher.
     let wrong = GrantSubkey::sign(fx.deployment, &fx.keeper, 1, subkey, now, now + 60).unwrap();
@@ -391,13 +456,15 @@ fn permit_publisher_subkeys() {
     assert_eq!(verifier.offer(&change).unwrap(), Offer::Applied);
     assert!(decoded.verify(&verifier.view(), now + 10).is_err());
     // The keeper itself is never withdrawn.
-    assert!(propose(
-        &verifier.view(),
-        Operation::WithdrawDelegation(fx.keeper.delegation_id),
-        &fx.admin,
-        None
-    )
-    .is_err());
+    assert!(
+        propose(
+            &verifier.view(),
+            Operation::WithdrawDelegation(fx.keeper.delegation_id),
+            &fx.admin,
+            None
+        )
+        .is_err()
+    );
 }
 
 /// A checkpoint restores only against its pin.
@@ -412,7 +479,11 @@ fn checkpoint_round_trip() {
     let (bytes, pin) = verifier.checkpoint();
     let restored = Verifier::from_checkpoint(&bytes, &pin).unwrap();
     assert_eq!(restored.head(), verifier.head());
-    assert!(restored.view().authorizes(&record.installation_id, &record.identity_key));
+    assert!(
+        restored
+            .view()
+            .authorizes(&record.installation_id, &record.identity_key)
+    );
     let (again, _) = Checkpoint::encode(&restored.view());
     assert_eq!(again, bytes, "the encoding is canonical");
 
@@ -466,7 +537,11 @@ fn pin_store_survives_restart_and_refuses_rollback() {
         let change = add_machine_change(&fx, &verifier.view(), &record, &secret);
         verifier.offer(&change).unwrap();
         store.record(&verifier, &change).unwrap();
-        log_sizes.push(std::fs::metadata(dir.path().join("roster/changes.log")).unwrap().len());
+        log_sizes.push(
+            std::fs::metadata(dir.path().join("roster/changes.log"))
+                .unwrap()
+                .len(),
+        );
     }
     let mut reopened = PinStore::open(dir.path().join("roster")).unwrap();
     assert_eq!(reopened.load().unwrap().head(), verifier.head());
@@ -484,7 +559,10 @@ fn pin_store_survives_restart_and_refuses_rollback() {
 
     store.compact(&verifier).unwrap();
     assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
-    let loaded = PinStore::open(dir.path().join("roster")).unwrap().load().unwrap();
+    let loaded = PinStore::open(dir.path().join("roster"))
+        .unwrap()
+        .load()
+        .unwrap();
     assert_eq!(loaded.head(), verifier.head());
 
     let empty = tempfile::tempdir().unwrap();
@@ -520,7 +598,9 @@ fn cutover_sets_aside_unproven_machines() {
             legacy_fingerprint: None,
         },
         cutover::InventoryEntry {
-            proof: Some(cutover::prove_for_cutover(&fx.deployment, &duplicate, &good_secret).unwrap()),
+            proof: Some(
+                cutover::prove_for_cutover(&fx.deployment, &duplicate, &good_secret).unwrap(),
+            ),
             record: duplicate,
             legacy_fingerprint: None,
         },
@@ -543,7 +623,11 @@ fn cutover_sets_aside_unproven_machines() {
     let pin = builder.pin().unwrap();
     let genesis = builder.sign(&[&fx.admin], &fx.keeper).unwrap().to_bytes();
     let verifier = Verifier::from_genesis(&genesis, &pin).unwrap();
-    assert!(verifier.view().authorizes(&good.installation_id, &good.identity_key));
+    assert!(
+        verifier
+            .view()
+            .authorizes(&good.installation_id, &good.identity_key)
+    );
 }
 
 /// Hostile encodings fail cleanly before allocation.
@@ -568,14 +652,26 @@ fn decoder_refuses_non_canonical_input() {
     // Wrong marker.
     let mut marker = change.clone();
     marker[0] = b'X';
-    assert_eq!(Delta::from_bytes(&marker).unwrap_err(), DecodeError::WrongFormat);
+    assert_eq!(
+        Delta::from_bytes(&marker).unwrap_err(),
+        DecodeError::WrongFormat
+    );
     let header = Header::peek(&change).unwrap();
     assert_eq!(header.generation, 1);
     // A huge declared tag count is refused without allocating.
     let mut huge = change.clone();
     // Tag count sits right before the admin presence byte: header + op tag +
     // fixed record fields; find it from the end of the record encoding.
-    let tag_count_at = infraternal_roster::object::HEADER_BYTES + 1 + 16 + infraternal_roster::record::COMPOSITE_KEY_BYTES + 33 + 1 + 1 + 1 + 5 + 1;
+    let tag_count_at = infraternal_roster::object::HEADER_BYTES
+        + 1
+        + 16
+        + infraternal_roster::record::COMPOSITE_KEY_BYTES
+        + 33
+        + 1
+        + 1
+        + 1
+        + 5
+        + 1;
     huge[tag_count_at] = 0xff;
     huge[tag_count_at + 1] = 0xff;
     assert_eq!(

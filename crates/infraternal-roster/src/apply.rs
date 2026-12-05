@@ -12,8 +12,7 @@ use crate::error::RosterError;
 use crate::ids::Digest;
 use crate::limits;
 use crate::object::{
-    Delta, Operation, SetupClaimOp, contexts, possession_context, possession_statement,
-    verify_with,
+    Delta, Operation, SetupClaimOp, contexts, possession_context, possession_statement, verify_with,
 };
 use crate::record::{MachineRecord, Retirement, Role};
 use crate::state::{PolicyState, RosterState};
@@ -42,7 +41,9 @@ pub(crate) fn check_change(
         return Err(RosterError::WrongParent);
     }
     if delta.keeper_id != state.keeper().delegation_id {
-        return Err(RosterError::Signature("change names a keeper that is not current"));
+        return Err(RosterError::Signature(
+            "change names a keeper that is not current",
+        ));
     }
     if let (Some(admin_id), Some(sig)) = (&delta.admin_id, &delta.admin_sig) {
         let admin = state
@@ -56,7 +57,13 @@ pub(crate) fn check_change(
             .subject_sig
             .as_ref()
             .ok_or(RosterError::Signature("missing possession proof"))?;
-        verify_with(key, possession_context(&delta.op), &statement.0, sig, "possession")?;
+        verify_with(
+            key,
+            possession_context(&delta.op),
+            &statement.0,
+            sig,
+            "possession",
+        )?;
     }
     check_operation(state, &delta.op, delta.admin_id.as_ref())
 }
@@ -72,11 +79,16 @@ pub(crate) fn check_order(
     delta: &Delta,
     digest: &Digest,
 ) -> Result<(), RosterError> {
-    let sig = delta
-        .keeper_sig
-        .as_ref()
-        .ok_or(RosterError::Signature("change is not ordered by the keeper"))?;
-    verify_with(&state.keeper().key, contexts::ORDER, &digest.0, sig, "keeper")
+    let sig = delta.keeper_sig.as_ref().ok_or(RosterError::Signature(
+        "change is not ordered by the keeper",
+    ))?;
+    verify_with(
+        &state.keeper().key,
+        contexts::ORDER,
+        &digest.0,
+        sig,
+        "keeper",
+    )
 }
 
 /// The key that must prove possession for an operation that adds one.
@@ -200,10 +212,14 @@ fn check_new_machine(state: &RosterState, record: &MachineRecord) -> Result<(), 
     record.identity_key.parse()?;
     let id = &record.installation_id;
     if state.machines.contains_key(id) {
-        return Err(RosterError::Refused("installation is already in the roster"));
+        return Err(RosterError::Refused(
+            "installation is already in the roster",
+        ));
     }
     if state.retired_machines.contains_key(id) {
-        return Err(RosterError::Refused("installation ID was removed and cannot rejoin"));
+        return Err(RosterError::Refused(
+            "installation ID was removed and cannot rejoin",
+        ));
     }
     if state.key_in_use(&record.identity_key.ed25519_half()) {
         return Err(RosterError::Refused("identity key is in use or retired"));
@@ -231,13 +247,17 @@ fn check_delegation(
             return Err(RosterError::Refused("a delegation keeps its role"));
         }
         if delegation.epoch <= existing.epoch {
-            return Err(RosterError::Refused("a replaced delegation needs a higher epoch"));
+            return Err(RosterError::Refused(
+                "a replaced delegation needs a higher epoch",
+            ));
         }
         if existing.key.ed25519_half() != half && state.key_in_use(&half) {
             return Err(RosterError::Refused("delegation key is already in use"));
         }
         if existing.key == delegation.key {
-            return Err(RosterError::Refused("a replaced delegation needs a new key"));
+            return Err(RosterError::Refused(
+                "a replaced delegation needs a new key",
+            ));
         }
         return Ok(());
     }
@@ -266,7 +286,9 @@ fn check_claim(state: &RosterState, claim: &SetupClaimOp) -> Result<(), RosterEr
         .ok_or(RosterError::Refused("setup policy is not active"))?;
     let policy = &entry.policy;
     if claim.accepted_at < policy.not_before || claim.accepted_at >= policy.not_after {
-        return Err(RosterError::Refused("setup claim outside the policy window"));
+        return Err(RosterError::Refused(
+            "setup claim outside the policy window",
+        ));
     }
     if claim.accepted_at < state.last_accepted_at {
         return Err(RosterError::Refused("setup claim time goes back"));
@@ -279,13 +301,19 @@ fn check_claim(state: &RosterState, claim: &SetupClaimOp) -> Result<(), RosterEr
     }
     let record = &claim.record;
     if policy.allowed_kinds & record.kind.mask_bit() == 0 {
-        return Err(RosterError::Refused("setup policy does not allow this machine kind"));
+        return Err(RosterError::Refused(
+            "setup policy does not allow this machine kind",
+        ));
     }
     if policy.allowed_modes & record.mode.mask_bit() == 0 {
-        return Err(RosterError::Refused("setup policy does not allow this install mode"));
+        return Err(RosterError::Refused(
+            "setup policy does not allow this install mode",
+        ));
     }
     if record.tags != policy.tags {
-        return Err(RosterError::Refused("machine tags differ from the setup policy"));
+        return Err(RosterError::Refused(
+            "machine tags differ from the setup policy",
+        ));
     }
     check_new_machine(state, record)
 }

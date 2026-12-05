@@ -85,7 +85,10 @@ pub fn add_machine_change(
 ) -> Vec<u8> {
     let op = Operation::AddMachine(record.clone());
     let proof = prove_possession(&fx.deployment, &op, secret).unwrap();
-    order(propose(state, op, &fx.admin, Some(proof)).unwrap(), &fx.keeper)
+    order(
+        propose(state, op, &fx.admin, Some(proof)).unwrap(),
+        &fx.keeper,
+    )
 }
 
 /// An ordered change for an operation that adds no key.
