@@ -27,6 +27,7 @@ import { loadPhoneContext } from "./canvas/toolbar/phone-context-loader";
 // Ghostty and its WASM are fetched only once an authenticated user reaches the terminal.
 import type { TerminalClient } from "./terminal";
 import { predictiveEchoEnabled } from "./host-echo-signal";
+import { setLigaturesEnabled } from "./terminal-ligatures";
 
 /** Scoped action links open a complete review document, including from an already open tab. */
 const ACTION_APPROVAL_LINK = /^#(?:action-approval|people-request)=([A-Za-z0-9_-]{43})$/;
@@ -61,6 +62,8 @@ declare global {
       seedPrompt: () => Promise<void>;
       writeText: (text: string) => Promise<void>;
       setPredictiveEcho: (enabled: boolean) => void;
+      /** Flips the account's Ligatures switch for the page, as the Settings row does (J1854). */
+      setLigatures: (enabled: boolean) => void;
       baselineScreenText: (bytes: number[]) => Promise<string>;
       predictiveEcho: () => import("./predictive-echo").PredictiveEchoState | undefined;
       themeHistoryColors: () => { rows: number; indexed: number[]; truecolor: number[] };
@@ -838,6 +841,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
         seedPrompt: () => currentTerminal?.seedPromptForTest() ?? Promise.resolve(),
         writeText: (text) => currentTerminal?.writeTextForTest(text) ?? Promise.resolve(),
         setPredictiveEcho: (enabled) => currentTerminal?.setPredictiveEchoForTest(enabled),
+        setLigatures: (enabled) => { setLigaturesEnabled(enabled); },
         baselineScreenText: (bytes) => currentTerminal?.baselineScreenText(Uint8Array.from(bytes)) ?? Promise.resolve(""),
         predictiveEcho: () => currentTerminal?.predictiveEchoState,
         themeHistoryColors: () => currentTerminal?.readThemeHistoryColors() ?? { rows: 0, indexed: [], truecolor: [] },
