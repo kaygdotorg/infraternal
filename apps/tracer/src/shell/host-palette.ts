@@ -14,12 +14,15 @@ import type { WindowPlacement } from "./registry";
 export interface HostPaletteServices {
   sessions: { hosts(): readonly HostEntry[]; devices?(): readonly HostEntry[] };
   /** The removal flow. `label()` is undefined where the account cannot manage hosts. */
-  removal?: {
-    label(): string | undefined;
-    forget?(id: string, name: string, anchor: HTMLElement | null, returnFocus?: () => void): void;
-    remove(id: string, name: string, anchor: HTMLElement | null, returnFocus?: () => void): unknown;
-  };
+  removal?: HostRemovalFlow | undefined;
   openShell(hostId: string, where: WindowPlacement): void;
+}
+
+/** The removal calls the rows use. */
+interface HostRemovalFlow {
+  label(): string | undefined;
+  forget?(id: string, name: string, anchor: HTMLElement | null, returnFocus?: () => void): void;
+  remove(id: string, name: string, anchor: HTMLElement | null, returnFocus?: () => void): unknown;
 }
 
 /** Builds the rows for the hosts and devices the app lists now. */
