@@ -33,8 +33,22 @@ struct Key {
     id: String,
     device: String,
     scopes: Vec<String>,
-    expires_at: i64,
+    expires_at: Option<i64>,
     hard_expires_at: Option<i64>,
+    /// Join settings and the latest projected keeper receipt, when this key allows joins.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    join: Option<JoinSummary>,
+}
+
+/// Public activity derived from ordered roster admissions.
+#[derive(Serialize)]
+struct JoinSummary {
+    /// Immutable choices approved when the key was created.
+    settings: Value,
+    /// Use number from the most recent committed receipt.
+    uses: i64,
+    /// Last admitted machine's inventory label.
+    last_machine: Option<String>,
 }
 
 /// A target lookup also distinguishes recent policy inactivity from a permanent tombstone.
@@ -55,9 +69,10 @@ struct KeyClock {
 /// Caller-supplied values are bound outside the statement.
 macro_rules! effective_deadline {
     () => {
-        "MIN(k.expires_at,k.renewed_at+s.api_key_lifetime_days*86400,COALESCE(k.hard_expires_at,9223372036854775807))"
+        "MIN(k.expires_at,CASE k.inactivity_seconds WHEN 0 THEN 9223372036854775807 ELSE k.renewed_at+COALESCE(k.inactivity_seconds,s.api_key_lifetime_days*86400) END,COALESCE(k.hard_expires_at,9223372036854775807))"
     };
 }
+pub(super) use effective_deadline;
 
 impl KeyActor {
     /// Verify the exact capability and person in the current SQLite snapshot.
@@ -190,8 +205,13 @@ async fn inventory_page(
     let mut rows = sqlx::query(concat!(
         "SELECT k.rowid AS cursor,k.token_hash,k.device,k.scopes,k.hard_expires_at,",
         effective_deadline!(),
-        " AS deadline
-         FROM api_keys k INDEXED BY api_keys_user CROSS JOIN server_settings s
+        " AS deadline,p.settings,COALESCE(h.use_number,0) AS uses,h.hostname AS last_machine
+         FROM api_keys k INDEXED BY api_keys_user
+         LEFT JOIN api_join_policies p ON p.key_id=k.token_hash
+         LEFT JOIN api_join_hosts h ON h.policy_id=p.policy_id AND h.use_number=(
+            SELECT MAX(used.use_number) FROM api_join_hosts used WHERE used.policy_id=p.policy_id
+         )
+         CROSS JOIN server_settings s
          WHERE s.id=1 AND k.user_id=? AND k.rowid>? AND k.dead=0 AND ",
         effective_deadline!(),
         ">? ORDER BY k.rowid LIMIT ?",
@@ -208,12 +228,24 @@ async fn inventory_page(
     let keys = rows
         .into_iter()
         .map(|row| {
+            let settings: Option<String> = row.get("settings");
+            let join = settings
+                .map(|settings| -> Result<JoinSummary> {
+                    Ok(JoinSummary {
+                        settings: serde_json::from_str(&settings)?,
+                        uses: row.get("uses"),
+                        last_machine: row.get("last_machine"),
+                    })
+                })
+                .transpose()?;
+            let deadline: i64 = row.get("deadline");
             Ok(Key {
                 id: row.get("token_hash"),
                 device: row.get("device"),
                 scopes: serde_json::from_str(row.get("scopes"))?,
-                expires_at: row.get("deadline"),
+                expires_at: (deadline != i64::MAX).then_some(deadline),
                 hard_expires_at: row.get("hard_expires_at"),
+                join,
             })
         })
         .collect::<Result<Vec<_>>>()?;

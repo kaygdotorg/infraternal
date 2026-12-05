@@ -72,6 +72,15 @@ impl Caps {
         v6.chain(v4)
     }
 }
+
+/// Join keys can serve fleets. They use the approval networks with four times
+/// each allowance, on their own clock and bucket map.
+#[cfg(feature = "remote")]
+pub(super) fn join_key_source_caps(source: IpAddr) -> impl Iterator<Item = (Network, u8)> {
+    SOURCE_CAPS
+        .networks(source)
+        .map(|(network, cap)| (network, u8::try_from(cap * 4).unwrap_or(u8::MAX)))
+}
 /// Approval and receipt lifetime in seconds (D311).
 pub(super) const APPROVAL_LIFETIME: i64 = 600;
 /// How often one machine join may be opened for review.
@@ -1083,8 +1092,16 @@ impl Auth {
     ) -> Result<Option<String>> {
         // Serialize expiry, policy clamping, renewal and revocation. A dead row
         // remains dead even if the owner subsequently lengthens the policy.
-        let row = sqlx::query("SELECT user_id,scopes,renewed_at,expires_at,hard_expires_at,dead,api_key_lifetime_days FROM api_keys CROSS JOIN server_settings WHERE server_settings.id=1 AND token_hash=? AND EXISTS(SELECT 1 FROM users WHERE id=api_keys.user_id AND removed_at IS NULL)")
-            .bind(token_hash).fetch_optional(&mut **tx).await?;
+        let row = sqlx::query(concat!(
+            "SELECT k.user_id,k.scopes,k.renewed_at,k.expires_at,k.hard_expires_at,k.dead,
+                 k.inactivity_seconds,s.api_key_lifetime_days,",
+            super::keys::effective_deadline!(),
+            " AS deadline FROM api_keys k CROSS JOIN server_settings s WHERE s.id=1
+                 AND k.token_hash=? AND EXISTS(SELECT 1 FROM users WHERE id=k.user_id AND removed_at IS NULL)",
+        ))
+        .bind(token_hash)
+        .fetch_optional(&mut **tx)
+        .await?;
         // Sample only after the caller acquired the writer and the key was read.
         let wall_time = match wall_time {
             Some(time) => time,
@@ -1096,12 +1113,12 @@ impl Auth {
         };
         let renewed_at: i64 = row.get("renewed_at");
         let stored_expiry: i64 = row.get("expires_at");
-        let lifetime = row.get::<i64, _>("api_key_lifetime_days") * 86400;
+        let inactivity: Option<i64> = row.get("inactivity_seconds");
+        let lifetime =
+            inactivity.unwrap_or_else(|| row.get::<i64, _>("api_key_lifetime_days") * 86400);
         // The approved lifetime (D333) is an absolute end; renewal slides only up to it.
         let hard_end: Option<i64> = row.get("hard_expires_at");
-        let deadline = stored_expiry
-            .min(renewed_at + lifetime)
-            .min(hard_end.unwrap_or(i64::MAX));
+        let deadline: i64 = row.get("deadline");
         if row.get::<bool, _>("dead") || deadline <= now {
             sqlx::query("UPDATE api_keys SET dead=1,expires_at=? WHERE token_hash=? AND dead=0")
                 .bind(deadline)
@@ -1112,12 +1129,18 @@ impl Auth {
         }
         let scopes: Vec<String> = serde_json::from_str(row.get("scopes"))?;
         let allowed = scopes.iter().any(|s| s == scope);
-        if allowed && now.saturating_sub(renewed_at) >= 3600 {
+        // Keep legacy device renewals batched. An explicit inactivity window may be short
+        // enough that batching would end a key in active use.
+        let renewal_interval = if inactivity.is_some() { 1 } else { 3600 };
+        if allowed && lifetime > 0 && now.saturating_sub(renewed_at) >= renewal_interval {
             sqlx::query(
                 "UPDATE api_keys SET renewed_at=?,expires_at=? WHERE token_hash=? AND dead=0",
             )
             .bind(now)
-            .bind((now + lifetime).min(hard_end.unwrap_or(i64::MAX)))
+            .bind(
+                now.saturating_add(lifetime)
+                    .min(hard_end.unwrap_or(i64::MAX)),
+            )
             .bind(token_hash)
             .execute(&mut **tx)
             .await?;

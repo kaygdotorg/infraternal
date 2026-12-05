@@ -34,6 +34,8 @@ use zeroize::Zeroizing;
 /// The three words a waiting device and its approval page both show.
 mod match_words;
 pub use match_words::{MATCH_WORD_COUNT, device_match_words, match_words, stored_match_words};
+/// Private-input setup keys and the unattended join request (D370, D449).
+pub mod setup_key;
 
 /// The scopes every sign-in asks for.
 pub const SCOPES: [&str; 3] = ["hosts:read", "sessions:read", "status:read"];

@@ -1228,6 +1228,64 @@ async fn execute(
             auth.api_list_page(cookie(headers)?, request.after, now)
                 .await?
         }
+        #[cfg(feature = "remote")]
+        "api-join-review" => {
+            auth.review_join_key(cookie(headers)?, body(value)?, now)
+                .await?
+        }
+        #[cfg(feature = "remote")]
+        "api-join-create" => {
+            auth.create_join_key(cookie(headers)?, body(value)?, now)
+                .await?
+        }
+        #[cfg(feature = "remote")]
+        "api-join-inbox" => {
+            let _: Empty = body(value)?;
+            let session = auth.session(cookie(headers)?, now).await?;
+            if !session.owner {
+                return Err(Error::Denied);
+            }
+            let mut tx = auth.pool.begin().await?;
+            let items = super::join_key_inbox::unread(&mut tx, &session.user_id, now).await?;
+            tx.commit().await?;
+            json!({"items": items})
+        }
+        #[cfg(feature = "remote")]
+        "api-join-dismiss" => {
+            let target: super::join_key_inbox::Dismiss = body(value)?;
+            let session = auth.session(cookie(headers)?, now).await?;
+            if !session.owner {
+                return Err(Error::Denied);
+            }
+            let mut tx = infraternal_plugin_api::storage::begin_immediate(&auth.pool).await?;
+            super::require_live_session_tx(&mut tx, &hash(cookie(headers)?), &session.user_id, now)
+                .await?;
+            let changed = super::join_key_inbox::dismiss(
+                &mut tx,
+                &session.user_id,
+                &target.key_id,
+                target.batch,
+                now,
+            )
+            .await?;
+            auth.join_keys_events.commit(tx, changed).await?;
+            json!({"dismissed": changed})
+        }
+        #[cfg(feature = "remote")]
+        "machine-join" => {
+            if source.is_unspecified() {
+                return Err(Error::RemoteUnavailable);
+            }
+            return Ok(
+                match auth
+                    .join_with_api_key(command_bearer(headers)?, body(value)?, source)
+                    .await
+                {
+                    Ok(receipt) => Json(receipt).into_response(),
+                    Err(refusal) => refusal.into_response(),
+                },
+            );
+        }
         "api-revoke" => {
             let b: Revoke = body(value)?;
             let result = auth
@@ -1494,6 +1552,7 @@ async fn ingress(
             action,
             "device-start"
                 | "device-redeem"
+                | "machine-join"
                 | "people-command-start"
                 | "people-command-result"
                 | "proxy-grant-start"
@@ -1516,7 +1575,7 @@ async fn ingress(
     // spend it and refuse every other `up` and sign-in (#263, J122 P2). They are
     // limited per source network by the runtime's source admission, and the
     // state they create is bounded by the pending-approval caps instead.
-    if matches!(action, "device-start" | "device-redeem") {
+    if matches!(action, "device-start" | "device-redeem" | "machine-join") {
         return Ok(());
     }
     // Browser actions are budgeted per enclosing network (IPv6 /48, IPv4

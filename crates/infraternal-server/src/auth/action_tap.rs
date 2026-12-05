@@ -71,6 +71,12 @@ pub(crate) enum TapAction {
     /// Approve an immutable command submitted by a scoped CLI key.
     #[serde(rename = "people.command")]
     PeopleCommand { request: String },
+    /// Create an API join key with the exact settings shown before the tap.
+    #[serde(rename = "keys.create-join")]
+    CreateJoinKey {
+        /// Canonical digest of the immutable join settings.
+        settings_digest: String,
+    },
     /// Approve exactly the immutable scope named by this request.
     #[cfg(feature = "credential-proxy")]
     #[serde(rename = "secrets.proxy.grant")]
@@ -102,6 +108,7 @@ impl TapAction {
                 Err(Error::PeopleUsernameInvalid)
             }
             Self::PeopleCommand { request } => super::crypto::valid_secret(request),
+            Self::CreateJoinKey { settings_digest } => super::crypto::valid_secret(settings_digest),
             #[cfg(feature = "credential-proxy")]
             Self::ProxyGrant {
                 request,
@@ -160,6 +167,9 @@ pub(crate) fn digest(action: &TapAction) -> String {
         TapAction::RemovePerson { id } => format!("infraternal/tap/v1|people.remove|{id}"),
         TapAction::PeopleCommand { request } => {
             format!("infraternal/tap/v1|people.command|{request}")
+        }
+        TapAction::CreateJoinKey { settings_digest } => {
+            format!("infraternal/tap/v1|keys.create-join|{settings_digest}")
         }
         #[cfg(feature = "credential-proxy")]
         TapAction::ProxyGrant {
