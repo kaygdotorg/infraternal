@@ -64,6 +64,10 @@ export function serverAccessReports(): AccessReportService {
 
 /** How long the "it is in your Inbox" toast stays. */
 const TOAST_MS = 9000;
+/** A transient error gets one pending retry, with the same bounds as dev's Inbox backoff. */
+const INITIAL_RETRY_MS = 1000;
+/** Limit retry delay during an outage so the list recovers after the endpoint returns. */
+const MAX_RETRY_MS = 30_000;
 
 /** The title of the collapsed line: short, host first, so several lines stay told apart. */
 export function accessReportTitle(entry: AccessReportEntry): string {
@@ -109,22 +113,45 @@ export function createAccessReportInbox(core: CoreScreen, service: AccessReportS
   let known = new Set<string>();
   let loaded = false;
   let disposed = false;
+  let dismissalFailed = false;
+  let retryPending = false;
+  let retryTimer: number | undefined;
+  let retryDelay = INITIAL_RETRY_MS;
   const keyOf = (entry: AccessReportEntry): string => `${entry.host_id}:${entry.person_id}`;
   const publish = (): void => {
     const items = entries.map((entry) => accessReportItem(entry, dismiss));
     const inbox = items.length ? inboxFor(core) : existingInbox(core);
     inbox?.set("access-left", items);
   };
+  /** Show a failed dismissal only while this screen is alive and visible. */
+  const showDismissalFailure = (): void => {
+    if (!dismissalFailed) return;
+    dismissalFailed = false;
+    core.toast.show({ message: "Couldn't dismiss this report. Check your connection and try again.", tone: "error", duration: 6000 });
+    clearRetryTimer();
+    void refresh();
+  };
   const dismiss = (entry: AccessReportEntry): void => {
     // Gone at once; a failed call brings it back on the next ask, so a dismissal never looks done when it is not.
     entries = entries.filter((other) => keyOf(other) !== keyOf(entry));
     publish();
-    void service.dismiss(entry.host_id, entry.person_id).catch(() => { core.toast.show({ message: "Couldn't dismiss this report. Check your connection and try again.", tone: "error", duration: 6000 }); void refresh(); });
+    void service.dismiss(entry.host_id, entry.person_id).catch(() => {
+      if (disposed) return;
+      dismissalFailed = true;
+      if (document.visibilityState === "visible") showDismissalFailure();
+    });
+  };
+  /** Drop the scheduled wake while retaining the need to reconcile the list. */
+  const clearRetryTimer = (): void => {
+    if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+    retryTimer = undefined;
   };
   const refresh = coalesceInboxReads(async () => {
-    if (disposed || document.visibilityState !== "visible") return;
+    if (disposed || document.visibilityState !== "visible" || retryTimer !== undefined) return;
+    retryPending = false;
     try {
       const answer = await service.list();
+      retryDelay = INITIAL_RETRY_MS;
       if (disposed || document.visibilityState !== "visible") return;
       entries = answer.reports;
       // The first answer says nothing aloud when the person already knew (no toast for what waited before this page);
@@ -135,16 +162,38 @@ export function createAccessReportInbox(core: CoreScreen, service: AccessReportS
       publish();
       if (fresh.length) core.toast.show({ message: arrivalMessage(fresh), duration: TOAST_MS, dismissible: true, icon: fresh.some((entry) => entry.outcome !== "unchanged") ? ICON_ALERT : ICON_CIRCLE_CHECK });
     } catch (error) {
-      if (!disposed && error instanceof AccessReportError && (error.status === 403 || error.status === 401)) {
-        entries = [];
-        publish();
+      if (disposed) return;
+      if (error instanceof AccessReportError && (error.status === 403 || error.status === 401)) {
+        retryDelay = INITIAL_RETRY_MS;
+        if (document.visibilityState === "visible") {
+          entries = [];
+          publish();
+        }
+        return;
+      }
+      retryPending = true;
+      if (document.visibilityState === "visible") {
+        retryTimer = window.setTimeout(() => { retryTimer = undefined; void refresh(); }, retryDelay);
+        retryDelay = Math.min(retryDelay * 2, MAX_RETRY_MS);
       }
     }
   });
+  /** Resume a pending read or dismissal notice on return, without a wake in the background. */
+  const onVisibility = (): void => {
+    if (document.visibilityState !== "visible") {
+      clearRetryTimer();
+      return;
+    }
+    showDismissalFailure();
+    if (retryPending) void refresh();
+  };
+  document.addEventListener("visibilitychange", onVisibility);
   return {
     refresh,
     dispose() {
       disposed = true;
+      clearRetryTimer();
+      document.removeEventListener("visibilitychange", onVisibility);
       existingInbox(core)?.set("access-left", []);
     },
   };

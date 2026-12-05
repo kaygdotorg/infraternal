@@ -881,14 +881,25 @@ async fn run_socket(
                         ).await.is_err() { break; }
                 }
                 update = inbox.changed() => {
-                    let Some((topic, sub_id)) = update else { break };
-                    if viewer.hidden_since().is_none()
-                        && while_authorized(&state, &user_id, &session_token, false, async {
-                            if topic.admits(&state, &user_id).await? {
-                                send_inbox_refresh(&mut sink, sub_id, &mut encode).await?;
+                    let Some(update) = update else { break };
+                    let visible = viewer.hidden_since().is_none();
+                    if !visible && matches!(update, InboxChange::List(..)) { continue; }
+                    if while_authorized(&state, &user_id, &session_token, false, async {
+                        match update {
+                            InboxChange::Role(sub_id) => {
+                                inbox.sync_waiting(&state, &user_id, sub_id).await?;
+                                if visible {
+                                    send_inbox_refresh(&mut sink, sub_id, &mut encode).await?;
+                                }
                             }
-                            Ok(())
-                        }).await.is_err() { break; }
+                            InboxChange::List(topic, sub_id) => {
+                                if topic.admits(&state, &user_id).await? {
+                                    send_inbox_refresh(&mut sink, sub_id, &mut encode).await?;
+                                }
+                            }
+                        }
+                        Ok(())
+                    }).await.is_err() { break; }
                 }
                 changed = revocations.changed() => {
                     if changed.is_err() { break; }
@@ -1018,15 +1029,8 @@ async fn run_socket(
                             && let Frame::Subscribe { sub_id, filter_json } = decoded.frame
                             && let Some(topic) = InboxTopic::parse(filter_json) {
                             if while_authorized(&state, &user_id, &session_token, false, async {
-                                let slot = inbox.slot(topic);
-                                *slot = if topic.admits(&state, &user_id).await? {
-                                    // Register before the refresh that starts the HTTP snapshot.
-                                    let account = matches!(topic, InboxTopic::AccessReports).then_some(user_id.as_str());
-                                    Some((sub_id, state.auth.inbox_events(account)))
-                                } else {
-                                    None
-                                };
-                                if slot.is_some() && viewer.hidden_since().is_none() {
+                                let acknowledged = inbox.subscribe(&state, &user_id, sub_id, topic).await?;
+                                if acknowledged && viewer.hidden_since().is_none() {
                                     send_inbox_refresh(&mut sink, sub_id, &mut encode).await?;
                                 }
                                 Ok(())
@@ -1502,32 +1506,76 @@ impl InboxTopic {
     }
 }
 
-/// One coalescing cursor per list. Resubscribing replaces the old cursor.
+/// Coalescing cursors for the Inbox. Resubscribing replaces the old cursor.
 #[derive(Default)]
 struct InboxSubscriptions {
     /// The shared list for people with the approval role.
     waiting: InboxCursor,
     /// The authenticated Owner's report list.
     reports: InboxCursor,
+    /// The account's role remains watched even when the shared list is refused.
+    waiting_role: InboxCursor,
 }
 
 /// The browser's subscription ID and the watch cursor installed for it.
 type InboxCursor = Option<(u32, crate::auth::AccountSubscription)>;
 
+/// An Inbox socket wakes for a list change or a change to its own approval role.
+enum InboxChange {
+    /// Recheck list authority before sending the hint.
+    List(InboxTopic, u32),
+    /// Recompute admission and tell the client to reconcile its rows.
+    Role(u32),
+}
+
 impl InboxSubscriptions {
-    /// Replace the subscription for this list.
-    fn slot(&mut self, topic: InboxTopic) -> &mut InboxCursor {
+    /// Install watches before the initial acknowledgement. A waiting-device refusal
+    /// also acknowledges the subscription so a reconnect clears an older snapshot.
+    async fn subscribe(
+        &mut self,
+        state: &WebSocketState,
+        user: &str,
+        sub_id: u32,
+        topic: InboxTopic,
+    ) -> Result<bool, ()> {
         match topic {
-            InboxTopic::WaitingDevices => &mut self.waiting,
-            InboxTopic::AccessReports => &mut self.reports,
+            InboxTopic::WaitingDevices => {
+                self.waiting_role = Some((sub_id, state.auth.inbox_role_events(user)));
+                self.sync_waiting(state, user, sub_id).await?;
+                Ok(true)
+            }
+            InboxTopic::AccessReports => {
+                self.reports = if topic.admits(state, user).await? {
+                    Some((sub_id, state.auth.inbox_events(Some(user))))
+                } else {
+                    None
+                };
+                Ok(self.reports.is_some())
+            }
         }
     }
 
-    /// Wait for either list to change. A cursor without a subscriber stays idle.
-    async fn changed(&mut self) -> Option<(InboxTopic, u32)> {
+    /// Register before checking the role. A commit during admission must reach the
+    /// first HTTPS snapshot or leave a pending wake. A refused cursor is dropped.
+    async fn sync_waiting(
+        &mut self,
+        state: &WebSocketState,
+        user: &str,
+        sub_id: u32,
+    ) -> Result<(), ()> {
+        self.waiting = Some((sub_id, state.auth.inbox_events(None)));
+        if !InboxTopic::WaitingDevices.admits(state, user).await? {
+            self.waiting = None;
+        }
+        Ok(())
+    }
+
+    /// Wait for a list or role to change. A cursor without a subscriber stays idle.
+    async fn changed(&mut self) -> Option<InboxChange> {
         tokio::select! {
-            sub_id = inbox_cursor_changed(&mut self.waiting) => sub_id.map(|id| (InboxTopic::WaitingDevices, id)),
-            sub_id = inbox_cursor_changed(&mut self.reports) => sub_id.map(|id| (InboxTopic::AccessReports, id)),
+            sub_id = inbox_cursor_changed(&mut self.waiting_role) => sub_id.map(InboxChange::Role),
+            sub_id = inbox_cursor_changed(&mut self.waiting) => sub_id.map(|id| InboxChange::List(InboxTopic::WaitingDevices, id)),
+            sub_id = inbox_cursor_changed(&mut self.reports) => sub_id.map(|id| InboxChange::List(InboxTopic::AccessReports, id)),
         }
     }
 }

@@ -1187,8 +1187,8 @@ async fn recovery_completion_notice_precedes_signed_out_socket() {
     }
 }
 
-/// The Inbox watch precedes its first read, follows committed device changes, and only
-/// acknowledges an authorized subscriber. A new connection gets a fresh read even
+/// The Inbox watch precedes its first read and delivers device changes only to
+/// authorized subscribers. A new connection gets a fresh read even
 /// if nothing changed while it was disconnected.
 #[tokio::test(start_paused = true)]
 async fn inbox_waiting_devices_refresh_only_approvers_and_resync_on_reconnect() {
@@ -1246,6 +1246,7 @@ async fn inbox_waiting_devices_refresh_only_approvers_and_resync_on_reconnect() 
     let mut owner = subscribe(f.session.clone()).await;
     let mut other = subscribe(member_session).await;
     assert_refresh(read_client_frame(&mut owner).await);
+    assert_refresh(read_client_frame(&mut other).await);
     for approve in [true, false] {
         let start = f
             .auth

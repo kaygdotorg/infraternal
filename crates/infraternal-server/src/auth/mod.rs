@@ -310,6 +310,8 @@ pub struct Auth {
     join_approval_changes: Arc<account_events::AccountEvents>,
     /// Committed invalidations for the Inbox approval list and account reports.
     inbox_changes: Arc<account_events::AccountEvents>,
+    /// Each account's own committed changes to waiting-device approval authority.
+    inbox_role_changes: Arc<account_events::AccountEvents>,
     /// Cap long requests even when clients reuse a valid capability.
     join_approval_waiters: Arc<tokio::sync::Semaphore>,
     recovery_changes: Arc<account_events::AccountEvents>,
@@ -471,6 +473,7 @@ impl Auth {
             action_approvals: people_command::PeopleCommands::default(),
             join_approval_changes: Arc::default(),
             inbox_changes: Arc::default(),
+            inbox_role_changes: Arc::default(),
             join_approval_waiters: Arc::new(tokio::sync::Semaphore::new(128)),
             recovery_changes: Arc::default(),
             recovery_clock,

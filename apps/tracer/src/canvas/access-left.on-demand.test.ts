@@ -33,7 +33,7 @@ beforeEach(() => {
   const target = { addEventListener() {}, removeEventListener() {} };
   Object.assign(globalThis, {
     window: { ...target, setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, setInterval: globalThis.setInterval, clearInterval: globalThis.clearInterval },
-    document: { ...target, visibilityState: "visible" },
+    document: Object.assign(new EventTarget(), { visibilityState: "visible" }),
   });
 });
 afterEach(() => {
@@ -61,6 +61,96 @@ function fakeCore(): { core: CoreScreen; said: string[] } {
   const core = { toast: { show: (options: { message: string }) => { said.push(options.message); return "t"; }, dismiss: () => {} } } as unknown as CoreScreen;
   return { core, said };
 }
+
+/** Change the tab state and send the same event the production source listens for. */
+function visibility(state: "visible" | "hidden"): void {
+  Object.assign(document, { visibilityState: state });
+  document.dispatchEvent(new Event("visibilitychange"));
+}
+
+test("a failed report read retries with bounded backoff and sleeps while hidden", async () => {
+  const { core } = fakeCore();
+  let next = 0;
+  let reads = 0;
+  let down = true;
+  const timers = new Map<number, { delay: number; fire: () => void }>();
+  Object.assign(window, {
+    setTimeout(handler: TimerHandler, delay = 0): number {
+      if (typeof handler !== "function") throw new Error("expected a timer callback");
+      timers.set(++next, { delay, fire: () => { handler(); } });
+      return next;
+    },
+    clearTimeout(id?: number): void { if (id !== undefined) timers.delete(id); },
+  });
+  const source = createAccessReportInbox(core, {
+    list: async () => {
+      reads++;
+      if (down) throw new AccessReportError("down", 503);
+      return { reports: [entry()], more: 0 };
+    },
+    dismiss: async () => {},
+  });
+  try {
+    await source.refresh();
+    await Promise.all(Array.from({ length: 20 }, () => source.refresh()));
+    expect(reads).toBe(1);
+    for (const delay of [1000, 2000, 4000, 8000, 16_000, 30_000, 30_000]) {
+      expect(timers.size).toBe(1);
+      const [id, timer] = [...timers][0]!;
+      expect(timer.delay).toBe(delay);
+      timers.delete(id);
+      timer.fire();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    expect(reads).toBe(8);
+    expect(timers.size).toBe(1);
+    visibility("hidden");
+    expect(timers.size).toBe(0);
+    down = false;
+    visibility("visible");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(reads).toBe(9);
+    expect(published.get("access-left")).toHaveLength(1);
+    expect(timers.size).toBe(0);
+  } finally {
+    source.dispose();
+  }
+});
+
+test.each(["disposed", "hidden"] as const)("a dismissal failure waits when the screen is %s", async (state) => {
+  const { core, said } = fakeCore();
+  let reject!: (error: Error) => void;
+  const dismissal = new Promise<void>((_, fail) => { reject = fail; });
+  let reads = 0;
+  const source = createAccessReportInbox(core, {
+    list: async () => { reads++; return { reports: [entry()], more: 0 }; },
+    dismiss: () => dismissal,
+  });
+  try {
+    await source.refresh();
+    pressFirstAction();
+    if (state === "disposed") source.dispose();
+    else visibility("hidden");
+    reject(new AccessReportError("down", 503));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(said).toEqual([]);
+    expect(reads).toBe(1);
+    if (state === "hidden") {
+      visibility("visible");
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(said).toHaveLength(1);
+      expect(reads).toBe(2);
+      expect(published.get("access-left")).toHaveLength(1);
+    }
+  } finally {
+    source.dispose();
+  }
+});
 
 test("only the earliest visible pending device has a timer; expiry rereads the list", async () => {
   const { core } = fakeCore();
@@ -251,6 +341,8 @@ test("a refusal withdraws every line; a failed fetch keeps what is shown", async
   await source.refresh();
   expect(published.get("access-left")?.length).toBe(1);
   outcome = "refused";
+  visibility("hidden");
+  visibility("visible");
   await source.refresh();
   expect(published.get("access-left")).toEqual([]);
   const before = asked;

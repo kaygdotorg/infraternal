@@ -146,8 +146,11 @@ cell size even when the grid is capped.
 
 The Inbox uses `Subscribe` on control stream 0 with
 `{"topic":"auth.device-waiting"}` or `{"topic":"remote.access-reports"}`.
-The device topic is for the owner and administrators. Report hints go to the
-owner account whose authorized list changed. The server installs the watch
+Device list changes go to the owner and administrators. The device topic
+acknowledges each visible subscriber and also sends a hint when that
+account's approval role changes. The authorized list returns a refusal on
+demotion so the client can clear earlier rows. Report hints go to the owner
+account whose authorized list changed. The server installs the watch
 before sending an empty JSON object on that subscription, and sends the same
 hint after a change commits. Read the matching HTTPS list on the first hint,
 after a change, and after reconnecting or returning to a visible tab. A hint
