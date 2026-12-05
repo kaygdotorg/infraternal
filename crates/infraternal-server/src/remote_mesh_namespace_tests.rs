@@ -671,7 +671,10 @@ async fn peer_evidence(actor: &EmbeddedAgent) -> (usize, u64, u64) {
 ///
 /// `GotaTun` keeps its peer counters inside the node process, so a test reads them through the
 /// node's own listing rather than from the kernel (owner, 2026-12-05, #260).
-async fn peer_carries_traffic(actor: &EmbeddedAgent, key: PublicKey) -> bool {
+async fn peer_carries_traffic(
+    actor: &EmbeddedAgent,
+    key: infraternal_plugin_mesh::policy::model::PublicKey,
+) -> bool {
     let mut cursor = serde_json::Value::Null;
     loop {
         let input = serde_json::to_vec(&serde_json::json!({"cursor":cursor})).unwrap();
@@ -775,6 +778,7 @@ fn firewall_listing(pid: Option<u32>, scratch: &Path) {
     .unwrap();
 }
 
+/// Moves a live terminal between mesh paths in real namespaces and checks it survives every move.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "Run as real root inside disposable network AND mount namespaces, in the local CPUWeight scope."]
 // Keep the complete path/PTY lifecycle in one fixture so every assertion observes the same open attachment.

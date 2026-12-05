@@ -2487,6 +2487,7 @@ pub(crate) mod tests {
         );
     }
 
+    /// The engine record lives in its own file, so it survives a rewrite of the public snapshot.
     #[test]
     fn selected_engine_is_durable_outside_the_legacy_public_snapshot() {
         let directory = Directory::new();

@@ -136,12 +136,14 @@ fn range_objects_reject_unknown_duplicate_and_positional_fields() {
     );
 }
 
+/// Compact access deltas keep the node's identity and refuse a wrong base, with the nft guard.
 #[test]
 #[ignore = "Run in an isolated user/network namespace with CAP_NET_ADMIN."]
 fn nft_compact_delta_preserves_identity_and_refuses_invalid_bases() {
     engine_case(false);
 }
 
+/// The same compact-delta checks with the compatibility nf_tables frontend.
 #[test]
 #[ignore = "Run in an isolated user/network namespace with CAP_NET_ADMIN."]
 fn nf_tables_compact_delta_preserves_identity_and_refuses_invalid_bases() {

@@ -201,6 +201,9 @@ fn assert_foreign_routes() {
     }
 }
 
+/// Kill a child node with SIGKILL at `boundary` of its down, then check that restore finishes the
+/// down: the node stays off, the policy and link are gone, foreign routes stay, and the route
+/// journal is retired once.
 fn restart_at(directory: &Path, boundary: &str, backend: &str) {
     let mut child = Process(
         Command::new(std::env::current_exe().unwrap())
@@ -248,6 +251,7 @@ fn restart_at(directory: &Path, boundary: &str, backend: &str) {
     );
 }
 
+/// A down interrupted at each boundary, with 1000 peers and 2000 routes, is finished at restart.
 #[test]
 #[ignore = "Run inside a dedicated user/network namespace under CPUWeight=10000."]
 fn restart_finishes_interrupted_down_at_1000_peers() {
@@ -272,6 +276,7 @@ fn restart_finishes_interrupted_down_at_1000_peers() {
     }
 }
 
+/// When the route journal cannot be retired, the node reports stopping (not off) until a retry.
 #[test]
 #[ignore = "Run inside a dedicated user/network namespace under CPUWeight=10000."]
 fn refused_journal_retirement_keeps_stopping_until_explicit_retry() {

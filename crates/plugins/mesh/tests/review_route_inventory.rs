@@ -60,6 +60,7 @@ fn routes(ipv6: bool, destination: &str) -> serde_json::Value {
     assert!(output.status.success());
     serde_json::from_slice(&output.stdout).unwrap()
 }
+/// Routes on the mesh link that the node never recorded (added by hand) survive a restart.
 #[test]
 #[ignore = "Run inside a dedicated user/network namespace with CAP_NET_ADMIN."]
 fn restart_preserves_unrecorded_direct_host_routes() {

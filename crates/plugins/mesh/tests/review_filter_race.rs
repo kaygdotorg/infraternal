@@ -151,6 +151,7 @@ fn racing_up_keeps_the_live_nodes_table() {
     );
 }
 
+/// A second installation that comes up while the first goes down keeps its shared nodes table.
 #[test]
 #[ignore = "Run as root in a disposable network namespace with CAP_NET_ADMIN and nft."]
 fn racing_up_keeps_the_live_gotatun_nodes_table() {

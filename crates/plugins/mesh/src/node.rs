@@ -1307,6 +1307,8 @@ impl Node {
         });
         Key::from_private(&private[..]).map(Some)
     }
+    /// This node's `GotaTun` key: the saved key file when there is one, else a new key that is
+    /// saved before use so a restart keeps the same identity.
     fn local_key(&self) -> io::Result<(Key, crate::policy::model::PublicKey)> {
         if let Some(store) = &self.store
             && let Some(bytes) = store.read_private_key()?
