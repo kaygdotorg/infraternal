@@ -13,7 +13,7 @@ mod common;
 use std::cell::Cell;
 
 use common::{Fixture, machine, order, plain_change};
-use infraternal_roster::keeper::{Keeper, SetupClaim, TrustedClock};
+use infraternal_roster::keeper::{Continuity, Keeper, KeeperError, SetupClaim, TrustedClock};
 use infraternal_roster::object::{RawSignature, claim_statement, contexts};
 use infraternal_roster::permit::GrantSubkey;
 use infraternal_roster::setup::{SetupSecret, commit};
@@ -212,4 +212,45 @@ fn retry_after_spent_and_revoked_returns_receipt() {
     let head = k.head().generation;
     assert_eq!(k.claim_setup_use(&c, &secret, &clock).unwrap(), first);
     assert_eq!(k.head().generation, head);
+}
+
+/// R1 (F1): after the keeper delegation is replaced, the old keeper refuses
+/// to order, writes nothing, and its database still opens.
+#[test]
+fn replaced_keeper_refuses_and_database_stays_usable() {
+    let fx = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("k");
+    let mut keeper = new_keeper(&fx, &path);
+    let next = RoleKey::generate().unwrap();
+    let op = Operation::SetDelegation(next.delegation(Role::Keeper, 2));
+    let proof = prove_possession(&fx.deployment, &op, &next.secret).unwrap();
+    let rotation = propose(&keeper.view(), op, &fx.admin, Some(proof)).unwrap();
+    let receipt = keeper.order(&rotation.to_bytes()).unwrap();
+
+    let (record, secret) = machine(vec![]);
+    let op = Operation::AddMachine(record);
+    let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+    let p = propose(&keeper.view(), op, &fx.admin, Some(proof)).unwrap();
+    assert!(matches!(
+        keeper.order(&p.to_bytes()),
+        Err(KeeperError::Replaced)
+    ));
+    let head = keeper.head();
+    // A retry of the committed rotation still returns its receipt.
+    assert_eq!(keeper.order(&rotation.to_bytes()).unwrap(), receipt);
+    drop(keeper);
+
+    let mut reopened = Keeper::open(&path).unwrap();
+    assert_eq!(reopened.continuity(), &Continuity::Proven);
+    assert_eq!(reopened.head(), head);
+    assert!(matches!(
+        reopened.order(&p.to_bytes()),
+        Err(KeeperError::Replaced)
+    ));
+    let mut peer = fx.verifier();
+    for change in reopened.changes_after(0).unwrap() {
+        peer.offer(&change).unwrap();
+    }
+    assert_eq!(peer.head(), head);
 }

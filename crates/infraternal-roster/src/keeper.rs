@@ -39,6 +39,10 @@
 //!   or a second writer: the keeper halts for good (the halt is stored, so a
 //!   restart does not clear it). Recovery is an explicit admin action.
 //!
+//! - after an admin replaces the keeper delegation, this keeper refuses
+//!   every write ([`KeeperError::Replaced`]): its key no longer orders
+//!   changes peers accept. Committed receipts stay readable.
+//!
 //! Setup claims also need trustworthy time: a [`TrustedClock`] that reports
 //! no trusted time, or a time below the stored high-water mark, refuses the
 //! claim. A restore of both the database and the continuity record together
@@ -58,7 +62,7 @@ use std::sync::Arc;
 use rusqlite::{Connection, OptionalExtension, params};
 use zeroize::Zeroizing;
 
-use crate::apply::check_change;
+use crate::apply::{check_change, check_order};
 use crate::build::RoleKey;
 use crate::error::RosterError;
 use crate::gossip::HeadTuple;
@@ -103,6 +107,11 @@ pub enum KeeperError {
     /// The keeper halted after proof of a rollback or second writer.
     #[error("roster keeper halted: {0}")]
     Halted(&'static str),
+    /// The roster names another keeper delegation or key: this keeper was
+    /// replaced and never orders again. Its committed receipts stay
+    /// readable.
+    #[error("this roster keeper was replaced and no longer orders changes")]
+    Replaced,
     /// The proposal's parent is not the head. Sign again on this head.
     #[error("roster head moved; propose again on the current head")]
     Conflict {
@@ -174,6 +183,8 @@ pub struct Keeper {
     db: Connection,
     /// The keeper's role key.
     key: RoleKey,
+    /// Public half of `key`, compared with the roster's keeper delegation.
+    public: crate::record::CompositeKey,
     /// Verified state at the committed head.
     verifier: Verifier,
     /// Whether writes are allowed.
@@ -202,10 +213,8 @@ impl Keeper {
             return Err(KeeperError::Key("keeper directory is already in use"));
         }
         let verifier = Verifier::from_genesis(genesis, pin)?;
-        if verifier.view().keeper().delegation_id != key.delegation_id
-            || verifier.view().keeper().key
-                != crate::record::CompositeKey::from_public(key.secret.public_key())
-        {
+        let public = crate::record::CompositeKey::from_public(key.secret.public_key());
+        if !is_current_keeper(&verifier.view(), &key, &public) {
             return Err(RosterError::Signature("genesis names another keeper").into());
         }
         write_key(&dir, &key)?;
@@ -218,6 +227,7 @@ impl Keeper {
             dir,
             db,
             key,
+            public,
             verifier,
             continuity: Continuity::Proven,
         };
@@ -257,10 +267,12 @@ impl Keeper {
                 }
             }
         }
+        let public = crate::record::CompositeKey::from_public(key.secret.public_key());
         let mut keeper = Self {
             dir,
             db,
             key,
+            public,
             verifier,
             continuity: Continuity::Proven,
         };
@@ -446,8 +458,7 @@ impl Keeper {
         let Some(sig) = &delta.keeper_sig else {
             return Ok(false);
         };
-        let ours = crate::record::CompositeKey::from_public(self.key.secret.public_key());
-        if verify_with(&ours, contexts::ORDER, &digest.0, sig, "keeper").is_err() {
+        if verify_with(&self.public, contexts::ORDER, &digest.0, sig, "keeper").is_err() {
             return Ok(false);
         }
         if self.receipt_by_digest(&digest)?.is_some() {
@@ -458,6 +469,10 @@ impl Keeper {
     }
 
     /// Countersign, store and apply one checked change.
+    ///
+    /// The countersigned change is checked against the head state
+    /// ([`check_order`]) before the transaction commits, so a change peers
+    /// would refuse never reaches the database (#763 F1).
     fn commit(
         &mut self,
         delta: &mut Delta,
@@ -469,6 +484,7 @@ impl Keeper {
                 .sign(contexts::ORDER, &digest.0)
                 .map_err(|_| RosterError::Signature("keeper could not sign"))?,
         );
+        check_order(&self.verifier.view(), delta, &digest)?;
         let bytes = delta.to_bytes();
         let generation = i64::try_from(delta.header.generation)
             .map_err(|_| RosterError::Refused("generation overflow"))?;
@@ -503,13 +519,19 @@ impl Keeper {
         })
     }
 
-    /// Refuse writes unless continuity is proven.
+    /// Refuse writes unless continuity is proven and the roster still
+    /// names this keeper's delegation and key. After a keeper replacement
+    /// the old keeper would sign with a key peers no longer accept.
     fn check_writable(&self) -> Result<(), KeeperError> {
         match self.continuity {
-            Continuity::Proven => Ok(()),
-            Continuity::Unproven(why) => Err(KeeperError::Unproven(why)),
-            Continuity::Halted(why) => Err(KeeperError::Halted(why)),
+            Continuity::Proven => {}
+            Continuity::Unproven(why) => return Err(KeeperError::Unproven(why)),
+            Continuity::Halted(why) => return Err(KeeperError::Halted(why)),
         }
+        if !is_current_keeper(&self.verifier.view(), &self.key, &self.public) {
+            return Err(KeeperError::Replaced);
+        }
+        Ok(())
     }
 
     /// Record a permanent halt in the database and in memory.
@@ -617,6 +639,17 @@ impl Keeper {
         })
         .transpose()
     }
+}
+
+/// True when `state` names `key`'s delegation ID and public key as its
+/// keeper.
+fn is_current_keeper(
+    state: &RosterState,
+    key: &RoleKey,
+    public: &crate::record::CompositeKey,
+) -> bool {
+    let keeper = state.keeper();
+    keeper.delegation_id == key.delegation_id && keeper.key == *public
 }
 
 /// Open the keeper database and create its schema on first use.
