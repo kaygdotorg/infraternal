@@ -13,7 +13,8 @@ This page was written from the fork and upstream state on 2026-11-24.
 **Update, J1860 (2026-12-05).** The fork is synced onto upstream `main` `7e93838` (0.11.0: `x25519-dalek` 3, the new
 `gotatun-noise` crate, MTU padding as a closure, `rand` 0.10). The fork pin moved from `cfb799f3` (`24f2ac3` plus 146 linear
 commits) to `2b1325f` (`7e93838` plus 147 commits), then to `3f8bbc4`, which adds the five commits of J1410 experiment 3
-(G30, adopted after J1880): `7e93838` plus **152 commits**, +37,196 / −1,014 lines in 84 files. G01 is upstream now (`d16adae`,
+(G30, adopted after J1880), then to `1b63404`, which adds three socket rebind fixes (G31, adopted after J1894): `7e93838`
+plus **155 commits**, +37,443 / −1,020 lines in 84 files. G01 is upstream now (`d16adae`,
 2026-12-01). §3.0 has today's groups and sizes; the table after it is the J1141 description, kept for its evidence.
 
 ## 1. Summary
@@ -79,11 +80,12 @@ existing peer drops its live session, relevant to G04), #228 (preshared key in `
 
 ### 3.0 The series today (J1860, 2026-12-05)
 
-Counted on the reordered branch `j1860-upstream-20261205-ordered-exp3` at `d827bda` (each commit carries a `Series-Group:` trailer;
-its tree is identical to the pin `3f8bbc4`). The earlier `j1860-upstream-20261205-ordered` (`5498bba`, 147 commits, the tree of
-`2b1325f`) is the same series without G30; positions 1–135 have the same trees in both. Size is insertions plus deletions summed over the group's commits, so a line that two
-commits touch counts twice (the sum is +40,551 / −4,369; the net diff against `7e93838` is +37,196 / −1,014). "Positions"
-is where the group's commits sit in the 152-commit series, oldest first.
+Counted on the reordered branch `j1860-upstream-20261205-ordered-uapi` at `4b9190b` (each commit carries a `Series-Group:` trailer;
+its tree is identical to the pin `1b63404`). The earlier `j1860-upstream-20261205-ordered-exp3` (`d827bda`, 152 commits, the tree
+of `3f8bbc4`) is the same series without G31, and `j1860-upstream-20261205-ordered` (`5498bba`, 147 commits, the tree of
+`2b1325f`) is also without G30. Positions 1–135 have the same trees in all three, and 1–140 in the last two. Size is insertions plus deletions summed over the group's commits, so a line that two
+commits touch counts twice (the sum is +40,811 / −4,388; the net diff against `7e93838` is +37,443 / −1,020). "Positions"
+is where the group's commits sit in the 155-commit series, oldest first.
 
 | Group | What | Commits | Size (+/−) | Positions | Change since J1141 |
 |---|---|---:|---|---|---|
@@ -100,24 +102,25 @@ is where the group's commits sit in the 152-commit series, oldest first.
 | G11 | receive worker bypass | 1 | +140/−115 | 2 | |
 | G12 | parallel crypto pipeline | 25 | +9,104/−1,188 | 15–126 | |
 | G13 | inline crypto policy | 5 | +107/−18 | 44–131 | |
-| G14 | receive-side CoDel/ECN | 11 | +3,689/−441 | 45–145 | |
+| G14 | receive-side CoDel/ECN | 11 | +3,689/−441 | 45–148 | |
 | G15 | handshake backlog | 1 | +510/−90 | 114 | |
 | G16 | per-peer timer deadlines | 5 | +1,910/−312 | 115–135 | Added idle wakeup removal (J1150, D81) and the #605 and #662 timer fixes. |
 | G17 | GRO zero-copy, merged TUN runs | 3 | +446/−92 | 68–82 | Added reclaim of full receive chunks (D331, J1150). |
 | G18 | reply priority | 8 | +812/−51 | 71–110 | Added replies-first on the send path by default (J1143). |
-| G19 | macOS queue bounds | 4 | +222/−10 | 40–149 | |
+| G19 | macOS queue bounds | 4 | +222/−10 | 40–152 | |
 | G20 | macOS connected sends | 22 | +4,075/−660 | 83–109 | |
 | G21 | macOS dual-stack bind | 3 | +420/−130 | 99–101 | |
 | G22 | macOS `sendmsg_x`/`recvmsg_x` | 2 | +2,036/−326 | 104–105 | |
 | G23 | bench and diagnostics | 6 | +5,249/−90 | 26–129 | |
-| G24 | CLI-only changes | 2 | +75/−1 | 150–151 | Added: drop the `cdylib` crate type (#580, J1173). |
+| G24 | CLI-only changes | 2 | +75/−1 | 153–154 | Added: drop the `cdylib` crate type (#580, J1173). |
 | **G25** | small datagrams leave from a second UDP socket, opt-in per peer (J1159) | 2 | +1,163/−67 | 111–112 | New. **LOCAL**: the side socket marks its datagrams in a way the WireGuard wire format does not define. |
 | **G26** | foldhash-seeded per-packet hash tables and route cache (J1226, J1266) | 2 | +176/−43 | 113–123 | New. **PERF** (small). |
-| **G27** | D81 idle and battery policy: handshake back-off for keepalive-only peers, endpoint change signal, parallel initiations, writability watch only while blocked, admission retry (J1253, J1265) | 8 | +966/−73 | 116–147 | New. **API/PERF**, product-driven; discussion only. |
+| **G27** | D81 idle and battery policy: handshake back-off for keepalive-only peers, endpoint change signal, parallel initiations, writability watch only while blocked, admission retry (J1253, J1265) | 8 | +966/−73 | 116–150 | New. **API/PERF**, product-driven; discussion only. |
 | **G28** | wipe cookie keys and UAPI preshared keys (#260) | 1 | +178/−46 | 12 | New. **BUG**-class hardening; a candidate after G02. |
-| **G29** | rustfmt what the `7e93838` rebase left unformatted (J1860) | 1 | +16/−23 | 152 | New. Formatting only. |
+| **G29** | rustfmt what the `7e93838` rebase left unformatted (J1860) | 1 | +16/−23 | 155 | New. Formatting only. |
 | **G30** | responder reuses the validated first half of a handshake initiation (J1410 experiment 3, J1880 review rounds 1–3) | 5 | +391/−91 | 136–140 | New. **PERF**, security-relevant (handshake state). −23% responder CPU per initiation (#260 comment 128373). Placed after G15 in the group order. |
-| | **Total** | **152** | +40,551/−4,369 | | |
+| **G31** | a failed socket rebind brings the device down visibly: close the old socket before a stopped connection returns, send API handshakes without a lasting socket clone, report a failed rebind as a fatal error (J1851, J1880 side finding, J1894) | 3 | +260/−19 | 141–143 | New. **BUG**, a candidate: before it, a key-only UAPI `set` whose bind failed left the device with no socket and no error. Changes `gotatun-cli` to exit when a `set` cannot bind (#260 comment 128406). |
+| | **Total** | **155** | +40,811/−4,388 | | |
 
 **Order.** The series now starts with the candidates as early as their text allows, and ends with the local groups (G24, G29).
 It is not grouped end to end: G02's first commit edits code that G10, G11, G06 and G08 add, so those four go first; G03
@@ -167,7 +170,7 @@ comments included).
 | **G23** | Bench and diagnostics: the R4b overlay (4,719 lines), queue-depth sampler, bench knobs (`GOTATUN_BENCH_*`, `GOTATUN_DIAG_*`) | 6 | +5,249/−90 | **LOCAL-BENCH** | n/a | | | Keep local. Environment-variable knobs read at run time are not something to ask upstream for. |
 | **G24** | `gotatun-cli` disables transparent huge pages at start (`68a4a7c`) | 1 | +68/−0 | **LOCAL** | clean | none | Low. | RSS footprint of the product's CLI. Could be offered as an opt-in flag later; no evidence of value for upstream's users. |
 
-The appendix lists today's 152 commits with their groups. The J1141 list of 126 commits is in git history.
+The appendix lists today's 155 commits with their groups. The J1141 list of 126 commits is in git history.
 
 ### 3.1 Honest read of the evidence
 
@@ -411,8 +414,8 @@ State between runs is one file, `~/.cache/gotatun-watch/last.json` (last seen ti
 
 ### 7.3 Order the series so candidates come first
 
-**Done in part** (J1860, 2026-12-05): branch `j1860-upstream-20261205-ordered-exp3` (`d827bda`, with G30; before it
-`j1860-upstream-20261205-ordered`, `5498bba`) has `Series-Group:` trailers, a tree
+**Done in part** (J1860, 2026-12-05): branch `j1860-upstream-20261205-ordered-uapi` (`4b9190b`, with G30 and G31; before it
+`j1860-upstream-20261205-ordered-exp3`, `d827bda`, and `j1860-upstream-20261205-ordered`, `5498bba`) has `Series-Group:` trailers, a tree
 identical to the pin, and a passing `cargo check --workspace --all-targets --all-features` on every commit (Linux only, so macOS-only code
 was not compiled per commit). The order was computed from text dependencies between commits (a commit that changes
 lines another commit added must come after it), plus one dependency the compiler found: the J1425 TUN headroom commit
@@ -593,161 +596,164 @@ Post in <https://github.com/mullvad/gotatun/discussions/new?category=ideas>.
 
 ## Appendix: every fork commit and its group
 
-The series on `j1860-upstream-20261205-ordered-exp3` (`d827bda`), oldest first, on upstream `main` `7e93838`. 152 commits, no
-merges; the tree equals the pin `3f8bbc4`. Subjects are cut at 110 characters. The J1141 list of 2026-11-24 (pin `e6efb96`) is
+The series on `j1860-upstream-20261205-ordered-uapi` (`4b9190b`), oldest first, on upstream `main` `7e93838`. 155 commits, no
+merges; the tree equals the pin `1b63404`. Subjects are cut at 110 characters. The J1141 list of 2026-11-24 (pin `e6efb96`) is
 in this file's git history.
 
 | # | Group | Commit | Subject |
 |---:|---|---|---|
-| 1 | G10 | `b9efc04` | feat: Linux UDP GSO sends and bounded GRO receive splitting (#260) |
-| 2 | G11 | `d2827cd` | perf: bypass Linux UDP receive worker (#260) |
-| 3 | G06 | `f98b8fe` | perf: release packet buffers and receive pages when a link goes idle (#260) |
-| 4 | G02 | `a9461df` | fix: drop undecodable packets instead of stopping a traffic direction (#260) |
-| 5 | G08 | `b4f2527` | feat: add Linux TUN vnet-header TSO support (#260) |
-| 6 | G09 | `5e5c0ba` | perf: raise the Linux TUN transmit ring to 1,024 packets (#260) |
-| 7 | G08 | `3321dc5` | chore: remove redundant Linux TUN return (#260) |
-| 8 | G08 | `d738f78` | feat: segment UDP-L4 TUN frames when USO is enabled (#260) |
-| 9 | G08 | `7180b1a` | feat: coalesce ordered packets on Linux TUN (#260) |
-| 10 | G02 | `3b312ec` | fix: treat a closed TUN descriptor as device-gone on macOS too (#260) |
-| 11 | G02 | `f81c95f` | docs: say why ENODEV from a UDP socket is fatal (#260, J466 P3-B) |
-| 12 | G28 | `b3b525b` | Wipe GotaTun cookie keys and UAPI preshared keys (#260) |
-| 13 | G05 | `ce50007` | perf: allocate peer session ring after handshake (#260) |
-| 14 | G05 | `d26f624` | perf: replace peer route trie with compact list (#260) |
-| 15 | G12 | `9f38a9c` | feat: process crypto in ordered peer batches (#260) |
-| 16 | G12 | `fa606b7` | perf: dispatch deep peer backlogs to crypto workers (#260) |
-| 17 | G12 | `c093aeb` | fix: preserve per-run ordered delivery callbacks (#260) |
-| 18 | G12 | `5ead4b1` | fix: keep shallow peer crypto inline during contention (#260) |
-| 19 | G12 | `28eed8e` | fix: find and remove ordered-receive stalls in the parallel pipeline (#260) |
-| 20 | G12 | `0946bd2` | fix: release device guard before incoming drains (#260) |
-| 21 | G12 | `8ce1018` | fix: defer timer output at full peer capacity (#260) |
-| 22 | G12 | `466dbc4` | fix: shut down crypto workers when owner drops (#260) |
-| 23 | G12 | `e15a323` | fix: take the async device lock out of every running packet task (#260) |
-| 24 | G03 | `a9e283f` | feat(device): report a confirmed peer endpoint (infraternal #489, J549 P1) |
-| 25 | G04 | `10c298f` | feat: Device::rehandshake sends a new initiation over an active session (#515, J604) |
-| 26 | G23 | `0c1a729` | perf: read pipeline diagnostic switches once (#260) |
-| 27 | G12 | `38a1263` | fix: hold handshake-flush exclusion until the drained run owns its slots (#260) |
-| 28 | G12 | `742d874` | perf: start a connection's crypto workers on the first handoff (#260) |
-| 29 | G12 | `7f69303` | #260: hand bulk-sized crypto runs to the workers without waiting for a backlog |
-| 30 | G12 | `df2163c` | test: a rekey under sustained traffic must not stall a receive path (#260) |
-| 31 | G12 | `8477da0` | fix: drain the handshake queue only from the TUN task (#260) |
-| 32 | G12 | `c09ead1` | test: assert the receive task never drains across rekeys (#260) |
-| 33 | G12 | `40a9077` | test: J433's handshake-during-drain regression and simultaneous-start stress (#260) |
-| 34 | G12 | `e4e542c` | fix: reserve the receive task's control slot under peer state (#260) |
-| 35 | G12 | `5dbf047` | fix: a packet-task panic or pipeline failure now fails the device (#260) |
-| 36 | G12 | `da90177` | fix: send nothing to a peer removed between route lookup and its lock (#260) |
-| 37 | G12 | `640b65a` | fix: count and report handshake-queue drops; assert none across rekeys (#260) |
-| 38 | G12 | `5e5f785` | test: the rekey flood waits for its rekeys and treats gaps as a hang check (#260) |
-| 39 | G12 | `4b795f8` | fix: a drain requested before peer removal sends nothing (#260, J466 P3-A) |
-| 40 | G19 | `a6ddd82` | perf: cap macOS TUN channels and UDP receive buffer at 512 packets (#260) |
-| 41 | G19 | `05fd940` | perf(macos): hold 128 received datagrams, not 512, before decryption (#260) |
-| 42 | G23 | `d44d5ad` | perf: D348 pinned R4b harness overlay (#260) |
-| 43 | G23 | `4984441` | bench(diag): queue-depth sampler and capacity overrides for the Mac pipeline (#260, J687) |
-| 44 | G13 | `82dfbe8` | test(crypto): small receive runs stay inline under a limit (red) (#260, J744) |
-| 45 | G14 | `759ea84` | feat(aqm): the receive-side queue bound ships on, ECN first (infraternal D397, #260) |
-| 46 | G14 | `4af60dc` | feat(aqm): a due signal skips sparse flows and goes to a queue-heavy one (infraternal #260, J747) |
-| 47 | G14 | `d0a783a` | fix(aqm): pass implausible receive ages and reset stale signal debt (#260) |
-| 48 | G14 | `8b23e7a` | fix(aqm): bound sparse exemptions by aggregate small-packet bytes (#260, D397) |
-| 49 | G14 | `787ea92` | fix(aqm): bill authenticated padding before IP length trimming (#260, D397) |
-| 50 | G14 | `41b761e` | fix(aqm): start congestion episodes from current queue evidence (#260, D397) |
-| 51 | G04 | `828cb85` | feat(device): let the owner request an immediate keepalive to every peer (#260, J561) |
-| 52 | G04 | `b1aa854` | test(device): a requested keepalive must not handshake an idle peer (infraternal #483, J633) |
-| 53 | G04 | `4d0e8d8` | fix(device): request keepalives only from peers with a live session (infraternal #483, J633) |
-| 54 | G04 | `d443f02` | test(device): drop two unused `mut` bindings so clippy -D warnings passes (infraternal #483) |
-| 55 | G04 | `2667db8` | test(device): observe the 1,000-peer requested keepalive by Bob's roam (infraternal #483) |
-| 56 | G04 | `d28cebe` | test(device): fail the 1,000-peer keepalive test when idle peers send (infraternal #483) |
-| 57 | G04 | `0093df1` | test(device): measure request_keepalives at 1,000 and 4,096 peers (infraternal #483, D393) |
-| 58 | G04 | `d9ba085` | Announce on the live session while a rekey is in flight (#483) |
-| 59 | G04 | `eb32bdd` | test: advance mock time for active-session rehandshake (#545) |
-| 60 | G04 | `8a9ed6c` | device: expose a key-only read of installed peers (infraternal #260, J1267) |
-| 61 | G07 | `7270af6` | perf: force UDP socket buffers past rmem_max on Linux (#260) |
-| 62 | G08 | `e9612f1` | fix: validate TUN GSO checksums before forwarding (#260) |
-| 63 | G08 | `7091fd8` | fix: import IntoBytes on every OS for the raw TUN write (#260) |
-| 64 | G08 | `8a4f5e9` | fix: keep the TUN virtio-header flag Linux-only (#260) |
-| 65 | G08 | `5673059` | #260: sum checksums 8 bytes at a time instead of one word at a time |
-| 66 | G08 | `f629923` | perf(tun): reuse TCP segment storage for transport data (#260) |
-| 67 | G10 | `d58cd09` | perf: cap Linux UDP message batches at 64, alone on the pin (#260, J579) |
-| 68 | G17 | `c260db4` | Receive UDP GRO datagrams without copying them (#260, J1129) |
-| 69 | G08 | `c86e6cc` | perf: reserve WG headroom in TUN reads and borrow TSO read_buf (#260, J1425) |
-| 70 | G10 | `e7eed7e` | test: a burst over two UDP batches arrives whole and in order (#260, J588) |
-| 71 | G18 | `c3ad798` | test(udp): pin batch hand-over from the buffered receive queue (red) (#260) |
-| 72 | G18 | `fae6c26` | perf(udp): hand the packet task every queued datagram at once (#260) |
-| 73 | G23 | `5c61a72` | bench: GOTATUN_BENCH_UDP_RX_BATCH overrides the receive hand-over batch (#260, J687) |
-| 74 | G18 | `ec003a1` | test: replies jump ahead of bulk in the TUN read-ahead and UDP receive (red) (#260, J720) |
-| 75 | G18 | `a299f84` | perf: replies jump ahead of bulk in the TUN read-ahead and UDP receive (#260, J720) |
-| 76 | G18 | `67e65f3` | test(udp): small datagrams overtake queued send runs (red) (#260, J720) |
-| 77 | G18 | `e8f732b` | perf(udp): small datagrams overtake queued send runs (#260, J720) |
-| 78 | G18 | `fccf008` | test(udp): a send-turn budget lets other tasks run between datagrams (red) (#260, J728) |
-| 79 | G23 | `fb45081` | perf(udp): bench switch for a send-turn budget, the reply-leg poll point (#260, J728) |
-| 80 | G10 | `5293bae` | fix(udp/buffer): no receive-queue depth probe in Linux test builds (#260, J827) |
-| 81 | G17 | `e244ec9` | Merge TUN runs that are already queued into one write run (#260, J1129) |
-| 82 | G17 | `7f8afdb` | Reclaim full active receive chunks and drop retired chunks on idle (#260, D331, J1150) |
-| 83 | G20 | `bd10bd8` | test(udp/macos): connected per-endpoint sends keep both directions working (red) (#260, J744) |
-| 84 | G20 | `5d304a5` | perf(udp/macos): send through connected per-endpoint sockets (bench switch) (#260, J744) |
-| 85 | G20 | `9a23d60` | test(udp/macos): connected sends on by default and hardened for network changes (red) (#260, J763) |
-| 86 | G20 | `398271a` | perf(udp/macos): connected per-endpoint sends on by default, safe across network changes (#260, J763) |
-| 87 | G20 | `0c1b9ca` | feat(cli/macos): SIGUSR1 tells the device the network changed (#260, J763) |
-| 88 | G20 | `f197b73` | test(udp/macos): a network change reconnects while the receiver runs (red) (#260, J763) |
-| 89 | G20 | `8d1bb6b` | fix(udp/macos): removing a connected socket closes it at once (#260, J763) |
-| 90 | G20 | `dae21a1` | test(udp/macos): keepalives and handshake responses reconnect their endpoint (red) (#260, J789) |
-| 91 | G20 | `678cf08` | fix(udp/macos): keepalives and handshake replies leave through sendto and reconnect (#260, J789) |
-| 92 | G20 | `e1f3406` | test(udp/macos): pin the connected-send rules that J789's mutants survived (#260, J789) |
-| 93 | G20 | `39ae7a9` | style(udp/macos): rustfmt the files J744 and J763 touched (#260, J789) |
-| 94 | G20 | `a5f9817` | test(udp/macos): connected sends are off by default (red) (#260, J789) |
-| 95 | G20 | `30efba2` | fix(udp/macos): connected sends off by default until the port cannot be taken over (#260, J789) |
-| 96 | G20 | `99e2f4e` | test(udp/macos): a port another process bound first is never shared (red) (#260, J827) |
-| 97 | G20 | `43c107f` | fix(udp/macos): refuse a port another socket held before our bind, connected sends off (#260, J827) |
-| 98 | G20 | `1a3e5f8` | docs(udp/macos): ensure_alone checks once at bind; it does not cover the socket's life (#260, J826) |
-| 99 | G21 | `a6b3a6a` | test(udp/macos): a dual-stack bind is one socket per family (red) (#260, J834) |
-| 100 | G21 | `113defd` | fix(udp/macos): bind a dual-stack port as one socket per family (#260, J834) |
-| 101 | G21 | `e9d6c59` | fix(udp/macos): the per-family pair needs no socket-list audit (#260, J834) |
-| 102 | G20 | `425fa42` | test(udp/macos): a_free_port_binds no longer races the squatter test for its port (#260, J826) |
-| 103 | G20 | `08a0dbf` | Restore opt-in Mac connected sends with startup pools for each family (#260) |
-| 104 | G22 | `f490ea2` | proto(macos): batch UDP sends and receives with sendmsg_x/recvmsg_x behind GOTATUN_J1023_BATCH (#554, |
-| 105 | G22 | `e025c10` | feat(macos): batch UDP through sendmsg_x/recvmsg_x where it is measured faster (#554, #260, J1036) |
-| 106 | G20 | `4c3ea54` | fix(macos): a refused connected send falls back to sendto, and a defunct pool socket is retired (#260 |
-| 107 | G20 | `d7e6bca` | fix(macos): batched sends on a failing pool socket fall back once per run (#260, #554, J1108) |
-| 108 | G20 | `d53d01f` | fix(macos): the port audit notices that macOS 27 hides other processes' sockets (#260, J1108) |
-| 109 | G20 | `b6ae064` | feat(macos): the socket factory takes its owner's connected-send choice (#260, J1108) |
-| 110 | G18 | `443a2a7` | perf: replies jump ahead of bulk on the send path by default (#260, J1143) |
-| 111 | G25 | `e1d24f4` | perf: small data datagrams leave from a second UDP socket (opt-in, #260, J1159) |
-| 112 | G25 | `4840984` | perf: a device-level side-socket switch, per-peer opt-in on Peer, and a listener on the side socket ( |
-| 113 | G26 | `6ada49d` | Seed the per-packet hash tables with foldhash (#260, J1226) |
-| 114 | G15 | `990908c` | Decide "under load" by the handshake backlog, not by 100 messages per source (#260, J1112) |
-| 115 | G16 | `4cdd827` | Wake the timer task only for peers with a timer due (#260, J1111) |
-| 116 | G27 | `5e1a38b` | perf: back off handshake retries to a peer only keepalives wait for (infraternal #260, J1253, D81) |
-| 117 | G27 | `3ea49f8` | feat: signal a changed confirmed endpoint (infraternal #260, J1253, D81) |
-| 118 | G27 | `583bb78` | feat: send initiations to many peers without waiting (infraternal #260, J1253, D81) |
-| 119 | G27 | `b2a280b` | test: offline peers leave the timer task nothing to wake for (infraternal #260, J1253, D81) |
-| 120 | G27 | `669e935` | style: cargo fmt the files that already failed the check at the pin (infraternal #260, J1253) |
-| 121 | G27 | `ece0834` | perf: watch UDP writability only while a send is blocked, on Linux and Android (infraternal #260, J12 |
-| 122 | G10 | `63db010` | Default Linux GRO receive turns to a target of 64 datagrams (#260) |
-| 123 | G26 | `034f333` | Cache exact allowed-IP routes with seeded foldhash (#260, J1266) |
-| 124 | G12 | `2c02087` | Wake crypto workers from a bounded mutex-free queue (#260) |
-| 125 | G12 | `d75af81` | Rotate idle crypto worker wake priority (#260) |
-| 126 | G12 | `7558ae3` | Withdraw the coalesced ready signal when a worker takes the last run (#260, J1010) |
-| 127 | G13 | `38bccfa` | perf(crypto): keep small receive runs inline behind a bench switch (#260, J744) |
-| 128 | G13 | `df08bb6` | perf(crypto): small receive runs stay inline by default on macOS (#260, J763) |
-| 129 | G23 | `6ea02d2` | bench: crypto worker count, transmit inline limit and worker placement knobs (#260, J1121) |
-| 130 | G13 | `e180c45` | Keep crypto runs of up to 48 packets inline on Linux (#260, J1121) |
-| 131 | G13 | `9968271` | test: drop a needless ok() before expect() in the J1010 wake test (#260, J1121) |
-| 132 | G16 | `9fbe680` | Read the timer event clock once per packet run, not per stamp (#260, J1111) |
-| 133 | G16 | `41518d5` | Eliminate idle timer wakeups in timer task, MTU monitor, and idle release (#260, D81, J1150) |
-| 134 | G16 | `021d75d` | Defer initial timer-queue report in DeviceState::add_peer until peer is published (#605) |
-| 135 | G16 | `c793fbf` | Keep timer stamps valid when the scheduler pauses a batch (#662) |
-| 136 | G30 | `28b529a` | Reuse the validated first half of a handshake initiation (#260, J1410 exp 3) |
-| 137 | G30 | `30263cb` | Test that a key change between parse and consume refuses the old initiation (#260, J1880) |
-| 138 | G30 | `03a6bb1` | Say which check refuses an old-key initiation in the key-change test (#260, J1880) |
-| 139 | G30 | `f5d69dd` | Lend the validated initiation half instead of moving it (#260, J1880 F1) |
-| 140 | G30 | `2d04924` | Wipe the validated initiation half in place after the consume step (#260, J1880 round 2) |
-| 141 | G14 | `2840db4` | fix(aqm): expire deferred signals across a backward clock step (#260, D397) |
-| 142 | G14 | `064fd2a` | style(aqm): format the short-drain regression assertion (#260) |
-| 143 | G14 | `ab84259` | fix(aqm): expire deferred signals across a forward clock step (#260, D397) |
-| 144 | G14 | `6bdc3a8` | test(aqm): retain the fixed-run-order fairness diagnostic (#260, D397) |
-| 145 | G14 | `e10f08f` | fix(aqm): spread bulk CE marks within ordered receive runs (#260, D397) |
-| 146 | G27 | `06a84b0` | Retry an active handshake once in the next admission window (#260, J1265) |
-| 147 | G27 | `065f99d` | fix: withdraw endpoint confirmation when a tunnel loses its sessions (#260, J1265) |
-| 148 | G19 | `29ba291` | test(macos): pin a utun max-pending-packets setter (red) (#260, J673) |
-| 149 | G19 | `14f2021` | perf(macos): let a utun queue more than one packet for its reader (#260, J673) |
-| 150 | G24 | `45cb550` | perf: disable THP on Linux CLI startup (#260) |
-| 151 | G24 | `5fa8d09` | Drop the cdylib crate type: dependents no longer link a shared library (#580, J1173) |
-| 152 | G29 | `d827bda` | style: rustfmt what the upstream 7e93838 rebase left unformatted (#260, J1860) |
+| 1 | G10 | `8c8db10` | feat: Linux UDP GSO sends and bounded GRO receive splitting (#260) |
+| 2 | G11 | `a342d64` | perf: bypass Linux UDP receive worker (#260) |
+| 3 | G06 | `5e57616` | perf: release packet buffers and receive pages when a link goes idle (#260) |
+| 4 | G02 | `23944bc` | fix: drop undecodable packets instead of stopping a traffic direction (#260) |
+| 5 | G08 | `d678703` | feat: add Linux TUN vnet-header TSO support (#260) |
+| 6 | G09 | `a30a012` | perf: raise the Linux TUN transmit ring to 1,024 packets (#260) |
+| 7 | G08 | `4d3aced` | chore: remove redundant Linux TUN return (#260) |
+| 8 | G08 | `a393f49` | feat: segment UDP-L4 TUN frames when USO is enabled (#260) |
+| 9 | G08 | `6a09573` | feat: coalesce ordered packets on Linux TUN (#260) |
+| 10 | G02 | `7f55347` | fix: treat a closed TUN descriptor as device-gone on macOS too (#260) |
+| 11 | G02 | `c6bb40e` | docs: say why ENODEV from a UDP socket is fatal (#260, J466 P3-B) |
+| 12 | G28 | `23adc9d` | Wipe GotaTun cookie keys and UAPI preshared keys (#260) |
+| 13 | G05 | `d792bc8` | perf: allocate peer session ring after handshake (#260) |
+| 14 | G05 | `ffb32c3` | perf: replace peer route trie with compact list (#260) |
+| 15 | G12 | `e35f243` | feat: process crypto in ordered peer batches (#260) |
+| 16 | G12 | `24bedfa` | perf: dispatch deep peer backlogs to crypto workers (#260) |
+| 17 | G12 | `39f0b45` | fix: preserve per-run ordered delivery callbacks (#260) |
+| 18 | G12 | `cad2bf1` | fix: keep shallow peer crypto inline during contention (#260) |
+| 19 | G12 | `2472c0b` | fix: find and remove ordered-receive stalls in the parallel pipeline (#260) |
+| 20 | G12 | `aba25c9` | fix: release device guard before incoming drains (#260) |
+| 21 | G12 | `68e326b` | fix: defer timer output at full peer capacity (#260) |
+| 22 | G12 | `401833f` | fix: shut down crypto workers when owner drops (#260) |
+| 23 | G12 | `c6325ba` | fix: take the async device lock out of every running packet task (#260) |
+| 24 | G03 | `ec34c0d` | feat(device): report a confirmed peer endpoint (infraternal #489, J549 P1) |
+| 25 | G04 | `554ab7b` | feat: Device::rehandshake sends a new initiation over an active session (#515, J604) |
+| 26 | G23 | `c1e2ac6` | perf: read pipeline diagnostic switches once (#260) |
+| 27 | G12 | `40fb0c4` | fix: hold handshake-flush exclusion until the drained run owns its slots (#260) |
+| 28 | G12 | `c595307` | perf: start a connection's crypto workers on the first handoff (#260) |
+| 29 | G12 | `f71b07e` | #260: hand bulk-sized crypto runs to the workers without waiting for a backlog |
+| 30 | G12 | `ab8ce0e` | test: a rekey under sustained traffic must not stall a receive path (#260) |
+| 31 | G12 | `650c2d6` | fix: drain the handshake queue only from the TUN task (#260) |
+| 32 | G12 | `7254996` | test: assert the receive task never drains across rekeys (#260) |
+| 33 | G12 | `c733c37` | test: J433's handshake-during-drain regression and simultaneous-start stress (#260) |
+| 34 | G12 | `1ae6e51` | fix: reserve the receive task's control slot under peer state (#260) |
+| 35 | G12 | `4ed7671` | fix: a packet-task panic or pipeline failure now fails the device (#260) |
+| 36 | G12 | `9e81378` | fix: send nothing to a peer removed between route lookup and its lock (#260) |
+| 37 | G12 | `5d8a819` | fix: count and report handshake-queue drops; assert none across rekeys (#260) |
+| 38 | G12 | `02400c8` | test: the rekey flood waits for its rekeys and treats gaps as a hang check (#260) |
+| 39 | G12 | `b033826` | fix: a drain requested before peer removal sends nothing (#260, J466 P3-A) |
+| 40 | G19 | `38033fd` | perf: cap macOS TUN channels and UDP receive buffer at 512 packets (#260) |
+| 41 | G19 | `5ee0939` | perf(macos): hold 128 received datagrams, not 512, before decryption (#260) |
+| 42 | G23 | `622afab` | perf: D348 pinned R4b harness overlay (#260) |
+| 43 | G23 | `445ba3e` | bench(diag): queue-depth sampler and capacity overrides for the Mac pipeline (#260, J687) |
+| 44 | G13 | `00e6cb9` | test(crypto): small receive runs stay inline under a limit (red) (#260, J744) |
+| 45 | G14 | `7ecc67b` | feat(aqm): the receive-side queue bound ships on, ECN first (infraternal D397, #260) |
+| 46 | G14 | `cc5437d` | feat(aqm): a due signal skips sparse flows and goes to a queue-heavy one (infraternal #260, J747) |
+| 47 | G14 | `3371cd6` | fix(aqm): pass implausible receive ages and reset stale signal debt (#260) |
+| 48 | G14 | `a3987fc` | fix(aqm): bound sparse exemptions by aggregate small-packet bytes (#260, D397) |
+| 49 | G14 | `2f472ab` | fix(aqm): bill authenticated padding before IP length trimming (#260, D397) |
+| 50 | G14 | `30803f8` | fix(aqm): start congestion episodes from current queue evidence (#260, D397) |
+| 51 | G04 | `e5941c4` | feat(device): let the owner request an immediate keepalive to every peer (#260, J561) |
+| 52 | G04 | `fdee697` | test(device): a requested keepalive must not handshake an idle peer (infraternal #483, J633) |
+| 53 | G04 | `4941937` | fix(device): request keepalives only from peers with a live session (infraternal #483, J633) |
+| 54 | G04 | `9e165c9` | test(device): drop two unused `mut` bindings so clippy -D warnings passes (infraternal #483) |
+| 55 | G04 | `7164270` | test(device): observe the 1,000-peer requested keepalive by Bob's roam (infraternal #483) |
+| 56 | G04 | `3b2d092` | test(device): fail the 1,000-peer keepalive test when idle peers send (infraternal #483) |
+| 57 | G04 | `aa97a98` | test(device): measure request_keepalives at 1,000 and 4,096 peers (infraternal #483, D393) |
+| 58 | G04 | `40e0c70` | Announce on the live session while a rekey is in flight (#483) |
+| 59 | G04 | `04bb55b` | test: advance mock time for active-session rehandshake (#545) |
+| 60 | G04 | `1028463` | device: expose a key-only read of installed peers (infraternal #260, J1267) |
+| 61 | G07 | `3ee9bdd` | perf: force UDP socket buffers past rmem_max on Linux (#260) |
+| 62 | G08 | `f0bd658` | fix: validate TUN GSO checksums before forwarding (#260) |
+| 63 | G08 | `60532b7` | fix: import IntoBytes on every OS for the raw TUN write (#260) |
+| 64 | G08 | `6534b4b` | fix: keep the TUN virtio-header flag Linux-only (#260) |
+| 65 | G08 | `d6dca95` | #260: sum checksums 8 bytes at a time instead of one word at a time |
+| 66 | G08 | `cf6afb7` | perf(tun): reuse TCP segment storage for transport data (#260) |
+| 67 | G10 | `c585602` | perf: cap Linux UDP message batches at 64, alone on the pin (#260, J579) |
+| 68 | G17 | `d7d26b2` | Receive UDP GRO datagrams without copying them (#260, J1129) |
+| 69 | G08 | `76daf26` | perf: reserve WG headroom in TUN reads and borrow TSO read_buf (#260, J1425) |
+| 70 | G10 | `bdf823a` | test: a burst over two UDP batches arrives whole and in order (#260, J588) |
+| 71 | G18 | `1b139e0` | test(udp): pin batch hand-over from the buffered receive queue (red) (#260) |
+| 72 | G18 | `4a8dcc3` | perf(udp): hand the packet task every queued datagram at once (#260) |
+| 73 | G23 | `5cd47e2` | bench: GOTATUN_BENCH_UDP_RX_BATCH overrides the receive hand-over batch (#260, J687) |
+| 74 | G18 | `153ac58` | test: replies jump ahead of bulk in the TUN read-ahead and UDP receive (red) (#260, J720) |
+| 75 | G18 | `701eca8` | perf: replies jump ahead of bulk in the TUN read-ahead and UDP receive (#260, J720) |
+| 76 | G18 | `1397a03` | test(udp): small datagrams overtake queued send runs (red) (#260, J720) |
+| 77 | G18 | `8904dae` | perf(udp): small datagrams overtake queued send runs (#260, J720) |
+| 78 | G18 | `9d64138` | test(udp): a send-turn budget lets other tasks run between datagrams (red) (#260, J728) |
+| 79 | G23 | `a75a931` | perf(udp): bench switch for a send-turn budget, the reply-leg poll point (#260, J728) |
+| 80 | G10 | `da5a67a` | fix(udp/buffer): no receive-queue depth probe in Linux test builds (#260, J827) |
+| 81 | G17 | `292cddf` | Merge TUN runs that are already queued into one write run (#260, J1129) |
+| 82 | G17 | `ff7cd68` | Reclaim full active receive chunks and drop retired chunks on idle (#260, D331, J1150) |
+| 83 | G20 | `5a608e7` | test(udp/macos): connected per-endpoint sends keep both directions working (red) (#260, J744) |
+| 84 | G20 | `d35a25a` | perf(udp/macos): send through connected per-endpoint sockets (bench switch) (#260, J744) |
+| 85 | G20 | `7a406aa` | test(udp/macos): connected sends on by default and hardened for network changes (red) (#260, J763) |
+| 86 | G20 | `c686372` | perf(udp/macos): connected per-endpoint sends on by default, safe across network changes (#260, J763) |
+| 87 | G20 | `6b45362` | feat(cli/macos): SIGUSR1 tells the device the network changed (#260, J763) |
+| 88 | G20 | `d441242` | test(udp/macos): a network change reconnects while the receiver runs (red) (#260, J763) |
+| 89 | G20 | `7d84981` | fix(udp/macos): removing a connected socket closes it at once (#260, J763) |
+| 90 | G20 | `15be882` | test(udp/macos): keepalives and handshake responses reconnect their endpoint (red) (#260, J789) |
+| 91 | G20 | `de0d177` | fix(udp/macos): keepalives and handshake replies leave through sendto and reconnect (#260, J789) |
+| 92 | G20 | `160d41b` | test(udp/macos): pin the connected-send rules that J789's mutants survived (#260, J789) |
+| 93 | G20 | `0b9a901` | style(udp/macos): rustfmt the files J744 and J763 touched (#260, J789) |
+| 94 | G20 | `be48298` | test(udp/macos): connected sends are off by default (red) (#260, J789) |
+| 95 | G20 | `0d22705` | fix(udp/macos): connected sends off by default until the port cannot be taken over (#260, J789) |
+| 96 | G20 | `7d10192` | test(udp/macos): a port another process bound first is never shared (red) (#260, J827) |
+| 97 | G20 | `6762c11` | fix(udp/macos): refuse a port another socket held before our bind, connected sends off (#260, J827) |
+| 98 | G20 | `fd7dea6` | docs(udp/macos): ensure_alone checks once at bind; it does not cover the socket's life (#260, J826) |
+| 99 | G21 | `a52a6b6` | test(udp/macos): a dual-stack bind is one socket per family (red) (#260, J834) |
+| 100 | G21 | `f1704d1` | fix(udp/macos): bind a dual-stack port as one socket per family (#260, J834) |
+| 101 | G21 | `12706bb` | fix(udp/macos): the per-family pair needs no socket-list audit (#260, J834) |
+| 102 | G20 | `d5b8b71` | test(udp/macos): a_free_port_binds no longer races the squatter test for its port (#260, J826) |
+| 103 | G20 | `69682e3` | Restore opt-in Mac connected sends with startup pools for each family (#260) |
+| 104 | G22 | `296a7e3` | proto(macos): batch UDP sends and receives with sendmsg_x/recvmsg_x behind GOTATUN_J1023_BATCH (#554, #260, J1 |
+| 105 | G22 | `5e8eeb8` | feat(macos): batch UDP through sendmsg_x/recvmsg_x where it is measured faster (#554, #260, J1036) |
+| 106 | G20 | `9909d8d` | fix(macos): a refused connected send falls back to sendto, and a defunct pool socket is retired (#260, #554, J |
+| 107 | G20 | `074c49e` | fix(macos): batched sends on a failing pool socket fall back once per run (#260, #554, J1108) |
+| 108 | G20 | `beb8c29` | fix(macos): the port audit notices that macOS 27 hides other processes' sockets (#260, J1108) |
+| 109 | G20 | `213cd65` | feat(macos): the socket factory takes its owner's connected-send choice (#260, J1108) |
+| 110 | G18 | `989dfb3` | perf: replies jump ahead of bulk on the send path by default (#260, J1143) |
+| 111 | G25 | `9cdd419` | perf: small data datagrams leave from a second UDP socket (opt-in, #260, J1159) |
+| 112 | G25 | `a539e44` | perf: a device-level side-socket switch, per-peer opt-in on Peer, and a listener on the side socket (#260, J12 |
+| 113 | G26 | `c4d5da4` | Seed the per-packet hash tables with foldhash (#260, J1226) |
+| 114 | G15 | `6298894` | Decide "under load" by the handshake backlog, not by 100 messages per source (#260, J1112) |
+| 115 | G16 | `aa9f9f4` | Wake the timer task only for peers with a timer due (#260, J1111) |
+| 116 | G27 | `1e13772` | perf: back off handshake retries to a peer only keepalives wait for (infraternal #260, J1253, D81) |
+| 117 | G27 | `cb8f071` | feat: signal a changed confirmed endpoint (infraternal #260, J1253, D81) |
+| 118 | G27 | `a950260` | feat: send initiations to many peers without waiting (infraternal #260, J1253, D81) |
+| 119 | G27 | `daa54f3` | test: offline peers leave the timer task nothing to wake for (infraternal #260, J1253, D81) |
+| 120 | G27 | `638080d` | style: cargo fmt the files that already failed the check at the pin (infraternal #260, J1253) |
+| 121 | G27 | `73f3537` | perf: watch UDP writability only while a send is blocked, on Linux and Android (infraternal #260, J1255, D81) |
+| 122 | G10 | `84044a6` | Default Linux GRO receive turns to a target of 64 datagrams (#260) |
+| 123 | G26 | `265ce18` | Cache exact allowed-IP routes with seeded foldhash (#260, J1266) |
+| 124 | G12 | `d8735a2` | Wake crypto workers from a bounded mutex-free queue (#260) |
+| 125 | G12 | `0054a59` | Rotate idle crypto worker wake priority (#260) |
+| 126 | G12 | `7d21ca3` | Withdraw the coalesced ready signal when a worker takes the last run (#260, J1010) |
+| 127 | G13 | `2cae4d2` | perf(crypto): keep small receive runs inline behind a bench switch (#260, J744) |
+| 128 | G13 | `d74897a` | perf(crypto): small receive runs stay inline by default on macOS (#260, J763) |
+| 129 | G23 | `302f46a` | bench: crypto worker count, transmit inline limit and worker placement knobs (#260, J1121) |
+| 130 | G13 | `d146c45` | Keep crypto runs of up to 48 packets inline on Linux (#260, J1121) |
+| 131 | G13 | `383aa31` | test: drop a needless ok() before expect() in the J1010 wake test (#260, J1121) |
+| 132 | G16 | `d3c21d5` | Read the timer event clock once per packet run, not per stamp (#260, J1111) |
+| 133 | G16 | `35a45bf` | Eliminate idle timer wakeups in timer task, MTU monitor, and idle release (#260, D81, J1150) |
+| 134 | G16 | `f597469` | Defer initial timer-queue report in DeviceState::add_peer until peer is published (#605) |
+| 135 | G16 | `2db83fe` | Keep timer stamps valid when the scheduler pauses a batch (#662) |
+| 136 | G30 | `f5ea8c6` | Reuse the validated first half of a handshake initiation (#260, J1410 exp 3) |
+| 137 | G30 | `6250c1a` | Test that a key change between parse and consume refuses the old initiation (#260, J1880) |
+| 138 | G30 | `0ed317b` | Say which check refuses an old-key initiation in the key-change test (#260, J1880) |
+| 139 | G30 | `4bad27d` | Lend the validated initiation half instead of moving it (#260, J1880 F1) |
+| 140 | G30 | `9c2c6a1` | Wipe the validated initiation half in place after the consume step (#260, J1880 round 2) |
+| 141 | G31 | `052fba0` | Close the UDP socket before a stopped connection returns (#260, J1880 side finding) |
+| 142 | G31 | `66a9711` | Send API handshake packets without keeping a socket clone (#260, J1894 F1) |
+| 143 | G31 | `a05128e` | Report a failed rebind as a fatal device error (#260, J1894 F3) |
+| 144 | G14 | `da57a24` | fix(aqm): expire deferred signals across a backward clock step (#260, D397) |
+| 145 | G14 | `8202430` | style(aqm): format the short-drain regression assertion (#260) |
+| 146 | G14 | `c4837a7` | fix(aqm): expire deferred signals across a forward clock step (#260, D397) |
+| 147 | G14 | `aea2d80` | test(aqm): retain the fixed-run-order fairness diagnostic (#260, D397) |
+| 148 | G14 | `6734139` | fix(aqm): spread bulk CE marks within ordered receive runs (#260, D397) |
+| 149 | G27 | `4a1a12a` | Retry an active handshake once in the next admission window (#260, J1265) |
+| 150 | G27 | `68524a1` | fix: withdraw endpoint confirmation when a tunnel loses its sessions (#260, J1265) |
+| 151 | G19 | `4b48e42` | test(macos): pin a utun max-pending-packets setter (red) (#260, J673) |
+| 152 | G19 | `33edbd9` | perf(macos): let a utun queue more than one packet for its reader (#260, J673) |
+| 153 | G24 | `b62c2e9` | perf: disable THP on Linux CLI startup (#260) |
+| 154 | G24 | `dbc7f69` | Drop the cdylib crate type: dependents no longer link a shared library (#580, J1173) |
+| 155 | G29 | `4b9190b` | style: rustfmt what the upstream 7e93838 rebase left unformatted (#260, J1860) |
