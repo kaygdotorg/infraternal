@@ -4,7 +4,9 @@ import { describe, expect, test } from "bun:test";
 import { extensionRows, type ExtensionActions } from "./browser-extension-row";
 import { browserName, createExtensionConnect, RECORD_KEY, type ConnectDeps } from "./browser-extension-connect.on-demand";
 
+/** Actions that do nothing: the rows under test only read their labels. */
 const actions: ExtensionActions = { connect() {}, disconnect() {}, recheck() {}, downloadUrl: "/docs/you/browser-extension/" };
+/** A stand-in public key the double extension returns. */
 const PUBLIC_KEY = "k".repeat(10);
 
 /** Which words and presses each state shows. */
