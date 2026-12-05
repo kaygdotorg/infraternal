@@ -2,7 +2,7 @@
 //! D235 allows one outstanding echo for an authorised pair, including port-only peers.
 //! The check leaves application grants unchanged.
 
-use super::{Owner, OwnerUpdater, Reason, State, lock, request_relay, retry_on_traffic};
+use super::{OwnerUpdater, Reason, SharedOwner, State, lock, request_relay, retry_on_traffic};
 use crate::{
     dataplane::Config,
     direct_activity::{self, Activity},
@@ -130,7 +130,7 @@ impl Monitor {
     /// Subscribe to outbound samples and optionally answer peer latency probes.
     pub(super) fn start(
         handle: &tokio::runtime::Handle,
-        owner: Arc<Mutex<Owner>>,
+        owner: Arc<SharedOwner>,
         state: Arc<Mutex<State>>,
         port: u16,
         config: &Config,
@@ -230,7 +230,7 @@ struct Seen {
 
 /// Wait on traffic, a tunnel echo, or a peer's latency probe. Park the deadline when idle.
 async fn watch(
-    owner: Arc<Mutex<Owner>>,
+    owner: Arc<SharedOwner>,
     state: Arc<Mutex<State>>,
     mut seam: Option<DirectSeam>,
     mut echo: Option<echo::Echo>,
@@ -385,7 +385,7 @@ fn address_rotation(state: &Mutex<State>, node: NodeId) -> Option<AddressRotatio
 }
 
 /// A post-policy input event can prove a candidate's private receive-only loopback source.
-fn confirm_replacement_input(owner: &Arc<Mutex<Owner>>, state: &Mutex<State>, node: NodeId) {
+fn confirm_replacement_input(owner: &Arc<SharedOwner>, state: &Mutex<State>, node: NodeId) {
     let host = super::label(node);
     let paths = lock(state)
         .paths
@@ -490,7 +490,7 @@ async fn receive_probe(seam: Option<&DirectSeam>) -> io::Result<crate::seam::Dir
 
 /// After the install deadline, check the current endpoint, including endpoints learned by roaming.
 fn sample_path(
-    owner: &Arc<Mutex<Owner>>,
+    owner: &Arc<SharedOwner>,
     state: &Arc<Mutex<State>>,
     node: NodeId,
 ) -> Option<Sample> {
@@ -547,7 +547,7 @@ fn sample_path(
 
 /// Kernel `WireGuard` cannot answer probes itself. `GotaTun`'s existing response path stays
 /// the sole responder there. Answer only to an endpoint of an installed, accessible peer.
-fn respond(owner: &Arc<Mutex<Owner>>, seam: &DirectSeam, source: SocketAddr, challenge: u64) {
+fn respond(owner: &Arc<SharedOwner>, seam: &DirectSeam, source: SocketAddr, challenge: u64) {
     let permitted = OwnerUpdater::new(owner.clone()).with_node(|node| {
         if node.engine_kind != crate::node::EngineKind::Kernel {
             return Ok(false);
@@ -573,7 +573,7 @@ fn respond(owner: &Arc<Mutex<Owner>>, seam: &DirectSeam, source: SocketAddr, cha
 /// Look for progress at the engine, after host input filtering. The packet tap may
 /// answer a peer's latency probe, but cannot establish delivery for this check.
 fn no_progress(
-    owner: &Arc<Mutex<Owner>>,
+    owner: &Arc<SharedOwner>,
     state: &Arc<Mutex<State>>,
     node: NodeId,
     check: &Sample,
@@ -610,7 +610,7 @@ fn no_progress(
 }
 
 /// The local relay request is independent of whether the coordinator can deliver the wake.
-fn publish(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>, node: NodeId, generation: u64) {
+fn publish(owner: &Arc<SharedOwner>, state: &Arc<Mutex<State>>, node: NodeId, generation: u64) {
     let owner = owner.clone();
     let state = state.clone();
     tokio::spawn(async move {

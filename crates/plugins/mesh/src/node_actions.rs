@@ -17,7 +17,7 @@ use infraternal_plugin_api::{ActionDef, AgentPlugin, PluginDescriptor, PluginErr
 use infraternal_plugin_secrets::proxy_policy::AssignmentTransfer;
 use serde_json::json;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Condvar, LockResult, Mutex, MutexGuard,
     atomic::{AtomicBool, Ordering},
 };
 /// The node's relay manager: the relay role and the relay paths (D402).
@@ -70,6 +70,8 @@ struct Owner {
     path: Option<std::path::PathBuf>,
     /// Suppress repeated restore failures until the next successful restore.
     restore_failed: bool,
+    /// The last applied read view while a configuration owns the live node.
+    applying: Option<OwnerView>,
 }
 impl Owner {
     /// Return the process-owned node, restoring it lazily when this action first needs it.
@@ -86,6 +88,165 @@ impl Owner {
         }
         self.node.as_mut().ok_or(PluginError::Rejected)
     }
+}
+
+/// Keeps cheap reads available while one writer owns the live node outside the owner mutex.
+struct SharedOwner {
+    state: Mutex<Owner>,
+    idle: Condvar,
+}
+impl SharedOwner {
+    /// Wraps an owned or lazily restored node.
+    fn new(owner: Owner) -> Self {
+        Self {
+            state: Mutex::new(owner),
+            idle: Condvar::new(),
+        }
+    }
+
+    /// Waits for an in-flight configure before granting access to the live engine.
+    fn lock(&self) -> LockResult<MutexGuard<'_, Owner>> {
+        let state = self.state.lock()?;
+        self.idle
+            .wait_while(state, |owner| owner.applying.is_some())
+    }
+
+    /// Reads the latest available applied view without waiting for firewall subprocesses.
+    fn view(&self, restore: bool) -> Option<OwnerView> {
+        let mut state = self.state.lock().ok()?;
+        if let Some(view) = state.applying {
+            return Some(view);
+        }
+        if restore {
+            state.node().ok().map(|node| OwnerView::capture(node))
+        } else {
+            Some(state.node.as_ref().map_or_default(OwnerView::capture))
+        }
+    }
+
+    /// Moves the node out of the mutex while keeping every writer serialized.
+    fn configure(
+        &self,
+        chunk: crate::dataplane::Chunk,
+        read_counters: bool,
+    ) -> Result<ConfigureResult, PluginError> {
+        let mut lease = self.lease()?;
+        let node = lease.node.as_mut().ok_or(PluginError::Rejected)?;
+        #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+        let old = node
+            .config()
+            .map(|config| (config.node, config.version, config.local_key));
+        #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+        let applied = node.apply_policy_chunk(chunk);
+        #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
+        let applied = node.chunk(chunk);
+        #[cfg(not(all(feature = "relay", any(target_os = "linux", target_os = "macos"))))]
+        let _ = read_counters;
+        let result = ConfigureResult {
+            applied,
+            #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+            policy_changed: old
+                != node
+                    .config()
+                    .map(|config| (config.node, config.version, config.local_key)),
+            config: node.config().cloned(),
+            ipv4_only: ipv4_only(node),
+            userspace_filter: access_enforcement(node) == "userspace",
+            #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+            counters: read_counters.then(|| node.counters().ok()).flatten(),
+        };
+        Ok(result)
+    }
+    /// Holds a live node outside the owner mutex while serializing mutations.
+    fn lease(&self) -> Result<ConfigureLease<'_>, PluginError> {
+        let mut state = self.lock().map_err(|_| PluginError::Rejected)?;
+        let view = OwnerView::capture(state.node()?);
+        let node = state.node.take().ok_or(PluginError::Rejected)?;
+        state.applying = Some(view);
+        Ok(ConfigureLease {
+            owner: self,
+            node: Some(node),
+        })
+    }
+
+    /// Advances DNS after the packet-policy observer has received the accepted view.
+    #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+    fn dns_pending(&self, version: u64) -> (bool, bool) {
+        let Ok(mut lease) = self.lease() else {
+            return (true, true);
+        };
+        let Some(node) = lease.node.as_mut() else {
+            return (true, true);
+        };
+        if node.config().is_none_or(|config| config.version != version) {
+            return (true, true);
+        }
+        if let Err(error) = node.poll_dns_handoff(false) {
+            tracing::warn!(%error, version, "mesh host DNS remains pending");
+        }
+        (node.dns_ack_pending(), node.reuse_pending())
+    }
+}
+
+/// Returns the live node and wakes any waiting writer, including on early exit.
+struct ConfigureLease<'a> {
+    owner: &'a SharedOwner,
+    node: Option<Node>,
+}
+impl Drop for ConfigureLease<'_> {
+    /// Restores the live engine before waking blocked writers.
+    fn drop(&mut self) {
+        let mut state = self
+            .owner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.node = self.node.take();
+        state.applying = None;
+        self.owner.idle.notify_all();
+    }
+}
+
+/// Scalar values readers can safely observe from the last applied node state.
+#[derive(Clone, Copy, Default)]
+struct OwnerView {
+    active: bool,
+    stopping: bool,
+    preferred_server: Option<std::net::IpAddr>,
+}
+impl OwnerView {
+    /// Copies the applied state needed by component status and server-path discovery.
+    fn capture(node: &Node) -> Self {
+        let active = node.active();
+        let preferred_server = (node.enabled() && active)
+            .then_some(node.config())
+            .flatten()
+            .and_then(|config| {
+                let server = config.server.filter(|server| *server != config.node)?;
+                config
+                    .peers
+                    .get(&server)
+                    .map(|peer| peer.peer.addresses.ipv4.into())
+            });
+        Self {
+            active,
+            stopping: node.stopping(),
+            preferred_server,
+        }
+    }
+}
+
+/// The configure reply and the committed state to publish to sibling components.
+struct ConfigureResult {
+    applied: std::io::Result<bool>,
+    /// Exact DNS replays must not invalidate the active credential assignment.
+    #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+    policy_changed: bool,
+    config: Option<Config>,
+    ipv4_only: bool,
+    userspace_filter: bool,
+    #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+    counters: Option<Counters>,
 }
 /// Report a startup error once per streak, even before a tracing subscriber exists.
 fn startup_result<T>(
@@ -137,9 +298,47 @@ fn configure_result(result: std::io::Result<bool>, failed: &mut bool) -> Result<
     }
 }
 
+/// Captures one applied view for a configuration transaction.
+#[cfg(target_os = "linux")]
+struct AppliedReadView {
+    /// Status prior to starting the policy change.
+    status: serde_json::Value,
+    /// Accepted rules used for peers and cursor validation.
+    config: Option<Config>,
+    /// The peer dump captured before kernel peers can change.
+    counters: Result<Counters, PluginError>,
+}
+
+/// Shares one immutable read view only for the duration of configure.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct ReadSlot {
+    /// The applied view is empty outside a configuration transaction.
+    view: Mutex<Option<Arc<AppliedReadView>>>,
+    /// Wakes each live dispatcher using this plugin when the view is published.
+    ready: Mutex<Vec<std::sync::Weak<dyn Fn() + Send + Sync>>>,
+}
+
+/// Removes the view when configure completes or fails.
+#[cfg(target_os = "linux")]
+struct ApplyReads(Arc<ReadSlot>);
+
+#[cfg(target_os = "linux")]
+impl Drop for ApplyReads {
+    /// Returns subsequent reads to normal dispatch.
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.0.view.lock() {
+            *slot = None;
+        }
+    }
+}
+
 /// Owns the process's mesh actions and their startup diagnostics.
 pub struct MeshNodePlugin {
-    owner: Arc<Mutex<Owner>>,
+    owner: Arc<SharedOwner>,
+    /// An immutable read view published only during Linux configure.
+    #[cfg(target_os = "linux")]
+    apply_reads: Arc<ReadSlot>,
     changed: AtomicBool,
     /// Reports activation failures once per streak.
     ensure_failed: bool,
@@ -179,6 +378,17 @@ pub type ProxyIngressObserver = Arc<
         + Send
         + Sync,
 >;
+/// Rejects a cursor from another applied revision before reading the next peer page.
+fn validate_peer_cursor(config: Option<&Config>, page: &Page) -> Result<(), PluginError> {
+    if page
+        .cursor
+        .as_ref()
+        .is_some_and(|cursor| config.is_none_or(|config| config.version != cursor.version))
+    {
+        return Err(PluginError::Rejected);
+    }
+    Ok(())
+}
 /// How long the following pages of one listing reuse the first page's kernel dump. A listing pages through in
 /// milliseconds; anything older is a new listing and reads the kernel again.
 const DUMP_REUSE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -247,13 +457,191 @@ fn relay_dns_refresh(node: &Node) -> relays::DnsRefresh {
 }
 
 impl MeshNodePlugin {
+    /// Builds the status view shared by direct reads and reads during configuration.
+    fn status_value(&self, node: &Node, owner_path: Option<&std::path::Path>) -> serde_json::Value {
+        let state = if node.stopping() {
+            "Stopping"
+        } else if !node.enabled() {
+            "Off"
+        } else if node.awaiting_server_snapshot() {
+            "Waiting"
+        } else if node.active() && node.config().is_some() {
+            "On"
+        } else {
+            "Waiting"
+        };
+        let mut status = json!({
+            "state": state,
+            "version": node.config().map(|config| config.version),
+            "addresses": node.config().map(|config| config.addresses),
+            "peer_count": node.config().map_or(0, |config| config.peers.len()),
+            "default_policy": node.config().map(|config| config.default_policy),
+            "publish_assigned": owner_path
+                .is_some_and(crate::node_state::publish_assigned),
+            "udp_port": node.listen_port(),
+            "dns": node.dns_state(),
+            "ipv6": !ipv4_only(node),
+            "side_socket": side_port(node),
+            "server_link": self.server_link,
+            "engine": engine_health(node),
+            "engine_selection": engine_selection(node),
+            "enforcement": access_enforcement(node),
+            "kernel_guard": kernel_guard_status(node),
+        });
+        #[cfg(target_os = "linux")]
+        if !crate::host_firewall::owns_system_listener_policy() {
+            status["host_firewall_skipped"] = json!(true);
+        }
+        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+        if let Some(relays) = &self.relays {
+            let mut relay = relays.status();
+            // Name each relayed peer the way `mesh peers` does.
+            for pair in relay["relayed"].as_array_mut().into_iter().flatten() {
+                let peer_id = pair["node"].as_u64().map(crate::policy::model::NodeId);
+                #[cfg(feature = "mesh-dns")]
+                let name = peer_id.and_then(|peer_id| {
+                    node.config()
+                        .and_then(|config| config.peer_names.get(&peer_id).cloned())
+                });
+                #[cfg(not(feature = "mesh-dns"))]
+                let name: Option<String> = None;
+                pair["peer"] = json!(name.unwrap_or_else(|| {
+                    peer_id.map_or_else(
+                        || "a peer".to_owned(),
+                        |peer_id| format!("node {}", peer_id.0),
+                    )
+                }));
+            }
+            status["relay"] = relay;
+        }
+        // How long the first peer took to answer after a start, wake or change (#580).
+        #[cfg(target_os = "macos")]
+        if let Some(report) = node.recovery_report() {
+            status["recovery"] = json!(report);
+        }
+        // Where this process's start spent its time (#580).
+        #[cfg(target_os = "macos")]
+        if let Some(report) = infraternal_plugin_api::startup::report() {
+            status["startup"] = report;
+        }
+        // Public identity is useful for continuity checks; private key material never leaves the node.
+        if let Some(public_key) = node.interface_key() {
+            status["public_key"] = json!(public_key.0);
+        }
+        if let Some(probe) = &self.proxy_containment {
+            let (kind, detail) = probe();
+            status["proxy_containment"] = json!({"kind": kind, "detail": detail});
+        }
+        status
+    }
+
+    /// Captures the applied policy before firewall changes so public reads can proceed.
+    #[cfg(target_os = "linux")]
+    fn configuration_reads(&self) -> Result<ApplyReads, PluginError> {
+        let mut owner = self.owner.lock().map_err(|_| PluginError::Rejected)?;
+        let path = owner.path.clone();
+        let node = owner.node()?;
+        let counters = if node.active() {
+            read_counters(node)
+        } else {
+            Ok(Counters::default())
+        };
+        let view = Arc::new(AppliedReadView {
+            status: self.status_value(node, path.as_deref()),
+            config: node.config().cloned(),
+            counters,
+        });
+        *self
+            .apply_reads
+            .view
+            .lock()
+            .map_err(|_| PluginError::Rejected)? = Some(view);
+        if let Ok(mut readers) = self.apply_reads.ready.lock() {
+            readers.retain(|reader| {
+                if let Some(ready) = reader.upgrade() {
+                    ready();
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        Ok(ApplyReads(self.apply_reads.clone()))
+    }
+
+    /// Applies the coordinator's chunk and publishes its reply after releasing the live node.
+    fn apply_configuration(
+        &mut self,
+        chunk: crate::dataplane::Chunk,
+    ) -> Result<Vec<u8>, PluginError> {
+        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+        let (started, read_counters) = (
+            std::time::SystemTime::now(),
+            self.relays
+                .as_ref()
+                .is_some_and(|relays| relays.has_relays()),
+        );
+        #[cfg(not(all(feature = "relay", any(target_os = "linux", target_os = "macos"))))]
+        let read_counters = false;
+        #[cfg(target_os = "linux")]
+        let _reads = chunk.last.then(|| self.configuration_reads()).transpose()?;
+        let result = self.owner.configure(chunk, read_counters)?;
+        let applied = configure_result(result.applied, &mut self.configure_failed)?;
+        #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
+        if applied && result.policy_changed {
+            self.credential_proxy = None;
+            self.proxy_transfer = AssignmentTransfer::default();
+        }
+        let mut reply =
+            json!({"applied":applied,"version":result.config.as_ref().map(|c|c.version)});
+        if result.ipv4_only {
+            reply["ipv4_only"] = json!(true);
+        }
+        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+        if let Some(relays) = &self.relays {
+            relays.configured(result.config.as_ref(), started, result.counters.as_ref());
+        }
+        if let Some(observer) = &self.configuration_observer {
+            observer(result.config, result.userspace_filter)
+                .map_err(|error| node_action_error(&error))?;
+        }
+        #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+        if applied {
+            let version = reply["version"].as_u64().ok_or(PluginError::Rejected)?;
+            let (pending, reuse) = self.owner.dns_pending(version);
+            reply["dns_pending"] = json!(pending);
+            reply["reuse_pending"] = json!(reuse);
+        }
+        // Listed relays and withdrawals do not wait for host DNS (#705): the relay
+        // manager admits listed UDP paths now and refreshes host DNS on its own worker.
+        // Address reuse still waits for the DNS proof above (#761).
+        #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
+        if applied
+            && let Some(manager) = &self.relays
+            && let Ok(lease) = self.owner.lease()
+            && let Some(node) = lease.node.as_ref()
+            && node.active()
+        {
+            manager.activate_pending(|| relay_dns_refresh(node));
+        }
+        serde_json::to_vec(&reply).map_err(|_| PluginError::Rejected)
+    }
+
+    /// Lets a disposable fixture check whether a configuration holds the Mesh owner lock.
+    #[cfg(feature = "test-support")]
+    pub fn owner_lock_available(&self) -> impl Fn() -> bool + use<> {
+        let owner = self.owner.clone();
+        move || owner.state.try_lock().is_ok()
+    }
+
     /// Bind one process-owned component to its validated public-state directory.
     #[must_use]
     pub fn new(path: &std::path::Path) -> Self {
-        let owner = Arc::new(Mutex::new(Owner {
+        let owner = Arc::new(SharedOwner::new(Owner {
             node: None,
             path: Some(path.to_owned()),
             restore_failed: false,
+            applying: None,
         }));
         Self {
             // The relay paths start from the list saved last, so a restart with the server
@@ -264,6 +652,8 @@ impl MeshNodePlugin {
                 &crate::relay_list::load(path),
             )),
             owner,
+            #[cfg(target_os = "linux")]
+            apply_reads: Arc::default(),
             changed: AtomicBool::new(false),
             ensure_failed: false,
             configure_failed: false,
@@ -283,11 +673,14 @@ impl MeshNodePlugin {
     #[must_use]
     pub fn from_node(node: Node) -> Self {
         Self {
-            owner: Arc::new(Mutex::new(Owner {
+            owner: Arc::new(SharedOwner::new(Owner {
                 node: Some(node),
                 path: None,
                 restore_failed: false,
+                applying: None,
             })),
+            #[cfg(target_os = "linux")]
+            apply_reads: Arc::default(),
             changed: AtomicBool::new(false),
             ensure_failed: false,
             configure_failed: false,
@@ -327,10 +720,11 @@ impl MeshNodePlugin {
                 node.refresh_dns();
             }
         }
-        let owner = Arc::new(Mutex::new(Owner {
+        let owner = Arc::new(SharedOwner::new(Owner {
             node: Some(node),
             path: Some(path.to_owned()),
             restore_failed: false,
+            applying: None,
         }));
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         let relays = {
@@ -349,6 +743,8 @@ impl MeshNodePlugin {
         };
         Self {
             owner,
+            #[cfg(target_os = "linux")]
+            apply_reads: Arc::default(),
             changed: AtomicBool::new(false),
             ensure_failed: false,
             configure_failed: false,
@@ -504,11 +900,14 @@ impl MeshNodePlugin {
 impl Default for MeshNodePlugin {
     fn default() -> Self {
         Self {
-            owner: Arc::new(Mutex::new(Owner {
+            owner: Arc::new(SharedOwner::new(Owner {
                 node: Some(Node::default()),
                 path: None,
                 restore_failed: false,
+                applying: None,
             })),
+            #[cfg(target_os = "linux")]
+            apply_reads: Arc::default(),
             changed: AtomicBool::new(false),
             ensure_failed: false,
             configure_failed: false,
@@ -686,26 +1085,14 @@ impl AgentPlugin for MeshNodePlugin {
     }
 
     fn preferred_server(&self) -> Option<std::net::IpAddr> {
-        let preferred = (|| {
-            let mut owner = self.owner.lock().ok()?;
-            let node = owner.node().ok()?;
-            if !node.enabled() || !node.active() {
-                return None;
-            }
-            #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
-            if let Some(manager) = &self.relays {
-                activate_restored_relays(manager, node);
-            }
-            let config = node.config()?;
-            let server = config.server?;
-            if server == config.node {
-                return None;
-            }
-            config
-                .peers
-                .get(&server)
-                .map(|peer| peer.peer.addresses.ipv4.into())
-        })();
+        let preferred = self.owner.view(true)?.preferred_server;
+        #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
+        if let Some(manager) = &self.relays
+            && let Ok(owner) = self.owner.state.try_lock()
+            && let Some(node) = owner.node.as_ref()
+        {
+            activate_restored_relays(manager, node);
+        }
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         if let Some(relays) = &self.relays {
             relays.restore_schedule();
@@ -753,19 +1140,69 @@ impl AgentPlugin for MeshNodePlugin {
             Vec::new()
         }
     }
+    /// Serves status and peer pages from the last applied view during configure.
+    #[cfg(target_os = "linux")]
+    fn concurrent_read(
+        &self,
+        action: &str,
+        ready: infraternal_plugin_api::ReadReady,
+    ) -> Option<infraternal_plugin_api::ConcurrentRead> {
+        let action = match action {
+            "mesh.status" => "mesh.status",
+            "mesh.peers" => "mesh.peers",
+            _ => return None,
+        };
+        let slot = self.apply_reads.clone();
+        let ready = Arc::downgrade(&ready);
+        if let Ok(mut readers) = slot.ready.lock()
+            && !readers.iter().any(|reader| reader.ptr_eq(&ready))
+        {
+            readers.push(ready);
+        }
+        #[cfg(feature = "relay")]
+        let relays = self.relays.as_ref().map(Arc::downgrade);
+        Some(Arc::new(move |input| {
+            let view = slot.view.lock().ok()?.clone()?;
+            Some((|| {
+                let value = match parse_action(action, input)? {
+                    Request::Status => {
+                        return serde_json::to_vec(&view.status).map_err(|_| PluginError::Rejected);
+                    }
+                    Request::Peers(page) => {
+                        validate_peer_cursor(view.config.as_ref(), &page)?;
+                        peer_page(
+                            view.config.as_ref(),
+                            view.counters.as_ref().map_err(|error| *error)?,
+                            page.cursor.as_ref(),
+                            page.presence,
+                            |node| {
+                                #[cfg(feature = "relay")]
+                                {
+                                    relays.as_ref()?.upgrade()?.active_relay(node)
+                                }
+                                #[cfg(not(feature = "relay"))]
+                                {
+                                    let _ = node;
+                                    None
+                                }
+                            },
+                        )?
+                    }
+                    _ => return Err(PluginError::UnknownAction),
+                };
+                serde_json::to_vec(&value).map_err(|_| PluginError::Rejected)
+            })())
+        }))
+    }
     fn call(&mut self, action: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
         #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
         if action == infraternal_plugin_secrets::proxy_policy::ASSIGNMENT_ACTION {
             return self.assign_credential_proxy(input);
         }
-        // Taken before a configuration chunk is applied: a handshake that completes while
-        // the snapshot is applied is then newer than the time its peers were installed.
-        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
-        let started = std::time::SystemTime::now();
-        // The engine's counters as the configuration was applied, for the relay deadlines.
-        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
-        let mut relay_counters = None;
-        let request = parse_action(action, input)?;
+        let request = match parse_action(action, input)? {
+            Request::Configure(chunk) => return self.apply_configuration(*chunk),
+            request => request,
+        };
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         let mut relay_identity_changed = false;
         // Proxy callbacks update this node's firewall, so release the Mesh owner lock before
@@ -888,99 +1325,8 @@ impl AgentPlugin for MeshNodePlugin {
                     node.down().map_err(|error| node_action_error(&error))?;
                     json!({"state":"Off","version":null})
                 }
-                Request::Status => {
-                    let state = if node.stopping() {
-                        "Stopping"
-                    } else if !node.enabled() {
-                        "Off"
-                    } else if node.awaiting_server_snapshot() {
-                        "Waiting"
-                    } else if node.active() && node.config().is_some() {
-                        "On"
-                    } else {
-                        "Waiting"
-                    };
-                    let mut status = json!({
-                        "state": state,
-                        "version": node.config().map(|config| config.version),
-                        "addresses": node.config().map(|config| config.addresses),
-                        "peer_count": node.config().map_or(0, |config| config.peers.len()),
-                        "default_policy": node.config().map(|config| config.default_policy),
-                        "publish_assigned": owner_path.as_deref()
-                            .is_some_and(crate::node_state::publish_assigned),
-                        "udp_port": node.listen_port(),
-                        "dns": node.dns_state(),
-                        "ipv6": !ipv4_only(node),
-                        "side_socket": side_port(node),
-                        "server_link": self.server_link,
-                        "engine": engine_health(node),
-                        "engine_selection": engine_selection(node),
-                        "enforcement": access_enforcement(node),
-                        "kernel_guard": kernel_guard_status(node),
-                    });
-                    #[cfg(target_os = "linux")]
-                    if !crate::host_firewall::owns_system_listener_policy() {
-                        status["host_firewall_skipped"] = json!(true);
-                    }
-                    #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
-                    if let Some(relays) = &self.relays {
-                        let mut relay = relays.status();
-                        // Name each relayed peer the way `mesh peers` does.
-                        for pair in relay["relayed"].as_array_mut().into_iter().flatten() {
-                            let peer_id = pair["node"].as_u64().map(crate::policy::model::NodeId);
-                            #[cfg(feature = "mesh-dns")]
-                            let name = peer_id.and_then(|peer_id| {
-                                node.config()
-                                    .and_then(|config| config.peer_names.get(&peer_id).cloned())
-                            });
-                            #[cfg(not(feature = "mesh-dns"))]
-                            let name: Option<String> = None;
-                            pair["peer"] = json!(name.unwrap_or_else(|| {
-                                peer_id.map_or_else(
-                                    || "a peer".to_owned(),
-                                    |peer_id| format!("node {}", peer_id.0),
-                                )
-                            }));
-                        }
-                        status["relay"] = relay;
-                    }
-                    // How long the first peer took to answer after a start, wake or change (#580).
-                    #[cfg(target_os = "macos")]
-                    if let Some(report) = node.recovery_report() {
-                        status["recovery"] = json!(report);
-                    }
-                    // Where this process's start spent its time (#580).
-                    #[cfg(target_os = "macos")]
-                    if let Some(report) = infraternal_plugin_api::startup::report() {
-                        status["startup"] = report;
-                    }
-                    // Public identity is useful for continuity checks; private key material never leaves the node.
-                    if let Some(public_key) = node.interface_key() {
-                        status["public_key"] = json!(public_key.0);
-                    }
-                    if let Some(probe) = &self.proxy_containment {
-                        let (kind, detail) = probe();
-                        status["proxy_containment"] = json!({"kind": kind, "detail": detail});
-                    }
-                    status
-                }
-                Request::Configure(chunk) => {
-                    let applied = configure_result(node.chunk(*chunk), &mut self.configure_failed)?;
-                    #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
-                    if applied {
-                        self.credential_proxy = None;
-                        self.proxy_transfer = AssignmentTransfer::default();
-                    }
-                    let mut reply =
-                        json!({"applied":applied,"version":node.config().map(|c|c.version)});
-                    // Told after every snapshot, because applying one is when the node reads its link:
-                    // the coordinator learns IPv6 went away or came back from this reply (#578, J1142).
-                    // Absent means dual-stack, so a reply without IPv4-only nodes keeps its old shape.
-                    if ipv4_only(node) {
-                        reply["ipv4_only"] = json!(true);
-                    }
-                    reply
-                }
+                Request::Status => self.status_value(node, owner_path.as_deref()),
+                Request::Configure(_) => return Err(PluginError::Rejected),
                 Request::PublishAssignment(assignment) => {
                     let path = owner_path.as_deref().ok_or(PluginError::Rejected)?;
                     // A storage failure is retryable. A peer that predates this action refuses it.
@@ -1044,19 +1390,23 @@ impl AgentPlugin for MeshNodePlugin {
                         any(target_os = "linux", target_os = "macos")
                     )))]
                     let websocket = false;
+                    #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
+                    let dns_pending = node.active()
+                        && self
+                            .relays
+                            .as_ref()
+                            .is_some_and(|manager| manager.dns_pending());
+                    #[cfg(not(all(feature = "relay", feature = "mesh-dns", target_os = "linux")))]
+                    let dns_pending = false;
                     json!(crate::relay_list::RelaysReply {
                         accepted,
+                        dns_pending,
                         serving,
                         websocket
                     })
                 }
                 Request::Peers(page) => {
-                    if page.cursor.as_ref().is_some_and(|cursor| {
-                        node.config()
-                            .is_none_or(|config| config.version != cursor.version)
-                    }) {
-                        return Err(PluginError::Rejected);
-                    }
+                    validate_peer_cursor(node.config(), &page)?;
                     // One kernel dump per listing: the first page reads the device, the pages after it reuse that
                     // reading, so a listing of N pages costs one dump, not N.
                     let reuse = page.cursor.is_some()
@@ -1100,29 +1450,18 @@ impl AgentPlugin for MeshNodePlugin {
             };
             #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
             if let Some(manager) = &self.relays {
+                // A new mesh identity can change how named relay paths authenticate,
+                // so their host DNS is checked again (#705).
                 if relay_identity_changed {
                     manager.recheck_named_paths(|| relay_dns_refresh(node));
                 }
-                match action {
-                    "mesh.identity" | "mesh.up" => activate_restored_relays(manager, node),
-                    "mesh.configure" if node.active() => {
-                        manager.activate_pending(|| relay_dns_refresh(node));
-                    }
-                    _ => {}
+                if matches!(action, "mesh.identity" | "mesh.up") {
+                    activate_restored_relays(manager, node);
                 }
-            }
-            #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
-            if action == "mesh.configure"
-                && self
-                    .relays
-                    .as_ref()
-                    .is_some_and(|manager| manager.has_relays())
-            {
-                relay_counters = node.counters().ok();
             }
             let observed_config = matches!(
                 action,
-                "mesh.identity" | "mesh.up" | "mesh.down" | "mesh.status" | "mesh.configure"
+                "mesh.identity" | "mesh.up" | "mesh.down" | "mesh.status"
             )
             .then(|| {
                 (
@@ -1148,13 +1487,7 @@ impl AgentPlugin for MeshNodePlugin {
         ) {
             self.changed.store(true, Ordering::Release);
         }
-        // A complete configuration gives every new or changed peer its relay deadline.
-        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
-        if action == "mesh.configure"
-            && let (Some(relays), Some((config, _))) = (&self.relays, &observed_config)
-        {
-            relays.configured(config.as_ref(), started, relay_counters.as_ref());
-        }
+        // A configuration gives relays their deadlines in `apply_configuration`.
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         if matches!(action, "mesh.up" | "mesh.status" | "mesh.identity")
             && let Some(relays) = &self.relays
@@ -1421,26 +1754,22 @@ impl infraternal_plugin_api::ComponentPlugin for MeshNodePlugin {
     }
     fn status(&self) -> infraternal_plugin_api::PluginStatus {
         use infraternal_plugin_api::{PluginState, PluginStatus};
-        self.owner.lock().map_or(
-            PluginStatus {
-                state: PluginState::Stopping,
-                active_work: 1,
+        let view = self.owner.view(false).unwrap_or(OwnerView {
+            stopping: true,
+            ..OwnerView::default()
+        });
+        let active = view.active;
+        let stopping = view.stopping;
+        PluginStatus {
+            state: if stopping {
+                PluginState::Stopping
+            } else if active {
+                PluginState::On
+            } else {
+                PluginState::Off
             },
-            |owner| {
-                let active = owner.node.as_ref().is_some_and(Node::active);
-                let stopping = owner.node.as_ref().is_some_and(Node::stopping);
-                PluginStatus {
-                    state: if stopping {
-                        PluginState::Stopping
-                    } else if active {
-                        PluginState::On
-                    } else {
-                        PluginState::Off
-                    },
-                    active_work: usize::from(active || stopping),
-                }
-            },
-        )
+            active_work: usize::from(active || stopping),
+        }
     }
     fn set_enabled(&self, enabled: bool) -> infraternal_plugin_api::PluginOperation<'_, ()> {
         Box::pin(async move {

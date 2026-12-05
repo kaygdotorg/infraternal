@@ -11,6 +11,10 @@ use tokio::{
     sync::mpsc,
     task::JoinHandle,
 };
+/// Opt-in readers registered for public read actions at worker startup.
+type ConcurrentReads =
+    std::collections::BTreeMap<&'static str, infraternal_plugin_api::ConcurrentRead>;
+
 /// One dedicated sleeping worker owns synchronous plugin calls; terminal dispatch never enters kernel work.
 #[derive(Clone)]
 pub(crate) struct Registry {
@@ -20,6 +24,10 @@ pub(crate) struct Registry {
     #[cfg(feature = "remote")]
     lifetime: Option<std::sync::Arc<std::fs::File>>,
     sender: mpsc::Sender<Job>,
+    /// Readers that can use an applied snapshot while the worker is busy.
+    readers: std::sync::Arc<std::sync::OnceLock<ConcurrentReads>>,
+    /// Wakes readers that entered the queue just before a snapshot became available.
+    read_ready: tokio::sync::watch::Sender<()>,
     #[cfg(any(test, feature = "native-streams"))]
     capabilities: std::sync::Arc<std::sync::atomic::AtomicU64>,
     #[cfg(any(test, feature = "native-streams"))]
@@ -283,6 +291,8 @@ impl Registry {
             #[cfg(feature = "remote")]
             lifetime: None,
             sender,
+            readers: std::sync::Arc::default(),
+            read_ready: tokio::sync::watch::channel(()).0,
             #[cfg(any(test, feature = "native-streams"))]
             capabilities: std::sync::Arc::default(),
             #[cfg(any(test, feature = "native-streams"))]
@@ -332,6 +342,10 @@ impl Registry {
         }) = pending.take()
         {
             let notifications = self.events.clone();
+            let readers = self.readers.clone();
+            let read_ready = self.read_ready.clone();
+            let publish_read: infraternal_plugin_api::ReadReady =
+                std::sync::Arc::new(move || read_ready.send_modify(|()| {}));
             let paths = self.paths.clone();
             let link = self.link.clone();
             #[cfg(any(test, feature = "native-streams"))]
@@ -359,6 +373,8 @@ impl Registry {
                         let Ok(mut registry) = owner.lock() else {
                             return;
                         };
+                        let readers =
+                            readers.get_or_init(|| registry.concurrent_reads(&publish_read));
                         if let Ok(link) = link.lock() {
                             registry.set_server_link(&link);
                         }
@@ -395,6 +411,10 @@ impl Registry {
                                 context,
                                 result,
                             } => {
+                                if result.is_closed() && readers.contains_key(action.as_str()) {
+                                    // The concurrent read already returned through its own view.
+                                    continue;
+                                }
                                 if let Some(context) = context {
                                     registry.update_context(context);
                                 }
@@ -535,6 +555,7 @@ impl Registry {
     async fn call_public(&self, action: String, input: Vec<u8>) -> Result<Vec<u8>, PluginError> {
         Ok(self.execute(true, action, input, None).await?.json)
     }
+    /// Dispatches a bounded request, using an applied read view when one is available.
     async fn execute(
         &self,
         public: bool,
@@ -549,7 +570,22 @@ impl Registry {
             return Err(PluginError::UnknownAction);
         }
         self.start()?;
-        let (result, receive) = tokio::sync::oneshot::channel();
+        let may_read_concurrently = self
+            .readers
+            .get()
+            .is_none_or(|readers| readers.contains_key(action.as_str()));
+        // Subscribe before looking up the snapshot. A read arriving just before
+        // the next apply publishes its view can leave the queue when it wakes.
+        let concurrent = if may_read_concurrently {
+            let ready = self.read_ready.subscribe();
+            if let Some(reply) = self.concurrent_reply(&action, &input) {
+                return reply;
+            }
+            Some((ready, action.clone(), input.clone()))
+        } else {
+            None
+        };
+        let (result, mut receive) = tokio::sync::oneshot::channel();
         self.sender
             .try_send(Job::Call {
                 public,
@@ -559,7 +595,21 @@ impl Registry {
                 result,
             })
             .map_err(|_| PluginError::Rejected)?;
-        let reply = receive.await.map_err(|_| PluginError::Rejected)?;
+        let reply = if let Some((mut ready, action, input)) = concurrent {
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut receive => break result.map_err(|_| PluginError::Rejected)?,
+                    Ok(()) = ready.changed() => {
+                        if let Some(reply) = self.concurrent_reply(&action, &input) {
+                            return reply;
+                        }
+                    }
+                }
+            }
+        } else {
+            receive.await.map_err(|_| PluginError::Rejected)?
+        };
         #[cfg(any(test, feature = "native-streams"))]
         {
             reply?.await
@@ -568,6 +618,24 @@ impl Registry {
         {
             reply
         }
+    }
+
+    /// Validates the bounds of a reply produced by an opt-in public read.
+    fn concurrent_reply(
+        &self,
+        action: &str,
+        input: &[u8],
+    ) -> Option<Result<infraternal_plugin_api::ActionReply, PluginError>> {
+        let read = self.readers.get()?.get(action)?;
+        Some(read(input)?.and_then(|json| {
+            if json.len() > MAX_ACTION_BYTES {
+                return Err(PluginError::MessageTooLarge);
+            }
+            Ok(infraternal_plugin_api::ActionReply {
+                json,
+                after_write: None,
+            })
+        }))
     }
 }
 /// A process-owned control surface survives remote channel replacement and outages.
@@ -1440,6 +1508,112 @@ mod tests {
             .unwrap();
         (Registry::new(registry), started, release)
     }
+    /// Runs the serial worker against a fixture that can answer one public read concurrently.
+    #[tokio::test]
+    async fn applied_read_bypasses_a_held_plugin_job() {
+        /// Describes the public read and a separate configure-style blocking call.
+        struct AppliedReader {
+            /// Holds the writer on the actual registry worker.
+            echo: Echo,
+            /// Publishes a fixture view at the same point for both callers.
+            snapshot: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            /// Lets the fixture wake callers that already entered the queue.
+            publish: std::sync::Arc<std::sync::OnceLock<infraternal_plugin_api::ReadReady>>,
+        }
+
+        impl AgentPlugin for AppliedReader {
+            fn descriptor(&self) -> &'static PluginDescriptor {
+                &DESCRIPTOR
+            }
+
+            fn control_actions(&self) -> &'static [ActionDef] {
+                CONTROL
+            }
+
+            fn call(&mut self, action: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+                self.echo.call(action, input)
+            }
+
+            fn concurrent_read(
+                &self,
+                action: &str,
+                ready: infraternal_plugin_api::ReadReady,
+            ) -> Option<infraternal_plugin_api::ConcurrentRead> {
+                if action != "fixture.read" {
+                    return None;
+                }
+                let _ = self.publish.set(ready);
+                let snapshot = self.snapshot.clone();
+                Some(std::sync::Arc::new(move |_: &[u8]| {
+                    snapshot
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        .then(|| Ok(br#"{"version":1}"#.to_vec()))
+                }))
+            }
+        }
+
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (release, receive) = std::sync::mpsc::channel();
+        let snapshot = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let publish = std::sync::Arc::new(std::sync::OnceLock::new());
+        let mut plugins = PluginRegistry::default();
+        plugins
+            .register(Box::new(AppliedReader {
+                echo: Echo {
+                    started: started.clone(),
+                    release: receive,
+                },
+                snapshot: snapshot.clone(),
+                publish: publish.clone(),
+            }))
+            .unwrap();
+        let registry = Registry::new(plugins);
+        let apply = tokio::spawn({
+            let registry = registry.clone();
+            async move {
+                registry
+                    .call("fixture.control".into(), br#"{"hold":true}"#.to_vec())
+                    .await
+            }
+        });
+        started.notified().await;
+        let queued_capacity = registry.sender.capacity() - 2;
+        let reads = tokio::spawn({
+            let registry = registry.clone();
+            async move {
+                tokio::join!(
+                    registry.call_public("fixture.read".into(), b"{}".to_vec()),
+                    registry.call("fixture.read".into(), b"{}".to_vec()),
+                )
+            }
+        });
+        let deadline = std::time::Duration::from_millis(500);
+        tokio::time::timeout(deadline, async {
+            while registry.sender.capacity() != queued_capacity {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!reads.is_finished());
+        let requested = std::time::Instant::now();
+        snapshot.store(true, std::sync::atomic::Ordering::Release);
+        publish.get().unwrap()();
+        let (public, control) = tokio::time::timeout(deadline, reads)
+            .await
+            .unwrap()
+            .unwrap();
+        eprintln!(
+            "overlapping serial worker read pair_us={}",
+            requested.elapsed().as_micros()
+        );
+        assert_eq!(public.unwrap(), br#"{"version":1}"#);
+        assert_eq!(control.unwrap(), br#"{"version":1}"#);
+        assert!(!apply.is_finished());
+        release.send(()).unwrap();
+        apply.await.unwrap().unwrap();
+    }
+
     struct Deferred {
         completed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         context: infraternal_plugin_api::admission::NodeContext,
