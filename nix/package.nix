@@ -114,7 +114,7 @@ let
     outputHashes."gotatun-0.10.3" = "sha256-OvdNIAgCifkzf/USyyVrkkIeF/jwgnoA5ThrAUh7TEA=";
     outputHashes."keepass-0.0.0-placeholder-version" = "sha256-VPLVCyQ3TIozZMC875m1rDA8FqDOSoTWFMgU4sKvOhU=";
     # This hash also covers the patched crate's dependencies from the same Git revision.
-    outputHashes."libcrux-ml-dsa-0.0.12" = "sha256-oLCzBcBJi51p2ec64Axo2sEE/edN1RBPk/PGEiZaQYM=";
+    outputHashes."libcrux-ml-dsa-0.0.12" = "sha256-YJzhSkINc7u4fW53fd8uunKAVxHxMxQYRUH1pKDIxME=";
   };
   bunDeps = stdenv.mkDerivation {
     # The name carries the lock's hash, so a changed lock is always fetched again

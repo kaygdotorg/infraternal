@@ -243,6 +243,6 @@ opt-level = "z"
 # Keep the D289 SSH engine's transport fixes and optional algorithms reviewable.
 [patch.crates-io]
 # Clear temporary ML-DSA key material until a release includes the fix (#762).
-libcrux-ml-dsa = { git = "https://github.com/kaygdotorg/libcrux", rev = "f0b3b3715fe62f56031c0151aefa964a51e0aa17" }
+libcrux-ml-dsa = { git = "https://github.com/kaygdotorg/libcrux", rev = "18aae34b52c1b5abe5ce9d9eb216c81c9e9f54bd" }
 russh = { path = "vendor/russh" }
 russh-sftp = { path = "vendor/russh-sftp" }
