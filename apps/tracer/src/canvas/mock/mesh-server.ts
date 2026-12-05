@@ -130,6 +130,8 @@ export class FakeMeshServer implements MeshTransport {
   revision = 1;
   /** Answer the rule actions (explain, note, preview) and send the starter rule. Off: a server without them. */
   includeRules = false;
+  /** Whether the starter rule is open (all ports between a person's own machines). */
+  starterOpen = false;
   /** The note the rule actions read and write; its version starts at 1. */
   private ruleNote = { markdown: "Reads **dependencies** from the shared cache.", author_name: "owner", edited_at: 1_764_684_720, version: 1 };
   /** Whether the person is the server's owner, who alone may list and change subnet routes. */
@@ -189,7 +191,7 @@ export class FakeMeshServer implements MeshTransport {
     return {
       revision: this.revision,
       ...(this.includeAccess ? { access: { view: this.access.view, manage_grants: this.access.manageGrants } } : {}),
-      ...(this.includeRules ? { starter_rule: { kind: "starter", open: false } } : {}),
+      ...(this.includeRules ? { starter_rule: { kind: "starter", open: this.starterOpen } } : {}),
       nodes: slice(nodes, 0),
       tags: slice(tags, nodes.length),
       grants: slice(grants, nodes.length + tags.length),
@@ -395,9 +397,60 @@ export class FakeMeshServer implements MeshTransport {
         if (input.expected_version !== this.ruleNote.version) throw new ActionRefused(undefined, "conflict");
         this.ruleNote = { ...this.ruleNote, markdown: String(input.markdown), version: this.ruleNote.version + 1 };
         return this.respond({});
-      case "mesh.rule.preview": return { revision: this.revision, points: points("build-01 loses access to nix-cache."), pairs: [{ points: points("1 live connection ends.") }] };
+      case "mesh.rule.preview":
+        if ((input.change as { operation?: string } | undefined)?.operation === "remove") return this.removalReview(input);
+        return { revision: this.revision, points: points("build-01 loses access to nix-cache."), pairs: [{ points: points("1 live connection ends.") }] };
       default: throw new ActionRefused(undefined, "unknown action");
     }
+  }
+
+  /**
+   * One page of the removal review, as the server answers `mesh.rule.preview` for a removal. The first page carries the receipt that the
+   * delete must send back; later pages are optional and are asked with the receipt as their continuation, as the server does.
+   */
+  private removalReview(input: Record<string, unknown>): Record<string, unknown> {
+    const cursor = input.cursor as { revision: number; offset: number } | undefined;
+    this.strict(input, cursor ? ["change", "cursor", "continuation"] : ["change"]);
+    const change = input.change as { operation?: string; name?: string } | undefined;
+    if (change?.operation !== "remove") throw new ActionRefused(undefined, "invalid input");
+    const rule = this.grants.find((g) => g.name === change.name);
+    if (!rule) throw new ActionRefused(undefined, "not found");
+    const pair = this.openDefaultUnderPortRule
+      ? { before: { Ports: [{ protocol: "Tcp", number: 443 }] }, after: "All", points: [{
+          kind: "impact", text: `${rule.from}'s access to ${rule.to} changes from TCP 443 to any protocol and port.`,
+        }] }
+      : { before: "All", after: "None", points: [{
+          kind: "impact", text: `${rule.from} loses access to ${rule.to} on any protocol and port.`,
+        }] };
+    const offset = cursor?.offset ?? 0;
+    const token = `fixture:${this.revision}:${change.name}`;
+    if (cursor && (cursor.revision !== this.revision || input.continuation !== token)) throw new ActionRefused(undefined, "conflict");
+    const displayPairs = Math.min(1_000, this.removalReviewPairs);
+    const end = Math.min(offset + (cursor ? 32 : 8), displayPairs);
+    const pairs = this.removalReviewPairs === 1 ? [pair] : Array.from({ length: end - offset }, (_, i) => ({
+      before: "All", after: "None",
+      points: [{ kind: "impact", text: `Builder ${offset + i + 1} loses access to Cache on TCP 443.` }],
+    }));
+    if (!cursor) this.firstRemovalPageAt = performance.now();
+    return {
+      revision: this.revision, points: [{ text: `${rule.from} can reach ${rule.to} on any protocol and port.` }],
+      pairs, total_pairs: displayPairs, more_pairs: this.removalReviewPairs > displayPairs,
+      ...(!cursor ? { review: token } : {}),
+      ...(end < displayPairs ? { next_cursor: { revision: this.revision, offset: end }, continuation: token } : {}),
+    };
+  }
+
+  /** The starter rule's preview and change: the preview's last page carries the receipt that `mesh.default.set` must send back. */
+  private starterAnswer(action: string, input: Record<string, unknown>): Record<string, unknown> {
+    const policy = input.default_policy;
+    if (policy !== "Allow" && policy !== "Deny") throw new ActionRefused(undefined, "invalid input");
+    const token = `starter:${this.revision}:${policy}`;
+    if (action === "mesh.default.preview") {
+      return { revision: this.revision, pairs: [], next_cursor: null, loses_ssh_to_server: [], review: token };
+    }
+    if (input.expected_revision !== this.revision || input.review !== token) throw new ActionRefused(undefined, "conflict");
+    this.starterOpen = policy === "Allow";
+    return this.respond({});
   }
 
   /** Answers one action, or throws the refusal the server would send. */
@@ -411,6 +464,7 @@ export class FakeMeshServer implements MeshTransport {
     }
     if (action.startsWith("mesh.route.")) return this.routeAnswer(action, input);
     if (this.includeRules && action.startsWith("mesh.rule.")) return this.ruleAnswer(action, input);
+    if (this.includeRules && action.startsWith("mesh.default.")) return this.starterAnswer(action, input);
     if (!this.access.manageGrants) throw new ActionRefused(undefined, "forbidden");
     switch (action) {
       case ACTION.create: {
@@ -458,37 +512,7 @@ export class FakeMeshServer implements MeshTransport {
         node.name = next;
         return this.respond({});
       }
-      case ACTION.review: {
-        const cursor = input.cursor as { revision: number; offset: number } | undefined;
-        this.strict(input, cursor ? ["change", "cursor", "continuation"] : ["change"]);
-        const change = input.change as { operation?: string; name?: string } | undefined;
-        if (change?.operation !== "remove") throw new ActionRefused(undefined, "invalid input");
-        const rule = this.grants.find((g) => g.name === change.name);
-        if (!rule) throw new ActionRefused(undefined, "not found");
-        const pair = this.openDefaultUnderPortRule
-          ? { before: { Ports: [{ protocol: "Tcp", number: 443 }] }, after: "All", points: [{
-              kind: "impact", text: `${rule.from}'s access to ${rule.to} changes from TCP 443 to any protocol and port.`,
-            }] }
-          : { before: "All", after: "None", points: [{
-              kind: "impact", text: `${rule.from} loses access to ${rule.to} on any protocol and port.`,
-            }] };
-        const offset = cursor?.offset ?? 0;
-        const token = `fixture:${this.revision}:${change.name}`;
-        if (cursor && (cursor.revision !== this.revision || input.continuation !== `${token}:${offset}`)) {
-          throw new ActionRefused(undefined, "conflict");
-        }
-        const displayPairs = Math.min(1_000, this.removalReviewPairs);
-        const end = Math.min(offset + (cursor ? 32 : 8), displayPairs);
-        const pairs = this.removalReviewPairs === 1 ? [pair] : Array.from({ length: end - offset }, (_, i) => ({
-          before: "All", after: "None",
-          points: [{ kind: "impact", text: `Builder ${offset + i + 1} loses access to Cache on TCP 443.` }],
-        }));
-        if (!cursor) this.firstRemovalPageAt = performance.now();
-        return { pairs, total_pairs: displayPairs,
-          more_pairs: this.removalReviewPairs > displayPairs, ...(!cursor ? { review: token } : {}), ...(end < displayPairs
-          ? { next_cursor: { revision: this.revision, offset: end }, continuation: `${token}:${end}` }
-          : {}) };
-      }
+      case ACTION.review: return this.removalReview(input);
       case ACTION.remove: {
         this.strict(input, ["name", "review"]);
         if (input.review !== `fixture:${this.revision}:${String(input.name)}`) throw new ActionRefused(undefined, "conflict");
