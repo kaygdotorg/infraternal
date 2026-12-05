@@ -81,6 +81,7 @@ async function pick(page: Page, name: string): Promise<void> {
   await page.keyboard.press("Control+Shift+K");
   await expect(page.locator("#palette-input")).toBeVisible();
   await page.locator("#palette-input").fill(`Remove host: ${name}`);
+  await page.waitForTimeout(1500); console.log("DBGPAL", JSON.stringify(await page.evaluate(() => (document.querySelector("#palette") as HTMLElement).innerText.slice(0, 500))));
   await page.getByRole("option").filter({ hasText: `Remove host: ${name}` }).click();
 }
 
