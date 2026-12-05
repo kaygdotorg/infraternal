@@ -2767,6 +2767,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "infraternal-roster"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "infraternal-sig",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "infraternal-search"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,252 @@
+//! Building and signing roster objects: genesis and change proposals.
+//!
+//! The flow for an admin change:
+//!
+//! 1. the admin device calls [`propose`] with the current verified state,
+//!    the operation and its unlocked [`AdminSigner`]; a new key's holder
+//!    adds its possession proof ([`prove_possession`]) first;
+//! 2. the proposal goes to the roster keeper, which checks it against the
+//!    head and countersigns it ([`crate::keeper`]);
+//! 3. peers verify the ordered change with [`crate::Verifier::offer`].
+
+use crate::admin::{AdminSigner, SignError};
+use crate::error::RosterError;
+use crate::ids::{DelegationId, DeploymentId};
+use crate::object::{
+    Delta, Genesis, GenesisPin, Header, ObjectType, Operation, RawSignature, contexts,
+    possession_context, possession_statement,
+};
+use crate::record::{AdminRecord, CompositeKey, Delegation, MachineRecord, Role};
+use crate::state::RosterState;
+
+/// A service key held by the process that runs a role (keeper, permit
+/// publisher). The secret is wiped on drop.
+pub struct RoleKey {
+    /// The delegation this key serves.
+    pub delegation_id: DelegationId,
+    /// The composite key.
+    pub secret: infraternal_sig::SecretKey,
+}
+
+impl RoleKey {
+    /// Generate a fresh role key with a random delegation ID.
+    ///
+    /// # Errors
+    ///
+    /// [`SignError::Failed`] when the OS random source fails.
+    pub fn generate() -> Result<Self, SignError> {
+        Ok(Self {
+            delegation_id: DelegationId::random().map_err(|_| SignError::Failed)?,
+            secret: infraternal_sig::SecretKey::generate().map_err(|_| SignError::Failed)?,
+        })
+    }
+
+    /// The delegation record for this key.
+    #[must_use]
+    pub fn delegation(&self, role: Role, epoch: u64) -> Delegation {
+        Delegation {
+            role,
+            delegation_id: self.delegation_id,
+            epoch,
+            key: CompositeKey::from_public(self.secret.public_key()),
+        }
+    }
+
+    /// Sign under a fixed context.
+    ///
+    /// # Errors
+    ///
+    /// [`SignError::Failed`] when signing fails.
+    pub fn sign(&self, context: &str, message: &[u8]) -> Result<RawSignature, SignError> {
+        self.secret
+            .sign(context, message)
+            .map(|s| RawSignature::from_sig(&s))
+            .map_err(|_| SignError::Failed)
+    }
+}
+
+/// Assembles generation zero.
+pub struct GenesisBuilder {
+    /// The state being assembled.
+    state: RosterState,
+}
+
+impl GenesisBuilder {
+    /// Start a genesis for `deployment`.
+    #[must_use]
+    pub fn new(deployment: DeploymentId) -> Self {
+        Self {
+            state: RosterState::empty(deployment),
+        }
+    }
+
+    /// Add an administrator key. Each admin signs the genesis.
+    #[must_use]
+    pub fn admin(mut self, record: AdminRecord) -> Self {
+        self.state.admins.insert(record.admin_id, record);
+        self
+    }
+
+    /// Add a delegation (exactly one keeper is required).
+    #[must_use]
+    pub fn delegation(mut self, delegation: Delegation) -> Self {
+        self.state
+            .delegations
+            .insert(delegation.delegation_id, delegation);
+        self
+    }
+
+    /// Add a machine whose possession the caller has already checked (see
+    /// [`crate::cutover`]).
+    #[must_use]
+    pub fn machine(mut self, record: MachineRecord) -> Self {
+        self.state.insert_machine(record);
+        self
+    }
+
+    /// The digest admins and the keeper will sign, after checking every
+    /// invariant. Show this to each admin before they sign.
+    ///
+    /// # Errors
+    ///
+    /// The invariant or limit the assembled state breaks.
+    pub fn pin(&self) -> Result<GenesisPin, RosterError> {
+        self.check()?;
+        let (digest, _) = Genesis::signed_part(&self.state);
+        Ok(GenesisPin {
+            deployment: self.state.deployment,
+            digest,
+        })
+    }
+
+    /// Check invariants, limits and every key's encoding.
+    fn check(&self) -> Result<(), RosterError> {
+        if self.state.machines.len() > crate::limits::MAX_MACHINES {
+            return Err(RosterError::OverLimit("machines"));
+        }
+        if self.state.admins.len() > crate::limits::MAX_ADMINS {
+            return Err(RosterError::OverLimit("admins"));
+        }
+        if self.state.delegations.len() > crate::limits::MAX_DELEGATIONS {
+            return Err(RosterError::OverLimit("delegations"));
+        }
+        if self.state.by_identity.len() != self.state.machines.len() {
+            return Err(RosterError::Refused("duplicate machine identity key"));
+        }
+        for machine in self.state.machines.values() {
+            machine.check_fields()?;
+            machine.identity_key.parse()?;
+        }
+        for admin in self.state.admins.values() {
+            admin.key.parse()?;
+        }
+        for delegation in self.state.delegations.values() {
+            delegation.key.parse()?;
+        }
+        self.state.check_invariants()
+    }
+
+    /// Sign genesis with every admin (in admin ID order) and the keeper.
+    ///
+    /// # Errors
+    ///
+    /// [`RosterError::Signature`] when a signer is missing, does not match
+    /// the admin set, or fails; or an invariant error.
+    pub fn sign(
+        self,
+        admins: &[&dyn AdminSigner],
+        keeper: &RoleKey,
+    ) -> Result<Genesis, RosterError> {
+        self.check()?;
+        let (digest, _) = Genesis::signed_part(&self.state);
+        let mut admin_sigs = Vec::with_capacity(self.state.admins.len());
+        for record in self.state.admins.values() {
+            let signer = admins
+                .iter()
+                .find(|s| s.admin_id() == record.admin_id && s.public_key() == record.key)
+                .ok_or(RosterError::Signature("genesis needs every admin's signature"))?;
+            admin_sigs.push(
+                signer
+                    .sign(contexts::GENESIS, &digest.0)
+                    .map_err(|_| RosterError::Signature("admin could not sign genesis"))?,
+            );
+        }
+        let current = self.state.keeper();
+        if current.delegation_id != keeper.delegation_id
+            || current.key != CompositeKey::from_public(keeper.secret.public_key())
+        {
+            return Err(RosterError::Signature("genesis keeper key does not match"));
+        }
+        let keeper_sig = keeper
+            .sign(contexts::GENESIS, &digest.0)
+            .map_err(|_| RosterError::Signature("keeper could not sign genesis"))?;
+        let mut state = self.state;
+        state.head = digest;
+        Ok(Genesis {
+            state,
+            admin_sigs,
+            keeper_sig,
+        })
+    }
+}
+
+/// Sign the possession statement for `op` with the new key's secret.
+///
+/// # Errors
+///
+/// [`RosterError::Refused`] when `op` adds no key, or
+/// [`RosterError::Signature`] when signing fails.
+pub fn prove_possession(
+    deployment: &DeploymentId,
+    op: &Operation,
+    secret: &infraternal_sig::SecretKey,
+) -> Result<RawSignature, RosterError> {
+    let statement = possession_statement(deployment, op)
+        .ok_or(RosterError::Refused("operation adds no key"))?;
+    secret
+        .sign(possession_context(op), &statement.0)
+        .map(|s| RawSignature::from_sig(&s))
+        .map_err(|_| RosterError::Signature("possession proof failed"))
+}
+
+/// Build an admin-signed proposal for the next generation. The keeper adds
+/// its countersignature before peers accept it.
+///
+/// The proposal is checked against `state` first, so an admin never signs a
+/// change the roster would refuse.
+///
+/// # Errors
+///
+/// The rule that refuses the change, or a signing error.
+pub fn propose(
+    state: &RosterState,
+    op: Operation,
+    admin: &dyn AdminSigner,
+    subject_sig: Option<RawSignature>,
+) -> Result<Delta, RosterError> {
+    if !op.needs_admin() {
+        return Err(RosterError::Refused("setup claims are built by the keeper"));
+    }
+    let mut delta = Delta {
+        header: Header {
+            deployment: state.deployment(),
+            generation: state.generation().saturating_add(1),
+            parent: state.head(),
+            object_type: ObjectType::Delta,
+        },
+        op,
+        admin_id: Some(admin.admin_id()),
+        keeper_id: state.keeper().delegation_id,
+        subject_sig,
+        admin_sig: None,
+        keeper_sig: None,
+    };
+    let digest = delta.digest();
+    delta.admin_sig = Some(
+        admin
+            .sign(contexts::CHANGE, &digest.0)
+            .map_err(|_| RosterError::Signature("admin could not sign"))?,
+    );
+    crate::apply::check_change(state, &delta, &digest)?;
+    Ok(delta)
+}

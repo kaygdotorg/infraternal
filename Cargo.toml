@@ -23,6 +23,7 @@ members = [
     "crates/infraternal-test-support",
     "crates/infraternal-sign-in",
     "crates/infraternal-sig",
+    "crates/infraternal-roster",
     "crates/infraternal-tunnel-ffi",
     "crates/infraternal-client-ffi",
     "crates/plugins/ssh",

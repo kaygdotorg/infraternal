@@ -1,0 +1,100 @@
+//! Shared fixtures for the roster tests: a one-admin genesis, machine keys,
+//! and the keeper countersignature step done by hand.
+
+#![allow(dead_code, clippy::unwrap_used)]
+
+use infraternal_roster::object::{RawSignature, contexts};
+use infraternal_roster::{
+    AccountId, Delta, DeploymentId, GenesisBuilder, GenesisPin, InstallMode, InstallationId,
+    LocalAdminKey, MachineKind, MachineRecord, Operation, RoleKey, RosterState, TagId, Verifier,
+    propose, prove_possession,
+};
+
+/// A deployment with one admin, one keeper and no machines.
+pub struct Fixture {
+    /// Deployment ID.
+    pub deployment: DeploymentId,
+    /// The only admin.
+    pub admin: LocalAdminKey,
+    /// The keeper role key.
+    pub keeper: RoleKey,
+    /// Signed genesis bytes.
+    pub genesis: Vec<u8>,
+    /// Its pin.
+    pub pin: GenesisPin,
+}
+
+impl Fixture {
+    /// Build and sign a fresh genesis.
+    pub fn new() -> Self {
+        let deployment = DeploymentId::random().unwrap();
+        let admin = LocalAdminKey::generate(AccountId::random().unwrap()).unwrap();
+        let keeper = RoleKey::generate().unwrap();
+        let builder = GenesisBuilder::new(deployment)
+            .admin(admin.record())
+            .delegation(keeper.delegation(infraternal_roster::Role::Keeper, 1));
+        let pin = builder.pin().unwrap();
+        let genesis = builder.sign(&[&admin], &keeper).unwrap();
+        Self {
+            deployment,
+            admin,
+            keeper,
+            genesis: genesis.to_bytes(),
+            pin,
+        }
+    }
+
+    /// A verifier started from this genesis.
+    pub fn verifier(&self) -> Verifier {
+        Verifier::from_genesis(&self.genesis, &self.pin).unwrap()
+    }
+}
+
+/// A fresh host record with random keys, and its secret.
+pub fn machine(tags: Vec<TagId>) -> (MachineRecord, infraternal_sig::SecretKey) {
+    let secret = infraternal_sig::SecretKey::generate().unwrap();
+    let mut wg = [0u8; 32];
+    getrandom::fill(&mut wg).unwrap();
+    let record = MachineRecord {
+        installation_id: InstallationId::random().unwrap(),
+        identity_key: infraternal_roster::CompositeKey::from_public(secret.public_key()),
+        wireguard_key: Some(wg),
+        kind: MachineKind::Host,
+        mode: InstallMode::System,
+        execution_uid: None,
+        mesh_v4: Some([100, 80, 0, 7]),
+        mesh_v6: None,
+        tags,
+    };
+    (record, secret)
+}
+
+/// Countersign a proposal with `keeper`, as the roster keeper would.
+pub fn order(mut delta: Delta, keeper: &RoleKey) -> Vec<u8> {
+    let digest = delta.digest();
+    delta.keeper_sig = Some(keeper.sign(contexts::ORDER, &digest.0).unwrap());
+    delta.to_bytes()
+}
+
+/// An ordered `AddMachine` change on top of `state`.
+pub fn add_machine_change(
+    fx: &Fixture,
+    state: &RosterState,
+    record: &MachineRecord,
+    secret: &infraternal_sig::SecretKey,
+) -> Vec<u8> {
+    let op = Operation::AddMachine(record.clone());
+    let proof = prove_possession(&fx.deployment, &op, secret).unwrap();
+    order(propose(state, op, &fx.admin, Some(proof)).unwrap(), &fx.keeper)
+}
+
+/// An ordered change for an operation that adds no key.
+pub fn plain_change(fx: &Fixture, state: &RosterState, op: Operation) -> Vec<u8> {
+    order(propose(state, op, &fx.admin, None).unwrap(), &fx.keeper)
+}
+
+/// A signature over nothing useful, to test refusal of bad proofs.
+pub fn junk_signature() -> RawSignature {
+    let secret = infraternal_sig::SecretKey::generate().unwrap();
+    RawSignature::from_sig(&secret.sign("infraternal/test/v1", b"junk").unwrap())
+}
