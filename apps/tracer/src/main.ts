@@ -283,14 +283,18 @@ function endStartupWait(): void {
   stop?.();
 }
 
-/** The quiet card shown while start-up waits for the server's first answer: the title and a count-up of the seconds waited. */
+/**
+ * The quiet card shown while start-up waits for the server's first answer: the title and a count-up of the seconds waited.
+ * The live region holds the word "Connecting", announced once; the count-up changes four times a second and is kept
+ * out of it (`aria-live="off"`), as on the setup button.
+ */
 function renderConnecting(): ReturnType<typeof loading> {
   authLight();
   document.documentElement.removeAttribute("data-ui-font");
   app.innerHTML = `<section class="auth-screen" aria-label="Connecting"><section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="connecting-title">
     <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
-    <h1 id="connecting-title">Connecting</h1>
-    <p class="auth-lede" role="status"><span class="busy-count" hidden></span></p></section></section>`;
+    <div role="status"><h1 id="connecting-title">Connecting</h1>
+    <p class="auth-lede"><span class="busy-count" aria-live="off" hidden></span></p></div></section></section>`;
   scheduleBackdrop();
   return loading(mustGet<HTMLElement>(".auth-lede .busy-count"), 0);
 }
