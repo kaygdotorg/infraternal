@@ -71,7 +71,7 @@ export function createToolbar(cx: Ctx, phoneContext?: typeof createPhoneContextB
     { id: "previous", label: "Previous window", icon: ICONS.previous, onSelect: () => { if (!cx.inputLock.state) cx.win.step(-1); } },
     { id: "next", label: "Next window", icon: ICONS.next, onSelect: () => { if (!cx.inputLock.state) cx.win.step(1); } },
     { id: "canvas-lock", label: "Canvas lock", icon: withLockBadge(ICONS.canvas), pressed: true, onSelect: () => { if (!cx.inputLock.state) cx.nav.setCanvasLock(!state.canvasLock); } },
-    { id: "overview", label: "All views", icon: ICONS.overview, onSelect: () => { if (!cx.inputLock.state) cx.nav.showOverview(); } },
+    { id: "overview", label: "All views", icon: ICONS.overview, onSelect: () => { if (!cx.inputLock.state) { cx.nav.begin(); cx.nav.showOverview(); } } },
     { id: "input-lock", label: "Input lock", icon: ICONS.terminal, onSelect: () => cx.inputLock.toggle() },
     { id: "split-right", label: "Split right", icon: ICONS.splitRight, onSelect: () => windowAction((w) => cx.win.split(w, "right")) },
     { id: "split-down", label: "Split down", icon: ICONS.splitDown, onSelect: () => windowAction((w) => cx.win.split(w, "down")) },

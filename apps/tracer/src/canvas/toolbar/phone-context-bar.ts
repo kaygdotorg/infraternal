@@ -110,6 +110,7 @@ export function createPhoneContextBar(
     const consoleView = views.get("console");
     if (!consoleView) return;
     if (!state.canvasLock) {
+      cx.nav.begin();
       const win = focused() ?? [...consoleView.wins.values()].find((item) => !item.closing);
       if (win) { cx.win.setActive(win); cx.nav.focusWindow(win); }
       else cx.nav.flyView("console");
@@ -172,6 +173,7 @@ export function createPhoneContextBar(
   const previous = button("previous", "Previous window", ICONS.previous, () => cx.win.step(-1));
   const next = button("next", "Next window", ICONS.next, () => cx.win.step(1));
   const back = button("back", "Back to Console", ICONS.previous, () => {
+    cx.nav.begin();
     const { first, windowId } = settingsGroup();
     if (first && first.model.id !== windowId) { cx.win.setActive(first); cx.nav.focusWindow(first); }
     else selectView("console");
@@ -188,6 +190,7 @@ export function createPhoneContextBar(
 
   /** View tabs fly directly to their view. A second Console tap alternates between the window and Canvas. */
   const selectView = (id: ViewId): void => {
+    cx.nav.begin();
     if (id === "console" && state.currentView === id) { arrange(); return; }
     collapse();
     const view = views.get(id);

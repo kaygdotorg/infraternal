@@ -70,6 +70,7 @@ export function installGestures(cx: Ctx): void {
         // on, which does not move. (It used to be nudged 36 px past the end and fly back; that elastic bump is the overshoot
         // the owner asked to remove, TASTE section 3.) It never crosses into another view (that is the pill swipe, the number
         // keys, the switcher and the sidebar).
+        cx.nav.begin();
         cx.nav.goStop(c, state.snapIdx + dir);
       }
     } else {
@@ -125,6 +126,7 @@ export function installGestures(cx: Ctx): void {
     const v = last.t > first.t ? (last.x - first.x) / (last.t - first.t) : 0; // px per ms, finger direction
     const projected = cam.cx - (v * 160) / cam.z;
     const allowed = Math.abs(v) > 1.2 ? 2 : 1;
+    cx.nav.begin();
     cx.nav.goStop(cl, clamp(cx.nav.nearestStop(cl, projected), t.idx0 - allowed, t.idx0 + allowed));
   };
   viewport.addEventListener("touchend", twoEnd, { capture: true, signal });
@@ -147,7 +149,7 @@ export function installGestures(cx: Ctx): void {
     const vp = viewport.getBoundingClientRect(), r = (first ?? colEl).getBoundingClientRect();
     if (r.left > vp.left - 1 && r.right < vp.right + 1) return;
     const rec = first ? [...views.values()].flatMap((cl) => [...cl.wins.values()]).find((w) => w.card.root === first) : undefined;
-    if (rec) { e.stopPropagation(); e.preventDefault(); cx.win.setActive(rec); cx.nav.focusWindow(rec); }
+    if (rec) { e.stopPropagation(); e.preventDefault(); cx.win.setActive(rec); cx.nav.begin(); cx.nav.focusWindow(rec); }
   }, { capture: true, signal });
   // While input is locked to a terminal (or to an app window or a screen, D208: its stage takes the wheel the same way), the wheel belongs to that terminal and to nothing else (D177, #113): its
   // scrollback, or the running program (mouse reporting, alternate screen: the terminal decides). The strip and the

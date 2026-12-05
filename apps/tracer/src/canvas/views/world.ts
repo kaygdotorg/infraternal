@@ -124,7 +124,7 @@ export function createViews(cx: Ctx): ViewsModule {
       if (pointer || press?.id !== e.pointerId) return;
       const began = press;
       press = undefined;
-      if (Math.hypot(began.x - began.x0, began.y - began.y0) < 6) cx.nav.flyView(c.view.id);
+      if (Math.hypot(began.x - began.x0, began.y - began.y0) < 6) { cx.nav.begin(); cx.nav.flyView(c.view.id); }
     };
     c.label.addEventListener("pointerup", end, { signal });
     c.label.addEventListener("pointercancel", end, { signal });

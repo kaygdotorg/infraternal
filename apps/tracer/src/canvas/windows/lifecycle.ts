@@ -405,6 +405,7 @@ export function createWindows(cx: Ctx): WindowsModule {
     },
     openSession, open, openFlow, pulse, flat,
     step(dir) {
+      cx.nav.begin();
       const list = flat();
       if (!list.length) return;
       const at = state.activeWin ? list.indexOf(state.activeWin) : -1;
@@ -413,6 +414,7 @@ export function createWindows(cx: Ctx): WindowsModule {
       cx.nav.focusWindow(next, triggeredByKeyboard(), true);
     },
     move(dir) {
+      cx.nav.begin();
       const instant = triggeredByKeyboard();
       const list = flat();
       const from = state.activeWin;

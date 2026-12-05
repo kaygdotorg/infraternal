@@ -104,6 +104,7 @@ export function installShortcuts(cx: Ctx): () => void {
     if (e.key !== "Escape" || e.defaultPrevented || stage.querySelector(".palette:not([hidden])") || document.querySelector(".ui-confirm-tip[data-open='true'], .ui-row-ask")) return;
     if (isTypingTarget(e.target)) return;
     if (cx.float.isOpen()) { cx.float.close(); return; }
+    cx.nav.begin();
     cx.nav.showOverview();
   }, { signal });
   // Every jump is the same camera spring: ⌘ (a Mac) or Ctrl+Shift (elsewhere) with the digit row 1 to 9.
@@ -113,6 +114,7 @@ export function installShortcuts(cx: Ctx): () => void {
     if (!id) return;
     e.preventDefault(); e.stopPropagation();
     cx.viewList.close(true);
+    cx.nav.begin();
     cx.nav.flyView(id);
   }, { signal, capture: true });
   return () => { removeRegistry(); removeBindings.forEach((r) => r()); offBindings(); };

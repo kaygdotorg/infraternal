@@ -87,7 +87,7 @@ export function createViewPointer(cx: Ctx, host: ViewPointerHost): ViewPointer {
     b.innerHTML = `<span class="cl-viewrow-icon"><svg viewBox="0 0 24 24" aria-hidden="true">${rec.model.kind === "terminal" ? ICON.terminal : viewIcon(c.view.id)}</svg></span><span class="cl-viewrow-name"></span><span class="cl-viewrow-meta"></span>`;
     (b.querySelector(".cl-viewrow-name") as HTMLElement).textContent = name;
     (b.querySelector(".cl-viewrow-meta") as HTMLElement).textContent = detail;
-    b.addEventListener("click", () => { hideSummary(); cx.win.setActive(rec); cx.nav.focusWindow(rec); });
+    b.addEventListener("click", () => { hideSummary(); cx.win.setActive(rec); cx.nav.begin(); cx.nav.focusWindow(rec); });
     return b;
   };
   /** The quiet last row: the rest of the view is one step away in ⌘K, filtered to its windows. */
@@ -196,7 +196,7 @@ export function createViewPointer(cx: Ctx, host: ViewPointerHost): ViewPointer {
       endActivity("drag");
       delete c.el.dataset.lifted;
       delete ghost.dataset.on;
-      if (!d.moved) { cx.nav.flyView(c.view.id); return; }
+      if (!d.moved) { cx.nav.begin(); cx.nav.flyView(c.view.id); return; }
       // Commit: the dragged view lands on the grid and the others settle where it pushed them.
       c.sx.set(d.snapX); c.sy.set(d.snapY);
       c.view.x = d.snapX; c.view.y = d.snapY;

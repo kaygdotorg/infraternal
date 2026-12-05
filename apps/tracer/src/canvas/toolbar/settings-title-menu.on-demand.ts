@@ -25,6 +25,7 @@ export function toggleSettingsTitleMenu(cx: Ctx, rec: WinRec, source: PopoverSou
     if (!target) return;
     cx.win.setActive(target);
     const keyboard = event.detail === 0;
+    cx.nav.begin();
     cx.nav.focusWindow(target, keyboard);
     if (keyboard) target.card.pill.focus({ preventScroll: true });
   };

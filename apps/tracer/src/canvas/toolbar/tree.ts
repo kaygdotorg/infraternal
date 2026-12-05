@@ -134,6 +134,7 @@ export function createTree(cx: Ctx): TreeModule {
         const target = [...views.values()].flatMap((c) => [...c.wins.values()]).find((w) => w.model.id === id);
         if (!target) return;
         cx.win.setActive(target);
+        cx.nav.begin();
         if (target.model.kind === "node") cx.nav.flyView("mesh"); else cx.nav.focusWindow(target);
         chosen(id);
       }, { openRename: (row) => rows?.openRename(row) ?? false });
@@ -161,7 +162,7 @@ export function createTree(cx: Ctx): TreeModule {
     const head = (e.target as Element).closest(".bm-head");
     const raw = head?.parentElement?.dataset.id ?? "";
     const id = raw.replace(/^view:/, "") as ViewId;
-    if (id && views.has(id)) cx.nav.flyView(id);
+    if (id && views.has(id)) { cx.nav.begin(); cx.nav.flyView(id); }
   }, { signal });
   const markDivider = (): void => { stage.querySelector('#tree .bm-sec[data-id="view:settings"]')?.classList.add("cl-divided"); };
   const observer = tree ? new MutationObserver(markDivider) : undefined;

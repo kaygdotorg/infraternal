@@ -71,7 +71,7 @@ export function installFreeGestures(cx: Ctx): { wheel(e: WheelEvent): void } {
     // A tap: on a view's region it flies in; on empty canvas it clears the active window.
     const region = p.target.closest?.(".cl-region");
     const c = [...views.values()].find((x) => x.region === region);
-    if (c && (camera.band === "out" || camera.lod === "thumb")) cx.nav.flyView(c.view.id);
+    if (c && (camera.band === "out" || camera.lod === "thumb")) { cx.nav.begin(); cx.nav.flyView(c.view.id); }
     else if (!region) cx.win.setActive(undefined);
   };
   viewport.addEventListener("pointerup", pointerEnd, { signal });
@@ -80,7 +80,7 @@ export function installFreeGestures(cx: Ctx): { wheel(e: WheelEvent): void } {
   world.addEventListener("click", (e) => {
     if (camera.lod !== "thumb") return;
     const cl = (e.target as Element).closest<HTMLElement>(".cl");
-    if (cl?.dataset.view && !(e.target as Element).closest(".cl-label") && !pan) cx.nav.flyView(cl.dataset.view as ViewId);
+    if (cl?.dataset.view && !(e.target as Element).closest(".cl-label") && !pan) { cx.nav.begin(); cx.nav.flyView(cl.dataset.view as ViewId); }
   }, { signal });
   return {
     wheel(e) {

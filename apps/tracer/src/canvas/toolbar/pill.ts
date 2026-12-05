@@ -123,6 +123,7 @@ export function createPill(cx: Ctx): PillModule {
     const width = capsule.offsetWidth;
     if (!commits) { shiftSpring(dx, 0, { visualDuration: 0.26 }); return; }
     hold = true;
+    cx.nav.begin();
     cx.nav.flyView(target as ViewId);
     shiftSpring(dx, -dir * width * 0.6, { visualDuration: 0.18 }, () => {
       hold = false;
