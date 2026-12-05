@@ -34,7 +34,11 @@ export interface AddHostServices {
   readonly setupPendingHostIds: Set<string>;
   readonly setupHandoffs: HostSetupHandoffs;
   /** The same Forget/Remove action used on a host elsewhere in the app. */
-  readonly removal?: { label(): string | undefined; remove(id: string, name: string, anchor: HTMLElement): unknown };
+  readonly removal?: {
+    label(): string | undefined;
+    forget?(id: string, name: string, anchor: HTMLElement | null, returnFocus?: () => void): void;
+    remove(id: string, name: string, anchor: HTMLElement | null, returnFocus?: () => void): unknown;
+  };
 }
 
 /** Registers the live wizard as an on-demand, transient Add hosts window. */

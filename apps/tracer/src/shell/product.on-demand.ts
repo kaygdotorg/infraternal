@@ -26,6 +26,8 @@ import { registerConnection, type ConnectionSource } from "./sections/connection
 import type { ConsoleServices } from "./sections/console.on-demand";
 import type { QuickTerminalController } from "./sections/quick-terminal.on-demand";
 import { bindWorkspaceTransport, createWorkspaceCommands, createWorkspaceMenus, type EncryptedWorkspaceBinding } from "./workspaces";
+import { hostPaletteEntries } from "./host-palette";
+import { newTerminalTarget } from "./sections/console-targets";
 
 /** Account-owned product dependencies. Both surfaces use one socket and session inventory. */
 export interface ProductShellServices {
@@ -123,6 +125,10 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     group: "Go to", title: label, label, hint: "section", glyph: "",
     ...(icon ? { icon } : {}), action: `shell:go:${id}`, open: () => shell?.go(id),
   })));
+  const offHosts = core.addPaletteProvider(() => hostPaletteEntries({
+    sessions: services.addHosts.sessions, removal: services.addHosts.removal,
+    openShell: (hostId, where) => shell?.open(newTerminalTarget(hostId), where),
+  }));
   const stopSettings = registerSettings(registry, {
     core, toast: core.toast, adapters: services.settings, rows: services.rows, createSearchIndex,
     open: (target, where) => shell?.open(target, where),
@@ -280,6 +286,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     dispose() {
       offPalette();
       offGo();
+      offHosts();
       for (const off of offNavigation) off?.();
       stopPhone();
       tabListeners.clear();
