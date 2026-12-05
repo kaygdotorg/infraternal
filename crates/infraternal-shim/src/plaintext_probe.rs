@@ -29,7 +29,7 @@ impl PlaintextProbe {
     /// # Panics
     /// A marker must be nonempty and a scan must not nest on the same thread.
     pub fn scan<T>(marker: &'static [u8], run: impl FnOnce() -> T) -> (T, usize) {
-        assert!(!marker.is_empty());
+        assert_ne!(marker, []);
         SCAN.with(|scan| {
             assert!(scan.get().is_none());
             scan.set(Some(Scan { marker, hits: 0 }));
