@@ -39,6 +39,7 @@ use infraternal_roster::{
 /// Default machine counts, matching the J1789 table.
 const SIZES: [usize; 4] = [10, 100, 1_000, 10_000];
 
+/// Run the benchmark (or the memory child) and print one CSV row per size.
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--memory") {

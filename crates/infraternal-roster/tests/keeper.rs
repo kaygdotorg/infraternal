@@ -4,6 +4,7 @@
 #![cfg(feature = "keeper")]
 #![allow(clippy::unwrap_used)]
 
+/// Shared fixtures: a one-admin genesis, machine keys and keeper signing.
 mod common;
 
 use std::cell::Cell;

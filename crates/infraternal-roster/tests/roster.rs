@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+/// Shared fixtures: a one-admin genesis, machine keys and keeper signing.
 mod common;
 
 use common::{Fixture, add_machine_change, junk_signature, machine, order, plain_change};

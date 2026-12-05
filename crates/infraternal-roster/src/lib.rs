@@ -43,24 +43,42 @@
 //! # Ok(()) }
 //! ```
 
+/// Admin signing keys and the provisioning trait (owner Q2 plugs in here).
 pub mod admin;
+/// Who may sign a change and what it may do; check, then commit.
 mod apply;
+/// Building and signing genesis and change proposals.
 pub mod build;
+/// The one canonical byte encoding and its strict reader.
 pub mod codec;
+/// The one-time genesis from a D168 inventory.
 pub mod cutover;
+/// Decode and rule errors.
 pub mod error;
+/// Owner-only, crash-safe file helpers shared by the store and keeper.
 mod fsutil;
+/// Head tuple exchange and the next gossip step.
 pub mod gossip;
+/// Opaque IDs and digests.
 pub mod ids;
+/// The roster keeper: ordering and setup use counting (owner Q1 a).
 #[cfg(feature = "keeper")]
 pub mod keeper;
+/// Fixed limits checked before allocation.
 pub mod limits;
+/// Genesis, change and checkpoint objects and their signature contexts.
 pub mod object;
+/// The permit publisher role and its grant subkeys (owner Q3 a).
 pub mod permit;
+/// Admin, machine, delegation, setup policy and retirement records.
 pub mod record;
+/// Join key bearer secrets and their roster commitment.
 pub mod setup;
+/// The verified roster view and its lookup indexes.
 pub mod state;
+/// The durable pin store a peer reloads on start.
 pub mod store;
+/// The peer-side verifier that applies changes from a pin.
 pub mod verify;
 
 pub use admin::{AdminKeyProvisioner, AdminSigner, LocalAdminKey, SignError};
