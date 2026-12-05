@@ -741,6 +741,8 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
 
   let localKey: LocalKey | undefined;
   let ws: WebSocket | undefined;
+  // Wiped in `finally` whatever happens; it is single use (D434).
+  let connectionSecret: Uint8Array | undefined;
   try {
     throwIfAborted(signal);
     const fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
@@ -752,7 +754,7 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
     const credentials = options.credentials ?? (options.serverOrigin ? "include" : "same-origin");
 
     // One-time relay connection secret; the lease carries only its SHA-256 commitment (D434).
-    const connectionSecret = crypto.getRandomValues(new Uint8Array(PROOF_SECRET_BYTES));
+    connectionSecret = crypto.getRandomValues(new Uint8Array(PROOF_SECRET_BYTES));
     const commitment = new Uint8Array(
       await raceWithSignal(crypto.subtle.digest("SHA-256", concat(PROOF_DOMAIN, connectionSecret)), signal),
     );
@@ -785,13 +787,13 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
     const signedLease = fromBase64(leaseData.lease);
     const pairToken = fromBase64(leaseData.pair_token);
     const targetHostId = fromBase64(leaseData.target_host_id);
-    // The coordinator names the node key, but the PQ exchange only completes if the node proves
-    // its pinned identity over a transcript that binds this key (J1689 P1, D427).
     // The coordinator must not swap the host: the lease has to name the host the caller pinned.
     // The WASM node proof check enforces this again against the pinned host (D427).
     if (!bytesEqual(targetHostId, nodeHostId)) {
       throw new Error("Browser mesh lease names a different host than the pinned one");
     }
+    // The coordinator names the node key, but the PQ exchange only completes if the node proves
+    // its pinned identity over a transcript that binds this key (J1689 P1, D427).
     const serverWgPub = fromBase64(leaseData.server_wg_public_key);
     const browserIpv4 = parseIpv4(leaseData.browser_ipv4);
     const serverIpv4 = parseIpv4(leaseData.server_ipv4);
@@ -846,6 +848,7 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
     }
     throw error;
   } finally {
+    connectionSecret?.fill(0);
     globalThis.clearTimeout(deadlineTimer);
     options.signal?.removeEventListener("abort", onExternalAbort);
   }
@@ -1013,6 +1016,9 @@ function driveRelayAndWireGuardHandshake(
       message.set(signedLease, 3);
       message.set(connectionSecret, 3 + signedLease.length);
       ws.send(message);
+      // `send` copies the bytes, so the one-time secret can leave JavaScript memory now (D434).
+      message.fill(0);
+      connectionSecret.fill(0);
     };
     if (ws.readyState === WebSocket.OPEN) {
       sendLease();
