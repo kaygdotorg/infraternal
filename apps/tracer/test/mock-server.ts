@@ -351,8 +351,13 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
     const grants = Array.isArray(body.grants) ? body.grants as Parameters<typeof seedMesh>[0] : [];
     meshDouble = new FakeMeshServer(forDocs(seedMesh(grants)), (body.state as FakeMeshState | undefined) ?? "ready");
     meshDouble.includeRules = body.rules === true;
+    // How the removal review answers: a large policy (pages of pairs), or an open starter that widens a port rule.
+    if (typeof body.removalReviewPairs === "number") meshDouble.removalReviewPairs = body.removalReviewPairs;
+    meshDouble.openDefaultUnderPortRule = body.openDefaultUnderPortRule === true;
     return sendJson(response, 200, { nodes: meshDouble.hostCount() });
   }
+  // What the Mesh actions received, in order, so a spec can prove what a page sent.
+  if (url.pathname === "/__mock/mesh/calls" && request.method === "GET") return sendJson(response, 200, { calls: meshDouble?.calls ?? [] });
   if (url.pathname === "/__mock/restart" && request.method === "POST") {
     const options = (await readJson(request)) ?? {};
     // The server's restart: the CA is locked again, every socket drops; a host stays online unless asked otherwise.

@@ -514,7 +514,8 @@ export class FakeMeshServer implements MeshTransport {
       }
       case ACTION.review: return this.removalReview(input);
       case ACTION.remove: {
-        this.strict(input, ["name", "review"]);
+        // The server takes a delete without a review as a conflict, not as malformed input.
+        for (const k of Object.keys(input)) if (k !== "name" && k !== "review") throw new ActionRefused(undefined, "invalid input");
         if (input.review !== `fixture:${this.revision}:${String(input.name)}`) throw new ActionRefused(undefined, "conflict");
         const g = this.grants.find((o) => o.name === input.name);
         if (!g) throw new ActionRefused(undefined, "not found");
