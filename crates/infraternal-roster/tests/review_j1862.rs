@@ -337,3 +337,35 @@ fn fork_halt_survives_restart() {
     assert!(recovered.halted().is_none());
     assert!(!root.join("fork.bin").exists());
 }
+
+/// R4 (F4): after compaction and a restart, a keeper-signed sibling of the
+/// head is still a proven fork, not a stale change.
+#[test]
+fn fork_at_head_detected_after_compaction() {
+    let fx = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("roster");
+    let mut v = fx.verifier();
+    let mut store = PinStore::open(&root).unwrap();
+    store.initialize(&v).unwrap();
+    let parent = v.view();
+    let (a, secret_a) = machine(vec![]);
+    let (b, secret_b) = machine(vec![]);
+    let ours = add_machine_change(&fx, &parent, &a, &secret_a);
+    let theirs = add_machine_change(&fx, &parent, &b, &secret_b);
+    store.offer(&mut v, &ours).unwrap();
+    store.compact(&v).unwrap();
+    let mut store = PinStore::open(&root).unwrap();
+    let mut reloaded = store.load().unwrap();
+    assert_eq!(reloaded.retained().count(), 1);
+    assert!(store.offer(&mut reloaded, &theirs).is_err());
+    assert!(reloaded.halted().is_some());
+    assert!(
+        PinStore::open(&root)
+            .unwrap()
+            .load()
+            .unwrap()
+            .halted()
+            .is_some()
+    );
+}

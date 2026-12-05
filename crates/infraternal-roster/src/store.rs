@@ -8,6 +8,10 @@
 //! - `checkpoint-<generation>.bin`: a checkpoint of some earlier
 //!   generation, named by it so a new checkpoint never overwrites the one
 //!   the current pin names;
+//! - `history-<generation>.bin`: up to [`HISTORY_KEPT`] changes ending at
+//!   that checkpoint, each with the keeper key that ordered it, so a
+//!   keeper-signed sibling of a recent change is still a proven fork after
+//!   compaction or restart;
 //! - `changes.log`: every change after that checkpoint, each one a 4-byte
 //!   big-endian length and the change bytes;
 //! - `pin.bin`: the newest [`Pin`] (deployment, generation, head digest)
@@ -40,13 +44,21 @@ use std::path::PathBuf;
 use crate::codec::Reader;
 use crate::fsutil::{create_private_dir, sync_dir, write_atomic};
 use crate::limits;
+use crate::record::{COMPOSITE_KEY_BYTES, CompositeKey};
+use std::sync::Arc;
 
 use crate::error::{DecodeError, RosterError};
 use crate::object::Pin;
-use crate::verify::{ForkEvidence, Offer, Verifier};
+use crate::verify::{ForkEvidence, Offer, SavedChange, Verifier};
 
 /// Changes kept in the log before the caller should compact.
 pub const COMPACT_AFTER: usize = 256;
+
+/// Most retained changes saved with a checkpoint. Forks are signed by one
+/// keeper and show up near the head; a peer further behind catches up from
+/// the keeper, which keeps its full chain. 64 changes of about 14 KB with
+/// their ordering keys add under 1 MB to a compaction.
+pub const HISTORY_KEPT: usize = 64;
 
 /// Errors from the pin store.
 #[derive(Debug, thiserror::Error)]
@@ -77,6 +89,9 @@ pub struct PinStore {
 
 /// Size of `pin.bin`: head pin then checkpoint pin.
 const PIN_FILE_BYTES: usize = 2 * Pin::BYTES;
+
+/// Largest valid history file.
+const HISTORY_FILE_MAX: usize = HISTORY_KEPT * (COMPOSITE_KEY_BYTES + 4 + limits::MAX_DELTA_BYTES);
 
 /// File holding fork evidence after a proven fork.
 const FORK_FILE: &str = "fork.bin";
@@ -113,6 +128,11 @@ impl PinStore {
         }
         let (bytes, pin) = verifier.checkpoint();
         write_atomic(&self.dir, &checkpoint_name(pin.generation), &bytes)?;
+        write_atomic(
+            &self.dir,
+            &history_name(pin.generation),
+            &encode_history(verifier),
+        )?;
         self.write_pin(&pin, &pin)?;
         write_atomic(&self.dir, "changes.log", &[])?;
         self.remove_old_checkpoints(pin.generation)?;
@@ -213,13 +233,14 @@ impl PinStore {
         self.initialize(verifier).map(|_| ())
     }
 
-    /// Remove checkpoint files other than the one for `keep`.
+    /// Remove checkpoint and history files other than the ones for `keep`.
     fn remove_old_checkpoints(&self, keep: u64) -> Result<(), StoreError> {
-        let keep_name = checkpoint_name(keep);
+        let keep_names = [checkpoint_name(keep), history_name(keep)];
         for entry in fs::read_dir(&self.dir)? {
             let name = entry?.file_name();
             let Some(name) = name.to_str() else { continue };
-            if name.starts_with("checkpoint-") && name != keep_name {
+            let base_file = name.starts_with("checkpoint-") || name.starts_with("history-");
+            if base_file && !keep_names.iter().any(|k| k == name) {
                 fs::remove_file(self.dir.join(name))?;
             }
         }
@@ -243,6 +264,7 @@ impl PinStore {
         };
         let checkpoint = fs::read(self.dir.join(checkpoint_name(base.generation)))?;
         let mut verifier = Verifier::from_checkpoint(&checkpoint, &base)?;
+        verifier.restore_history(self.read_history(base.generation)?)?;
         let log = fs::read(self.dir.join("changes.log"))?;
         let mut rest = log.as_slice();
         let mut count = 0;
@@ -287,6 +309,36 @@ impl PinStore {
         Ok(verifier)
     }
 
+    /// Read the history saved with the checkpoint for `generation`; empty
+    /// when there is none (a store initialized before any change).
+    fn read_history(&self, generation: u64) -> Result<Vec<SavedChange>, StoreError> {
+        let mut bytes = Vec::new();
+        match File::open(self.dir.join(history_name(generation))) {
+            Ok(file) => file
+                .take(HISTORY_FILE_MAX as u64 + 1)
+                .read_to_end(&mut bytes)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut r = Reader::new(&bytes);
+        let mut entries = Vec::new();
+        while r.remaining() > 0 {
+            if entries.len() == HISTORY_KEPT {
+                return Err(RosterError::Decode(DecodeError::OverLimit("history")).into());
+            }
+            let key = CompositeKey(Box::new(
+                r.array::<COMPOSITE_KEY_BYTES>()
+                    .map_err(RosterError::from)?,
+            ));
+            let len = r.u32().map_err(RosterError::from)? as usize;
+            if len > limits::MAX_DELTA_BYTES {
+                return Err(RosterError::Decode(DecodeError::OverLimit("change bytes")).into());
+            }
+            entries.push((key, Arc::from(r.take(len).map_err(RosterError::from)?)));
+        }
+        Ok(entries)
+    }
+
     /// Write fork evidence atomically: the generation, then each change
     /// with a 4-byte big-endian length.
     fn write_fork(&self, evidence: &ForkEvidence) -> Result<(), StoreError> {
@@ -313,12 +365,12 @@ impl PinStore {
         };
         let mut r = Reader::new(&bytes);
         let generation = r.u64().map_err(RosterError::from)?;
-        let mut change = || -> Result<std::sync::Arc<[u8]>, DecodeError> {
+        let mut change = || -> Result<Arc<[u8]>, DecodeError> {
             let len = r.u32()? as usize;
             if len > limits::MAX_DELTA_BYTES {
                 return Err(DecodeError::OverLimit("change bytes"));
             }
-            Ok(std::sync::Arc::from(r.take(len)?))
+            Ok(Arc::from(r.take(len)?))
         };
         let ours = change().map_err(RosterError::from)?;
         let theirs = change().map_err(RosterError::from)?;
@@ -350,6 +402,34 @@ impl PinStore {
         let base = Pin::from_bytes(&bytes[Pin::BYTES..]).map_err(RosterError::from)?;
         Ok((head, base))
     }
+}
+
+/// Encode the newest [`HISTORY_KEPT`] retained changes: for each, the
+/// ordering key, a 4-byte big-endian length and the change bytes.
+fn encode_history(verifier: &Verifier) -> Vec<u8> {
+    let retained: Vec<_> = verifier.retained().collect();
+    let kept = &retained[retained.len().saturating_sub(HISTORY_KEPT)..];
+    let mut bytes = Vec::with_capacity(
+        kept.iter()
+            .map(|r| COMPOSITE_KEY_BYTES + 4 + r.bytes.len())
+            .sum(),
+    );
+    for entry in kept {
+        bytes.extend_from_slice(&entry.ordering_key.0[..]);
+        // A retained change passed the 64 KiB decode limit.
+        bytes.extend_from_slice(
+            &u32::try_from(entry.bytes.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        bytes.extend_from_slice(&entry.bytes);
+    }
+    bytes
+}
+
+/// File name of the history saved with the checkpoint for `generation`.
+fn history_name(generation: u64) -> String {
+    format!("history-{generation:020}.bin")
 }
 
 /// File name of the checkpoint for `generation`.

@@ -52,6 +52,10 @@ pub struct RetainedDelta {
     pub bytes: Arc<[u8]>,
 }
 
+/// A retained change as saved on disk: the keeper key that ordered it and
+/// its exact bytes.
+pub(crate) type SavedChange = (CompositeKey, Arc<[u8]>);
+
 /// What offering a change did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Offer {
@@ -255,6 +259,60 @@ impl Verifier {
                 .map(|r| Arc::clone(&r.bytes))
                 .collect(),
         )
+    }
+
+    /// Restore retained changes saved with a checkpoint by
+    /// [`crate::PinStore`], so a keeper-signed sibling of a recent change
+    /// is still a proven fork after compaction or restart (#763 F4).
+    ///
+    /// `entries` are (ordering keeper key, change bytes), oldest first, and
+    /// must end exactly at the current head. Each change's digest must be
+    /// the next one's parent and the last one must be the head, so the
+    /// bytes are bound to the pinned head. The ordering keys come from this
+    /// peer's own disk, which the store trusts like its pin.
+    ///
+    /// # Errors
+    ///
+    /// [`RosterError::Refused`] when history is already present or the
+    /// entries do not chain to the head.
+    pub(crate) fn restore_history(&mut self, entries: Vec<SavedChange>) -> Result<(), RosterError> {
+        if !self.history.is_empty() {
+            return Err(RosterError::Refused("history is already present"));
+        }
+        let mut restored = VecDeque::with_capacity(entries.len());
+        let mut previous: Option<(u64, Digest)> = None;
+        for (ordering_key, bytes) in entries {
+            let delta = Delta::from_bytes(&bytes)?;
+            let digest = delta.digest();
+            let generation = delta.header.generation;
+            if delta.header.deployment != self.state.deployment
+                || previous.is_some_and(|(g, d)| {
+                    g.checked_add(1) != Some(generation) || d != delta.header.parent
+                })
+            {
+                return Err(RosterError::Refused("stored history does not chain"));
+            }
+            previous = Some((generation, digest));
+            restored.push_back(RetainedDelta {
+                generation,
+                digest,
+                parent: delta.header.parent,
+                ordering_key,
+                bytes,
+            });
+        }
+        if let Some((generation, digest)) = previous
+            && (generation != self.state.generation || digest != self.state.head)
+        {
+            return Err(RosterError::Refused(
+                "stored history does not end at the head",
+            ));
+        }
+        while restored.len() > limits::RETAINED_DELTAS {
+            restored.pop_front();
+        }
+        self.history = restored;
+        Ok(())
     }
 
     /// Restore a halt from fork evidence saved by [`crate::PinStore`], so a
