@@ -227,6 +227,18 @@ test("the arrows preview a row, Escape goes back and Return keeps it", async ({ 
   await expect(page).toHaveURL(/#\/mesh$/);
 });
 
+test("folding a section under the focus leaves the tab stop on a visible row", async ({ page }) => {
+  await open(page, 1440, "#/console");
+  await page.locator('.sh-block-app .bm-sec[data-id="console"] .bm-leaf').first().focus();
+  // The address moves to another section while the focus stays on the row that is now folded away.
+  await page.evaluate(() => { location.hash = "#/mesh"; });
+  await expect(page.locator(".sh-h1:visible").first()).toHaveText("Mesh");
+  await expect.poll(() => page.evaluate(() => {
+    const stops = [...document.querySelectorAll<HTMLElement>('.sh-block-app [tabindex="0"]')];
+    return stops.length === 1 && !stops[0]!.closest(".bm-sec:not([data-open]) .bm-fold");
+  })).toBe(true);
+});
+
 test("Escape in a terminal goes to the terminal, not to the maximised window", async ({ page }) => {
   await open(page, 1440, "#/console");
   await page.locator(".sh-content:visible .ui-grouped-row", { hasText: "shell" }).first().click();

@@ -253,7 +253,10 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
     draw(app, navigation.sections, "Sections");
     root.style.setProperty("--sh-section-count", String(navigation.sections.length));
     for (const part of blocks.querySelectorAll<HTMLElement>(".bm-sec")) part.classList.toggle("sh-current", part.dataset.id === navigation.current);
-    roving(blocks.contains(document.activeElement) ? document.activeElement as HTMLElement : undefined);
+    // Focus keeps the tab stop only while its row is on screen: a row of a section that was just folded stays in the DOM, clipped, and Tab
+    // must not land on it.
+    const held = document.activeElement instanceof HTMLElement && blocks.contains(document.activeElement) ? document.activeElement : undefined;
+    roving(held && !held.closest(".bm-sec:not([data-open]) .bm-fold") ? held : undefined);
   };
   short.addEventListener("change", () => { if (shown) render(shown); }, { signal });
 
