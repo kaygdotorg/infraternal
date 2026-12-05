@@ -21,7 +21,7 @@ use infraternal_mesh::{
 use infraternal_plugin_mesh::{
     configuration,
     dataplane::{Config, DefaultPolicy, Peer, PeerPolicy},
-    node::{EngineKind, Node},
+    node::Node,
     policy::rules::TrafficPolicy,
     relay_path::{self, Observer, RelayPaths, RelaySpec},
     seam::Seam,
@@ -263,7 +263,7 @@ async fn node() {
         .mode(0o700)
         .create(&state)
         .unwrap();
-    let mut node = Node::restore_with_engine(&state, EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore(&state).unwrap();
     let identity = node.up().unwrap();
     assert!(
         Device::owned_tun().unwrap(),

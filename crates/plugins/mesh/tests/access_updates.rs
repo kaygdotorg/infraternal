@@ -139,20 +139,26 @@ fn range_objects_reject_unknown_duplicate_and_positional_fields() {
 #[test]
 #[ignore = "Run in an isolated user/network namespace with CAP_NET_ADMIN."]
 fn nft_compact_delta_preserves_identity_and_refuses_invalid_bases() {
-    kernel_case(false);
+    engine_case(false);
 }
 
 #[test]
 #[ignore = "Run in an isolated user/network namespace with CAP_NET_ADMIN."]
 fn nf_tables_compact_delta_preserves_identity_and_refuses_invalid_bases() {
-    kernel_case(true);
+    engine_case(true);
 }
 
-fn kernel_case(fallback: bool) {
-    use infraternal_plugin_mesh::{
-        access_updates,
-        node::{EngineKind, Node},
-        wireguard::Device,
+/// Apply 1,000 peers, refuse every malformed compact delta without a change, then accept the
+/// valid one. `GotaTun` installs only peers with network access, so the engine's peer count
+/// follows each accepted snapshot's grants.
+fn engine_case(fallback: bool) {
+    use infraternal_plugin_mesh::{access_updates, node::Node, wireguard::Device};
+    let with_access = |config: &Config| {
+        config
+            .peers
+            .values()
+            .filter(|peer| peer.has_network_access())
+            .count()
     };
     assert_eq!(
         std::fs::read_to_string("/proc/self/uid_map")
@@ -166,8 +172,7 @@ fn kernel_case(fallback: bool) {
         Node::with_firewall(infraternal_plugin_mesh::firewall::Firewall::nf_tables())
     } else {
         Node::default()
-    }
-    .with_engine(EngineKind::Kernel);
+    };
     let identity = node.up().unwrap();
     assert!(identity.compact_access);
     let mut old = config();
@@ -182,7 +187,7 @@ fn kernel_case(fallback: bool) {
     for part in configuration::chunks(None, &old).unwrap() {
         node.chunk(part).unwrap();
     }
-    assert_eq!(Device::counters().unwrap().len(), 1000);
+    assert_eq!(node.counters().unwrap().len(), with_access(&old));
     let mut next = old.clone();
     next.version += 1;
     next.default_policy = DefaultPolicy::Deny;
@@ -214,7 +219,7 @@ fn kernel_case(fallback: bool) {
     }
     node.chunk(valid.clone()).unwrap();
     assert_eq!(node.config(), Some(&next));
-    assert_eq!(Device::counters().unwrap().len(), 1000);
+    assert_eq!(node.counters().unwrap().len(), with_access(&next));
     assert_eq!(
         node.ensure().unwrap().unwrap().public_key,
         identity.public_key
@@ -225,7 +230,7 @@ fn kernel_case(fallback: bool) {
     }
     assert_eq!(node.config(), Some(&next));
     node.down().unwrap();
-    assert!(!Device::owned().unwrap());
+    assert!(!Device::owned_tun().unwrap());
 }
 
 #[test]

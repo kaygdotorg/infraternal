@@ -330,9 +330,7 @@ fn enrollment_restore_preserves_matching_state_and_retires_a_changed_key() {
         .record_routes(&["10.254.0.3".parse().unwrap()].into_iter().collect())
         .unwrap();
     store.write_private_key(&[17; 32]).unwrap();
-    store
-        .record_engine(crate::node::EngineKind::GotaTun)
-        .unwrap();
+    store.record_engine().unwrap();
     store
         .save_rotation_secret(&RotationSecret {
             operation_id: "00000000-0000-4000-8000-000000000221".into(),
@@ -355,10 +353,7 @@ fn enrollment_restore_preserves_matching_state_and_retires_a_changed_key() {
     assert_eq!(same.config, state.config);
     assert!(store.read_private_key().unwrap().is_some());
     assert!(store.rotation_secret().unwrap().is_some());
-    assert_eq!(
-        store.recorded_engine().unwrap(),
-        Some(crate::node::EngineKind::GotaTun)
-    );
+    assert_eq!(store.recorded_engine().unwrap(), Some(true));
     assert_eq!(store.route_inventory().unwrap().len(), 1);
     drop(store);
 

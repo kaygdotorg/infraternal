@@ -1,11 +1,10 @@
 //! Owns the root-only Mesh node, staged public configuration and synchronous data-plane lifecycle [163,166,198].
 pub use crate::enrolment::{Enrolment, MachineBindingError};
-pub use crate::gotatun_node::{EngineKind, EngineReason, EngineSelection};
 use crate::{
     dataplane::Config,
     firewall::Firewall,
     gotatun_node::Engine,
-    wireguard::{Client, Device, Key, RouteValidation},
+    wireguard::{Device, Key, RouteValidation},
 };
 use std::os::unix::net::UnixStream;
 use std::{
@@ -277,12 +276,6 @@ fn update_relay_route_mtu(
 
 pub use crate::dataplane::Chunk;
 
-/// Test seam (#260 J220 P2): runs once in `up` on the kernel engine, after this node created and
-/// claimed its link and before it configures the private key, so a namespace test can replace
-/// the link in that window.
-#[cfg(feature = "test-support")]
-pub static BEFORE_KERNEL_KEY: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
-    std::sync::Mutex::new(None);
 /// Test seam (#285 J284 P3-b): runs once in a rotation settle that moves this node to the candidate, after
 /// the marker and the recorded key and right before the journal save, so a namespace test can make that save
 /// fail.
@@ -378,7 +371,7 @@ fn gotatun_owner_proof(
     store: &crate::node_state::Store,
     snapshot_key: Option<crate::policy::model::PublicKey>,
 ) -> io::Result<GotatunProof> {
-    if store.recorded_engine()? != Some(EngineKind::GotaTun) {
+    if store.recorded_engine()? != Some(true) {
         return Ok(GotatunProof::default());
     }
     let Some(recorded) = store.recorded_interface()?.or(snapshot_key) else {
@@ -414,52 +407,7 @@ fn gotatun_owner_proof(
 
 /// Whether `link` is the `GotaTun` TUN named by `proof`.
 fn proven_gotatun_link(link: &crate::wireguard::ActiveLink, proof: &GotatunProof) -> bool {
-    link.engine == EngineKind::GotaTun
-        && !proof.is_empty()
-        && link.owner.is_some_and(|owner| proof.accepts(owner))
-}
-
-/// Choose the port a restarted kernel node keeps on the link it adopted, and save it.
-///
-/// Kernel links outlive their process (D332), so restore finds the old port already bound.
-/// D391 still applies: an explicit `INFRATERNAL_MESH_PORT` binds exactly that port and fails if it
-/// is taken (J555 F3). Without an override, the node moves back to its saved or default port when
-/// that is free, the same as `GotaTun`, which binds on every start, and otherwise keeps the port it
-/// has as its fallback. A retained link from an older daemon may sit on the reserved 51820; it
-/// moves to a fresh port. The saved port follows `up`'s rule: a fallback is saved, an override
-/// saves the default, so removing the override later moves the node back.
-/// # Errors
-/// Reports a malformed override, a taken explicit port, kernel errors, or a failed state write.
-fn restore_kernel_listen_port(node: &Node, ifindex: u32, current: u16) -> io::Result<u16> {
-    let saved = node
-        .store
-        .as_ref()
-        .map(crate::node_state::Store::recorded_listen_port)
-        .transpose()?
-        .flatten();
-    let request = crate::listen_port::from_environment(saved)?;
-    let mut port = current;
-    if request.port != current {
-        match Device::set_listen_port(ifindex, request.port) {
-            Ok(()) => port = request.port,
-            Err(error) if request.allow_fallback && error.kind() == io::ErrorKind::AddrInUse => {}
-            Err(error) => return Err(error),
-        }
-    }
-    if port == 51820 {
-        port = Device::allocate_port(ifindex)?;
-    }
-    if let Some(store) = &node.store {
-        let keep = if request.allow_fallback {
-            port
-        } else {
-            crate::listen_port::DEFAULT_PORT
-        };
-        if saved != Some(keep) {
-            store.record_listen_port(keep)?;
-        }
-    }
-    Ok(port)
+    !proof.is_empty() && link.owner.is_some_and(|owner| proof.accepts(owner))
 }
 
 /// Recreate the `GotaTun` private-key file only from the durable rotation journal.
@@ -512,131 +460,47 @@ fn recover_gotatun_private_key_from_journal(store: &crate::node_state::Store) ->
     store.replace_private_key(selected)
 }
 
-/// The keys that prove a live kernel link is this installation's (D340, #285).
+/// Move this installation off a kernel `WireGuard` link an earlier version left, once, at update
+/// (owner, 2026-12-05, #260; see [`crate::wireguard::retire_kernel_link`]).
 ///
-/// Normally exactly one: the interface key this node recorded, or for older state the key the
-/// coordinator bound. A kernel key rotation changes four things that cannot change at once: the
-/// device key, the link's owner marker, the recorded key and the rotation journal. While one is
-/// open, the journal's own keys are accepted too: the predecessor until the rotation completes,
-/// and the candidate once commit intent is durable. No key outside this installation's own
-/// private records is ever accepted.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct KernelProof(Vec<crate::policy::model::PublicKey>);
-impl KernelProof {
-    /// A proof by exactly one key: the one this node created or committed its link for.
-    fn single(key: crate::policy::model::PublicKey) -> Self {
-        Self(vec![key])
-    }
-    /// Whether `key` is one of this installation's own.
-    fn accepts(&self, key: crate::policy::model::PublicKey) -> bool {
-        self.0.contains(&key)
-    }
-    /// Whether nothing can be proven, as for a node that never created a kernel link.
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-/// The proof that a live kernel link is this installation's: the state recorded the kernel
-/// engine (or no engine, as the kernel-only format did) and the interface key this node created
-/// its link for, bounded by an open key rotation (see [`KernelProof`]). Kernel `WireGuard` holds
-/// the private key itself, so there is no key file to check. Restore, `down`, retirement and the
-/// D346 key carry all use this one proof (D340).
-fn kernel_owner_proof(
+/// The link is ours only when it proves one of this installation's keys: the recorded interface
+/// key (or, for older state, the key the coordinator bound) and the keys of an open rotation, the
+/// predecessor until it completes and the candidate once commit intent is durable. An enabled
+/// node keeps its public key: the kernel's private key becomes its `GotaTun` key file, unless
+/// that file already holds it. A disabled node keeps nothing; its link only goes. The engine
+/// record then names `GotaTun`, which the `GotaTun` ownership proof requires.
+fn retire_kernel_link(
     store: &crate::node_state::Store,
     snapshot_key: Option<crate::policy::model::PublicKey>,
-) -> io::Result<KernelProof> {
-    if store
-        .recorded_engine()?
-        .is_some_and(|engine| engine != EngineKind::Kernel)
-    {
-        return Ok(KernelProof::default());
-    }
-    let mut keys: Vec<_> = store
+    enabled: bool,
+) -> io::Result<()> {
+    let mut accepted: Vec<_> = store
         .recorded_interface()?
         .or(snapshot_key)
         .into_iter()
         .collect();
     if let Some(rotation) = store.rotation_secret()? {
         if !rotation.completed {
-            keys.push(Key::from_private(&rotation.previous)?.1);
+            accepted.push(Key::from_private(&rotation.previous)?.1);
         }
         if rotation.commit_requested || rotation.completed {
-            keys.push(Key::from_private(&rotation.candidate)?.1);
+            accepted.push(Key::from_private(&rotation.candidate)?.1);
         }
     }
-    keys.sort_unstable();
-    keys.dedup();
-    Ok(KernelProof(keys))
-}
-
-/// Whether `link` is the kernel link that `proof` owns (D340). The link name and the engine
-/// marker are shared by every installation on the host, so neither proves anything. A link
-/// created since D340 names its owner in its marker, which holds before its key is set. A link
-/// with the older unbound marker is ours only when the kernel holds our recorded key; an unkeyed
-/// one cannot be proven and is left alone.
-fn proven_kernel_link(link: &crate::wireguard::ActiveLink, proof: &KernelProof) -> bool {
-    link.engine == EngineKind::Kernel
-        && !proof.is_empty()
-        && match link.owner {
-            Some(owner) => proof.accepts(owner),
-            None => Device::identity_at(link.ifindex).is_ok_and(|(key, _)| proof.accepts(key)),
-        }
-}
-
-/// Retire this installation's own live link of the engine it no longer runs (D346): a node that
-/// ran kernel `WireGuard` as the old default moves to `GotaTun`, and an explicit opt-out moves
-/// back. The caller has proven `link` is ours.
-///
-/// The public key is kept both ways, so peers and the coordinator see no change. Kernel to
-/// `GotaTun`: the kernel's private key goes to the node's private key file before the link is
-/// deleted. `GotaTun` to kernel: the key file stays, and the kernel is configured from it. A
-/// disabled node keeps nothing; its link only goes.
-fn switch_engine(
-    store: &crate::node_state::Store,
-    link: crate::wireguard::ActiveLink,
-    enabled: bool,
-    kernel_proof: &KernelProof,
-) -> io::Result<()> {
-    if link.engine == EngineKind::Kernel {
-        if enabled {
-            carry_kernel_key(store, link.ifindex, kernel_proof)?;
-        }
-        // Retire peers before the link deletion removes all routes, as `down` does.
-        Client::new()?.clear_peers()?;
-        // The caller records the selected Linux engine after this key carry. Both engines use the
-        // same journal, so an open operation remains recoverable after the data plane changes.
+    let retired =
+        crate::wireguard::retire_kernel_link::retire(&accepted, enabled, |key, public| {
+            if let Some(existing) = store.read_private_key()? {
+                if crate::gotatun_node::secret_from_bytes(&existing)?.1 == public {
+                    return Ok(());
+                }
+                store.remove_private_key()?;
+            }
+            store.write_private_key(&key[..])
+        })?;
+    if retired {
+        store.record_engine()?;
     }
-    Device::delete_ifindex(link.ifindex)
-}
-
-/// Copy the proven kernel link's private key into the key file, unless the file already holds it.
-/// A device without a key yet has no identity to carry, and the engine makes a new one.
-///
-/// The key is read from the proven link by its index, never by the shared name, and must derive
-/// a key this node recorded (its interface key, or a key of its own open rotation), so a link
-/// substituted under the name cannot hand us its identity (#260 J220 P2, #285).
-fn carry_kernel_key(
-    store: &crate::node_state::Store,
-    ifindex: u32,
-    recorded: &KernelProof,
-) -> io::Result<()> {
-    let key = match Device::private_key_at(ifindex) {
-        Ok(key) => key,
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let (_, public) = crate::gotatun_node::secret_from_bytes(&key[..])?;
-    if !recorded.accepts(public) {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    if let Some(existing) = store.read_private_key()? {
-        if crate::gotatun_node::secret_from_bytes(&existing)?.1 == public {
-            return Ok(());
-        }
-        store.remove_private_key()?;
-    }
-    store.write_private_key(&key[..])
+    Ok(())
 }
 
 /// Whether a saved `GotaTun` snapshot key is still supported by the private records and rotation journal.
@@ -707,31 +571,8 @@ fn restore_gotatun(node: &mut Node, saved_config: Option<Config>) -> io::Result<
 
 pub use crate::dataplane::Identity;
 
-/// Where a node's engine choice came from (D346, #260 J213 P3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EngineSource {
-    /// Nothing chose: the Linux default.
-    Default,
-    /// The machine's `INFRATERNAL_MESH_ENGINE`.
-    Environment,
-    /// Code chose it (`with_engine`, `restore_with_engine`); the environment cannot change it.
-    Code,
-}
-
-impl EngineSource {
-    /// What `mesh status` reports: the default, or a choice by the machine or its code.
-    fn reason(self) -> EngineReason {
-        match self {
-            Self::Default => EngineReason::Default,
-            Self::Environment | Self::Code => EngineReason::Chosen,
-        }
-    }
-}
-
 /// The component owns its route repair listener while active and closes it on explicit down.
 pub struct Node {
-    pub(crate) engine_kind: EngineKind,
-    engine_source: EngineSource,
     identity: Option<Identity>,
     enabled: bool,
     store: Option<crate::node_state::Store>,
@@ -753,16 +594,12 @@ pub struct Node {
     firewall: Firewall,
     proxy_ingress: infraternal_mesh::proxy_ports::MeshProxyIngress,
     owned: bool,
-    /// The key the owned kernel link was created or proven for; `down` re-proves the live link
-    /// against it, because another installation can replace a link under the shared name (D340).
-    kernel_owner: KernelProof,
     // A committed revision remains restrictive until exact retirement succeeds.
     connection_cleanup_pending: bool,
     /// Whether the last address install put the IPv6 /128 on the mesh link: `Some(false)` while
     /// the link has IPv6 off and the node runs IPv4-only (#578), `None` before any install in
     /// this process. It decides when to log the change and when to retry the IPv6 address.
     mesh_ipv6: Option<bool>,
-    client: Option<Client>,
     pub(crate) gotatun: Option<Engine>,
     #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
     // Only a newly accepted full snapshot replaces DNS names; coordinator loss keeps D166 state.
@@ -780,8 +617,6 @@ pub struct Node {
 impl Default for Node {
     fn default() -> Self {
         Self {
-            engine_kind: EngineKind::default(),
-            engine_source: EngineSource::Default,
             identity: None,
             enabled: true,
             store: None,
@@ -793,13 +628,11 @@ impl Default for Node {
             peer_route_state: Arc::default(),
             route_repair: None,
             underlay_announce: Arc::default(),
-            firewall: Firewall::for_node(None, EngineKind::GotaTun),
+            firewall: Firewall::for_node(None),
             proxy_ingress: infraternal_mesh::proxy_ports::MeshProxyIngress::default(),
             owned: false,
-            kernel_owner: KernelProof::default(),
             connection_cleanup_pending: false,
             mesh_ipv6: None,
-            client: None,
             gotatun: None,
             #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
             dns_resolver: None,
@@ -861,31 +694,86 @@ impl Node {
         }
     }
 
-    /// Use an explicitly selected data-plane engine instead of the default.
-    ///
-    /// Engine-specific tests and fixtures name their engine, so they keep testing it when the
-    /// default changes. This choice wins over `INFRATERNAL_MESH_ENGINE` (#260 J213 P3).
-    #[must_use]
-    pub fn with_engine(mut self, engine: EngineKind) -> Self {
-        self.engine_kind = engine;
-        self.engine_source = EngineSource::Code;
-        self.firewall = Firewall::for_node(self.firewall.backend(), engine);
-        self
-    }
-
-    /// Restore public intent and the selected, marked mesh data plane.
+    /// Restore public intent and the marked `GotaTun` data plane.
     /// An ordinary account with no retained mesh ownership gets an inactive node;
     /// inspection alone never creates privileged networking for that account.
+    ///
+    /// `GotaTun` is the only engine (owner, 2026-12-05, #260). A machine that still sets the
+    /// removed `INFRATERNAL_MESH_ENGINE` choice starts on `GotaTun` like any other, and a kernel
+    /// link an earlier version left is retired first (see [`retire_kernel_link`]).
     /// # Errors
     /// Refuses unsafe state, unrelated interface ownership or failed policy recovery.
     pub fn restore(path: &std::path::Path) -> io::Result<Self> {
-        let requested = EngineKind::from_environment()?;
-        let source = if requested.is_some() {
-            EngineSource::Environment
-        } else {
-            EngineSource::Default
+        let (store, mut state) = crate::node_state::Store::open(path)?;
+        if let Some(config) = state.config.as_mut() {
+            crate::subnet_routes::keep_advertised_served(config, Some(&store));
+        }
+        // A rootless installation without mesh ownership has nothing to restore.
+        // Reading peers/status must not probe the host firewall or implicitly start
+        // a TUN. Retained state still takes the full recovery path below; an explicit
+        // up still attempts the ordinary privileged setup and reports its failure.
+        if !nix::unistd::Uid::effective().is_root()
+            && state.config.is_none()
+            && state.backend.is_none()
+            && !state.authority_reset_pending
+            && store.recorded_interface()?.is_none()
+            && store.recorded_engine()?.is_none()
+            && store.route_inventory()?.is_empty()
+            && store.read_private_key()?.is_none()
+            && store.rotation_secret()?.is_none()
+        {
+            return Ok(Self {
+                enabled: false,
+                store: Some(store),
+                ..Self::default()
+            });
+        }
+        let snapshot_key = state.config.as_ref().and_then(|c| c.local_key);
+        retire_kernel_link(&store, snapshot_key, state.enabled)?;
+        let active_link = Device::active_link()?;
+        if active_link.is_some() {
+            recover_gotatun_private_key_from_journal(&store)?;
+        }
+        let routes = restore_routes(&store, &state)?;
+        let proof = gotatun_owner_proof(&store, snapshot_key)?;
+        let persisted = active_link.filter(|link| proven_gotatun_link(link, &proof));
+        let mut node = Self {
+            routes,
+            enabled: state.enabled,
+            authority_reset: if state.authority_reset_pending {
+                AuthorityResetState::AwaitingFullSnapshot
+            } else {
+                AuthorityResetState::Stable
+            },
+            store: Some(store),
+            firewall: Firewall::for_node(state.backend),
+            ..Self::default()
         };
-        Self::restore_requesting(path, requested, source)
+        // The TUN outlives its process (D332). A live one is this installation's only under the
+        // ownership proof; otherwise it is another node's, and so is the shared filter that
+        // enforces its policy: never adopt either (#260, D340). One proof decides both.
+        if active_link.is_none() || persisted.is_some() {
+            node.firewall.adopt()?;
+        }
+        if node.enabled {
+            // `up` adopts only the proven TUN and refuses another installation's.
+            restore_gotatun(&mut node, state.config.clone())?;
+        } else if let Some(link) = persisted.filter(|_| !node.enabled) {
+            // A stop inside down left our persisted TUN behind with disabled intent: finish
+            // that down. The filter and routes follow below, as for any disabled node.
+            Device::delete_ifindex(link.ifindex)?;
+        }
+        if !node.owned {
+            node.routes.clear();
+        }
+        if !node.owned && !node.enabled {
+            // A stopped process may already have deleted the link but not the
+            // policy or journal. Disabled intent fences adoption; finish that
+            // cleanup instead of leaving durable ownership behind forever.
+            node.remove_unshared_filter()?;
+            node.retire_routes()?;
+        }
+        Ok(node)
     }
 
     /// Check the persistent machine ID before starting the remote connection supervisor.
@@ -977,165 +865,6 @@ impl Node {
         store.record_enrolment(path, machine, enrolment)
     }
 
-    /// Restore with an engine chosen in code, in place of `INFRATERNAL_MESH_ENGINE`.
-    /// # Errors
-    /// The same as [`Node::restore`].
-    pub fn restore_with_engine(path: &std::path::Path, engine: EngineKind) -> io::Result<Self> {
-        Self::restore_requesting(path, Some(engine), EngineSource::Code)
-    }
-
-    /// Only the machine's explicit choice selects the engine (D346). The recorded engine says
-    /// which link this node created, for the ownership proofs; a node that recorded kernel
-    /// because it was the default before D346 never chose it.
-    fn restore_requesting(
-        path: &std::path::Path,
-        requested_engine: Option<EngineKind>,
-        engine_source: EngineSource,
-    ) -> io::Result<Self> {
-        let (store, mut state) = crate::node_state::Store::open(path)?;
-        if let Some(config) = state.config.as_mut() {
-            crate::subnet_routes::keep_advertised_served(config, Some(&store));
-        }
-        let engine_kind = requested_engine.unwrap_or_default();
-        // A rootless installation without mesh ownership has nothing to restore.
-        // Reading peers/status must not probe the host firewall or implicitly start
-        // a TUN. Retained state still takes the full recovery path below; an explicit
-        // up still attempts the ordinary privileged setup and reports its failure.
-        if !nix::unistd::Uid::effective().is_root()
-            && state.config.is_none()
-            && state.backend.is_none()
-            && !state.authority_reset_pending
-            && store.recorded_interface()?.is_none()
-            && store.recorded_engine()?.is_none()
-            && store.route_inventory()?.is_empty()
-            && store.read_private_key()?.is_none()
-            && store.rotation_secret()?.is_none()
-        {
-            return Ok(Self {
-                engine_kind,
-                engine_source,
-                enabled: false,
-                store: Some(store),
-                ..Self::default()
-            });
-        }
-        let snapshot_key = state.config.as_ref().and_then(|c| c.local_key);
-        let mut active_link = Device::active_link()?;
-        if active_link
-            .as_ref()
-            .is_some_and(|link| link.engine == EngineKind::GotaTun)
-        {
-            recover_gotatun_private_key_from_journal(&store)?;
-        }
-        if let Some(link) = active_link.filter(|link| link.engine != engine_kind) {
-            // A link of the other engine: ours moves to the selected engine, another node's is
-            // left alone and keeps the name (D340).
-            let kernel_proof = kernel_owner_proof(&store, snapshot_key)?;
-            let ours = proven_kernel_link(&link, &kernel_proof)
-                || proven_gotatun_link(&link, &gotatun_owner_proof(&store, snapshot_key)?);
-            if ours {
-                switch_engine(&store, link, state.enabled, &kernel_proof)?;
-                store.record_engine(engine_kind)?;
-                active_link = Device::active_link()?;
-            }
-        }
-        let active_engine = active_link.map(|link| link.engine);
-        let foreign_link = active_engine.is_some_and(|engine| engine != engine_kind);
-        let routes = restore_routes(&store, &state)?;
-        let proof = gotatun_owner_proof(&store, snapshot_key)?;
-        let persisted = active_link.filter(|link| proven_gotatun_link(link, &proof));
-        let kernel_proof = kernel_owner_proof(&store, snapshot_key)?;
-        let adopted_kernel = active_link.filter(|link| proven_kernel_link(link, &kernel_proof));
-        let mut node = Self {
-            engine_kind,
-            engine_source,
-            routes,
-            enabled: state.enabled,
-            authority_reset: if state.authority_reset_pending {
-                AuthorityResetState::AwaitingFullSnapshot
-            } else {
-                AuthorityResetState::Stable
-            },
-            store: Some(store),
-            firewall: Firewall::for_node(state.backend, engine_kind),
-            ..Self::default()
-        };
-        // Both links outlive their process (D332). A live one is this installation's only under
-        // its engine's ownership proof; otherwise it is another node's, and so is the shared
-        // filter that enforces its policy: never adopt either (#260, D340). One proof decides
-        // both.
-        if active_link.is_none() || persisted.is_some() || adopted_kernel.is_some() {
-            node.firewall.adopt()?;
-        }
-        if let Some(link) = adopted_kernel {
-            node.owned = true;
-            node.kernel_owner = kernel_proof.clone();
-            let identity = Device::identity_at(link.ifindex);
-            // A process can stop after marking the interface but before setting its key and
-            // binding its port. Such a link carries no session, whether or not a configuration
-            // from before a reboot is still saved, and no restart could adopt it. Remove that
-            // incomplete owned startup, by the index the proof read, so `up` starts afresh.
-            let incomplete = identity
-                .as_ref()
-                .is_err_and(|error| error.kind() == io::ErrorKind::InvalidData)
-                || identity
-                    .as_ref()
-                    .is_ok_and(|(key, port)| key.0 == [0; 32] || *port == 0);
-            if incomplete {
-                Device::delete_ifindex(link.ifindex)?;
-                node.owned = false;
-                node.kernel_owner = KernelProof::default();
-                node.firewall.remove()?;
-                if !node.enabled {
-                    node.retire_routes()?;
-                }
-                return Ok(node);
-            }
-            let (public_key, mut port) = identity?;
-            port = restore_kernel_listen_port(&node, link.ifindex, port)?;
-            node.identity = Some(Identity {
-                public_key,
-                port,
-                compact_access: true,
-                #[cfg(feature = "mesh-dns")]
-                dns_names: cfg!(target_os = "linux"),
-                // Kernel `WireGuard` rotates its key in place (#285, D166).
-                key_rotation: true,
-                authority_epoch: true,
-                rotation_continuity: true,
-            });
-            // The restored kernel socket's port is what the host input table admits (D386).
-            node.firewall.set_listen_port(Some(port))?;
-            node.client = Some(Client::new()?);
-            if !node.enabled {
-                node.down()?;
-            } else if let Some(config) = state.config.clone() {
-                // Recover public ownership while retained orphan keys still
-                // exist. Prove both durable writes before replay can retire any
-                // peer, route or policy. This republishes only accepted intent.
-                node.routes.extend(Device::peer_routes()?);
-                node.save(Some(&config), true)?;
-                node.apply(config)?;
-            }
-        } else if engine_kind == EngineKind::GotaTun && node.enabled && !foreign_link {
-            restore_gotatun(&mut node, state.config.clone())?;
-        } else if let Some(link) = persisted.filter(|_| !node.enabled) {
-            // A stop inside down left our persisted TUN behind with disabled intent: finish
-            // that down. The filter and routes follow below, as for any disabled node.
-            Device::delete_ifindex(link.ifindex)?;
-        }
-        if !node.owned {
-            node.routes.clear();
-        }
-        if !node.owned && !node.enabled {
-            // A stopped process may already have deleted the link but not the
-            // policy or journal. Disabled intent fences adoption; finish that
-            // cleanup instead of leaving durable ownership behind forever.
-            node.remove_unshared_filter()?;
-            node.retire_routes()?;
-        }
-        Ok(node)
-    }
     /// Remove an adopted mesh filter that no live link depends on.
     ///
     /// Every installation uses the same interface name and filter table, so
@@ -1159,7 +888,7 @@ impl Node {
     /// Decide, changing nothing, which kernel objects host uninstall removes.
     ///
     /// The interface name and marker are shared by infraternal components.
-    /// Match its engine and local public key against this node's durable record
+    /// Match its `GotaTun` marker and local public key against this node's durable record
     /// before uninstall removes the link. Its packet filter is ours when the
     /// state recorded a frontend and no other node's interface is live.
     ///
@@ -1169,30 +898,18 @@ impl Node {
     /// # Errors
     /// Reports unsafe state or a failed kernel or packet-filter query.
     pub fn plan_retirement(path: &std::path::Path) -> io::Result<Retirement> {
-        let (recorded, backend, kernel_proof, gotatun_proof, store) =
-            match crate::node_state::Store::open(path) {
-                Ok((store, state)) => {
-                    let snapshot_key = state.config.and_then(|config| config.local_key);
-                    let recorded = store.recorded_interface()?.or(snapshot_key);
-                    let kernel_proof = kernel_owner_proof(&store, snapshot_key)?;
-                    let gotatun_proof = gotatun_owner_proof(&store, snapshot_key)?;
-                    (
-                        recorded,
-                        state.backend,
-                        kernel_proof,
-                        gotatun_proof,
-                        Some(store),
-                    )
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (
-                    None,
-                    None,
-                    KernelProof::default(),
-                    GotatunProof::default(),
-                    None,
-                ),
-                Err(error) => return Err(error),
-            };
+        let (recorded, backend, gotatun_proof, store) = match crate::node_state::Store::open(path) {
+            Ok((store, state)) => {
+                let snapshot_key = state.config.and_then(|config| config.local_key);
+                let recorded = store.recorded_interface()?.or(snapshot_key);
+                let gotatun_proof = gotatun_owner_proof(&store, snapshot_key)?;
+                (recorded, state.backend, gotatun_proof, Some(store))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (None, None, GotatunProof::default(), None)
+            }
+            Err(error) => return Err(error),
+        };
         let mut left = Vec::new();
         let mut interface_index = None;
         // None: no interface with our name. Some(ours?) otherwise. Ownership of the userspace
@@ -1200,11 +917,7 @@ impl Node {
         let interface = match Device::active_link() {
             Ok(None) => None,
             Ok(Some(link)) => {
-                let owned = match link.engine {
-                    EngineKind::Kernel => proven_kernel_link(&link, &kernel_proof),
-                    EngineKind::GotaTun => proven_gotatun_link(&link, &gotatun_proof),
-                };
-                if owned {
+                if proven_gotatun_link(&link, &gotatun_proof) {
                     interface_index = Some(link.ifindex);
                     Some(true)
                 } else {
@@ -1265,7 +978,7 @@ impl Node {
     pub fn enabled(&self) -> bool {
         self.enabled
     }
-    /// Report an owned kernel identity; policy may still be awaiting the server.
+    /// Report an owned engine identity; policy may still be awaiting the server.
     #[must_use]
     pub fn active(&self) -> bool {
         self.identity.is_some()
@@ -1295,8 +1008,7 @@ impl Node {
         proxy_ingress: infraternal_mesh::proxy_ports::MeshProxyIngress,
         confirmed: bool,
     ) -> io::Result<()> {
-        let policy = if self.engine_kind == EngineKind::GotaTun
-            && self.active()
+        let policy = if self.active()
             && let Some(config) = self.config.as_ref()
         {
             self.gotatun.as_ref().ok_or(io::ErrorKind::NotConnected)?;
@@ -1327,11 +1039,7 @@ impl Node {
     /// Disabled intent is not Off until retained kernel/socket ownership is gone.
     #[must_use]
     pub fn stopping(&self) -> bool {
-        !self.enabled
-            && (self.owned
-                || self.client.is_some()
-                || self.gotatun.is_some()
-                || self.identity.is_some())
+        !self.enabled && (self.owned || self.gotatun.is_some() || self.identity.is_some())
     }
     /// Start only an enabled node; a coordinator reconnect cannot override local down.
     /// # Errors
@@ -1382,7 +1090,6 @@ impl Node {
     ) -> io::Result<()> {
         if snapshot_base.is_none()
             && self.authority_reset == AuthorityResetState::Stable
-            && self.engine_kind == EngineKind::GotaTun
             && let (Some(store), Some(previous)) = (&self.store, &self.config)
         {
             // The access-only path cannot change the route inventory. A topology change
@@ -1398,33 +1105,21 @@ impl Node {
     fn peer_counters(
         &self,
     ) -> io::Result<BTreeMap<crate::policy::model::PublicKey, crate::wireguard::Counters>> {
-        match self.engine_kind {
-            EngineKind::Kernel => Device::counters(),
-            EngineKind::GotaTun => self
-                .gotatun
-                .as_ref()
-                .ok_or(io::ErrorKind::NotConnected)?
-                .counters(),
-        }
+        self.gotatun
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .counters()
     }
 
-    /// Find engine identities that are absent from the validated snapshot. The retained kernel
-    /// device can hold orphaned keys after a crash, so it still needs an authoritative read.
+    /// Find engine identities that are absent from the validated snapshot.
     fn retired_peer_keys(
         &self,
         desired: BTreeSet<crate::policy::model::PublicKey>,
     ) -> io::Result<Vec<crate::policy::model::PublicKey>> {
-        match self.engine_kind {
-            EngineKind::Kernel => Ok(Device::counters()?
-                .into_keys()
-                .filter(|key| !desired.contains(key))
-                .collect()),
-            EngineKind::GotaTun => self
-                .gotatun
-                .as_ref()
-                .ok_or(io::ErrorKind::NotConnected)?
-                .retired_peer_keys(desired),
-        }
+        self.gotatun
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .retired_peer_keys(desired)
     }
 
     /// Read counters from the selected node data plane.
@@ -1436,22 +1131,13 @@ impl Node {
         self.peer_counters()
     }
 
-    /// The engine this node runs, and whether it is the default or the machine's choice (D346).
-    #[must_use]
-    pub fn engine_selection(&self) -> EngineSelection {
-        EngineSelection {
-            engine: self.engine_kind,
-            reason: self.engine_source.reason(),
-        }
-    }
-
     /// Report the optional kernel-only guard that the `GotaTun` node currently has installed.
     #[must_use]
     pub(crate) fn kernel_guard_status(&self) -> Option<&crate::firewall::KernelGuardStatus> {
         self.firewall.kernel_guard_status()
     }
 
-    /// Health of the running `GotaTun` engine; `None` under kernel `WireGuard` or when stopped.
+    /// Health of the running `GotaTun` engine; `None` while it is stopped.
     #[must_use]
     pub fn engine_health(&self) -> Option<crate::gotatun_node::EngineHealth> {
         self.gotatun.as_ref().map(Engine::health)
@@ -1465,22 +1151,10 @@ impl Node {
         &self,
         key: crate::policy::model::PublicKey,
     ) -> io::Result<()> {
-        let peer =
-            self.config()
-                .and_then(|config| {
-                    config.peers.values().find(|policy| {
-                        policy.peer.key == key || policy.peer.previous_key == Some(key)
-                    })
-                })
-                .map(|policy| policy.peer.clone());
-        match self.engine_kind {
-            EngineKind::Kernel => peer.map_or(Ok(()), |peer| restore_kernel_peer(&peer)),
-            EngineKind::GotaTun => self
-                .gotatun
-                .as_ref()
-                .ok_or(io::ErrorKind::NotConnected)?
-                .restore_peer(key),
-        }
+        self.gotatun
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .restore_peer(key)
     }
 
     /// Return a callback that keeps this peer's kernel route on its active path budget.
@@ -1501,8 +1175,7 @@ impl Node {
 
     /// The direct-path probes of the running `GotaTun` engine's `WireGuard` port, and the receiver
     /// of their finished answers (given out once). Hand both to
-    /// `RelayPaths::with_direct_probes`. `None` for the kernel engine, whose socket this
-    /// process does not own, or while no engine runs.
+    /// `RelayPaths::with_direct_probes`. `None` while no engine runs.
     #[cfg(feature = "relay")]
     #[must_use]
     pub fn direct_probes(
@@ -1511,10 +1184,7 @@ impl Node {
         crate::direct_probe::DirectProbes,
         Option<tokio::sync::mpsc::Receiver<crate::direct_probe::Answer>>,
     )> {
-        match self.engine_kind {
-            EngineKind::Kernel => None,
-            EngineKind::GotaTun => self.gotatun.as_ref()?.direct_probes(),
-        }
+        self.gotatun.as_ref()?.direct_probes()
     }
 
     /// This node's mesh key as a relay [`PairSecret`](crate::relay_path::PairSecret): the
@@ -1592,25 +1262,13 @@ impl Node {
         previous.restore(&mut lock_route_state(&self.peer_route_state));
     }
 
-    fn apply_peer_changes(
-        &mut self,
-        config: &Config,
-        changed: &[crate::dataplane::Peer],
-        retired: &[crate::policy::model::PublicKey],
-    ) -> io::Result<()> {
-        match self.engine_kind {
-            EngineKind::Kernel => self
-                .client
-                .as_mut()
-                .ok_or(io::ErrorKind::NotConnected)?
-                .peers(changed, retired),
-            EngineKind::GotaTun => self
-                .gotatun
-                .as_ref()
-                .ok_or(io::ErrorKind::NotConnected)?
-                .apply(config.clone())
-                .map(|_| ()),
-        }
+    /// Hand the engine the complete accepted peer set; `GotaTun` works out what changed itself.
+    fn apply_peer_changes(&self, config: &Config) -> io::Result<()> {
+        self.gotatun
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .apply(config.clone())
+            .map(|_| ())
     }
     /// Retire the recorded routes only after kernel teardown has completed.
     ///
@@ -1633,7 +1291,7 @@ impl Node {
         Ok(())
     }
     /// The key an interrupted Linux rotation left as this node's identity: the candidate once
-    /// commit intent is durable, and the predecessor before. Both Linux engines share the journal.
+    /// commit intent is durable, and the predecessor before.
     fn rotation_key(&self) -> io::Result<Option<(Key, crate::policy::model::PublicKey)>> {
         let Some(store) = self.store.as_ref() else {
             return Ok(None);
@@ -1658,9 +1316,7 @@ impl Node {
             return Ok((Key::from_private_bytes(&bytes)?, public_key));
         }
         let (key, public_key) = Key::generate()?;
-        if self.engine_kind == EngineKind::GotaTun
-            && let Some(store) = &self.store
-        {
+        if let Some(store) = &self.store {
             store.write_private_key(key.private_bytes())?;
         }
         Ok((key, public_key))
@@ -1734,182 +1390,94 @@ impl Node {
             .transpose()?
             .flatten();
         let listen_port = crate::listen_port::from_environment(saved_port)?;
-        if self.engine_kind == EngineKind::GotaTun
-            && let Some(store) = &self.store
-        {
+        if let Some(store) = &self.store {
             recover_gotatun_private_key_from_journal(store)?;
         }
-        // The engine was settled when this node was made: by `Node::restore`, the infraternal
-        // agent's path, which alone reads `INFRATERNAL_MESH_ENGINE`, or by code (#260 J220 P3).
         self.firewall.adopt()?;
         let (key, public_key) = match self.rotation_key()? {
             Some(key) => key,
             None => self.local_key()?,
         };
         if let Some(store) = &self.store {
-            store.record_engine(self.engine_kind)?;
+            store.record_engine()?;
             store.record_interface(&public_key)?;
         }
-        match self.engine_kind {
-            EngineKind::Kernel => {
-                let created = Device::create(public_key)?;
-                self.owned = true;
-                self.kernel_owner = KernelProof::single(public_key);
-                #[cfg(feature = "test-support")]
-                if let Some(hook) = BEFORE_KERNEL_KEY
-                    .lock()
-                    .ok()
-                    .and_then(|mut hook| hook.take())
-                {
-                    hook();
-                }
-                let configure = Device::configure(created, public_key, &key, listen_port.port);
-                let configure = match configure {
-                    Err(error)
-                        if listen_port.allow_fallback
-                            && error.kind() == io::ErrorKind::AddrInUse =>
-                    {
-                        Device::configure(created, public_key, &key, 0)
-                    }
-                    result => result,
-                };
-                if let Err(error) = configure {
-                    // Delete exactly the link this call created: `down` proves links by the
-                    // shared name, which may no longer lead to ours (#260 J242).
-                    let _ = Device::delete_ifindex(created);
-                    let _ = self.down();
-                    return Err(error);
-                }
-                let prepared = (|| {
-                    let (device_key, port) = Device::identity_at(created)?;
-                    if device_key != public_key || port == 0 {
-                        return Err(io::ErrorKind::InvalidData.into());
-                    }
-                    if let Some(store) = &self.store {
-                        let saved = if listen_port.allow_fallback {
-                            port
-                        } else {
-                            crate::listen_port::DEFAULT_PORT
-                        };
-                        store.record_listen_port(saved)?;
-                    }
-                    let client = Client::new()?;
-                    let route_repair = RouteRepairWorker::start(
-                        Arc::clone(&self.peer_route_state),
-                        Arc::clone(&self.underlay_announce),
-                    )?;
-                    self.routes.clear();
-                    self.save(None, true)?;
-                    Ok((port, client, route_repair))
-                })();
-                match prepared {
-                    Ok((port, client, route_repair)) => {
-                        self.enabled = true;
-                        self.client = Some(client);
-                        self.route_repair = Some(route_repair);
-                        let identity = Identity {
-                            public_key,
-                            port,
-                            compact_access: true,
-                            #[cfg(feature = "mesh-dns")]
-                            dns_names: cfg!(target_os = "linux"),
-                            key_rotation: true,
-                            authority_epoch: true,
-                            rotation_continuity: true,
-                        };
-                        self.identity = Some(identity.clone());
-                        // The host input table admits exactly the port this socket bound (D386).
-                        self.firewall.set_listen_port(Some(identity.port))?;
-                        Ok(identity)
-                    }
-                    Err(error) => {
-                        // Delete exactly the link this call created, never by the shared name.
-                        Device::delete_ifindex(created)?;
-                        self.owned = false;
-                        self.kernel_owner = KernelProof::default();
-                        Err(error)
-                    }
-                }
-            }
-            EngineKind::GotaTun => {
-                #[cfg(test)]
-                startup_crash_tests::checkpoint("recorded")?;
-                let adopt = self.persisted_tun_to_adopt(public_key)?;
-                let route_endpoint_updater = self.route_endpoint_updater();
-                let (engine, tun) = Engine::start(
-                    key.gotatun_secret()?,
-                    public_key,
-                    listen_port,
-                    None,
-                    &self.proxy_ingress,
-                    adopt,
-                    route_endpoint_updater,
-                    Arc::clone(&self.underlay_announce),
-                )?;
-                #[cfg(test)]
-                startup_crash_tests::checkpoint("bound")?;
-                let (interface, port, thp_disabled, offloads_enabled) = engine.info();
-                if interface != crate::wireguard::INTERFACE
-                    || port == 0
-                    || !thp_disabled
-                    || !offloads_enabled
-                {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                if let Some(store) = &self.store {
-                    let saved = if listen_port.allow_fallback {
-                        port
-                    } else {
-                        crate::listen_port::DEFAULT_PORT
-                    };
-                    store.record_listen_port(saved)?;
-                }
-                #[cfg(test)]
-                startup_crash_tests::checkpoint("port-recorded")?;
-                let route_repair = RouteRepairWorker::start(
-                    Arc::clone(&self.peer_route_state),
-                    Arc::clone(&self.underlay_announce),
-                )?;
-                #[cfg(test)]
-                startup_crash_tests::checkpoint("route-listening")?;
-                self.save(self.config.as_ref(), true)?;
-                #[cfg(test)]
-                startup_crash_tests::checkpoint("saved")?;
-                // Commit point (D332): the interface outlives this process only from here, when
-                // the saved state holds both the enabled choice and the proof that lets the next
-                // start take the link back. Every earlier stop or error drops the last queue
-                // descriptor and the kernel removes the link, so no start leaves one behind that
-                // the next start has to refuse. A node without a store can never prove a link,
-                // so its link stays transient. An adopted link is already persistent.
-                if self.store.is_some() && adopt.is_none() {
-                    tun.persist()?;
-                }
-                #[cfg(test)]
-                startup_crash_tests::checkpoint("persisted")?;
-                self.owned = true;
-                self.gotatun = Some(engine);
-                self.enabled = true;
-                self.route_repair = Some(route_repair);
-                let identity = Identity {
-                    public_key,
-                    port,
-                    compact_access: true,
-                    #[cfg(feature = "mesh-dns")]
-                    dns_names: cfg!(target_os = "linux"),
-                    // Linux GotaTun has durable live key rotation (#367); authority epochs stay
-                    // available on the authenticated, enrollment-bound channel (#382, D166, D352).
-                    key_rotation: true,
-                    authority_epoch: true,
-                    rotation_continuity: true,
-                };
-                self.identity = Some(identity.clone());
-                // The host input table admits exactly the port this socket bound (D386).
-                self.firewall.set_listen_port(Some(identity.port))?;
-                #[cfg(test)]
-                startup_crash_tests::checkpoint("listening")?;
-                Ok(identity)
-            }
+        #[cfg(test)]
+        startup_crash_tests::checkpoint("recorded")?;
+        let adopt = self.persisted_tun_to_adopt(public_key)?;
+        let route_endpoint_updater = self.route_endpoint_updater();
+        let (engine, tun) = Engine::start(
+            key.gotatun_secret()?,
+            public_key,
+            listen_port,
+            None,
+            &self.proxy_ingress,
+            adopt,
+            route_endpoint_updater,
+            Arc::clone(&self.underlay_announce),
+        )?;
+        #[cfg(test)]
+        startup_crash_tests::checkpoint("bound")?;
+        let (interface, port, thp_disabled, offloads_enabled) = engine.info();
+        if interface != crate::wireguard::INTERFACE
+            || port == 0
+            || !thp_disabled
+            || !offloads_enabled
+        {
+            return Err(io::ErrorKind::InvalidData.into());
         }
+        if let Some(store) = &self.store {
+            let saved = if listen_port.allow_fallback {
+                port
+            } else {
+                crate::listen_port::DEFAULT_PORT
+            };
+            store.record_listen_port(saved)?;
+        }
+        #[cfg(test)]
+        startup_crash_tests::checkpoint("port-recorded")?;
+        let route_repair = RouteRepairWorker::start(
+            Arc::clone(&self.peer_route_state),
+            Arc::clone(&self.underlay_announce),
+        )?;
+        #[cfg(test)]
+        startup_crash_tests::checkpoint("route-listening")?;
+        self.save(self.config.as_ref(), true)?;
+        #[cfg(test)]
+        startup_crash_tests::checkpoint("saved")?;
+        // Commit point (D332): the interface outlives this process only from here, when
+        // the saved state holds both the enabled choice and the proof that lets the next
+        // start take the link back. Every earlier stop or error drops the last queue
+        // descriptor and the kernel removes the link, so no start leaves one behind that
+        // the next start has to refuse. A node without a store can never prove a link,
+        // so its link stays transient. An adopted link is already persistent.
+        if self.store.is_some() && adopt.is_none() {
+            tun.persist()?;
+        }
+        #[cfg(test)]
+        startup_crash_tests::checkpoint("persisted")?;
+        self.owned = true;
+        self.gotatun = Some(engine);
+        self.enabled = true;
+        self.route_repair = Some(route_repair);
+        let identity = Identity {
+            public_key,
+            port,
+            compact_access: true,
+            #[cfg(feature = "mesh-dns")]
+            dns_names: cfg!(target_os = "linux"),
+            // Linux GotaTun has durable live key rotation (#367); authority epochs stay
+            // available on the authenticated, enrollment-bound channel (#382, D166, D352).
+            key_rotation: true,
+            authority_epoch: true,
+            rotation_continuity: true,
+        };
+        self.identity = Some(identity.clone());
+        // The host input table admits exactly the port this socket bound (D386).
+        self.firewall.set_listen_port(Some(identity.port))?;
+        #[cfg(test)]
+        startup_crash_tests::checkpoint("listening")?;
+        Ok(identity)
     }
     /// The proven Linux link every rotation step addresses by its index (#285, #367).
     fn rotation_link(&self) -> io::Result<crate::wireguard::ActiveLink> {
@@ -1917,34 +1485,18 @@ impl Node {
             return Err(io::ErrorKind::NotConnected.into());
         }
         let link = Device::active_link()?.ok_or(io::ErrorKind::NotConnected)?;
-        if link.engine != self.engine_kind || link.owner.is_none() {
+        if link.owner.is_none() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let proven = match self.engine_kind {
-            EngineKind::Kernel => proven_kernel_link(&link, &self.kernel_owner),
-            EngineKind::GotaTun => {
-                let store = self.store.as_ref().ok_or(io::ErrorKind::NotConnected)?;
-                let proof = gotatun_owner_proof(
-                    store,
-                    self.config.as_ref().and_then(|config| config.local_key),
-                )?;
-                proven_gotatun_link(&link, &proof)
-            }
-        };
-        if !proven {
+        let store = self.store.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+        let proof = gotatun_owner_proof(
+            store,
+            self.config.as_ref().and_then(|config| config.local_key),
+        )?;
+        if !proven_gotatun_link(&link, &proof) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(link)
-    }
-
-    /// Return this node's proven kernel link for owner-only changes such as MTU updates.
-    /// # Errors
-    /// Refuses non-kernel engines, inactive links, and links whose owner marker changed.
-    fn owned_kernel_link(&self) -> io::Result<crate::wireguard::ActiveLink> {
-        if self.engine_kind != EngineKind::Kernel {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
-        self.rotation_link()
     }
 
     /// Return this node's live `GotaTun` link after validating its owner proof.
@@ -1952,11 +1504,8 @@ impl Node {
     /// Restored nodes prove the marker with durable state. A fresh in-memory node
     /// proves it against the key and engine handle it created in this process.
     /// # Errors
-    /// Refuses non-`GotaTun` engines, inactive links, and links whose owner proof changed.
+    /// Refuses inactive links and links whose owner proof changed.
     fn owned_gotatun_link(&self) -> io::Result<crate::wireguard::ActiveLink> {
-        if self.engine_kind != EngineKind::GotaTun {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
         if self.store.is_none() {
             if !self.owned || self.gotatun.is_none() {
                 return Err(io::ErrorKind::NotConnected.into());
@@ -1967,7 +1516,7 @@ impl Node {
                 .as_ref()
                 .ok_or(io::ErrorKind::NotConnected)?
                 .public_key;
-            if link.engine != EngineKind::GotaTun || link.owner != Some(owner) {
+            if link.owner != Some(owner) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             return Ok(link);
@@ -1976,10 +1525,10 @@ impl Node {
     }
 
     /// Whether this node runs `GotaTun` with its second UDP socket on (#260, J1211), so peers may
-    /// send it marked small datagrams. The kernel engine has no second socket and never says so.
+    /// send it marked small datagrams.
     #[must_use]
     pub fn side_socket(&self) -> bool {
-        self.engine_kind == EngineKind::GotaTun && crate::side_socket::enabled()
+        crate::side_socket::enabled()
     }
 
     /// Whether the node runs IPv4-only because the mesh link has IPv6 off (#578, J1142).
@@ -2021,41 +1570,29 @@ impl Node {
     /// # Errors
     /// Refuses a changed interface index or reports a link update failure.
     fn set_mesh_mtu(&self, ifindex: u32, mtu: u16) -> io::Result<()> {
-        match self.engine_kind {
-            EngineKind::Kernel => Device::set_mtu(ifindex, mtu),
-            EngineKind::GotaTun => {
-                if self.owned_gotatun_link()?.ifindex != ifindex {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                self.gotatun
-                    .as_ref()
-                    .ok_or(io::ErrorKind::NotConnected)?
-                    .set_mtu(mtu)
-            }
-        }
-    }
-
-    /// Read the identity the selected live engine currently presents for a proven link.
-    /// Kernel `WireGuard` reports it by ifindex; `GotaTun` keeps the accepted live identity in memory.
-    fn rotation_public_key(
-        &self,
-        link: &crate::wireguard::ActiveLink,
-    ) -> io::Result<crate::policy::model::PublicKey> {
-        if link.engine != self.engine_kind {
+        if self.owned_gotatun_link()?.ifindex != ifindex {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        match self.engine_kind {
-            EngineKind::Kernel => Ok(Device::identity_at(link.ifindex)?.0),
-            EngineKind::GotaTun => self
-                .identity
-                .as_ref()
-                .map(|identity| identity.public_key)
-                .ok_or(io::ErrorKind::NotConnected.into()),
-        }
+        self.gotatun
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .set_mtu(mtu)
+    }
+
+    /// Read the identity the live engine currently presents for a proven link. `GotaTun` keeps
+    /// the accepted live identity in memory; the link only has to be the proven one.
+    fn rotation_public_key(
+        &self,
+        _link: &crate::wireguard::ActiveLink,
+    ) -> io::Result<crate::policy::model::PublicKey> {
+        self.identity
+            .as_ref()
+            .map(|identity| identity.public_key)
+            .ok_or(io::ErrorKind::NotConnected.into())
     }
 
     /// Prepare a local Linux identity without changing the live interface.
-    /// Both engines persist the predecessor and candidate before returning the candidate key.
+    /// The predecessor and candidate are persisted before the candidate key is returned.
     /// # Errors
     /// Refuses an inactive or unproven node, invalid request, unsafe state, conflicting operation
     /// or failed durable write.
@@ -2115,18 +1652,12 @@ impl Node {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
         }
-        let previous = match self.engine_kind {
-            EngineKind::Kernel => *Device::private_key_at(link.ifindex)?,
-            EngineKind::GotaTun => {
-                let bytes = store
-                    .read_private_key()?
-                    .ok_or(io::ErrorKind::InvalidData)?;
-                bytes
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| io::ErrorKind::InvalidData)?
-            }
-        };
+        let previous: [u8; 32] = store
+            .read_private_key()?
+            .ok_or(io::ErrorKind::InvalidData)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| io::ErrorKind::InvalidData)?;
         let previous = zeroize::Zeroizing::new(previous);
         let (_, previous_public) = Key::from_private(&previous[..])?;
         if previous_public != identity.public_key || link.owner != Some(previous_public) {
@@ -2146,16 +1677,14 @@ impl Node {
         };
         store.save_rotation_secret(&state)?;
         #[cfg(test)]
-        if self.engine_kind == EngineKind::GotaTun {
-            rotation_tests::crash_checkpoint("rotation_prepared");
-        }
+        rotation_tests::crash_checkpoint("rotation_prepared");
         Ok(candidate_public)
     }
 
     /// Settle an open journal whose operation the coordinator has ended, by its active engine key.
     ///
-    /// The journal also records which key this node holds: restart takes that key from it for both
-    /// Linux engines, so settlement rewrites the journal instead of deleting it (J262).
+    /// The journal also records which key this node holds: restart takes that key from it, so
+    /// settlement rewrites the journal instead of deleting it (J262).
     /// - The link holds the candidate (commit was requested and the key was sent): finish the
     ///   local commit steps a stop may have left (marker, recorded key, identity), then complete
     ///   the journal, which clears predecessor private bytes and keeps its public key. The candidate
@@ -2185,14 +1714,10 @@ impl Node {
                 _ => return Err(io::ErrorKind::InvalidData.into()),
             }
             // The marker now names the candidate while the journal still holds both keys with commit
-            // intent. Keep both kernel keys in the proof until completion is durable, and leave the
-            // presented identity unchanged until the same point, so a failed save is retryable (J284 P3-b).
+            // intent. Leave the presented identity unchanged until completion is durable, so a
+            // failed save is retryable (J284 P3-b).
             store.record_interface(&candidate_public)?;
-            if self.engine_kind == EngineKind::GotaTun {
-                store.replace_private_key(&existing.candidate)?;
-            } else {
-                self.kernel_owner = KernelProof(vec![previous_public, candidate_public]);
-            }
+            store.replace_private_key(&existing.candidate)?;
             #[cfg(feature = "test-support")]
             if let Some(hook) = BEFORE_SETTLE_SAVE
                 .lock()
@@ -2202,9 +1727,6 @@ impl Node {
                 hook();
             }
             store.complete_rotation_secret(&existing.operation_id, existing.sequence)?;
-            if self.engine_kind == EngineKind::Kernel {
-                self.kernel_owner = KernelProof::single(candidate_public);
-            }
             self.identity
                 .as_mut()
                 .ok_or(io::ErrorKind::NotConnected)?
@@ -2228,18 +1750,14 @@ impl Node {
             commit_requested: true,
             completed: true,
         })?;
-        if self.engine_kind == EngineKind::Kernel {
-            self.kernel_owner = KernelProof::single(previous_public);
-        }
         Ok(())
     }
 
     /// Switch our proven Linux link to the prepared candidate; retry is safe after an abrupt stop.
     ///
-    /// Order (#285): durable commit intent, then the key, sent by index after the owner marker is
-    /// re-verified (`Device::configure`), then the marker moved to the candidate
-    /// (`Device::remark`, again re-verified first), then the recorded key and `GotaTun` key file.
-    /// Each step finds the previous ones done on a retry, and the engine-specific owner proof
+    /// Order (#285): durable commit intent, then the engine's live key, then the marker moved to
+    /// the candidate (`Device::remark`, re-verified first by index), then the recorded key and the
+    /// `GotaTun` key file. Each step finds the previous ones done on a retry, and the owner proof
     /// authorizes the predecessor and candidate only for the open journal.
     /// # Errors
     /// Refuses a stale operation, an altered local key or a failed durable/engine update.
@@ -2265,13 +1783,11 @@ impl Node {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             store.record_interface(&candidate_public)?;
-            if self.engine_kind == EngineKind::GotaTun {
-                let private = store
-                    .read_private_key()?
-                    .ok_or(io::ErrorKind::InvalidData)?;
-                if crate::gotatun_node::secret_from_bytes(&private)?.1 != candidate_public {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
+            let private = store
+                .read_private_key()?
+                .ok_or(io::ErrorKind::InvalidData)?;
+            if crate::gotatun_node::secret_from_bytes(&private)?.1 != candidate_public {
+                return Err(io::ErrorKind::InvalidData.into());
             }
             return Ok(identity.clone());
         }
@@ -2281,49 +1797,30 @@ impl Node {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             if !state.commit_requested {
-                // Mark the operation before either engine changes its live key. A restart now
+                // Mark the operation before the engine changes its live key. A restart now
                 // selects the candidate and the authenticated server can reconcile it.
                 state.commit_requested = true;
                 store.save_rotation_secret(&state)?;
                 #[cfg(test)]
-                if self.engine_kind == EngineKind::GotaTun {
-                    rotation_tests::crash_checkpoint("rotation_commit_requested");
-                }
+                rotation_tests::crash_checkpoint("rotation_commit_requested");
             }
-            match self.engine_kind {
-                EngineKind::Kernel => {
-                    let port = self
-                        .identity
-                        .as_ref()
-                        .ok_or(io::ErrorKind::NotConnected)?
-                        .port;
-                    // The marker still names the predecessor; `configure` re-verifies it by index.
-                    Device::configure(link.ifindex, previous_public, &candidate, port)?;
-                }
-                EngineKind::GotaTun => {
-                    self.gotatun
-                        .as_ref()
-                        .ok_or(io::ErrorKind::NotConnected)?
-                        .set_private_key(candidate.gotatun_secret()?)?;
-                }
-            }
+            self.gotatun
+                .as_ref()
+                .ok_or(io::ErrorKind::NotConnected)?
+                .set_private_key(candidate.gotatun_secret()?)?;
             self.identity
                 .as_mut()
                 .ok_or(io::ErrorKind::NotConnected)?
                 .public_key = candidate_public;
             #[cfg(test)]
-            if self.engine_kind == EngineKind::GotaTun {
-                rotation_tests::crash_checkpoint("rotation_device_key_changed");
-            }
+            rotation_tests::crash_checkpoint("rotation_device_key_changed");
         } else if current_public != candidate_public {
             return Err(io::ErrorKind::InvalidData.into());
         } else if !state.commit_requested {
             state.commit_requested = true;
             store.save_rotation_secret(&state)?;
             #[cfg(test)]
-            if self.engine_kind == EngineKind::GotaTun {
-                rotation_tests::crash_checkpoint("rotation_commit_requested");
-            }
+            rotation_tests::crash_checkpoint("rotation_commit_requested");
         }
         self.identity
             .as_mut()
@@ -2331,7 +1828,7 @@ impl Node {
             .public_key = candidate_public;
         // Re-read the marker after the live key switch. A candidate marker is an idempotent retry.
         let live_link = Device::active_link()?
-            .filter(|active| active.ifindex == link.ifindex && active.engine == self.engine_kind)
+            .filter(|active| active.ifindex == link.ifindex)
             .ok_or(io::ErrorKind::InvalidData)?;
         match live_link.owner {
             Some(owner) if owner == previous_public => {
@@ -2341,31 +1838,19 @@ impl Node {
             _ => return Err(io::ErrorKind::InvalidData.into()),
         }
         #[cfg(test)]
-        if self.engine_kind == EngineKind::GotaTun {
-            rotation_tests::crash_checkpoint("rotation_owner_marker_changed");
-        }
+        rotation_tests::crash_checkpoint("rotation_owner_marker_changed");
         // Keep uninstall ownership aligned only after the engine accepted the candidate key and
         // the marker names it. GotaTun's private key file is replaced atomically and synced.
         store.record_interface(&candidate_public)?;
         #[cfg(test)]
-        if self.engine_kind == EngineKind::GotaTun {
-            rotation_tests::crash_checkpoint("rotation_interface_recorded");
-        }
-        if self.engine_kind == EngineKind::GotaTun {
-            store.replace_private_key(candidate.private_bytes())?;
-        } else {
-            self.kernel_owner = KernelProof::single(candidate_public);
-        }
+        rotation_tests::crash_checkpoint("rotation_interface_recorded");
+        store.replace_private_key(candidate.private_bytes())?;
         #[cfg(test)]
-        if self.engine_kind == EngineKind::GotaTun {
-            rotation_tests::crash_checkpoint("rotation_private_key_saved");
-        }
-        if self.engine_kind == EngineKind::GotaTun {
-            self.gotatun
-                .as_ref()
-                .ok_or(io::ErrorKind::NotConnected)?
-                .set_owner(candidate_public)?;
-        }
+        rotation_tests::crash_checkpoint("rotation_private_key_saved");
+        self.gotatun
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .set_owner(candidate_public)?;
         // A rotation deliberately changes ownership; replace the worker with a fresh proof.
         self.route_repair.take();
         self.ensure_route_repair()?;
@@ -2396,21 +1881,17 @@ impl Node {
         if !state.completed && !state.commit_requested {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        if self.engine_kind == EngineKind::GotaTun {
-            let private = store
-                .read_private_key()?
-                .ok_or(io::ErrorKind::InvalidData)?;
-            if crate::gotatun_node::secret_from_bytes(&private)?.1 != candidate
-                || store.recorded_interface()? != Some(candidate)
-            {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
+        let private = store
+            .read_private_key()?
+            .ok_or(io::ErrorKind::InvalidData)?;
+        if crate::gotatun_node::secret_from_bytes(&private)?.1 != candidate
+            || store.recorded_interface()? != Some(candidate)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
         }
         store.complete_rotation_secret(operation_id, sequence)?;
         #[cfg(test)]
-        if self.engine_kind == EngineKind::GotaTun {
-            rotation_tests::crash_checkpoint("rotation_finished");
-        }
+        rotation_tests::crash_checkpoint("rotation_finished");
         Ok(())
     }
 
@@ -2481,7 +1962,7 @@ impl Node {
         }
         self.route_repair.take();
         let mut foreign_live_link = false;
-        if !self.owned && self.engine_kind == EngineKind::GotaTun {
+        if !self.owned {
             // A restore that failed after the TUN was proven ours never marked it owned, yet the
             // TUN outlives the process (D332). Down still removes it, under the same proof.
             if let (Some(store), Ok(Some(link))) = (&self.store, Device::active_link())
@@ -2497,37 +1978,22 @@ impl Node {
             }
         }
         if self.owned {
+            // Anything but a marked TUN under the shared name is refused (`AlreadyExists`).
             match Device::active_link()? {
-                Some(active) if active.engine == self.engine_kind => {
-                    if active.engine == EngineKind::Kernel {
-                        if proven_kernel_link(&active, &self.kernel_owner) {
-                            // Retire peers before the link deletion removes all routes.
-                            if let Some(client) = &mut self.client {
-                                client.clear_peers()?;
-                            } else {
-                                Client::new()?.clear_peers()?;
-                            }
-                            Device::delete_ifindex(active.ifindex)?;
-                        } else {
-                            // Another installation replaced this fixed-name link (D340): its
-                            // peers, routes and the shared firewall are its own.
-                            foreign_live_link = true;
-                        }
+                Some(active) => {
+                    let owns_link = self
+                        .identity
+                        .as_ref()
+                        .is_some_and(|identity| active.owner == Some(identity.public_key));
+                    if let Some(mut engine) = self.gotatun.take() {
+                        engine.stop()?;
+                    }
+                    if owns_link {
+                        Device::delete_ifindex(active.ifindex)?;
                     } else {
-                        let owns_link = self
-                            .identity
-                            .as_ref()
-                            .is_some_and(|identity| active.owner == Some(identity.public_key));
-                        if let Some(mut engine) = self.gotatun.take() {
-                            engine.stop()?;
-                        }
-                        if owns_link {
-                            Device::delete_ifindex(active.ifindex)?;
-                        } else {
-                            // Another installation replaced this fixed-name TUN. Stop only our
-                            // stale worker; its link, routes and shared firewall belong to it.
-                            foreign_live_link = true;
-                        }
+                        // Another installation replaced this fixed-name TUN. Stop only our
+                        // stale worker; its link, routes and shared firewall belong to it.
+                        foreign_live_link = true;
                     }
                 }
                 None => {
@@ -2535,10 +2001,8 @@ impl Node {
                         engine.stop()?;
                     }
                 }
-                Some(_) => return Err(io::ErrorKind::AlreadyExists.into()),
             }
             self.owned = false;
-            self.kernel_owner = KernelProof::default();
         }
         #[cfg(feature = "test-support")]
         if let Some(hook) = BEFORE_SHARED_FILTER_DECISION
@@ -2557,12 +2021,10 @@ impl Node {
             self.remove_unshared_filter()?;
         }
         self.retire_routes()?;
-        // A fresh firewall keeps this node's engine mode: a `GotaTun` node that comes up again
-        // in this process must stay on the optional guard, not switch to the full kernel policy,
-        // which needs nft or iptables-nft (D384).
-        self.firewall = Firewall::for_node(None, self.engine_kind);
+        // A fresh firewall stays on the optional guard: a node that comes up again in this
+        // process must not switch to the full kernel policy, which needs nft or iptables-nft (D384).
+        self.firewall = Firewall::for_node(None);
         self.proxy_ingress = infraternal_mesh::proxy_ports::MeshProxyIngress::default();
-        self.client = None;
         self.gotatun = None;
         self.identity = None;
         self.config = None;
@@ -2640,18 +2102,12 @@ impl Node {
 
     /// Bring routes and forwarding in line with the applied snapshot (D197 M3).
     ///
-    /// Idempotent, and never fails the snapshot: problems are kept for `mesh routes`. Only the
-    /// `GotaTun` engine takes subnet routes; any other state (kernel engine, no snapshot, mesh
-    /// off) stops serving and leaves no route behind.
+    /// Idempotent, and never fails the snapshot: problems are kept for `mesh routes`. Any state
+    /// without a running engine and an applied snapshot (no snapshot, mesh off) stops serving
+    /// and leaves no route behind.
     fn reconcile_subnet_routes(&mut self) {
         let config = match &self.config {
-            Some(config)
-                if self.enabled
-                    && self.gotatun.is_some()
-                    && self.engine_kind == EngineKind::GotaTun =>
-            {
-                config.clone()
-            }
+            Some(config) if self.enabled && self.gotatun.is_some() => config.clone(),
             _ => {
                 self.stop_subnet_routes();
                 return;
@@ -2877,10 +2333,7 @@ impl Node {
     /// # Errors
     /// Reports a link or route-netlink failure; the caller then runs the full replacement.
     fn refresh_unchanged_mesh_mtus(&self, config: &Config) -> io::Result<()> {
-        let link = match self.engine_kind {
-            EngineKind::Kernel => self.owned_kernel_link()?,
-            EngineKind::GotaTun => self.owned_gotatun_link()?,
-        };
+        let link = self.owned_gotatun_link()?;
         let target = crate::mesh_mtu::for_config(Some(config));
         self.set_mesh_mtu(link.ifindex, Device::mtu(link.ifindex)?.max(target))?;
         let peers: Vec<_> = config
@@ -2899,22 +2352,13 @@ impl Node {
     /// Check that the live data plane contains exactly the keys in a same-content snapshot.
     ///
     /// `GotaTun` omits peers with no network access so their configured endpoints cannot receive
-    /// unsolicited handshakes. The kernel engine retains its complete peer inventory.
+    /// unsolicited handshakes.
     fn runtime_peer_inventory_matches(&self, config: &Config) -> bool {
         let Ok(counters) = self.peer_counters() else {
             return false;
         };
         let installed: std::collections::BTreeSet<_> = counters.keys().copied().collect();
-        let desired = match self.engine_kind {
-            EngineKind::GotaTun => crate::gotatun_node::peer_keys_with_network_access(config),
-            EngineKind::Kernel => config
-                .peers
-                .values()
-                .flat_map(|peer| [Some(peer.peer.key), peer.peer.previous_key])
-                .flatten()
-                .collect(),
-        };
-        installed == desired
+        installed == crate::gotatun_node::peer_keys_with_network_access(config)
     }
 
     /// Persist the deny state and retire a superseded journal without touching live peers.
@@ -3087,49 +2531,34 @@ impl Node {
             self.dns_resolver = None;
         }
         let mut first_error = None;
-        match self.engine_kind {
-            EngineKind::Kernel => match Device::active_link() {
-                Ok(Some(link)) if proven_kernel_link(&link, &self.kernel_owner) => {
-                    if let Err(error) = Device::delete_ifindex(link.ifindex) {
-                        first_error = Some(error);
-                    }
-                }
-                Ok(None) => {}
-                Ok(Some(_)) => first_error = Some(io::ErrorKind::AlreadyExists.into()),
-                Err(error) => first_error = Some(error),
-            },
-            EngineKind::GotaTun => {
-                if let Some(mut engine) = self.gotatun.take()
-                    && let Err(error) = engine.stop()
-                {
-                    first_error = Some(error);
-                }
-                let snapshot_key = self.config.as_ref().and_then(|config| config.local_key);
-                let proof = self
-                    .store
+        if let Some(mut engine) = self.gotatun.take()
+            && let Err(error) = engine.stop()
+        {
+            first_error = Some(error);
+        }
+        let snapshot_key = self.config.as_ref().and_then(|config| config.local_key);
+        let proof = self
+            .store
+            .as_ref()
+            .map(|store| gotatun_owner_proof(store, snapshot_key))
+            .transpose();
+        match proof.and_then(|proof| match Device::active_link()? {
+            Some(link)
+                if proof
                     .as_ref()
-                    .map(|store| gotatun_owner_proof(store, snapshot_key))
-                    .transpose();
-                match proof.and_then(|proof| match Device::active_link()? {
-                    Some(link)
-                        if proof
-                            .as_ref()
-                            .is_some_and(|proof| proven_gotatun_link(&link, proof)) =>
-                    {
-                        Device::delete_ifindex(link.ifindex)?;
-                        Ok(())
-                    }
-                    Some(_) => Err(io::ErrorKind::AlreadyExists.into()),
-                    None => Ok(()),
-                }) {
-                    Ok(()) => {}
-                    Err(error) => {
-                        first_error.get_or_insert(error);
-                    }
-                }
+                    .is_some_and(|proof| proven_gotatun_link(&link, proof)) =>
+            {
+                Device::delete_ifindex(link.ifindex)?;
+                Ok(())
+            }
+            Some(_) => Err(io::ErrorKind::AlreadyExists.into()),
+            None => Ok(()),
+        }) {
+            Ok(()) => {}
+            Err(error) => {
+                first_error.get_or_insert(error);
             }
         }
-        self.client = None;
         self.gotatun = None;
         if let Err(error) = Device::routes(&[], false) {
             first_error.get_or_insert(error);
@@ -3143,12 +2572,11 @@ impl Node {
         if let Err(error) = self.remove_unshared_filter() {
             first_error.get_or_insert(error);
         }
-        // Keep the engine's firewall mode for the next `up`, as `down` does (D384).
-        self.firewall = Firewall::for_node(None, self.engine_kind);
+        // Keep the optional-guard firewall for the next `up`, as `down` does (D384).
+        self.firewall = Firewall::for_node(None);
         self.proxy_ingress = infraternal_mesh::proxy_ports::MeshProxyIngress::default();
         self.identity = None;
         self.owned = false;
-        self.kernel_owner = KernelProof::default();
         self.connection_cleanup_pending = false;
         first_error.map_or(Ok(()), Err)
     }
@@ -3168,7 +2596,7 @@ impl Node {
             })
         {
             // Only an authenticated full coordinator snapshot, bound to our
-            // enabled kernel key at a newer revision, can authorize replacement.
+            // enabled engine key at a newer revision, can authorize replacement.
             // Unbound snapshots and deltas retain the accepted identity fence.
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -3360,12 +2788,7 @@ impl Node {
                     .chain(config.peers.values().map(|peer| peer.peer.addresses))
                     .collect();
                 Device::check_routes(&proposed)?;
-                if self.engine_kind == EngineKind::GotaTun {
-                    crate::gotatun_node::Engine::prepare_policy(
-                        &config,
-                        self.proxy_ingress.clone(),
-                    )?;
-                }
+                crate::gotatun_node::Engine::prepare_policy(&config, self.proxy_ingress.clone())?;
                 Ok::<_, io::Error>(())
             })();
             if let Err(error) = validation {
@@ -3577,16 +3000,13 @@ impl Node {
         #[cfg(feature = "cutoff-measure")]
         let validation = crate::cutoff_measure::Stage::new(config.node, config.version, "validate");
         let desired_keys = self.validate_snapshot(&config)?;
-        let mut packet_policy = if self.engine_kind == EngineKind::GotaTun {
-            self.gotatun
-                .as_ref()
-                .map(|_| {
-                    crate::gotatun_node::Engine::prepare_policy(&config, self.proxy_ingress.clone())
-                })
-                .transpose()?
-        } else {
-            None
-        };
+        let mut packet_policy = self
+            .gotatun
+            .as_ref()
+            .map(|_| {
+                crate::gotatun_node::Engine::prepare_policy(&config, self.proxy_ingress.clone())
+            })
+            .transpose()?;
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
         if self.config.is_some() {
             self.ensure_dns_resolver(config.addresses.ipv4)?;
@@ -3602,8 +3022,7 @@ impl Node {
             // could still list one, so this apply writes every route (#260 J1240).
             lock_route_state(&self.peer_route_state).forget_written();
         }
-        let route_delta_allowed = self.engine_kind == EngineKind::GotaTun
-            && self.authority_reset == AuthorityResetState::Stable
+        let route_delta_allowed = self.authority_reset == AuthorityResetState::Stable
             && snapshot_base.is_none()
             && !force_reconcile
             && !ipv6_back;
@@ -3630,10 +3049,7 @@ impl Node {
                     })
                 });
             if endpoints_only {
-                let mesh_link = match self.engine_kind {
-                    EngineKind::Kernel => self.owned_kernel_link()?,
-                    EngineKind::GotaTun => self.owned_gotatun_link()?,
-                };
+                let mesh_link = self.owned_gotatun_link()?;
                 let mesh_mtu = (
                     mesh_link.ifindex,
                     Device::mtu(mesh_link.ifindex)?,
@@ -3653,19 +3069,11 @@ impl Node {
                         ));
                     }
                 }
-                match self.engine_kind {
-                    EngineKind::Kernel => {
-                        self.client.as_ref().ok_or(io::ErrorKind::NotConnected)?;
-                    }
-                    EngineKind::GotaTun => {
-                        self.gotatun.as_ref().ok_or(io::ErrorKind::NotConnected)?;
-                    }
-                }
+                self.gotatun.as_ref().ok_or(io::ErrorKind::NotConnected)?;
                 // Persist intent before installing endpoints. Restore replays it
-                // if the process stops between the save and kernel installation.
+                // if the process stops between the save and engine installation.
                 let saved = self.save_applied_revision(&config, snapshot_base, false);
-                if self.engine_kind == EngineKind::GotaTun
-                    && snapshot_base.is_none()
+                if snapshot_base.is_none()
                     && saved
                         .as_ref()
                         .is_err_and(|error| error.kind() == io::ErrorKind::InvalidData)
@@ -3687,20 +3095,10 @@ impl Node {
                 };
                 let mut previous_route_overrides = None;
                 let installed: io::Result<()> = (|| {
-                    match self.engine_kind {
-                        EngineKind::Kernel => {
-                            let client = self.client.as_mut().ok_or(io::ErrorKind::NotConnected)?;
-                            updates.iter().try_for_each(|(previous, endpoint)| {
-                                client.endpoint(previous.key, *endpoint)
-                            })?;
-                        }
-                        EngineKind::GotaTun => {
-                            self.gotatun
-                                .as_ref()
-                                .ok_or(io::ErrorKind::NotConnected)?
-                                .apply(config.clone())?;
-                        }
-                    }
+                    self.gotatun
+                        .as_ref()
+                        .ok_or(io::ErrorKind::NotConnected)?
+                        .apply(config.clone())?;
                     previous_route_overrides = Some(Self::refresh_revision_routes(
                         &self.peer_route_state,
                         &config,
@@ -3715,27 +3113,10 @@ impl Node {
                     if let Some(previous) = previous_route_overrides {
                         self.restore_peer_route_state(previous);
                     }
-                    match self.engine_kind {
-                        EngineKind::Kernel => {
-                            let client = self.client.as_mut().ok_or(io::ErrorKind::NotConnected)?;
-                            for (previous, _) in &updates {
-                                if let Some(endpoint) = previous.endpoint {
-                                    client.endpoint(previous.key, endpoint)?;
-                                } else {
-                                    // Omitting the endpoint attribute cannot clear one.
-                                    // Recreate only this peer to restore the saved absence.
-                                    client
-                                        .peers(std::slice::from_ref(*previous), &[previous.key])?;
-                                }
-                            }
-                        }
-                        EngineKind::GotaTun => {
-                            self.gotatun
-                                .as_ref()
-                                .ok_or(io::ErrorKind::NotConnected)?
-                                .apply(old.clone())?;
-                        }
-                    }
+                    self.gotatun
+                        .as_ref()
+                        .ok_or(io::ErrorKind::NotConnected)?
+                        .apply(old.clone())?;
                     let restore: Vec<_> = old
                         .peers
                         .values()
@@ -3748,7 +3129,7 @@ impl Node {
                     )?;
                     // Keep the newer durable desired endpoints for recovery.
                     // No revision is acknowledged on failure; the server may
-                    // retry it after this kernel-only rollback. Publishing old
+                    // retry it after this runtime-only rollback. Publishing old
                     // intent here would violate the durable revision fence.
                     return Err(error);
                 }
@@ -3820,27 +3201,25 @@ impl Node {
                 return Err(error);
             }
             // `GotaTun` installs only peers with network access (gotatun_node.rs), so a grant or
-            // a revocation adds or removes engine peers although no peer field changed. Kernel
-            // `WireGuard` keeps every peer and needs only the firewall (#515).
+            // a revocation adds or removes engine peers although no peer field changed (#515).
             // Networks behind a router peer are part of its allowed IPs (D197 M3), so a change
             // there reconfigures the engine as well.
-            let engine_peers_changed = self.engine_kind == EngineKind::GotaTun
-                && self.config.as_ref().is_some_and(|old| {
-                    // Both maps have the same nodes and identities on this path. Compare
-                    // their access and allowed networks in order, without rebuilding key sets.
-                    old.peers
-                        .values()
-                        .zip(config.peers.values())
-                        .any(|(old, new)| {
-                            old.has_network_access() != new.has_network_access()
-                                || !old
-                                    .networks
-                                    .through
-                                    .iter()
-                                    .map(|route| route.network)
-                                    .eq(new.networks.through.iter().map(|route| route.network))
-                        })
-                });
+            let engine_peers_changed = self.config.as_ref().is_some_and(|old| {
+                // Both maps have the same nodes and identities on this path. Compare
+                // their access and allowed networks in order, without rebuilding key sets.
+                old.peers
+                    .values()
+                    .zip(config.peers.values())
+                    .any(|(old, new)| {
+                        old.has_network_access() != new.has_network_access()
+                            || !old
+                                .networks
+                                .through
+                                .iter()
+                                .map(|route| route.network)
+                                .eq(new.networks.through.iter().map(|route| route.network))
+                    })
+            });
             // Undo this transaction's packet-path changes: the old grants, and the old engine
             // peers when this change added or removed some.
             let restore_engine = |node: &Self| -> io::Result<()> {
@@ -3910,27 +3289,19 @@ impl Node {
             .flat_map(|peer| peer.peer.routed_addresses())
             .collect();
         let mut recorded = self.routes.clone();
-        if self.config.is_none() && self.engine_kind == EngineKind::Kernel {
-            // Read retained AllowedIPs while orphan keys still exist. Persist
-            // their public ownership before touching peers, routes or policy.
-            recorded.extend(Device::peer_routes()?);
-        }
         recorded.extend(&desired_routes);
         if let Some(store) = &self.store {
             store.record_routes(&recorded)?;
         }
         self.routes = recorded;
-        // Fence all NEW traffic while multi-datagram kernel state changes. Established
+        // Fence all NEW traffic while engine, route and firewall state changes. Established
         // sessions keep flowing. A failed apply restores the old view before removing the fence.
         let mut fence = config.clone();
         for peer in fence.peers.values_mut() {
             peer.inbound = crate::policy::rules::TrafficPolicy::None;
             peer.outbound = crate::policy::rules::TrafficPolicy::None;
         }
-        let mesh_link = match self.engine_kind {
-            EngineKind::Kernel => self.owned_kernel_link()?,
-            EngineKind::GotaTun => self.owned_gotatun_link()?,
-        };
+        let mesh_link = self.owned_gotatun_link()?;
         let mesh_mtu = (
             mesh_link.ifindex,
             Device::mtu(mesh_link.ifindex)?,
@@ -3965,7 +3336,7 @@ impl Node {
             // Keep the larger interface until per-peer route metrics are installed. The shared
             // link stays IPv6-safe; its final size follows the largest peer budget.
             self.set_mesh_mtu(ifindex, previous_mtu.max(requested_mtu))?;
-            self.apply_peer_changes(&config, &changed, &retired_keys)?;
+            self.apply_peer_changes(&config)?;
             self.publish_gotatun_policy(packet_policy.take());
             // A change to the underlay or mesh link still rechecks every retained peer.
             let route_delta = match &self.config {
@@ -4040,31 +3411,15 @@ impl Node {
                 }
                 let restore: Vec<_> = old.peers.values().map(|peer| peer.peer.clone()).collect();
                 // If rollback itself fails the restrictive fence remains. Never report an applied version.
-                if self.engine_kind == EngineKind::Kernel {
-                    self.client
-                        .as_mut()
-                        .ok_or(io::ErrorKind::NotConnected)?
-                        .peers(
-                            &restore,
-                            &changed
-                                .iter()
-                                .filter(|peer| {
-                                    !old.peers.values().any(|old| old.peer.key == peer.key)
-                                })
-                                .map(|peer| peer.key)
-                                .collect::<Vec<_>>(),
-                        )?;
-                } else {
-                    #[cfg(feature = "test-support")]
-                    run_transaction_seam(&BEFORE_ROLLBACK_ENGINE_APPLY)?;
-                    self.gotatun
-                        .as_ref()
-                        .ok_or(io::ErrorKind::NotConnected)?
-                        .apply(old.clone())?;
-                    // The engine has the accepted peers again, so their addresses mean what the
-                    // accepted grants say: give the moved peers their grants back.
-                    self.restore_gotatun_policy(&BTreeSet::new());
-                }
+                #[cfg(feature = "test-support")]
+                run_transaction_seam(&BEFORE_ROLLBACK_ENGINE_APPLY)?;
+                self.gotatun
+                    .as_ref()
+                    .ok_or(io::ErrorKind::NotConnected)?
+                    .apply(old.clone())?;
+                // The engine has the accepted peers again, so their addresses mean what the
+                // accepted grants say: give the moved peers their grants back.
+                self.restore_gotatun_policy(&BTreeSet::new());
                 self.set_mesh_mtu(
                     mesh_mtu.0,
                     mesh_mtu.1.max(crate::mesh_mtu::IPV6_MINIMUM_MTU),
@@ -4088,22 +3443,14 @@ impl Node {
                 )?;
                 self.firewall.apply(old)?;
             } else {
-                if self.engine_kind == EngineKind::Kernel {
-                    // A transition without a rollback config has already retired the previous
-                    // authority; clear every kernel peer, including keys that were orphaned at
-                    // restart and therefore were not in `changed`.
-                    self.client
-                        .as_mut()
-                        .ok_or(io::ErrorKind::NotConnected)?
-                        .clear_peers()?;
-                } else {
-                    let mut empty = config.clone();
-                    empty.peers.clear();
-                    self.gotatun
-                        .as_ref()
-                        .ok_or(io::ErrorKind::NotConnected)?
-                        .apply(empty)?;
-                }
+                // A transition without a rollback config has already retired the previous
+                // authority; the engine keeps no peer.
+                let mut empty = config.clone();
+                empty.peers.clear();
+                self.gotatun
+                    .as_ref()
+                    .ok_or(io::ErrorKind::NotConnected)?
+                    .apply(empty)?;
                 Device::routes(&[], false)?;
                 Device::retain_recorded_routes(&self.routes, &[])?;
             }
@@ -4211,16 +3558,6 @@ impl Node {
     }
 }
 
-/// Restore one kernel peer after its loopback relay shim closes.
-#[cfg(all(feature = "relay", target_os = "linux"))]
-pub(crate) fn restore_kernel_peer(peer: &crate::dataplane::Peer) -> io::Result<()> {
-    if peer.endpoint.is_some() {
-        return crate::relay_path::prepare_kernel_handshake(peer);
-    }
-    let mut client = crate::wireguard::Client::new()?;
-    client.peers(&[], &[peer.key])?;
-    client.peers(std::slice::from_ref(peer), &[])
-}
 // No Drop cleanup: kernel state and established flows survive control process loss [166].
 
 /// Require a stable fingerprint before a remote host can start or publish its Mesh binding.

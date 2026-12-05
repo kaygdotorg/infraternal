@@ -126,60 +126,6 @@ impl EndpointRefreshSignal {
     }
 }
 
-/// Selects the node's data plane. `GotaTun` is the Linux default (D346), so the product runs on
-/// it and its bugs surface; kernel `WireGuard` stays an explicit per-machine opt-out. Reaching
-/// kernel throughput and loss-aware latency is still the goal (D331, D332), not a gate.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EngineKind {
-    #[default]
-    GotaTun,
-    Kernel,
-}
-
-/// Why a node runs its engine, shown by `mesh status` (D346).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EngineReason {
-    /// Nothing was chosen on this machine.
-    #[default]
-    Default,
-    /// The machine's `INFRATERNAL_MESH_ENGINE` names the engine.
-    Chosen,
-}
-
-/// The engine a node runs and why.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EngineSelection {
-    pub engine: EngineKind,
-    pub reason: EngineReason,
-}
-
-impl EngineKind {
-    /// Parse the per-node `INFRATERNAL_MESH_ENGINE` override.
-    /// # Errors
-    /// Refuses unknown values instead of silently selecting a different engine.
-    pub fn parse(value: Option<&str>) -> io::Result<Self> {
-        match value {
-            None => Ok(Self::default()),
-            Some("gotatun") => Ok(Self::GotaTun),
-            Some("kernel") => Ok(Self::Kernel),
-            Some(_) => Err(io::ErrorKind::InvalidInput.into()),
-        }
-    }
-
-    /// Read the optional per-node transition override.
-    /// # Errors
-    /// Refuses non-UTF8 and unknown values rather than silently choosing an engine.
-    pub fn from_environment() -> io::Result<Option<Self>> {
-        let Some(value) = std::env::var_os("INFRATERNAL_MESH_ENGINE") else {
-            return Ok(None);
-        };
-        let value = value.to_str().ok_or(io::ErrorKind::InvalidInput)?;
-        Self::parse(Some(value)).map(Some)
-    }
-}
-
 /// Holds the already-bound UDP sockets and live peer-admission state for `GotaTun`.
 ///
 /// Clones share the listener and admission guard so a device restart keeps its actual port and
@@ -840,9 +786,7 @@ async fn initialize(
     let ours = |link: Option<crate::wireguard::ActiveLink>| {
         adopt.is_some()
             && link.is_some_and(|link| {
-                link.engine == EngineKind::GotaTun
-                    && Some(link.ifindex) == adopt
-                    && link.owner == Some(local_public_key)
+                Some(link.ifindex) == adopt && link.owner == Some(local_public_key)
             })
     };
     let before = crate::wireguard::Device::active_link()?;
@@ -2526,11 +2470,11 @@ mod keep_tests {
     }
 }
 
-/// Checks engine selection, `GotaTun` peer conversion, and mesh-link lifecycle behavior.
+/// Checks `GotaTun` peer conversion and mesh-link lifecycle behavior.
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
-    use super::{EngineKind, admitted_peer_keys, peer_keys_with_network_access, peers_for_config};
+    use super::{admitted_peer_keys, peer_keys_with_network_access, peers_for_config};
     use crate::listen_port::Request;
     use crate::{
         dataplane::{Config, DefaultPolicy, Peer, PeerPolicy},
@@ -2540,20 +2484,6 @@ mod tests {
         },
     };
     use std::{collections::BTreeMap, net::SocketAddr};
-
-    /// D346: `GotaTun` is the Linux default; kernel `WireGuard` stays selectable per machine.
-    #[test]
-    fn linux_defaults_to_gotatun_and_kernel_stays_selectable() {
-        assert_eq!(EngineKind::default(), EngineKind::GotaTun);
-        assert_eq!(
-            EngineKind::parse(None).expect("default"),
-            EngineKind::GotaTun
-        );
-        assert_eq!(
-            EngineKind::parse(Some("kernel")).expect("selectable engine"),
-            EngineKind::Kernel
-        );
-    }
 
     /// `GotaTun`'s packet tasks are joined by channels and need worker threads to run in
     /// parallel; the process keeps transparent huge pages off (#260 R4b).
@@ -2643,14 +2573,6 @@ mod tests {
             panic!("an explicit occupied port unexpectedly succeeded")
         };
         assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
-    }
-
-    #[test]
-    fn kernel_engine_is_selectable() {
-        assert_eq!(
-            EngineKind::parse(Some("kernel")).expect("known engine"),
-            EngineKind::Kernel
-        );
     }
 
     /// Poll one refresh notification without sleeping or measuring wall-clock time.

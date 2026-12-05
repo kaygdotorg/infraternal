@@ -8,7 +8,7 @@ use crate::remote_runtime::tests::mesh_namespace::{
     Echo, local_daemon, namespace_pool, proof_routes, root_fixture_home, wait_link,
 };
 use infraternal_plugin_api::server_path::ServerLinkKind;
-use infraternal_plugin_mesh::{policy::model::PublicKey, wireguard::Device};
+use infraternal_plugin_mesh::policy::model::PublicKey;
 use std::{
     io::Read,
     net::SocketAddr,
@@ -172,13 +172,12 @@ async fn serve_peer_counter<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Un
         if socket.read_exact(&mut key).await.is_err() {
             return;
         }
-        let peer = Device::counters()
-            .ok()
-            .and_then(|mut peers| peers.remove(&PublicKey(key)));
-        let report = peer.map_or(serde_json::Value::Null, |peer| {
-            serde_json::json!({"handshake_secs":peer.handshake_secs,
-                "handshake_nanos":peer.handshake_nanos,"sent_bytes":peer.sent_bytes,"received_bytes":peer.received_bytes})
-        });
+        // These counters came from the kernel `WireGuard` device. `GotaTun`, now the only engine,
+        // keeps them inside the infraternal agent's process, so this sidecar reports none (null),
+        // as it already did once `GotaTun` became the default, until it queries the agent (#260
+        // follow-up).
+        let _ = PublicKey(key);
+        let report = serde_json::Value::Null;
         // A bounded diagnostic requester may have timed out and closed its
         // socket; that must not terminate this owned public-counter sidecar.
         let _ = socket

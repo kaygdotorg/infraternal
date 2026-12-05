@@ -72,7 +72,7 @@ fn a_passive_keepalive_does_not_turn_later_silence_into_a_false_offline() {
     );
 }
 
-/// Recreating a kernel peer resets its counters and handshake while keeping the inventory node ID. A
+/// Recreating a peer resets its counters and handshake while keeping the inventory node ID. A
 /// sending habit from the removed peer must not survive into the fresh peer's quiet live session.
 #[test]
 fn a_counter_reset_discards_the_previous_peers_keepalive_classification() {

@@ -82,6 +82,10 @@ pub struct Store {
 const STORE_WRITE_LOCK: &str = ".mesh-store-write.lock";
 /// Keep the same staging suffix for compatibility with existing private journals.
 const ROTATION_TEMP_SUFFIX: &str = "49.new";
+/// The bytes of the engine record (`mesh-engine.json`): the JSON string `GotaTun`'s serde name
+/// always had, so records written before the kernel engine was removed still read the same.
+#[cfg(target_os = "linux")]
+const ENGINE_RECORD: &[u8] = br#""gotatun""#;
 
 /// Holds a live-store directory lease and one serialized update lock.
 struct MeshStoreWriteGuard {
@@ -718,31 +722,38 @@ impl Store {
         state.completed = true;
         self.save_rotation_secret(&state)
     }
-    /// Persist the selected engine separately from the legacy accepted snapshot.
-    ///
-    /// Both supported Linux engines use the same journal, so an engine switch must keep it with
-    /// the key it describes. `switch_engine` carries the live key before changing this record.
+    /// Record that this node's state belongs to the `GotaTun` engine, separately from the legacy
+    /// accepted snapshot. `GotaTun` is the only engine (owner, 2026-12-05, #260): the record is
+    /// part of the ownership proof for the persisted TUN, so a start writes it before it creates
+    /// or adopts a link. Writing it also replaces a record of the removed kernel engine.
     /// # Errors
     /// Refuses unsafe state files and reports durable-write failures.
     #[cfg(target_os = "linux")]
-    pub(crate) fn record_engine(&self, engine: crate::gotatun_node::EngineKind) -> io::Result<()> {
+    pub(crate) fn record_engine(&self) -> io::Result<()> {
         let _writer = lock_mesh_store_writer(
             self.engine_path
                 .parent()
                 .ok_or(io::ErrorKind::InvalidInput)?,
             &self.directory_lease,
         )?;
-        write_public(
-            &self.engine_path,
-            &serde_json::to_vec(&engine).map_err(io::Error::other)?,
-        )
+        write_public(&self.engine_path, ENGINE_RECORD)
     }
-    /// Read the selected engine, if this node has recorded one.
+    /// What the engine record says: `None` when this node never recorded one, `Some(true)` for
+    /// `GotaTun`, and `Some(false)` for the removed kernel engine (owner, 2026-12-05, #260).
+    ///
+    /// A kernel record is not an error: such a node starts on `GotaTun`, and its next start
+    /// rewrites the record (see [`Store::record_engine`]). Until then it proves no TUN, because
+    /// a kernel node never had a `GotaTun` link.
     /// # Errors
-    /// Refuses unsafe metadata and malformed engine values.
+    /// Refuses unsafe metadata and values no engine ever wrote.
     #[cfg(target_os = "linux")]
-    pub(crate) fn recorded_engine(&self) -> io::Result<Option<crate::gotatun_node::EngineKind>> {
-        read_public(&self.engine_path)
+    pub(crate) fn recorded_engine(&self) -> io::Result<Option<bool>> {
+        match read_public::<String>(&self.engine_path)?.as_deref() {
+            None => Ok(None),
+            Some("gotatun") => Ok(Some(true)),
+            Some("kernel") => Ok(Some(false)),
+            Some(_) => Err(io::ErrorKind::InvalidData.into()),
+        }
     }
 
     /// Remember the automatic listener choice outside the public peer snapshot.
@@ -982,7 +993,7 @@ impl Store {
             return Ok(false);
         }
         #[cfg(target_os = "linux")]
-        if self.recorded_engine()? != Some(crate::gotatun_node::EngineKind::GotaTun) {
+        if self.recorded_engine()? != Some(true) {
             return Ok(false);
         }
         if self.recorded_interface()? != Some(journal_candidate) {
@@ -1971,9 +1982,7 @@ pub(crate) mod tests {
             })
             .expect("durable commit intent");
         #[cfg(target_os = "linux")]
-        store
-            .record_engine(crate::gotatun_node::EngineKind::GotaTun)
-            .expect("record the userspace engine");
+        store.record_engine().expect("record the userspace engine");
         store
             .record_interface(&candidate_public)
             .expect("record the candidate interface identity");
@@ -2021,9 +2030,7 @@ pub(crate) mod tests {
             })
             .expect("durable commit intent");
         #[cfg(target_os = "linux")]
-        store
-            .record_engine(crate::gotatun_node::EngineKind::GotaTun)
-            .expect("record the userspace engine");
+        store.record_engine().expect("record the userspace engine");
         store
             .record_interface(&candidate_public)
             .expect("record the candidate interface identity");
@@ -2068,9 +2075,7 @@ pub(crate) mod tests {
             })
             .expect("durable commit intent");
         #[cfg(target_os = "linux")]
-        store
-            .record_engine(crate::gotatun_node::EngineKind::GotaTun)
-            .expect("record the userspace engine");
+        store.record_engine().expect("record the userspace engine");
         store
             .record_interface(&candidate_public)
             .expect("record the candidate interface identity");
@@ -2121,9 +2126,7 @@ pub(crate) mod tests {
             })
             .expect("durable commit intent");
         #[cfg(target_os = "linux")]
-        store
-            .record_engine(crate::gotatun_node::EngineKind::GotaTun)
-            .expect("record the userspace engine");
+        store.record_engine().expect("record the userspace engine");
         store
             .record_interface(&candidate_public)
             .expect("record the candidate interface identity");
@@ -2260,9 +2263,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// Both supported engines carry the open rotation journal when the node switches its data plane (#367).
+    /// A record of the removed kernel engine reads as such, not as an error, and the next
+    /// `GotaTun` record replaces it with the open rotation journal kept (owner, 2026-12-05, #260).
     #[test]
-    fn switching_engines_keeps_the_rotation_journal() {
+    fn kernel_engine_record_reads_as_removed_and_is_replaced() {
         let directory = Directory::new();
         let (store, _) = Store::open(&directory.0).expect("initial state");
         let operation_id = "00000000-0000-4000-8000-000000000367";
@@ -2276,32 +2280,22 @@ pub(crate) mod tests {
                 completed: false,
             })
             .expect("prepared journal");
-        store
-            .record_engine(crate::gotatun_node::EngineKind::Kernel)
-            .expect("record kernel");
-        assert!(
-            store.rotation_secret().expect("read journal").is_some(),
-            "kernel keeps its own journal"
+        write_public(&store.engine_path, br#""kernel""#).expect("an older kernel record");
+        assert_eq!(
+            store.recorded_engine().expect("read kernel record"),
+            Some(false)
         );
-        store
-            .record_engine(crate::gotatun_node::EngineKind::GotaTun)
-            .expect("record GotaTun");
+        store.record_engine().expect("record GotaTun");
+        assert_eq!(store.recorded_engine().expect("read record"), Some(true));
         let carried = store
             .rotation_secret()
-            .expect("read journal after switching to GotaTun")
+            .expect("read journal after the record changed")
             .expect("GotaTun keeps the pending operation");
         assert_eq!(carried.operation_id, operation_id);
-        assert!(!carried.commit_requested);
-        drop(carried);
-        store
-            .record_engine(crate::gotatun_node::EngineKind::Kernel)
-            .expect("switching back to kernel");
-        assert!(
-            store
-                .rotation_secret()
-                .expect("read carried journal")
-                .is_some(),
-            "the same operation remains recoverable on either engine"
+        write_public(&store.engine_path, br#""other""#).expect("an unknown record");
+        assert_eq!(
+            store.recorded_engine().map_err(|error| error.kind()),
+            Err(io::ErrorKind::InvalidData)
         );
     }
 
@@ -2499,13 +2493,8 @@ pub(crate) mod tests {
         let (store, state) = Store::open(&directory.0).expect("initial state");
         assert!(store.recorded_engine().expect("no saved engine").is_none());
         store.save(&state).expect("save the legacy snapshot");
-        store
-            .record_engine(crate::gotatun_node::EngineKind::GotaTun)
-            .expect("save engine");
-        assert_eq!(
-            store.recorded_engine().expect("saved engine"),
-            Some(crate::gotatun_node::EngineKind::GotaTun)
-        );
+        store.record_engine().expect("save engine");
+        assert_eq!(store.recorded_engine().expect("saved engine"), Some(true));
         assert_eq!(
             fs::metadata(&store.engine_path)
                 .expect("engine metadata")

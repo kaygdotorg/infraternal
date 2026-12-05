@@ -25,7 +25,7 @@ use infraternal_plugin_mesh::{
     dataplane::{
         Chunk, DefaultPolicy, Peer, PeerNetworks, PeerPolicy, ReachableNetwork, ServedNetwork,
     },
-    node::{EngineKind, Identity, Node},
+    node::{Identity, Node},
     policy::{
         model::{Addresses, NodeId, PublicKey},
         networks::Network,
@@ -394,7 +394,7 @@ fn a_peer_reaches_a_lan_behind_a_router_only_through_an_approved_route() {
     let (state_a, state_b) = (state("j1156-node-a"), state("j1156-node-b"));
     let up = |ns: &str, path: &PathBuf| {
         in_ns(ns, || {
-            let mut node = Node::restore_with_engine(path, EngineKind::GotaTun).unwrap();
+            let mut node = Node::restore(path).unwrap();
             let identity: Identity = node.up().unwrap();
             (node, identity)
         })
@@ -562,7 +562,7 @@ fn a_network_holding_a_peer_underlay_address_is_not_routed_into_the_mesh() {
     let state_b = state("j1195-node-b");
     let up = |ns: &str, path: &PathBuf| {
         in_ns(ns, || {
-            let mut node = Node::restore_with_engine(path, EngineKind::GotaTun).unwrap();
+            let mut node = Node::restore(path).unwrap();
             let identity: Identity = node.up().unwrap();
             (node, identity)
         })
@@ -664,7 +664,7 @@ fn a_network_holding_a_peer_underlay_address_is_not_routed_into_the_mesh() {
 /// Start a `GotaTun` node in namespace `ns` from the state at `path`.
 fn start(ns: &str, path: &Path) -> (Node, Identity) {
     in_ns(ns, || {
-        let mut node = Node::restore_with_engine(path, EngineKind::GotaTun).unwrap();
+        let mut node = Node::restore(path).unwrap();
         let identity: Identity = node.up().unwrap();
         (node, identity)
     })

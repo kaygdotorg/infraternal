@@ -667,6 +667,40 @@ async fn peer_evidence(actor: &EmbeddedAgent) -> (usize, u64, u64) {
     }
 }
 
+/// Whether the node's `mesh.peers` page lists `key` with bytes sent and received both ways.
+///
+/// `GotaTun` keeps its peer counters inside the node process, so a test reads them through the
+/// node's own listing rather than from the kernel (owner, 2026-12-05, #260).
+async fn peer_carries_traffic(actor: &EmbeddedAgent, key: PublicKey) -> bool {
+    let mut cursor = serde_json::Value::Null;
+    loop {
+        let input = serde_json::to_vec(&serde_json::json!({"cursor":cursor})).unwrap();
+        let Ok(output) = actor.call("mesh.peers".into(), input).await else {
+            return false;
+        };
+        let Ok(page) = serde_json::from_slice::<serde_json::Value>(&output) else {
+            return false;
+        };
+        let wanted = serde_json::json!(key.0);
+        let found = page["peers"].as_array().into_iter().flatten().any(|peer| {
+            peer["peer"]["key"] == wanted
+                && peer["counters"]["sent_bytes"]
+                    .as_u64()
+                    .is_some_and(|bytes| bytes > 0)
+                && peer["counters"]["received_bytes"]
+                    .as_u64()
+                    .is_some_and(|bytes| bytes > 0)
+        });
+        if found {
+            return true;
+        }
+        cursor = page["next_cursor"].clone();
+        if cursor.is_null() {
+            return false;
+        }
+    }
+}
+
 fn firewall(pid: Option<u32>, port: u16, scratch: &Path) {
     let admission = if pid.is_none() {
         format!("udp dport {port} accept; tcp dport {port} accept;")
@@ -986,18 +1020,16 @@ async fn mesh_transport_real_namespaces_preserve_the_terminal() {
         }
         panic!("stop: move did not finish within bounded input proof");
     });
-    // Separately observe a working bidirectional kernel path. This distinguishes
+    // Separately observe a working bidirectional mesh path. This distinguishes
     // configuration bootstrap from transport replacement; observation is 200 ms.
     let node_key = node_mesh.public_key;
+    let peers_actor = actor.clone();
     let working = tokio::spawn(async move {
         loop {
-            if infraternal_plugin_mesh::wireguard::Device::counters().is_ok_and(|peers| {
-                peers
-                    .get(&node_key)
-                    .is_some_and(|peer| peer.sent_bytes > 0 && peer.received_bytes > 0)
-            }) {
+            if peer_carries_traffic(&peers_actor, node_key).await {
                 return tokio::time::Instant::now();
             }
+            // sleep: the server's peer counters have no change notification; poll at 200 ms.
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     });
