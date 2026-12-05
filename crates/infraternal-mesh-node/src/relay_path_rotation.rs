@@ -58,8 +58,15 @@ pub(super) fn newer_address(
 }
 
 /// Remember that `address` for relay `name` failed while the list had `revision`.
+///
+/// A dial that started before a list change reports the older revision. Its failure says
+/// nothing about the newer list, so it neither resets nor joins the newer entries (J1870
+/// N1). Revisions only grow; a `u64` does not wrap in practice.
 pub(super) fn mark_unreachable(pool: &Shared, revision: u64, name: &str, address: SocketAddr) {
     let mut failed = lock(&pool.unreachable);
+    if revision < failed.revision {
+        return;
+    }
     if failed.revision != revision {
         *failed = Unreachable {
             revision,

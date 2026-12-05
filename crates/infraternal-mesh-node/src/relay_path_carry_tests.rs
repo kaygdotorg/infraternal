@@ -1291,7 +1291,8 @@ async fn measure_idle_relay_wakes() {
 }
 
 /// A newly listed address that failed is skipped only under the list that named it, and
-/// it comes back when the old address fails too (#705 J1825 F2).
+/// it comes back when the old address fails too (#705 J1825 F2). A late failure from an
+/// older list leaves the newer list's entries alone (J1870 N1).
 #[tokio::test]
 async fn failed_replacement_address_is_skipped_until_the_list_changes() {
     let (shared, live, _relay, _endpoint, _, _) = many_peers_fixture(0).await;
@@ -1322,6 +1323,13 @@ async fn failed_replacement_address_is_skipped_until_the_list_changes() {
     assert_eq!(
         rotation::newer_address(&shared, &current.name, current.address),
         Some(new)
+    );
+    // A dial that started under revision 1 and fails late cannot clear revision 2's entry.
+    rotation::mark_unreachable(&shared, 2, &current.name, new);
+    rotation::mark_unreachable(&shared, 1, &current.name, old);
+    assert_eq!(
+        rotation::newer_address(&shared, &current.name, current.address),
+        None
     );
     // A named relay redialed at a fresh DNS answer: the list's address is the one the
     // carrier reached, so nothing is newer even though the selection-time spec differs.
