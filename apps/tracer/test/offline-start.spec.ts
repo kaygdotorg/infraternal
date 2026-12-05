@@ -1,0 +1,195 @@
+/**
+ * Offline start-up (#769 F1): the app must open from the device and say what is wrong, never show a blank page while it
+ * waits on a network that does not answer.
+ *
+ * The spec serves the production build from its own small server on localhost (a secure context, so the service worker
+ * runs) and switches that server between three behaviours on one port:
+ *
+ * - **online:** serves the build, `/auth/status` says set up, `/auth/session` says signed out (so the app shows sign-in);
+ * - **lie-fi:** accepts every connection and never answers a byte (hotel Wi-Fi, a dead tunnel);
+ * - **down:** the port is closed, so every connection is refused at once.
+ *
+ * Each case is a cold start: a new tab in the same browser profile, after a first online visit installed the worker.
+ * A tiny probe added before the page's own scripts records when the first card appears, measured from navigation
+ * start, so the same spec can measure an older build (`TRACER_OFFLINE_DIST=<old dist>`), where it fails: the old
+ * worker asked the network first and registered only after sign-in, so a lie-fi start shows no page at all.
+ *
+ * Everything binds 127.0.0.1 (network hygiene rule: nothing leaves the machine).
+ */
+import { expect, test, type BrowserContext, type Page } from "playwright/test";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer as createTcpServer, type Server, type Socket } from "node:net";
+import { readFile } from "node:fs/promises";
+import { extname, join, normalize, resolve } from "node:path";
+
+/** The build to serve: the one the config's web server just made, or an older one for a before/after run. */
+const dist = resolve(process.env.TRACER_OFFLINE_DIST ?? "dist");
+/** This spec's own port, apart from the test double's. */
+const port = Number(process.env.TRACER_OFFLINE_PORT ?? "4637");
+/** The origin the tabs open. `localhost` counts as secure, so the service worker registers. */
+const origin = `http://localhost:${port}`;
+
+/** Content types for the files the build holds. */
+const types: Record<string, string> = {
+  ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".wasm": "application/wasm",
+  ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".webmanifest": "application/manifest+json",
+  ".md": "text/markdown; charset=utf-8", ".txt": "text/plain; charset=utf-8",
+};
+
+/** Which behaviour the server has now. */
+type Mode = "online" | "lie-fi" | "down";
+
+/** The switchable server. */
+class ShellServer {
+  private mode: Mode = "online";
+  private tcp: Server | undefined;
+  /** Connections held open in lie-fi mode; destroyed when the mode changes or the test ends. */
+  private readonly held = new Set<Socket>();
+  private readonly http = createServer((request, response) => { void this.answer(request, response); });
+
+  /** Opens the port in `mode`. */
+  async start(mode: Mode): Promise<void> { await this.switch(mode); }
+
+  /** Changes behaviour: lie-fi and online share the open port; down closes it. */
+  async switch(mode: Mode): Promise<void> {
+    this.mode = mode;
+    for (const socket of this.held) socket.destroy();
+    this.held.clear();
+    if (mode === "down") { await this.close(); return; }
+    if (this.tcp) return;
+    const tcp = createTcpServer((socket) => {
+      if (this.mode === "lie-fi") { this.held.add(socket); socket.on("close", () => this.held.delete(socket)); return; }
+      this.http.emit("connection", socket);
+    });
+    await new Promise<void>((done, fail) => { tcp.once("error", fail); tcp.listen(port, "127.0.0.1", () => done()); });
+    this.tcp = tcp;
+  }
+
+  /** Closes the port and every connection on it. */
+  async close(): Promise<void> {
+    for (const socket of this.held) socket.destroy();
+    this.held.clear();
+    this.http.closeAllConnections();
+    const tcp = this.tcp;
+    this.tcp = undefined;
+    if (tcp) await new Promise<void>((done) => tcp.close(() => done()));
+  }
+
+  /** Serves the build, a signed-out session and a set-up server. */
+  private async answer(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const path = decodeURIComponent(new URL(request.url ?? "/", origin).pathname);
+    if (path === "/auth/status") { response.writeHead(200, { "Content-Type": "application/json" }).end('{"setup_required":false}'); return; }
+    if (path.startsWith("/auth/")) { response.writeHead(401, { "Content-Type": "application/json" }).end("{}"); return; }
+    const last = path.slice(path.lastIndexOf("/") + 1);
+    const file = path === "/" || !last.includes(".") ? "index.html" : path.endsWith("/") ? `${path}index.html` : path;
+    const full = normalize(join(dist, file));
+    if (!full.startsWith(dist)) { response.writeHead(404).end(); return; }
+    try {
+      const body = await readFile(full);
+      response.writeHead(200, { "Content-Type": types[extname(full)] ?? "application/octet-stream", "Cache-Control": "no-cache" }).end(body);
+    } catch { response.writeHead(404).end(); }
+  }
+}
+
+/** Records, from navigation start, when the start-up cards first appear; runs before the page's own scripts. */
+function cardProbe(): void {
+  const seen: Record<string, number> = {};
+  (window as unknown as { __cards: Record<string, number> }).__cards = seen;
+  const look = (): void => {
+    for (const id of ["connecting-title", "unavailable-title", "signin-title"]) {
+      if (seen[id] === undefined && document.getElementById(id)) seen[id] = performance.now();
+    }
+  };
+  new MutationObserver(look).observe(document, { childList: true, subtree: true });
+}
+
+/** When the probe saw each card, in ms from navigation start. */
+const cards = (page: Page): Promise<Record<string, number>> => page.evaluate(() => (window as unknown as { __cards?: Record<string, number> }).__cards ?? {});
+
+/** First visit, online: shows sign-in and waits until the worker controls the page and holds the whole shell. */
+async function installShell(context: BrowserContext): Promise<void> {
+  const page = await context.newPage();
+  await page.goto(origin);
+  await expect(page.getByRole("heading", { name: "Welcome back" })).toBeVisible();
+  const list = await readFile(join(dist, "precache.json"), "utf8").catch(() => undefined);
+  // A build from before #769 has no list and registers its worker only after sign-in: there is nothing to wait for.
+  if (list === undefined) { await page.close(); return; }
+  const listed = JSON.parse(list) as { paths: string[] };
+  await expect.poll(() => page.evaluate(async () => {
+    const names = (await caches.keys()).filter((name) => name.startsWith("infraternal-shell-"));
+    if (names.length !== 1) return -1;
+    return (await (await caches.open(names[0]!)).keys()).length;
+  }), { timeout: 30_000, message: "the worker keeps every listed shell file" }).toBe(listed.paths.length);
+  await page.close();
+}
+
+/** Opens a new tab (a cold start of the app in this profile) without waiting for the network. */
+async function coldStart(context: BrowserContext): Promise<Page> {
+  const page = await context.newPage();
+  await page.addInitScript(cardProbe);
+  await page.goto(origin, { waitUntil: "commit", timeout: 10_000 });
+  return page;
+}
+
+let server: ShellServer;
+test.beforeEach(async () => { server = new ShellServer(); await server.start("online"); });
+test.afterEach(async () => { await server.close(); });
+
+test("a lie-fi cold start shows Connecting at once, then says the server is not reachable, and opens when it answers", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await installShell(context);
+    await server.switch("lie-fi");
+    const page = await coldStart(context);
+    await expect(page.getByRole("heading", { name: "Connecting" })).toBeVisible({ timeout: 2_000 });
+    await expect(page.getByRole("heading", { name: "Connect to load your layout" })).toBeVisible({ timeout: 5_000 });
+    await expect(page.getByText("Needs the server, which is not reachable. Your machines keep working.")).toBeVisible();
+    const seen = await cards(page);
+    console.log(`offline-start lie-fi: connecting ${Math.round(seen["connecting-title"] ?? -1)} ms, unreachable ${Math.round(seen["unavailable-title"] ?? -1)} ms`);
+    expect(seen["connecting-title"]).toBeLessThan(1_500);
+    // The server comes back: "Try again" asks afresh and the app goes on to sign-in.
+    await server.switch("online");
+    await page.getByRole("button", { name: "Try again" }).click();
+    await expect(page.getByRole("heading", { name: "Welcome back" })).toBeVisible({ timeout: 10_000 });
+  } finally { await context.close(); }
+});
+
+test("a cold start with the server down says the server is not reachable at once, from the cached shell", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await installShell(context);
+    await server.switch("down");
+    const page = await coldStart(context);
+    await expect(page.getByText("Needs the server, which is not reachable. Your machines keep working.")).toBeVisible({ timeout: 3_000 });
+    const seen = await cards(page);
+    console.log(`offline-start down: card ${Math.round(seen["unavailable-title"] ?? -1)} ms`);
+    // A refused connection fails at once, so the start-up never needs its "Connecting" card.
+    expect(seen["unavailable-title"]).toBeLessThan(1_500);
+  } finally { await context.close(); }
+});
+
+test("a cold start with no network says it needs a connection, and opens by itself when the network returns", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  try {
+    await installShell(context);
+    await context.setOffline(true);
+    const page = await coldStart(context);
+    await expect(page.getByText("Needs a connection.")).toBeVisible({ timeout: 3_000 });
+    const seen = await cards(page);
+    console.log(`offline-start no-network: card ${Math.round(seen["unavailable-title"] ?? -1)} ms`);
+    await context.setOffline(false);
+    await expect(page.getByRole("heading", { name: "Welcome back" })).toBeVisible({ timeout: 10_000 });
+  } finally { await context.close(); }
+});
+
+test("online start-up shows no Connecting card when the server answers quickly", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await installShell(context);
+    const page = await coldStart(context);
+    await expect(page.getByRole("heading", { name: "Welcome back" })).toBeVisible({ timeout: 5_000 });
+    const seen = await cards(page);
+    console.log(`offline-start online: sign-in ${Math.round(seen["signin-title"] ?? -1)} ms`);
+    expect(seen["connecting-title"]).toBeUndefined();
+  } finally { await context.close(); }
+});
