@@ -27,7 +27,7 @@ const tuiLine = (n: number): string => `\u001b[44m ${n % 2 ? "│" : "║"} \u00
 const percentile = (samples: number[], p: number): number => samples.slice().sort((a, b) => a - b)[Math.min(samples.length - 1, Math.floor(samples.length * p))]!;
 
 for (const id of FONTS) {
-  test(`@perf ${id}: full redraw and scroll cost with ligatures on and off`, async ({ browser }) => {
+  test(`@perf ${id}: full redraw and scroll cost with ligatures on and off`, async ({ browser, browserName }) => {
     test.setTimeout(180_000);
     const context = await browser.newContext({ baseURL, viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 2 });
     try {
@@ -69,13 +69,15 @@ for (const id of FONTS) {
       };
       const scrolled = { off: await scroll(false), on: await scroll(true) };
       console.log(`LIGATURE_BENCH ${JSON.stringify({ font: id, code, tui, scrolled })}`);
-      // A full redraw of a screen dense with ligature words may cost at most 1.5 ms more; a TUI screen 1 ms more (Safari times in whole
+      // A full redraw of a screen dense with ligature words may cost at most 1 ms more in Chromium (1.5 in Safari); a TUI screen 1 ms more (Safari times in whole
       // milliseconds, so "1 ms more" is allowed to be exactly 1); the frame time while scrolling may not grow beyond VM noise (5 ms: p95 of 17 ms frames moved by 4 ms between two runs of the same code). The count of
       // frames over 20 ms is printed but not asserted: on a virtual machine it swings by 10 between two runs of the same code (a font
       // with no ligatures, which takes the identical path, measured 6 and 16).
-      expect(code.on.p50).toBeLessThan(code.off.p50 + 1.5);
+      // Chromium times to a tenth of a millisecond on a quiet host, so it gets the tight limits (measured +0.5 ms on a code screen, equal scroll).
+      const exact = browserName === "chromium";
+      expect(code.on.p50).toBeLessThan(code.off.p50 + (exact ? 1.0 : 1.5));
       expect(tui.on.p50).toBeLessThanOrEqual(tui.off.p50 + 1);
-      expect(scrolled.on.p95).toBeLessThanOrEqual(scrolled.off.p95 + 5);
+      expect(scrolled.on.p95).toBeLessThanOrEqual(scrolled.off.p95 + (exact ? 2 : 5));
     } finally {
       await context.close();
     }

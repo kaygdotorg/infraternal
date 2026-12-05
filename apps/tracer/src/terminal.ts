@@ -2552,6 +2552,8 @@ export class TerminalClient {
       cellWidth: () => renderer.getMetrics().width,
       naturalWidth: () => renderer.naturalCellWidth ?? renderer.getMetrics().width,
       perGlyph: () => this.font.placeGlyphs === true,
+      // Safari's canvas has no `textRendering`, so it shapes ligatures whatever the renderer asks; the switch then needs glyph-by-glyph drawing.
+      suppress: () => !ligaturesEnabled() && this.font.ligatures === true && !("textRendering" in context),
     });
     window.addEventListener(LIGATURES_EVENT, this.onLigatures);
     this.applyGlyphPlacement();

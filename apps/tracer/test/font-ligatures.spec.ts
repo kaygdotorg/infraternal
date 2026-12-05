@@ -123,6 +123,30 @@ for (const font of FONTS.filter((f) => SAMPLE.includes(f.id))) {
   }
 }
 
+/** Text with no ligature shape but with clusters of several UTF-16 units: an emoji, a private-use icon, a combining accent, a flag. */
+const CLUSTERS = "x \u{1F600} \u{F0001} e\u0301 \u{1F1EE}\u{1F1F3} y";
+
+for (const id of ["monaspace-neon", "monaspace-radon", "fira-code"]) {
+  test(`${id}: emoji, icons, combining accents and flags are drawn whole, the same with ligatures on and off`, async ({ browser }) => {
+    test.setTimeout(120_000);
+    const context = await browser.newContext({ baseURL, viewport: { width: 1920, height: 1080 } });
+    try {
+      await context.request.post("/__mock/reset");
+      await context.request.post("/__mock/open-terminal");
+      const page = await context.newPage();
+      await page.goto(`/?mock=1&theme=paper&bg=none&font=${id}`);
+      await expect.poll(() => page.evaluate(() => window.__tracerTestDouble?.isConnected() === true), { timeout: 30_000 }).toBe(true);
+      await write(page, CLUSTERS);
+      const off = await drawn(page, false);
+      const on = await drawn(page, true);
+      // None of these has a ligature shape, so the two drawings must be the same pixels: a cluster split into its units would differ.
+      expect(changed(off.sum, on.sum)).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+}
+
 /** Where a cell column starts, in page pixels, from the canvas box and the renderer's cell width. */
 async function columnBox(page: import("playwright/test").Page, column: number): Promise<{ x: number; y: number; width: number; height: number }> {
   return page.evaluate((c) => {

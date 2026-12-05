@@ -45,6 +45,12 @@ export function setLigaturesEnabled(next: boolean): boolean {
 const CANDIDATE = /[-=<>!|&:.*/+~#$%?^\\_]{2}|www|0x/;
 /** One word of a run: ligatures never reach across a space, so a word is the unit that is drawn as a whole. */
 const WORD = /\S+/g;
+/**
+ * A run of printable ASCII only. Anything else (an emoji, an icon in the private-use planes, a letter with a combining accent, a flag) is a
+ * cluster of several UTF-16 units that must reach the browser whole: split by unit it falls apart. The renderer sends such text as its own
+ * call, so a call that is not plain ASCII goes straight through, whatever the font.
+ */
+const PLAIN_ASCII = /^[ -~]*$/;
 
 /** What the drawing needs to know about the renderer, read afresh on every call because the cell size and font change at run time. */
 export interface LigatureDrawing {
@@ -56,6 +62,11 @@ export interface LigatureDrawing {
   naturalWidth(): number;
   /** True for a font whose glyphs must each be placed on their own cell (`placeGlyphs` in the font registry); its words are measured, not assumed. */
   perGlyph(): boolean;
+  /**
+   * True when the switch is off, the font has ligatures, and the browser cannot turn them off with `textRendering` (Safari has no such
+   * property), so a ligature word must be drawn one glyph at a time: a glyph alone cannot join its neighbour.
+   */
+  suppress(): boolean;
 }
 
 /** The most distinct words whose natural width is remembered; the table is dropped whole when it fills, because a screen of text repeats few words. */
@@ -100,7 +111,14 @@ export function installLigatureDrawing(context: CanvasRenderingContext2D, drawin
 
   const replacement = function (text: string, x: number, y: number, maxWidth?: number): void {
     if (maxWidth !== undefined) { native(text, x, y, maxWidth); return; }
-    if (text.length < 2 || !drawing.active()) { native(text, x, y); return; }
+    if (text.length < 2 || !PLAIN_ASCII.test(text)) { native(text, x, y); return; }
+    if (!drawing.active()) {
+      // Switched off. Where the browser shapes ligatures regardless, a run that could form one is drawn glyph by glyph; any other run is untouched.
+      if (!CANDIDATE.test(text) || !drawing.suppress()) { native(text, x, y); return; }
+      const step = drawing.cellWidth();
+      for (let i = 0; i < text.length; i += 1) if (text[i] !== " ") native(text[i]!, x + i * step, y);
+      return;
+    }
     const glyphs = drawing.perGlyph();
     const cell = drawing.cellWidth();
     if (!CANDIDATE.test(text)) { drawPlain(text, x, y, cell, glyphs); return; }

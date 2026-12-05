@@ -24,8 +24,8 @@ function recorder(widthPerChar = 8.5) {
 }
 
 /** The drawing options of a 9 px cell over a font whose glyphs advance 8.5 px, ligatures on. */
-const options = (over: Partial<{ active: boolean; perGlyph: boolean; natural: number }> = {}) => ({
-  active: () => over.active ?? true, cellWidth: () => 9, naturalWidth: () => over.natural ?? 8.5, perGlyph: () => over.perGlyph ?? false,
+const options = (over: Partial<{ active: boolean; perGlyph: boolean; natural: number; suppress: boolean }> = {}) => ({
+  active: () => over.active ?? true, cellWidth: () => 9, naturalWidth: () => over.natural ?? 8.5, perGlyph: () => over.perGlyph ?? false, suppress: () => over.suppress ?? false,
 });
 
 test("inactive: every call goes straight to the browser", () => {
@@ -84,4 +84,30 @@ test("removing the replacement gives the browser's own fillText back", () => {
   expect(Object.hasOwn(context, "fillText")).toBe(true);
   remove();
   expect(Object.hasOwn(context, "fillText")).toBe(false);
+});
+
+test("text that is not plain ASCII reaches the browser whole, in every mode", () => {
+  // An emoji, a private-use icon (two UTF-16 units), a letter with a combining accent, and a flag (four units): none may be split.
+  for (const text of ["\u{1F600}", "\u{F0001}", "e\u0301", "\u{1F1EE}\u{1F1F3}"]) {
+    for (const mode of [{ perGlyph: true }, { perGlyph: false }, { active: false, suppress: true }]) {
+      const { context, calls } = recorder();
+      installLigatureDrawing(context, options(mode));
+      context.fillText(text, 0, 12);
+      expect(calls).toEqual([`${JSON.stringify(text)}@0.0,12 ls=0.5px tr=optimizeSpeed sx=1.000`]);
+    }
+  }
+});
+
+test("switched off where the browser cannot turn ligatures off, a ligature run is drawn one glyph per cell", () => {
+  const { context, calls } = recorder();
+  installLigatureDrawing(context, options({ active: false, suppress: true }));
+  context.fillText("a->b", 9, 12);
+  expect(calls).toEqual(['"a"@9.0,12 ls=0.5px tr=optimizeSpeed sx=1.000', '"-"@18.0,12 ls=0.5px tr=optimizeSpeed sx=1.000', '">"@27.0,12 ls=0.5px tr=optimizeSpeed sx=1.000', '"b"@36.0,12 ls=0.5px tr=optimizeSpeed sx=1.000']);
+});
+
+test("switched off, a run that cannot form a ligature is still one call", () => {
+  const { context, calls } = recorder();
+  installLigatureDrawing(context, options({ active: false, suppress: true }));
+  context.fillText("hello world", 0, 12);
+  expect(calls).toHaveLength(1);
 });
