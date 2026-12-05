@@ -445,7 +445,7 @@ test("the Quick Terminal is one card that drags, resizes, docks and grows out of
   await page.locator("#palette-input").fill("on test-host");
   const palette = (await page.locator("#palette").boundingBox())!;
   // The palette also lists "Open shell on test-host", which opens a window. The card's row is the one whose hint says "card".
-  const row = page.locator("#palette .result", { hasText: /shell on test-host\s+card/ });
+  const row = page.locator("#palette .result", { hasText: /shell on test-host\s*card$/ });
   await expect(row).toBeVisible();
   await expect(page.locator("#palette .palette-input")).toHaveCSS("border-bottom-width", "0px");
   await row.click();
