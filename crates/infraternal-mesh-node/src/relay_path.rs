@@ -2541,6 +2541,10 @@ impl Drop for RelayPaths {
         for (_, task) in lock(&self.shims).drain() {
             task.abort();
         }
+        // Candidate return tasks live with their peer. Remove the registrations so
+        // their sockets close even when the owner cannot await shutdown.
+        let peers = std::mem::take(&mut *write(&self.shared.peers));
+        drop(peers);
     }
 }
 

@@ -617,7 +617,8 @@ async fn many_peers_fixture(
         target.clone(),
     ));
     let engine = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let shared_socket = Arc::new(ShimSocket::bind(engine.local_addr().unwrap().port()).unwrap());
+    let engine_port = engine.local_addr().unwrap().port();
+    let shared_socket = Arc::new(ShimSocket::bind(engine_port).unwrap());
     let total = Arc::new(AtomicUsize::new(0));
     let asked = Arc::new(Mutex::new(Vec::new()));
     let secret = PairSecret::from_private(&[9; 32]).unwrap();
@@ -666,7 +667,7 @@ async fn many_peers_fixture(
     let shared = Arc::new(Shared {
         local: secret.public(),
         secret,
-        wg_port: 0,
+        wg_port: engine_port,
         quic: Some(QuicDial {
             endpoint: endpoint.clone(),
             config: Arc::new(move || Ok(client_cfg.clone())),
@@ -693,6 +694,41 @@ async fn many_peers_fixture(
         probes: OnceLock::new(),
     });
     (shared, live, relay, endpoint, total, asked)
+}
+
+/// A parked candidate loses its receive socket when the relay pool goes away.
+#[tokio::test]
+async fn parked_candidate_drops_with_relay_pool() {
+    let (shared, live, relay, endpoint, _, _) = many_peers_fixture(1).await;
+    shared.list_revision.send_replace(1);
+    let mut payload = [0; direct_probe::KEEPALIVE_LEN + 1];
+    payload[0] = 4;
+    let socket = {
+        let peers = read(&shared.peers);
+        let peer = peers.values().next().unwrap();
+        Arc::downgrade(&ingress::source(&shared, peer, &live, LinkId(1), &payload).unwrap())
+    };
+    let pool = Arc::downgrade(&shared);
+    let paths = RelayPaths {
+        shared,
+        drivers: Mutex::default(),
+        shims: Mutex::default(),
+        add_peer_lock: tokio::sync::Mutex::default(),
+        stopped: AtomicBool::new(false),
+    };
+    drop(paths);
+    let dropped = tokio::time::timeout(Duration::from_secs(1), async {
+        while pool.strong_count() != 0 || socket.strong_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        dropped.is_ok(),
+        "dropping the relay pool must also close its candidate socket"
+    );
+    endpoint.close(0_u32.into(), b"done");
+    relay.close().await;
 }
 
 /// Publish a direct move during the gap between relay connections. A queued
