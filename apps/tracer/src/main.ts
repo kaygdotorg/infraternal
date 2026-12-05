@@ -152,6 +152,18 @@ let backdropLoadGeneration = 0;
 /** True only in builds made with INFRATERNAL_CLUSTERS_PREVIEW=1 (see build.ts); false removes the mockup from the bundle. */
 declare const __CLUSTERS_PREVIEW__: boolean;
 
+// Declared before `start()` runs: the module calls it at load, so anything it reads must already be initialised.
+/** How long start-up waits for the server, in silence, before it shows the "Connecting" card (D102: no flash for short waits). */
+const CONNECTING_AFTER_MS = 400;
+/**
+ * How long start-up waits for any answer before it says the server is not reachable (#769 F1). On a network that
+ * accepts connections and never answers, the browser's own timeout is a minute or more; this says what is happening
+ * long before that. The request keeps waiting behind the card, and the app opens by itself if the answer still comes.
+ */
+const UNREACHABLE_AFTER_MS = 3000;
+/** Stops the start-up wait's two timeouts and its count-up; set while the first answer is outstanding. */
+let startupWait: (() => void) | undefined;
+
 void start();
 
 /** Boots the page: installs the shared input trackers, then runs sign-in and, once authenticated, loads the terminal. */
@@ -236,17 +248,6 @@ async function start(): Promise<void> {
     renderAuthFailure(error);
   }
 }
-
-/** How long start-up waits for the server, in silence, before it shows the "Connecting" card (D102: no flash for short waits). */
-const CONNECTING_AFTER_MS = 400;
-/**
- * How long start-up waits for any answer before it says the server is not reachable (#769 F1). On a network that
- * accepts connections and never answers, the browser's own timeout is a minute or more; this says what is happening
- * long before that. The request keeps waiting behind the card, and the app opens by itself if the answer still comes.
- */
-const UNREACHABLE_AFTER_MS = 3000;
-/** Stops the start-up wait's two timeouts and its count-up; set while the first answer is outstanding. */
-let startupWait: (() => void) | undefined;
 
 /**
  * Starts the start-up wait (#769 F1): the first screen never waits on the network to say something. With no answer
