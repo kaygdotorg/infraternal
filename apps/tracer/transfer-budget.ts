@@ -117,7 +117,8 @@ const familyBudgets: Record<string, { critical?: number; total: number }> = {
   "geist-mono": { total: 44 * KB },
   "jetbrains-mono": { total: 74 * KB },
   "commit-mono": { total: 74 * KB },
-  "monaspace-neon": { total: 86 * KB },
+  // Monaspace totals grew 13-14 KB per family when the ss01-ss10 ligature sets were promoted into calt (#691, J1854); a family loads only when chosen.
+  "monaspace-neon": { total: 100 * KB },
   "ibm-plex-mono": { total: 44 * KB },
   "cascadia-code": { total: 86 * KB },
   "fira-code": { total: 40 * KB },
@@ -133,10 +134,10 @@ const familyBudgets: Record<string, { critical?: number; total: number }> = {
   "inconsolata": { total: 26 * KB },
   "0xproto": { total: 50 * KB },
   "lilex": { total: 70 * KB },
-  "monaspace-argon": { total: 91 * KB },
-  "monaspace-xenon": { total: 94 * KB },
-  "monaspace-radon": { total: 138 * KB },
-  "monaspace-krypton": { total: 74 * KB },
+  "monaspace-argon": { total: 104 * KB },
+  "monaspace-xenon": { total: 107 * KB },
+  "monaspace-radon": { total: 152 * KB },
+  "monaspace-krypton": { total: 87 * KB },
 };
 /** The size limit for the Nerd Font symbols file. */
 const symbolsLimit = 230 * KB;
