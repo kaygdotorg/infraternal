@@ -10,6 +10,14 @@ import type { PaletteEntry } from "../../core-screen";
 import type { Ctx } from "../context";
 import { onDemand } from "../../on-demand";
 
+/**
+ * The action kinds that send the camera somewhere (`canvas:<kind>:…`). Each takes a navigation ticket when it is sent
+ * (Nav.begin), so an older navigation that is still waiting (a Settings lookup) no longer moves the camera after it (#775).
+ * Whether the action itself may be dropped is the dispatcher's rule: only actions that create nothing are. Other kinds
+ * (input lock, share, remove a host, close) move nothing and cancel nothing.
+ */
+const NAVIGATIONS = new Set(["view", "overview", "settings", "windowdocs", "win", "rename", "access", "open", "appwin", "session", "ctr", "split", "new"]);
+
 export function installPalette(cx: Ctx): () => void {
   const { core, signal, state } = cx;
   // The rows are an on-demand module (palette-rows.on-demand.ts, D188), fetched as the palette is installed: a few KB, so it is
@@ -32,9 +40,11 @@ export function installPalette(cx: Ctx): () => void {
       return;
     }
     const selected = state.activeWin;
+    // The ticket is taken now, when the action is sent, so the order is the person's and not the order the chunks load in.
+    const current = NAVIGATIONS.has(detail.action.split(":")[1] ?? "") ? cx.nav.begin() : undefined;
     // Loading an action never delays host registration or the initial terminal; disposal fences a late chunk.
     void onDemand(() => import("./palette-actions.on-demand")).then((module) => {
-      if (!signal.aborted) module.dispatchCanvasAction(cx, detail, selected);
+      if (!signal.aborted) module.dispatchCanvasAction(cx, detail, selected, current);
     }, () => core.toast.show({ message: "The action couldn't load. Check your connection and try again.", tone: "error" }));
   };
   window.addEventListener("tracer:canvas-action", onAction, { signal });

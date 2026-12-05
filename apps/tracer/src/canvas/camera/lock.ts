@@ -45,7 +45,21 @@ export interface Nav {
   settled(): void;
   /** Listens for lock changes (and the first paint). */
   onLockChange(listener: () => void): () => void;
+  /**
+   * Starts a navigation the person asked for (a palette row, a link, a tap on a breadcrumb or a view) and returns its check:
+   * true until a newer navigation starts. A navigation that waits before it moves the camera (a Settings lookup, an
+   * on-demand chunk) asks its check after the wait and does nothing when it is false, so an older request can never
+   * override a newer one (#775). Call it synchronously, when the request is made, not after a wait.
+   *
+   * Automatic camera moves (a relayout framing the active window again, the fallback when a view disappears) never start
+   * one: they must not cancel what the person asked for. Actions that move nothing (input lock, share) do not either.
+   * It is one counter: no timer, nothing runs while idle.
+   */
+  begin(): NavCheck;
 }
+
+/** The check of one navigation request: true while no newer request has started (see {@link Nav.begin}). */
+export type NavCheck = () => boolean;
 
 /** Builds the camera and view navigation actions shared by all Canvas controls. */
 export function createNav(cx: Ctx): Nav {
@@ -115,7 +129,10 @@ export function createNav(cx: Ctx): Nav {
   let settleTimer = 0;
   const settle = (): void => { window.clearTimeout(settleTimer); settleTimer = window.setTimeout(() => { rows?.follow(); }, 160); };
   viewport.addEventListener("scroll", settle, { capture: true, passive: true, signal: cx.signal });
+  // The number of the newest navigation request (see Nav.begin); only ever increases.
+  let newest = 0;
   return {
+    begin() { const mine = ++newest; return () => mine === newest; },
     settled: settle,
     stopsFor, nearestStop, goStop, windowInView: (c) => rows?.windowInView(c), applyCanvasLock, overviewCam, flyView,
     setCanvasLock(on, instant = false) {

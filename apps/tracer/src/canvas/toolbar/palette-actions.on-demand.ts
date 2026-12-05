@@ -1,37 +1,56 @@
 /** Dispatches canvas palette actions on first selection; inventory rows stay synchronous and current at sign-in (D188). */
 import type { Ctx, WinRec } from "../context";
+import type { NavCheck } from "../camera/lock";
 import { beginRename } from "../mesh/rename.on-demand";
 import type { ViewId } from "../model/types";
 import { isTerminal } from "../views/body";
 import { onDemand } from "../../on-demand";
 import { triggeredByKeyboard } from "../../../../../packages/ui/src/input-source";
 
-/** Flies to a Settings window (canvas-locked, snapped to its column). */
-export async function openSettings(cx: Ctx, section: string, source?: string): Promise<void> {
+/**
+ * Flies to a Settings window (canvas-locked, snapped to its column). `current` is the request's navigation check (Nav.begin):
+ * finding the target waits for an on-demand chunk, and a newer navigation sent during that wait wins, so this one then
+ * does nothing (#775).
+ */
+export async function openSettings(cx: Ctx, section: string, source?: string, current: NavCheck = () => true): Promise<void> {
   const c = cx.views.get("settings");
   // Settings as rows of windows (#304): a target is `component`, `component.group` or `component.group.setting`, and the
   // sections of the old Settings are mapped to where they went. A target it does not know opens the first window.
   const outline = cx.adapters.settings.outline;
   const target = outline && ((await outline.locate(section)) ?? (await outline.locate(outline.rows()[0]?.id ?? "")));
   const rec = (target ? c?.wins.get(target.windowId) : undefined) ?? c?.wins.get(`s-${section}`) ?? [...(c?.wins.values() ?? [])][0];
-  if (!rec) return;
+  if (!rec || !current()) return;
   cx.win.setActive(rec);
   cx.nav.focusWindow(rec);
-  // The row is shown once the camera has mostly arrived (a keyboard jump is instant, so it need not wait).
-  if (outline && target?.settingId) window.setTimeout(() => outline.reveal(target.windowId, target.settingId!), source === "keyboard" ? 80 : 420);
+  // The row is shown once the camera has mostly arrived (a keyboard jump is instant, so it need not wait); not when the person went elsewhere meanwhile.
+  if (outline && target?.settingId) window.setTimeout(() => { if (current()) outline.reveal(target.windowId, target.settingId!); }, source === "keyboard" ? 80 : 420);
 }
 
 export interface CanvasAction { action?: string; source?: string }
 
-/** Runs a `canvas:` palette action (open a view, split, remove a host, and so on); `selected` is the window that was active when the palette opened. */
-export function dispatchCanvasAction(cx: Ctx, detail: CanvasAction, selected: WinRec | undefined): void {
+/**
+ * The kinds that only take the person somewhere (`canvas:<kind>:…`) and create nothing. When a newer navigation started before
+ * one of them applies, it is dropped: the person has already asked to be elsewhere (#775). An action that creates something
+ * (a window, an app window, a window's docs, a rename) always runs, so nothing the person asked for is lost.
+ */
+const GO_ONLY = new Set(["view", "overview", "settings", "win", "access"]);
+
+/**
+ * Runs a `canvas:` palette action (open a view, split, remove a host, and so on); `selected` is the window that was active when
+ * the palette opened. `current` is the navigation check taken when an action that moves the camera was sent (Nav.begin). A
+ * {@link GO_ONLY} action is dropped when a newer navigation started while its chunk loaded, and one that waits again (a
+ * Settings lookup, the Access popover) asks again before it acts (#775). Actions that move nothing have no check.
+ */
+export function dispatchCanvasAction(cx: Ctx, detail: CanvasAction, selected: WinRec | undefined, current?: NavCheck): void {
   const { core, views } = cx;
   const [, kind, value] = (detail?.action ?? "").split(":");
   // Focus can change while the chunk loads; a closed selection must never redirect to another window.
   const active = selected?.owner.wins.get(selected.model.id) === selected ? selected : undefined;
+  const still: NavCheck = current ?? (() => true);
+  if (GO_ONLY.has(kind ?? "") && !still()) return;
   if (kind === "view" && value) { cx.nav.flyView(value as ViewId); }
   else if (kind === "overview") cx.nav.showOverview();
-  else if (kind === "settings") void openSettings(cx, value ?? "appearance", detail?.source);
+  else if (kind === "settings") void openSettings(cx, value ?? "appearance", detail?.source, still);
   else if (kind === "windowdocs") { if (active) void onDemand(() => import("../windows/docs-action.on-demand")).then((m) => { m.openWindowDocs(cx, active); }); }
   else if (kind === "share") void cx.sharing?.open();
   else if (kind === "unlink") cx.sharing?.unlinkCurrent();
@@ -69,6 +88,7 @@ export function dispatchCanvasAction(cx: Ctx, detail: CanvasAction, selected: Wi
     cx.nav.focusWindow(rec);
     cx.details?.close(true);
     window.setTimeout(() => {
+      if (!still()) return;
       cx.details?.toggle(rec, triggeredByKeyboard() ? "keyboard" : "pointer");
       const t0 = performance.now();
       const press = (): void => {
