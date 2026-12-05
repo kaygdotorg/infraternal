@@ -295,8 +295,10 @@ fn answer_check(
     if issued_revision != installed_revision {
         return;
     }
+    let now = Instant::now();
     let node = pending.iter().find_map(|(node, check)| {
-        (check.nonce == nonce && check.sample.path.address == address).then_some(*node)
+        (now < check.until && check.nonce == nonce && check.sample.path.address == address)
+            .then_some(*node)
     });
     if let Some(node) = node {
         pending.remove(&node);
@@ -534,5 +536,41 @@ mod tests {
         assert!(!seen[&node].proved);
         answer_check(&mut pending, &mut seen, address, 8, 2, 2);
         assert!(seen[&node].proved);
+    }
+
+    /// The deadline wins even when the socket branch sees the echo first.
+    #[test]
+    fn an_echo_at_its_deadline_does_not_prove_the_path() {
+        let node = NodeId(1);
+        let address = Ipv4Addr::LOCALHOST;
+        let path = Path {
+            selector: [0; 16],
+            endpoint: SocketAddr::from((address, 1)),
+            generation: 1,
+            address,
+        };
+        let mut pending = BTreeMap::from([(
+            node,
+            Pending {
+                sample: Sample {
+                    path,
+                    received_bytes: 0,
+                    handshake_secs: 1,
+                },
+                nonce: 8,
+                until: Instant::now(),
+            },
+        )]);
+        let mut seen = BTreeMap::from([(
+            node,
+            Seen {
+                path,
+                received_bytes: 0,
+                proved: false,
+            },
+        )]);
+        answer_check(&mut pending, &mut seen, address, 8, 1, 1);
+        assert!(!seen[&node].proved);
+        assert!(pending.contains_key(&node));
     }
 }
