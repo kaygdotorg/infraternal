@@ -518,12 +518,21 @@ Results are on [#763](https://git.kayg.org/kayg/infraternal/issues/763#issuecomm
 At 10,000 machines, genesis verification took 16–19 ms on ARM build01 and
 49–50 ms on x86 compute02. The design target was 23 ms on ARM.
 
-Choices made inside the approved design:
+Owner answers for slice 1 (2026-12-05):
 
-- A setup use is never given back. This follows this design, not the D370
-  line that returns the use of an expired, unredeemed receipt.
-- The keeper proves continuity locally (database head against its
-  continuity record) and through gossip evidence. It does not wait for
-  peer heads after a restart.
+- **Setup uses are never given back.** This amends the D370 line that
+  returned the use of an expired, unredeemed receipt. A spent use stays
+  spent, also when its machine is removed, so every peer can recount uses
+  from the signed history. When the join UI is built, the Inbox shows
+  "joined with key X but never came online" with a one-tap Remove. That
+  item is a later slice with its own UI grill.
+- **Keeper continuity is proven locally and by gossip evidence.** The
+  keeper compares its database head with its continuity record and halts
+  for good when gossip shows a change it signed that its database lacks.
+  It does not wait for peer heads after a restart.
+- **The keeper key stays an owner-only file (0600 in a 0700 folder) for
+  now.** A TPM or OS keystore comes later, together with host keys, after
+  measurement. A passkey-wrapped keeper key is rejected: it would bring
+  back the cold-start lock that D449 removes.
 - Snapshot keys are not parsed one by one. A key is parsed when it enters
   through a change, or when the genesis builder or cutover checks it.
