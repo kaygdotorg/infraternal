@@ -11,7 +11,7 @@
  *   only `SHA-256(domain || secret)`.
  * - Connect over same-origin WSS to `/v1/mesh/browser-relay`, send the lease and reveal the secret
  *   in one message, and link the opaque pair token.
- * - Run the post-quantum exchange with the node over the link (D434): inside WASM, an ML-KEM-768
+ * - Run the post-quantum exchange with the node over the link (D434): inside WASM, an ML-KEM-1024
  *   key derives the WireGuard preshared key and the node's composite ML-DSA-65 + Ed25519 proof is
  *   checked against the identity key the caller pinned. Then complete the GotaTun Noise handshake
  *   and expose a `WebSocket`-compatible {@link MeshPeerSocket} for `MuxConnection`.

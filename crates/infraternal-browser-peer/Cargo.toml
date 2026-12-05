@@ -13,12 +13,12 @@ crate-type = ["rlib", "cdylib"]
 bytes.workspace = true
 gotatun = { version = "0.10.3", git = "https://github.com/kaygdotorg/gotatun", rev = "cfb799f3609bbe9611ce0c692b4eb653d2ca5652", default-features = false, features = ["ring"] }
 # Post-quantum exchange (D434; providers chosen by the owner 2026-12-05, J1843 option e):
-# libcrux ML-KEM-768, the shared composite signatures, and SHA-256/HKDF for the transcript and
+# libcrux ML-KEM-1024, the shared composite signatures, and SHA-256/HKDF for the transcript and
 # preshared key. All pure Rust.
 getrandom = "0.4"
 hkdf.workspace = true
 infraternal-sig.workspace = true
-libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768"] }
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha2.workspace = true
 thiserror.workspace = true

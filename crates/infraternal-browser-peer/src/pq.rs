@@ -14,7 +14,8 @@
 //! ## Providers
 //!
 //! The message layout, the transcript and the key derivation (SHA-256 and HKDF-SHA256) live here.
-//! The owner chose the providers on 2026-12-05 (J1843 option e): libcrux ML-KEM-768 and the
+//! The owner chose the libraries on 2026-12-05 (J1843 option e): libcrux ML-KEM, at the
+//! ML-KEM-1024 size that D434 sets for the mesh preshared key, and the
 //! shared composite ML-DSA-65 + Ed25519 scheme, in [`providers`]. They sit behind four narrow
 //! traits so each side's role stays explicit:
 //!
@@ -63,8 +64,8 @@ pub const PQ_FRAGMENT_HEADER: usize = 4;
 /// Largest payload in one fragment, so a fragment plus relay framing fits one relay datagram.
 pub const PQ_FRAGMENT_PAYLOAD: usize = 1_024;
 
-/// Largest reassembled hello or reply. A reply is 4,465 bytes (an ML-KEM-768 ciphertext plus a
-/// composite ML-DSA-65 + Ed25519 proof); the limit leaves room for ML-KEM-1024 as well.
+/// Largest reassembled hello or reply. A reply is 4,945 bytes (an ML-KEM-1024 ciphertext plus a
+/// composite ML-DSA-65 + Ed25519 proof), so it needs five fragments.
 pub const MAX_PQ_MESSAGE_BYTES: usize = 8 * 1024;
 
 /// Most fragments one message may use (`MAX_PQ_MESSAGE_BYTES / PQ_FRAGMENT_PAYLOAD`).
@@ -384,25 +385,25 @@ const fn check_size(message: &[u8]) -> Result<(), PqError> {
     Ok(())
 }
 
-/// The owner-chosen providers (2026-12-05, J1843 option e): libcrux ML-KEM-768 for the KEM and
+/// The owner-chosen providers (2026-12-05, J1843 option e): libcrux ML-KEM-1024 for the KEM and
 /// the shared composite ML-DSA-65 + Ed25519 scheme (`infraternal-sig`, unchanged) for the node
 /// identity proof. Both are pure Rust and need no C compiler for wasm32.
 pub mod providers {
     use super::{KemInitiator, KemResponder, NodeProver, NodeVerifier, PqError};
     use infraternal_sig::{PUBLIC_KEY_BYTES, PublicKey, SIGNATURE_BYTES, SecretKey, Signature};
-    use libcrux_ml_kem::mlkem768::{
-        self, MlKem768Ciphertext, MlKem768PrivateKey, MlKem768PublicKey,
+    use libcrux_ml_kem::mlkem1024::{
+        self, MlKem1024Ciphertext, MlKem1024PrivateKey, MlKem1024PublicKey,
     };
     use zeroize::Zeroizing;
 
     /// Composite signature context of node identity proofs. Never reuse it elsewhere.
     pub const NODE_PROOF_CONTEXT: &str = "infraternal browser node proof v1";
 
-    /// Encoded ML-KEM-768 encapsulation key length.
-    pub const KEM_EK_BYTES: usize = 1_184;
+    /// Encoded ML-KEM-1024 encapsulation key length.
+    pub const KEM_EK_BYTES: usize = 1_568;
 
-    /// Encoded ML-KEM-768 ciphertext length.
-    pub const KEM_CT_BYTES: usize = 1_088;
+    /// Encoded ML-KEM-1024 ciphertext length.
+    pub const KEM_CT_BYTES: usize = 1_568;
 
     /// Draw `N` random bytes from the platform source (Web Crypto in a browser).
     fn random<const N: usize>() -> Result<Zeroizing<[u8; N]>, PqError> {
@@ -411,30 +412,31 @@ pub mod providers {
         Ok(out)
     }
 
-    /// The browser's ML-KEM-768 decapsulation key for one attempt. The private key never leaves
-    /// this value; libcrux does not wipe it, so it lives only for one handshake.
-    pub struct MlKem768Initiator {
+    /// The browser's ML-KEM-1024 decapsulation key for one attempt. The private key never leaves
+    /// this value. The pinned libcrux fork wipes it when it is dropped, and it lives for one
+    /// handshake only.
+    pub struct MlKem1024Initiator {
         /// The private decapsulation key.
-        private: MlKem768PrivateKey,
+        private: MlKem1024PrivateKey,
         /// The encoded public key sent in the hello.
         public: Vec<u8>,
     }
 
-    impl MlKem768Initiator {
+    impl MlKem1024Initiator {
         /// Generate a fresh key pair.
         ///
         /// # Errors
         /// Returns [`PqError::Kem`] if the platform has no random source.
         pub fn generate() -> Result<Self, PqError> {
             let seed = random::<64>()?;
-            let pair = mlkem768::generate_key_pair(*seed);
+            let pair = mlkem1024::generate_key_pair(*seed);
             let public = pair.pk().to_vec();
             let (private, _) = pair.into_parts();
             Ok(Self { private, public })
         }
     }
 
-    impl KemInitiator for MlKem768Initiator {
+    impl KemInitiator for MlKem1024Initiator {
         fn encapsulation_key(&self) -> &[u8] {
             &self.public
         }
@@ -443,29 +445,29 @@ pub mod providers {
             let ciphertext: [u8; KEM_CT_BYTES] = ciphertext.try_into().map_err(|_| PqError::Kem)?;
             // ML-KEM rejects implicitly: a tampered ciphertext yields an unrelated secret, so the
             // `WireGuard` handshake then fails instead of this call.
-            Ok(Zeroizing::new(mlkem768::decapsulate(
+            Ok(Zeroizing::new(mlkem1024::decapsulate(
                 &self.private,
-                &MlKem768Ciphertext::from(ciphertext),
+                &MlKem1024Ciphertext::from(ciphertext),
             )))
         }
     }
 
-    /// The node's ML-KEM-768 encapsulator.
-    pub struct MlKem768Responder;
+    /// The node's ML-KEM-1024 encapsulator.
+    pub struct MlKem1024Responder;
 
-    impl KemResponder for MlKem768Responder {
+    impl KemResponder for MlKem1024Responder {
         fn encapsulate(
             &self,
             encapsulation_key: &[u8],
         ) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>), PqError> {
             let key: [u8; KEM_EK_BYTES] = encapsulation_key.try_into().map_err(|_| PqError::Kem)?;
-            let key = MlKem768PublicKey::from(key);
+            let key = MlKem1024PublicKey::from(key);
             // FIPS 203 §7.2 input check before encapsulating to a peer's key.
-            if !mlkem768::validate_public_key(&key) {
+            if !mlkem1024::validate_public_key(&key) {
                 return Err(PqError::Kem);
             }
             let randomness = random::<32>()?;
-            let (ciphertext, secret) = mlkem768::encapsulate(&key, *randomness);
+            let (ciphertext, secret) = mlkem1024::encapsulate(&key, *randomness);
             Ok((ciphertext.as_slice().to_vec(), Zeroizing::new(secret)))
         }
     }
@@ -536,7 +538,7 @@ pub mod providers {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::providers::{
-        CompositeNodeProver, MlKem768Initiator, MlKem768Responder, PinnedNodeVerifier,
+        CompositeNodeProver, MlKem1024Initiator, MlKem1024Responder, PinnedNodeVerifier,
     };
     use super::*;
     use infraternal_sig::SecretKey;
@@ -574,18 +576,22 @@ mod tests {
     #[test]
     fn exchange_derives_matching_keys_through_fragments() {
         let (node_key, pin) = identity();
-        let kem = MlKem768Initiator::generate().unwrap();
+        let kem = MlKem1024Initiator::generate().unwrap();
         let hello = carry(PQ_KIND_HELLO, &initiator_hello(&kem).unwrap());
         let prover = CompositeNodeProver { key: &node_key };
         let (reply, node_psk) =
-            responder_reply(&binding(), &hello, &MlKem768Responder, &prover).unwrap();
+            responder_reply(&binding(), &hello, &MlKem1024Responder, &prover).unwrap();
         assert_eq!(
             reply.len(),
-            2 + 1_088 + 2 + infraternal_sig::SIGNATURE_BYTES
+            2 + super::providers::KEM_CT_BYTES + 2 + infraternal_sig::SIGNATURE_BYTES
         );
         assert!(
             reply.len() > 2 * PQ_FRAGMENT_PAYLOAD,
             "reply spans several fragments"
+        );
+        assert!(
+            reply.len() <= MAX_PQ_MESSAGE_BYTES,
+            "reply fits the message limit"
         );
         let reply = carry(PQ_KIND_REPLY, &reply);
         let browser_psk = initiator_finish(&binding(), &kem, &reply, &pin).unwrap();
@@ -599,11 +605,11 @@ mod tests {
     fn wrong_node_identity_or_binding_is_refused() {
         let (node_key, pin) = identity();
         let (impostor_key, _) = identity();
-        let kem = MlKem768Initiator::generate().unwrap();
+        let kem = MlKem1024Initiator::generate().unwrap();
         let hello = initiator_hello(&kem).unwrap();
         let impostor = CompositeNodeProver { key: &impostor_key };
         let (forged, _) =
-            responder_reply(&binding(), &hello, &MlKem768Responder, &impostor).unwrap();
+            responder_reply(&binding(), &hello, &MlKem1024Responder, &impostor).unwrap();
         assert!(matches!(
             initiator_finish(&binding(), &kem, &forged, &pin),
             Err(PqError::NodeProof)
@@ -612,7 +618,7 @@ mod tests {
         // A genuine reply for a different node key (a coordinator substituting its own key).
         let prover = CompositeNodeProver { key: &node_key };
         let (genuine, node_psk) =
-            responder_reply(&binding(), &hello, &MlKem768Responder, &prover).unwrap();
+            responder_reply(&binding(), &hello, &MlKem1024Responder, &prover).unwrap();
         let mut swapped = binding();
         swapped.node_wg = [7; 32];
         assert!(matches!(
@@ -648,24 +654,24 @@ mod tests {
     fn malformed_messages_are_refused() {
         let (node_key, pin) = identity();
         let prover = CompositeNodeProver { key: &node_key };
-        let kem = MlKem768Initiator::generate().unwrap();
+        let kem = MlKem1024Initiator::generate().unwrap();
         assert!(matches!(
-            responder_reply(&binding(), &[0, 5, 1], &MlKem768Responder, &prover),
+            responder_reply(&binding(), &[0, 5, 1], &MlKem1024Responder, &prover),
             Err(PqError::Malformed)
         ));
         assert!(matches!(
-            responder_reply(&binding(), &[0, 3, 1, 2, 3], &MlKem768Responder, &prover),
+            responder_reply(&binding(), &[0, 3, 1, 2, 3], &MlKem1024Responder, &prover),
             Err(PqError::Kem)
         ));
         let mut hello = initiator_hello(&kem).unwrap();
         hello.push(0);
         assert!(matches!(
-            responder_reply(&binding(), &hello, &MlKem768Responder, &prover),
+            responder_reply(&binding(), &hello, &MlKem1024Responder, &prover),
             Err(PqError::Malformed)
         ));
         hello.pop();
         let (mut reply, _) =
-            responder_reply(&binding(), &hello, &MlKem768Responder, &prover).unwrap();
+            responder_reply(&binding(), &hello, &MlKem1024Responder, &prover).unwrap();
         reply.push(0);
         assert!(matches!(
             initiator_finish(&binding(), &kem, &reply, &pin),

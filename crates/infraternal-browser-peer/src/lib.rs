@@ -36,7 +36,7 @@
 
 #![forbid(unsafe_code)]
 
-/// The post-quantum exchange that runs before the first WireGuard handshake: an ML-KEM-768
+/// The post-quantum exchange that runs before the first WireGuard handshake: an ML-KEM-1024
 /// key exchange plus a composite node identity proof, which together yield the WireGuard
 /// preshared key (D434).
 pub mod pq;
@@ -226,14 +226,14 @@ impl LocalKey {
     }
 }
 
-/// WebAssembly bindings for the post-quantum exchange (D434). The ML-KEM-768 key and the derived
+/// WebAssembly bindings for the post-quantum exchange (D434). The ML-KEM-1024 key and the derived
 /// preshared key stay inside WASM; JavaScript only moves fragments and supplies the pinned node
 /// identity key.
 #[cfg(target_arch = "wasm32")]
 pub mod wasm {
     use super::pq::{
         self, Binding, PQ_KIND_HELLO, PQ_KIND_REPLY, PqAssembler, PqError, PresharedSecret,
-        providers::{MlKem768Initiator, PinnedNodeVerifier},
+        providers::{MlKem1024Initiator, PinnedNodeVerifier},
     };
     use wasm_bindgen::prelude::*;
 
@@ -246,8 +246,8 @@ pub mod wasm {
     pub struct PqHandshake {
         /// The identities bound into the transcript.
         binding: Binding,
-        /// This attempt's ML-KEM-768 decapsulation key.
-        kem: MlKem768Initiator,
+        /// This attempt's ML-KEM-1024 decapsulation key.
+        kem: MlKem1024Initiator,
         /// The pinned identity key of the target node.
         pin: PinnedNodeVerifier,
         /// Reassembles the node's reply.
@@ -282,7 +282,7 @@ pub mod wasm {
             };
             let pin =
                 PinnedNodeVerifier::new(binding.target_host_id, node_identity).map_err(to_js)?;
-            let kem = MlKem768Initiator::generate().map_err(to_js)?;
+            let kem = MlKem1024Initiator::generate().map_err(to_js)?;
             Ok(Self {
                 binding,
                 kem,
@@ -815,7 +815,7 @@ fn wire_bytes(packet: WgKind) -> Vec<u8> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::pq::providers::{
-        CompositeNodeProver, MlKem768Initiator, MlKem768Responder, PinnedNodeVerifier,
+        CompositeNodeProver, MlKem1024Initiator, MlKem1024Responder, PinnedNodeVerifier,
     };
     use super::*;
 
@@ -833,11 +833,11 @@ mod tests {
         };
         let identity = infraternal_sig::SecretKey::generate().expect("identity");
         let pin = PinnedNodeVerifier::new([3; 16], &identity.public_key().to_bytes()).expect("pin");
-        let kem = MlKem768Initiator::generate().expect("kem");
+        let kem = MlKem1024Initiator::generate().expect("kem");
         let hello = pq::initiator_hello(&kem).expect("hello");
         let prover = CompositeNodeProver { key: &identity };
         let (reply, node_psk) =
-            pq::responder_reply(&binding, &hello, &MlKem768Responder, &prover).expect("reply");
+            pq::responder_reply(&binding, &hello, &MlKem1024Responder, &prover).expect("reply");
         let browser_psk = pq::initiator_finish(&binding, &kem, &reply, &pin).expect("finish");
         (browser_psk, node_psk)
     }
