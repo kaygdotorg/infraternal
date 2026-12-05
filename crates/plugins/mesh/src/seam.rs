@@ -24,6 +24,11 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+/// IPv6 half of the same-port seam used by the direct-path monitor.
+#[path = "seam_ipv6.rs"]
+mod ipv6;
+pub(crate) use ipv6::{DirectPacket, DirectSeam};
+
 /// Probe payloads start with these bytes (`infraternal_plugin_relay::probe::MAGIC`).
 pub const MAGIC: [u8; 4] = [0x2a, b'I', b'F', b'1'];
 /// Bytes of each matching packet copied to userspace; a probe needs 112.
@@ -54,7 +59,12 @@ pub struct Seam {
 /// `(code, jump if true, jump if false, constant)`; a jump counts the
 /// instructions after the current one.
 #[must_use]
-pub fn instructions(port: u16) -> [(u16, u8, u8, u32); 16] {
+pub fn instructions(port: u16) -> [(u16, u8, u8, u32); 17] {
+    instructions_for(port, MAGIC, u32::MAX)
+}
+
+/// Match one private probe protocol so independent consumers do not wake each other.
+fn instructions_for(port: u16, magic: [u8; 4], mask: u32) -> [(u16, u8, u8, u32); 17] {
     const LD_W_ABS: u16 = 0x20;
     const LD_H_ABS: u16 = 0x28;
     const LD_B_ABS: u16 = 0x30;
@@ -68,7 +78,7 @@ pub fn instructions(port: u16) -> [(u16, u8, u8, u32); 16] {
     // SKF_AD_OFF + SKF_AD_PKTTYPE: the packet type, not packet bytes.
     const PKTTYPE: u32 = 0xffff_f004;
     const PACKET_OUTGOING: u32 = 4;
-    const DROP: u8 = 15;
+    const DROP: u8 = 16;
     let to_drop = |at: u8| DROP - at - 1;
     [
         (LD_W_ABS, 0, 0, PKTTYPE),
@@ -85,14 +95,16 @@ pub fn instructions(port: u16) -> [(u16, u8, u8, u32); 16] {
         (LD_H_IND, 0, 0, 2),
         (JEQ_K, 0, to_drop(11), u32::from(port)),
         (LD_W_IND, 0, 0, 8),
-        (JEQ_K, 0, to_drop(13), u32::from_be_bytes(MAGIC)),
+        (AND_K, 0, 0, mask),
+        (JEQ_K, 0, to_drop(14), u32::from_be_bytes(magic)),
         (RET_K, 0, 0, SNAP),
         (RET_K, 0, 0, 0),
     ]
 }
 
-fn program(port: u16) -> Vec<SockFilter> {
-    instructions(port)
+/// Build the socket filter for the selected port and masked probe bytes.
+fn program(port: u16, magic: [u8; 4], mask: u32) -> Vec<SockFilter> {
+    instructions_for(port, magic, mask)
         .iter()
         .map(|&(code, jt, jf, k)| SockFilter::new(code, jt, jf, k))
         .collect()
@@ -103,29 +115,21 @@ impl Seam {
     /// # Errors
     /// Fails without `CAP_NET_RAW` or if the filter is refused.
     pub fn open(port: u16) -> io::Result<Self> {
+        Self::open_for(port, MAGIC, u32::MAX)
+    }
+
+    /// Use the same port with a filter for a different authenticated probe family.
+    pub(crate) fn open_for(port: u16, magic: [u8; 4], mask: u32) -> io::Result<Self> {
         if port == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let raw = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::from(IPPROTO_RAW)))?;
         raw.set_nonblocking(true)?;
         raw.set_cloexec(true)?;
-        let tap = Socket::new(
-            Domain::PACKET,
-            Type::DGRAM,
-            Some(Protocol::from(i32::from(ETH_P_IP.to_be()))),
-        )?;
-        tap.set_cloexec(true)?;
-        tap.attach_filter(&program(port))?;
-        tap.set_nonblocking(true)?;
-        // Packets queued between socket() and the filter were not filtered.
-        let mut scratch = [0_u8; SNAP as usize];
-        while (&tap).read(&mut scratch).is_ok() {}
         Ok(Self {
             port,
             raw,
-            tap: tokio::net::UdpSocket::from_std(std::net::UdpSocket::from(
-                std::os::fd::OwnedFd::from(tap),
-            ))?,
+            tap: tap(ETH_P_IP, &program(port, magic, mask))?,
             delivered: AtomicU64::new(0),
         })
     }
@@ -174,6 +178,24 @@ impl Seam {
     }
 }
 
+/// Register only the datagrams admitted by a static kernel filter.
+fn tap(ethertype: u16, filter: &[SockFilter]) -> io::Result<tokio::net::UdpSocket> {
+    let socket = Socket::new(
+        Domain::PACKET,
+        Type::DGRAM,
+        Some(Protocol::from(i32::from(ethertype.to_be()))),
+    )?;
+    socket.set_cloexec(true)?;
+    socket.attach_filter(filter)?;
+    socket.set_nonblocking(true)?;
+    // Packets queued between socket() and the filter were not filtered.
+    let mut scratch = [0_u8; SNAP as usize];
+    while (&socket).read(&mut scratch).is_ok() {}
+    tokio::net::UdpSocket::from_std(std::net::UdpSocket::from(std::os::fd::OwnedFd::from(
+        socket,
+    )))
+}
+
 /// IPv4 header plus UDP header plus payload. The kernel fills the IP
 /// identification and header checksum for an `IPPROTO_RAW` socket; the UDP
 /// checksum is ours, so middleboxes that check it accept the probe.
@@ -202,7 +224,8 @@ fn datagram(
     Ok(packet)
 }
 
-fn udp_checksum(source: Ipv4Addr, destination: Ipv4Addr, segment: &[u8]) -> u16 {
+/// UDP checksum over the addresses and the common low words of the IPv4/IPv6 pseudo-header.
+fn checksum(source: &[u8], destination: &[u8], segment: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     let mut add = |bytes: &[u8]| {
         for pair in bytes.chunks(2) {
@@ -210,8 +233,8 @@ fn udp_checksum(source: Ipv4Addr, destination: Ipv4Addr, segment: &[u8]) -> u16 
             sum += u32::from(word);
         }
     };
-    add(&source.octets());
-    add(&destination.octets());
+    add(source);
+    add(destination);
     add(&[0, 17]);
     add(&u16::try_from(segment.len())
         .unwrap_or(u16::MAX)
@@ -225,6 +248,11 @@ fn udp_checksum(source: Ipv4Addr, destination: Ipv4Addr, segment: &[u8]) -> u16 
         0 => 0xffff,
         checksum => checksum,
     }
+}
+
+/// IPv4 form of the common checksum.
+fn udp_checksum(source: Ipv4Addr, destination: Ipv4Addr, segment: &[u8]) -> u16 {
+    checksum(&source.octets(), &destination.octets(), segment)
 }
 
 /// Parse one tapped IPv4 UDP datagram; `None` for anything malformed or not to `port`.
@@ -298,6 +326,7 @@ mod tests {
         assert!(parse(&v6, 2000).is_none());
     }
 
+    /// Check that jumps stay inside the program and lead to an accept or drop.
     #[test]
     fn every_filter_path_ends_in_a_return() {
         let program = instructions(51_820);
@@ -311,8 +340,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(program[14], (0x06, 0, 0, SNAP));
-        assert_eq!(program[15], (0x06, 0, 0, 0));
+        assert_eq!(program[15], (0x06, 0, 0, SNAP));
+        assert_eq!(program[16], (0x06, 0, 0, 0));
         assert_eq!(program[11].3, 51_820);
     }
 }

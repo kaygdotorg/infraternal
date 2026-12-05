@@ -1519,14 +1519,28 @@ impl Node {
 
     /// This node's mesh key as a relay [`PairSecret`](crate::relay_path::PairSecret): the
     /// secret both ends of a relayed pair derive their opaque link tokens from (D402 Q8).
-    /// Read from the node's saved private key; the key itself never leaves the secret.
+    /// Read the userspace key file or the owned kernel link. The key remains in
+    /// zeroized storage while it is used to build the secret.
     /// # Errors
-    /// Fails when the node has no saved key yet (it has never been brought up).
+    /// Fails when the active identity cannot be proved.
     #[cfg(feature = "relay")]
     pub fn relay_pair_secret(&self) -> io::Result<crate::relay_path::PairSecret> {
-        let store = self.store.as_ref().ok_or(io::ErrorKind::NotFound)?;
-        let key = store.read_private_key()?.ok_or(io::ErrorKind::NotFound)?;
-        crate::relay_path::PairSecret::from_private(&key)
+        let secret = match self.engine_kind {
+            EngineKind::Kernel => {
+                let link = self.owned_kernel_link()?;
+                let key = Device::private_key_at(link.ifindex)?;
+                crate::relay_path::PairSecret::from_private(&key[..])?
+            }
+            EngineKind::GotaTun => {
+                let store = self.store.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+                let key = store.read_private_key()?.ok_or(io::ErrorKind::NotFound)?;
+                crate::relay_path::PairSecret::from_private(&key)?
+            }
+        };
+        if self.interface_key() != Some(secret.public()) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(secret)
     }
 
     /// Return a callback for learned endpoints reported by the `GotaTun` worker.
