@@ -85,8 +85,9 @@ pub struct ForkEvidence {
     pub theirs: Arc<[u8]>,
 }
 
-/// Verified roster state for one deployment.
-#[derive(Debug)]
+/// Verified roster state for one deployment. Cloning is cheap (the state
+/// is shared); the keeper uses a clone to try a recovery before it commits.
+#[derive(Debug, Clone)]
 pub struct Verifier {
     /// Current state, published to readers by `Arc` clone.
     state: Arc<RosterState>,

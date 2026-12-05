@@ -501,3 +501,125 @@ fn cutover_conflicts_never_let_the_first_entry_win() {
     assert_eq!(plan.admitted, vec![real.clone()]);
     assert_eq!(plan.set_aside[0].1, SetAside::BadProof);
 }
+
+/// Copy `keeper.db` from `from` to `to`, dropping any write-ahead log, to
+/// simulate restoring the database from a backup.
+fn restore_db(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::copy(from.join("keeper.db"), to.join("keeper.db")).unwrap();
+    for f in ["keeper.db-wal", "keeper.db-shm"] {
+        let _ = std::fs::remove_file(to.join(f));
+    }
+}
+
+/// Order one fresh machine and return the receipt.
+fn order_machine(fx: &Fixture, keeper: &mut Keeper) -> infraternal_roster::keeper::Receipt {
+    let (record, secret) = machine(vec![]);
+    let op = Operation::AddMachine(record);
+    let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+    let p = propose(&keeper.view(), op, &fx.admin, Some(proof)).unwrap();
+    keeper.order(&p.to_bytes()).unwrap()
+}
+
+/// F11: a keeper whose database was restored behind its continuity record
+/// resumes only with an admin-signed recovery for a head at or above the
+/// generation it already signed, after importing the missing changes.
+#[test]
+fn unproven_keeper_recovers_with_admin_statement() {
+    use infraternal_roster::keeper::KeeperRecovery;
+    let fx = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("k");
+    let backup = dir.path().join("backup");
+    std::fs::create_dir(&backup).unwrap();
+    drop(new_keeper(&fx, &path));
+    restore_db(&path, &backup);
+    let mut keeper = Keeper::open(&path).unwrap();
+    let lost = order_machine(&fx, &mut keeper);
+    drop(keeper);
+    restore_db(&backup, &path);
+
+    let mut keeper = Keeper::open(&path).unwrap();
+    assert!(matches!(keeper.continuity(), Continuity::Unproven(_)));
+    let id = keeper.delegation_id();
+
+    // Resuming at the restored head would let it sign generation 1 again.
+    let old = KeeperRecovery::sign(&fx.admin, id, keeper.head()).unwrap();
+    assert!(keeper.recover(&old, &[]).is_err());
+
+    let mut peer = fx.verifier();
+    peer.offer(&lost.change).unwrap();
+    // A statement for another head, or by an unknown admin, is refused.
+    let wrong_head = KeeperRecovery::sign(&fx.admin, id, keeper.head()).unwrap();
+    assert!(
+        keeper
+            .recover(&wrong_head, std::slice::from_ref(&lost.change))
+            .is_err()
+    );
+    let stranger = LocalAdminKey::generate(AccountId::random().unwrap()).unwrap();
+    let unknown = KeeperRecovery::sign(&stranger, id, peer.head()).unwrap();
+    assert!(
+        keeper
+            .recover(&unknown, std::slice::from_ref(&lost.change))
+            .is_err()
+    );
+    assert!(matches!(keeper.continuity(), Continuity::Unproven(_)));
+
+    let good = KeeperRecovery::sign(&fx.admin, id, peer.head()).unwrap();
+    assert_eq!(
+        keeper
+            .recover(&good, std::slice::from_ref(&lost.change))
+            .unwrap(),
+        peer.head()
+    );
+    assert_eq!(keeper.continuity(), &Continuity::Proven);
+    let next = order_machine(&fx, &mut keeper);
+    assert_eq!(next.generation, 2);
+    // A second recovery is refused: continuity is proven.
+    assert!(keeper.recover(&good, &[]).is_err());
+    drop(keeper);
+    let keeper = Keeper::open(&path).unwrap();
+    assert_eq!(keeper.continuity(), &Continuity::Proven);
+    assert_eq!(keeper.changes_after(0).unwrap().len(), 2);
+}
+
+/// F11, R8: database and continuity record restored together open as
+/// Proven; a gossiped change this keeper signed halts it for good, and an
+/// admin-signed recovery that imports that change clears the halt.
+#[test]
+fn halted_keeper_recovers_with_the_missing_change() {
+    use infraternal_roster::keeper::KeeperRecovery;
+    let fx = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("k");
+    let backup = dir.path().join("backup");
+    std::fs::create_dir(&backup).unwrap();
+    drop(new_keeper(&fx, &path));
+    restore_db(&path, &backup);
+    std::fs::copy(path.join("keeper.head"), backup.join("keeper.head")).unwrap();
+    let mut keeper = Keeper::open(&path).unwrap();
+    let lost = order_machine(&fx, &mut keeper);
+    drop(keeper);
+    restore_db(&backup, &path);
+    std::fs::copy(backup.join("keeper.head"), path.join("keeper.head")).unwrap();
+
+    let mut keeper = Keeper::open(&path).unwrap();
+    assert_eq!(keeper.continuity(), &Continuity::Proven);
+    assert!(keeper.observe(&lost.change).unwrap());
+    drop(keeper);
+    let mut keeper = Keeper::open(&path).unwrap();
+    assert!(matches!(keeper.continuity(), Continuity::Halted(_)));
+
+    let id = keeper.delegation_id();
+    let stay = KeeperRecovery::sign(&fx.admin, id, keeper.head()).unwrap();
+    assert!(keeper.recover(&stay, &[]).is_err());
+    let mut peer = fx.verifier();
+    peer.offer(&lost.change).unwrap();
+    let good = KeeperRecovery::sign(&fx.admin, id, peer.head()).unwrap();
+    keeper
+        .recover(&good, std::slice::from_ref(&lost.change))
+        .unwrap();
+    drop(keeper);
+    let mut keeper = Keeper::open(&path).unwrap();
+    assert_eq!(keeper.continuity(), &Continuity::Proven);
+    assert_eq!(order_machine(&fx, &mut keeper).generation, 2);
+}

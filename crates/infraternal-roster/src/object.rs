@@ -47,6 +47,9 @@ pub mod contexts {
     pub const CLAIM: &str = "infraternal/roster/claim/v1";
     /// The permit publisher delegating a grant subkey.
     pub const PERMIT_SUBKEY: &str = "infraternal/roster/permit-subkey/v1";
+    /// An admin confirming the head an Unproven or Halted keeper resumes
+    /// from.
+    pub const KEEPER_RECOVERY: &str = "infraternal/roster/keeper-recovery/v1";
 }
 
 /// Digest domains, distinct from the signature contexts.
@@ -69,6 +72,8 @@ pub(crate) mod domains {
     pub const SETUP_SECRET: &[u8] = b"infraternal roster setup secret v1";
     /// Permit subkey statement.
     pub const PERMIT_SUBKEY: &[u8] = b"infraternal roster permit subkey v1";
+    /// Keeper recovery statement.
+    pub const KEEPER_RECOVERY: &[u8] = b"infraternal roster keeper recovery v1";
 }
 
 /// Which object follows the header.

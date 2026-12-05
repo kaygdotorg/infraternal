@@ -37,7 +37,9 @@
 //! - [`Keeper::observe`] takes any change seen in gossip. A change this
 //!   keeper's key ordered that its database does not hold proves a rollback
 //!   or a second writer: the keeper halts for good (the halt is stored, so a
-//!   restart does not clear it). Recovery is an explicit admin action.
+//!   restart does not clear it). Recovery is an explicit admin action:
+//!   [`Keeper::recover`] with a [`KeeperRecovery`] an admin signed for the
+//!   head the keeper resumes from (#763 F11).
 //!
 //! - after an admin replaces the keeper delegation, this keeper refuses
 //!   every write ([`KeeperError::Replaced`]): its key no longer orders
@@ -182,6 +184,62 @@ pub struct SetupClaim {
     pub record: MachineRecord,
     /// The machine's signature over [`claim_statement`].
     pub proof: RawSignature,
+}
+
+/// An admin's signed confirmation of the head an Unproven or Halted keeper
+/// resumes from. See [`Keeper::recover`].
+///
+/// The admin checks the head against an independent source (another
+/// admin device or peers' pins) before signing. The signature covers
+/// [`recovery_statement`] under [`contexts::KEEPER_RECOVERY`], so it cannot
+/// be replayed as any other roster signature, for another keeper, or for
+/// another head.
+#[derive(Debug, Clone)]
+pub struct KeeperRecovery {
+    /// The admin key that signed; it must be live at `head`.
+    pub admin_id: crate::ids::AdminId,
+    /// The keeper delegation that resumes.
+    pub keeper_id: DelegationId,
+    /// The confirmed head.
+    pub head: HeadTuple,
+    /// The admin's signature over [`recovery_statement`].
+    pub signature: RawSignature,
+}
+
+impl KeeperRecovery {
+    /// Sign a recovery for `keeper_id` at `head` with an admin key.
+    ///
+    /// # Errors
+    ///
+    /// The signer's error (locked, cancelled, failed).
+    pub fn sign(
+        admin: &dyn crate::admin::AdminSigner,
+        keeper_id: DelegationId,
+        head: HeadTuple,
+    ) -> Result<Self, crate::admin::SignError> {
+        let statement = recovery_statement(&keeper_id, &head);
+        Ok(Self {
+            admin_id: admin.admin_id(),
+            keeper_id,
+            head,
+            signature: admin.sign(contexts::KEEPER_RECOVERY, &statement.0)?,
+        })
+    }
+}
+
+/// The digest an admin signs to recover a keeper: deployment, keeper
+/// delegation ID, head generation and head digest.
+#[must_use]
+pub fn recovery_statement(keeper_id: &DelegationId, head: &HeadTuple) -> Digest {
+    Digest::of(
+        crate::object::domains::KEEPER_RECOVERY,
+        &[
+            &head.deployment.0,
+            &keeper_id.0,
+            &head.generation.to_be_bytes(),
+            &head.digest.0,
+        ],
+    )
 }
 
 /// The roster keeper for one deployment.
@@ -482,8 +540,130 @@ impl Keeper {
         if self.receipt_by_digest(&digest)?.is_some() {
             return Ok(false);
         }
+        self.db.execute(
+            "INSERT INTO meta (name, value) VALUES ('halt_generation', ?1)
+             ON CONFLICT(name) DO UPDATE SET value = max(value, excluded.value)",
+            params![&delta.header.generation.to_be_bytes()[..]],
+        )?;
         self.halt("a change ordered by this keeper is missing from its database")?;
         Ok(true)
+    }
+
+    /// Resume an Unproven or Halted keeper from an admin-confirmed head.
+    ///
+    /// `missing` are the changes after the database head, oldest first,
+    /// that the keeper lacks (for example fetched from peers after a
+    /// restore); pass none when the database already holds the confirmed
+    /// head. Each one is verified like any peer would. The result must be
+    /// exactly `recovery.head`, signed by an admin live at that head.
+    ///
+    /// The keeper never resumes below a generation it may already have
+    /// signed: the head must be at least the generation in its continuity
+    /// record and the generation of the change that halted it. Resuming
+    /// lower could make it sign a second child of a parent, a fork.
+    ///
+    /// On success the changes and their setup claims are stored in one
+    /// transaction, the halt is cleared, the continuity record is
+    /// rewritten, and the keeper may write again.
+    ///
+    /// # Errors
+    ///
+    /// [`KeeperError::Refused`] when the keeper is already proven, a change
+    /// does not extend the head, the head or keeper differs from the
+    /// statement, the admin or signature is wrong, or the head is too old;
+    /// or a database or file error (nothing is cleared then).
+    pub fn recover(
+        &mut self,
+        recovery: &KeeperRecovery,
+        missing: &[Vec<u8>],
+    ) -> Result<HeadTuple, KeeperError> {
+        if self.continuity == Continuity::Proven {
+            return Err(RosterError::Refused("keeper continuity is already proven").into());
+        }
+        if recovery.keeper_id != self.key.delegation_id {
+            return Err(RosterError::Refused("recovery names another keeper").into());
+        }
+        let mut candidate = self.verifier.clone();
+        for change in missing {
+            if candidate.offer(change)? != Offer::Applied {
+                return Err(RosterError::Refused("recovery changes must extend the head").into());
+            }
+        }
+        let head = candidate.head();
+        if recovery.head != head {
+            return Err(RosterError::Refused("recovery statement names another head").into());
+        }
+        let view = candidate.view();
+        let admin = view
+            .admin(&recovery.admin_id)
+            .ok_or(RosterError::Signature(
+                "recovery admin is not in the roster",
+            ))?;
+        let statement = recovery_statement(&recovery.keeper_id, &head);
+        verify_with(
+            &admin.key,
+            contexts::KEEPER_RECOVERY,
+            &statement.0,
+            &recovery.signature,
+            "keeper recovery",
+        )?;
+        if head.generation < self.signed_floor()? {
+            return Err(RosterError::Refused(
+                "recovery head is below a generation this keeper may have signed",
+            )
+            .into());
+        }
+        let tx = self.db.transaction()?;
+        for change in missing {
+            let delta = Delta::from_bytes(change).map_err(RosterError::from)?;
+            let generation = i64::try_from(delta.header.generation)
+                .map_err(|_| RosterError::Refused("generation overflow"))?;
+            tx.execute(
+                "INSERT INTO changes (generation, digest, bytes) VALUES (?1, ?2, ?3)",
+                params![generation, &delta.digest().0[..], change],
+            )?;
+            if let Operation::ClaimSetupUse(claim) = &delta.op {
+                tx.execute(
+                    "INSERT INTO claims (policy_id, request_id, record, generation) VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        &claim.policy_id.0[..],
+                        &claim.request_id.0[..],
+                        claim.record.to_bytes(),
+                        generation
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO meta (name, value) VALUES ('time_high_water', ?1)
+                     ON CONFLICT(name) DO UPDATE SET value = max(value, excluded.value)",
+                    params![&claim.accepted_at.to_be_bytes()[..]],
+                )?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM meta WHERE name IN ('halted', 'halt_generation')",
+            [],
+        )?;
+        tx.commit()?;
+        drop(view);
+        self.verifier = candidate;
+        self.write_continuity()?;
+        self.continuity = Continuity::Proven;
+        Ok(head)
+    }
+
+    /// The lowest head this keeper may resume from: the generation in its
+    /// continuity record (when readable) and the generation of the change
+    /// that halted it, whichever is higher.
+    fn signed_floor(&self) -> Result<u64, KeeperError> {
+        let recorded = match fs::read(self.dir.join("keeper.head")) {
+            Ok(bytes) => HeadTuple::from_bytes(&bytes).map_or(0, |h| h.generation),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e.into()),
+        };
+        let halted = meta(&self.db, "halt_generation")?
+            .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
+            .map_or(0, u64::from_be_bytes);
+        Ok(recorded.max(halted))
     }
 
     /// Countersign, store and apply one checked change.
