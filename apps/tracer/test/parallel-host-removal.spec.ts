@@ -82,7 +82,7 @@ async function pick(page: Page, name: string): Promise<void> {
   await page.keyboard.press("Control+Shift+KeyK");
   await expect(page.locator("#palette-input")).toBeVisible();
   await page.locator("#palette-input").fill(`Remove host: ${name}`);
-  await page.locator("#palette-input").fill("worker"); await page.waitForTimeout(1500); console.log("DBGPAL", JSON.stringify(await page.evaluate(() => document.body.dataset.dbg)));
+  await page.locator("#palette-input").fill(""); await page.waitForTimeout(1500); console.log("DBGPAL", JSON.stringify(await page.evaluate(() => ({ ds: { ...document.body.dataset }, url: location.href, rows: [...document.querySelectorAll("#palette [role=option]")].map((n) => n.textContent) }))));
   await page.getByRole("option").filter({ hasText: `Remove host: ${name}` }).click();
 }
 
