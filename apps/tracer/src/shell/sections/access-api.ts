@@ -47,6 +47,10 @@ export interface RuleReview {
   readonly points: readonly string[];
   readonly effects: readonly string[];
   readonly next?: RuleCursor;
+  /** The server's confirmation of exactly this removal (first page only). A write must send it back. */
+  readonly receipt?: string;
+  /** Proves the next page belongs to the same review. Send it with `next`. */
+  readonly continuation?: string;
 }
 
 /** Read a dictionary from a JSON reply without treating arrays as objects. */
@@ -105,10 +109,10 @@ export async function saveRuleNote(actions: AccessActions, name: string | undefi
 }
 
 /** Read the exact signed-in preview for one proposed change and one page. */
-export async function previewRule(actions: AccessActions, change: RuleDraft | string, cursor?: RuleCursor): Promise<RuleReview> {
+export async function previewRule(actions: AccessActions, change: RuleDraft | string, cursor?: RuleCursor, continuation?: string): Promise<RuleReview> {
   const reply = await actions.call("mesh.rule.preview", {
     change: typeof change === "string" ? { operation: "remove", name: change } : { operation: "add", rule: change },
-    ...(cursor ? { cursor } : {}),
+    ...(cursor ? { cursor, ...(continuation ? { continuation } : {}) } : {}),
   });
   if (reply.complete === false || !natural(reply.revision) || !Array.isArray(reply.pairs)) {
     throw new Error("The server could not review this rule yet.");
@@ -118,16 +122,21 @@ export async function previewRule(actions: AccessActions, change: RuleDraft | st
     throw new Error("Couldn’t read more affected machines.");
   }
   const effects = reply.pairs.flatMap((pair: unknown) => points(record(pair)?.points));
+  if ((reply.review !== undefined && typeof reply.review !== "string") || (reply.continuation !== undefined && typeof reply.continuation !== "string")) {
+    throw new Error("Couldn’t read the review receipt.");
+  }
   return {
     revision: reply.revision, points: points(reply.points), effects,
+    ...(reply.review ? { receipt: reply.review as string } : {}),
+    ...(reply.continuation ? { continuation: reply.continuation as string } : {}),
     ...(next ? { next: { revision: next.revision as number, offset: next.offset as number } } : {}),
   };
 }
 
-/** Delete by the server's canonical name after the person reads the removal preview. */
-export async function deleteRule(actions: AccessActions, name: string): Promise<void> {
+/** Delete by the server's canonical name, with the receipt of the removal preview the person read. The server refuses a delete without it. */
+export async function deleteRule(actions: AccessActions, name: string, receipt: string): Promise<void> {
   const { ACTION } = await import("../../canvas/mesh/api-load.on-demand");
-  await actions.call(ACTION.remove, { name });
+  await actions.call(ACTION.remove, { name, review: receipt });
 }
 
 /** Send the same rule that the person reviewed. */

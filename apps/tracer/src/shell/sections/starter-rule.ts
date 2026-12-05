@@ -39,6 +39,10 @@ interface StarterPage {
   pairs: ChangedReach[];
   next_cursor: RuleCursor | null;
   loses_ssh_to_server: number[];
+  /** Confirms this exact change, on the last page. */
+  review?: string;
+  /** Proves the next page belongs to the same review. */
+  continuation?: string;
 }
 
 /** Describe the after state without treating an unknown wire value as open access. */
@@ -76,12 +80,12 @@ function mountStarter(context: ViewContext, mesh: MeshSource, actions: AccessAct
   const live = (version: number): boolean => !signal.aborted && version === generation;
 
   /** Show each page before allowing the commit. A changed revision forces a new review. */
-  const preview = async (current: boolean, version: number, cursor?: RuleCursor): Promise<void> => {
+  const preview = async (current: boolean, version: number, cursor?: RuleCursor, continuation?: string): Promise<void> => {
     const policy = current ? "Deny" : "Allow";
     status.textContent = "Checking who is affected…";
     clear();
     try {
-      const reply = await actions.call("mesh.default.preview", { default_policy: policy, ...(cursor ? { cursor } : {}) });
+      const reply = await actions.call("mesh.default.preview", { default_policy: policy, ...(cursor ? { cursor, ...(continuation ? { continuation } : {}) } : {}) });
       if (!live(version)) return;
       const page = reply as unknown as StarterPage;
       if (!Number.isSafeInteger(page.revision) || !Array.isArray(page.pairs) || !Array.isArray(page.loses_ssh_to_server)
@@ -99,7 +103,7 @@ function mountStarter(context: ViewContext, mesh: MeshSource, actions: AccessAct
         clear();
         status.textContent = "Replacing this rule…";
         try {
-          await actions.call("mesh.default.set", { default_policy: policy, expected_revision: page.revision });
+          await actions.call("mesh.default.set", { default_policy: policy, expected_revision: page.revision, ...(page.review ? { review: page.review } : {}) });
           if (live(version)) open();
         } catch (error) {
           if (live(version)) {
@@ -113,7 +117,7 @@ function mountStarter(context: ViewContext, mesh: MeshSource, actions: AccessAct
           { title: "Live connections", points: [{ text: "The server cannot report live connection counts for the starter rule." }] }],
         actions: [
           { label: "Keep starter rule", tone: "secondary", run: () => open() },
-          page.next_cursor ? { label: "Review more machines", tone: "primary", run: () => { void preview(current, version, page.next_cursor!); } }
+          page.next_cursor ? { label: "Review more machines", tone: "primary", run: () => { void preview(current, version, page.next_cursor!, page.continuation); } }
             : { label: "Replace starter rule", tone: current ? "danger" : "primary", run: () => { void commit(); } },
         ],
       });

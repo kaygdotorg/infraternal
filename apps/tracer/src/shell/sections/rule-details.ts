@@ -77,26 +77,23 @@ export function mountRuleDetails(context: ViewContext, mesh: MeshSource, actions
   };
 
   /** Load and display a complete page before any removal can be confirmed. */
-  const removal = async (name: string, version: number, cursor?: RuleCursor): Promise<void> => {
+  const removal = async (name: string, version: number, cursor?: RuleCursor, receipt?: string): Promise<void> => {
     status.textContent = "Checking who loses access…";
     try {
-      const page = await previewRule(actions, name, cursor);
+      // The first page carries the receipt; every later page is sent with it, and the removal confirms with it.
+      const page = await previewRule(actions, name, cursor, receipt);
+      const confirmation = receipt ?? page.receipt;
+      if (!confirmation) throw new Error("The server did not confirm the review.");
       if (!current(version)) return;
       clear();
       status.textContent = "";
       const destination = page.next;
       const remove = async (): Promise<void> => {
         review?.dispose();
-        status.textContent = "Checking the rule again…";
+        status.textContent = "Removing this rule…";
         try {
-          const latest = await previewRule(actions, name, cursor);
-          if (!current(version)) return;
-          if (latest.revision !== page.revision || latest.next || JSON.stringify(latest.effects) !== JSON.stringify(page.effects)) {
-            status.textContent = "Access changed. Review who loses access again.";
-            restartRemoval(name, version);
-            return;
-          }
-          await deleteRule(actions, name);
+          // The receipt binds this exact removal, the current policy and this browser session: if access changed, the server refuses.
+          await deleteRule(actions, name, confirmation);
           if (!signal.aborted) open("list");
         } catch (error) {
           if (!current(version)) return;
@@ -112,8 +109,9 @@ export function mountRuleDetails(context: ViewContext, mesh: MeshSource, actions
         ],
         actions: [
           { label: "Keep rule", tone: "secondary", run: () => open("rule") },
-          destination ? { label: "Review more machines", tone: "primary", run: () => { review?.dispose(); void removal(name, version, destination); } }
-            : { label: "Remove rule", tone: "danger", run: () => { void remove(); } },
+          // Later pages are optional: the receipt of the first page already covers every affected pair.
+          ...(destination ? [{ label: "Review more machines", tone: "secondary" as const, run: () => { review?.dispose(); void removal(name, version, destination, confirmation); } }] : []),
+          { label: "Remove rule", tone: "danger", run: () => { void remove(); } },
         ],
       });
       content.append(...sentenceCard(), review.root);
