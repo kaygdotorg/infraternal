@@ -364,6 +364,46 @@ export async function writeAdminWindow(minutes: number, device: string): Promise
   }
 }
 
+/**
+ * One API key as the server lists it for the signed-in person (`/auth/api-list`). `id` is the key's public digest, never its
+ * secret. `endsAt` is when the key stops working at the latest (its inactivity end or its approved hard end, whichever is
+ * first), in Unix seconds. `hardEndsAt` is the approved hard end, or `undefined` for a key with none (D383).
+ */
+export interface ApiKeyRow { id: string; device: string; scopes: string[]; endsAt: number; hardEndsAt: number | undefined }
+
+/** Reads the signed-in person's active API keys, following the server's pages. Throws `AuthError` when the server refuses. */
+export async function listApiKeys(): Promise<ApiKeyRow[]> {
+  const rows: ApiKeyRow[] = [];
+  let after: number | undefined;
+  // The server returns at most 64 per page; a person with more than a few pages of keys is not a real case, so the loop is bounded.
+  for (let page = 0; page < 16; page++) {
+    const reply = await post<{ keys?: unknown; next_cursor?: unknown }>("api-list", after === undefined ? {} : { after });
+    for (const raw of Array.isArray(reply.keys) ? reply.keys : []) {
+      const k = raw as Record<string, unknown>;
+      if (typeof k.id !== "string" || typeof k.device !== "string" || typeof k.expires_at !== "number") continue;
+      rows.push({
+        id: k.id, device: k.device, endsAt: k.expires_at,
+        scopes: Array.isArray(k.scopes) ? k.scopes.filter((s): s is string => typeof s === "string") : [],
+        hardEndsAt: typeof k.hard_expires_at === "number" ? k.hard_expires_at : undefined,
+      });
+    }
+    if (typeof reply.next_cursor !== "number") break;
+    after = reply.next_cursor;
+  }
+  return rows;
+}
+
+/**
+ * Revokes one API key of the signed-in person. The server wants a review first: the dry run names the exact key and returns a
+ * one-time receipt, and the commit spends that receipt. The person already confirmed in the page, so both calls run together.
+ * No passkey tap is added (D371: `keys:write` revokes without one, and the browser session is the person's own).
+ */
+export async function revokeApiKey(id: string): Promise<void> {
+  const review = await post<{ review_token?: unknown }>("api-revoke", { id, dry_run: true });
+  if (typeof review.review_token !== "string") throw new AuthError("The server did not review this key. Try again.");
+  await post("api-revoke", { id, dry_run: false, review_token: review.review_token });
+}
+
 /** Checks the secure cookie when the app starts or returns to the foreground. */
 export async function checkSession(): Promise<AuthSession | undefined> {
   try {

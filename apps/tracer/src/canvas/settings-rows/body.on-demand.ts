@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * The inside of one Settings window (issue #304): settings rows (default, allowed range, Reset, help, and a refusal when a value is
- * out of range), then its fact lists and key list, or an existing Settings panel reused as it
+ * out of range), then its fact lists and the live key list, or an existing Settings panel reused as it
  * is (Shortcuts, About, the signed-in devices, a block or two of Appearance, …). The window's own pill names the group and
  * the breadcrumb names the component, so the body repeats neither (TASTE: never repeat the heading in the rows below it). The
  * "?" that opens the group's docs is the first button of the window's action group (`docs/docs-adapter.ts`), not part of the body.
@@ -11,21 +11,20 @@
  */
 import { ICONS } from "../../../../../packages/ui/src/icons";
 import { createSettingRow, type SettingRow } from "../../../../../packages/ui/src/setting-row";
-import { renderFacts } from "../../../../../packages/ui/src/settings-panels";
+import { heading, renderFacts } from "../../../../../packages/ui/src/settings-panels";
 import { mountConfirmTip } from "../../../../../packages/ui/src/tooltip";
 import { onDemand } from "../../on-demand";
 import type { Ctx } from "../context";
 import { el } from "../dom";
-import type { GroupDef, KeyDef, PanelId } from "./catalog";
+import type { GroupDef, PanelId } from "./catalog";
 import { SETTING_DEFS, type SettingDef } from "./definitions.on-demand";
+import type { KeysSource } from "./keys";
 import type { Spot } from "./model";
 import { updatesSource } from "../updates/source";
 import { routesSource } from "../mesh/networks";
 
 /** Live rows by window and setting, so ⌘K can show one. A window registers on render and leaves on cleanup. */
 const live = new Map<string, Map<string, SettingRow>>();
-/** Keys the person revoked in this session (the list is a source's data). */
-const revoked = new Set<string>();
 
 export function revealSetting(windowId: string, settingId: string): void {
   const row = live.get(windowId)?.get(settingId);
@@ -36,38 +35,84 @@ export function revealSetting(windowId: string, settingId: string): void {
   row.found();
 }
 
-const KIND_NAME = { cli: "Command line", mcp: "AI tool" } as const;
 const KEY_ICON = '<circle cx="8.5" cy="12" r="3.5"/><path d="M12 12h9M18 12v3M15 12v2"/>';
 
-/** The command-line and AI-tool keys: name, kind, last used, when it runs out, and Revoke (with the compact confirmation). */
-function renderKeys(pane: HTMLElement, keys: readonly KeyDef[]): () => void {
-  const list = el("ul", "ui-sp-devices ui-row-card cl-keys");
-  const paint = (): void => {
-    list.replaceChildren();
-    for (const key of keys.filter((k) => !revoked.has(k.id))) {
-      const li = el("li", "ui-sp-device ui-list-tint");
-      li.dataset.id = key.id;
-      li.innerHTML = `<span class="ui-sp-kind" aria-hidden="true"><svg viewBox="0 0 24 24">${KEY_ICON}</svg></span><span class="ui-sp-names"><span class="ui-sp-name-row"><span class="ui-sp-name"></span></span><span class="ui-sp-sub"></span></span><span class="ui-sp-actions"></span>`;
-      li.querySelector<HTMLElement>(".ui-sp-name")!.textContent = key.name;
-      // One short fact to a line: a window a fifth of the screen wide has no room for them side by side.
-      li.querySelector<HTMLElement>(".ui-sp-sub")!.textContent = `${KIND_NAME[key.kind]}\nLast used ${key.lastUsed}\nExpires ${key.expires}`;
-      const revoke = el("button", "ui-window-action");
-      revoke.type = "button";
-      revoke.setAttribute("aria-label", `Revoke ${key.name}`);
-      revoke.dataset.tip = "Revoke";
-      revoke.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS.close}</svg>`;
-      revoke.addEventListener("click", () => mountConfirmTip(revoke, {
-        title: `Revoke ${key.name}?`, effect: "Anything using this key stops working. You can make a new one.",
-        named: true, confirmLabel: "Revoke key", cancelLabel: "Keep key", onConfirm: () => { revoked.add(key.id); paint(); },
-      }));
-      li.querySelector(".ui-sp-actions")!.append(revoke);
-      list.append(li);
-    }
-    if (!list.children.length) list.append(el("li", "ui-sp-device ui-list-tint cl-settings-later", "No keys. Make one from the command line."));
+/**
+ * One key row: the key icon, its name, its facts one to a line, and Revoke with the compact confirmation. Every key group draws
+ * its rows with it, so a key looks the same in each group.
+ * `revoke` runs after the person confirms; the row is the caller's to remove.
+ */
+function keyItem(key: { id: string; name: string; sub: string }, revoke: (row: HTMLElement) => void): HTMLElement {
+  const li = el("li", "ui-sp-device ui-list-tint");
+  li.dataset.id = key.id;
+  li.innerHTML = `<span class="ui-sp-kind" aria-hidden="true"><svg viewBox="0 0 24 24">${KEY_ICON}</svg></span><span class="ui-sp-names"><span class="ui-sp-name-row"><span class="ui-sp-name"></span></span><span class="ui-sp-sub"></span></span><span class="ui-sp-actions"></span>`;
+  li.querySelector<HTMLElement>(".ui-sp-name")!.textContent = key.name;
+  // One short fact to a line: a window a fifth of the screen wide has no room for them side by side.
+  li.querySelector<HTMLElement>(".ui-sp-sub")!.textContent = key.sub;
+  const button = el("button", "ui-window-action");
+  button.type = "button";
+  button.setAttribute("aria-label", `Revoke ${key.name}`);
+  button.dataset.tip = "Revoke";
+  button.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS.close}</svg>`;
+  button.addEventListener("click", () => mountConfirmTip(button, {
+    title: `Revoke ${key.name}?`, effect: "Anything using this key stops working. You can make a new one.",
+    named: true, confirmLabel: "Revoke key", cancelLabel: "Keep key", onConfirm: () => revoke(li),
+  }));
+  li.querySelector(".ui-sp-actions")!.append(button);
+  return li;
+}
+
+/**
+ * The person's real keys, in D370's fixed groups (`settings-rows/keys.ts`), each under a heading in its own card. It reads once
+ * when the window draws and once after each revoke: no timer, no poll, nothing wakes while the window is idle. A failed read
+ * leaves one plain line and a Try again button, like a setting that could not load. A revoke that fails keeps the row and says why
+ * in a toast. A revoked row fades out in the short press time (skipped under reduced motion) before the list is read again.
+ */
+function renderLiveKeys(cx: Ctx, pane: HTMLElement, source: KeysSource): () => void {
+  const root = el("div", "ui-sp cl-keys-live");
+  pane.append(root);
+  let gone = false;
+  const status = (text: string, retry?: () => void): void => {
+    root.replaceChildren();
+    root.append(el("p", "cl-settings-later", text));
+    if (!retry) return;
+    const again = el("button", "ui-button");
+    again.type = "button";
+    again.dataset.button = "primary";
+    again.textContent = "Try again";
+    again.addEventListener("click", retry, { once: true });
+    root.append(again);
   };
-  paint();
-  pane.append(list);
-  return () => list.remove();
+  const load = (): void => {
+    void source.list().then((groups) => {
+      if (gone) return;
+      root.replaceChildren();
+      if (!groups.length) { status("No keys. Make one from the command line."); return; }
+      for (const group of groups) {
+        const section = el("section");
+        section.dataset.group = group.id;
+        section.append(heading(group.title));
+        const list = el("ul", "ui-sp-devices ui-row-card cl-keys");
+        for (const key of group.rows) {
+          list.append(keyItem({ id: key.id, name: key.name, sub: `Access: ${key.access}\nEnds ${key.ends}` }, (row) => {
+            row.setAttribute("aria-busy", "true");
+            void source.revoke(key.id).then(async () => {
+              const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+              if (!reduced && !gone) await row.animate({ opacity: [1, 0] }, { duration: 120, easing: "ease-out", fill: "forwards" }).finished.catch(() => undefined);
+              if (!gone) load();
+            }, (error: unknown) => {
+              row.removeAttribute("aria-busy");
+              cx.toast.show({ message: error instanceof Error ? error.message : "Couldn't revoke this key." });
+            });
+          }));
+        }
+        section.append(list);
+        root.append(section);
+      }
+    }, () => { if (!gone) status("Couldn't load your keys.", load); });
+  };
+  load();
+  return () => { gone = true; root.remove(); };
 }
 
 /** The panels a window shows, from the table's `panel` (one or several). */
@@ -145,7 +190,8 @@ export function renderGroup(cx: Ctx, pane: HTMLElement, windowId: string, { comp
   }
   const data = updates || routes ? undefined : source.data?.(comp.id, group.id);
   if (data?.facts?.length) { disposers.push(renderFacts(pane, group.title, data.facts.map((g) => ({ title: g.title, rows: g.rows })))); }
-  if (data?.keys) { disposers.push(renderKeys(pane, data.keys)); }
+  const liveKeys = source.keys?.(comp.id, group.id);
+  if (liveKeys) disposers.push(renderLiveKeys(cx, pane, liveKeys));
 
   // The Appearance Themes window: the strip of theme cards, then the controls that edit the selected one. Loaded when the window draws (D188).
   if (group.themes) {

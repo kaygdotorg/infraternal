@@ -10,6 +10,8 @@ import type { ViewId } from "../model/types";
 import { SETTINGS_MAP, type ComponentDef, type GroupData } from "../settings-rows/catalog";
 import { onDemand } from "../../on-demand";
 import { createRowsSource } from "../settings-rows/source";
+import { groupKeys, type KeysSource } from "../settings-rows/keys";
+import type { ApiKeyRow } from "../../auth";
 import type { MockWorld } from "./world";
 
 /** Every setting's value, kept for the session so a window that is rebuilt (a role change) keeps what was typed. */
@@ -34,11 +36,6 @@ const defs = () => onDemand(() => import("../settings-rows/entries.on-demand"));
  * have no live backend in the mockup.
  */
 const EXAMPLE: Readonly<Record<string, GroupData>> = {
-  "you.apps": { keys: [
-    { id: "k1", name: "laptop", kind: "cli", lastUsed: "2 hours ago", expires: "in 28 days" },
-    { id: "k2", name: "Claude Code", kind: "mcp", lastUsed: "yesterday", expires: "in 21 days" },
-    { id: "k3", name: "build script", kind: "cli", lastUsed: "6 days ago", expires: "in 24 days" },
-  ] },
   "mesh.keys": { facts: [{ title: "Machine Authority", rows: [{ key: "Expires", value: "in 9 years" }, { key: "Lock", value: "locked until an administrator confirms with a passkey" }] }] },
   "mesh.access": { facts: [{ title: "Who Can Reach What", rows: [{ key: "Rules", value: "14" }, { key: "Through A Relay", value: "3" }, { key: "Open To Everyone", value: "none" }] }] },
   "mesh.connections": { facts: [{ title: "Now", rows: [{ key: "Direct", value: "5" }, { key: "Through A Relay", value: "3" }, { key: "Offline", value: "1" }] }] },
@@ -46,6 +43,31 @@ const EXAMPLE: Readonly<Record<string, GroupData>> = {
   "sharing.published-services": { facts: [{ title: "Reachable From Outside", rows: [{ key: "grafana", value: "monitor01:3000" }, { key: "docs", value: "build-01:8080" }] }] },
   "about.licences": { facts: [{ title: "infraternal", rows: [{ key: "Licence", value: "AGPL-3.0-only" }] }] },
 };
+
+/**
+ * The test double's API keys, kept in memory for the session: the same shape the product reads from the server, so the
+ * live list, its groups and Revoke can be seen and tested without a server. Revoking one answers after a short wait, as a
+ * server would. `?keysfail=revoke` makes every revoke refuse once, so the failure toast can be checked. Test double only.
+ */
+const mockKeys = (() => {
+  /** Each key with the days it has left; `endsAt` is worked out when the list is read. */
+  const keys: Array<Omit<ApiKeyRow, "endsAt"> & { days: number }> = [
+    { id: "k1", device: "laptop", scopes: ["hosts:read", "sessions:read", "status:read"], hardEndsAt: undefined, days: 28 },
+    { id: "k2", device: "Claude Code", scopes: ["hosts:read", "terminal:connect", "keys:read", "keys:write"], hardEndsAt: undefined, days: 21 },
+    { id: "k3", device: "build script", scopes: ["hosts:read", "status:read"], hardEndsAt: undefined, days: 24 },
+  ];
+  let refuse = new URLSearchParams(location.search).get("keysfail") === "revoke";
+  const source: KeysSource = {
+    list: async () => { const now = Math.floor(Date.now() / 1000); return groupKeys(keys.map(({ days, ...k }) => ({ ...k, endsAt: now + days * 86_400 })), now); },
+    revoke: async (id) => {
+      await new Promise((r) => setTimeout(r, 250));
+      if (refuse) { refuse = false; throw new Error("Couldn't revoke this key. It may already be gone."); }
+      const at = keys.findIndex((k) => k.id === id);
+      if (at >= 0) keys.splice(at, 1);
+    },
+  };
+  return source;
+})();
 
 /**
  * The test double's Settings source: every setting backed in memory for the session, example facts and keys for the groups
@@ -63,6 +85,7 @@ export function createMockSettings(world: MockWorld): SettingsSource & { map(): 
         },
         write: async (v) => { const m = await defs(), def = m.SETTING_DEFS[id]; if (def && v === m.defaultOf(def)) values.delete(id); else values.set(id, v); },
       }),
+      keys: (comp, group) => `${comp}.${group}` === emptied || `${comp}.${group}` !== "you.apps" ? undefined : mockKeys,
       data: (comp, group) => `${comp}.${group}` === emptied ? undefined : EXAMPLE[`${comp}.${group}`],
       value: (s, standard) => values.get(s.id) ?? standard,
   });
