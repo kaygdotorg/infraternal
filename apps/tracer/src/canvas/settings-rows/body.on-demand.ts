@@ -95,12 +95,20 @@ function renderLiveKeys(cx: Ctx, pane: HTMLElement, source: KeysSource): () => v
   let data: KeyGroup[] = [];
   let filter: ChipInputController | undefined;
   let lists: HTMLElement | undefined;
+  /**
+   * The tallest the groups have been since the keys were last read. The filter keeps the list at least this tall, so a tap
+   * on a scope chip never makes the window shorter: a shorter window at the end of a phone column would clamp the column's
+   * scroll and slide the page under the finger. A new read of the keys (after a Revoke) starts over.
+   */
+  let held = 0;
   /** The tap-to-toggle chip of each scope, so a chip in the filter field and its toggle always agree. */
   let toggles = new Map<string, HTMLButtonElement>();
   /** Draws the groups that match the filter; the filter field itself stays put while the person types. */
   const draw = (): void => {
+    held = Math.max(held, lists?.offsetHeight ?? 0);
     lists?.remove();
     lists = el("div", "cl-keys-groups");
+    if (held) lists.style.minHeight = `${held}px`;
     const shown = filterKeys(data, filter?.chips().map((c) => c.id) ?? [], filter?.input.value ?? "");
     if (!shown.length) lists.append(el("p", "cl-settings-later", "No key matches."));
     for (const group of shown) {
@@ -129,9 +137,13 @@ function renderLiveKeys(cx: Ctx, pane: HTMLElement, source: KeysSource): () => v
   const load = (): void => {
     void source.list().then((groups) => {
       if (gone) return;
+      // A Revoke reads the keys again; what the person had chosen to look at stays chosen.
+      const kept = { chips: filter?.chips().map((c) => c.id) ?? [], text: filter?.input.value ?? "" };
       filter?.dispose();
       filter = undefined;
       root.replaceChildren();
+      lists = undefined;
+      held = 0;
       data = groups;
       if (!groups.length) { status("No keys. Make one from the command line."); return; }
       const field = el("div", "cl-keys-filter");
@@ -160,6 +172,9 @@ function renderLiveKeys(cx: Ctx, pane: HTMLElement, source: KeysSource): () => v
         row.append(toggle);
       }
       if (scopes.length) field.after(row);
+      for (const id of kept.chips) if (scopes.includes(id)) filter.add({ id, label: id });
+      if (kept.text) filter.input.value = kept.text;
+      sync();
       draw();
     }, () => { if (!gone) status("Couldn't load your keys.", load); });
   };

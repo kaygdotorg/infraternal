@@ -4,7 +4,7 @@
  */
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
-import { expect, test, type Page } from "playwright/test";
+import { expect, test, type Locator, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
 
 /** Where this spec writes screenshots. */
@@ -22,6 +22,16 @@ async function open(page: Page, extra = ""): Promise<void> {
   await page.goto(`/?mock=1&proto=clusters&scene=3&theme=ink&bg=none&sessions=0&at=you.apps${extra}`);
   await expect(page.locator(window_)).toBeVisible({ timeout: 20_000 });
   await expect(page.locator(`${window_} .cl-keys-live`)).toBeVisible({ timeout: 10_000 });
+}
+
+/** The scroll offset of the column (or group) the window sits in: a tap inside a window must never change it. */
+const columnTop = (page: Page): Promise<number> =>
+  page.evaluate((sel) => ((document.querySelector(sel)!.closest(".cl-group") ?? document.querySelector(sel)!.closest(".cl-col")) as HTMLElement).scrollTop, window_);
+
+/** Waits until the column spring has come to rest, so the next read is the offset the page is parked at. */
+async function columnAtRest(page: Page): Promise<number> {
+  await expect(page.locator(".cl-group[data-wheel], .cl-col[data-wheel]")).toHaveCount(0);
+  return columnTop(page);
 }
 
 for (const size of sizes) {
@@ -55,26 +65,50 @@ for (const size of sizes) {
       // the keys holding it; a second tap clears it. The toggles are the shared chip, one row, never clipped.
       const scopes = live.locator(".cl-keys-scopes .ui-chip");
       await expect(scopes).toHaveText(["hosts:read", "keys:read", "keys:write", "sessions:read", "status:read", "terminal:connect"]);
+      // The column is parked where it is; every chip press below is a tap inside the window, so it must not move it.
+      const parked = await columnAtRest(page);
+      const press = async (chip: Locator): Promise<void> => {
+        const pressed = (await chip.getAttribute("aria-pressed")) === "true";
+        const field = live.locator(".ui-chip-field .ui-chip");
+        const held = await field.count();
+        if (size.touch) {
+          // A finger lands where the chip is, without first scrolling it into view the way a scripted tap does.
+          // It waits until the chip has stopped moving (the field above it may still be settling), as a finger would.
+          let box = (await chip.boundingBox())!;
+          for (let again = 0; again < 40; again += 1) {
+            await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+            const next = (await chip.boundingBox())!;
+            const still = next.x === box.x && next.y === box.y && next.width === box.width;
+            box = next;
+            if (still) break;
+          }
+          await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+        } else await chip.click();
+        // The chip in the field arrives or leaves (it may animate out) before the next tap, so the layout is settled.
+        await expect(chip).toHaveAttribute("aria-pressed", pressed ? "false" : "true");
+        await expect(field).toHaveCount(held + (pressed ? -1 : 1));
+        expect(await columnTop(page)).toBe(parked);
+      };
       const terminal = live.locator('.cl-keys-scopes .ui-chip[data-scope="terminal:connect"]');
-      await terminal.click();
+      await press(terminal);
       await expect(terminal).toHaveAttribute("aria-pressed", "true");
       await expect(live.locator(".ui-chip-field .ui-chip")).toHaveText(["terminal:connect"]);
       await expect(rows).toHaveCount(1);
-      await live.locator('.cl-keys-scopes .ui-chip[data-scope="hosts:read"]').click();
+      await press(live.locator('.cl-keys-scopes .ui-chip[data-scope="hosts:read"]'));
       await expect(rows).toHaveCount(1);
-      await live.locator('.cl-keys-scopes .ui-chip[data-scope="status:read"]').click();
+      await press(live.locator('.cl-keys-scopes .ui-chip[data-scope="status:read"]'));
       await expect(page.getByText("No key matches.")).toBeVisible();
-      await live.locator('.cl-keys-scopes .ui-chip[data-scope="status:read"]').click();
-      await terminal.click();
+      await press(live.locator('.cl-keys-scopes .ui-chip[data-scope="status:read"]'));
+      await press(terminal);
       await expect(terminal).toHaveAttribute("aria-pressed", "false");
-      await live.locator('.cl-keys-scopes .ui-chip[data-scope="hosts:read"]').click();
+      await press(live.locator('.cl-keys-scopes .ui-chip[data-scope="hosts:read"]'));
       await expect(live.locator(".ui-chip-field .ui-chip")).toHaveCount(0);
       await expect(rows).toHaveCount(3);
       // A scope id typed in the field and ended with a space becomes the same chip, and its toggle shows pressed.
       await live.locator(".ui-chip-text").fill("keys:write ");
       await expect(live.locator('.cl-keys-scopes .ui-chip[data-scope="keys:write"]')).toHaveAttribute("aria-pressed", "true");
       await expect(rows).toHaveCount(1);
-      await live.locator('.cl-keys-scopes .ui-chip[data-scope="keys:write"]').click();
+      await press(live.locator('.cl-keys-scopes .ui-chip[data-scope="keys:write"]'));
       await expect(rows).toHaveCount(3);
       await page.screenshot({ path: resolve(captures, `list-${size.name}.png`) });
 
@@ -86,12 +120,17 @@ for (const size of sizes) {
       await expect(rows).toHaveCount(3);
       await expect(claude).not.toHaveAttribute("aria-busy", "true");
 
-      // The second succeeds: the row fades out and the list is read again.
+      // The second succeeds: the row fades out and the list is read again. Every key holds hosts:read, so that filter keeps all three.
+      await press(live.locator('.cl-keys-scopes .ui-chip[data-scope="hosts:read"]'));
+      await expect(rows).toHaveCount(3);
       await claude.getByRole("button", { name: "Revoke Claude Code" }).click();
       await page.screenshot({ path: resolve(captures, `confirm-${size.name}.png`) });
       await page.locator(".ui-row-ask-yes").click();
       await expect(rows).toHaveCount(2, { timeout: 5000 });
       await expect(live.locator('.ui-sp-device[data-id="k2"]')).toHaveCount(0);
+      // The list was read again, and the scope the person chose is still chosen.
+      await expect(live.locator('.cl-keys-scopes .ui-chip[data-scope="hosts:read"]')).toHaveAttribute("aria-pressed", "true");
+      await expect(live.locator(".ui-chip-field .ui-chip")).toHaveText(["hosts:read"]);
       await page.screenshot({ path: resolve(captures, `after-revoke-${size.name}.png`) });
     } finally {
       await context.close();
