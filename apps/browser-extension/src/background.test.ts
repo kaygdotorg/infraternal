@@ -7,7 +7,7 @@ import type { Profile } from "./profile";
 const origin = "https://product.example.test";
 const profileId = "p".repeat(43);
 const ticket = "t".repeat(43);
-const key = { publicKey: "public", paused: true, key: {} as CryptoKeyPair };
+const key = { publicKey: "public", paused: true, key: {} as Profile["key"] };
 let stored: Profile | undefined;
 let accept: (port: Port) => void;
 let fetchReply: ReturnType<typeof Promise.withResolvers<Response>>;

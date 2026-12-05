@@ -18,6 +18,7 @@ export interface Port {
 interface ExtensionBrowser {
   runtime: {
     connect(details: { name: string }): Port;
+    getURL(path: string): string;
     onConnect: BrowserEvent<(port: Port) => void>;
   };
   action: { onClicked: BrowserEvent<() => void> };

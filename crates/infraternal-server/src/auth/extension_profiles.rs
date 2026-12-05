@@ -8,7 +8,9 @@ use axum::{
     middleware,
     routing::post,
 };
-use ring::signature::{ED25519, UnparsedPublicKey};
+use infraternal_sig::{
+    BROWSER_EXTENSION_CONTEXT, PUBLIC_KEY_BYTES, PublicKey, SIGNATURE_BYTES, Signature,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -18,6 +20,8 @@ const MAX_APPROVALS: usize = 64;
 const MAX_PROFILES: usize = 64;
 const APPROVAL_SECONDS: i64 = 60;
 const PATH: &str = "/v1/mesh/browser-extension";
+/// Bounds the JSON key and its field without accepting large approval bodies.
+const MAX_BODY_BYTES: usize = 4096;
 type HttpResult<T> = Result<T, StatusCode>;
 
 /// The runtime applies separate source admission to browser and proof requests.
@@ -56,13 +60,13 @@ struct WebSession {
 #[derive(Clone)]
 struct Approval {
     session: WebSession,
-    key: [u8; 32],
+    key: [u8; PUBLIC_KEY_BYTES],
     expires: i64,
 }
 
 struct Profile {
     session: WebSession,
-    key: [u8; 32],
+    key: [u8; PUBLIC_KEY_BYTES],
     expires: i64,
 }
 
@@ -104,7 +108,7 @@ pub(super) fn router(auth: Auth) -> Router {
         .route(&format!("{PATH}/redeem"), post(redeem))
         .route(&format!("{PATH}/status"), post(status))
         .route(&format!("{PATH}/revoke"), post(revoke))
-        .layer(DefaultBodyLimit::max(1024))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::map_response(http::no_store))
         .with_state(auth)
 }
@@ -133,11 +137,17 @@ fn authority_error(error: super::Error) -> StatusCode {
     }
 }
 
-fn public_key(body: &Key) -> HttpResult<[u8; 32]> {
-    B64.decode(&body.public_key)
-        .ok()
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or(StatusCode::BAD_REQUEST)
+/// Decode only fixed-size unpadded Base64URL fields.
+fn decode_fixed<const N: usize>(encoded: &str) -> Option<[u8; N]> {
+    if encoded.len() != (N * 8).div_ceil(6) {
+        return None;
+    }
+    B64.decode(encoded).ok()?.try_into().ok()
+}
+
+/// Read the exact RFC 10073 public key bytes carried in the JSON request.
+fn public_key(body: &Key) -> HttpResult<[u8; PUBLIC_KEY_BYTES]> {
+    decode_fixed(&body.public_key).ok_or(StatusCode::BAD_REQUEST)
 }
 
 fn now(auth: &Auth) -> HttpResult<i64> {
@@ -159,6 +169,7 @@ async fn approve(
     let time = now(&auth)?;
     let session = web_session(&auth, &headers, time).await?;
     let key = public_key(&body)?;
+    PublicKey::from_bytes(&key).map_err(|_| StatusCode::BAD_REQUEST)?;
     let ticket = crypto::random();
     {
         let mut grants = auth.extension_profiles.0.lock().unwrap();
@@ -180,7 +191,8 @@ async fn approve(
     Ok(Json(json!({ "ticket": ticket })))
 }
 
-fn proof_headers(headers: &HeaderMap) -> HttpResult<(&str, [u8; 64])> {
+/// Read the ticket and fixed-size composite proof before touching the registry.
+fn proof_headers(headers: &HeaderMap) -> HttpResult<(&str, Signature)> {
     let ticket = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -190,16 +202,20 @@ fn proof_headers(headers: &HeaderMap) -> HttpResult<(&str, [u8; 64])> {
     let proof = headers
         .get("x-infraternal-proof")
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| B64.decode(value).ok())
-        .and_then(|bytes| bytes.try_into().ok())
+        .and_then(decode_fixed::<SIGNATURE_BYTES>)
+        .map(Signature::from_bytes)
         .ok_or(StatusCode::UNAUTHORIZED)?;
     Ok((ticket, proof))
 }
 
-/// Verify the installation proof used only by the held enrollment protocol (#755).
-fn verify_enrollment_proof(key: &[u8; 32], transcript: &[u8], proof: &[u8; 64]) -> HttpResult<()> {
-    UnparsedPublicKey::new(&ED25519, key)
-        .verify(transcript, proof)
+/// Verify both parts of the D434 proof with the deployment-bound transcript.
+fn verify_enrollment_proof(
+    key: &[u8; PUBLIC_KEY_BYTES],
+    transcript: &[u8],
+    proof: &Signature,
+) -> HttpResult<()> {
+    PublicKey::from_bytes(key)
+        .and_then(|key| key.verify(BROWSER_EXTENSION_CONTEXT, transcript, proof))
         .map_err(|_| StatusCode::UNAUTHORIZED)
 }
 
@@ -228,7 +244,7 @@ async fn redeem(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let transcript = serde_json::to_vec(&[
-        "infraternal.browser-extension.v1",
+        BROWSER_EXTENSION_CONTEXT,
         auth.origin(),
         "redeem",
         ticket,
@@ -337,12 +353,50 @@ mod tests {
         http::Request,
         response::Response,
     };
-    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use infraternal_sig::SecretKey;
     use std::net::SocketAddr;
     use tower::ServiceExt;
 
     const ORIGIN: &str = "https://auth.example.test";
     const NOW: i64 = 1_800_000_000;
+
+    /// Produce a public key with the same wire encoding the extension sends.
+    fn enrollment_body(key: &SecretKey) -> String {
+        json!({"public_key": B64.encode(key.public_key().to_bytes())}).to_string()
+    }
+
+    /// Reject the old proof length and require both halves of the complete signature.
+    #[test]
+    fn enrollment_proof_requires_both_signature_components() {
+        let transcript = b"browser profile transcript";
+        let key = SecretKey::generate().unwrap();
+        let public = key.public_key().to_bytes();
+        let proof = key.sign(BROWSER_EXTENSION_CONTEXT, transcript).unwrap();
+        assert_eq!(verify_enrollment_proof(&public, transcript, &proof), Ok(()));
+        for index in [0, SIGNATURE_BYTES - 1] {
+            let mut bytes = *proof.as_bytes();
+            bytes[index] ^= 1;
+            assert_eq!(
+                verify_enrollment_proof(&public, transcript, &Signature::from_bytes(bytes)),
+                Err(StatusCode::UNAUTHORIZED)
+            );
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Infraternal-Extension {}", "t".repeat(43))
+                .parse()
+                .unwrap(),
+        );
+        headers.insert(
+            "x-infraternal-proof",
+            B64.encode([0_u8; 64]).parse().unwrap(),
+        );
+        assert!(matches!(
+            proof_headers(&headers),
+            Err(StatusCode::UNAUTHORIZED)
+        ));
+    }
 
     async fn post(app: &Router, action: &str, headers: &HeaderMap, body: &str) -> Response {
         send(app, &format!("{PATH}/{action}"), headers, body, true).await
@@ -418,11 +472,11 @@ mod tests {
     async fn profile_proof_is_one_use_and_sign_out_revokes_pending_and_active_profiles() {
         let (auth, _, web, observer) = fixture().await;
         let app = crate::runtime::test_auth_admission_router(auth.clone());
-        let key = Ed25519KeyPair::from_seed_unchecked(&[23; 32]).unwrap();
-        let body = json!({"public_key": B64.encode(key.public_key().as_ref())}).to_string();
+        let key = SecretKey::generate().unwrap();
+        let body = enrollment_body(&key);
         let signed = |ticket: &str, signed_body: &str| {
             let transcript = serde_json::to_vec(&[
-                "infraternal.browser-extension.v1",
+                BROWSER_EXTENSION_CONTEXT,
                 ORIGIN,
                 "redeem",
                 ticket,
@@ -436,7 +490,13 @@ mod tests {
             );
             headers.insert(
                 "x-infraternal-proof",
-                B64.encode(key.sign(&transcript).as_ref()).parse().unwrap(),
+                B64.encode(
+                    key.sign(BROWSER_EXTENSION_CONTEXT, &transcript)
+                        .unwrap()
+                        .as_bytes(),
+                )
+                .parse()
+                .unwrap(),
             );
             headers
         };
@@ -557,7 +617,7 @@ mod tests {
     async fn profile_and_cookie_free_redemption_limits_leave_other_auth_actions_admitted() {
         let (auth, _, web, observer) = fixture().await;
         let app = crate::runtime::test_auth_admission_router(auth);
-        let enrollment = json!({ "public_key": B64.encode([23_u8; 32]) }).to_string();
+        let enrollment = enrollment_body(&SecretKey::generate().unwrap());
         let unknown = json!({ "id": "p".repeat(43) }).to_string();
         for _ in 0..10 {
             assert_eq!(

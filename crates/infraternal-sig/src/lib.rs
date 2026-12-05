@@ -30,6 +30,9 @@ pub const SECRET_KEY_BYTES: usize = 32 + ed25519_dalek::SECRET_KEY_LENGTH;
 /// Raw signature length in bytes.
 pub const SIGNATURE_BYTES: usize = SIGNATURE_SIZE + ed25519_dalek::SIGNATURE_LENGTH;
 
+/// Domain for proofs made by a browser extension installation.
+pub const BROWSER_EXTENSION_CONTEXT: &str = "infraternal.browser-extension.v2";
+
 /// The fixed composite prefix from RFC 10073 §2.2.
 const PREFIX: &[u8; 32] = b"CompositeAlgorithmSignatures2025";
 /// The algorithm label shared by the composite message and ML-DSA context.

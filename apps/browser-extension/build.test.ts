@@ -28,6 +28,10 @@ test("both unsigned inputs are reproducible and the Firefox website feed can adv
       const name = `infraternal-${channel}-0.1.0.zip`;
       expect(await Bun.file(join(n, name)).bytes()).toEqual(await Bun.file(join(repeat, name)).bytes());
     }
+    const wasm = (directory: string, browser: string) => Bun.file(join(directory, browser, "signature-core_bg.wasm")).bytes();
+    const chromium = await wasm(n, "chromium");
+    expect(chromium.subarray(0, 4)).toEqual(new Uint8Array([0, 97, 115, 109]));
+    expect(await wasm(n, "firefox")).toEqual(chromium);
 
     const older = await Bun.file(join(n, "firefox", "manifest.json")).json();
     const newer = await Bun.file(join(next, "firefox", "manifest.json")).json();
@@ -86,4 +90,4 @@ test("both unsigned inputs are reproducible and the Firefox website feed can adv
   } finally {
     await rm(temporary, { recursive: true, force: true });
   }
-}, 20_000);
+}, 120_000);

@@ -55,7 +55,7 @@ await mkdir(root, { recursive: true });
 
 /** Pin ZIP entry order, timestamps, modes and compression so time and directory do not change the archive. */
 async function archive(directory: string, finalPath: string): Promise<void> {
-  const entries = ["background.js", "content.js", "icon-192.png", "icon-32.png", "manifest.json"];
+  const entries = ["background.js", "content.js", "icon-192.png", "icon-32.png", "manifest.json", "signature-core_bg.wasm"];
   const epoch = new Date("2000-01-01T00:00:00Z");
   for (const entry of entries) {
     const path = join(directory, entry);
@@ -75,7 +75,8 @@ async function archive(directory: string, finalPath: string): Promise<void> {
   }
 }
 
-async function build(browser: Browser): Promise<void> {
+/** Package a browser build with the same locally built WASM in both channels. */
+async function build(browser: Browser, signature: string): Promise<void> {
   const outdir = join(root, browser);
   await mkdir(outdir, { recursive: true });
   const grant = origin ? hostPattern(origin, browser === "chromium") : undefined;
@@ -86,6 +87,12 @@ async function build(browser: Browser): Promise<void> {
     format: "iife",
     minify: true,
     naming: { asset: "[name].[ext]" },
+    plugins: [{
+      name: "extension-signature",
+      setup(builder) {
+        builder.onResolve({ filter: /^#extension-signature$/ }, () => ({ path: join(signature, "signature-core.js") }));
+      },
+    }],
     define: {
       DEPLOYMENT_ORIGIN: origin ? JSON.stringify(origin) : "undefined",
       DEPLOYMENT_GRANT: grant ? JSON.stringify(grant) : "undefined",
@@ -96,6 +103,7 @@ async function build(browser: Browser): Promise<void> {
   await Promise.all([
     copyFile("../tracer/icons/dark-32.png", join(outdir, "icon-32.png")),
     copyFile("../tracer/icons/dark-192.png", join(outdir, "icon-192.png")),
+    copyFile(join(signature, "signature-core_bg.wasm"), join(outdir, "signature-core_bg.wasm")),
   ]);
   if (release) {
     const channel = browser === "chromium" ? "chrome-private" : "firefox-signing";
@@ -104,4 +112,14 @@ async function build(browser: Browser): Promise<void> {
 }
 
 process.umask(0o022);
-await Promise.all([build("chromium"), build("firefox")]);
+const suppliedSignature = process.env.INFRATERNAL_EXTENSION_SIGNATURE_ASSETS;
+const signature = suppliedSignature ? resolve(suppliedSignature) : await mkdtemp(join(root, ".signature-"));
+try {
+  if (!suppliedSignature) {
+    const child = Bun.spawn(["../../scripts/build-extension-signature-wasm", signature], { stdout: "inherit", stderr: "inherit" });
+    if (await child.exited !== 0) throw new Error("Could not build the extension signer");
+  }
+  await Promise.all([build("chromium", signature), build("firefox", signature)]);
+} finally {
+  if (!suppliedSignature) await rm(signature, { recursive: true, force: true });
+}
