@@ -149,7 +149,7 @@ fn ephemeral_removal_stays_with_its_policy_and_continuous_offline_window() {
             .remove_offline_setup_machine(policy, first_id, &clock)
             .is_err()
     );
-    clock.monotonic.set(start + Duration::from_secs(600));
+    clock.monotonic.set(start + Duration::from_mins(10));
     assert!(
         keeper
             .remove_offline_setup_machine(policy, other_id, &clock)
@@ -168,7 +168,7 @@ fn ephemeral_removal_stays_with_its_policy_and_continuous_offline_window() {
             .is_err()
     );
     clock.wall.set(2_200);
-    clock.monotonic.set(start + Duration::from_secs(1_200));
+    clock.monotonic.set(start + Duration::from_mins(20));
     let receipt = keeper
         .remove_offline_setup_machine(policy, first_id, &clock)
         .unwrap();
@@ -212,7 +212,7 @@ fn ephemeral_removal_stays_with_its_policy_and_continuous_offline_window() {
             .is_err()
     );
     clock.wall.set(2_800);
-    clock.monotonic.set(start + Duration::from_secs(1_800));
+    clock.monotonic.set(start + Duration::from_mins(30));
     keeper.begin_setup_presence(&clock).unwrap();
     assert!(
         keeper

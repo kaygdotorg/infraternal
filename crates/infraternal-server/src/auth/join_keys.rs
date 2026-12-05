@@ -1003,7 +1003,7 @@ mod tests {
         };
         let deadline = PresenceClock {
             wall: offline.wall + 600,
-            elapsed: start + Duration::from_secs(600),
+            elapsed: start + Duration::from_mins(10),
         };
         let removal = {
             let mut keeper = keys.keeper.lock().unwrap();

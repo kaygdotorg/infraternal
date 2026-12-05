@@ -77,7 +77,7 @@ impl Auth {
             .await?;
         self.project_setup_removals(keys).await?;
         keys.presence.ready.store(true, Ordering::Release);
-        ready.send(()).map_err(|_| Error::RemoteUnavailable)?;
+        ready.send(()).map_err(|()| Error::RemoteUnavailable)?;
 
         loop {
             let next = keys
