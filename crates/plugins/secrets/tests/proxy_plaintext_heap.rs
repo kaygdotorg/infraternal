@@ -63,7 +63,12 @@ async fn origin(listener: TcpListener, tls: TlsAcceptor) {
     let service = service_fn(|message: Request<Incoming>| async {
         let body = message.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body.len(), COPIES * MARKER.len());
-        assert!(body.chunks_exact(MARKER.len()).all(|bytes| bytes == MARKER));
+        assert!(
+            body.as_chunks::<{ MARKER.len() }>()
+                .0
+                .iter()
+                .all(|bytes| bytes.as_slice() == MARKER)
+        );
         let response = Response::builder()
             .header("x-origin-proof", MARKER)
             .body(Full::new(Bytes::from_static(MARKER)))
@@ -80,7 +85,7 @@ async fn origin(listener: TcpListener, tls: TlsAcceptor) {
 /// The scanner must catch an ordinary release and see no marker in the real exchange.
 #[test]
 fn proxy_http_and_tls_release_without_plaintext() {
-    let (_, control_hits) = PlaintextProbe::scan(MARKER, || {
+    let ((), control_hits) = PlaintextProbe::scan(MARKER, || {
         drop(std::hint::black_box(MARKER.to_vec()));
     });
     assert!(control_hits > 0, "heap scanning control missed its marker");
