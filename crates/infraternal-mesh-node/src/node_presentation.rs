@@ -623,7 +623,6 @@ mod tests {
         status_with(value, width, |_, _| Ok(None))
     }
 
-    /// Human mesh status distinguishes a publish node assignment from an ordinary node.
     /// The agent's observed classical HTTPS note is visible in human status.
     #[test]
     fn shows_the_classical_public_https_notice() {
@@ -634,9 +633,11 @@ mod tests {
             ..ServerLink::default()
         };
         let value = serde_json::json!({"state":"On","peer_count":1,"server_link":link});
-        assert!(status(value, 100).unwrap().body.contains(note));
+        let presented = status(value, 100).expect("agent HTTPS status");
+        assert!(presented.body.contains(note));
     }
 
+    /// Human mesh status distinguishes a publish node assignment from an ordinary node.
     #[test]
     fn publish_node_assignment_appears_in_human_mesh_status() {
         let assigned = status(
