@@ -4649,3 +4649,71 @@ async fn a_sqlx_revoke_and_a_pool_slide_leave_the_session_revoked_in_either_orde
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// Both ways activity extends a live sign-in tell the direct-session engine
+/// through `on_session_extended` (#580): the HTTP session slide and the socket
+/// renewal. The engine sleeps until the earliest session end it tracks, so a
+/// missed call would let it keep a stale deadline and cut a sign-in that is
+/// still in use. A read that extends nothing, and a renewal of an ended
+/// session, must not call it: each call costs the engine a pass.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn a_session_slide_and_a_socket_renewal_tell_the_extension_observer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    f.auth.on_session_extended(Arc::new(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    // One second before its end the session is due for the slide.
+    f.auth.session(&f.session, NOW + SESSION - 1).await.unwrap();
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "the slide was not reported"
+    );
+    // Read again at once: the deadline is fresh, nothing is extended.
+    f.auth.session(&f.session, NOW + SESSION - 1).await.unwrap();
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "a read without a slide was reported"
+    );
+
+    // The socket renewal runs on SQLite's own clock, so its rows use unixepoch().
+    let insert = |token: String, offset: i64| {
+        let (pool, user) = (f.auth.pool.clone(), f.user.clone());
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            insert_session(&mut tx, &token, &user, "socket", 0, None)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE sessions SET expires=unixepoch()+? WHERE token_hash=?")
+                .bind(offset)
+                .bind(hash(&token))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    let ended = random();
+    insert(ended.clone(), -1).await;
+    f.auth.renewal(&ended, &f.user, ()).await;
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "an ended session's renewal was reported"
+    );
+    let live = random();
+    insert(live.clone(), 60).await;
+    f.auth.renewal(&live, &f.user, ()).await;
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        2,
+        "the socket renewal was not reported"
+    );
+}
