@@ -1340,6 +1340,17 @@ def handoff(members, pinger, listed, replacement, candidate_stats, stop_saved) -
 
 def unproved_handoff(members, pinger, listed, replacement, candidate_stats) -> dict:
     """A linked, healthy replacement cannot commit without proof of the reply's ingress."""
+    additive = {"relays": listed["relays"] + replacement["relays"]}
+    for member in members:
+        reply = member.call("mesh.relays", additive)
+        assert reply.get("accepted"), reply
+    delivered_on_previous = pinger.first_after(time.monotonic(), 2, sent_after=True) is not None
+    until = time.monotonic() + 2
+    while time.monotonic() < until and not candidate_stats()["links"]:
+        # sleep: let the staged carrier link while payload is still on the saved carrier.
+        time.sleep(0.02)
+    kept_when_added = all(saved_relays(member) == listed["relays"] for member in members)
+    linked_when_added = candidate_stats()["links"] > 0
     for member in members:
         reply = member.call("mesh.relays", replacement)
         assert reply.get("accepted"), reply
@@ -1354,7 +1365,9 @@ def unproved_handoff(members, pinger, listed, replacement, candidate_stats) -> d
                  for member in members)
     delivered = pinger.first_after(time.monotonic(), 2, sent_after=True) is not None
     return {"candidate_links": linked, "kept_startup_list": saved,
-            "kept_previous_carrier": active, "delivered": delivered}
+            "kept_previous_carrier": active, "delivered": delivered,
+            "kept_when_added": kept_when_added, "linked_when_added": linked_when_added,
+            "delivered_on_previous": delivered_on_previous}
 
 
 def candidate_idle(topology, members, pinger, replacement, candidate_stats) -> dict:
@@ -2415,7 +2428,8 @@ def outer(args: argparse.Namespace) -> int:
         if args.direct_case == "unproved-handoff":
             kept = sum(handoff.get("candidate_links", 0) > 0
                        and all(handoff.get(key) for key in
-                               ("kept_startup_list", "kept_previous_carrier", "delivered"))
+                               ("kept_startup_list", "kept_previous_carrier", "delivered",
+                                "kept_when_added", "linked_when_added", "delivered_on_previous"))
                        for cut in cuts if (handoff := cut.get("handoff")))
             print(json.dumps({"trials": len(cuts), "unproved_handoff_kept": kept}))
             return int(kept != len(cuts))

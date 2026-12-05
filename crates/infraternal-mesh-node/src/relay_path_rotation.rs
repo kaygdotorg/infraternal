@@ -42,6 +42,7 @@ impl RelayPaths {
 
 impl AddressRotation {
     /// Authenticated progress from any pair can keep this shared registration in use.
+    #[must_use]
     pub fn shares_registration(&self, other: &Self) -> bool {
         Weak::ptr_eq(&self.carrier, &other.carrier)
     }

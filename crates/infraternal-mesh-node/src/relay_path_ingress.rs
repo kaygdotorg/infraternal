@@ -48,9 +48,11 @@ impl Source {
 
 /// A live registration still counts as older even before its requested link comes up.
 pub(super) fn older_carrier(shared: &Shared, state: &PeerState, desired: &[RelaySpec]) -> bool {
+    let proved = read(&shared.proved_relays);
     state.links.iter().enumerate().any(|(slot, id)| {
         (id.is_some() || state.requested[slot])
-            && live(shared, slot).is_some_and(|carrier| !carrier.listed(desired))
+            && live(shared, slot)
+                .is_some_and(|carrier| carrier.listed(&proved) || !carrier.listed(desired))
     })
 }
 
@@ -72,11 +74,19 @@ pub(super) fn source(
         || state.on_direct()
         || state.active != Some((carrier.index, link))
         || !carrier.listed(&desired)
-        || older_carrier(shared, &state, &desired)
     {
         return None;
     }
     let mut sources = lock(&peer.ingress);
+    if let Some(current) = &sources.current
+        && current.matches(carrier, link, revision)
+        && current.proved
+    {
+        return Some(current.socket.clone());
+    }
+    if older_carrier(shared, &state, &desired) {
+        return None;
+    }
     if let Some(current) = &sources.current
         && current.matches(carrier, link, revision)
     {
@@ -103,7 +113,14 @@ pub(super) fn source(
 impl RelayPaths {
     /// Enable passive proof when the first pool already starts with a replayed candidate.
     pub fn prove_startup_replacement(&self) {
+        super::write(&self.shared.proved_relays).clear();
         self.shared.list_revision.send_replace(1);
+    }
+
+    /// Remember the carrier specs that the manager has committed to its durable list.
+    pub fn record_saved_list(&self) {
+        let desired = read(&self.shared.desired);
+        super::write(&self.shared.proved_relays).clone_from(&desired);
     }
 
     /// Read an engine's authenticated endpoint only for a peer with a live pending source.

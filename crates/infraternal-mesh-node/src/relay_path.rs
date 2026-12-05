@@ -1445,6 +1445,8 @@ struct Shared {
     list_revision: watch::Sender<u64>,
     /// The last list revision that had peer proof on a candidate.
     proved_revision: Mutex<Option<u64>>,
+    /// The last carrier specifications committed to the restart list.
+    proved_relays: RwLock<Vec<RelaySpec>>,
     /// Outbound data retries dead staged carriers without an idle timer.
     stage_traffic: connection::StageTraffic,
     /// Wakes after a peer starts carrying data or releases a slot.
@@ -1883,9 +1885,10 @@ impl RelayPaths {
             https_registrations: connection::HttpsRegistrations::default(),
             live: slots.iter().map(|_| RwLock::new(None)).collect(),
             relays: slots,
-            desired: RwLock::new(relays),
+            desired: RwLock::new(relays.clone()),
             list_revision: watch::channel(0).0,
             proved_revision: Mutex::new(None),
+            proved_relays: RwLock::new(relays),
             stage_traffic: connection::StageTraffic::default(),
             slot_changed: tokio::sync::Notify::new(),
             usage_changed: watch::channel(()).0,

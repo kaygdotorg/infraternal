@@ -1296,7 +1296,12 @@ fn persist_list(state: &mut State) {
     };
     if let Some(directory) = &state.relay_directory {
         match crate::relay_list::save(directory, &list) {
-            Ok(()) => state.saved_relays = list.relays,
+            Ok(()) => {
+                state.saved_relays = list.relays;
+                if let Some(paths) = &state.paths {
+                    paths.running.record_saved_list();
+                }
+            }
             Err(error) => tracing::warn!(%error, "mesh: could not save the relay list"),
         }
     }
