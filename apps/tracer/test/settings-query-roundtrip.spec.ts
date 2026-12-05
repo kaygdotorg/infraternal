@@ -77,21 +77,6 @@ async function clickPaletteAction(page: Page, label: string, action: string): Pr
   await row.click();
 }
 
-/**
- * Returns to the Console window through the palette. Under load the view change can fail to appear (#775: an older navigation
- * is applied after a newer one, an ordering fault rather than a lost action), so a view that has not changed after 4 s is
- * asked for again, up to three times; each retry is logged so the rate stays visible. Remove this loop with the #775 fix.
- */
-async function goToConsole(page: Page): Promise<void> {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    await clickPaletteAction(page, "Go to Console", "canvas:view:console");
-    const arrived = await expect.poll(() => productProbe(page).then((probe) => probe.currentView), { timeout: 4_000 }).toBe("console").then(() => true, () => false);
-    if (arrived) return;
-    console.log(`SETTINGS_QUERY_ROUNDTRIP_RETRY #775 (an older navigation applied after this one) go-to-console attempt ${attempt} did not arrive`);
-  }
-  await expect.poll(() => productProbe(page).then((probe) => probe.currentView), { timeout: 10_000 }).toBe("console");
-}
-
 /** Opens Settings through the phone card or the desktop Hosts sidebar. */
 async function openSettings(page: Page): Promise<void> {
   const settings = page.locator('[data-context-action="settings"]');
@@ -149,7 +134,9 @@ for (const viewport of VIEWPORTS) {
         // Move between Settings sections while the terminal is parked, then return to its Console window.
         await clickPaletteAction(page, "Terminal › Typing", "canvas:settings:terminal.typing");
         await clickPaletteAction(page, "About › Version", "canvas:settings:about.version");
-        await goToConsole(page);
+        // Once: the older Settings actions can no longer override it (#775).
+        await clickPaletteAction(page, "Go to Console", "canvas:view:console");
+        await expect.poll(() => productProbe(page).then((probe) => probe.currentView), { timeout: 10_000 }).toBe("console");
         await expect(page.locator(".cl-world")).not.toHaveAttribute("data-moving");
         await assertNoNewInputOrScreen(page, request, baselineInput, baselineScreen);
       }

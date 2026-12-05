@@ -41,13 +41,8 @@ for (const [name, viewport, scale, mobile] of [
       await page.waitForTimeout(1800);
       const rows = page.locator('[data-window-id="s-machines-updates"] .ui-kv-row');
       const behind = rows.filter({ has: page.locator(".ui-kv-key", { hasText: "Behind" }) });
-      // #775: the preview's own `at=` action is applied after this one when it lands late, so the window is not shown. It is an ordering fault, not a lost action
-      // (the `at=` action was sent 1.3 s earlier and applied 2 ms after this one). Ask again until the window is in view; remove this loop with the #775 fix.
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        await page.evaluate(() => window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action: "canvas:settings:machines.updates", source: "keyboard" } })));
-        if (await expect(behind).toBeInViewport({ timeout: 5_000 }).then(() => true, () => false)) break;
-        console.log(`SHORT_FACT_RETRY #775 (an older at= action applied after this one) ${name} ${theme} attempt ${attempt} did not arrive`);
-      }
+      // Sent once: the preview's own `at=` action is older, so it can no longer override this one (#775).
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action: "canvas:settings:machines.updates", source: "keyboard" } })));
       await expect(rows).toHaveCount(3, { timeout: 15_000 });
       await expect(behind.locator(".ui-kv-value")).toHaveText("1 machine");
       await expect(behind).toBeInViewport();
