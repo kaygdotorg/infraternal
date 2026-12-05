@@ -240,6 +240,20 @@ test("account sign-out from an unrelated tab clears only a profile named by the 
   expect(stored).toBeUndefined();
 });
 
+test("identity replaces only the stored generation that the server no longer knows", async () => {
+  const linked = { ...key, publicKey: "old", id: profileId, paused: false };
+  stored = linked;
+  const unrelated = port();
+  unrelated.send({ type: "identity", staleId: "q".repeat(43) });
+  expect(await unrelated.response).toEqual({ type: "refused" });
+  expect(stored).toEqual(linked);
+
+  const replacement = port();
+  replacement.send({ type: "identity", staleId: profileId });
+  expect(await replacement.response).toEqual({ type: "result", result: { publicKey: key.publicKey } });
+  expect(stored).toEqual(key);
+});
+
 for (const matches of [true, false]) {
   test(`scoped sign-out before the enrollment reply ${matches ? "refuses the revoked profile" : "keeps an unrelated enrollment"}`, async () => {
     const tab = port();

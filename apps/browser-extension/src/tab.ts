@@ -15,8 +15,26 @@ function requestPort(request: Request): MessagePort {
   return port1;
 }
 
-/** Run an explicit profile action with a deadline for tabs without the extension content script. */
-export function requestBrowserProfile(request: ProfileRequest): Promise<unknown> {
+/** Before requesting a key for approval, check whether a saved profile still exists on the server. */
+export async function requestBrowserProfile(request: ProfileRequest): Promise<unknown> {
+  if (request.type !== "identity") return runProfileRequest(request);
+  const local = record(await runProfileRequest({ type: "status" }));
+  if (!isProfileId(local?.id)) return runProfileRequest({ type: "identity" });
+  // This endpoint uses the page's session. The extension never receives the cookie.
+  const response = await fetch("/v1/mesh/browser-extension/status", {
+    method: "POST", credentials: "same-origin", redirect: "error", cache: "no-store",
+    signal: AbortSignal.timeout(2000),
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ id: local.id }),
+  });
+  void response.body?.cancel().catch(() => {});
+  if (response.status === 404) return runProfileRequest({ type: "identity", staleId: local.id });
+  if (!response.ok) throw new Error("Could not check the browser profile");
+  return runProfileRequest({ type: "identity" });
+}
+
+/** Run one bounded operation on a private page-to-worker port. */
+function runProfileRequest(request: ProfileRequest): Promise<unknown> {
   let scoped = request;
   if ((request.type === "pause" || request.type === "signed-out") &&
     request.ids === undefined && request.id === undefined && enrollmentReceipt) {

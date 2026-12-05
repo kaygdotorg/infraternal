@@ -97,6 +97,12 @@ async function control(message: Request, receipt?: EnrollmentReceipt): Promise<u
     case "status":
       return { id: profile?.id, paused: profile?.paused ?? true };
     case "identity":
+      if (message.staleId && profile?.id) {
+        if (profile.id !== message.staleId) throw new Error("Browser profile changed");
+        stopTerminals(profile.id);
+        await saveProfile();
+        profile = undefined;
+      }
       if (!profile) {
         profile = await createProfile();
         await saveProfile(profile);

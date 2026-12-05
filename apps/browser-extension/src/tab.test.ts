@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-/** Exercise the product tab after enrollment finishes and its final reply is lost. */
+/** Exercise enrollment recovery and sign-out through the product tab. */
 import { expect, test } from "bun:test";
 import type { Request } from "./channel";
 import { requestBrowserProfile } from "./tab";
@@ -63,4 +63,53 @@ test("sign-out carries the prepared profile even if the worker finished and its 
   } finally {
     fixture.restore();
   }
+});
+
+/** Exercise the actual page bridge with a fixed server status and a mock worker. */
+async function identityWithStatus(status: number) {
+  const requests: Request[] = [];
+  const ports: MessagePort[] = [];
+  const id = "p".repeat(43);
+  const origin = "https://product.example.test";
+  const previous = Object.getOwnPropertyDescriptors(globalThis);
+  Object.defineProperties(globalThis, {
+    location: { configurable: true, value: { origin } },
+    window: { configurable: true, value: {
+      postMessage({ request }: { request: Request }, _origin: string, [port]: MessagePort[]) {
+        requests.push(request);
+        ports.push(port!);
+        port!.postMessage({ type: "result", result: request.type === "status" ? { id } : { publicKey: "public" } });
+      },
+    } },
+    fetch: { configurable: true, writable: true, value: async (path: string, init: RequestInit) => {
+      expect(path).toBe("/v1/mesh/browser-extension/status");
+      expect(init.credentials).toBe("same-origin");
+      expect(init.body).toBe(JSON.stringify({ id }));
+      return new Response(null, { status });
+    } },
+  });
+  try {
+    if (status === 503) {
+      await expect(requestBrowserProfile({ type: "identity" })).rejects.toThrow("Could not check the browser profile");
+    } else {
+      expect(await requestBrowserProfile({ type: "identity" })).toEqual({ publicKey: "public" });
+    }
+    return requests;
+  } finally {
+    for (const port of ports) port.close();
+    for (const name of ["location", "window", "fetch"] as const) {
+      const descriptor = previous[name];
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else Reflect.deleteProperty(globalThis, name);
+    }
+  }
+}
+
+test("an unknown saved profile is replaced before the tab requests approval", async () => {
+  expect(await identityWithStatus(404)).toEqual([{ type: "status" }, { type: "identity", staleId: "p".repeat(43) }]);
+});
+
+test("a live profile or a temporary server failure does not trigger replacement", async () => {
+  expect(await identityWithStatus(200)).toEqual([{ type: "status" }, { type: "identity" }]);
+  expect(await identityWithStatus(503)).toEqual([{ type: "status" }]);
 });

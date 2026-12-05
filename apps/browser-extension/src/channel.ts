@@ -8,7 +8,7 @@ export const EXTENSION_CHANNEL = "infraternal-browser-peer";
 /** Upper bound for the binary mux frame, including its two unsigned varint headers. */
 const MAX_MUX_BYTES = MAX_FRAME_LEN + 10;
 
-/** One logout or unresolved enrollment can track at most the server's full profile registry. */
+/** One logout can name at most the profiles in one account. */
 export const MAX_REVOKED_PROFILES = 64;
 
 /** An opaque scoped admission ticket received by the product from the signed-in server. */
@@ -38,7 +38,8 @@ export const record = (value: unknown): Record<string, unknown> | undefined =>
 
 /** The first message on a product port. Rebuild it before crossing into the extension. */
 export type Request =
-  | { type: "status" | "identity" }
+  | { type: "status" }
+  | { type: "identity"; staleId?: string }
   | { type: "pause" | "signed-out"; id?: string; ids?: never }
   | { type: "signed-out"; ids: readonly string[]; id?: never }
   | { type: "resume"; id: string }
@@ -50,8 +51,11 @@ export function readRequest(value: unknown): Request | undefined {
   const input = record(value);
   switch (input?.type) {
     case "status":
+      return { type: "status" };
     case "identity":
-      return { type: input.type };
+      if (input.staleId === undefined) return { type: "identity" };
+      if (isProfileId(input.staleId)) return { type: "identity", staleId: input.staleId };
+      return;
     case "pause":
     case "signed-out":
       if (input.ids !== undefined) {
