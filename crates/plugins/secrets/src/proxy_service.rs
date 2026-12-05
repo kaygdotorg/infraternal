@@ -2,6 +2,7 @@
 //!
 //! The audit worker syncs complete rows in groups. A request waits for durable
 //! admission before key use and for a durable final row before reply delivery.
+//! The worker starts as soon as there is work. Appends during a sync share the next one.
 //! Shutdown attempts to flush pending writes before the worker exits.
 
 use crate::{
@@ -23,7 +24,7 @@ use std::{
     io::{self, Read as _, Seek as _, SeekFrom, Write as _},
     path::PathBuf,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// Limit the size of one body accepted by this HTTP slice.
@@ -32,8 +33,6 @@ const MAX_BODY: usize = 1024 * 1024;
 const MAX_RECENT_AUDIT_BYTES: u64 = 256 * 1024;
 /// Default list size for the local audit command.
 const RECENT_USES: usize = 100;
-/// Start a disk sync within this window after the first dirty append, when disk I/O permits.
-const AUDIT_SYNC_WINDOW: Duration = Duration::from_millis(2);
 
 /// Input from the authenticated mesh HTTP listener.
 pub struct Use<'a> {
@@ -121,11 +120,9 @@ struct Audit {
     sync: AuditSync,
 }
 
-/// The group barrier tracks the oldest unsynced write and two high-water marks.
+/// The group barrier tracks the highest appended and durable rows.
 #[derive(Default)]
 struct SyncState {
-    /// First append in the next group, including appends that arrive during a sync.
-    dirty_since: Option<Instant>,
     /// Highest ticket assigned after a complete append.
     written: u64,
     /// Highest ticket covered by a successful disk barrier.
@@ -153,24 +150,16 @@ impl AuditSync {
                 let (lock, wake) = &*worker;
                 let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
                 loop {
-                    let Some(first) = state.dirty_since else {
+                    if state.written == state.durable {
                         if state.closed {
                             return;
                         }
                         state = wake.wait(state).unwrap_or_else(PoisonError::into_inner);
                         continue;
-                    };
-                    let delay = AUDIT_SYNC_WINDOW.saturating_sub(first.elapsed());
-                    if !state.closed && !delay.is_zero() {
-                        (state, _) = wake
-                            .wait_timeout(state, delay)
-                            .unwrap_or_else(PoisonError::into_inner);
-                        continue;
                     }
                     // Only acknowledge tickets assigned before this barrier began.
                     // Later writes schedule their own group even if this sync covers them.
                     let group = state.written;
-                    state.dirty_since = None;
                     drop(state);
                     let synced = sync();
                     state = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -209,9 +198,9 @@ impl AuditSync {
             .written
             .checked_add(1)
             .ok_or_else(|| io::Error::other("proxy audit tickets exhausted"))?;
+        let was_idle = state.written == state.durable;
         state.written = ticket;
-        if state.dirty_since.is_none() {
-            state.dirty_since = Some(Instant::now());
+        if was_idle {
             self.state.1.notify_all();
         }
         let state = self

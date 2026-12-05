@@ -1189,6 +1189,49 @@ async fn audit_admission_and_reply_wait_for_disk() {
         .unwrap();
 }
 
+/// Appends during an active sync wait together for the next disk barrier.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn audit_late_rows_share_the_next_barrier() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut audit = Audit::open(directory.path().join("audit")).unwrap();
+    let (entered, mut syncs) = tokio::sync::mpsc::unbounded_channel();
+    let (release, barrier) = std::sync::mpsc::channel::<()>();
+    audit.sync = AuditSync::start(move || {
+        entered.send(()).map_err(io::Error::other)?;
+        barrier.recv().map_err(io::Error::other)
+    })
+    .unwrap();
+    let audit = Arc::new(audit);
+    let append = |index| {
+        let audit = Arc::clone(&audit);
+        tokio::task::spawn_blocking(move || audit.record(&crash_row(index, UseResult::Started)))
+    };
+    let first = append(1);
+    let limit = Duration::from_secs(2);
+    tokio::time::timeout(limit, syncs.recv()).await.unwrap().unwrap();
+    let second = append(2);
+    let third = append(3);
+    tokio::time::timeout(limit, async {
+        while audit.sync.state().written < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    release.send(()).unwrap();
+    tokio::time::timeout(limit, first).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(limit, syncs.recv()).await.unwrap().unwrap();
+    assert_eq!(audit.sync.state().durable, 1);
+    assert!(!second.is_finished());
+    assert!(!third.is_finished());
+    release.send(()).unwrap();
+    for join in [second, third] {
+        tokio::time::timeout(limit, join).await.unwrap().unwrap().unwrap();
+    }
+    assert_eq!(audit.sync.state().durable, 3);
+}
+
 /// A sync fault between admission and completion leaves both admitted outcomes in the log.
 #[cfg(target_os = "linux")]
 #[tokio::test]
