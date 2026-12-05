@@ -11,7 +11,7 @@ import { deviceIcon } from "../../../../packages/ui/src/settings-panels";
 import type { InboxItem } from "../../../../packages/ui/src/inbox";
 import type { CoreScreen } from "../core-screen";
 import { existingInbox, inboxFor } from "./inbox-host";
-import { coalesceInboxReads } from "./inbox-refresh";
+import { createInboxReads } from "./inbox-refresh";
 
 /** One waiting phone or tablet, as the server lists it. */
 export interface WaitingDevice {
@@ -89,7 +89,6 @@ export interface DevicesWaitingInbox {
 
 /** Read the waiting list on demand and keep one foreground deadline for its pending entries. */
 export function createDevicesWaitingInbox(core: CoreScreen, service: DevicesWaitingService, review: (device: WaitingDevice) => void = openApproval): DevicesWaitingInbox {
-  let disposed = false;
   let entries: { device: WaitingDevice; deadline: number }[] = [];
   let expiry: number | undefined;
   /** Publish live rows and replace the timer with the earliest pending deadline. */
@@ -104,23 +103,17 @@ export function createDevicesWaitingInbox(core: CoreScreen, service: DevicesWait
     if (entries.length && document.visibilityState === "visible") {
       expiry = window.setTimeout(() => {
         publish();
-        void refresh();
+        void reads.refresh();
       }, Math.ceil(Math.min(...entries.map(({ deadline }) => deadline)) - now));
     }
   };
-  const refresh = coalesceInboxReads(async () => {
-    if (disposed || document.visibilityState !== "visible") return;
-    try {
-      const devices = await service.list();
-      if (disposed || document.visibilityState !== "visible") return;
-      const now = performance.now();
-      entries = devices.map((device) => ({ device, deadline: now + device.expires_in * 1000 }));
-      publish();
-    } catch (error) {
-      if (disposed) return;
-      if (error instanceof DevicesWaitingError && (error.status === 401 || error.status === 403)) entries = [];
-      publish();
-    }
+  const reads = createInboxReads(() => service.list(), (devices) => {
+    const now = performance.now();
+    entries = devices.map((device) => ({ device, deadline: now + device.expires_in * 1000 }));
+    publish();
+  }, () => {
+    entries = [];
+    publish();
   });
   /** Drop the timer in the background and retire elapsed rows on return. */
   const onVisibility = (): void => {
@@ -132,9 +125,9 @@ export function createDevicesWaitingInbox(core: CoreScreen, service: DevicesWait
   };
   document.addEventListener("visibilitychange", onVisibility);
   return {
-    refresh,
+    refresh: reads.refresh,
     dispose() {
-      disposed = true;
+      reads.dispose();
       window.clearTimeout(expiry);
       document.removeEventListener("visibilitychange", onVisibility);
       existingInbox(core)?.set("devices-waiting", []);

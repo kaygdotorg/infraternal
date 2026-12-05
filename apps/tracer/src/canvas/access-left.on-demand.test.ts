@@ -13,7 +13,7 @@ const published = new Map<string, readonly InboxItem[]>();
 const inbox = { set: (source: string, items: readonly InboxItem[]) => { published.set(source, items); }, count: () => 0, dispose: () => {} };
 mock.module("./inbox-host", () => ({ inboxFor: () => inbox, existingInbox: () => inbox }));
 const { AccessReportError, accessReportItem, accessReportTitle, createAccessReportInbox } = await import("./access-left.on-demand");
-const { createDevicesWaitingInbox } = await import("./devices-waiting.on-demand");
+const { createDevicesWaitingInbox, DevicesWaitingError } = await import("./devices-waiting.on-demand");
 
 /** One waiting report, as the server words it. */
 type Entry = import("./access-left.on-demand").AccessReportEntry;
@@ -68,11 +68,9 @@ function visibility(state: "visible" | "hidden"): void {
   document.dispatchEvent(new Event("visibilitychange"));
 }
 
-test("a failed report read retries with bounded backoff and sleeps while hidden", async () => {
-  const { core } = fakeCore();
+/** Capture the browser's scheduled timeout and let the test fire it without waiting. */
+function retryTimers(): Map<number, { delay: number; fire: () => void }> {
   let next = 0;
-  let reads = 0;
-  let down = true;
   const timers = new Map<number, { delay: number; fire: () => void }>();
   Object.assign(window, {
     setTimeout(handler: TimerHandler, delay = 0): number {
@@ -82,6 +80,46 @@ test("a failed report read retries with bounded backoff and sleeps while hidden"
     },
     clearTimeout(id?: number): void { if (id !== undefined) timers.delete(id); },
   });
+  return timers;
+}
+
+test("a 503 on the waiting-device read keeps one visible retry and recovers without a new notice", async () => {
+  const { core } = fakeCore();
+  const timers = retryTimers();
+  let reads = 0;
+  let down = true;
+  const source = createDevicesWaitingInbox(core, {
+    list: async () => {
+      reads++;
+      if (down) throw new DevicesWaitingError(503);
+      return [{ request: "A".repeat(43), name: "phone-1", match_words: ["apple", "brick", "cloud"], expires_in: 600 }];
+    },
+  }, () => {});
+  try {
+    await source.refresh();
+    expect(reads).toBe(1);
+    down = false;
+    expect(timers.size).toBe(1);
+    const [id, timer] = [...timers][0]!;
+    expect(timer.delay).toBe(1000);
+    timers.delete(id);
+    timer.fire();
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    expect(reads).toBe(2);
+    expect(published.get("devices-waiting")).toHaveLength(1);
+    expect(timers.size).toBe(1); // After success only the device expiry remains.
+    expect([...timers.values()][0]!.delay).toBeGreaterThan(599_000);
+  } finally {
+    source.dispose();
+    expect(timers.size).toBe(0);
+  }
+});
+
+test("a failed report read retries with bounded backoff and sleeps while hidden", async () => {
+  const { core } = fakeCore();
+  const timers = retryTimers();
+  let reads = 0;
+  let down = true;
   const source = createAccessReportInbox(core, {
     list: async () => {
       reads++;
@@ -92,8 +130,6 @@ test("a failed report read retries with bounded backoff and sleeps while hidden"
   });
   try {
     await source.refresh();
-    await Promise.all(Array.from({ length: 20 }, () => source.refresh()));
-    expect(reads).toBe(1);
     for (const delay of [1000, 2000, 4000, 8000, 16_000, 30_000, 30_000]) {
       expect(timers.size).toBe(1);
       const [id, timer] = [...timers][0]!;
@@ -106,13 +142,17 @@ test("a failed report read retries with bounded backoff and sleeps while hidden"
     }
     expect(reads).toBe(8);
     expect(timers.size).toBe(1);
+    // A burst of new socket notices skips the wait, coalesces, and resets the backoff.
+    await Promise.all(Array.from({ length: 20 }, () => source.refresh()));
+    expect(reads).toBe(9);
+    expect([...timers.values()].map(({ delay }) => delay)).toEqual([1000]);
     visibility("hidden");
     expect(timers.size).toBe(0);
     down = false;
     visibility("visible");
     await Promise.resolve();
     await Promise.resolve();
-    expect(reads).toBe(9);
+    expect(reads).toBe(10);
     expect(published.get("access-left")).toHaveLength(1);
     expect(timers.size).toBe(0);
   } finally {
@@ -324,6 +364,7 @@ test("Dismiss takes the line away at once and tells the server; a failed dismiss
 
 test("a refusal withdraws every line; a failed fetch keeps what is shown", async () => {
   const { core } = fakeCore();
+  const timers = retryTimers();
   let asked = 0;
   let outcome: "ok" | "down" | "refused" = "ok";
   const service = {
@@ -340,11 +381,11 @@ test("a refusal withdraws every line; a failed fetch keeps what is shown", async
   outcome = "down";
   await source.refresh();
   expect(published.get("access-left")?.length).toBe(1);
+  expect(timers.size).toBe(1);
   outcome = "refused";
-  visibility("hidden");
-  visibility("visible");
   await source.refresh();
   expect(published.get("access-left")).toEqual([]);
+  expect(timers.size).toBe(0);
   const before = asked;
   await source.refresh();
   expect(asked).toBe(before + 1);

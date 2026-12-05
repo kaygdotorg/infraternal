@@ -16,7 +16,7 @@ import { ICON_ALERT, ICON_CIRCLE_CHECK } from "../../../../packages/ui/src/icons
 import type { InboxItem } from "../../../../packages/ui/src/inbox";
 import type { CoreScreen } from "../core-screen";
 import { existingInbox, inboxFor } from "./inbox-host";
-import { coalesceInboxReads } from "./inbox-refresh";
+import { createInboxReads } from "./inbox-refresh";
 
 /** One waiting report, as the server words it. Nothing here is reworded in the page. */
 export interface AccessReportEntry {
@@ -64,10 +64,6 @@ export function serverAccessReports(): AccessReportService {
 
 /** How long the "it is in your Inbox" toast stays. */
 const TOAST_MS = 9000;
-/** A transient error gets one pending retry, with the same bounds as dev's Inbox backoff. */
-const INITIAL_RETRY_MS = 1000;
-/** Limit retry delay during an outage so the list recovers after the endpoint returns. */
-const MAX_RETRY_MS = 30_000;
 
 /** The title of the collapsed line: short, host first, so several lines stay told apart. */
 export function accessReportTitle(entry: AccessReportEntry): string {
@@ -114,9 +110,6 @@ export function createAccessReportInbox(core: CoreScreen, service: AccessReportS
   let loaded = false;
   let disposed = false;
   let dismissalFailed = false;
-  let retryPending = false;
-  let retryTimer: number | undefined;
-  let retryDelay = INITIAL_RETRY_MS;
   const keyOf = (entry: AccessReportEntry): string => `${entry.host_id}:${entry.person_id}`;
   const publish = (): void => {
     const items = entries.map((entry) => accessReportItem(entry, dismiss));
@@ -128,8 +121,7 @@ export function createAccessReportInbox(core: CoreScreen, service: AccessReportS
     if (!dismissalFailed) return;
     dismissalFailed = false;
     core.toast.show({ message: "Couldn't dismiss this report. Check your connection and try again.", tone: "error", duration: 6000 });
-    clearRetryTimer();
-    void refresh();
+    void reads.refresh();
   };
   const dismiss = (entry: AccessReportEntry): void => {
     // Gone at once; a failed call brings it back on the next ask, so a dismissal never looks done when it is not.
@@ -141,58 +133,29 @@ export function createAccessReportInbox(core: CoreScreen, service: AccessReportS
       if (document.visibilityState === "visible") showDismissalFailure();
     });
   };
-  /** Drop the scheduled wake while retaining the need to reconcile the list. */
-  const clearRetryTimer = (): void => {
-    if (retryTimer !== undefined) window.clearTimeout(retryTimer);
-    retryTimer = undefined;
-  };
-  const refresh = coalesceInboxReads(async () => {
-    if (disposed || document.visibilityState !== "visible" || retryTimer !== undefined) return;
-    retryPending = false;
-    try {
-      const answer = await service.list();
-      retryDelay = INITIAL_RETRY_MS;
-      if (disposed || document.visibilityState !== "visible") return;
-      entries = answer.reports;
-      // The first answer says nothing aloud when the person already knew (no toast for what waited before this page);
-      // later answers say what is new.
-      const fresh = loaded ? entries.filter((entry) => !known.has(keyOf(entry))) : [];
-      known = new Set(entries.map(keyOf));
-      loaded = true;
-      publish();
-      if (fresh.length) core.toast.show({ message: arrivalMessage(fresh), duration: TOAST_MS, dismissible: true, icon: fresh.some((entry) => entry.outcome !== "unchanged") ? ICON_ALERT : ICON_CIRCLE_CHECK });
-    } catch (error) {
-      if (disposed) return;
-      if (error instanceof AccessReportError && (error.status === 403 || error.status === 401)) {
-        retryDelay = INITIAL_RETRY_MS;
-        if (document.visibilityState === "visible") {
-          entries = [];
-          publish();
-        }
-        return;
-      }
-      retryPending = true;
-      if (document.visibilityState === "visible") {
-        retryTimer = window.setTimeout(() => { retryTimer = undefined; void refresh(); }, retryDelay);
-        retryDelay = Math.min(retryDelay * 2, MAX_RETRY_MS);
-      }
-    }
+  const reads = createInboxReads(() => service.list(), (answer) => {
+    entries = answer.reports;
+    // The first answer says nothing aloud when the person already knew (no toast for what waited before this page);
+    // later answers say what is new.
+    const fresh = loaded ? entries.filter((entry) => !known.has(keyOf(entry))) : [];
+    known = new Set(entries.map(keyOf));
+    loaded = true;
+    publish();
+    if (fresh.length) core.toast.show({ message: arrivalMessage(fresh), duration: TOAST_MS, dismissible: true, icon: fresh.some((entry) => entry.outcome !== "unchanged") ? ICON_ALERT : ICON_CIRCLE_CHECK });
+  }, () => {
+    entries = [];
+    publish();
   });
-  /** Resume a pending read or dismissal notice on return, without a wake in the background. */
+  /** Show any deferred failure when the tab can present it. */
   const onVisibility = (): void => {
-    if (document.visibilityState !== "visible") {
-      clearRetryTimer();
-      return;
-    }
-    showDismissalFailure();
-    if (retryPending) void refresh();
+    if (document.visibilityState === "visible") showDismissalFailure();
   };
   document.addEventListener("visibilitychange", onVisibility);
   return {
-    refresh,
+    refresh: reads.refresh,
     dispose() {
       disposed = true;
-      clearRetryTimer();
+      reads.dispose();
       document.removeEventListener("visibilitychange", onVisibility);
       existingInbox(core)?.set("access-left", []);
     },
