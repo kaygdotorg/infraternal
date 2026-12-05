@@ -11,6 +11,7 @@ import { paletteOpen } from "../test/settings-palette";
 import { enrolOwner } from "./addhost-flow";
 import { startRealServer } from "./server";
 
+/** The desktop and phone viewports the real-server walk runs at. */
 const sizes = [{ name: "desktop", width: 1440, height: 900 }, { name: "phone", width: 393, height: 852 }] as const;
 
 for (const size of sizes) {

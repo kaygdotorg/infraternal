@@ -4,7 +4,9 @@ import { expect, test } from "bun:test";
 import type { ApiKeyRow } from "../../auth";
 import { endsIn, groupKeys, scopeWords } from "./keys";
 
+/** A fixed "now" in Unix seconds, so every wording below is exact. */
 const NOW = 1_800_000_000;
+/** A server key row named `device <id>`, holding `scopes` and ending `left` seconds after `NOW`. */
 const key = (id: string, scopes: string[], left: number): ApiKeyRow => ({ id, device: `device ${id}`, scopes, endsAt: NOW + left, hardEndsAt: undefined });
 
 test("scopes read as plain words, and an unknown scope is shown as it is", () => {

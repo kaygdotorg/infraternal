@@ -61,6 +61,7 @@ export function scopeWords(scopes: readonly string[]): string {
   return scopes.map((s) => SCOPE_WORDS[s] ?? s).join(", ");
 }
 
+/** Seconds in a day. */
 const DAY = 86_400;
 
 /**

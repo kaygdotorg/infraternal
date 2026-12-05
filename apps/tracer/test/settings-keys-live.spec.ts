@@ -14,6 +14,7 @@ const sizes = [
   { name: "desktop", width: 1440, height: 900, touch: false, dpr: 2 },
   { name: "phone", width: 393, height: 852, touch: true, dpr: 3 },
 ] as const;
+/** The Apps settings window the list lives in. */
 const window_ = '.ui-window[data-window-id="s-you-apps"]';
 
 /** Opens the Apps window the way the other settings specs do and waits for the live list to draw. */
