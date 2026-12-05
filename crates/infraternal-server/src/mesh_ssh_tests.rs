@@ -623,6 +623,7 @@ async fn removing_a_login_rule_ends_the_direct_sessions_it_allowed() {
         .call(
             "kayg",
             "kayg-token",
+            &AdminWindow::default(),
             "mesh-ssh.login-rule-add",
             br#"{"subject":"bob","account_kind":"named","account":"deploy","host":null}"#,
         )
@@ -632,6 +633,7 @@ async fn removing_a_login_rule_ends_the_direct_sessions_it_allowed() {
         .call(
             "kayg",
             "kayg-token",
+            &AdminWindow::default(),
             "mesh-ssh.login-rule-add",
             br#"{"subject":"bob","account_kind":"named","account":"stay","host":null}"#,
         )
@@ -682,6 +684,7 @@ async fn removing_a_login_rule_ends_the_direct_sessions_it_allowed() {
         .call(
             "kayg",
             "kayg-token",
+            &AdminWindow::default(),
             "mesh-ssh.login-rule-remove",
             serde_json::to_vec(&json!({ "id": added["id"] }))
                 .unwrap()
