@@ -12,13 +12,14 @@
 import { ICONS } from "../../../../../packages/ui/src/icons";
 import { createSettingRow, type SettingRow } from "../../../../../packages/ui/src/setting-row";
 import { heading, renderFacts } from "../../../../../packages/ui/src/settings-panels";
-import { mountConfirmTip } from "../../../../../packages/ui/src/tooltip";
+import { mountRowAsk, type RowAsk } from "../../../../../packages/ui/src/row-confirm";
+import { mountChipInput, type ChipInputController } from "../../../../../packages/ui/src/chip-input";
 import { onDemand } from "../../on-demand";
 import type { Ctx } from "../context";
 import { el } from "../dom";
 import type { GroupDef, PanelId } from "./catalog";
 import { SETTING_DEFS, type SettingDef } from "./definitions.on-demand";
-import type { KeysSource } from "./keys";
+import { filterChip, filterKeys, keyFacts, type KeyGroup, type KeysSource } from "./keys";
 import type { Spot } from "./model";
 import { updatesSource } from "../updates/source";
 import { routesSource } from "../mesh/networks";
@@ -38,7 +39,7 @@ export function revealSetting(windowId: string, settingId: string): void {
 const KEY_ICON = '<circle cx="8.5" cy="12" r="3.5"/><path d="M12 12h9M18 12v3M15 12v2"/>';
 
 /**
- * One key row: the key icon, its name, its facts one to a line, and Revoke with the compact confirmation. Every key group draws
+ * One key row: the key icon, its name, its facts one to a line, and Revoke, which asks in the row. Every key group draws
  * its rows with it, so a key looks the same in each group.
  * `revoke` runs after the person confirms; the row is the caller's to remove.
  */
@@ -54,10 +55,18 @@ function keyItem(key: { id: string; name: string; sub: string }, revoke: (row: H
   button.setAttribute("aria-label", `Revoke ${key.name}`);
   button.dataset.tip = "Revoke";
   button.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS.close}</svg>`;
-  button.addEventListener("click", () => mountConfirmTip(button, {
-    title: `Revoke ${key.name}?`, effect: "Anything using this key stops working. You can make a new one.",
-    named: true, confirmLabel: "Revoke key", cancelLabel: "Keep key", onConfirm: () => revoke(li),
-  }));
+  // The question is asked in the row itself, at the row's own height (TASTE: a destructive row action asks in its own row).
+  let ask: RowAsk | undefined;
+  button.addEventListener("click", (event) => {
+    ask?.close();
+    ask = mountRowAsk(li, li.querySelector<HTMLElement>(".ui-sp-names")!, {
+      label: `Revoke ${key.name}?`, question: `Revoke ${key.name}?`, shortQuestion: "Revoke?",
+      alignTo: li.querySelector(".ui-sp-name"), effect: "Anything using this key stops working. You can make a new one.",
+      confirmLabel: "Revoke", cancelLabel: "Keep", keyboard: event.detail === 0,
+      onCancel: () => { ask = undefined; },
+      onConfirm: () => { ask = undefined; revoke(li); },
+    });
+  });
   li.querySelector(".ui-sp-actions")!.append(button);
   return li;
 }
@@ -83,36 +92,58 @@ function renderLiveKeys(cx: Ctx, pane: HTMLElement, source: KeysSource): () => v
     again.addEventListener("click", retry, { once: true });
     root.append(again);
   };
+  let data: KeyGroup[] = [];
+  let filter: ChipInputController | undefined;
+  let lists: HTMLElement | undefined;
+  /** Draws the groups that match the filter; the filter field itself stays put while the person types. */
+  const draw = (): void => {
+    lists?.remove();
+    lists = el("div", "cl-keys-groups");
+    const shown = filterKeys(data, filter?.chips().map((c) => c.id) ?? [], filter?.input.value ?? "");
+    if (!shown.length) lists.append(el("p", "cl-settings-later", "No key matches."));
+    for (const group of shown) {
+      const section = el("section");
+      section.dataset.group = group.id;
+      section.append(heading(group.title));
+      const list = el("ul", "ui-sp-devices ui-row-card cl-keys");
+      for (const key of group.rows) {
+        list.append(keyItem({ id: key.id, name: key.name, sub: keyFacts(key) }, (row) => {
+          row.setAttribute("aria-busy", "true");
+          void source.revoke(key.id).then(async () => {
+            const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+            if (!reduced && !gone) await row.animate({ opacity: [1, 0] }, { duration: 120, easing: "ease-out", fill: "forwards" }).finished.catch(() => undefined);
+            if (!gone) load();
+          }, (error: unknown) => {
+            row.removeAttribute("aria-busy");
+            cx.toast.show({ message: error instanceof Error ? error.message : "Couldn't revoke this key." });
+          });
+        }));
+      }
+      section.append(list);
+      lists.append(section);
+    }
+    root.append(lists);
+  };
   const load = (): void => {
     void source.list().then((groups) => {
       if (gone) return;
+      filter?.dispose();
+      filter = undefined;
       root.replaceChildren();
+      data = groups;
       if (!groups.length) { status("No keys. Make one from the command line."); return; }
-      for (const group of groups) {
-        const section = el("section");
-        section.dataset.group = group.id;
-        section.append(heading(group.title));
-        const list = el("ul", "ui-sp-devices ui-row-card cl-keys");
-        for (const key of group.rows) {
-          list.append(keyItem({ id: key.id, name: key.name, sub: `Access: ${key.access}\nEnds ${key.ends}` }, (row) => {
-            row.setAttribute("aria-busy", "true");
-            void source.revoke(key.id).then(async () => {
-              const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-              if (!reduced && !gone) await row.animate({ opacity: [1, 0] }, { duration: 120, easing: "ease-out", fill: "forwards" }).finished.catch(() => undefined);
-              if (!gone) load();
-            }, (error: unknown) => {
-              row.removeAttribute("aria-busy");
-              cx.toast.show({ message: error instanceof Error ? error.message : "Couldn't revoke this key." });
-            });
-          }));
-        }
-        section.append(list);
-        root.append(section);
-      }
+      const field = el("div", "cl-keys-filter");
+      root.append(field);
+      filter = mountChipInput(field, {
+        placeholder: "Filter keys", label: "Filter keys",
+        resolve: (word, delimited) => { const id = delimited ? filterChip(word) : undefined; return id ? { id, label: id } : undefined; },
+        onChange: draw, onToken: draw,
+      });
+      draw();
     }, () => { if (!gone) status("Couldn't load your keys.", load); });
   };
   load();
-  return () => { gone = true; root.remove(); };
+  return () => { gone = true; filter?.dispose(); root.remove(); };
 }
 
 /** The panels a window shows, from the table's `panel` (one or several). */

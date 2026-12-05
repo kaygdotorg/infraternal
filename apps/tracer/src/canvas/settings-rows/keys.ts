@@ -30,8 +30,10 @@ export interface KeyRow {
   name: string;
   /** Short, readable access words, such as "see hosts" (see `scopeWords`). */
   access: string;
-  /** When the key stops working, in words relative to `now`, such as "in 28 days" or "never". */
+  /** The key's approved hard end, in words relative to `now`: "in 28 days", or "never" for a key with none (D383). */
   ends: string;
+  /** When the key stops if it goes unused, in the same words. Absent when the hard end comes first (the two dates are then the same). */
+  idleEnds?: string;
   /** True when the key holds the join scope. */
   join: boolean;
 }
@@ -84,7 +86,8 @@ export function groupKeys(keys: readonly ApiKeyRow[], now: number): KeyGroup[] {
     id: k.id,
     name: k.device || "Unnamed key",
     access: scopeWords(k.scopes),
-    ends: endsIn(k.endsAt, now),
+    ends: k.hardEndsAt === undefined ? "never" : endsIn(k.hardEndsAt, now),
+    ...(k.hardEndsAt === undefined || k.endsAt < k.hardEndsAt ? { idleEnds: endsIn(k.endsAt, now) } : {}),
     join: k.scopes.includes(JOIN_SCOPE),
   }));
   const groups: KeyGroup[] = [
@@ -92,4 +95,33 @@ export function groupKeys(keys: readonly ApiKeyRow[], now: number): KeyGroup[] {
     { id: "sign-in", title: "Sign-in keys", rows: rows.filter((r) => !r.join) },
   ];
   return groups.filter((g) => g.rows.length > 0);
+}
+
+/** The two lines of facts under a key's name: its access, then its two dates (D383), one fact to a line. */
+export function keyFacts(row: KeyRow): string {
+  return `Access: ${row.access}\nEnds ${row.ends}${row.idleEnds ? `\nStops if unused ${row.idleEnds}` : ""}`;
+}
+
+/** Words the filter turns into chips: the group names and every scope's plain words (D370: "one filter field that turns words into chips"). */
+export const FILTER_WORDS: readonly string[] = ["join keys", "sign-in keys", ...Object.values(SCOPE_WORDS)];
+
+/** The chip a finished word becomes, or `undefined` when it is not one of `FILTER_WORDS` (it then stays as text that filters names). */
+export function filterChip(word: string): string | undefined {
+  const w = word.trim().toLowerCase();
+  return FILTER_WORDS.find((known) => known === w);
+}
+
+/**
+ * Keeps the rows that match every chip and the unfinished text. A chip matches a group title or an access word; the text matches
+ * the name or the access words. Groups left with no row are dropped. Case and extra spaces do not matter.
+ */
+export function filterKeys(groups: readonly KeyGroup[], chips: readonly string[], text: string): KeyGroup[] {
+  const t = text.trim().toLowerCase();
+  return groups.map((g) => ({
+    ...g,
+    rows: g.rows.filter((r) => {
+      const hay = `${g.title} ${r.name} ${r.access}`.toLowerCase();
+      return chips.every((c) => hay.includes(c)) && (!t || hay.includes(t));
+    }),
+  })).filter((g) => g.rows.length > 0);
 }

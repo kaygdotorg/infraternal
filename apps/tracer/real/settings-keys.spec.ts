@@ -64,7 +64,7 @@ for (const size of sizes) {
 
       await row.getByRole("button", { name: "Revoke j1814-laptop" }).click();
       await page.screenshot({ path: resolve(out, `confirm-${size.name}.png`) });
-      await page.locator(".ui-confirm-yes").click();
+      await page.locator(".ui-row-ask-yes").click();
       await expect(live.locator(".ui-sp-device", { hasText: "j1814-laptop" })).toHaveCount(0, { timeout: 15_000 });
       await expect(live).toContainText("No keys");
       await page.screenshot({ path: resolve(out, `after-${size.name}.png`) });

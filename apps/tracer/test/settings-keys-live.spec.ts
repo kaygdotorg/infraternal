@@ -39,12 +39,24 @@ for (const size of sizes) {
       await expect(rows).toHaveCount(3);
       await expect(rows.first()).toContainText("Access:");
       await expect(rows.first()).toContainText("Ends in 28 days");
+      // The question is asked in the row itself: no floating card, and the row keeps its height.
+      const before = (await rows.first().boundingBox())!.height;
+      await rows.first().getByRole("button", { name: "Revoke laptop" }).click();
+      await expect(rows.first().locator(".ui-row-ask")).toBeVisible();
+      await expect(page.locator(".ui-confirm-tip")).toHaveCount(0);
+      expect(Math.abs((await rows.first().boundingBox())!.height - before)).toBeLessThan(1);
+      await rows.first().locator(".ui-row-ask-no").click();
+      // The filter keeps the rows that match its words.
+      await live.locator(".ui-chip-text").fill("claude");
+      await expect(rows).toHaveCount(1);
+      await live.locator(".ui-chip-text").fill("");
+      await expect(rows).toHaveCount(3);
       await page.screenshot({ path: resolve(captures, `list-${size.name}.png`) });
 
       // The first revoke is refused by the double: the row stays and a toast says why.
       const claude = live.locator('.ui-sp-device[data-id="k2"]');
       await claude.getByRole("button", { name: "Revoke Claude Code" }).click();
-      await page.locator(".ui-confirm-yes").click();
+      await page.locator(".ui-row-ask-yes").click();
       await expect(page.locator(".ui-toast").filter({ hasText: "Couldn't revoke this key" })).toBeVisible();
       await expect(rows).toHaveCount(3);
       await expect(claude).not.toHaveAttribute("aria-busy", "true");
@@ -52,7 +64,7 @@ for (const size of sizes) {
       // The second succeeds: the row fades out and the list is read again.
       await claude.getByRole("button", { name: "Revoke Claude Code" }).click();
       await page.screenshot({ path: resolve(captures, `confirm-${size.name}.png`) });
-      await page.locator(".ui-confirm-yes").click();
+      await page.locator(".ui-row-ask-yes").click();
       await expect(rows).toHaveCount(2, { timeout: 5000 });
       await expect(live.locator('.ui-sp-device[data-id="k2"]')).toHaveCount(0);
       await page.screenshot({ path: resolve(captures, `after-revoke-${size.name}.png`) });

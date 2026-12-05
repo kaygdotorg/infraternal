@@ -58,7 +58,7 @@ const mockKeys = (() => {
   ];
   let refuse = new URLSearchParams(location.search).get("keysfail") === "revoke";
   const source: KeysSource = {
-    list: async () => { const now = Math.floor(Date.now() / 1000); return groupKeys(keys.map(({ days, ...k }) => ({ ...k, endsAt: now + days * 86_400 })), now); },
+    list: async () => { const now = Math.floor(Date.now() / 1000); return groupKeys(keys.map(({ days, ...k }) => ({ ...k, endsAt: now + days * 86_400, hardEndsAt: now + days * 86_400 })), now); },
     revoke: async (id) => {
       await new Promise((r) => setTimeout(r, 250));
       if (refuse) { refuse = false; throw new Error("Couldn't revoke this key. It may already be gone."); }
