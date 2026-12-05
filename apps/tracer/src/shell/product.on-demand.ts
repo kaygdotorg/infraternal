@@ -7,7 +7,6 @@ import { bindingLabel } from "../../../../packages/ui/src/shortcuts";
 import type { MorphAnchor } from "../../../../packages/ui/src/follow-terminal";
 import { readLocal, writeLocal } from "../../../../packages/ui/src/local-pref";
 import type { CoreScreen, PaletteEntry } from "../core-screen";
-import type { ScopedApproval } from "../action-approval.on-demand";
 import type { MuxConnection } from "../connection";
 import { createSearchIndex } from "../search";
 import type { SettingsPanelContext } from "../canvas/views/settings-body.on-demand";
@@ -48,7 +47,6 @@ export interface ProductShellServices {
   readonly publish?: PublishSource;
   /** The containers on the account's machines. Absent where no source exists, and then the shell has no Containers section. */
   readonly containers?: ContainerSource;
-  readonly approval?: ScopedApproval;
   refreshInbox(): void;
 }
 
@@ -95,7 +93,6 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   if (isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
   const { core, connection, mesh } = services;
   const registry = createWindowRegistry();
-  const initialTarget = services.approval ? (await import("./sections/approval.on-demand")).registerScopedApproval(registry, services.approval) : undefined;
   if (isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
   const layout = createShellLayout();
   let shell: Shell | undefined;
@@ -155,7 +152,6 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   });
   const mounted = mountShell({
     core, registry, layout, ...(services.person ? { person: services.person } : {}),
-    ...(initialTarget ? { initialTarget } : {}),
     ...(restored ? { restored } : {}),
     windowEdges: () => windowEdges,
     float(target, box, radius) {
@@ -244,6 +240,8 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   }, services.console);
   const offNavigation = [
     services.console.sessions.onChange(refreshNavigation),
+    // An open palette shows the hosts as they change (a host that was removed, or came online).
+    services.console.sessions.onChange(() => core.refreshPalette()),
     services.console.inventory.onChange(refreshNavigation),
     mesh.onChange(refreshNavigation),
     services.console.appWindows?.onChange(refreshNavigation),

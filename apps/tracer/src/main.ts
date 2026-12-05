@@ -5,7 +5,6 @@ import { registerSignOut } from "./sign-out";
 import { warmOfflineShell } from "./offline-cache";
 import type { DrawingIdentity } from "./offline-drawing";
 import { forgetAccountWork, sessionNotifications } from "./account-lifetime";
-import { clearAccountStorage } from "./account-storage";
 import { recordSignIn } from "./hints";
 import type { FaultyTerminal } from "../../../packages/ui/src/faulty-terminal";
 import { glitchText } from "../../../packages/ui/src/glitch";
@@ -127,8 +126,6 @@ declare global {
 
 const app = document.querySelector<HTMLElement>("#app") ?? missingMount();
 let deviceApprovalLink: ApprovalLink = consumeDeviceApprovalLink();
-/** Only the current page may read the request token, after it leaves the address bar. */
-let scopedApprovalToken = consumeScopedApprovalLink();
 /** Set once the server accepted an approval, so a resumed page shows its success screen again. */
 let deviceApprovalComplete: import("./device-approval.on-demand").Approved | undefined;
 type UiFont = "sans" | "mono";
@@ -305,17 +302,11 @@ function sessionHostname(session: DrawingIdentity | undefined): string | undefin
   return typeof hostname === "string" && hostname.trim() ? hostname.trim() : undefined;
 }
 
-/** Rechecks visible sessions and accepts an explicit approval link opened in this tab. */
+/** Rechecks visible sessions when the page comes back to the foreground. */
 function installForegroundListener(): void {
   if (foregroundListenerInstalled) return;
   foregroundListenerInstalled = true;
   window.addEventListener("online", () => { void checkForegroundSession(); });
-  window.addEventListener("hashchange", () => {
-    const token = consumeScopedApprovalLink();
-    if (!token) return;
-    scopedApprovalToken = token;
-    if (activeUserId) void showTerminal(undefined, true);
-  });
   let wasHidden = document.hidden;
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
@@ -457,16 +448,6 @@ function consumeDeviceApprovalLink(): ApprovalLink {
   return link;
 }
 
-/** Removes a scoped request fragment before loading any review code or data. */
-function consumeScopedApprovalLink(): string | undefined {
-  const prefix = "#action-approval=";
-  if (!location.hash.startsWith(prefix)) return undefined;
-  const token = location.hash.slice(prefix.length);
-  try { history.replaceState(null, "", location.pathname + location.search); }
-  catch { return undefined; }
-  return /^[a-zA-Z0-9_-]{43}$/.test(token) ? token : undefined;
-}
-
 function showWelcome(displayName: string, instant = false): void {
   authLight();
   document.documentElement.removeAttribute("data-ui-font");
@@ -567,12 +548,6 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   // No session at all is a 401: the cookie is gone or no longer valid (another sign-in, a server restart). That sends the
   // person to sign-in, exactly as the background session check does; it is not a server whose name could not be read.
   if (!identity) { endSession("Your session ended. Sign in again to continue."); return; }
-  if (scopedApprovalToken && activeUserId && activeUserId !== identity.user_id) {
-    const account = activeUserId;
-    endSession("Your sign-in changed. Sign in again to continue.");
-    clearAccountStorage(account);
-    return;
-  }
   const hostName = sessionHostname(identity);
   if (!hostName) {
     renderUnavailable("Could not read this server's name. Try again.");
@@ -608,55 +583,6 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   const useShell = (!mockMode || productTestMode) && !probeMode;
   if (shellAccount && shellAccount !== identity.user_id) clearShellRoute();
   shellAccount = useShell ? identity.user_id : undefined;
-  const approval = scopedApprovalToken && { token: scopedApprovalToken, account: identity.user_id, server: hostName };
-  scopedApprovalToken = undefined;
-  if (approval && !useShell) {
-    try {
-      const { mountStandaloneApproval } = await onDemand(() => import("./action-approval.on-demand"));
-      if (generation !== sessionGeneration) return;
-      canvasPrototype = { dispose: mountStandaloneApproval(app, approval, () => { void showTerminal(); }) };
-    } catch (error: unknown) {
-      if (generation === sessionGeneration) renderUnavailable(safeMessage(error));
-    }
-    return;
-  }
-  const scrollbackLimit = mockMode ? testScrollbackLimit(query.get("scrollback")) : undefined;
-  let screen: import("./core-screen").CoreScreen | undefined;
-  // Start every signed-in module, the terminal engine and the deferred canvas styles in parallel instead of chaining them (#573).
-  const coreScreenPromise = import("./core-screen");
-  const productShellPromise = useShell ? import("./canvas/product") : undefined;
-  const terminalPromise = import("./terminal");
-  void terminalPromise.then(({ TerminalClient }) => TerminalClient.warmEngine()).catch(() => undefined);
-  const font = initialFont(activeUserId);
-  const fontPromise = loadFont(font);
-  const sansPromise = uiFont === "sans" ? document.fonts.load('450 14px "Geist Sans"') : Promise.resolve();
-  const stylesPromise = deferredStylesReady();
-  try {
-    const [{ mountCoreScreen }] = await Promise.all([coreScreenPromise, fontPromise, sansPromise, stylesPromise]);
-    // The screen mounts after both its terminal face and its page face are ready. They are separate account choices: a sans page must
-    // still load the selected terminal font, and a mono page must not make the terminal inherit a page-only font preview.
-    applyFontVars(font, document.documentElement);
-    if (generation !== sessionGeneration) return;
-    // The controller stores the account face in the canvas look; `?ui=` overrides this page only and never enters that look.
-    document.documentElement.dataset.uiFont = uiFont;
-    screen = mountCoreScreen(app, { hostName, mockMode, probeMode,
-      ...(activeUserId ? { accountId: activeUserId } : {}),
-      ...(useShell ? { canvas: "clusters" as const, settingsView: true } : {}),
-      ...(identity?.display_name ? { displayName: identity.display_name } : {}),
-      ...(identity?.username ? { username: identity.username } : {}),
-      ...(query.get("footer") === "b" ? { footerVariant: "b" as const } : {}),
-      ...(recoveryUiEnabled() ? {
-        onRecovery: () => { void showRecovery(); },
-        onCancelRecovery: async () => { await recoveryAuth.post("recovery-cancel", {}); await checkForegroundSession(); },
-      } : {}),
-    });
-  } catch (error: unknown) {
-    screen?.dispose();
-    // A font that fails after the person has signed out (here or in another tab) must not replace the sign-in screen.
-    if (generation !== sessionGeneration) return;
-    renderUnavailable(safeMessage(error));
-    return;
-  }
   coreScreen = screen;
   if (useShell) {
     screen.setRecoveryPending(identity?.recovery_pending?.ready_at);
@@ -664,7 +590,6 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
       const { mountProductShell, exposeProductTerminal } = await productShellPromise!;
       if (generation !== sessionGeneration) return;
       const mounted = await mountProductShell(screen, {
-        ...(approval ? { approval } : {}),
         host: { name: hostName },
         accountId: activeUserId ?? "account",
         ...(identity.people_admin !== undefined ? { peopleAdmin: identity.people_admin } : {}),
@@ -851,7 +776,6 @@ const peerSessions = sessionNotifications((account, before) => {
  */
 function endSession(message = ""): void {
   sessionGeneration++; forgetAccountWork(activeUserId);
-  scopedApprovalToken = undefined;
   welcomeEffect?.destroy();
   welcomeEffect = undefined;
   window.clearTimeout(welcomeTimer);

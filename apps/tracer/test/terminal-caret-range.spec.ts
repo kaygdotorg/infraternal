@@ -50,7 +50,9 @@ test("a caret range in the host is cleared while the input has focus, and typing
   await expect.poll(() => page.evaluate(() => window.__tracerTestDouble!.screenText())).toContain("echo caret");
 });
 
-test("the clipboard selection survives: a dragged selection keeps its text and copies", async ({ page }) => {
+test("the clipboard selection survives: a dragged selection keeps its text and copies", async ({ page, context, browserName }) => {
+  // WebKit refuses the permission and lets a trusted copy and paste through; Chromium needs it.
+  if (browserName === "chromium") await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await open(page);
   await page.evaluate(() => window.__tracerTestDouble!.writeText("alpha beta gamma\r\n"));
   const box = (await page.locator("#terminal-host canvas").first().boundingBox())!;
