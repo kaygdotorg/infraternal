@@ -85,6 +85,61 @@ test("sign-out removes the shell route from the current history entry", async ({
   expect(new URL(page.url()).hash).toBe("");
 });
 
+/**
+ * The logout reply names the browser profiles to revoke (#580), and the page hands exactly those IDs to the
+ * extension, from the tab that signed out and after a reload. The profile store here stands in for the extension's,
+ * shared by every document of the context; an unrelated profile must stay enabled.
+ */
+for (const entry of ["second tab", "reload"] as const) {
+  test(`shell sign-out from a ${entry} revokes only the browser profiles the server names`, async ({ context, page }) => {
+    const profile = "p".repeat(43);
+    const unrelated = "u".repeat(43);
+    await page.request.post("/__mock/reset");
+    await context.addInitScript(() => {
+      localStorage.setItem("tracer.app-shell", "on");
+      // Simulate the extension-owned profile store shared by both page documents.
+      window.addEventListener("message", ({ source, origin, data, ports }) => {
+        if (source !== window || origin !== location.origin || data?.channel !== "infraternal-browser-peer") return;
+        if (data.request?.type !== "signed-out" || !ports[0]) return;
+        localStorage.setItem("test-extension-stop", JSON.stringify(data.request.ids ?? []));
+        for (const id of data.request.ids ?? []) localStorage.removeItem(`test-extension-profile:${id}`);
+        ports[0].postMessage({ type: "result", result: {} });
+        ports[0].close();
+      });
+    });
+    const url = `${fixture}#/settings/connection`;
+    await page.goto(url);
+    await expect(page.locator(".sh-root").getByRole("heading", { name: "Connection" })).toBeVisible({ timeout: 15000 });
+    await page.evaluate(([selected, other]) => {
+      localStorage.setItem(`test-extension-profile:${selected}`, "enabled");
+      localStorage.setItem(`test-extension-profile:${other}`, "enabled");
+    }, [profile, unrelated]);
+    const signingOut = entry === "second tab" ? await context.newPage() : page;
+    try {
+      if (entry === "reload") await signingOut.reload();
+      else await signingOut.goto(url);
+      const shell = signingOut.locator(".sh-root");
+      await expect(shell.getByRole("heading", { name: "Connection" })).toBeVisible({ timeout: 15000 });
+      await signingOut.route("**/auth/logout", async (route) => {
+        const result = await route.fetch();
+        await route.fulfill({ response: result, json: { ok: true, extension_profile_ids: [profile] } });
+      });
+      await shell.locator(".ui-sidebar-user").click();
+      await signingOut.getByRole("menuitem", { name: "Sign out" }).click();
+      await signingOut.locator(".ui-confirm-yes").click();
+      await expect(shell).toHaveCount(0);
+      const stored = await signingOut.evaluate(([selected, other]) => ({
+        request: localStorage.getItem("test-extension-stop"),
+        selected: localStorage.getItem(`test-extension-profile:${selected}`),
+        other: localStorage.getItem(`test-extension-profile:${other}`),
+      }), [profile, unrelated]);
+      expect(stored).toEqual({ request: JSON.stringify([profile]), selected: null, other: "enabled" });
+    } finally {
+      if (signingOut !== page) await signingOut.close();
+    }
+  });
+}
+
 test("opted-in Search opens and releases its catalogue with the palette", async ({ page }) => {
   await page.request.post("/__mock/reset");
   await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));

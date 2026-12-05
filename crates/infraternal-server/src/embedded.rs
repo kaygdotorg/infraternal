@@ -301,6 +301,8 @@ pub(crate) struct EmbeddedAgent {
     cleanup: mpsc::UnboundedSender<Retirement>,
     changes: tokio::sync::watch::Receiver<()>,
     restarts: tokio::sync::watch::Receiver<()>,
+    #[cfg(feature = "mesh")]
+    relay_wakes: tokio::sync::broadcast::Sender<infraternal_protocol::RelayWake>,
     next_attachment_id: Arc<AtomicU64>,
     session_inventory: watch::Sender<SessionInventoryState>,
     /// What the host's infraternal agent said about itself in its latest Hello:
@@ -373,6 +375,20 @@ impl EmbeddedAgent {
         }
     }
 
+    /// Private notifications from this actor's authenticated peer.
+    #[cfg(feature = "mesh")]
+    pub(crate) fn relay_wakes(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<infraternal_protocol::RelayWake> {
+        self.relay_wakes.subscribe()
+    }
+
+    /// Offer a one-way wake. A busy or absent peer must not delay the sender.
+    #[cfg(feature = "mesh")]
+    pub(crate) fn offer_relay_wake(&self, wake: infraternal_protocol::RelayWake) {
+        let _ = self.commands.try_send(Command::RelayWake(wake));
+    }
+
     pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<()> {
         let mut changes = self.changes.clone();
         changes.borrow_and_update();
@@ -413,6 +429,8 @@ impl EmbeddedAgent {
         let (changes, notice) = tokio::sync::watch::channel(());
         let (restarts, restart_notice) = tokio::sync::watch::channel(());
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
+        #[cfg(feature = "mesh")]
+        let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
         tokio::spawn(run_actor(
             Source::Embedded {
                 executable,
@@ -427,6 +445,8 @@ impl EmbeddedAgent {
             changes,
             restarts,
             session_inventory.clone(),
+            #[cfg(feature = "mesh")]
+            relay_wakes.clone(),
         ));
         Self {
             commands,
@@ -436,6 +456,8 @@ impl EmbeddedAgent {
             restarts: restart_notice,
             next_attachment_id: Arc::new(AtomicU64::new(1)),
             session_inventory,
+            #[cfg(feature = "mesh")]
+            relay_wakes,
             reported_os: watch::channel(None).0,
         }
     }
@@ -452,6 +474,8 @@ impl EmbeddedAgent {
         #[cfg(feature = "remote")]
         drop(cleanup_rx);
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
+        #[cfg(feature = "mesh")]
+        let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
         Self {
             commands,
             #[cfg(feature = "remote")]
@@ -460,6 +484,8 @@ impl EmbeddedAgent {
             restarts: restart_notice,
             next_attachment_id: Arc::new(AtomicU64::new(1)),
             session_inventory,
+            #[cfg(feature = "mesh")]
+            relay_wakes,
             reported_os: watch::channel(None).0,
         }
     }
@@ -474,6 +500,8 @@ impl EmbeddedAgent {
         let (restarts, restart_notice) = tokio::sync::watch::channel(());
         let (accepts, incoming) = mpsc::channel(1);
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
+        #[cfg(feature = "mesh")]
+        let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
         let (reported_os, _) = watch::channel(None);
         tokio::spawn(run_actor(
             Source::Remote {
@@ -488,6 +516,8 @@ impl EmbeddedAgent {
             changes,
             restarts,
             session_inventory.clone(),
+            #[cfg(feature = "mesh")]
+            relay_wakes.clone(),
         ));
         (
             Self {
@@ -498,6 +528,8 @@ impl EmbeddedAgent {
                 restarts: restart_notice,
                 next_attachment_id: Arc::new(AtomicU64::new(1)),
                 session_inventory,
+                #[cfg(feature = "mesh")]
+                relay_wakes,
                 reported_os,
             },
             accepts,
@@ -932,6 +964,8 @@ impl EmbeddedAgent {
         let (changes, notice) = tokio::sync::watch::channel(());
         let (restarts, restart_notice) = tokio::sync::watch::channel(());
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
+        #[cfg(feature = "mesh")]
+        let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
         tokio::spawn(run_actor(
             Source::Embedded {
                 executable: PathBuf::new(),
@@ -946,6 +980,8 @@ impl EmbeddedAgent {
             changes,
             restarts,
             session_inventory.clone(),
+            #[cfg(feature = "mesh")]
+            relay_wakes.clone(),
         ));
         Self {
             commands,
@@ -955,6 +991,8 @@ impl EmbeddedAgent {
             restarts: restart_notice,
             next_attachment_id: Arc::new(AtomicU64::new(1)),
             session_inventory,
+            #[cfg(feature = "mesh")]
+            relay_wakes,
             reported_os: watch::channel(None).0,
         }
     }
@@ -976,6 +1014,8 @@ enum Command {
         entered: oneshot::Sender<()>,
         resume: oneshot::Receiver<()>,
     },
+    #[cfg(feature = "mesh")]
+    RelayWake(infraternal_protocol::RelayWake),
     #[cfg(all(feature = "remote", feature = "ssh"))]
     InstalledRoute(oneshot::Sender<bool>),
     #[cfg(all(feature = "remote", feature = "ssh"))]
@@ -1335,7 +1375,10 @@ impl AgentConnection {
     }
 }
 
+/// Decoded host messages handled by the embedded connection actor.
 enum Incoming {
+    #[cfg(feature = "mesh")]
+    RelayWake(infraternal_protocol::RelayWake),
     #[cfg(feature = "remote")]
     Activate,
     Hello {
@@ -1583,6 +1626,9 @@ async fn run_actor(
     changes: tokio::sync::watch::Sender<()>,
     restarts: tokio::sync::watch::Sender<()>,
     session_inventory: watch::Sender<SessionInventoryState>,
+    #[cfg(feature = "mesh")] relay_wakes: tokio::sync::broadcast::Sender<
+        infraternal_protocol::RelayWake,
+    >,
 ) {
     let mut attachments = HashMap::<u64, AttachmentState>::new();
     let mut routes = HashMap::<u32, u64>::new();
@@ -1845,6 +1891,11 @@ async fn run_actor(
                         && let Some(attachment) = attachments.get_mut(id) { attachment.replaying = false; }
                 #[cfg(feature = "remote")]
                 hot.trim(&mut incoming, &attachments);
+                #[cfg(feature = "mesh")]
+                if let Incoming::RelayWake(wake) = incoming {
+                    let _ = relay_wakes.send(wake);
+                    continue;
+                }
                 // Public plugin events invalidate capability consumers; no feature
                 // payload is interpreted by terminal routing. A reconnect also invalidates.
                 if let Incoming::Event {stream_id:0,event_json}=&incoming
@@ -2636,6 +2687,10 @@ async fn process_command(
                 pending.insert(call_id, PendingCall::Revoke(reply));
             }
             true
+        }
+        #[cfg(feature = "mesh")]
+        Command::RelayWake(wake) => {
+            write_frame(connection, CONTROL_STREAM, &Frame::MeshRelayWake(wake)).await
         }
         Command::Call {
             action_id,
@@ -3485,6 +3540,8 @@ async fn process_incoming(
             // stream reply is stale and must not renew an attachment-specific lease.
             true
         }
+        #[cfg(feature = "mesh")]
+        Incoming::RelayWake(_) => true,
         Incoming::ControlEvent | Incoming::SessionInventory(_) => true,
         Incoming::Disconnected | Incoming::Hello { .. } => false,
     }
@@ -3625,6 +3682,10 @@ async fn read_incoming(connection: &mut AgentConnection) -> Option<Incoming> {
                         out_seq,
                         bytes: share_payload(&wire, bytes)?,
                     },
+                    #[cfg(feature = "mesh")]
+                    Frame::MeshRelayWake(wake) if stream_id == CONTROL_STREAM => {
+                        Incoming::RelayWake(wake)
+                    }
                     Frame::Event { sub_id, event_json } => {
                         decode_event(stream_id, sub_id, event_json, &wire)?
                     }

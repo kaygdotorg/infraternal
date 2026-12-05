@@ -547,7 +547,6 @@ async fn remote_router(
     let mut enrollment_store = crate::enrollment::EnrollmentStore::new(pool.clone());
     enrollment_store.2 = hosts.5.clone();
     enrollment_store.set_auth(auth.clone());
-    enrollment_store.3 = auth.access_reports_events.clone();
     // No provisioning batch survives a process restart. Consume its durable
     // retirement intent before any listener can admit the abandoned identity.
     enrollment_store
@@ -1261,9 +1260,18 @@ struct SourceAdmission {
     auth: Auth,
     behind_proxy: bool,
     trusted_proxies: Vec<ProxyNetwork>,
-    buckets: Arc<Mutex<HashMap<(IpAddr, bool), SourceBucket>>>,
+    buckets: Arc<Mutex<HashMap<(IpAddr, AuthSourceLane), SourceBucket>>>,
     sessions: Arc<Mutex<HashMap<(String, BrowserSessionLane), SourceBucket>>>,
     session_reads: Arc<SessionReadLimiter>,
+}
+
+/// Keep extension traffic separate from login and device ceremonies at the same address.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum AuthSourceLane {
+    Browser,
+    Device,
+    ExtensionBrowser,
+    ExtensionRedeem,
 }
 
 /// Total concurrent indexed session-admission reads across all callers.
@@ -1386,6 +1394,8 @@ enum BrowserSessionLane {
     Browser,
     /// Read or approve a pending device request.
     Approval,
+    /// Browser extension profile actions under a verified web session.
+    ExtensionProfile,
 }
 
 impl SourceAdmission {
@@ -1413,12 +1423,16 @@ async fn source_admission(
     mut request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    let path = request.uri().path();
+    let profile = auth::extension_profile_route(path);
+    let auth_route = path.starts_with("/auth/") && path != "/auth/logout";
+    let device_route = matches!(path, "/auth/device-start" | "/auth/device-redeem");
     let Some(peer) = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|address| address.0.ip())
     else {
-        if request.uri().path().starts_with("/auth/") && request.uri().path() != "/auth/logout" {
+        if auth_route || profile.is_some() {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "request address unavailable",
@@ -1446,19 +1460,25 @@ async fn source_admission(
         peer
     };
     request.extensions_mut().insert(ClientAddress(source));
-    let path = request.uri().path();
     // Resolve trusted client metadata once for every plugin, before auth's own
     // request-rate policy. Plugin-specific admission remains in its router.
-    if !path.starts_with("/auth/") || path == "/auth/logout" {
+    if !auth_route && profile.is_none() {
         return next.run(request).await;
     }
-    let device = matches!(
-        path.trim_start_matches("/auth/"),
-        "device-start" | "device-redeem"
-    );
+    let source_lane = match profile {
+        Some(auth::ExtensionProfileRoute::Browser) => AuthSourceLane::ExtensionBrowser,
+        Some(auth::ExtensionProfileRoute::Redeem) => AuthSourceLane::ExtensionRedeem,
+        None if device_route => AuthSourceLane::Device,
+        None => AuthSourceLane::Browser,
+    };
+    if source_lane == AuthSourceLane::ExtensionRedeem {
+        // The proof route stays cookie-free even through the API cookie refresh layer.
+        request.headers_mut().remove(header::COOKIE);
+    }
     let Ok(now) = admission_time(&policy.auth) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let mut unverified_profile = false;
     if let Some((token, lane)) = browser_admission_token(&policy.auth, &request) {
         // Cookie syntax grants no capacity. Bound concurrent indexed reads
         // per source, per enclosing network, and globally so unauthenticated
@@ -1475,6 +1495,7 @@ async fn source_admission(
                     match lane {
                         BrowserSessionLane::Browser => BROWSER_SESSION_PER_MINUTE,
                         BrowserSessionLane::Approval => BROWSER_APPROVAL_PER_MINUTE,
+                        BrowserSessionLane::ExtensionProfile => EXTENSION_PROFILE_PER_MINUTE,
                     },
                 ) {
                     return response.into_response();
@@ -1484,22 +1505,30 @@ async fn source_admission(
                     .insert(auth::AdmittedBrowserSession);
                 return next.run(request).await;
             }
-            Ok(None) => {}
+            Ok(None) => unverified_profile = lane == BrowserSessionLane::ExtensionProfile,
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
     }
     // An IPv6 caller rotating hosts inside one /64 shares one public budget.
-    // Device-code requests use a separate budget because polling has its own capability.
+    // Device-code and extension proof requests each have their own capability and budget.
     let mut buckets = policy.buckets.lock().await;
     if let Err(response) = admit_temporal_request(
         &mut buckets,
-        (device_source(source), device),
+        (device_source(source), source_lane),
         now,
-        if device { 10 } else { 30 },
+        match source_lane {
+            AuthSourceLane::Device | AuthSourceLane::ExtensionRedeem => 10,
+            AuthSourceLane::Browser | AuthSourceLane::ExtensionBrowser => 30,
+        },
     ) {
         return response.into_response();
     }
     drop(buckets);
+    // An unverified profile cookie has spent its source budget. Avoid a
+    // second lookup outside the indexed session-admission permit.
+    if unverified_profile {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     next.run(request).await
 }
 
@@ -1524,6 +1553,9 @@ const BROWSER_SESSION_PER_MINUTE: u8 = 240;
 
 /// Capacity for twenty complete inspect/start/finish sequences per browser session.
 const BROWSER_APPROVAL_PER_MINUTE: u8 = 60;
+
+/// Give profile controls headroom without consuming device approval capacity.
+const EXTENSION_PROFILE_PER_MINUTE: u8 = 60;
 
 /// Select the cookie only for same-origin browser requests whose capacity belongs to
 /// a signed-in session. Public setup, login, recovery and device-code ceremonies
@@ -1573,6 +1605,9 @@ fn browser_admission_token<'a>(
         | "/auth/api-revoke"
         // The signed-in page polls this while it is visible (#580).
         | "/auth/device-waiting" => BrowserSessionLane::Browser,
+        path if auth::extension_profile_route(path) == Some(auth::ExtensionProfileRoute::Browser) => {
+            BrowserSessionLane::ExtensionProfile
+        }
         _ => return None,
     };
     auth::cookies::session(request.headers()).map(|cookie| (cookie.token, lane))
@@ -1582,7 +1617,9 @@ fn browser_admission_token<'a>(
 #[cfg(test)]
 pub(crate) fn test_auth_admission_router(auth: Auth) -> Router {
     let admission = SourceAdmission::new(auth.clone(), false, Vec::new());
-    auth::router(auth).layer(from_fn_with_state(admission, source_admission))
+    auth::router(auth.clone())
+        .layer(from_fn_with_state(auth, auth::refresh_api_cookie))
+        .layer(from_fn_with_state(admission, source_admission))
 }
 
 /// The network an auth caller is accounted to: the IPv4 address,

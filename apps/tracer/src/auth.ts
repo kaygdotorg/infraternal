@@ -402,7 +402,13 @@ export async function readAccountSummary(): Promise<AccountSummary> {
  */
 export async function logout(): Promise<void> {
   try {
-    await post<void>("logout", {});
+    const result = await post<{ extension_profile_ids: readonly string[] } | undefined>("logout", {});
+    if (Array.isArray(result?.extension_profile_ids) && result.extension_profile_ids.length > 0) {
+      // The server already ended the session. Its IDs let any tab clear the matching local key.
+      await onDemand(() => import("./browser-extension.on-demand"))
+        .then(({ revokeSignedOutBrowserProfiles }) => revokeSignedOutBrowserProfiles(result.extension_profile_ids))
+        .catch(() => {});
+    }
   } catch (error: unknown) {
     if (error instanceof AuthError && error.status === 401) return;
     throw error;

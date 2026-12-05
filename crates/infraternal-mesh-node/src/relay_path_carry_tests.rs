@@ -181,6 +181,7 @@ impl RelayedPair {
                 PairSecret::from_private(&secrets[index]).unwrap(),
                 wg_port,
                 vec![RelaySpec {
+                    lookup_port: None,
                     address: Some(reached),
                     websocket: false,
                     name: "relay.example.org".into(),
@@ -601,9 +602,25 @@ async fn many_peers_fixture(
     )
     .await
     .unwrap();
-    let live = Arc::new(Live::new(0, Session::Quic(Box::new(client))));
+    let spec = RelaySpec {
+        lookup_port: None,
+        address: Some(relay.local_addr().unwrap()),
+        websocket: false,
+        name: "r.example.org".into(),
+    };
+    let target = slots::Target {
+        spec: spec.clone(),
+        standby_for: None,
+        staged: false,
+    };
+    let live = Arc::new(Live::new(
+        0,
+        Session::Quic(Box::new(client)),
+        target.clone(),
+    ));
     let engine = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let shared_socket = Arc::new(ShimSocket::bind(engine.local_addr().unwrap().port()).unwrap());
+    let engine_port = engine.local_addr().unwrap().port();
+    let shared_socket = Arc::new(ShimSocket::bind(engine_port).unwrap());
     let total = Arc::new(AtomicUsize::new(0));
     let asked = Arc::new(Mutex::new(Vec::new()));
     let secret = PairSecret::from_private(&[9; 32]).unwrap();
@@ -621,7 +638,6 @@ async fn many_peers_fixture(
             probe_registration: NEXT_PROBE_REGISTRATION.fetch_add(1, Ordering::Relaxed),
             key: PairSecret::from_private(&[10; 32]).unwrap().public(),
             both_start: true,
-            tokens: vec![],
             prepare_handshake: Arc::new(|| Ok(())),
             handshake_starter: Arc::new(|| {}),
             rehandshake: Arc::new(move || {
@@ -632,9 +648,15 @@ async fn many_peers_fixture(
             use_direct: Mutex::new(Vec::new()),
             restore: Arc::new(|| Ok(())),
             socket: shared_socket.clone(),
+            ingress: Mutex::default(),
+            ingress_revision: AtomicU64::new(0),
             route_mtu_generation: Mutex::new(0),
             state: Mutex::new(state),
             active: RwLock::new(None),
+            relay_ready: AtomicBool::new(false),
+            handing_off: AtomicBool::new(false),
+            handoff_probe: None,
+            race_direct: Mutex::new(None),
             refreshing_route_mtu: AtomicBool::new(false),
             next_round_ms: AtomicU64::new(0),
             received_us: Box::new([AtomicU64::new(0)]),
@@ -648,8 +670,7 @@ async fn many_peers_fixture(
     let shared = Arc::new(Shared {
         local: secret.public(),
         secret,
-        by_token: RwLock::default(),
-        wg_port: 0,
+        wg_port: engine_port,
         quic: Some(QuicDial {
             endpoint: endpoint.clone(),
             config: Arc::new(move || Ok(client_cfg.clone())),
@@ -658,12 +679,17 @@ async fn many_peers_fixture(
         network: watch::channel(NetworkChange::default()).0,
         carry: carry::Budget::new(1),
         fallback: None,
-        standby_for: Arc::from([None]),
-        relays: vec![RelaySpec {
-            address: Some(relay.local_addr().unwrap()),
-            websocket: false,
-            name: "r.example.org".into(),
-        }],
+        https_registrations: connection::HttpsRegistrations::default(),
+        relays: vec![watch::channel(Some(target)).0],
+        desired: RwLock::new(vec![spec]),
+        list_revision: watch::channel(0).0,
+        proved_revision: Mutex::new(None),
+        proved_relays: RwLock::default(),
+        unreachable: std::sync::Mutex::default(),
+        proved_generation: AtomicU64::new(0),
+        stage_traffic: connection::StageTraffic::default(),
+        slot_changed: tokio::sync::Notify::new(),
+        usage_changed: tokio::sync::watch::channel(()).0,
         live: vec![RwLock::new(Some(live.clone()))],
         peers: RwLock::new(peers),
         events,
@@ -673,6 +699,41 @@ async fn many_peers_fixture(
         probes: OnceLock::new(),
     });
     (shared, live, relay, endpoint, total, asked)
+}
+
+/// A parked candidate loses its receive socket when the relay pool goes away.
+#[tokio::test]
+async fn parked_candidate_drops_with_relay_pool() {
+    let (shared, live, relay, endpoint, _, _) = many_peers_fixture(1).await;
+    shared.list_revision.send_replace(1);
+    let mut payload = [0; direct_probe::KEEPALIVE_LEN + 1];
+    payload[0] = 4;
+    let socket = {
+        let peers = read(&shared.peers);
+        let peer = peers.values().next().unwrap();
+        Arc::downgrade(&ingress::source(&shared, peer, &live, LinkId(1), &payload).unwrap())
+    };
+    let pool = Arc::downgrade(&shared);
+    let paths = RelayPaths {
+        shared,
+        drivers: Mutex::default(),
+        shims: Mutex::default(),
+        add_peer_lock: tokio::sync::Mutex::default(),
+        stopped: AtomicBool::new(false),
+    };
+    drop(paths);
+    let dropped = tokio::time::timeout(Duration::from_secs(1), async {
+        while pool.strong_count() != 0 || socket.strong_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        dropped.is_ok(),
+        "dropping the relay pool must also close its candidate socket"
+    );
+    endpoint.close(0_u32.into(), b"done");
+    relay.close().await;
 }
 
 /// Publish a direct move during the gap between relay connections. A queued
@@ -831,7 +892,7 @@ async fn release_ends_every_engine_write_of_the_old_registration() {
     publish(shared, &old, true).await;
     request_everywhere(shared, &old).await;
     assert_eq!(pair.ends[0].recorder.rehandshakes(), before);
-    assert_eq!(lock(&old.state).requested, vec![false]);
+    assert_eq!(lock(&old.state).requested, vec![false; shared.relays.len()]);
     pair.close().await;
 }
 
@@ -1223,4 +1284,77 @@ async fn measure_idle_relay_wakes() {
         measure(down, "quic-down", 0),
         measure(tcp, "tcp", idle)
     );
+}
+
+/// A newly listed address that failed is skipped only under the list that named it, and
+/// it comes back when the old address fails too (#705 J1825 F2).
+#[tokio::test]
+async fn failed_replacement_address_is_skipped_until_the_list_changes() {
+    let (shared, live, _relay, _endpoint, _, _) = many_peers_fixture(0).await;
+    let current = live.target.spec.clone();
+    let old = current.address.unwrap();
+    let new = SocketAddr::from((old.ip(), old.port().wrapping_add(1)));
+    *write(&shared.desired) = vec![RelaySpec {
+        address: Some(new),
+        ..current.clone()
+    }];
+    shared.list_revision.send_replace(1);
+    assert_eq!(
+        rotation::newer_address(&shared, &current.name, current.address),
+        Some(new)
+    );
+    rotation::mark_unreachable(&shared, 1, &current.name, new);
+    assert_eq!(
+        rotation::newer_address(&shared, &current.name, current.address),
+        None
+    );
+    rotation::forget_unreachable(&shared, &current.name);
+    assert_eq!(
+        rotation::newer_address(&shared, &current.name, current.address),
+        Some(new)
+    );
+    rotation::mark_unreachable(&shared, 1, &current.name, new);
+    shared.list_revision.send_replace(2);
+    assert_eq!(
+        rotation::newer_address(&shared, &current.name, current.address),
+        Some(new)
+    );
+    // A named relay redialed at a fresh DNS answer: the list's address is the one the
+    // carrier reached, so nothing is newer even though the selection-time spec differs.
+    assert_eq!(
+        rotation::newer_address(&shared, &current.name, Some(new)),
+        None
+    );
+    assert_eq!(live.dialed, current.address);
+}
+
+/// A carrier in the saved list takes the lock-free exit and gets no receive source. The
+/// cached answer is read again once the saved list changes (#705 J1825).
+#[tokio::test]
+async fn saved_carrier_gets_no_receive_source_until_the_saved_list_changes() {
+    let (shared, live, relay, endpoint, _, _) = many_peers_fixture(1).await;
+    let paths = RelayPaths {
+        shared: shared.clone(),
+        drivers: Mutex::default(),
+        shims: Mutex::default(),
+        add_peer_lock: tokio::sync::Mutex::default(),
+        stopped: AtomicBool::new(false),
+    };
+    let (host, peer) = read(&shared.peers)
+        .iter()
+        .next()
+        .map(|(host, peer)| (*host, peer.clone()))
+        .unwrap();
+    let mut payload = [0; direct_probe::KEEPALIVE_LEN + 1];
+    payload[0] = 4;
+    paths.record_saved_list();
+    shared.list_revision.send_replace(1);
+    assert!(ingress::source(&shared, &peer, &live, LinkId(1), &payload).is_none());
+    assert!(!paths.awaits_replacement_input(host));
+    paths.prove_startup_replacement();
+    assert!(ingress::source(&shared, &peer, &live, LinkId(1), &payload).is_some());
+    assert!(paths.awaits_replacement_input(host));
+    drop(paths);
+    endpoint.close(0_u32.into(), b"done");
+    relay.close().await;
 }

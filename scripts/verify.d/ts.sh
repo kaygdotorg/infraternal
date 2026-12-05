@@ -12,6 +12,18 @@ ui_verify_units() {
     (cd -- "$repo_dir/packages/ui" && bun test src)
 }
 
+# Build the pinned signer once, then run both extension packages and the worker tests.
+extension_verify_units() (
+    local repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+    local assets
+    assets="$(mktemp -d)" || return $?
+    trap 'rm -rf -- "$assets"' EXIT
+    cd -- "$repo_dir" &&
+        scripts/build-extension-signature-wasm "$assets" &&
+        cd -- apps/browser-extension &&
+        INFRATERNAL_EXTENSION_SIGNATURE_ASSETS="$assets" bun test
+)
+
 ts_verify_fast() {
     local protocol_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../packages/protocol" && pwd)"
     local repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
