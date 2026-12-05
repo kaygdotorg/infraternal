@@ -50,11 +50,15 @@ class ShellServer {
   /** Opens the port in `mode`. */
   async start(mode: Mode): Promise<void> { await this.switch(mode); }
 
-  /** Changes behaviour: lie-fi and online share the open port; down closes it. */
+  /**
+   * Changes behaviour: lie-fi and online share the open port; down closes it. Every open connection is dropped first:
+   * the browser keeps connections alive between requests, and one opened while online would go on answering.
+   */
   async switch(mode: Mode): Promise<void> {
     this.mode = mode;
     for (const socket of this.held) socket.destroy();
     this.held.clear();
+    this.http.closeAllConnections();
     if (mode === "down") { await this.close(); return; }
     if (this.tcp) return;
     const tcp = createTcpServer((socket) => {
