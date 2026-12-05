@@ -406,3 +406,67 @@ fn private_origin_copies_are_erased_on_drop() {
         assert_eq!(probe.replace(None), Some(true));
     });
 }
+
+/// Pieces of a slowly delivered body must retire before the receiver asks for more.
+#[tokio::test]
+async fn received_body_releases_each_frame_before_reading_the_next() {
+    use hyper::body::{Body, Frame};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    /// Report when the last view of one frame is dropped.
+    struct ProbeFrame(Arc<AtomicBool>);
+
+    impl AsRef<[u8]> for ProbeFrame {
+        /// Give the reader one byte.
+        fn as_ref(&self) -> &[u8] {
+            b"x"
+        }
+    }
+
+    impl Drop for ProbeFrame {
+        /// Mark this frame's allocation as released.
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// A stream whose every frame has a distinct ownership interval.
+    struct Trickle {
+        remaining: usize,
+        live: Arc<AtomicBool>,
+    }
+
+    impl Body for Trickle {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        /// Allocate the next one-byte frame only after the previous frame retires.
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            assert!(!self.live.load(Ordering::Relaxed));
+            if self.remaining == 0 {
+                return Poll::Ready(None);
+            }
+            self.remaining -= 1;
+            self.live.store(true, Ordering::Relaxed);
+            let frame = Bytes::from_owner(ProbeFrame(Arc::clone(&self.live)));
+            Poll::Ready(Some(Ok(Frame::data(frame))))
+        }
+    }
+
+    let body = Trickle {
+        remaining: 3_000,
+        live: Arc::new(AtomicBool::new(false)),
+    };
+    let (bytes, trailers) = crate::proxy_reply::read_received_body(body, 4_096)
+        .await
+        .unwrap();
+    assert_eq!(bytes.len(), 3_000);
+    assert!(bytes.iter().all(|byte| *byte == b'x'));
+    assert!(trailers.is_none());
+}

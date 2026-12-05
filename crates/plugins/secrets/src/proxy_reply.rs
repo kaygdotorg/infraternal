@@ -12,8 +12,8 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
 };
-use bytes::{Buf, Bytes};
-use http_body_util::{BodyExt as _, Full, Limited};
+use bytes::Bytes;
+use http_body_util::{BodyExt as _, Full};
 use hyper::{HeaderMap, Response, StatusCode, body::Body, header};
 use zeroize::Zeroizing;
 
@@ -37,7 +37,6 @@ impl Reply {
     pub(crate) async fn from_upstream<B>(upstream: Response<B>, key: &StoredKey) -> Self
     where
         B: Body<Data = Bytes>,
-        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let (parts, body) = upstream.into_parts();
         let outcome = if parts.status.is_success() {
@@ -60,18 +59,12 @@ impl Reply {
         if !safe_headers(&parts.headers, &markers) {
             return Self::fixed(Outcome::UpstreamFailure);
         }
-        let Ok(collected) = Limited::new(body, MAX_REPLY_BYTES).collect().await else {
+        let Some((bytes, trailers)) = read_received_body(body, MAX_REPLY_BYTES).await else {
             return Self::fixed(Outcome::UpstreamFailure);
         };
-        if collected
-            .trailers()
-            .is_some_and(|headers| !safe_headers(headers, &markers))
-        {
+        if trailers.is_some_and(|headers| !safe_headers(&headers, &markers)) {
             return Self::fixed(Outcome::UpstreamFailure);
         }
-        // A rejected aggregate can contain the upstream key. Own and wipe
-        // the aggregate we create. Hyper still manages its received frames.
-        let bytes = copy_received_body(collected.aggregate());
         if contains_marker(&bytes, &markers) {
             return Self::fixed(Outcome::UpstreamFailure);
         }
@@ -106,15 +99,45 @@ impl Reply {
     }
 }
 
-/// Coalesce received frames without leaving a plaintext aggregate on free.
+/// Read a bounded HTTP/1 body and its optional trailers into wiping storage.
 ///
-/// Reserve the full size up front so the backing allocation cannot grow
-/// after bytes are copied into it. The HTTP connection wipes the source frames.
-#[must_use]
-pub fn copy_received_body(mut frames: impl Buf) -> Zeroizing<Vec<u8>> {
-    let mut bytes = Zeroizing::new(vec![0; frames.remaining()]);
-    frames.copy_to_slice(&mut bytes);
-    bytes
+/// Reserve once before appending plaintext. Release each received frame before
+/// polling the next one so poorly packed records cannot accumulate in memory.
+pub async fn read_received_body(
+    body: impl Body<Data = Bytes>,
+    limit: usize,
+) -> Option<(Zeroizing<Vec<u8>>, Option<HeaderMap>)> {
+    let hint = body.size_hint();
+    if hint.lower() > limit as u64 {
+        return None;
+    }
+    let capacity = hint
+        .upper()
+        .and_then(|upper| usize::try_from(upper).ok())
+        .map_or(limit, |upper| upper.min(limit));
+    let mut body = std::pin::pin!(body);
+    let mut bytes = Zeroizing::new(Vec::new());
+    let mut trailers = None;
+    while let Some(frame) = body.as_mut().frame().await {
+        let frame = frame.ok()?;
+        match frame.into_data() {
+            Ok(data) => {
+                if data.len() > capacity - bytes.len() {
+                    return None;
+                }
+                if !data.is_empty() && bytes.capacity() == 0 {
+                    bytes.reserve_exact(capacity);
+                }
+                bytes.extend_from_slice(&data);
+            }
+            Err(frame) => {
+                if trailers.replace(frame.into_trailers().ok()?).is_some() {
+                    return None;
+                }
+            }
+        }
+    }
+    Some((bytes, trailers))
 }
 
 /// Match the raw value and the common encodings created by HTTP serializers.

@@ -420,7 +420,7 @@ impl ProxyTarget {
         proof: &str,
         body: bytes::Bytes,
     ) -> io::Result<(hyper::StatusCode, Zeroizing<Vec<u8>>, bool)> {
-        use http_body_util::{BodyExt as _, Full, Limited};
+        use http_body_util::Full;
         use hyper::{Request, header};
         use hyper_util::rt::TokioIo;
         use infraternal_plugin_secrets::proxy_http::{SensitiveHeaderIo, wiping_header};
@@ -466,12 +466,12 @@ impl ProxyTarget {
                     .headers()
                     .get(infraternal_plugin_secrets::proxy_reply::TLS_NOTICE)
                     .is_some_and(|value| value == "not post-quantum");
-                let body = Limited::new(reply.into_body(), max_body)
-                    .collect()
-                    .await
-                    .map_err(|_| io::ErrorKind::InvalidData)?;
-                let body =
-                    infraternal_plugin_secrets::proxy_reply::copy_received_body(body.aggregate());
+                let (body, _) = infraternal_plugin_secrets::proxy_reply::read_received_body(
+                    reply.into_body(),
+                    max_body,
+                )
+                .await
+                .ok_or(io::ErrorKind::InvalidData)?;
                 Ok((status, body, classical_tls))
             };
             tokio::pin!(result);

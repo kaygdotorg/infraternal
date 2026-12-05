@@ -17,7 +17,7 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use http_body_util::{BodyExt as _, Full, Limited};
+use http_body_util::Full;
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, header};
 use hyper_util::rt::TokioIo;
 use infraternal_plugin_api::mesh_view::MeshView;
@@ -953,8 +953,8 @@ async fn dispatch(
         url: one_header(&parts.headers, "x-infraternal-target")?.into(),
     };
     let credential = Credential::decode(auth.strip_prefix("Bearer ")?).ok()?;
-    let body = Limited::new(body, MAX_REQUEST_BYTES).collect().await.ok()?;
-    let body = Bytes::from_owner(crate::proxy_reply::copy_received_body(body.aggregate()));
+    let (body, _) = crate::proxy_reply::read_received_body(body, MAX_REQUEST_BYTES).await?;
+    let body = Bytes::from_owner(body);
     let reply = proxy
         .execute_with_delivery(
             &grant,
