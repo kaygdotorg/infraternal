@@ -24,6 +24,7 @@ mod devices;
 pub(crate) use devices::ApprovedMachineJoin;
 #[cfg(all(feature = "remote", any(test, feature = "parser-checks")))]
 pub(crate) use devices::check_join_machine_sample;
+/// Browser extension enrollment and session-scoped profile revocation.
 mod extension_profiles;
 mod http;
 /// Same-account API key inventory and revocation.

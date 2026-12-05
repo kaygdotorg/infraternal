@@ -32,7 +32,9 @@ let enrollment: Enrollment | undefined;
 
 /** Bound admitted work across all product tabs. The isolated script validates before opening a port. */
 const limits = { terminal: 32, control: 8, stop: 8 };
+/** Count live ports by lane so stops retain their own capacity. */
 const active = { terminal: 0, control: 0, stop: 0 };
+/** Count only ports that have yet to name their first action. */
 let opening = 0;
 
 /** Put every profile write behind the last one, even if the last write failed. */

@@ -16,12 +16,17 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
+/// Cap one-use approvals across all sessions on this server.
 const MAX_APPROVALS: usize = 64;
+/// Cap linked browser profiles across all sessions on this server.
 const MAX_PROFILES: usize = 64;
+/// Leave only a short window to redeem a browser approval.
 const APPROVAL_SECONDS: i64 = 60;
+/// Use one route prefix for handlers and source admission.
 const PATH: &str = "/v1/mesh/browser-extension";
 /// Bounds the JSON key and its field without accepting large approval bodies.
 const MAX_BODY_BYTES: usize = 4096;
+/// Return the exact HTTP status when profile authority is denied.
 type HttpResult<T> = Result<T, StatusCode>;
 
 /// The runtime applies separate source admission to browser and proof requests.
@@ -45,18 +50,21 @@ pub(crate) fn extension_profile_route(path: &str) -> Option<ExtensionProfileRout
 #[derive(Default)]
 pub(super) struct Profiles(Mutex<Grants>);
 
+/// Keep pending and active browser authority behind the same lock.
 #[derive(Default)]
 struct Grants {
     approvals: HashMap<String, Approval>,
     profiles: HashMap<String, Profile>,
 }
 
+/// Bind authority to both an account and the cookie used to create it.
 #[derive(Clone, PartialEq, Eq)]
 struct WebSession {
     user: String,
     hash: String,
 }
 
+/// Hold a public key until its approving session redeems the ticket or expires.
 #[derive(Clone)]
 struct Approval {
     session: WebSession,
@@ -64,6 +72,7 @@ struct Approval {
     expires: i64,
 }
 
+/// Bind a linked installation to the session that approved it.
 struct Profile {
     session: WebSession,
     key: [u8; PUBLIC_KEY_BYTES],
@@ -100,18 +109,21 @@ impl Profiles {
     }
 }
 
+/// Read the installation public key supplied by the browser.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Key {
     public_key: String,
 }
 
+/// Read the opaque profile ID selected by the product tab.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Id {
     id: String,
 }
 
+/// Mount the profile operations with bounded bodies and uncached replies.
 pub(super) fn router(auth: Auth) -> Router {
     Router::new()
         .route(&format!("{PATH}/approve"), post(approve))
@@ -164,6 +176,7 @@ fn public_key(body: &Key) -> HttpResult<[u8; PUBLIC_KEY_BYTES]> {
     decode_fixed(&body.public_key).ok_or(StatusCode::BAD_REQUEST)
 }
 
+/// Read the clock used to check both session and ticket expiry.
 fn now(auth: &Auth) -> HttpResult<i64> {
     http::current_time(auth).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
@@ -175,6 +188,7 @@ async fn session_expiry(auth: &Auth, session: &WebSession, time: i64) -> HttpRes
         .map_err(|error| authority_error(&error))
 }
 
+/// Issue a short-lived ticket for a key named by a live product session.
 async fn approve(
     State(auth): State<Auth>,
     headers: HeaderMap,
@@ -354,6 +368,7 @@ async fn revoke(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Exercise the profile routes through the same admission layer used in production.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,7 +382,9 @@ mod tests {
     use std::net::SocketAddr;
     use tower::ServiceExt;
 
+    /// Use one fixture origin for web requests and signed transcripts.
     const ORIGIN: &str = "https://auth.example.test";
+    /// Keep the fixture clock fixed across ticket and cookie checks.
     const NOW: i64 = 1_800_000_000;
 
     /// Produce a public key with the same wire encoding the extension sends.
@@ -432,10 +449,12 @@ mod tests {
         ));
     }
 
+    /// Send a profile operation with a trusted loopback source.
     async fn post(app: &Router, action: &str, headers: &HeaderMap, body: &str) -> Response {
         send(app, &format!("{PATH}/{action}"), headers, body, true).await
     }
 
+    /// Choose whether an auth request has a trusted connection address.
     async fn send(
         app: &Router,
         path: &str,
@@ -456,6 +475,7 @@ mod tests {
         app.clone().oneshot(request).await.unwrap()
     }
 
+    /// Read one string from an uncached profile response.
     async fn field(response: Response, field: &str) -> String {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
@@ -466,6 +486,7 @@ mod tests {
             .to_owned()
     }
 
+    /// Create two unlocked browser sessions for the same test account.
     async fn fixture() -> (Auth, String, HeaderMap, HeaderMap) {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
@@ -502,6 +523,7 @@ mod tests {
         (auth, token, web, observer)
     }
 
+    /// Prove that a valid ticket redeems once and session changes remove its authority.
     #[tokio::test]
     async fn profile_proof_is_one_use_and_sign_out_revokes_pending_and_active_profiles() {
         let (auth, _, web, observer) = fixture().await;
@@ -633,6 +655,7 @@ mod tests {
         );
     }
 
+    /// Reject profile operations without a trusted connection address.
     #[tokio::test]
     async fn profile_routes_require_production_source_admission() {
         let (auth, _, web, _) = fixture().await;
@@ -647,6 +670,7 @@ mod tests {
         }
     }
 
+    /// Keep profile and proof rate limits separate from other sign-in work.
     #[tokio::test]
     async fn profile_and_cookie_free_redemption_limits_leave_other_auth_actions_admitted() {
         let (auth, _, web, observer) = fixture().await;

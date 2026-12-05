@@ -4,14 +4,23 @@ import { beforeEach, expect, mock, test } from "bun:test";
 import type { Port } from "./browser";
 import type { Profile } from "./profile";
 
+/** The one deployment the mock grants to the worker. */
 const origin = "https://product.example.test";
+/** The profile ID returned by the simulated server. */
 const profileId = "p".repeat(43);
+/** The one-use ticket passed in by the initiating tab. */
 const ticket = "t".repeat(43);
+/** The worker starts with a paused installation key. */
 const key = { publicKey: "public", paused: true, key: {} as Profile["key"] };
+/** Hold the extension-owned profile across simulated page requests. */
 let stored: Profile | undefined;
+/** Capture the worker callback so tests can connect independent ports. */
 let accept: (port: Port) => void;
+/** Delay the redeem reply until the test chooses to release it. */
 let fetchReply: ReturnType<typeof Promise.withResolvers<Response>>;
+/** Tell the test when the request has reached the mocked fetch. */
 let fetchStarted: ReturnType<typeof Promise.withResolvers<AbortSignal | null | undefined>>;
+/** Separate the storage commit from its acknowledgment to the caller. */
 let finalWrite: { committed: ReturnType<typeof Promise.withResolvers<void>>; acknowledge: ReturnType<typeof Promise.withResolvers<void>> } | undefined;
 
 mock.module("./browser", () => ({
@@ -42,6 +51,7 @@ mock.module("./engine", () => ({
 }));
 await import("./background");
 
+/** Reuse the real fetch interface while overriding its request behavior. */
 const originalFetch = globalThis.fetch;
 beforeEach(() => {
   stored = key;
@@ -54,6 +64,7 @@ beforeEach(() => {
   }, { preconnect: originalFetch.preconnect });
 });
 
+/** Create a product-tab port with explicit close and first-reply signals. */
 function port() {
   let message: (data: unknown) => void;
   let close: () => void;
@@ -78,10 +89,12 @@ function port() {
     response: state.promise, stopped: stopped.promise };
 }
 
+/** Reply with the same small profile object as the redeem route. */
 const reply = () => new Response(JSON.stringify({ id: profileId }));
 /** Drain fulfilled continuations before looking at stored state. */
 const drain = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
+/** Advance an enrollment to the receipt and hold its confirmation. */
 async function preparedEnrollment() {
   const tab = port();
   tab.send({ type: "redeem", ticket });

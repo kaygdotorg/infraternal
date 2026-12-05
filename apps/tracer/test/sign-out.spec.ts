@@ -50,6 +50,7 @@ function trackSockets(page: Page): () => number {
   return () => sockets.filter((socket) => !socket.isClosed()).length;
 }
 
+/** Reload the serving page and check that the worker still reports a signed-out profile. */
 async function reloadStaysSignedOut(page: Page): Promise<void> {
   await page.reload();
   await expect(page.getByRole("heading", { name: "Welcome back" })).toBeVisible({ timeout: 10_000 });

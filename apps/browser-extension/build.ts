@@ -5,10 +5,14 @@ import { join, resolve } from "node:path";
 import { deploymentOrigin, hostPattern } from "./src/channel";
 import pkg from "./package.json";
 
+/** Keep Firefox updates tied to one permanent add-on ID. */
 const firefoxId = "browser-peer@infraternal.com";
+/** The signed package feed for the self-hosted Firefox release. */
 const firefoxFeed = "https://infraternal.com/releases/browser-extension/firefox/updates.json";
+/** The two manifest targets built from the same source. */
 type Browser = "chromium" | "firefox";
 
+/** Apply the browser-specific permissions, worker entry point, and update rules. */
 function manifest(browser: Browser, version: string, grant: string | undefined, release: boolean) {
   return {
     manifest_version: 3,
@@ -41,7 +45,9 @@ function manifest(browser: Browser, version: string, grant: string | undefined, 
 }
 
 const [input, output = "dist", releaseVersion, ...extra] = Bun.argv.slice(2);
+/** Choose a generic release or a preview pinned to one deployment. */
 const release = input === "--release";
+/** Take release versions explicitly so store submissions and updates agree. */
 const version = release ? releaseVersion : pkg.version;
 if (!input || extra.length || (!release && releaseVersion) || !version ||
     !/^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/.test(version) ||
@@ -49,7 +55,9 @@ if (!input || extra.length || (!release && releaseVersion) || !version ||
   throw new Error("Use: bun run build.ts <HTTPS deployment> [output] or bun run build.ts --release <output> <major.minor.patch>");
 }
 
+/** Preview packages request access to one deployment selected at build time. */
 const origin = release ? undefined : deploymentOrigin(input);
+/** Keep both browser outputs under one absolute output path. */
 const root = resolve(output);
 await mkdir(root, { recursive: true });
 
@@ -112,7 +120,9 @@ async function build(browser: Browser, signature: string): Promise<void> {
 }
 
 process.umask(0o022);
+/** Allow a build job to reuse signer assets made from this checkout. */
 const suppliedSignature = process.env.INFRATERNAL_EXTENSION_SIGNATURE_ASSETS;
+/** Keep automatically built signer assets in a private directory until packaging finishes. */
 const signature = suppliedSignature ? resolve(suppliedSignature) : await mkdtemp(join(root, ".signature-"));
 try {
   if (!suppliedSignature) {

@@ -6,8 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { onRequest } from "../website/functions/releases/[[path]].js";
 
+/** The permanent ID used by Firefox to find updates. */
 const addonId = "browser-peer@infraternal.com";
+/** The public URL Firefox polls for a later version. */
 const feed = "https://infraternal.com/releases/browser-extension/firefox/updates.json";
+/** The build entry point expects the extension directory as its working directory. */
 const root = import.meta.dir;
 
 /** Build exactly the release input command in a private directory. */

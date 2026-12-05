@@ -103,6 +103,7 @@ impl HttpState {
     }
 }
 
+/// Mount browser auth routes around the shared server state.
 fn router_with_state(state: HttpState) -> Router {
     let profiles = super::extension_profiles::router(state.auth.clone());
     Router::new()
@@ -496,6 +497,7 @@ pub(crate) async fn refresh_api_cookie(
     refresh_session_cookie(&auth, &path, &headers, response).await
 }
 
+/// Tell the browser and intermediaries to discard responses that can carry auth state.
 pub(super) async fn no_store(mut response: Response) -> Response {
     response
         .headers_mut()
