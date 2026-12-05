@@ -35,6 +35,8 @@ pub(crate) struct Registry {
     #[cfg(any(test, feature = "native-streams"))]
     shared: std::sync::Arc<std::sync::OnceLock<crate::plugins::SharedRegistry>>,
     events: tokio::sync::broadcast::Sender<Vec<u8>>,
+    #[cfg(feature = "mesh")]
+    relay_wakes: tokio::sync::broadcast::Sender<infraternal_protocol::RelayWake>,
     pending: std::sync::Arc<std::sync::Mutex<Option<PendingWorker>>>,
     paths: tokio::sync::watch::Sender<Option<std::net::IpAddr>>,
     link: std::sync::Arc<std::sync::Mutex<infraternal_plugin_api::server_path::ServerLink>>,
@@ -59,7 +61,10 @@ type PreparedReply = infraternal_plugin_api::Operation<
 >;
 #[cfg(not(any(test, feature = "native-streams")))]
 type PreparedReply = infraternal_plugin_api::ActionReply;
+/// Work sent to the thread that owns the node plugin registry.
 enum Job {
+    #[cfg(feature = "mesh")]
+    RelayWake(infraternal_protocol::RelayWake),
     #[cfg(any(test, feature = "native-streams"))]
     Capabilities,
     #[cfg(all(feature = "remote", any(test, feature = "native-streams")))]
@@ -217,6 +222,10 @@ impl Registry {
         }
         // The compiled catalog is constant. An absent provider needs no erased
         // factory or retained state; dynamic test fixtures still supply a factory.
+        #[cfg(feature = "mesh")]
+        let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
+        #[cfg(all(feature = "mesh", target_os = "linux"))]
+        let wake_sender = relay_wakes.clone();
         let registry = Self::from_factory(if crate::plugins::descriptors().is_empty() {
             None
         } else {
@@ -228,9 +237,16 @@ impl Registry {
                     installation.as_ref(),
                     #[cfg(feature = "remote")]
                     network_changes.as_ref(),
+                    #[cfg(all(feature = "mesh", target_os = "linux"))]
+                    Some(wake_sender),
                 )
             }))
         });
+        #[cfg(feature = "mesh")]
+        let registry = Self {
+            relay_wakes,
+            ..registry
+        };
         if matches!(mode, crate::plugins::ExecutionMode::Embedded) {
             registry.set_server_link(infraternal_plugin_api::server_path::ServerLink {
                 kind: infraternal_plugin_api::server_path::ServerLinkKind::Local,
@@ -263,7 +279,7 @@ impl Registry {
         let _ = instance.shared.set(shared);
         instance
     }
-    /// Creates the bounded queue and reply signals without starting the worker.
+    /// Create the control channels and save the optional factory for lazy startup.
     fn from_shared_factory(factory: Option<Factory>) -> Self {
         #[cfg(test)]
         let empty = factory.is_none();
@@ -284,6 +300,8 @@ impl Registry {
             #[cfg(any(test, feature = "native-streams"))]
             shared: std::sync::Arc::default(),
             events,
+            #[cfg(feature = "mesh")]
+            relay_wakes: tokio::sync::broadcast::channel(8).0,
             paths: tokio::sync::watch::channel(None).0,
             link: std::sync::Arc::default(),
             pending: std::sync::Arc::new(std::sync::Mutex::new(
@@ -309,7 +327,7 @@ impl Registry {
     pub(crate) fn ended(&self) -> bool {
         self.sender.is_closed()
     }
-    /// Starts the process-owned worker on the first request.
+    /// Start the worker once if the registry has any plugins to run.
     fn start(&self) -> Result<(), PluginError> {
         if self.is_empty() {
             return Ok(());
@@ -365,6 +383,8 @@ impl Registry {
                             capabilities.load(std::sync::atomic::Ordering::Acquire),
                         );
                         match job {
+                            #[cfg(feature = "mesh")]
+                            Job::RelayWake(wake) => registry.receive_relay_wake(wake),
                             #[cfg(any(test, feature = "native-streams"))]
                             Job::Capabilities => {}
                             #[cfg(all(feature = "remote", any(test, feature = "native-streams")))]
@@ -501,9 +521,24 @@ impl Registry {
     pub(crate) fn server_paths(&self) -> tokio::sync::watch::Receiver<Option<std::net::IpAddr>> {
         self.paths.subscribe()
     }
+    /// Subscribe to public plugin events sent over the host control link.
     #[cfg(any(test, target_os = "linux", target_os = "macos"))]
     pub(crate) fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<u8>> {
         self.events.subscribe()
+    }
+
+    /// Use a separate lane so private mesh payloads never appear in public plugin events.
+    #[cfg(feature = "mesh")]
+    pub(crate) fn relay_wakes(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<infraternal_protocol::RelayWake> {
+        self.relay_wakes.subscribe()
+    }
+
+    /// Queue a coordinator wake without waiting on the plugin worker or sending a reply.
+    #[cfg(feature = "mesh")]
+    pub(crate) fn offer_relay_wake(&self, wake: infraternal_protocol::RelayWake) {
+        let _ = self.sender.try_send(Job::RelayWake(wake));
     }
     #[cfg(test)]
     pub(crate) async fn call(

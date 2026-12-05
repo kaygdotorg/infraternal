@@ -1,0 +1,136 @@
+//! Bind a traffic timeout to one relay registration and one list revision.
+//!
+//! When the list names a new address for a relay that a live carrier already uses, the
+//! carrier stays on its working address. Only outbound traffic with no reply can ask its
+//! driver to try the new address ([`AddressRotation::redial`]). The driver dials the new
+//! address next to the working carrier and swaps only once the new registration is up.
+//! If the new address does not answer, it is remembered in [`Unreachable`] and not tried
+//! again until the list changes, so one-way traffic on a healthy carrier is never cut.
+
+use super::{HostId, Live, RelayPaths, Shared, live, lock, read};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Weak},
+};
+
+/// Permission to redial one live registration if its peer sees no delivered traffic.
+pub struct AddressRotation {
+    pool: Weak<Shared>,
+    carrier: Weak<Live>,
+    peer: HostId,
+    replacement: SocketAddr,
+    revision: u64,
+}
+
+/// Newly listed relay addresses that did not answer a dial while the old address worked.
+///
+/// The entries belong to one list revision. A newer revision ignores them, so any list
+/// change (the only event that can fix a wrong address) allows one fresh attempt.
+#[derive(Default)]
+pub(super) struct Unreachable {
+    revision: u64,
+    addresses: Vec<(String, SocketAddr)>,
+}
+
+/// Find a different address the list now names for relay `name`, compared with `dialed`,
+/// the address the carrier actually reached (a fresh DNS answer for a named relay). An
+/// address that already failed under the current list does not count.
+pub(super) fn newer_address(
+    pool: &Shared,
+    name: &str,
+    dialed: Option<SocketAddr>,
+) -> Option<SocketAddr> {
+    let old = dialed?;
+    let address = read(&pool.desired)
+        .iter()
+        .find(|entry| entry.name == name)
+        .and_then(|entry| entry.address)
+        .filter(|address| *address != old)?;
+    // Read after the list: a revision newer than the list snapshot only drops old entries.
+    let revision = *pool.list_revision.borrow();
+    let failed = lock(&pool.unreachable);
+    let known_dead = failed.revision == revision
+        && failed
+            .addresses
+            .iter()
+            .any(|(known, dead)| known == name && *dead == address);
+    (!known_dead).then_some(address)
+}
+
+/// Remember that `address` for relay `name` failed while the list had `revision`.
+pub(super) fn mark_unreachable(pool: &Shared, revision: u64, name: &str, address: SocketAddr) {
+    let mut failed = lock(&pool.unreachable);
+    if failed.revision != revision {
+        *failed = Unreachable {
+            revision,
+            addresses: Vec::new(),
+        };
+    }
+    if !failed
+        .addresses
+        .iter()
+        .any(|(known, dead)| known == name && *dead == address)
+    {
+        failed.addresses.push((name.to_owned(), address));
+    }
+}
+
+/// Allow the new address of relay `name` again. Used when the old address fails too: then
+/// the earlier failure may have been this node's own network, not the new address.
+pub(super) fn forget_unreachable(pool: &Shared, name: &str) {
+    lock(&pool.unreachable)
+        .addresses
+        .retain(|(known, _)| known != name);
+}
+
+impl RelayPaths {
+    /// An outbound payload can arm a check only while a newer same-name address is waiting.
+    pub fn address_rotation(&self, peer: HostId) -> Option<AddressRotation> {
+        let (carrier, _) = read(&self.shared.peers).get(&peer)?.current_relay()?;
+        let replacement = newer_address(&self.shared, &carrier.target.spec.name, carrier.dialed)?;
+        Some(AddressRotation {
+            pool: Arc::downgrade(&self.shared),
+            carrier: Arc::downgrade(&carrier),
+            peer,
+            replacement,
+            revision: *self.shared.list_revision.borrow(),
+        })
+    }
+}
+
+impl AddressRotation {
+    /// Authenticated progress from any pair can keep this shared registration in use.
+    #[must_use]
+    pub fn shares_registration(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.carrier, &other.carrier)
+    }
+
+    /// Ask the carrier's driver to try the replacement address, only if this pair still uses
+    /// the carrier and the list still asks for the same replacement. The carrier keeps
+    /// serving while the driver dials; it closes only after the new registration is up.
+    pub fn redial(self) {
+        let (Some(pool), Some(carrier)) = (self.pool.upgrade(), self.carrier.upgrade()) else {
+            return;
+        };
+        if *pool.list_revision.borrow() != self.revision
+            || newer_address(&pool, &carrier.target.spec.name, carrier.dialed)
+                != Some(self.replacement)
+            || live(&pool, carrier.index).is_none_or(|current| !Arc::ptr_eq(&carrier, &current))
+        {
+            return;
+        }
+        let still_waiting = read(&pool.peers).get(&self.peer).is_some_and(|peer| {
+            let state = lock(&peer.state);
+            !state.retired
+                && !state.on_direct()
+                && state
+                    .active
+                    .map_or(state.requested[carrier.index], |(slot, _)| {
+                        slot == carrier.index
+                    })
+        });
+        if still_waiting {
+            carrier.rotate.notify_one();
+        }
+    }
+}

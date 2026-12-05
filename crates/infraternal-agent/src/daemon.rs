@@ -1519,6 +1519,12 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
     let mut events = plugins
         .as_ref()
         .map(crate::plugin_control::Registry::subscribe);
+    #[cfg(feature = "mesh")]
+    let mut relay_wakes = plugins
+        .as_ref()
+        .map(crate::plugin_control::Registry::relay_wakes);
+    #[cfg(not(feature = "mesh"))]
+    let mut relay_wakes = None::<tokio::sync::broadcast::Receiver<infraternal_protocol::RelayWake>>;
     let mut plugin_calls = plugins
         .as_ref()
         .map(|plugins| crate::plugin_control::Control::new(plugins.clone()));
@@ -1673,6 +1679,16 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                     };
                     reply(&control,Message::Event(0,event))?;
                 }
+                wake = async {
+                    match relay_wakes.as_mut() {
+                        Some(wakes) => wakes.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if !SESSION_ONLY && cfg!(feature = "mesh") && control_ready => {
+                    if let Ok(wake) = wake {
+                        let _ = control.try_send(Message::RelayWake(wake));
+                    }
+                }
                 result = jobs.join_next(), if control_ready && !jobs.is_empty() => {
                     let (stream, result) = result.ok_or_else(|| sessions::invalid("missing relay task"))?.map_err(io::Error::other)?;
                     // Close/re-attach may reuse a stream before the old task exits.
@@ -1735,6 +1751,12 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                         return Err(sessions::invalid("invalid remote stream or duplicate Hello"));
                     }
                     match decoded.frame {
+                        #[cfg(feature = "mesh")]
+                        Frame::MeshRelayWake(wake) if !SESSION_ONLY && stream == 0 => {
+                            if let Some(plugins) = &plugins {
+                                plugins.offer_relay_wake(wake);
+                            }
+                        }
                         Frame::Hello {version: 1, ..} if stream == 0 => {}
                         Frame::Ping {nonce, sent_us} if stream == 0 => {
                             reply(&control, Message::Pong(0, nonce, sent_us))?;

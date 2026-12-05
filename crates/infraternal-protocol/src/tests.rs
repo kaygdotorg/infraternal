@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::{
     DecodeError, EncodeError, Frame, FrameStreamDecoder, MAX_FRAME_LEN, MuxStreamDecoder,
-    decode_frame, decode_muxed_frame, encode_frame_into, encode_muxed_frame_into,
+    RelayWake, decode_frame, decode_muxed_frame, encode_frame_into, encode_muxed_frame_into,
 };
 
 #[derive(Debug)]
@@ -522,4 +522,38 @@ fn marked_input_preserves_legacy_bytes_and_bounds_reply_body() {
         )
         .is_err()
     );
+}
+
+/// A private relay wake has exactly two opaque 16-byte fields on stream zero.
+#[test]
+fn relay_wake_has_a_fixed_body() {
+    let wake = RelayWake {
+        pair: [0x12; 16],
+        session: [0x34; 16],
+    };
+    let frame = Frame::MeshRelayWake(wake);
+    let mut encoded = Vec::new();
+    encode_muxed_frame_into(0, &frame, &mut encoded).unwrap();
+    assert_eq!(&encoded[..3], &[0, 33, 0x34]);
+    assert_eq!(decode_muxed_frame(&encoded).unwrap().frame, frame);
+
+    let mut short = encoded.clone();
+    short.pop();
+    short[1] -= 1;
+    assert!(matches!(
+        decode_muxed_frame(&short),
+        Err(DecodeError::InvalidBody {
+            frame_type: 0x34,
+            ..
+        })
+    ));
+    encoded.push(0);
+    encoded[1] += 1;
+    assert!(matches!(
+        decode_muxed_frame(&encoded),
+        Err(DecodeError::InvalidBody {
+            frame_type: 0x34,
+            ..
+        })
+    ));
 }
