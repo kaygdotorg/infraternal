@@ -38,7 +38,7 @@ pub const ADMIN_RECORD_BYTES: usize = 16 + 16 + crate::record::COMPOSITE_KEY_BYT
 /// Smallest delegation encoding.
 pub const DELEGATION_BYTES: usize = 1 + 16 + 8 + crate::record::COMPOSITE_KEY_BYTES;
 /// Smallest setup policy encoding (no tags) plus its use counter.
-pub const SETUP_POLICY_MIN_BYTES: usize = 16 + 16 + 8 + 8 + 4 + 1 + 1 + 2 + 64 + 4;
+pub const SETUP_POLICY_MIN_BYTES: usize = 16 + 16 + 8 + 8 + 4 + 1 + 1 + 2 + 32 + 64 + 4;
 
 /// Largest snapshot (genesis or checkpoint) a verifier reads.
 pub const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;

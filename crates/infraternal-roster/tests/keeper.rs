@@ -70,6 +70,7 @@ fn issue_policy(
         allowed_kinds: 0b01,
         allowed_modes: 0b01,
         tags,
+        settings_digest: [3; 32],
         secret_commitment: commit(&policy_id, &secret).0,
     };
     let proposal = propose(

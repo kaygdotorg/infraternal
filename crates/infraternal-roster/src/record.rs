@@ -377,6 +377,8 @@ pub struct SetupPolicy {
     pub allowed_modes: u8,
     /// Exact tags every machine admitted by this policy carries.
     pub tags: Vec<TagId>,
+    /// SHA-256 settings digest returned by join-key review, including the public API key ID.
+    pub settings_digest: [u8; 32],
     /// Domain-separated SHA-512 commitment to the bearer secret.
     pub secret_commitment: [u8; 64],
 }
@@ -392,6 +394,7 @@ impl SetupPolicy {
         w.u8(self.allowed_kinds);
         w.u8(self.allowed_modes);
         write_tags(w, &self.tags);
+        w.raw(&self.settings_digest);
         w.raw(&self.secret_commitment);
     }
 
@@ -410,6 +413,7 @@ impl SetupPolicy {
             allowed_kinds: r.u8()?,
             allowed_modes: r.u8()?,
             tags: read_tags(r)?,
+            settings_digest: r.array()?,
             secret_commitment: r.array()?,
         };
         if policy.allowed_kinds == 0 || policy.allowed_kinds & !0b11 != 0 {

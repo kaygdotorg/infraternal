@@ -24,6 +24,7 @@ use infraternal_roster::{
 use infraternal_sign_in::setup_key::{ClaimReceipt, ClaimRequest, SetupKey};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use sqlx::{Sqlite, Transaction};
 use tokio::{runtime::Handle, sync::Semaphore};
 use uuid::Uuid;
@@ -170,7 +171,12 @@ impl JoinKeys {
 }
 
 /// Check the exact reviewed settings against the signed policy's scope.
-fn validate_policy(policy: &SetupPolicy, settings: &JoinKeySettings, tags: &[TagId]) -> Result<()> {
+fn validate_policy(
+    policy: &SetupPolicy,
+    settings: &JoinKeySettings,
+    tags: &[TagId],
+    settings_digest: [u8; 32],
+) -> Result<()> {
     let not_after = settings
         .expires_at
         .map_or(Ok(u64::MAX), u64::try_from)
@@ -187,6 +193,7 @@ fn validate_policy(policy: &SetupPolicy, settings: &JoinKeySettings, tags: &[Tag
         || policy.allowed_kinds != MachineKind::Host.mask_bit()
         || policy.allowed_modes != modes
         || policy.tags != tags
+        || policy.settings_digest != settings_digest
     {
         return Err(Error::Denied);
     }
@@ -230,15 +237,11 @@ fn settings_binding(
     policy_id: &PolicyId,
     settings: &JoinKeySettings,
     tags: &[TagId],
-) -> Result<String> {
+) -> Result<[u8; 32]> {
     let tags: Vec<_> = tags.iter().map(|id| Uuid::from_bytes(id.0)).collect();
     let settings = settings.tap_digest()?;
-    Ok(hash(&serde_json::to_string(&(
-        key_id,
-        Uuid::from_bytes(policy_id.0),
-        settings,
-        tags,
-    ))?))
+    let binding = serde_json::to_vec(&(key_id, Uuid::from_bytes(policy_id.0), settings, tags))?;
+    Ok(Sha256::digest(binding).into())
 }
 
 /// Preflight verifies that a request contains a bounded and canonical full record and proof.
@@ -385,7 +388,7 @@ impl Auth {
         )?;
         tx.commit().await?;
         let tag_ids: Vec<_> = tags.iter().map(|tag| Uuid::from_bytes(tag.0)).collect();
-        Ok(json!({"settings_digest": digest, "tag_ids": tag_ids}))
+        Ok(json!({"settings_digest": B64.encode(digest), "tag_ids": tag_ids}))
     }
 
     /// Spend a settings-bound tap and publish the API key only after its admin-signed policy is ordered.
@@ -423,14 +426,16 @@ impl Auth {
         let now = super::http::current_time(self)?.max(now);
         require_join_owner(&mut tx, &session.user_id).await?;
         let tags = resolve_tags(&mut tx, &request.settings.tags, false).await?;
-        validate_policy(&policy, &request.settings, &tags)?;
         let settings_digest =
             settings_binding(&request.key_id, &policy.policy_id, &request.settings, &tags)?;
+        validate_policy(&policy, &request.settings, &tags, settings_digest)?;
         require_tap_tx(
             &mut tx,
             &hash(token),
             &session.user_id,
-            &TapAction::CreateJoinKey { settings_digest },
+            &TapAction::CreateJoinKey {
+                settings_digest: B64.encode(settings_digest),
+            },
             now,
         )
         .await?;
@@ -547,6 +552,9 @@ impl Auth {
         let settings: JoinKeySettings =
             serde_json::from_str(&settings).map_err(|_| ClaimRefusal::Unavailable)?;
         require_claim_tags(&mut tx, &key_id, &claim.record.tags).await?;
+        let settings_digest =
+            settings_binding(&key_id, &claim.policy_id, &settings, &claim.record.tags)
+                .map_err(|_| ClaimRefusal::Unavailable)?;
 
         let keeper = authority.keeper.clone();
         let deployment = key.pin.deployment;
@@ -554,6 +562,14 @@ impl Auth {
         let receipt = tokio::task::spawn_blocking(move || {
             let mut keeper = keeper.lock().map_err(|_| ClaimRefusal::Unavailable)?;
             if keeper.head().deployment.0 != deployment {
+                return Err(ClaimRefusal::Denied);
+            }
+            // Check the projection before a claim can spend a use or apply host grants.
+            if keeper
+                .view()
+                .policy(&claim.policy_id)
+                .is_none_or(|state| state.policy.settings_digest != settings_digest)
+            {
                 return Err(ClaimRefusal::Denied);
             }
             keeper
@@ -768,6 +784,13 @@ mod tests {
             secret.clone(),
         )
         .encode();
+        let mut settings: JoinKeySettings = serde_json::from_value(json!({
+            "name": "one machine", "read_scopes": ["hosts:read"], "max_uses": 1,
+            "expires_at": null, "inactivity_seconds": null, "mode": "system",
+            "tags": [], "owner": "creator", "offline_seconds": null, "reach_all": false
+        }))
+        .unwrap();
+        settings.validate(now).unwrap();
         let setup = SetupPolicy {
             policy_id: policy,
             issuer: signer.record().admin_id,
@@ -777,6 +800,7 @@ mod tests {
             allowed_kinds: MachineKind::Host.mask_bit(),
             allowed_modes: InstallMode::System.mask_bit(),
             tags: vec![],
+            settings_digest: settings_binding(&hash(&bearer), &policy, &settings, &[]).unwrap(),
             secret_commitment: commit(&policy, &SetupSecret::from_bytes(secret)).0,
         };
         let proposal = propose(
@@ -787,13 +811,6 @@ mod tests {
         )
         .unwrap();
         keeper.order(&proposal.to_bytes()).unwrap();
-        let mut settings: JoinKeySettings = serde_json::from_value(json!({
-            "name": "one machine", "read_scopes": ["hosts:read"], "max_uses": 1,
-            "expires_at": null, "inactivity_seconds": null, "mode": "system",
-            "tags": [], "owner": "creator", "offline_seconds": null, "reach_all": false
-        }))
-        .unwrap();
-        settings.validate(now).unwrap();
         let mut tx = begin_immediate(&auth.pool).await.unwrap();
         store_api_key(&mut tx, &hash(&bearer), &user, &setup, &settings, now)
             .await
@@ -832,6 +849,44 @@ mod tests {
             proof: B64.encode(&proof.0[..]),
             hostname: format!("machine-{id}"),
         }
+    }
+
+    /// The keeper's signed binding protects the reviewed settings even after creation.
+    #[tokio::test]
+    async fn a_mismatched_settings_projection_cannot_spend_a_use() {
+        let f = fixture().await;
+        let key_id = hash(&f.bearer);
+        let original: String =
+            sqlx::query_scalar("SELECT settings FROM api_join_policies WHERE key_id=?")
+                .bind(&key_id)
+                .fetch_one(&f.auth.pool)
+                .await
+                .unwrap();
+        sqlx::query("UPDATE api_join_policies SET settings=json_set(settings,'$.reach_all',json('true')) WHERE key_id=?")
+            .bind(&key_id)
+            .execute(&f.auth.pool)
+            .await
+            .unwrap();
+        let source = "127.0.0.1".parse().unwrap();
+        assert!(matches!(
+            f.auth
+                .join_with_api_key(&f.bearer, machine(&f, 8), source)
+                .await,
+            Err(ClaimRefusal::Denied)
+        ));
+        sqlx::query("UPDATE api_join_policies SET settings=? WHERE key_id=?")
+            .bind(original)
+            .bind(key_id)
+            .execute(&f.auth.pool)
+            .await
+            .unwrap();
+        let receipt = f
+            .auth
+            .join_with_api_key(&f.bearer, machine(&f, 9), source)
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(receipt.generation, 2);
     }
 
     /// Retrying the winner is idempotent and the other machine cannot spend the last use.
