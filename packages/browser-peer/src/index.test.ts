@@ -17,6 +17,9 @@ import {
   toUint8Array,
 } from "./index";
 
+/** A correctly sized node identity pin; these tests stop before the exchange uses it. */
+const nodeIdentity = new Uint8Array(1984);
+
 describe("browser-peer hardening (#580)", () => {
   test("MAX_MESSAGE_BYTES matches the 4 MiB protocol limit", () => {
     expect(MAX_MESSAGE_BYTES).toBe(4 * 1024 * 1024);
@@ -73,6 +76,18 @@ describe("browser-peer hardening (#580)", () => {
     expect(toUint8Array("text-not-binary")).toBeUndefined();
   });
 
+  test("openMeshPeerSocket refuses before any request without the node's roster identity pin", async () => {
+    let fetched = false;
+    const countingFetch: typeof fetch = (() => {
+      fetched = true;
+      return Promise.reject(new Error("must not be called"));
+    }) as typeof fetch;
+    await expect(
+      openMeshPeerSocket({ wasmUrl: "https://test.example/peer.wasm", fetchImpl: countingFetch }),
+    ).rejects.toThrow(/pinned roster identity/i);
+    expect(fetched).toBe(false);
+  });
+
   test("openMeshPeerSocket aborts a stalled WASM fetch under the shared timeoutMs deadline", async () => {
     let observedAbort = false;
     const stalledFetch: typeof fetch = ((_input: RequestInfo | URL, init?: RequestInit) =>
@@ -88,6 +103,7 @@ describe("browser-peer hardening (#580)", () => {
         wasmUrl: "https://test.example/peer.wasm",
         fetchImpl: stalledFetch,
         timeoutMs: 25,
+        nodeIdentity,
       }),
     ).rejects.toThrow(/timed out/i);
     expect(observedAbort).toBe(true);
@@ -111,6 +127,7 @@ describe("browser-peer hardening (#580)", () => {
         fetchImpl: stalledFetch,
         signal: controller.signal,
         timeoutMs: 5_000,
+        nodeIdentity,
       }),
     ).rejects.toThrow(/hidden|aborted/i);
     expect(observedAbort).toBe(true);

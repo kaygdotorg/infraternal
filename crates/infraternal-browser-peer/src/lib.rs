@@ -27,14 +27,24 @@
 //! [`LocalKey`] keeps the per-session X25519 private key inside Rust/WASM memory and exposes only
 //! its 32-byte public key. Private key bytes are never logged or exported across the WASM
 //! boundary.
+//!
+//! ## Post-quantum protection (D434)
+//!
+//! A tunnel is only ever built with a preshared key from the post-quantum exchange in [`pq`]:
+//! [`LocalKey::connect`] takes a [`pq::PresharedSecret`], so there is no X25519-only tunnel. The
+//! preshared key stays in Rust/WASM memory too; JavaScript never sees it.
 
 #![forbid(unsafe_code)]
+
+pub mod pq;
 
 use std::sync::Arc;
 
 use bytes::BytesMut;
 use gotatun::{
-    noise::{Tunn, TunnResult, index_table::IndexTable, rate_limiter::RateLimiter},
+    noise::{
+        PresharedKey, Tunn, TunnResult, index_table::IndexTable, rate_limiter::RateLimiter,
+    },
     packet::{Packet, WgKind},
     tun::MtuWatcher,
     x25519::{PublicKey, StaticSecret},
@@ -133,7 +143,8 @@ impl LocalKey {
         PublicKey::from(&self.secret).to_bytes()
     }
 
-    /// Create a [`BrowserPeer`] tunnel bound to `remote_public_key` and the assigned mesh IPv4 pair.
+    /// Create a [`BrowserPeer`] tunnel bound to `remote_public_key`, the assigned mesh IPv4 pair,
+    /// and the post-quantum preshared key `psk` (D434: the only way to build a tunnel).
     ///
     /// # Errors
     /// Returns [`PeerError::InvalidKeyLength`] if `remote_public_key` is not 32 bytes or
@@ -143,6 +154,7 @@ impl LocalKey {
         remote_public_key: &[u8],
         local_ipv4: &[u8],
         remote_ipv4: &[u8],
+        psk: &pq::PresharedSecret,
     ) -> Result<BrowserPeer, PeerError> {
         let remote_bytes: [u8; 32] = remote_public_key
             .try_into()
@@ -161,7 +173,7 @@ impl LocalKey {
         let tunnel = Tunn::new(
             private,
             remote,
-            None,
+            Some(PresharedKey::copy_from(psk.as_bytes())),
             None,
             IndexTable::from_os_rng(),
             limiter,
@@ -182,27 +194,149 @@ impl LocalKey {
 impl LocalKey {
     /// Generate a fresh per-session X25519 key pair using the browser's CSPRNG.
     #[wasm_bindgen(constructor)]
+    #[must_use]
     pub fn generate() -> Self {
         Self::generate_native()
     }
 
     /// Return the 32-byte X25519 public key to send to the server when requesting a relay lease.
+    #[must_use]
     pub fn public_bytes(&self) -> Vec<u8> {
         self.public_key_array().to_vec()
     }
 
-    /// Create a [`BrowserPeer`] configured with the remote peer's 32-byte public key and mesh IPv4 pair.
+    /// Create a [`BrowserPeer`] for the node of a completed post-quantum `handshake`.
+    ///
+    /// The node key, host and preshared key all come from the handshake, so JavaScript cannot
+    /// pair a verified exchange with a different node key.
     ///
     /// # Errors
-    /// Returns a JavaScript error string when any key or address slice has the wrong length.
+    /// Returns a JavaScript error string if the handshake has not completed or an address slice
+    /// has the wrong length.
     pub fn peer(
         &self,
-        remote_public_key: &[u8],
+        handshake: &wasm::PqHandshake,
         local_ipv4: &[u8],
         remote_ipv4: &[u8],
     ) -> Result<BrowserPeer, JsValue> {
-        self.connect(remote_public_key, local_ipv4, remote_ipv4)
+        let (node_wg, psk) = handshake.completed()?;
+        self.connect(&node_wg, local_ipv4, remote_ipv4, psk)
             .map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+}
+
+/// WebAssembly bindings for the post-quantum exchange (D434). The ML-KEM-768 key and the derived
+/// preshared key stay inside WASM; JavaScript only moves fragments and supplies the pinned node
+/// identity key.
+#[cfg(target_arch = "wasm32")]
+pub mod wasm {
+    use super::pq::{
+        self, Binding, PQ_KIND_HELLO, PQ_KIND_REPLY, PqAssembler, PqError, PresharedSecret,
+        providers::{MlKem768Initiator, PinnedNodeVerifier},
+    };
+    use wasm_bindgen::prelude::*;
+
+    /// One browser attempt of the post-quantum exchange.
+    ///
+    /// Create it after relay admission, send [`PqHandshake::hello`]'s fragments on the link, feed
+    /// each incoming fragment to [`PqHandshake::receive`] until it returns `true`, then call
+    /// [`super::LocalKey::peer`].
+    #[wasm_bindgen]
+    pub struct PqHandshake {
+        /// The identities bound into the transcript.
+        binding: Binding,
+        /// This attempt's ML-KEM-768 decapsulation key.
+        kem: MlKem768Initiator,
+        /// The pinned identity key of the target node.
+        pin: PinnedNodeVerifier,
+        /// Reassembles the node's reply.
+        reply: PqAssembler,
+        /// The derived key once the reply verified.
+        psk: Option<PresharedSecret>,
+    }
+
+    #[wasm_bindgen]
+    impl PqHandshake {
+        /// Start an attempt bound to both `WireGuard` keys, the target host and the pair token,
+        /// trusting only `node_identity` (the node's raw composite public key, pinned from the
+        /// roster, never taken from the lease response).
+        ///
+        /// # Errors
+        /// Returns a JavaScript error string if a key or identifier has the wrong length, the
+        /// identity key does not parse, or the platform has no random source.
+        #[wasm_bindgen(constructor)]
+        pub fn new(
+            node_identity: &[u8],
+            browser_wg: &[u8],
+            node_wg: &[u8],
+            target_host_id: &[u8],
+            pair_token: &[u8],
+        ) -> Result<Self, JsValue> {
+            let invalid = |_| JsValue::from_str("post-quantum binding has a wrong length");
+            let binding = Binding {
+                browser_wg: browser_wg.try_into().map_err(invalid)?,
+                node_wg: node_wg.try_into().map_err(invalid)?,
+                target_host_id: target_host_id.try_into().map_err(invalid)?,
+                pair_token: pair_token.try_into().map_err(invalid)?,
+            };
+            let pin = PinnedNodeVerifier::new(binding.target_host_id, node_identity).map_err(to_js)?;
+            let kem = MlKem768Initiator::generate().map_err(to_js)?;
+            Ok(Self {
+                binding,
+                kem,
+                pin,
+                reply: PqAssembler::new(PQ_KIND_REPLY),
+                psk: None,
+            })
+        }
+
+        /// Return the hello as length-prefixed relay datagrams (`[u16 BE len][datagram]...`).
+        ///
+        /// # Errors
+        /// Returns a JavaScript error string if the key does not fit a message.
+        pub fn hello(&self) -> Result<Vec<u8>, JsValue> {
+            let message = pq::initiator_hello(&self.kem).map_err(to_js)?;
+            let mut out = Vec::new();
+            for datagram in pq::fragment(PQ_KIND_HELLO, &message).map_err(to_js)? {
+                let len = u16::try_from(datagram.len()).map_err(|_| to_js(PqError::Malformed))?;
+                out.extend_from_slice(&len.to_be_bytes());
+                out.extend_from_slice(&datagram);
+            }
+            Ok(out)
+        }
+
+        /// Feed one reply fragment; return `true` once the reply verified and the key exists.
+        ///
+        /// # Errors
+        /// Returns a JavaScript error string on a malformed fragment, a refused node proof, or a
+        /// KEM failure. The attempt is then over.
+        pub fn receive(&mut self, datagram: &[u8]) -> Result<bool, JsValue> {
+            if self.psk.is_some() {
+                return Err(to_js(PqError::Malformed));
+            }
+            let Some(reply) = self.reply.push(datagram).map_err(to_js)? else {
+                return Ok(false);
+            };
+            self.psk = Some(
+                pq::initiator_finish(&self.binding, &self.kem, &reply, &self.pin).map_err(to_js)?,
+            );
+            Ok(true)
+        }
+    }
+
+    impl PqHandshake {
+        /// The verified node key and preshared key, once the exchange completed.
+        pub(crate) fn completed(&self) -> Result<([u8; 32], &PresharedSecret), JsValue> {
+            self.psk
+                .as_ref()
+                .map(|psk| (self.binding.node_wg, psk))
+                .ok_or_else(|| JsValue::from_str("post-quantum handshake has not completed"))
+        }
+    }
+
+    /// Turn a [`PqError`] into a JavaScript error string.
+    fn to_js(error: PqError) -> JsValue {
+        JsValue::from_str(&error.to_string())
     }
 }
 
@@ -678,7 +812,30 @@ fn wire_bytes(packet: WgKind) -> Vec<u8> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use super::pq::providers::{
+        CompositeNodeProver, MlKem768Initiator, MlKem768Responder, PinnedNodeVerifier,
+    };
     use super::*;
+
+    /// Run the post-quantum exchange between the two keys with the real providers and return the
+    /// browser's and the node's preshared keys.
+    fn pq_exchange(browser: &LocalKey, node: &LocalKey) -> (pq::PresharedSecret, pq::PresharedSecret) {
+        let binding = pq::Binding {
+            browser_wg: browser.public_key_array(),
+            node_wg: node.public_key_array(),
+            target_host_id: [3; 16],
+            pair_token: [4; 16],
+        };
+        let identity = infraternal_sig::SecretKey::generate().expect("identity");
+        let pin = PinnedNodeVerifier::new([3; 16], &identity.public_key().to_bytes()).expect("pin");
+        let kem = MlKem768Initiator::generate().expect("kem");
+        let hello = pq::initiator_hello(&kem).expect("hello");
+        let prover = CompositeNodeProver { key: &identity };
+        let (reply, node_psk) =
+            pq::responder_reply(&binding, &hello, &MlKem768Responder, &prover).expect("reply");
+        let browser_psk = pq::initiator_finish(&binding, &kem, &reply, &pin).expect("finish");
+        (browser_psk, node_psk)
+    }
 
     /// Drive a full Noise handshake between two peers and return them ready for data traffic.
     fn handshake_pair() -> (BrowserPeer, BrowserPeer) {
@@ -686,11 +843,12 @@ mod tests {
         let server_key = LocalKey::generate_native();
         let browser_ip = [10, 254, 1, 2];
         let server_ip = [10, 254, 0, 1];
+        let (browser_psk, server_psk) = pq_exchange(&browser_key, &server_key);
         let mut browser = browser_key
-            .connect(&server_key.public_key_array(), &browser_ip, &server_ip)
+            .connect(&server_key.public_key_array(), &browser_ip, &server_ip, &browser_psk)
             .expect("browser peer");
         let mut server = server_key
-            .connect(&browser_key.public_key_array(), &server_ip, &browser_ip)
+            .connect(&browser_key.public_key_array(), &server_ip, &browser_ip, &server_psk)
             .expect("server peer");
 
         let init = browser.initiate_native().expect("init");
@@ -781,14 +939,47 @@ mod tests {
     #[test]
     fn key_and_address_lengths_are_validated() {
         let key = LocalKey::generate_native();
+        let (psk, _) = pq_exchange(&key, &LocalKey::generate_native());
         assert_eq!(
-            key.connect(&[0; 31], &[10, 0, 0, 1], &[10, 0, 0, 2]).err(),
+            key.connect(&[0; 31], &[10, 0, 0, 1], &[10, 0, 0, 2], &psk).err(),
             Some(PeerError::InvalidKeyLength)
         );
         assert_eq!(
-            key.connect(&[0; 32], &[10, 0, 0], &[10, 0, 0, 2]).err(),
+            key.connect(&[0; 32], &[10, 0, 0], &[10, 0, 0, 2], &psk).err(),
             Some(PeerError::InvalidIpv4Length)
         );
+    }
+
+    /// Verify the post-quantum key is really mixed into `WireGuard`: with matching X25519 keys but
+    /// preshared keys from two different exchanges, the node refuses the handshake.
+    #[test]
+    fn mismatched_post_quantum_keys_fail_the_wireguard_handshake() {
+        let browser_key = LocalKey::generate_native();
+        let server_key = LocalKey::generate_native();
+        let (browser_psk, _) = pq_exchange(&browser_key, &server_key);
+        let (_, other_server_psk) = pq_exchange(&browser_key, &server_key);
+        let mut browser = browser_key
+            .connect(&server_key.public_key_array(), &[10, 0, 0, 2], &[10, 0, 0, 1], &browser_psk)
+            .expect("browser peer");
+        let mut server = server_key
+            .connect(
+                &browser_key.public_key_array(),
+                &[10, 0, 0, 1],
+                &[10, 0, 0, 2],
+                &other_server_psk,
+            )
+            .expect("server peer");
+        let init = browser.initiate_native().expect("init");
+        // The initiation carries no PSK-dependent MAC, so the node may answer it ...
+        let answered = server.receive_datagram_events(&init).unwrap_or_default();
+        // ... but the browser cannot complete a session from a response keyed with another PSK.
+        let mut established = false;
+        for event in answered {
+            if let PeerEvent::SendToRelay(response) = event {
+                established |= browser.receive_datagram_events(&response).is_ok();
+            }
+        }
+        assert!(!established, "a WireGuard session formed with mismatched preshared keys");
     }
 
     /// Verify 4 MiB messages round-trip through both `BrowserPeer` and the shared UDP segmenter,

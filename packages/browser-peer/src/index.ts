@@ -5,24 +5,33 @@
  * Responsibilities:
  * - Lazily load and instantiate the compiled `infraternal_browser_peer_bg.wasm` module via
  *   `WebAssembly.instantiateStreaming` (with arrayBuffer fallback).
- * - Generate a per-session non-extractable WebCrypto Ed25519 key pair for relay challenge proofs
- *   and a per-session X25519 WireGuard key pair inside WASM memory (private key never exported).
- * - Request a short-lived signed lease from `POST /v1/mesh/browser-lease` for the signed-in session.
- * - Connect over same-origin WSS to `/v1/mesh/browser-relay`, answer the 32-byte connection
- *   challenge, link the opaque pair token, complete the GotaTun Noise handshake, and expose a
- *   `WebSocket`-compatible {@link MeshPeerSocket} for `MuxConnection`.
+ * - Generate a per-session X25519 WireGuard key pair inside WASM memory (private key never
+ *   exported) and a random one-time relay connection secret.
+ * - Request a short-lived composite-signed lease from `POST /v1/mesh/browser-lease` that carries
+ *   only `SHA-256(domain || secret)`.
+ * - Connect over same-origin WSS to `/v1/mesh/browser-relay`, send the lease and reveal the secret
+ *   in one message, and link the opaque pair token.
+ * - Run the post-quantum exchange with the node over the link (D434): inside WASM, an ML-KEM-768
+ *   key derives the WireGuard preshared key and the node's composite ML-DSA-65 + Ed25519 proof is
+ *   checked against the identity key the caller pinned. Then complete the GotaTun Noise handshake
+ *   and expose a `WebSocket`-compatible {@link MeshPeerSocket} for `MuxConnection`.
+ *
+ * Post-quantum by construction (D434): no step uses a classical-only signature or key exchange.
+ * The relay proof is a hash preimage, the lease signature is ML-DSA-65 + Ed25519 (checked by the
+ * relay), and the tunnel always mixes in the KEM-derived preshared key. The node identity key must
+ * come from the passkey-signed roster (D449), never from the lease response; without it this
+ * module refuses before any network request, and the caller falls back to the server path.
  */
 import initWasm, {
   BrowserPeer,
   LocalKey,
+  PqHandshake,
   type InitOutput,
 } from "../vendor/infraternal_browser_peer";
 import wasmUrl from "../vendor/infraternal_browser_peer_bg.wasm" with { type: "file" };
 
-/** Relay handshake tag: server -> browser 32-byte random challenge. */
-const HANDSHAKE_CHALLENGE = 0x01;
-/** Relay handshake tag: browser -> server `[u16 BE lease_len][signed_lease][64B sig]`. */
-const HANDSHAKE_RESPONSE = 0x02;
+/** Relay handshake tag: browser -> server `[u16 BE lease_len][signed_lease][32-byte secret]`. */
+const HANDSHAKE_LEASE = 0x02;
 /** Relay handshake tag: server -> browser admission acknowledgement. */
 const HANDSHAKE_ADMITTED = 0x03;
 
@@ -43,8 +52,15 @@ const WASM_TAG_NETWORK = 0;
 /** WASM `receive_datagram` output tag: complete decrypted leg-A application message. */
 const WASM_TAG_MESSAGE = 1;
 
-/** Domain prefix signed by the browser's Ed25519 key on each relay connection challenge. */
-const CHALLENGE_DOMAIN = new TextEncoder().encode("infraternal.browser.relay.challenge.v1");
+/** Domain prefix hashed with the one-time relay connection secret (matches the relay's `PROOF_DOMAIN`). */
+const PROOF_DOMAIN = new TextEncoder().encode("infraternal.browser.relay.proof.v2");
+/** Length of the one-time relay connection secret in bytes. */
+const PROOF_SECRET_BYTES = 32;
+/** First byte of a post-quantum handshake fragment on the link (never a WireGuard message type). */
+const PQ_TAG = 0xf1;
+
+/** Raw length of a composite ML-DSA-65 + Ed25519 public key (`infraternal-sig`). */
+const NODE_IDENTITY_BYTES = 1_984;
 
 /**
  * One-shot rekey check delay after outbound application traffic (matches WireGuard REKEY_AFTER_TIME).
@@ -73,10 +89,10 @@ const CONNECT_TIMEOUT_MS = 10_000;
 export interface BrowserLeaseResponse {
   /** Base64-encoded wire bytes of the coordinator-signed browser relay lease. */
   lease: string;
-  /** Base64-encoded 16-byte unique lease identifier used in challenge signing. */
-  lease_id: string;
   /** Base64-encoded 16-byte opaque relay pair token linking browser and target node. */
   pair_token: string;
+  /** Base64-encoded 16-byte host identifier the lease authorizes (bound into the PQ transcript). */
+  target_host_id: string;
   /** Base64-encoded 32-byte `WireGuard` public key of the target node. */
   server_wg_public_key: string;
   /** Mesh IPv4 address assigned to this browser peer inside the `WireGuard` tunnel. */
@@ -93,8 +109,10 @@ export interface BrowserLeaseResponse {
 export interface MeshPeerMetrics {
   /** Time spent fetching the signed lease from the server in milliseconds. */
   leaseMs: number;
-  /** Time spent opening the WSS relay and passing challenge admission in milliseconds. */
+  /** Time spent opening the WSS relay and passing lease admission in milliseconds. */
   relayConnectMs: number;
+  /** Time spent on the post-quantum exchange (hello, reply, proof check, decapsulation) in milliseconds. */
+  pqMs: number;
   /** Time spent completing the WireGuard Noise handshake in milliseconds. */
   handshakeMs: number;
   /** Committed WebAssembly linear memory size in bytes. */
@@ -129,6 +147,13 @@ export interface MeshPeerOptions {
   signal?: AbortSignal;
   /** Optional overall deadline in milliseconds covering WASM fetch, lease fetch, and handshake (defaults to 10,000 ms). */
   timeoutMs?: number;
+  /** Host the terminal runs on; sent in the lease request (the server refuses a request without one). */
+  targetHostId?: string;
+  /**
+   * The target node's raw composite identity key (1,984 bytes), pinned from the D449 roster. The
+   * node must prove this key over the post-quantum exchange. Without it the attempt refuses at once.
+   */
+  nodeIdentity?: Uint8Array;
 }
 
 /**
@@ -676,10 +701,17 @@ export class MeshPeerSocket {
 
 /**
  * Join the mesh as a browser peer and return an encrypted {@link MeshPeerSocket} ready for
- * `MuxConnection`. Rejects cleanly if WebCrypto Ed25519, WASM, lease issuance, relay admission,
- * or the WireGuard handshake fails so the caller can fall back to `/v1/ws`.
+ * `MuxConnection`. Rejects cleanly if the node identity pin is missing, or if WASM, lease
+ * issuance, relay admission, the post-quantum exchange, or the WireGuard handshake fails, so the
+ * caller can fall back to `/v1/ws`.
  */
 export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise<MeshPeerSocket> {
+  const nodeIdentity = options.nodeIdentity;
+  if (nodeIdentity?.length !== NODE_IDENTITY_BYTES) {
+    // D434/D449: never build a tunnel the node has not proved with its roster key. Refuse before
+    // any network request so a browser without the roster pin costs nothing.
+    throw new Error("Browser mesh needs the node's pinned roster identity key (#580)");
+  }
   const timeoutMs = options.timeoutMs ?? CONNECT_TIMEOUT_MS;
   const combinedController = new AbortController();
   const onExternalAbort = (): void => {
@@ -695,7 +727,6 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
   const signal = combinedController.signal;
 
   let localKey: LocalKey | undefined;
-  let peer: BrowserPeer | undefined;
   let ws: WebSocket | undefined;
   try {
     throwIfAborted(signal);
@@ -707,13 +738,10 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
     const leaseUrl = origin ? new URL(leasePath, origin).toString() : leasePath;
     const credentials = options.credentials ?? (options.serverOrigin ? "include" : "same-origin");
 
-    // Generate a non-extractable Ed25519 signing key for the relay challenge proof.
-    const signKeyPair = (await raceWithSignal(
-      crypto.subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"]) as Promise<CryptoKeyPair>,
-      signal,
-    ));
-    const signPubRaw = new Uint8Array(
-      await raceWithSignal(crypto.subtle.exportKey("raw", signKeyPair.publicKey), signal),
+    // One-time relay connection secret; the lease carries only its SHA-256 commitment (D434).
+    const connectionSecret = crypto.getRandomValues(new Uint8Array(PROOF_SECRET_BYTES));
+    const commitment = new Uint8Array(
+      await raceWithSignal(crypto.subtle.digest("SHA-256", concat(PROOF_DOMAIN, connectionSecret)), signal),
     );
     throwIfAborted(signal);
 
@@ -729,7 +757,8 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         wg_public_key: toBase64(wgPubRaw),
-        sign_public_key: toBase64(signPubRaw),
+        proof_commitment: toBase64(commitment),
+        target_host_id: options.targetHostId,
       }),
       signal,
     });
@@ -741,28 +770,31 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
     const leaseMs = performance.now() - leaseStart;
 
     const signedLease = fromBase64(leaseData.lease);
-    const leaseId = fromBase64(leaseData.lease_id);
     const pairToken = fromBase64(leaseData.pair_token);
+    const targetHostId = fromBase64(leaseData.target_host_id);
+    // The coordinator names the node key, but the PQ exchange only completes if the node proves
+    // its pinned identity over a transcript that binds this key (J1689 P1, D427).
     const serverWgPub = fromBase64(leaseData.server_wg_public_key);
     const browserIpv4 = parseIpv4(leaseData.browser_ipv4);
     const serverIpv4 = parseIpv4(leaseData.server_ipv4);
 
-    peer = localKey.peer(serverWgPub, browserIpv4, serverIpv4);
-
-    // 2. Connect to the WSS relay and complete challenge + Link + WireGuard handshake.
+    // 2. Connect to the WSS relay: lease admission, Link, post-quantum exchange, WireGuard handshake.
     const relayStart = performance.now();
     const relayHttpUrl = new URL(leaseData.relay_path, origin || location.href);
     relayHttpUrl.protocol = relayHttpUrl.protocol === "https:" ? "wss:" : "ws:";
     ws = new WebSocket(relayHttpUrl.toString());
     ws.binaryType = "arraybuffer";
 
+    const key = localKey;
     const established = await driveRelayAndWireGuardHandshake(
       ws,
-      peer,
-      signedLease,
-      leaseId,
-      pairToken,
-      signKeyPair.privateKey,
+      {
+        signedLease,
+        connectionSecret,
+        pairToken,
+        startPq: () => new PqHandshake(nodeIdentity, wgPubRaw, serverWgPub, targetHostId, pairToken),
+        makePeer: (handshake) => key.peer(handshake, browserIpv4, serverIpv4),
+      },
       relayStart,
       signal,
     );
@@ -770,13 +802,14 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
 
     return new MeshPeerSocket(
       ws,
-      peer,
+      established.peer,
       localKey,
       established.linkId,
       wasm,
       {
         leaseMs,
         relayConnectMs: established.relayConnectMs,
+        pqMs: established.pqMs,
         handshakeMs: established.handshakeMs,
       },
       established.remainder,
@@ -784,11 +817,6 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
   } catch (error) {
     try {
       ws?.close(1000, "handshake failed");
-    } catch {
-      // Ignore teardown errors.
-    }
-    try {
-      peer?.free();
     } catch {
       // Ignore teardown errors.
     }
@@ -804,24 +832,58 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
   }
 }
 
-/** Drive relay challenge admission, pair linking, and the initial WireGuard Noise handshake. */
+/** What the relay handshake driver needs from {@link openMeshPeerSocket}. */
+interface RelayHandshakeInput {
+  /** Wire bytes of the composite-signed lease. */
+  signedLease: Uint8Array;
+  /** One-time connection secret whose commitment the lease carries. */
+  connectionSecret: Uint8Array;
+  /** Opaque relay pair token to link. */
+  pairToken: Uint8Array;
+  /** Start the post-quantum exchange once the link exists. */
+  startPq: () => PqHandshake;
+  /** Build the WireGuard peer from a completed exchange (node key and PSK stay in WASM). */
+  makePeer: (handshake: PqHandshake) => BrowserPeer;
+}
+
+/** Result of {@link driveRelayAndWireGuardHandshake}. */
+interface RelayHandshakeResult {
+  /** The WireGuard peer with a confirmed session. */
+  peer: BrowserPeer;
+  /** Relay link ID assigned for the pair token. */
+  linkId: number;
+  /** Time from opening the relay to admission, in milliseconds. */
+  relayConnectMs: number;
+  /** Time of the post-quantum exchange, in milliseconds. */
+  pqMs: number;
+  /** Time of the WireGuard handshake, in milliseconds. */
+  handshakeMs: number;
+  /** Bytes received after the handshake, handed to the socket. */
+  remainder: Uint8Array<ArrayBuffer>;
+}
+
+/**
+ * Drive lease admission, pair linking, the post-quantum exchange and the initial WireGuard Noise
+ * handshake over `ws`. The browser speaks first, so admission needs no extra round trip.
+ */
 function driveRelayAndWireGuardHandshake(
   ws: WebSocket,
-  peer: BrowserPeer,
-  signedLease: Uint8Array,
-  leaseId: Uint8Array,
-  pairToken: Uint8Array,
-  signPrivateKey: CryptoKey,
+  input: RelayHandshakeInput,
   relayStart: number,
   signal?: AbortSignal,
-): Promise<{ linkId: number; relayConnectMs: number; handshakeMs: number; remainder: Uint8Array<ArrayBuffer> }> {
+): Promise<RelayHandshakeResult> {
+  const { signedLease, connectionSecret, pairToken } = input;
   return new Promise((resolve, reject) => {
-    let phase: "challenge" | "admitted" | "linking" | "wg" = "challenge";
+    let phase: "admitted" | "linking" | "pq" | "wg" = "admitted";
     let buf: Uint8Array<ArrayBuffer> = new Uint8Array(0);
     let linkId = 0;
     let relayConnectMs = 0;
+    let pqStart = 0;
+    let pqMs = 0;
     let wgStart = 0;
     let settled = false;
+    let pq: PqHandshake | undefined;
+    let peer: BrowserPeer | undefined;
 
     const onAbort = (): void => {
       try {
@@ -834,12 +896,24 @@ function driveRelayAndWireGuardHandshake(
 
     const cleanup = (): void => {
       signal?.removeEventListener("abort", onAbort);
+      try {
+        pq?.free();
+      } catch {
+        // Already freed.
+      }
+      pq = undefined;
     };
 
     const fail = (error: Error): void => {
       if (settled) return;
       settled = true;
       cleanup();
+      try {
+        peer?.free();
+      } catch {
+        // Already freed.
+      }
+      ws.onopen = null;
       ws.onmessage = null;
       ws.onclose = null;
       ws.onerror = null;
@@ -847,15 +921,59 @@ function driveRelayAndWireGuardHandshake(
     };
 
     const succeed = (remainder: Uint8Array<ArrayBuffer>): void => {
-      if (settled) return;
+      if (settled || !peer) return;
       settled = true;
       cleanup();
       resolve({
+        peer,
         linkId,
         relayConnectMs,
+        pqMs,
         handshakeMs: performance.now() - wgStart,
         remainder,
       });
+    };
+
+    /** Send one relay datagram on the link. */
+    const sendDatagram = (datagram: Uint8Array): void => {
+      const payload = new Uint8Array(4 + datagram.length);
+      new DataView(payload.buffer).setUint32(0, linkId, false);
+      payload.set(datagram, 4);
+      ws.send(encodeRelayFrame(FRAME_DATAGRAM, payload));
+    };
+
+    /** Send every `[u16 BE len][datagram]` record in `records`. */
+    const sendRecords = (records: Uint8Array): void => {
+      let offset = 0;
+      while (offset + 2 <= records.length) {
+        const len = (records[offset]! << 8) | records[offset + 1]!;
+        offset += 2;
+        sendDatagram(records.subarray(offset, offset + len));
+        offset += len;
+      }
+    };
+
+    /** Pop the next complete relay frame from `buf`, or return undefined. */
+    const nextFrame = (): ParsedRelayFrame | undefined => {
+      const parsed = parseRelayFrames(buf);
+      if (parsed.frames.length === 0) return undefined;
+      const frame = parsed.frames[0]!;
+      const rest = parsed.frames.slice(1);
+      buf = rest.length === 0
+        ? parsed.remainder
+        : concat(...rest.map((f) => encodeRelayFrame(f.kind, f.body)), parsed.remainder);
+      return frame;
+    };
+
+    /** Return the datagram body of `frame` on our link, failing on another link ID. */
+    const linkDatagram = (frame: ParsedRelayFrame): Uint8Array | undefined => {
+      if (frame.kind !== FRAME_DATAGRAM || frame.body.length <= 4) return undefined;
+      const frameLinkId = new DataView(frame.body.buffer, frame.body.byteOffset, 4).getUint32(0, false);
+      if (frameLinkId !== linkId) {
+        fail(new Error("Relay datagram link ID mismatch during handshake"));
+        return undefined;
+      }
+      return frame.body.subarray(4);
     };
 
     if (signal?.aborted) {
@@ -867,41 +985,36 @@ function driveRelayAndWireGuardHandshake(
     ws.onerror = () => fail(new Error("Browser relay WebSocket error"));
     ws.onclose = (event) => fail(new Error(`Browser relay closed (${event.code})`));
 
+    const sendLease = (): void => {
+      if (settled) return;
+      const message = new Uint8Array(3 + signedLease.length + connectionSecret.length);
+      message[0] = HANDSHAKE_LEASE;
+      message[1] = (signedLease.length >> 8) & 0xff;
+      message[2] = signedLease.length & 0xff;
+      message.set(signedLease, 3);
+      message.set(connectionSecret, 3 + signedLease.length);
+      ws.send(message);
+    };
+    if (ws.readyState === WebSocket.OPEN) {
+      sendLease();
+    } else {
+      ws.onopen = () => {
+        ws.onopen = null;
+        sendLease();
+      };
+    }
+
     ws.onmessage = (event: MessageEvent<unknown>) => {
       if (settled) return;
       const bytes = toUint8Array(event.data);
       if (!bytes) return;
       buf = buf.length === 0 ? bytes : concat(buf, bytes);
-      void advance();
+      advance();
     };
 
-    const advance = async (): Promise<void> => {
+    const advance = (): void => {
       try {
         while (!settled) {
-          if (phase === "challenge") {
-            if (buf.length < 33) return;
-            if (buf[0] !== HANDSHAKE_CHALLENGE) {
-              fail(new Error("Unexpected relay challenge tag"));
-              return;
-            }
-            const challenge = buf.slice(1, 33);
-            buf = buf.slice(33);
-            phase = "admitted";
-            const toSign = concat(CHALLENGE_DOMAIN, challenge, leaseId);
-            const signature = new Uint8Array(
-              await crypto.subtle.sign({ name: "Ed25519" }, signPrivateKey, toSign),
-            );
-            if (settled) return;
-            const response = new Uint8Array(3 + signedLease.length + 64);
-            response[0] = HANDSHAKE_RESPONSE;
-            response[1] = (signedLease.length >> 8) & 0xff;
-            response[2] = signedLease.length & 0xff;
-            response.set(signedLease, 3);
-            response.set(signature, 3 + signedLease.length);
-            ws.send(response);
-            continue;
-          }
-
           if (phase === "admitted") {
             if (buf.length < 1) return;
             if (buf[0] !== HANDSHAKE_ADMITTED) {
@@ -920,13 +1033,8 @@ function driveRelayAndWireGuardHandshake(
           }
 
           if (phase === "linking") {
-            const parsed = parseRelayFrames(buf);
-            if (parsed.frames.length === 0) return;
-            const frame = parsed.frames[0]!;
-            const rest = parsed.frames.slice(1);
-            buf = rest.length === 0
-              ? parsed.remainder
-              : concat(...rest.map((f) => encodeRelayFrame(f.kind, f.body)), parsed.remainder);
+            const frame = nextFrame();
+            if (!frame) return;
             if (
               frame.kind === FRAME_CONTROL &&
               frame.body.length === 21 &&
@@ -942,32 +1050,42 @@ function driveRelayAndWireGuardHandshake(
                 fail(new Error("Relay assigned zero link ID"));
                 return;
               }
-              phase = "wg";
-              wgStart = performance.now();
-              const initDatagram = peer.initiate();
-              const payload = new Uint8Array(4 + initDatagram.length);
-              new DataView(payload.buffer).setUint32(0, linkId, false);
-              payload.set(initDatagram, 4);
-              ws.send(encodeRelayFrame(FRAME_DATAGRAM, payload));
+              phase = "pq";
+              pqStart = performance.now();
+              pq = input.startPq();
+              sendRecords(pq.hello());
             }
             continue;
           }
 
-          if (phase === "wg") {
-            const parsed = parseRelayFrames(buf);
-            if (parsed.frames.length === 0) return;
-            const frame = parsed.frames[0]!;
-            const rest = parsed.frames.slice(1);
-            buf = rest.length === 0
-              ? parsed.remainder
-              : concat(...rest.map((f) => encodeRelayFrame(f.kind, f.body)), parsed.remainder);
-            if (frame.kind !== FRAME_DATAGRAM || frame.body.length <= 4) continue;
-            const frameLinkId = new DataView(frame.body.buffer, frame.body.byteOffset, 4).getUint32(0, false);
-            if (frameLinkId !== linkId) {
-              fail(new Error("Relay datagram link ID mismatch during handshake"));
+          if (phase === "pq") {
+            const frame = nextFrame();
+            if (!frame) return;
+            const datagram = linkDatagram(frame);
+            if (settled) return;
+            if (!datagram) continue;
+            if (datagram[0] !== PQ_TAG) {
+              fail(new Error("Node sent WireGuard traffic before the post-quantum exchange"));
               return;
             }
-            const encoded = peer.receive_datagram(frame.body.subarray(4));
+            if (!pq!.receive(datagram)) continue;
+            pqMs = performance.now() - pqStart;
+            peer = input.makePeer(pq!);
+            pq!.free();
+            pq = undefined;
+            phase = "wg";
+            wgStart = performance.now();
+            sendDatagram(peer.initiate());
+            continue;
+          }
+
+          if (phase === "wg") {
+            const frame = nextFrame();
+            if (!frame) return;
+            const datagram = linkDatagram(frame);
+            if (settled) return;
+            if (!datagram) continue;
+            const encoded = peer!.receive_datagram(datagram);
             let offset = 0;
             let sentReply = false;
             while (offset < encoded.length) {
@@ -976,12 +1094,8 @@ function driveRelayAndWireGuardHandshake(
               if (tag === WASM_TAG_NETWORK) {
                 const dlen = (encoded[offset]! << 8) | encoded[offset + 1]!;
                 offset += 2;
-                const dg = encoded.subarray(offset, offset + dlen);
+                sendDatagram(encoded.subarray(offset, offset + dlen));
                 offset += dlen;
-                const payload = new Uint8Array(4 + dg.length);
-                new DataView(payload.buffer).setUint32(0, linkId, false);
-                payload.set(dg, 4);
-                ws.send(encodeRelayFrame(FRAME_DATAGRAM, payload));
                 sentReply = true;
               } else if (tag === WASM_TAG_MESSAGE) {
                 const mlen = new DataView(encoded.buffer, encoded.byteOffset + offset, 4).getUint32(0, false);

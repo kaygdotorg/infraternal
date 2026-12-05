@@ -1571,7 +1571,10 @@ impl StreamAcceptor {
     }
 
     /// Admit one browser mesh peer over a server-authenticated WebSocket carrier using a
-    /// coordinator-signed lease and a fresh connection-bound Ed25519 challenge (D163, #580).
+    /// coordinator-signed lease and the browser's one-time connection secret (D163, D434, #580).
+    ///
+    /// The browser speaks first, so admission costs one message and no extra round trip (see
+    /// [`crate::browser_lease`] for the wire layout and why no browser signature is needed).
     ///
     /// Calls `on_admitted` as soon as the peer is registered in the relay table so the HTTPS
     /// entrance can lift its pre-auth read cap and release its source slot. Enforces that the
@@ -1581,7 +1584,7 @@ impl StreamAcceptor {
     ///
     /// # Errors
     /// Returns [`crate::browser_lease::LeaseError`] when the lease is unsigned, malformed,
-    /// expired, replayed, or fails the challenge proof. Transport I/O, revocation, and capacity
+    /// expired, replayed, or fails the connection proof. Transport I/O, revocation, and capacity
     /// refusals return `Ok(())` after closing the carrier.
     pub async fn serve_browser(
         &self,
@@ -1593,8 +1596,8 @@ impl StreamAcceptor {
         on_admitted: impl FnOnce(),
     ) -> Result<(), crate::browser_lease::LeaseError> {
         use crate::browser_lease::{
-            HANDSHAKE_ADMITTED, HANDSHAKE_CHALLENGE, HANDSHAKE_RESPONSE, LeaseError,
-            MAX_SIGNED_LEASE_BYTES, random_challenge,
+            HANDSHAKE_ADMITTED, HANDSHAKE_LEASE, LeaseError, MAX_SIGNED_LEASE_BYTES,
+            PROOF_SECRET_BYTES,
         };
 
         if *revoked.borrow() {
@@ -1604,26 +1607,14 @@ impl StreamAcceptor {
         let Some(permit) = shared.pre_auth.try_acquire(source) else {
             return Ok(());
         };
-        let Ok(challenge) = random_challenge() else {
-            return Ok(());
-        };
 
         let handshake = async {
-            let mut prompt = [0_u8; 33];
-            prompt[0] = HANDSHAKE_CHALLENGE;
-            prompt[1..].copy_from_slice(&challenge);
-            carrier
-                .write_all(&prompt)
-                .await
-                .map_err(|_| LeaseError::Malformed)?;
-            carrier.flush().await.map_err(|_| LeaseError::Malformed)?;
-
             let mut header = [0_u8; 3];
             carrier
                 .read_exact(&mut header)
                 .await
                 .map_err(|_| LeaseError::Malformed)?;
-            if header[0] != HANDSHAKE_RESPONSE {
+            if header[0] != HANDSHAKE_LEASE {
                 return Err(LeaseError::Malformed);
             }
             let lease_len = usize::from(u16::from_be_bytes([header[1], header[2]]));
@@ -1635,12 +1626,12 @@ impl StreamAcceptor {
                 .read_exact(&mut lease_bytes)
                 .await
                 .map_err(|_| LeaseError::Malformed)?;
-            let mut challenge_sig = [0_u8; 64];
+            let mut secret = [0_u8; PROOF_SECRET_BYTES];
             carrier
-                .read_exact(&mut challenge_sig)
+                .read_exact(&mut secret)
                 .await
                 .map_err(|_| LeaseError::Malformed)?;
-            verifier.verify(&lease_bytes, &challenge, &challenge_sig)
+            verifier.verify(&lease_bytes, &secret)
         };
 
         let payload = match tokio::time::timeout(shared.limits.handshake, handshake).await {
@@ -2062,38 +2053,34 @@ mod pre_auth_limit_tests {
 mod browser_relay_tests {
     use super::*;
     use crate::browser_lease::{
-        BrowserLeaseIssuer, HANDSHAKE_ADMITTED, HANDSHAKE_CHALLENGE, HANDSHAKE_RESPONSE,
-        challenge_signing_input,
-    };
-    use ring::{
-        rand::SystemRandom,
-        signature::{Ed25519KeyPair, KeyPair},
+        BrowserLeaseIssuer, HANDSHAKE_ADMITTED, HANDSHAKE_LEASE, PROOF_SECRET_BYTES,
+        proof_commitment, random_connection_secret,
     };
 
-    /// Complete the browser-side challenge/response handshake over `client` and link `token`.
+    /// Send the browser's single admission message: the signed lease and its connection secret.
+    async fn send_lease(
+        client: &mut tokio::io::DuplexStream,
+        signed_lease: &[u8],
+        secret: &[u8; PROOF_SECRET_BYTES],
+    ) {
+        let lease_len = u16::try_from(signed_lease.len()).unwrap();
+        let mut message = Vec::with_capacity(3 + signed_lease.len() + PROOF_SECRET_BYTES);
+        message.push(HANDSHAKE_LEASE);
+        message.extend_from_slice(&lease_len.to_be_bytes());
+        message.extend_from_slice(signed_lease);
+        message.extend_from_slice(secret);
+        client.write_all(&message).await.unwrap();
+        client.flush().await.unwrap();
+    }
+
+    /// Complete the browser-side admission over `client` and link `token`.
     async fn admit_and_link(
         client: &mut tokio::io::DuplexStream,
         signed_lease: &[u8],
-        lease_id: &[u8; 16],
-        signer: &Ed25519KeyPair,
+        secret: &[u8; PROOF_SECRET_BYTES],
         token: Token,
     ) -> LinkId {
-        let mut challenge_msg = [0_u8; 33];
-        client.read_exact(&mut challenge_msg).await.unwrap();
-        assert_eq!(challenge_msg[0], HANDSHAKE_CHALLENGE);
-        let mut challenge = [0_u8; 32];
-        challenge.copy_from_slice(&challenge_msg[1..]);
-
-        let sig_input = challenge_signing_input(&challenge, lease_id);
-        let sig = signer.sign(&sig_input);
-        let lease_len = u16::try_from(signed_lease.len()).unwrap();
-        let mut response = Vec::with_capacity(3 + signed_lease.len() + 64);
-        response.push(HANDSHAKE_RESPONSE);
-        response.extend_from_slice(&lease_len.to_be_bytes());
-        response.extend_from_slice(signed_lease);
-        response.extend_from_slice(sig.as_ref());
-        client.write_all(&response).await.unwrap();
-        client.flush().await.unwrap();
+        send_lease(client, signed_lease, secret).await;
 
         let mut admitted = [0_u8; 1];
         client.read_exact(&mut admitted).await.unwrap();
@@ -2117,14 +2104,6 @@ mod browser_relay_tests {
         }
     }
 
-    /// Generate an ephemeral browser Ed25519 key pair for relay challenge signing.
-    fn browser_keypair() -> (Ed25519KeyPair, [u8; 32]) {
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let public_key: [u8; 32] = pair.public_key().as_ref().try_into().unwrap();
-        (pair, public_key)
-    }
-
     /// Verify a slow receiver that stalls until backpressure engages still receives every
     /// 1,024-byte fragment of a burst exceeding both the 64-slot stream queue and the 256 KiB
     /// pair budget with zero drops.
@@ -2133,13 +2112,13 @@ mod browser_relay_tests {
         let acceptor = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
         let issuer = BrowserLeaseIssuer::generate([1; 16], "relay.test".to_owned()).unwrap();
         let verifier = Arc::new(issuer.verifier());
-        let (signer, sign_pub) = browser_keypair();
+        let secret = random_connection_secret().unwrap();
         let pair_token = [0x42; 16];
         let scope = BrowserAdmissionScope {
             account_id: [0x11; 16],
             session_id: [0x1a; 16],
         };
-        let (payload, lease_wire) = issuer
+        let (_, lease_wire) = issuer
             .issue(
                 scope.account_id,
                 scope.session_id,
@@ -2147,7 +2126,7 @@ mod browser_relay_tests {
                 pair_token,
                 HostId([0x33; 16]),
                 [0x44; 32],
-                sign_pub,
+                proof_commitment(&secret),
                 60,
             )
             .unwrap();
@@ -2176,8 +2155,7 @@ mod browser_relay_tests {
         let link_id = admit_and_link(
             &mut client,
             &lease_wire,
-            &payload.lease_id,
-            &signer,
+            &secret,
             Token(pair_token),
         )
         .await;
@@ -2242,13 +2220,13 @@ mod browser_relay_tests {
         let acceptor = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
         let issuer = BrowserLeaseIssuer::generate([4; 16], "relay.test".to_owned()).unwrap();
         let verifier = Arc::new(issuer.verifier());
-        let (signer, sign_pub) = browser_keypair();
+        let secret = random_connection_secret().unwrap();
         let pair_token = [0x43; 16];
         let scope = BrowserAdmissionScope {
             account_id: [0x14; 16],
             session_id: [0x1b; 16],
         };
-        let (payload, lease_wire) = issuer
+        let (_, lease_wire) = issuer
             .issue(
                 scope.account_id,
                 scope.session_id,
@@ -2256,7 +2234,7 @@ mod browser_relay_tests {
                 pair_token,
                 HostId([0x36; 16]),
                 [0x47; 32],
-                sign_pub,
+                proof_commitment(&secret),
                 60,
             )
             .unwrap();
@@ -2284,8 +2262,7 @@ mod browser_relay_tests {
         let link_id = admit_and_link(
             &mut client,
             &lease_wire,
-            &payload.lease_id,
-            &signer,
+            &secret,
             Token(pair_token),
         )
         .await;
@@ -2340,13 +2317,13 @@ mod browser_relay_tests {
         let acceptor = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
         let issuer = BrowserLeaseIssuer::generate([2; 16], "relay.test".to_owned()).unwrap();
         let verifier = Arc::new(issuer.verifier());
-        let (signer, sign_pub) = browser_keypair();
+        let secret = random_connection_secret().unwrap();
         let pair_token = [0x55; 16];
         let scope = BrowserAdmissionScope {
             account_id: [0x12; 16],
             session_id: [0x1c; 16],
         };
-        let (payload, lease_wire) = issuer
+        let (_, lease_wire) = issuer
             .issue(
                 scope.account_id,
                 scope.session_id,
@@ -2354,7 +2331,7 @@ mod browser_relay_tests {
                 pair_token,
                 HostId([0x34; 16]),
                 [0x45; 32],
-                sign_pub,
+                proof_commitment(&secret),
                 60,
             )
             .unwrap();
@@ -2382,8 +2359,7 @@ mod browser_relay_tests {
         let _link_id = admit_and_link(
             &mut client,
             &lease_wire,
-            &payload.lease_id,
-            &signer,
+            &secret,
             Token(pair_token),
         )
         .await;
@@ -2405,7 +2381,7 @@ mod browser_relay_tests {
         let acceptor = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
         let issuer = BrowserLeaseIssuer::generate([3; 16], "relay.test".to_owned()).unwrap();
         let verifier = Arc::new(issuer.verifier());
-        let (signer, sign_pub) = browser_keypair();
+        let secret = random_connection_secret().unwrap();
         let bound_token = [0x66; 16];
         let wrong_token = [0x77; 16];
         let real_scope = BrowserAdmissionScope {
@@ -2423,7 +2399,7 @@ mod browser_relay_tests {
 
         // 1. Mismatched account_id is refused with ScopeMismatch.
         {
-            let (payload, lease_wire) = issuer
+            let (_, lease_wire) = issuer
                 .issue(
                     real_scope.account_id,
                     real_scope.session_id,
@@ -2431,7 +2407,7 @@ mod browser_relay_tests {
                     bound_token,
                     HostId([0x35; 16]),
                     [0x46; 32],
-                    sign_pub,
+                    proof_commitment(&secret),
                     60,
                 )
                 .unwrap();
@@ -2451,17 +2427,7 @@ mod browser_relay_tests {
                     )
                     .await
             });
-            let mut challenge_msg = [0_u8; 33];
-            client.read_exact(&mut challenge_msg).await.unwrap();
-            let challenge: [u8; 32] = challenge_msg[1..33].try_into().unwrap();
-            let sig = signer.sign(&challenge_signing_input(&challenge, &payload.lease_id));
-            let mut response = Vec::with_capacity(3 + lease_wire.len() + 64);
-            response.push(HANDSHAKE_RESPONSE);
-            response.extend_from_slice(&u16::try_from(lease_wire.len()).unwrap().to_be_bytes());
-            response.extend_from_slice(&lease_wire);
-            response.extend_from_slice(sig.as_ref());
-            client.write_all(&response).await.unwrap();
-            client.flush().await.unwrap();
+            send_lease(&mut client, &lease_wire, &secret).await;
             assert_eq!(
                 server_task.await.unwrap(),
                 Err(crate::browser_lease::LeaseError::ScopeMismatch)
@@ -2470,7 +2436,7 @@ mod browser_relay_tests {
 
         // 2. Mismatched session_id is refused with ScopeMismatch.
         {
-            let (payload, lease_wire) = issuer
+            let (_, lease_wire) = issuer
                 .issue(
                     real_scope.account_id,
                     real_scope.session_id,
@@ -2478,7 +2444,7 @@ mod browser_relay_tests {
                     bound_token,
                     HostId([0x35; 16]),
                     [0x46; 32],
-                    sign_pub,
+                    proof_commitment(&secret),
                     60,
                 )
                 .unwrap();
@@ -2498,17 +2464,7 @@ mod browser_relay_tests {
                     )
                     .await
             });
-            let mut challenge_msg = [0_u8; 33];
-            client.read_exact(&mut challenge_msg).await.unwrap();
-            let challenge: [u8; 32] = challenge_msg[1..33].try_into().unwrap();
-            let sig = signer.sign(&challenge_signing_input(&challenge, &payload.lease_id));
-            let mut response = Vec::with_capacity(3 + lease_wire.len() + 64);
-            response.push(HANDSHAKE_RESPONSE);
-            response.extend_from_slice(&u16::try_from(lease_wire.len()).unwrap().to_be_bytes());
-            response.extend_from_slice(&lease_wire);
-            response.extend_from_slice(sig.as_ref());
-            client.write_all(&response).await.unwrap();
-            client.flush().await.unwrap();
+            send_lease(&mut client, &lease_wire, &secret).await;
             assert_eq!(
                 server_task.await.unwrap(),
                 Err(crate::browser_lease::LeaseError::ScopeMismatch)
@@ -2521,7 +2477,7 @@ mod browser_relay_tests {
             let wrong_target = acceptor.attach_local_peer(HostId([0xfe; 16])).unwrap();
             assert!(wrong_target.link(Token(bound_token)));
 
-            let (payload, lease_wire) = issuer
+            let (_, lease_wire) = issuer
                 .issue(
                     real_scope.account_id,
                     real_scope.session_id,
@@ -2529,7 +2485,7 @@ mod browser_relay_tests {
                     bound_token,
                     HostId([0x35; 16]),
                     [0x46; 32],
-                    sign_pub,
+                    proof_commitment(&secret),
                     60,
                 )
                 .unwrap();
@@ -2551,17 +2507,7 @@ mod browser_relay_tests {
                     .await
             });
 
-            let mut challenge_msg = [0_u8; 33];
-            client.read_exact(&mut challenge_msg).await.unwrap();
-            let challenge: [u8; 32] = challenge_msg[1..33].try_into().unwrap();
-            let sig = signer.sign(&challenge_signing_input(&challenge, &payload.lease_id));
-            let mut response = Vec::with_capacity(3 + lease_wire.len() + 64);
-            response.push(HANDSHAKE_RESPONSE);
-            response.extend_from_slice(&u16::try_from(lease_wire.len()).unwrap().to_be_bytes());
-            response.extend_from_slice(&lease_wire);
-            response.extend_from_slice(sig.as_ref());
-            client.write_all(&response).await.unwrap();
-            client.flush().await.unwrap();
+            send_lease(&mut client, &lease_wire, &secret).await;
             let mut admitted = [0_u8; 1];
             client.read_exact(&mut admitted).await.unwrap();
             assert_eq!(admitted[0], HANDSHAKE_ADMITTED);

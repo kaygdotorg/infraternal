@@ -1,22 +1,41 @@
-//! Short-lived Ed25519-signed relay admission leases for browser mesh peers (D163, #580).
+//! Short-lived, post-quantum signed relay admission leases for browser mesh peers (D163, D434, #580).
 //!
-//! Native hosts authenticate to the relay with a deployment-CA mutual TLS leaf. Browsers cannot
-//! present custom deployment-CA client certificates on WebSockets, so the coordinator issues a
-//! short-lived signed [`BrowserLeasePayload`] bound to the browser's `WireGuard` public key and an
-//! ephemeral Ed25519 challenge-signing key.
+//! Native hosts authenticate to the relay with mutual TLS. Browsers cannot present our client
+//! credentials on a WebSocket, so the coordinator issues a short-lived signed
+//! [`BrowserLeasePayload`] bound to the browser's `WireGuard` public key and to a one-time
+//! connection secret that only the browser holds.
 //!
-//! On connect, the relay sends a fresh 32-byte random challenge. The browser replies with the
-//! signed lease and an Ed25519 signature over [`CHALLENGE_DOMAIN`] concatenated with the challenge
-//! and the lease's unique `lease_id`. The relay checks:
-//! 1. The lease signature against the coordinator's Ed25519 lease-signing public key.
+//! ## Post-quantum by construction (D434)
+//!
+//! - The coordinator signs every lease with the shared composite ML-DSA-65 + Ed25519 scheme
+//!   (`infraternal-sig`, RFC 10073). Both halves must verify.
+//! - The browser proves it is the party the lease was issued to with a hash commitment instead of
+//!   a signature: the lease carries `SHA-256(PROOF_DOMAIN || secret)` and the browser reveals the
+//!   32-byte `secret` on the relay connection. A hash preimage stays hard for a quantum attacker,
+//!   so this step needs no signature at all, and the browser needs no post-quantum signer (whose
+//!   provider is still an open owner question, J1843).
+//!
+//! The reveal is safe because the secret travels only inside the relay's TLS connection, is
+//! random per lease, and the relay consumes the lease on first use: a captured secret cannot be
+//! replayed. The old design (a fresh relay challenge signed by a browser Ed25519 key) was
+//! classical-only and cost one extra round trip before admission.
+//!
+//! ## Admission
+//!
+//! The browser opens the relay carrier and sends `[HANDSHAKE_LEASE][u16 BE lease_len][lease]
+//! [32-byte secret]`. The relay checks, in order:
+//! 1. The composite lease signature against the coordinator's lease-signing public key.
 //! 2. The deployment ID, relay audience, clock skew, and short TTL.
-//! 3. The browser's challenge signature against `sign_public_key`.
+//! 3. That the revealed secret matches the lease's `proof_commitment`.
 //! 4. That `lease_id` has never been used before (bounded replay table, fail-closed when full).
+//!
+//! It then answers [`HANDSHAKE_ADMITTED`].
 
 use crate::wire::HostId;
+use infraternal_sig::{PUBLIC_KEY_BYTES, PublicKey, SIGNATURE_BYTES, SecretKey, Signature};
 use ring::{
+    digest,
     rand::{SecureRandom, SystemRandom},
-    signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey},
 };
 use std::{
     collections::HashMap,
@@ -26,13 +45,20 @@ use std::{
 };
 
 /// Wire version of the canonical browser relay lease payload.
-pub const LEASE_VERSION: u8 = 1;
+///
+/// Version 2 replaced the Ed25519 browser key with a proof commitment and the Ed25519 lease
+/// signature with the composite one (D434). There is no version 1 reader: every node updates
+/// together (owner, 2026-12-02).
+pub const LEASE_VERSION: u8 = 2;
 
-/// Domain separation prefix signed by the coordinator's Ed25519 lease-signing key.
-pub const LEASE_PURPOSE: &[u8] = b"infraternal.browser.relay.lease.v1";
+/// Composite signature context for coordinator lease signatures. Never reuse it elsewhere.
+pub const LEASE_SIGNATURE_CONTEXT: &str = "infraternal browser relay lease v2";
 
-/// Domain separation prefix signed by the browser's Ed25519 connection key on each connect.
-pub const CHALLENGE_DOMAIN: &[u8] = b"infraternal.browser.relay.challenge.v1";
+/// Domain separation prefix hashed with the browser's connection secret into the lease.
+pub const PROOF_DOMAIN: &[u8] = b"infraternal.browser.relay.proof.v2";
+
+/// Length in bytes of the browser's one-time connection secret.
+pub const PROOF_SECRET_BYTES: usize = 32;
 
 /// Maximum relay audience length in bytes.
 pub const MAX_AUDIENCE_LEN: usize = 255;
@@ -43,34 +69,37 @@ pub const MAX_LEASE_TTL_SECS: i64 = 300;
 /// Maximum tolerated forward clock skew on `issued_at` in seconds.
 pub const MAX_CLOCK_SKEW_SECS: i64 = 60;
 
-/// Maximum wire size of a serialized signed lease (2-byte length + payload + 64-byte signature).
-pub const MAX_SIGNED_LEASE_BYTES: usize = 512;
+/// Fixed payload bytes after the audience: account, session, target, pair token, peer, `WireGuard`
+/// key, proof commitment, lease ID, and the two timestamps.
+const FIXED_AFTER_AUDIENCE: usize = 16 + 16 + 16 + 16 + 16 + 32 + 32 + 16 + 8 + 8;
+
+/// Maximum wire size of a signed lease: length prefix, the largest payload, and the composite
+/// signature (3,373 bytes, so a lease is about 3.6 KiB).
+pub const MAX_SIGNED_LEASE_BYTES: usize =
+    2 + 1 + 16 + 2 + MAX_AUDIENCE_LEN + FIXED_AFTER_AUDIENCE + SIGNATURE_BYTES;
 
 /// Maximum active `lease_id` entries retained in the replay table.
 const MAX_REPLAY_ENTRIES: usize = 16_384;
 
-/// Handshake message tag: relay to browser, carrying 32-byte random challenge.
-pub const HANDSHAKE_CHALLENGE: u8 = 0x01;
-
-/// Handshake message tag: browser to relay, carrying `[u16 BE lease_len][lease][64B sig]`.
-pub const HANDSHAKE_RESPONSE: u8 = 0x02;
+/// Handshake message tag: browser to relay, carrying `[u16 BE lease_len][lease][32-byte secret]`.
+pub const HANDSHAKE_LEASE: u8 = 0x02;
 
 /// Handshake message tag: relay to browser, signalling admission into the relay registry.
 pub const HANDSHAKE_ADMITTED: u8 = 0x03;
 
-/// Why a browser relay lease or challenge proof was refused.
+/// Why a browser relay lease or its connection proof was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeaseError {
     /// Wire encoding was truncated, trailing, or had an unsupported version.
     Malformed,
-    /// The coordinator's Ed25519 signature over the lease was missing or invalid.
+    /// The coordinator's composite signature over the lease was missing or invalid.
     InvalidSignature,
     /// The lease belongs to a different deployment or relay audience.
     ScopeMismatch,
     /// The lease is expired, issued too far in the future, or has an invalid lifetime.
     Expired,
-    /// The browser's Ed25519 signature over the connection challenge did not match the lease.
-    InvalidChallengeProof,
+    /// The revealed connection secret does not match the lease's proof commitment.
+    InvalidConnectionProof,
     /// This `lease_id` was already consumed by an earlier connection.
     Replayed,
     /// The replay cache is at capacity; fail closed rather than evicting live entries.
@@ -84,7 +113,7 @@ impl fmt::Display for LeaseError {
             Self::InvalidSignature => formatter.write_str("invalid lease signature"),
             Self::ScopeMismatch => formatter.write_str("lease scope mismatch"),
             Self::Expired => formatter.write_str("lease expired"),
-            Self::InvalidChallengeProof => formatter.write_str("invalid challenge proof"),
+            Self::InvalidConnectionProof => formatter.write_str("invalid connection proof"),
             Self::Replayed => formatter.write_str("lease already used"),
             Self::ReplayCacheFull => formatter.write_str("replay cache full"),
         }
@@ -92,6 +121,20 @@ impl fmt::Display for LeaseError {
 }
 
 impl std::error::Error for LeaseError {}
+
+/// Compute the lease's proof commitment for a browser connection secret.
+///
+/// The browser computes the same value with Web Crypto (`SHA-256(PROOF_DOMAIN || secret)`) and
+/// sends only the commitment when it asks for a lease.
+#[must_use]
+pub fn proof_commitment(secret: &[u8; PROOF_SECRET_BYTES]) -> [u8; 32] {
+    let mut context = digest::Context::new(&digest::SHA256);
+    context.update(PROOF_DOMAIN);
+    context.update(secret);
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(context.finish().as_ref());
+    out
+}
 
 /// Claims carried inside a signed browser relay admission lease.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,8 +155,8 @@ pub struct BrowserLeasePayload {
     pub peer_id: HostId,
     /// Browser's 32-byte `WireGuard` X25519 public key.
     pub wg_public_key: [u8; 32],
-    /// Browser's 32-byte Ed25519 public key used to sign the connection challenge.
-    pub sign_public_key: [u8; 32],
+    /// `SHA-256(PROOF_DOMAIN || secret)` for the browser's one-time connection secret.
+    pub proof_commitment: [u8; 32],
     /// Unique 16-byte lease identifier enforced single-use by the relay.
     pub lease_id: [u8; 16],
     /// Unix timestamp in seconds when the coordinator issued the lease.
@@ -133,9 +176,7 @@ impl BrowserLeasePayload {
             return Err(LeaseError::Malformed);
         }
         let audience_len = u16::try_from(audience.len()).map_err(|_| LeaseError::Malformed)?;
-        let mut out = Vec::with_capacity(
-            1 + 16 + 2 + audience.len() + 16 + 16 + 16 + 16 + 16 + 32 + 32 + 16 + 16,
-        );
+        let mut out = Vec::with_capacity(1 + 16 + 2 + audience.len() + FIXED_AFTER_AUDIENCE);
         out.push(LEASE_VERSION);
         out.extend_from_slice(&self.deployment_id);
         out.extend_from_slice(&audience_len.to_be_bytes());
@@ -146,7 +187,7 @@ impl BrowserLeasePayload {
         out.extend_from_slice(&self.pair_token);
         out.extend_from_slice(&self.peer_id.0);
         out.extend_from_slice(&self.wg_public_key);
-        out.extend_from_slice(&self.sign_public_key);
+        out.extend_from_slice(&self.proof_commitment);
         out.extend_from_slice(&self.lease_id);
         out.extend_from_slice(&self.issued_at.to_be_bytes());
         out.extend_from_slice(&self.expires_at.to_be_bytes());
@@ -167,8 +208,7 @@ impl BrowserLeasePayload {
         if audience_len == 0 || audience_len > MAX_AUDIENCE_LEN {
             return Err(LeaseError::Malformed);
         }
-        let fixed_after_audience = 16 + 16 + 16 + 16 + 16 + 32 + 32 + 16 + 8 + 8;
-        let expected_len = 19 + audience_len + fixed_after_audience;
+        let expected_len = 19 + audience_len + FIXED_AFTER_AUDIENCE;
         if bytes.len() != expected_len {
             return Err(LeaseError::Malformed);
         }
@@ -189,8 +229,8 @@ impl BrowserLeasePayload {
         peer_id.copy_from_slice(&tail[64..80]);
         let mut wg_public_key = [0_u8; 32];
         wg_public_key.copy_from_slice(&tail[80..112]);
-        let mut sign_public_key = [0_u8; 32];
-        sign_public_key.copy_from_slice(&tail[112..144]);
+        let mut proof_commitment = [0_u8; 32];
+        proof_commitment.copy_from_slice(&tail[112..144]);
         let mut lease_id = [0_u8; 16];
         lease_id.copy_from_slice(&tail[144..160]);
         let issued_at = i64::from_be_bytes(
@@ -212,7 +252,7 @@ impl BrowserLeasePayload {
             pair_token,
             peer_id: HostId(peer_id),
             wg_public_key,
-            sign_public_key,
+            proof_commitment,
             lease_id,
             issued_at,
             expires_at,
@@ -220,44 +260,42 @@ impl BrowserLeasePayload {
     }
 }
 
-/// Ed25519 issuer held by the coordinator to sign short-lived browser relay leases.
+/// Composite ML-DSA-65 + Ed25519 issuer held by the coordinator to sign short-lived browser
+/// relay leases (D434).
+///
+/// The key is generated in memory at server start and never stored: a restart simply invalidates
+/// outstanding leases, which live for at most [`MAX_LEASE_TTL_SECS`].
 pub struct BrowserLeaseIssuer {
-    key_pair: Ed25519KeyPair,
-    public_key: [u8; 32],
+    /// The composite signing key; wiped on drop by `infraternal-sig`.
+    key: SecretKey,
+    /// Deployment identifier stamped into every lease.
     deployment_id: [u8; 16],
+    /// Relay audience stamped into every lease.
     relay_audience: String,
+    /// Source of lease identifiers.
     rng: SystemRandom,
 }
 
 impl BrowserLeaseIssuer {
-    /// Generate a fresh Ed25519 lease-signing key pair for a deployment and relay audience.
+    /// Generate a fresh composite lease-signing key for a deployment and relay audience.
     ///
     /// # Errors
-    /// Returns an I/O error if the OS random source or key generation fails.
+    /// Returns an I/O error if the OS random source fails.
     pub fn generate(deployment_id: [u8; 16], relay_audience: String) -> std::io::Result<Self> {
-        let rng = SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+        let key = SecretKey::generate()
             .map_err(|_| std::io::Error::other("failed to generate browser lease signing key"))?;
-        let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
-            .map_err(|_| std::io::Error::other("failed to load browser lease signing key"))?;
-        let public_key: [u8; 32] = key_pair
-            .public_key()
-            .as_ref()
-            .try_into()
-            .map_err(|_| std::io::Error::other("unexpected Ed25519 public key length"))?;
         Ok(Self {
-            key_pair,
-            public_key,
+            key,
             deployment_id,
             relay_audience,
-            rng,
+            rng: SystemRandom::new(),
         })
     }
 
-    /// Return the 32-byte Ed25519 public key used by the relay to verify issued leases.
+    /// Return the raw composite public key the relay uses to verify issued leases.
     #[must_use]
-    pub const fn public_key(&self) -> [u8; 32] {
-        self.public_key
+    pub fn public_key(&self) -> [u8; PUBLIC_KEY_BYTES] {
+        self.key.public_key().to_bytes()
     }
 
     /// Return the deployment identifier stamped into every lease.
@@ -273,25 +311,30 @@ impl BrowserLeaseIssuer {
     }
 
     /// Construct a matching [`BrowserLeaseVerifier`] for a relay serving this deployment.
+    ///
+    /// # Panics
+    /// Never in practice: the public key comes from a valid signing key, so it always parses.
     #[must_use]
+    #[allow(clippy::expect_used)]
     pub fn verifier(&self) -> BrowserLeaseVerifier {
         BrowserLeaseVerifier::new(
-            self.public_key,
+            &self.public_key(),
             self.deployment_id,
             self.relay_audience.clone(),
         )
+        .expect("a freshly generated composite public key always parses")
     }
 
     /// Sign a fresh browser relay lease with a random `lease_id` and `ttl_secs` lifetime, bound to
-    /// one authenticated `account_id`, one authorized `target_host_id`, and one `pair_token`.
+    /// one authenticated `account_id`, one authorized `target_host_id`, one `pair_token`, and the
+    /// browser's `proof_commitment`.
     ///
     /// Returns both the decoded [`BrowserLeasePayload`] and its wire-encoded signed bytes
-    /// (`[u16 BE payload_len][payload][64B signature]`).
+    /// (`[u16 BE payload_len][payload][composite signature]`).
     ///
     /// # Errors
-    /// Returns [`LeaseError::Malformed`] if `ttl_secs` is outside `1..=MAX_LEASE_TTL_SECS` or
-    /// the payload cannot be encoded.
-    #[allow(clippy::too_many_arguments)]
+    /// Returns [`LeaseError::Malformed`] if `ttl_secs` is outside `1..=MAX_LEASE_TTL_SECS`, the
+    /// payload cannot be encoded, or signing fails.
     pub fn issue(
         &self,
         account_id: [u8; 16],
@@ -300,7 +343,7 @@ impl BrowserLeaseIssuer {
         pair_token: [u8; 16],
         peer_id: HostId,
         wg_public_key: [u8; 32],
-        sign_public_key: [u8; 32],
+        proof_commitment: [u8; 32],
         ttl_secs: i64,
     ) -> Result<(BrowserLeasePayload, Vec<u8>), LeaseError> {
         if !(1..=MAX_LEASE_TTL_SECS).contains(&ttl_secs) {
@@ -320,7 +363,7 @@ impl BrowserLeaseIssuer {
             pair_token,
             peer_id,
             wg_public_key,
-            sign_public_key,
+            proof_commitment,
             lease_id,
             issued_at: now,
             expires_at: now.saturating_add(ttl_secs),
@@ -332,18 +375,18 @@ impl BrowserLeaseIssuer {
     /// Sign an explicit [`BrowserLeasePayload`] into wire-encoded signed lease bytes.
     ///
     /// # Errors
-    /// Returns [`LeaseError::Malformed`] if the payload fails encoding.
+    /// Returns [`LeaseError::Malformed`] if the payload fails encoding or signing fails.
     pub fn sign_payload(&self, payload: &BrowserLeasePayload) -> Result<Vec<u8>, LeaseError> {
         let encoded = payload.encode()?;
-        let mut message = Vec::with_capacity(LEASE_PURPOSE.len() + encoded.len());
-        message.extend_from_slice(LEASE_PURPOSE);
-        message.extend_from_slice(&encoded);
-        let signature = self.key_pair.sign(&message);
+        let signature = self
+            .key
+            .sign(LEASE_SIGNATURE_CONTEXT, &encoded)
+            .map_err(|_| LeaseError::Malformed)?;
         let payload_len = u16::try_from(encoded.len()).map_err(|_| LeaseError::Malformed)?;
-        let mut wire = Vec::with_capacity(2 + encoded.len() + 64);
+        let mut wire = Vec::with_capacity(2 + encoded.len() + SIGNATURE_BYTES);
         wire.extend_from_slice(&payload_len.to_be_bytes());
         wire.extend_from_slice(&encoded);
-        wire.extend_from_slice(signature.as_ref());
+        wire.extend_from_slice(signature.as_bytes());
         Ok(wire)
     }
 }
@@ -354,23 +397,31 @@ struct ReplayTable {
     prune_floor: i64,
 }
 
-/// Relay-side verifier enforcing signature, scope, expiry, challenge proof, and single-use replay.
+/// Relay-side verifier enforcing signature, scope, expiry, connection proof, and single-use replay.
 pub struct BrowserLeaseVerifier {
-    issuer_public_key: [u8; 32],
+    /// The coordinator's parsed composite lease-signing key.
+    issuer_public_key: PublicKey,
+    /// The only deployment this relay admits.
     deployment_id: [u8; 16],
+    /// The only audience this relay admits.
     relay_audience: String,
+    /// Consumed lease identifiers until their expiry.
     replay: Mutex<ReplayTable>,
 }
 
 impl BrowserLeaseVerifier {
     /// Create a verifier for leases signed by `issuer_public_key` for one deployment and audience.
-    #[must_use]
+    ///
+    /// # Errors
+    /// Returns [`LeaseError::InvalidSignature`] if the composite public key does not parse.
     pub fn new(
-        issuer_public_key: [u8; 32],
+        issuer_public_key: &[u8; PUBLIC_KEY_BYTES],
         deployment_id: [u8; 16],
         relay_audience: String,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, LeaseError> {
+        let issuer_public_key =
+            PublicKey::from_bytes(issuer_public_key).map_err(|_| LeaseError::InvalidSignature)?;
+        Ok(Self {
             issuer_public_key,
             deployment_id,
             relay_audience,
@@ -378,54 +429,51 @@ impl BrowserLeaseVerifier {
                 entries: HashMap::new(),
                 prune_floor: 0,
             }),
-        }
+        })
     }
 
-    /// Verify a wire-encoded signed lease and the browser's challenge signature at the current time.
+    /// Verify a wire-encoded signed lease and the browser's revealed connection secret now.
     ///
     /// # Errors
     /// Returns a [`LeaseError`] describing why admission was refused.
     pub fn verify(
         &self,
         signed_lease: &[u8],
-        challenge: &[u8; 32],
-        challenge_signature: &[u8; 64],
+        secret: &[u8; PROOF_SECRET_BYTES],
     ) -> Result<BrowserLeasePayload, LeaseError> {
-        self.verify_at(
-            signed_lease,
-            challenge,
-            challenge_signature,
-            unix_now_secs(),
-        )
+        self.verify_at(signed_lease, secret, unix_now_secs())
     }
 
-    /// Verify a wire-encoded signed lease and challenge signature at an explicit Unix timestamp.
+    /// Verify a wire-encoded signed lease and connection secret at an explicit Unix timestamp.
     ///
     /// # Errors
-    /// Returns a [`LeaseError`] if signature, scope, lifetime, challenge proof, or replay fails.
+    /// Returns a [`LeaseError`] if signature, scope, lifetime, connection proof, or replay fails.
     pub fn verify_at(
         &self,
         signed_lease: &[u8],
-        challenge: &[u8; 32],
-        challenge_signature: &[u8; 64],
+        secret: &[u8; PROOF_SECRET_BYTES],
         now_secs: i64,
     ) -> Result<BrowserLeasePayload, LeaseError> {
-        if signed_lease.len() < 2 + 64 || signed_lease.len() > MAX_SIGNED_LEASE_BYTES {
+        if signed_lease.len() < 2 + SIGNATURE_BYTES || signed_lease.len() > MAX_SIGNED_LEASE_BYTES
+        {
             return Err(LeaseError::Malformed);
         }
         let payload_len = usize::from(u16::from_be_bytes([signed_lease[0], signed_lease[1]]));
-        if 2 + payload_len + 64 != signed_lease.len() {
+        if 2 + payload_len + SIGNATURE_BYTES != signed_lease.len() {
             return Err(LeaseError::Malformed);
         }
         let payload_bytes = &signed_lease[2..2 + payload_len];
-        let sig_bytes = &signed_lease[2 + payload_len..];
+        let signature: [u8; SIGNATURE_BYTES] = signed_lease[2 + payload_len..]
+            .try_into()
+            .map_err(|_| LeaseError::Malformed)?;
 
-        // 1. Verify coordinator signature before trusting any claim in the payload.
-        let mut signed_msg = Vec::with_capacity(LEASE_PURPOSE.len() + payload_bytes.len());
-        signed_msg.extend_from_slice(LEASE_PURPOSE);
-        signed_msg.extend_from_slice(payload_bytes);
-        UnparsedPublicKey::new(&ED25519, &self.issuer_public_key)
-            .verify(&signed_msg, sig_bytes)
+        // 1. Verify the coordinator's composite signature before trusting any claim.
+        self.issuer_public_key
+            .verify(
+                LEASE_SIGNATURE_CONTEXT,
+                payload_bytes,
+                &Signature::from_bytes(signature),
+            )
             .map_err(|_| LeaseError::InvalidSignature)?;
 
         // 2. Decode and check scope and lifetime.
@@ -444,11 +492,12 @@ impl BrowserLeaseVerifier {
             return Err(LeaseError::Expired);
         }
 
-        // 3. Verify browser possession of `sign_public_key` on the fresh connection challenge.
-        let challenge_msg = challenge_signing_input(challenge, &payload.lease_id);
-        UnparsedPublicKey::new(&ED25519, &payload.sign_public_key)
-            .verify(&challenge_msg, challenge_signature)
-            .map_err(|_| LeaseError::InvalidChallengeProof)?;
+        // 3. The revealed secret must hash to the signed commitment. Comparing two digests leaks
+        //    nothing useful through timing: learning a prefix of SHA-256 of one's own guess does
+        //    not help find a preimage of a different digest.
+        if proof_commitment(secret) != payload.proof_commitment {
+            return Err(LeaseError::InvalidConnectionProof);
+        }
 
         // 4. Enforce single-use `lease_id` in the bounded replay table with a monotonic prune floor.
         let mut table = self
@@ -471,25 +520,18 @@ impl BrowserLeaseVerifier {
     }
 }
 
-/// Build the exact bytes the browser signs with its Ed25519 connection key to answer a challenge.
-#[must_use]
-pub fn challenge_signing_input(challenge: &[u8; 32], lease_id: &[u8; 16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(CHALLENGE_DOMAIN.len() + 32 + 16);
-    out.extend_from_slice(CHALLENGE_DOMAIN);
-    out.extend_from_slice(challenge);
-    out.extend_from_slice(lease_id);
-    out
-}
-
-/// Generate a fresh 32-byte random challenge for a browser relay connection.
+/// Generate a fresh random connection secret, as a browser does with Web Crypto.
+///
+/// Native callers (tests and future native relay clients) use this; the browser draws its secret
+/// with `crypto.getRandomValues`.
 ///
 /// # Errors
 /// Returns an I/O error if the OS random source fails.
-pub fn random_challenge() -> std::io::Result<[u8; 32]> {
-    let mut out = [0_u8; 32];
+pub fn random_connection_secret() -> std::io::Result<[u8; PROOF_SECRET_BYTES]> {
+    let mut out = [0_u8; PROOF_SECRET_BYTES];
     SystemRandom::new()
         .fill(&mut out)
-        .map_err(|_| std::io::Error::other("failed to draw relay challenge bytes"))?;
+        .map_err(|_| std::io::Error::other("failed to draw a connection secret"))?;
     Ok(out)
 }
 
@@ -502,38 +544,18 @@ fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Unit tests for Ed25519 browser relay lease issuance, verification, and replay refusal.
+/// Unit tests for composite browser relay lease issuance, verification, and replay refusal.
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
-    /// Generate an ephemeral browser Ed25519 signing key pair and its 32-byte public key.
-    fn browser_signer() -> (Ed25519KeyPair, [u8; 32]) {
-        let rng = SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let pub_key: [u8; 32] = pair.public_key().as_ref().try_into().unwrap();
-        (pair, pub_key)
-    }
-
-    /// Sign a relay challenge bound to `lease_id` using `pair`.
-    fn sign_challenge(
-        pair: &Ed25519KeyPair,
-        challenge: &[u8; 32],
-        lease_id: &[u8; 16],
-    ) -> [u8; 64] {
-        let msg = challenge_signing_input(challenge, lease_id);
-        pair.sign(&msg).as_ref().try_into().unwrap()
-    }
-
-    /// Verify a valid signed lease admits once and refuses replay with a fresh challenge.
-    #[test]
-    fn valid_lease_admits_once_and_refuses_replay() {
-        let issuer = BrowserLeaseIssuer::generate([7; 16], "relay.test".to_owned()).unwrap();
-        let verifier = issuer.verifier();
-        let (signer, sign_pub) = browser_signer();
-        let (payload, lease_wire) = issuer
+    /// Issue a 60-second lease for fixed IDs bound to `secret`'s commitment.
+    fn issue_for(
+        issuer: &BrowserLeaseIssuer,
+        secret: &[u8; PROOF_SECRET_BYTES],
+    ) -> (BrowserLeasePayload, Vec<u8>) {
+        issuer
             .issue(
                 [0xaa; 16],
                 [0xab; 16],
@@ -541,83 +563,104 @@ mod tests {
                 [0xcc; 16],
                 HostId([1; 16]),
                 [2; 32],
-                sign_pub,
+                proof_commitment(secret),
                 60,
             )
-            .unwrap();
+            .unwrap()
+    }
 
-        let c1 = random_challenge().unwrap();
-        let s1 = sign_challenge(&signer, &c1, &payload.lease_id);
-        let admitted = verifier.verify(&lease_wire, &c1, &s1).unwrap();
+    /// Verify a valid signed lease admits once and refuses replay of the same lease and secret.
+    #[test]
+    fn valid_lease_admits_once_and_refuses_replay() {
+        let issuer = BrowserLeaseIssuer::generate([7; 16], "relay.test".to_owned()).unwrap();
+        let verifier = issuer.verifier();
+        let secret = random_connection_secret().unwrap();
+        let (payload, lease_wire) = issue_for(&issuer, &secret);
+        assert!(lease_wire.len() <= MAX_SIGNED_LEASE_BYTES);
+
+        let admitted = verifier.verify(&lease_wire, &secret).unwrap();
         assert_eq!(admitted, payload);
-
-        // Replaying the exact same lease with a new challenge is refused.
-        let c2 = random_challenge().unwrap();
-        let s2 = sign_challenge(&signer, &c2, &payload.lease_id);
         assert_eq!(
-            verifier.verify(&lease_wire, &c2, &s2),
+            verifier.verify(&lease_wire, &secret),
             Err(LeaseError::Replayed)
         );
     }
 
-    /// Verify unsigned, tampered, expired, and wrong-signer leases are refused.
+    /// Verify unsigned, tampered, wrong-issuer, half-signed, expired, wrong-secret and
+    /// wrong-audience leases are refused.
     #[test]
-    fn unsigned_tampered_expired_and_wrong_challenge_leases_are_refused() {
+    fn unsigned_tampered_expired_and_wrong_secret_leases_are_refused() {
         let issuer = BrowserLeaseIssuer::generate([9; 16], "relay.test".to_owned()).unwrap();
         let verifier = issuer.verifier();
-        let (signer, sign_pub) = browser_signer();
-        let (other_signer, _) = browser_signer();
-        let (payload, mut lease_wire) = issuer
-            .issue(
-                [0xaa; 16],
-                [0xab; 16],
-                HostId([0xbb; 16]),
-                [0xcc; 16],
-                HostId([3; 16]),
-                [4; 32],
-                sign_pub,
-                60,
-            )
-            .unwrap();
-        let challenge = random_challenge().unwrap();
-        let sig = sign_challenge(&signer, &challenge, &payload.lease_id);
+        let secret = random_connection_secret().unwrap();
+        let (payload, mut lease_wire) = issue_for(&issuer, &secret);
+        let sig_start = lease_wire.len() - SIGNATURE_BYTES;
 
-        // Unsigned / zeroed signature is refused.
+        // A zeroed signature is refused.
         let mut unsigned = lease_wire.clone();
-        let sig_start = unsigned.len() - 64;
         unsigned[sig_start..].fill(0);
         assert_eq!(
-            verifier.verify(&unsigned, &challenge, &sig),
+            verifier.verify(&unsigned, &secret),
             Err(LeaseError::InvalidSignature)
         );
 
-        // Tampered payload byte is refused.
+        // Only the Ed25519 half (the last 64 bytes) intact is refused: both halves must verify.
+        let mut ed_only = lease_wire.clone();
+        ed_only[sig_start..sig_start + 16].fill(0);
+        assert_eq!(
+            verifier.verify(&ed_only, &secret),
+            Err(LeaseError::InvalidSignature)
+        );
+
+        // Only the ML-DSA half intact is refused.
+        let mut ml_only = lease_wire.clone();
+        let last = ml_only.len() - 1;
+        ml_only[last] ^= 0x01;
+        assert_eq!(
+            verifier.verify(&ml_only, &secret),
+            Err(LeaseError::InvalidSignature)
+        );
+
+        // A lease signed by another coordinator is refused.
+        let other_issuer = BrowserLeaseIssuer::generate([9; 16], "relay.test".to_owned()).unwrap();
+        let (_, foreign) = issue_for(&other_issuer, &secret);
+        assert_eq!(
+            verifier.verify(&foreign, &secret),
+            Err(LeaseError::InvalidSignature)
+        );
+
+        // A tampered payload byte is refused.
         lease_wire[4] ^= 0xff;
         assert_eq!(
-            verifier.verify(&lease_wire, &challenge, &sig),
+            verifier.verify(&lease_wire, &secret),
             Err(LeaseError::InvalidSignature)
         );
         lease_wire[4] ^= 0xff;
 
-        // Wrong challenge signer is refused.
-        let wrong_sig = sign_challenge(&other_signer, &challenge, &payload.lease_id);
+        // A wrong connection secret is refused and does not consume the lease.
+        let mut wrong = secret;
+        wrong[0] ^= 0x01;
         assert_eq!(
-            verifier.verify(&lease_wire, &challenge, &wrong_sig),
-            Err(LeaseError::InvalidChallengeProof)
+            verifier.verify(&lease_wire, &wrong),
+            Err(LeaseError::InvalidConnectionProof)
         );
 
-        // Expired lease is refused.
+        // An expired lease is refused.
         assert_eq!(
-            verifier.verify_at(&lease_wire, &challenge, &sig, payload.expires_at + 1),
+            verifier.verify_at(&lease_wire, &secret, payload.expires_at + 1),
             Err(LeaseError::Expired)
         );
 
-        // Wrong audience is refused.
+        // A wrong audience is refused.
         let other_verifier =
-            BrowserLeaseVerifier::new(issuer.public_key(), [9; 16], "other.test".to_owned());
+            BrowserLeaseVerifier::new(&issuer.public_key(), [9; 16], "other.test".to_owned())
+                .unwrap();
         assert_eq!(
-            other_verifier.verify(&lease_wire, &challenge, &sig),
+            other_verifier.verify(&lease_wire, &secret),
             Err(LeaseError::ScopeMismatch)
         );
+
+        // The genuine pair still admits after all the refusals above.
+        assert_eq!(verifier.verify(&lease_wire, &secret).unwrap(), payload);
     }
 }

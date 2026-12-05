@@ -1,8 +1,7 @@
-/** Generated wasm-bindgen web loader for crates/infraternal-browser-peer (D163, #580). */
 /* @ts-self-types="./infraternal_browser_peer.d.ts" */
 
 /**
- * One encrypted WireGuard peer tunnel with bounded IPv4/UDP message framing.
+ * One encrypted `WireGuard` peer tunnel with bounded IPv4/UDP message framing.
  */
 export class BrowserPeer {
     static __wrap(ptr) {
@@ -22,7 +21,7 @@ export class BrowserPeer {
         wasm.__wbg_browserpeer_free(ptr, 0);
     }
     /**
-     * Create the initial WireGuard handshake initiation datagram.
+     * Create the initial `WireGuard` handshake initiation datagram.
      *
      * # Errors
      * Returns a JavaScript error string if the handshake packet cannot be created.
@@ -47,7 +46,7 @@ export class BrowserPeer {
         }
     }
     /**
-     * Poll WireGuard timers and return a datagram to send to the relay, or an empty buffer.
+     * Poll `WireGuard` timers and return a datagram to send to the relay, or an empty buffer.
      * @returns {Uint8Array}
      */
     poll_timer() {
@@ -64,7 +63,7 @@ export class BrowserPeer {
         }
     }
     /**
-     * Process one incoming WireGuard datagram and return tagged events:
+     * Process one incoming `WireGuard` datagram and return tagged events:
      * - `[0][u16 BE len][wg_datagram]` for outbound relay datagrams
      * - `[1][u32 BE len][app_message]` for complete decrypted application messages
      *
@@ -94,7 +93,7 @@ export class BrowserPeer {
         }
     }
     /**
-     * Encrypt one application message into length-prefixed WireGuard datagrams (`[u16 BE len][bytes]...`).
+     * Encrypt one application message into length-prefixed `WireGuard` datagrams (`[u16 BE len][bytes]...`).
      *
      * # Errors
      * Returns a JavaScript error string if the message exceeds the size limit or encryption fails.
@@ -152,33 +151,35 @@ export class LocalKey {
         return this;
     }
     /**
-     * Create a [`BrowserPeer`] configured with the remote peer's 32-byte public key and mesh IPv4 pair.
+     * Create a [`BrowserPeer`] for the node of a completed post-quantum `handshake`.
+     *
+     * The node key, host and preshared key all come from the handshake, so JavaScript cannot
+     * pair a verified exchange with a different node key.
      *
      * # Errors
-     * Returns a JavaScript error string when any key or address slice has the wrong length.
-     * @param {Uint8Array | number[]} remote_public_key
+     * Returns a JavaScript error string if the handshake has not completed or an address slice
+     * has the wrong length.
+     * @param {PqHandshake} handshake
      * @param {Uint8Array | number[]} local_ipv4
      * @param {Uint8Array | number[]} remote_ipv4
      * @returns {BrowserPeer}
      */
-    peer(remote_public_key, local_ipv4, remote_ipv4) {
+    peer(handshake, local_ipv4, remote_ipv4) {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
-            let ptr0, len0, ptr1, len1, ptr2, len2;
+            _assertClass(handshake, PqHandshake);
+            let ptr0, len0, ptr1, len1;
             try {
-                ptr0 = passArray8ToWasm0(remote_public_key, wasm.__wbindgen_export5);
+                ptr0 = passArray8ToWasm0(local_ipv4, wasm.__wbindgen_export5);
                 len0 = WASM_VECTOR_LEN;
-                ptr1 = passArray8ToWasm0(local_ipv4, wasm.__wbindgen_export5);
+                ptr1 = passArray8ToWasm0(remote_ipv4, wasm.__wbindgen_export5);
                 len1 = WASM_VECTOR_LEN;
-                ptr2 = passArray8ToWasm0(remote_ipv4, wasm.__wbindgen_export5);
-                len2 = WASM_VECTOR_LEN;
             } catch (e) {
-                if (ptr2) { wasm.__wbindgen_export4(ptr2, len2 * 1, 1); }
                 if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
                 if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
                 throw e;
             }
-            wasm.localkey_peer(retptr, this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+            wasm.localkey_peer(retptr, this.__wbg_ptr, handshake.__wbg_ptr, ptr0, len0, ptr1, len1);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
             var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
             var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
@@ -209,6 +210,129 @@ export class LocalKey {
     }
 }
 if (Symbol.dispose) LocalKey.prototype[Symbol.dispose] = LocalKey.prototype.free;
+
+/**
+ * One browser attempt of the post-quantum exchange.
+ *
+ * Create it after relay admission, send [`PqHandshake::hello`]'s fragments on the link, feed
+ * each incoming fragment to [`PqHandshake::receive`] until it returns `true`, then call
+ * [`super::LocalKey::peer`].
+ */
+export class PqHandshake {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        PqHandshakeFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_pqhandshake_free(ptr, 0);
+    }
+    /**
+     * Return the hello as length-prefixed relay datagrams (`[u16 BE len][datagram]...`).
+     *
+     * # Errors
+     * Returns a JavaScript error string if the key does not fit a message.
+     * @returns {Uint8Array}
+     */
+    hello() {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            wasm.pqhandshake_hello(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+            if (r3) {
+                throw takeFromExternrefTable0(r2);
+            }
+            var v1 = getArrayU8FromWasm0(r0, r1).slice();
+            wasm.__wbindgen_export4(r0, r1 * 1, 1);
+            return v1;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * Start an attempt bound to both `WireGuard` keys, the target host and the pair token,
+     * trusting only `node_identity` (the node's raw composite public key, pinned from the
+     * roster, never taken from the lease response).
+     *
+     * # Errors
+     * Returns a JavaScript error string if a key or identifier has the wrong length, the
+     * identity key does not parse, or the platform has no random source.
+     * @param {Uint8Array | number[]} node_identity
+     * @param {Uint8Array | number[]} browser_wg
+     * @param {Uint8Array | number[]} node_wg
+     * @param {Uint8Array | number[]} target_host_id
+     * @param {Uint8Array | number[]} pair_token
+     */
+    constructor(node_identity, browser_wg, node_wg, target_host_id, pair_token) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4;
+            try {
+                ptr0 = passArray8ToWasm0(node_identity, wasm.__wbindgen_export5);
+                len0 = WASM_VECTOR_LEN;
+                ptr1 = passArray8ToWasm0(browser_wg, wasm.__wbindgen_export5);
+                len1 = WASM_VECTOR_LEN;
+                ptr2 = passArray8ToWasm0(node_wg, wasm.__wbindgen_export5);
+                len2 = WASM_VECTOR_LEN;
+                ptr3 = passArray8ToWasm0(target_host_id, wasm.__wbindgen_export5);
+                len3 = WASM_VECTOR_LEN;
+                ptr4 = passArray8ToWasm0(pair_token, wasm.__wbindgen_export5);
+                len4 = WASM_VECTOR_LEN;
+            } catch (e) {
+                if (ptr4) { wasm.__wbindgen_export4(ptr4, len4 * 1, 1); }
+                if (ptr3) { wasm.__wbindgen_export4(ptr3, len3 * 1, 1); }
+                if (ptr2) { wasm.__wbindgen_export4(ptr2, len2 * 1, 1); }
+                if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
+                throw e;
+            }
+            wasm.pqhandshake_new(retptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            if (r2) {
+                throw takeFromExternrefTable0(r1);
+            }
+            this.__wbg_ptr = r0;
+            PqHandshakeFinalization.register(this, this.__wbg_ptr, this);
+            return this;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * Feed one reply fragment; return `true` once the reply verified and the key exists.
+     *
+     * # Errors
+     * Returns a JavaScript error string on a malformed fragment, a refused node proof, or a
+     * KEM failure. The attempt is then over.
+     * @param {Uint8Array | number[]} datagram
+     * @returns {boolean}
+     */
+    receive(datagram) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            const ptr0 = passArray8ToWasm0(datagram, wasm.__wbindgen_export5);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.pqhandshake_receive(retptr, this.__wbg_ptr, ptr0, len0);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            if (r2) {
+                throw takeFromExternrefTable0(r1);
+            }
+            return r0 !== 0;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+}
+if (Symbol.dispose) PqHandshake.prototype[Symbol.dispose] = PqHandshake.prototype.free;
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
@@ -241,6 +365,9 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbg_getRandomValues_5d8c030b527203a6: function() { return handleError(function (arg0, arg1) {
+            globalThis.crypto.getRandomValues(getArrayU8FromWasm0(arg0, arg1));
+        }, arguments); },
+        __wbg_getRandomValues_8b6f1f663e6f188d: function() { return handleError(function (arg0, arg1) {
             globalThis.crypto.getRandomValues(getArrayU8FromWasm0(arg0, arg1));
         }, arguments); },
         __wbg_getRandomValues_d2908e0b99612b91: function() { return handleError(function (arg0, arg1) {
@@ -343,11 +470,20 @@ const BrowserPeerFinalization = (typeof FinalizationRegistry === 'undefined')
 const LocalKeyFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_localkey_free(ptr, 1));
+const PqHandshakeFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_pqhandshake_free(ptr, 1));
 
 function addToExternrefTable0(obj) {
     const idx = wasm.__wbindgen_export2();
     wasm.__wbindgen_externrefs.set(idx, obj);
     return idx;
+}
+
+function _assertClass(instance, klass) {
+    if (!(instance instanceof klass)) {
+        throw new Error(`expected instance of ${klass.name}`);
+    }
 }
 
 function getArrayU8FromWasm0(ptr, len) {

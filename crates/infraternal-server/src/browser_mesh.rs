@@ -146,7 +146,7 @@ impl BrowserMeshState {
     /// Create browser mesh relay state with no `WireGuard` keys and a ciphertext-only relay table.
     ///
     /// # Errors
-    /// Returns an I/O error if the Ed25519 lease-signing key cannot be generated.
+    /// Returns an I/O error if the composite lease-signing key cannot be generated.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(auth: Auth, local_embedded_host_id: Option<String>) -> io::Result<Self> {
         let deployment_id: [u8; 16] = random();
@@ -179,8 +179,9 @@ pub(crate) fn router_with_state(state: Arc<BrowserMeshState>) -> Router {
 struct LeaseRequest {
     /// Base64-encoded 32-byte X25519 `WireGuard` public key generated in the browser WASM core.
     wg_public_key: String,
-    /// Base64-encoded 32-byte Ed25519 public key used by the browser to sign relay challenges.
-    sign_public_key: String,
+    /// Base64-encoded `SHA-256(PROOF_DOMAIN || secret)` of the browser's one-time relay connection
+    /// secret (D434: a hash commitment instead of a classical browser signature).
+    proof_commitment: String,
     /// Optional target host identifier; the server's own embedded host is explicitly refused.
     target_host_id: Option<String>,
 }
@@ -231,7 +232,7 @@ async fn issue_lease(
     };
     let _source_ip = resolve_source_ip(client_addr, connect);
 
-    if decode_key32(&body.wg_public_key).is_err() || decode_key32(&body.sign_public_key).is_err() {
+    if decode_key32(&body.wg_public_key).is_err() || decode_key32(&body.proof_commitment).is_err() {
         return StatusCode::BAD_REQUEST.into_response();
     }
 
@@ -518,12 +519,10 @@ mod tests {
     use axum::http::Request;
     use futures_util::{SinkExt as _, StreamExt as _};
     use infraternal_plugin_relay::{
-        browser_lease::{HANDSHAKE_ADMITTED, HANDSHAKE_RESPONSE, challenge_signing_input},
+        browser_lease::{
+            HANDSHAKE_ADMITTED, HANDSHAKE_LEASE, proof_commitment, random_connection_secret,
+        },
         wire::{HostId, Notice, Request as RelayRequest, Token},
-    };
-    use ring::{
-        rand::SystemRandom,
-        signature::{Ed25519KeyPair, KeyPair},
     };
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::{
@@ -581,13 +580,13 @@ mod tests {
 
         let embedded_body = serde_json::to_vec(&json!({
             "wg_public_key": BASE64.encode([1_u8; 32]),
-            "sign_public_key": BASE64.encode([2_u8; 32]),
+            "proof_commitment": BASE64.encode([2_u8; 32]),
             "target_host_id": embedded_host,
         }))
         .unwrap();
         let remote_body = serde_json::to_vec(&json!({
             "wg_public_key": BASE64.encode([1_u8; 32]),
-            "sign_public_key": BASE64.encode([2_u8; 32]),
+            "proof_commitment": BASE64.encode([2_u8; 32]),
             "target_host_id": "remote-host-99",
         }))
         .unwrap();
@@ -675,7 +674,7 @@ mod tests {
                     .body(Body::from(
                         serde_json::to_vec(&json!({
                             "wg_public_key": BASE64.encode([1_u8; 32]),
-                            "sign_public_key": BASE64.encode([2_u8; 32]),
+                            "proof_commitment": BASE64.encode([2_u8; 32]),
                         }))
                         .unwrap(),
                     ))
@@ -695,16 +694,15 @@ mod tests {
         let (auth, user_id, token, cookie) = test_auth_and_session().await;
         let state = Arc::new(BrowserMeshState::new(auth.clone(), None).unwrap());
 
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-        let signer = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let sign_pub: [u8; 32] = signer.public_key().as_ref().try_into().unwrap();
+        let secret = random_connection_secret().unwrap();
+        let commitment = proof_commitment(&secret);
         let pair_token = [0x99_u8; 16];
         let node_host = HostId([0xaa_u8; 16]);
         let browser_peer = HostId([0xbb_u8; 16]);
         let account_scope_id = derive_scope_id(b"infraternal.browser.account.v1", &user_id);
         let session_scope_id = derive_scope_id(b"infraternal.browser.session.v1", &token);
 
-        let (wrong_acct_payload, wrong_acct_lease) = state
+        let (_, wrong_acct_lease) = state
             .issuer
             .issue(
                 [0xde_u8; 16],
@@ -713,12 +711,12 @@ mod tests {
                 pair_token,
                 browser_peer,
                 [0x22_u8; 32],
-                sign_pub,
+                commitment,
                 60,
             )
             .unwrap();
 
-        let (payload, signed_lease) = state
+        let (_, signed_lease) = state
             .issuer
             .issue(
                 account_scope_id,
@@ -727,11 +725,10 @@ mod tests {
                 pair_token,
                 browser_peer,
                 [0x22_u8; 32],
-                sign_pub,
+                commitment,
                 60,
             )
             .unwrap();
-        let lease_id = payload.lease_id;
 
         let mut node_peer = state.relay.attach_local_peer(node_host).unwrap();
         assert!(node_peer.link(Token(pair_token)));
@@ -776,19 +773,11 @@ mod tests {
         // 1. Lease signed for a different account than the cookie user -> close 1008.
         {
             let mut ws = connect_ws().await;
-            let ClientMessage::Binary(challenge_msg) = ws.next().await.unwrap().unwrap() else {
-                panic!("expected challenge");
-            };
-            let challenge: [u8; 32] = challenge_msg[1..33].try_into().unwrap();
-            let sig = signer.sign(&challenge_signing_input(
-                &challenge,
-                &wrong_acct_payload.lease_id,
-            ));
-            let mut resp = Vec::with_capacity(3 + wrong_acct_lease.len() + 64);
-            resp.push(HANDSHAKE_RESPONSE);
+            let mut resp = Vec::with_capacity(3 + wrong_acct_lease.len() + secret.len());
+            resp.push(HANDSHAKE_LEASE);
             resp.extend_from_slice(&u16::try_from(wrong_acct_lease.len()).unwrap().to_be_bytes());
             resp.extend_from_slice(&wrong_acct_lease);
-            resp.extend_from_slice(sig.as_ref());
+            resp.extend_from_slice(&secret);
             ws.send(ClientMessage::Binary(resp.into())).await.unwrap();
             let ClientMessage::Close(Some(frame)) = ws.next().await.unwrap().unwrap() else {
                 panic!("expected close 1008 for mismatched account lease");
@@ -799,16 +788,11 @@ mod tests {
         // 2. Valid lease -> admitted, forwards opaque ciphertext, then real Auth::logout closes it.
         {
             let mut ws = connect_ws().await;
-            let ClientMessage::Binary(challenge_msg) = ws.next().await.unwrap().unwrap() else {
-                panic!("expected challenge");
-            };
-            let challenge: [u8; 32] = challenge_msg[1..33].try_into().unwrap();
-            let sig = signer.sign(&challenge_signing_input(&challenge, &lease_id));
-            let mut resp = Vec::with_capacity(3 + signed_lease.len() + 64);
-            resp.push(HANDSHAKE_RESPONSE);
+            let mut resp = Vec::with_capacity(3 + signed_lease.len() + secret.len());
+            resp.push(HANDSHAKE_LEASE);
             resp.extend_from_slice(&u16::try_from(signed_lease.len()).unwrap().to_be_bytes());
             resp.extend_from_slice(&signed_lease);
-            resp.extend_from_slice(sig.as_ref());
+            resp.extend_from_slice(&secret);
             ws.send(ClientMessage::Binary(resp.into())).await.unwrap();
             let ClientMessage::Binary(admitted) = ws.next().await.unwrap().unwrap() else {
                 panic!("expected admitted ack");
